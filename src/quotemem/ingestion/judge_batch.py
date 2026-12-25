@@ -28,6 +28,7 @@ from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import Final, Literal, Protocol
 
+from quotemem.core import service_log
 from quotemem.core.entities import PositionKey
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.identity import IntegrityDigest, integrity_digest
@@ -44,6 +45,7 @@ from quotemem.core.judge_output import (
     JUDGE_V8_SCHEMA_ID,
     JudgeBatchOutputV8,
     JudgeFault,
+    JudgeForgottenEntryV8,
     JudgeMemberAcceptanceV8,
     accept_judge_batch,
     judge_messages,
@@ -74,7 +76,7 @@ from quotemem.providers.contracts import (
     StructuredInferenceProvider,
     validate_binding,
 )
-from quotemem.store.forget_admission import carries_forgotten
+from quotemem.store.forget_admission import carries_forgotten, claims_nothing, told_in_both
 
 
 @dataclass(frozen=True, slots=True)
@@ -167,6 +169,9 @@ def prepare_member_outputs(
     ):
         raise QuoteMemError("binding_mismatch", "Judge reply differs from its physical request")
     shown = [request_texts(plan.request)]
+    named = {handle for member in plan.members for handle in member.things}
+    things = {entry.statement for handle, entry in plan.request.catalog.items()
+              if handle in named and isinstance(entry, JudgeForgottenEntryV8)}
 
     def carries(member: str, statement: str) -> bool:
         # The user's sealed roles, when available, are authoritative here
@@ -175,6 +180,9 @@ def prepare_member_outputs(
             matched = forgotten.gate(member, statement)
             if matched is not None:
                 return matched
+        if claims_nothing(statement in things, statement):
+            # The judge decides, unless every word of its name was hidden from it.
+            return bool(told_in_both(statement, shown, thing=True))
         return carries_forgotten(
             statement, shown, member,
             close=forgotten is None or forgotten.close(member, statement),
@@ -241,28 +249,23 @@ def adapter_refusal(members: int, error: ProviderError) -> JudgeReplyRefusalV1:
     )
 
 
-def describe_refusal(refusal: JudgeReplyRefusalV1) -> str:
-    """Render one refused reply for the service log: closed codes and counts only."""
-    cause = (f"fault={refusal.fault}" if refusal.fault is not None
-             else "schema_refusal=" + ("none" if refusal.schema_refusal is None
-                                       else refusal.schema_refusal.reason))
-    return f"{cause} members={refusal.members} output_tokens={refusal.output_tokens}"
+def _refusal_word(refusal: JudgeReplyRefusalV1) -> str:
+    """The listed word for why a reply was refused; empty when none was recorded."""
+    return refusal.fault or (
+        "" if refusal.schema_refusal is None else refusal.schema_refusal.reason)
 
 
 def _log_refusal(owner: str, member: MemberInputV1, refusal: JudgeReplyRefusalV1,
                  shape: str | None = None) -> None:
     _, unit_no, position = member.position_key
-    _LOG.warning("Judge reply not accepted: owner=%s member=%s.%d.%d %s%s", owner,
-                 member.position_key[0], unit_no, position, describe_refusal(refusal),
+    _LOG.warning("Judge reply not accepted: owner=%s member=%s.%d.%d fault=%s members=%d "
+                 "output_tokens=%s%s", owner, member.position_key[0], unit_no, position,
+                 _refusal_word(refusal), refusal.members, refusal.output_tokens,
                  "" if shape is None else f" entities=[{shape}]")
 
 
-def _log_unavailable(owner: str, refusal: JudgeMemberUnavailableV1) -> None:
-    position = refusal.position
-    _LOG.warning("Judge member unavailable after its solo resend: owner=%s member=%s.%d.%d "
-                 "replies=[%s]", owner, position.owner_run_id, position.unit_no,
-                 position.position, "; ".join(describe_refusal(reply)
-                                              for reply in refusal.replies))
+def _log_unavailable(refusal: JudgeMemberUnavailableV1) -> None:
+    service_log.judge_member_unavailable(tuple(map(_refusal_word, refusal.replies)))
 
 
 type Followup = Callable[[], Sequence["Followup"]]
@@ -383,7 +386,8 @@ def judge_request(
     policy_timeout = binding.timeout_ms if attempt == 1 else binding.judge_second_timeout_ms
     if policy_timeout is None:
         raise QuoteMemError("binding_mismatch", "The judge binding lost its second attempt timeout")
-    system, user = judge_messages(sent_request(plan.request))
+    system, user = judge_messages(sent_request(plan.request, {
+        handle for member in plan.members for handle in member.things}))
     digest = bind(REQUEST_PURPOSE, [member.digest for member in plan.members])
     request = InferenceRequest.model_validate({
         "purpose": "judge", "provider": binding.provider,
@@ -684,7 +688,7 @@ class _Round:
         """Keep the exact final request and content-free refusal on the pending member."""
         refusal = JudgeMemberUnavailableV1(position=PositionV1.of(member.position_key),
                                            replies=list(replies))
-        _log_unavailable(self.owner, refusal)
+        _log_unavailable(refusal)
         self.carrier.refused(member, request, refusal)
         with self.lock:
             self.unavailable.add(member.position_key)
@@ -699,6 +703,8 @@ class _Round:
             self.settle_spent([member], request)
             return
         except ProviderError as error:
+            if error.waits:
+                raise
             if exhausted_read_timeouts(error):
                 if first:
                     self.alone(member, first=False, earlier=earlier)
@@ -743,6 +749,8 @@ class _Round:
                 self.settle_spent(members, request)
                 return ()
             except ProviderError as error:
+                if error.waits:
+                    raise
                 if exhausted_read_timeouts(error):
                     self.settle_spent(members, request)
                     return ()
@@ -814,6 +822,8 @@ class _Round:
         except (SendsSpent, JudgeTimeShortfall):
             self.settle_spent(fresh, request)
         except ProviderError as error:
+            if error.waits:
+                raise
             earlier: tuple[JudgeReplyRefusalV1, ...] = ()
             if error.error_class != "timeout":
                 if error.code != "schema_invalid":

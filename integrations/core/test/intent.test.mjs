@@ -8,7 +8,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { test } from 'node:test';
 
-import { CORE } from './helpers.mjs';
+import { CORE, DOWN_URL } from './helpers.mjs';
 
 const core = await import(pathToFileURL(path.join(CORE, 'index.mjs')).href);
 const { RecallBreaker, forgetBody, forgetNote, forgetRequestId, isMemoryRelated, recallQuery, redactText, resolveSettings, sentences, statementsOf } = core;
@@ -46,7 +46,8 @@ test('forget identity: deterministic request ids and a redacted statement', () =
   assert.equal(body.user_id, 'quei');
   assert.equal(body.client_session_id, 'claude-code:S1');
   assert.ok(!body.statement.includes('hunter2xyz'));
-  assert.equal(forgetBody(settings, 'S', 't', 'sk-proj-AbCdEfGhIjKlMnOpQrStUvWxYz012345'), null, 'secret-only statement');
+  assert.equal(forgetBody(settings, 'S', 't', 'sk-proj-AbCdEfGhIjKlMnOpQrStUvWxYz012345').statement, '[redacted credential]', 'the service answers it');
+  assert.equal(forgetBody(settings, 'S', 't', '  '), null, 'no words');
   const long = forgetBody(settings, 'S', 't', `my notes ${'word '.repeat(400)}`);
   assert.ok(long.statement.length <= 1000);
 });
@@ -83,21 +84,22 @@ test('recall gate: questions mode skips plain statements about the user', () => 
   assert.equal(recallQuery(resolveSettings({}, { QUOTEMEM_TOKEN: 'x', QUOTEMEM_RECALL_GATE: 'broad' }), 'I prefer Rust.'), 'I prefer Rust.');
   assert.equal(recallQuery(settings, '/remember my trip'), null, 'slash command');
   assert.equal(recallQuery(resolveSettings({}, { QUOTEMEM_TOKEN: 'x', QUOTEMEM_RECALL: 'off' }), 'What is my name?'), null);
-  assert.match(recallQuery(settings, 'What is my password? It was sk-proj-AbCdEfGhIjKlMnOpQrStUvWxYz012345, right?'), /\[REDACTED:api_key\]/);
+  assert.match(recallQuery({ ...settings, url: 'https://memory.example' }, 'What is my password? It was sk-proj-AbCdEfGhIjKlMnOpQrStUvWxYz012345, right?'), /\[redacted credential\]/);
 });
 
 test('redaction: common secret formats', () => {
   for (const [text, kind] of [
-    ['HF token hf_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789', 'huggingface_token'],
-    [`stripe ${['sk', 'live', '51HabcdEFGhijKLmnOPqrSTuvWX'].join('_')}`, 'stripe_key'],
-    ['npm token npm_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789', 'npm_token'],
+    ['HF token hf_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789', 'api_key'],
+    [`stripe ${['sk', 'live', '51HabcdEFGhijKLmnOPqrSTuvWX'].join('_')}`, 'api_key'],
+    ['npm token npm_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789', 'api_key'],
     ['my SSN is 123-45-6789', 'id_number'],
   ]) {
     const out = redactText(text);
     assert.ok(out.kinds.includes(kind), text);
     assert.ok(!/hf_Ab|sk_live_51|npm_Ab|123-45-6789/.test(out.text), out.text);
   }
-  for (const text of ['call 555-123-4567', 'version 000-12-3456', 'on 2026-11-20']) assert.deepEqual(redactText(text).kinds, [], text);
+  assert.deepEqual(redactText('call 555-123-4567').kinds, ['phone'], 'a contact, not an id number');
+  for (const text of ['version 000-12-3456', 'on 2026-11-20']) assert.deepEqual(redactText(text).kinds, [], text);
 });
 
 test('capture: an early batch holds only new turns; nothing already sent is sent again', () => {
@@ -218,7 +220,7 @@ test('recall: a past memory goes in only right below the hit the service put abo
 });
 
 test('recall: the smallest budget leaves room for a hit after the notes', () => {
-  const env = { QUOTEMEM_URL: 'http://127.0.0.1:1', QUOTEMEM_TOKEN: 't' };
+  const env = { QUOTEMEM_URL: DOWN_URL, QUOTEMEM_TOKEN: 't' };
   assert.equal(core.resolveSettings({}, { ...env, QUOTEMEM_MAX_INJECT_CHARS: '500' }).maxInjectChars, core.MIN_INJECT_CHARS);
   const hits = [
     { id: 'm1', content: COMPACT('The user lived in Paris.', 'past'), score: 0.7 },
@@ -277,6 +279,13 @@ test('notes: pending forgets are not claimed done, labels stay internal, an outa
   assert.ok(note.startsWith('[QuoteMem: memory unavailable] '));
   assert.match(note, /Do not say that you have no memory of it/);
   assert.doesNotMatch(note, /quotemem_|ECONNREFUSED|tool call/i);
+  const waiting = core.waitingNote();
+  assert.ok(waiting.startsWith(`${core.WAITING_HEADER} `));
+  assert.match(waiting, /something the user said in another chat is not stored in long-term/);
+  // The sentence the recall block says it with.
+  const later = /What the user says is saved automatically .*? do not ask the user to save it\./;
+  assert.equal(later.exec(waiting)?.[0], later.exec(block.text)?.[0]);
+  assert.ok(later.test(waiting));
 });
 
 test('completed forget notes omit the words and recommend a new chat only for transcript hosts', () => {
@@ -308,6 +317,20 @@ test('completed forget notes omit the words and recommend a new chat only for tr
   }
 });
 
+test('a blocked port is explained in memory notes without the code or address', () => {
+  const { problemCode: code } = resolveSettings({}, {
+    QUOTEMEM_URL: 'https://memory.example.com:10080',
+  });
+  for (const note of [
+    core.unavailableNote(code),
+    forgetNote('x', { status: 'failed', code }),
+    forgetNote('x', { status: 'failed', code }, { earlier: true }),
+  ]) {
+    assert.match(note, /browsers and plugins block.*choose another port/i);
+    assert.doesNotMatch(note, /bad-port|memory\.example|10080|QUOTEMEM_URL/);
+  }
+});
+
 test('forget notes: success only when the service confirmed it', () => {
   // A reference to the previous turn does not repeat its contents.
   const pointed = forgetNote('我的猫叫松饼', { status: 'forgotten', forgotten: 1 }, { refersBack: true });
@@ -328,9 +351,12 @@ test('forget notes: success only when the service confirmed it', () => {
   assert.match(forgetNote('x', { status: 'failed', code: 'boom' }), /ask them to send their request to forget it again/);
   assert.doesNotMatch(forgetNote('x', { status: 'failed', code: 'boom' }), /once they agree/);
   // A network error code says only that the service could not be reached: the model is not given it.
-  const unreachable = forgetNote('x', { status: 'failed', code: 'ECONNREFUSED' }, { earlier: true });
-  assert.match(unreachable, /could not be completed or confirmed right now\. Do not say/);
-  assert.doesNotMatch(unreachable, /ECONNREFUSED/);
+  for (const code of ['ECONNREFUSED', 'UND_ERR_SOCKET', 'EAI_AGAIN', 'ENOTFOUND',
+    'CERT_HAS_EXPIRED', 'ERR_TLS_CERT_ALTNAME_INVALID', 'DEPTH_ZERO_SELF_SIGNED_CERT']) {
+    const unreachable = forgetNote('x', { status: 'failed', code }, { earlier: true });
+    assert.match(unreachable, /could not be completed or confirmed right now\. Do not say/);
+    assert.ok(!unreachable.includes(code));
+  }
 });
 
 test('a forget note given on a later turn carries no word of the request nor of any memory it matched', () => {
@@ -394,7 +420,7 @@ test('notes never name tools or tool calls', () => {
       assert.doesNotMatch(note, /quotemem_/);
     }
   }
-  assert.doesNotMatch(core.unavailableNote(), /\btools?\b/i);
+  assert.doesNotMatch(`${core.unavailableNote()}${core.waitingNote()}`, /\btools?\b/i);
   const chat = core.chatForgetNote([{ status: 'forgotten', forgotten: 1, withheld: 0, bundled: 0 }, { status: 'pending' }, { status: 'nothing_matched' }]);
   assert.ok(chat.startsWith(core.FORGET_HEADER));
   assert.match(chat, /For a request to forget in an earlier message, 1 stored memory was forgotten\. A request to forget in an earlier message is still being carried out\. For a request to forget in an earlier message, nothing more was found to forget\./);
@@ -578,7 +604,7 @@ test('in-chat forget note: a "more" outcome that only left memories unreadable d
 });
 
 test('recall settings: gated mode leaves the relevance floor to the service; always asks for 0.3', () => {
-  const env = { QUOTEMEM_URL: 'http://127.0.0.1:1', QUOTEMEM_TOKEN: 't' };
+  const env = { QUOTEMEM_URL: DOWN_URL, QUOTEMEM_TOKEN: 't' };
   assert.equal(core.resolveSettings({}, env).recallMinScore, null);
   assert.equal(core.resolveSettings({}, { ...env, QUOTEMEM_RECALL: 'always' }).recallMinScore, 0.3);
   assert.equal(core.resolveSettings({}, { ...env, QUOTEMEM_RECALL_MIN_SCORE: '0.6' }).recallMinScore, 0.6);
@@ -601,7 +627,7 @@ test('recall settings: gated mode leaves the relevance floor to the service; alw
 });
 
 test('recall: one search for the largest list, the first topK that fit are inserted', () => {
-  const env = { QUOTEMEM_URL: 'http://127.0.0.1:1', QUOTEMEM_TOKEN: 't' };
+  const env = { QUOTEMEM_URL: DOWN_URL, QUOTEMEM_TOKEN: 't' };
   for (const topK of ['1', '5', '20']) {
     assert.equal(core.searchBody(core.resolveSettings({}, { ...env, QUOTEMEM_TOP_K: topK }), 'where do I live').top_k, core.SEARCH_HITS);
   }

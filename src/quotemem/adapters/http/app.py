@@ -26,6 +26,7 @@ from starlette.routing import Route
 from starlette.types import Receive, Scope, Send
 
 from quotemem.adapters.http._ownership import (
+    ADD_WORKERS,
     RequestOwnership,
     admit,
     discard_exception,
@@ -44,6 +45,7 @@ from quotemem.adapters.http.errors import (
 from quotemem.adapters.http.forget import MemoryForgetHTTP
 from quotemem.adapters.http.memory import MemoryReadHTTP
 from quotemem.adapters.http.models import (
+    ARRIVED_SCOPE,
     AddPendingResponseV1,
     AddResponseV1,
     SearchRequestV1,
@@ -69,7 +71,9 @@ from quotemem.core.request_budget import (
     check_request_budget,
     current_budget,
 )
+from quotemem.core.storage_faults import STORAGE_CODES
 from quotemem.ingestion.boundary import AddRequestV1
+from quotemem.providers.egress_guard import texts_of
 from quotemem.service.lifecycle import ServiceLifetime
 from quotemem.service.request_measurement import (
     MeasurementCollector,
@@ -165,7 +169,7 @@ def _add_failure(error: Exception) -> Response:
     return _respond(mapped, observe_response=False)
 
 
-_SEARCH_CODES: frozenset[HTTPErrorCode] = frozenset({
+_SEARCH_CODES: frozenset[HTTPErrorCode] = STORAGE_CODES | frozenset[HTTPErrorCode]({
     "invalid_request", "authentication_failed", "provider_unavailable",
     "authorization_unavailable", "index_rebuilding", "delivery_busy", "service_unhealthy",
 })
@@ -544,12 +548,14 @@ def create_app(
     if measurement is not None and not isinstance(cast(object, measurement), MeasurementCollector):
         raise QuoteMemError("schema_invalid", "The request measurement collector is invalid")
 
+    add_workers = anyio.CapacityLimiter(ADD_WORKERS)
+
     async def add(request: Request) -> Response:
         admitted: AddRequestV1 | None = None
         raw: bytes | None = None
         try:
             credentials.verify(request.headers.raw)
-            admit(request.scope)
+            await admit(request.scope, workers=add_workers)
             budget = _request_budget()
             raw = await _json_body(request)
             budget.identify("add", hashlib.sha256(raw).hexdigest())
@@ -559,7 +565,7 @@ def create_app(
             )
             if observer is not None:
                 observe(request.scope, observer)
-            admitted = parse_add_body(raw)
+            admitted = parse_add_body(raw, request.scope.get(ARRIVED_SCOPE))
             respond_async = prefers_async(request.headers.raw)
             check_request_budget()
             if observer is not None:
@@ -581,19 +587,20 @@ def create_app(
 
             disconnected = False
             pending = False
+            finished = False
             failure: HTTPErrorResponse | None = None
-            with (
+            with texts_of(scope_id("user", admitted.user_id)), (
                 nullcontext() if add_reception is None or not admitted.messages
                 else add_reception(admitted)
             ) as dispatch:
                 async with anyio.create_task_group() as group:
                     async def run_add() -> None:
-                        nonlocal failure, pending
+                        nonlocal failure, finished, pending
 
                         async def joined_phase(operation: Callable[[], bool | None]) -> bool | None:
                             await anyio.lowlevel.checkpoint()
                             check_request_budget()
-                            result = await submit(operation)
+                            result = await submit(operation, workers=add_workers)
                             # submit joins under its own shield. Deliver pending
                             # parent cancellation before starting another phase.
                             await anyio.lowlevel.checkpoint()
@@ -631,6 +638,7 @@ def create_app(
                             finally:
                                 discard_exception(error)
                         finally:
+                            finished = True
                             group.cancel_scope.cancel()
 
                     async def watch_add_disconnect() -> None:
@@ -639,13 +647,17 @@ def create_app(
                             while True:
                                 if (await request.receive())["type"] == "http.disconnect":
                                     disconnected = True
-                                    budget.cancel()
                                     group.cancel_scope.cancel()
                                     return
                         except QuoteMemError:
                             if not budget.cancelled:
                                 raise
                             group.cancel_scope.cancel()
+                        finally:
+                            # The task group joins the shielded worker, which waits as long
+                            # as the budget: a client that left and a stop both end it.
+                            if not finished:
+                                budget.cancel()
 
                     group.start_soon(watch_add_disconnect)
                     group.start_soon(run_add)
@@ -688,7 +700,7 @@ def create_app(
         observations = ExitStack()
         try:
             credentials.verify(request.headers.raw)
-            admit(request.scope)
+            await admit(request.scope)
             budget = _request_budget()
             raw = await _json_body(request)
             received_at_ns = monotonic_ns()
@@ -704,14 +716,15 @@ def create_app(
             )
             if observer is not None:
                 observer.scope(scope_id("user", admitted.user_id))
-            body = await _search_body(
-                request,
-                application,
-                admitted,
-                received_at=budget.started_at,
-                deadline=budget.deadline,
-                on_successful_traffic=on_successful_traffic,
-            )
+            with texts_of(scope_id("user", admitted.user_id)):
+                body = await _search_body(
+                    request,
+                    application,
+                    admitted,
+                    received_at=budget.started_at,
+                    deadline=budget.deadline,
+                    on_successful_traffic=on_successful_traffic,
+                )
             return _ContentResponse(body, media_type="application/json")
         except ClientDisconnect as error:
             discard_exception(error)
@@ -725,7 +738,7 @@ def create_app(
 
     async def health(request: Request) -> Response:
         try:
-            admit(request.scope)
+            await admit(request.scope)
             if await request.body():
                 raise QuoteMemError("invalid_request", "The health request must have no body")
             if not await submit(application.health):

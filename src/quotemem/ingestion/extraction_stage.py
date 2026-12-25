@@ -7,9 +7,11 @@ up to the barrier, at most ``extraction_concurrency`` at a time
 call, a stored context is rebuilt and its call resumed, and a new context is
 stored before its call.
 
-Each unit gets one extraction call (`extract`). A call whose physical
-sends are exhausted with no accepted reply ends its unit with a provider
-refusal: the unit yields no fact and its messages stay as Evidence.
+Each unit gets one extraction call (`extract`). A call without an accepted reply
+pauses the owner, and its resume sends the call again: without an end while the provider
+is out (``ingestion/unread.py``), and ``UNREAD_TRIES`` times while it answers others. Only
+then does the unit end with a provider refusal: it yields no fact and its messages stay
+as Evidence.
 A call refused for its output length (``truncated`` or ``output_bound``)
 is never sent again: its unit splits into two halves of whole parts, each a
 smaller request extracted as its own unit (`split_unit`), down to single parts. A
@@ -21,9 +23,8 @@ again and the reserve (``admits_piece``): a piece is smaller than its parent, so
 call is expected no longer. Each such end is
 written to the call's allowance before the stage acts on it (``UnitCallEndV1``), so a
 replay takes the same path without a send.
-An explicit resume of an extraction-provider pause first grants each exhausted
-unanswered call one additional send; a failed resend follows that same
-refusal path. Automatic recovery grants nothing. A contract-valid first
+A resume of an extraction-provider pause grants each exhausted
+unanswered call one additional send. A contract-valid first
 reply gets one fresh call of the identical request, under the owner-deadline reserve,
 when it lost facts a fresh sample restores (`needs_fresh_call`). A reply with zero facts
 (including a reply whose every statement is blank and refused ``statement_invalid``)
@@ -34,9 +35,10 @@ contains a declarative named possessive phrase (English, or another language's c
 phrase in `quotemem.ingestion.resend_lexicon`), or a closed personal assertion in that
 module's closed verb/content rule, or when it declares a
 new entity or an unresolved referent: a declaration exists only to anchor a fact, so such
-a reply dropped the facts it prepared, whatever the unit's length. A reply with facts gets
-it when the unit renders no authenticated-self source and a fact refers to the user while
-quoting a source a participant speaks: the user says nothing in the unit, so the extractor
+a reply dropped the facts it prepared, whatever the unit's length. The same holds when the
+question beside it found somebody of whom the user tells (`tells_of_somebody`). A reply with
+facts gets it when the unit renders no authenticated-self source and a fact refers to the user
+while quoting a source a participant speaks: the user says nothing in the unit, so the extractor
 wrote the user for that participant, and admission refuses the fact (``user_unattested``).
 The fresh call's reply stands, even when it is empty or repeats the
 fault, and so does a first reply that the owner has no time to repeat. Every logical call
@@ -103,9 +105,7 @@ from quotemem.core.extraction_records import (
     ErasedReplyV1,
     ExtractionAdmissionV2,
     ExtractionRefused,
-    WholeOutputFault,
 )
-from quotemem.core.extraction_structure import observe_reply, shadow_enabled
 from quotemem.core.extraction_supplement import IMPLIED_HEALTH_RULES
 from quotemem.core.identity import ArtifactId, ContentBindingDigest, integrity_digest
 from quotemem.core.inference import InferenceBindingV1, StoredInferenceOutput
@@ -117,8 +117,14 @@ from quotemem.core.proposal import (
     RevisedVersionV1,
     importance_inputs,
 )
-from quotemem.core.provider_budget import ProviderCallBudgetV2, SendsSpent, UnitCallEndV1
+from quotemem.core.provider_budget import (
+    CallAllowanceEnded,
+    ProviderCallBudgetV2,
+    SendsSpent,
+    UnitCallEndV1,
+)
 from quotemem.core.quote_location import LocatedQuote, locate_quote
+from quotemem.core.run_inputs import PrivacyPosition
 from quotemem.core.semantic import SecurityLevel
 from quotemem.core.statement import MAX_UNIT_NO, token_seq
 from quotemem.core.written_names import kept_as_written, position_spellings
@@ -150,6 +156,7 @@ from quotemem.ingestion.extraction_admission import (
     with_recorded_request_reading,
 )
 from quotemem.ingestion.nomination import resolve_slots
+from quotemem.ingestion.plain_names import tells_of_somebody
 from quotemem.ingestion.resend_lexicon import assertion_spans, asserts_personal_fact, names_someone
 from quotemem.ingestion.sources import LabelView, word_count
 from quotemem.ingestion.statement_embedding import (
@@ -169,7 +176,7 @@ from quotemem.ingestion.units import StorageBudget, Unit, plan_units
 from quotemem.providers.adapters import ProviderError
 from quotemem.providers.bindings import inference_binding_for_policy
 from quotemem.providers.contracts import EmbeddingProvider, StructuredInferenceProvider
-from quotemem.service.forget_hooks import HookStore, unattended_server
+from quotemem.service.forget_hooks import HookStore
 from quotemem.store.erasure_gate import withheld_versions
 from quotemem.store.extraction_erasure import erased_extraction_records
 from quotemem.store.memory_commit import (
@@ -181,7 +188,6 @@ from quotemem.store.memory_commit import (
     journaled_positions,
     journaled_unquoted,
 )
-from quotemem.structure.fields import remember
 
 if TYPE_CHECKING:
     from quotemem.store.offline import ExistingStore
@@ -205,15 +211,13 @@ evidence that a fact exists: a second empty reply still stands.
 UnitCallNumber = Literal[0, 1]
 """A unit's logical extraction calls: 0 is its call, 1 the one fresh call."""
 
-LENGTH_FAULTS: Final[frozenset[WholeOutputFault]] = frozenset({"truncated", "output_bound"})
-"""The output-length faults: the reply stopped before ``stop`` or outgrew its bound.
-
-The same request would end the same way again (a replay saw dozens of refused
-calls of identical bytes), so the unit splits instead
-(`split_unit`)."""
 
 def _length_fault(refused: ExtractionRefused) -> Literal["truncated", "output_bound"] | None:
-    """The refusal's fault when it is one of `LENGTH_FAULTS`."""
+    """The refusal's fault when it is one of length: the reply stopped before ``stop`` or
+    outgrew its bound.
+
+    The same request would end the same way again (a replay saw dozens of refused calls of
+    identical bytes), so the unit splits instead (`split_unit`)."""
     fault = refused.fault
     return fault if fault == "truncated" or fault == "output_bound" else None
 
@@ -317,6 +321,25 @@ class UnitCallAccounting(Protocol):
         Returns:
             UnitCallEndV1 | None: The durable mark, or None.
         """
+        ...
+
+    def unread(self, unit_no: int, call: UnitCallNumber, binding: InferenceBindingV1) -> bool:
+        """Count, durably, one try of the unit call that got no answer while the provider
+        answers others.
+
+        Args:
+            unit_no (int): The unit within the owner.
+            call (UnitCallNumber): 0 or 1.
+            binding (InferenceBindingV1): The call's frozen extraction binding.
+
+        Returns:
+            bool: True when this was the call's last try (``UNREAD_TRIES``).
+        """
+        ...
+
+    def settled(self) -> bool:
+        """Tell whether the owner stored its settlement: a replay then takes every unit as
+        it stands, and no unit calls again."""
         ...
 
     def end(self, unit_no: int, call: UnitCallNumber, binding: InferenceBindingV1,
@@ -478,7 +501,8 @@ def needs_fresh_call(reply: ExtractOutputV12, context: ExtractionContext) -> boo
 
     Returns:
         bool: True when the reply states no nonblank fact and either declares a new entity
-            or an unresolved referent, which only a fact can anchor, or the unit has
+            or an unresolved referent, which only a fact can anchor, or the question beside
+            it found somebody told of (`tells_of_somebody`), or the unit has
             at least `ZERO_PROPOSAL_RETRY_WORDS` fresh words that no assistant wrote,
             or a fresh non-assistant readable stretch has a named possessive phrase,
             in English or in a closed phrase of another language
@@ -495,7 +519,8 @@ def needs_fresh_call(reply: ExtractOutputV12, context: ExtractionContext) -> boo
     if any(fact.statement.strip() for fact in reply.facts):
         return (writes_user_for_participant(reply, context)
                 or leaves_assertion_unquoted(reply, context))
-    if reply.new_entities or reply.unresolved_referents:
+    if (reply.new_entities or reply.unresolved_referents
+            or tells_of_somebody(reply.plain_names, context)):
         return True
     return fresh_words(context) >= ZERO_PROPOSAL_RETRY_WORDS or any(
         _NAMED_POSSESSIVE.search(text) is not None or names_someone(text)
@@ -503,6 +528,17 @@ def needs_fresh_call(reply: ExtractOutputV12, context: ExtractionContext) -> boo
         for source in context.sources if source.fresh and source.role != "assistant"
         for text in source.readable_texts()
     )
+
+
+SENTENCES_HIDDEN: Final = UnitCallEndV1(cause="unanswered", outcome="sentences_hidden")
+"""A call whose reply was admitted without the sentences no request reading answered for."""
+
+
+def sentences_hidden(accounting: UnitCallAccounting, unit_no: int) -> UnitCallEndV1 | None:
+    """The mark of a unit whose reply hides sentences (`SENTENCES_HIDDEN`), on either call:
+    the unit is admitted and counted among the refused ones."""
+    marks = (accounting.ended(unit_no, 0), accounting.ended(unit_no, 1))
+    return next((mark for mark in marks if mark == SENTENCES_HIDDEN), None)
 
 
 def extract_unit(
@@ -516,6 +552,7 @@ def extract_unit(
     replies: ReplyStore,
     bind: Callable[[str, object], ContentBindingDigest] | None = None,
     store: HookStore | None = None,
+    privacy: PrivacyPosition | None = None,
 ) -> UnitExtraction | None:
     """Make or replay a unit's extraction call, and its one fresh call when its reply needs it.
 
@@ -541,20 +578,26 @@ def extract_unit(
         bind (Callable[[str, object], ContentBindingDigest] | None): The workspace's keyed
             content binding, for the name check's request digests (`extract`).
         store (HookStore | None): The user's store, for the request parse (`extract`).
+        privacy (PrivacyPosition | None): The position of the privacy-data switch the unit's
+            Add arrived under, for the words of a fresh reply (`extract`).
 
-    A fresh call whose sends are spent, or whose reply has a length fault
-    (`LENGTH_FAULTS`), leaves the first reply standing, marked ``spent``;
-    the length fault is marked on the call first, so a replay never resends it.
+    A call or a request reading without an answer pauses the owner. It is tried again
+    until the provider answers it; one that fails ``UNREAD_TRIES`` times while the provider
+    answers others ends, marked on the call: a call without a reply ends the unit, and
+    sentences without a reading are hidden from the reply's admission.
+
+    A fresh call that ended so, or whose reply has a length fault
+    (`_length_fault`), leaves the first reply standing, marked ``spent``;
+    the end is marked on the call first, so a replay never resends it.
 
     Returns:
         UnitExtraction | None: The standing reply, or None when the unit renders
             no readable fresh source, which makes no call and stores nothing.
 
     Raises:
-        ExtractionRefused: A whole-output fault of call 0, or a fault of the fresh
-            call outside `LENGTH_FAULTS`.
-        SendsSpent: Call 0 has no accepted reply and no send left.
-        ProviderError: A provider failure, which pauses the owner.
+        ExtractionRefused: A length fault of call 0 (`_length_fault`).
+        SendsSpent: Call 0 ended without an accepted reply.
+        ProviderError: A call without an answer, which pauses the owner.
         QuoteMemError: Revoked authority, an exhausted allowance, ``binding_mismatch``
             when the stored replies or started calls break the call order or a
             replayed record differs, and ``artifact_digest_collision`` when a
@@ -562,28 +605,59 @@ def extract_unit(
     """
     pipeline = policy.parameters.pipeline_version
     profile = extraction_pipeline(pipeline).profile
+    binding = inference_binding_for_policy(policy)
 
     def measured(call: UnitCallNumber) -> UnitExtraction | None:
+        pausing: list[ProviderError] = []
+
+        def tried(error: ProviderError) -> None:
+            """Raise to try again, unless this was the call's last try."""
+            if error in pausing or error.waits or not accounting.unread(unit_no, call, binding):
+                pausing.append(error)
+                raise error
+
+        def lost() -> SendsSpent:
+            """Mark the call ended without a reply."""
+            accounting.end(unit_no, call, binding, UnitCallEndV1(
+                cause="unanswered", outcome="first_stands" if call else "refused"))
+            return SendsSpent()
+
+        def unread(error: ProviderError) -> None:
+            if sentences_hidden(accounting, unit_no) is None:
+                tried(error)
+            accounting.end(unit_no, call, binding, SENTENCES_HIDDEN)
+
         token = _UNIT_CALL.set(call)
         try:
             result = extract(context, policy, provider, authorize=authorize,
                              allowance=accounting.allowance(unit_no, call), bind=bind,
                              store=store, replies=replies if isinstance(replies, WriterReplies)
-                             else None, call=call)
+                             else None, call=call, unread=unread, privacy=privacy)
         except SendsSpent as error:
-            if not unattended_server():
+            if accounting.settled():
                 raise
-            # A retry reservation can hit the cap inside the transport before
-            # it returns diagnostics. Never turn that lost call into evidence-only
-            # success. The scheduler paces and bounds counted provider resumes.
-            if isinstance(error.__cause__, ProviderError):
-                raise error.__cause__ from None
+            # A crash lost the last send: the resume grants another.
             raise ProviderError("unavailable") from error
-        except ExtractionRefused as refused:
-            observe_refusal(refused.fault)
-            # The refusal names the unit it ended, keeping its cause.
-            refused.unit_no = unit_no
-            raise
+        except CallAllowanceEnded as error:
+            # The wait of a call that stayed silent is over: its owner resumes at once.
+            if not isinstance(error.__cause__, ProviderError) or not accounting.unread(
+                    unit_no, call, binding):
+                raise
+            raise lost() from error
+        except (ProviderError, ExtractionRefused) as error:
+            if isinstance(error, ProviderError):
+                failure = error
+            else:
+                observe_refusal(error.fault)
+                # The refusal names the unit it ended, keeping its cause.
+                error.unit_no = unit_no
+                cause = error.__cause__
+                failure = cause if isinstance(cause, ProviderError) else (
+                    ProviderError("schema_invalid"))
+                if _length_fault(error) is not None and not failure.waits:
+                    raise
+            tried(failure)
+            raise lost() from failure
         finally:
             _UNIT_CALL.reset(token)
         if result is None:
@@ -592,11 +666,6 @@ def extract_unit(
         if not isinstance(result.result.output, ExtractOutputV12):
             raise QuoteMemError("binding_mismatch", "Extraction returned another output contract")
         reference = replies.store(context, call, result)
-        if result.structure is not None:
-            remember(str(reference), result.structure)
-            if shadow_enabled():
-                observe_reply(str(reference), context.record.input_digest, call,
-                              result.structure)
         return UnitExtraction(reference, call, result.result.output, result.admission,
                               request_ranges=result.request_ranges)
 
@@ -644,11 +713,10 @@ def extract_unit(
         return replace(first, spent=True)
     except ExtractionRefused as refused:
         # A fresh call cut short is a lost resample, not a lost unit: call 0's
-        # reply stands, as when the fresh call's sends are spent.
+        # reply stands, as when the fresh call got no answer.
         if (fault := _length_fault(refused)) is None:
             raise
-        accounting.end(unit_no, 1, inference_binding_for_policy(policy),
-                       UnitCallEndV1(cause=fault, outcome="first_stands"))
+        accounting.end(unit_no, 1, binding, UnitCallEndV1(cause=fault, outcome="first_stands"))
         return replace(first, spent=True)
 
 
@@ -792,6 +860,11 @@ class ExtractionOwner(Protocol):
         """
         ...
 
+    def privacy(self, unit: Unit) -> PrivacyPosition | None:
+        """Return the position of the privacy-data switch the unit's Add arrived under, as its
+        receipt keeps it; None for an Add that no switch received."""
+        ...
+
     def previous_batch(self, unit: Unit) -> PreviousBatch | None:
         """Return the receipt-proven previous batch of the unit's request at the owner pin.
 
@@ -856,10 +929,13 @@ class SpentUnit:
     Attributes:
         unit_no (int): The unit.
         sources (tuple[str, ...]): Its fresh Evidence parts, which name its request.
+        replied (bool): Whether a whole reply of the unit stands beside the refusal, so that
+            nothing of it waits to be read again.
     """
 
     unit_no: int
     sources: tuple[str, ...]
+    replied: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -892,7 +968,7 @@ def _stored_contexts(owner: ExtractionOwner) -> dict[int, tuple[ArtifactId, Extr
 def withdrawn_memories(writer: Writer | ExistingStore, scope_id: str) -> frozenset[str]:
     """The scope's summary-only memories an in-chat forget withdrew (``forget_withdrawn:{s}``).
 
-    The session rollup's call reads none of them (``ingestion/context.session_rollup_of``), and
+    The session rollup's call reads none of them (``ingestion/context._newest_rollup``), and
     Search, the memory list, the map and History give none of them out (``scope_hiding``).
     """
     stored = writer.get_control(f"forget_withdrawn:{scope_id}")
@@ -1051,9 +1127,10 @@ def _admit_unit(
 ) -> tuple[UnitAdmission | SpentUnit, ...]:
     """One unit or piece: its context, then its reply replayed or its calls made and stored.
 
-    A spent call ends the unit with a provider refusal; when it is the
-    fresh call, call 0's admitted reply stands beside the refusal. A call refused
-    for its length (`LENGTH_FAULTS`) is not sent again: the unit's halves are
+    A call that got no answer in its tries ends the unit with a provider refusal; when it
+    is the fresh call, call 0's admitted reply stands beside the refusal, as an admitted
+    reply does whose sentences no request reading answered for. A call refused
+    for its length (`_length_fault`) is not sent again: the unit's halves are
     admitted in its place (`split_unit`), and a unit that cannot split ends like a
     spent one, its messages kept as Evidence. A piece starts only while the owner's
     deadline fits ``need_ms``, its cut parent's duration, and the reserve
@@ -1079,7 +1156,7 @@ def _admit_unit(
                                     stop=stop, need_ms=mark.elapsed_ms)
         return tuple(admitted)
 
-    if (mark := accounting.ended(unit.unit_no, 0)) is not None:
+    if (mark := accounting.ended(unit.unit_no, 0)) is not None and mark != SENTENCES_HIDDEN:
         return ended(mark)
     found = _context(owner, unit, stored.get(unit.unit_no))
     if found is None:
@@ -1101,11 +1178,11 @@ def _admit_unit(
         extraction = extract_unit(
             unit.unit_no, context, owner.policy, owner.provider, authorize=owner.authorize,
             accounting=accounting, replies=owner.replies, bind=owner.writer.bind_content,
-            store=WriterStore(owner.writer, owner.clock),
+            store=WriterStore(owner.writer, owner.clock), privacy=owner.privacy(unit),
         )
     except SendsSpent:
         # The unit's facts are lost and its Evidence stays searchable; this is the only trace.
-        _LOG.warning("Extraction unit ends spent: owner=%s unit=%d reason=sends",
+        _LOG.warning("Extraction unit ends spent: owner=%s unit=%d reason=unanswered",
                      owner.owner_run_id, unit.unit_no)
         return (SpentUnit(unit.unit_no, sources),)
     except ExtractionRefused as refused:
@@ -1125,7 +1202,9 @@ def _admit_unit(
     admitted = UnitAdmission(unit.unit_no, extraction.admission.facts, extraction.reference,
                              context_ref, extraction.admission.refused, sources,
                              extraction.request_ranges)
-    return (admitted, SpentUnit(unit.unit_no, sources)) if extraction.spent else (admitted,)
+    hidden = sentences_hidden(accounting, unit.unit_no) is not None
+    return (admitted, SpentUnit(unit.unit_no, sources, replied=not hidden)) if (
+        extraction.spent or hidden) else (admitted,)
 
 
 def admit_units(owner: ExtractionOwner) -> AdmittedUnits:
@@ -1149,9 +1228,7 @@ def admit_units(owner: ExtractionOwner) -> AdmittedUnits:
             ended, each in unit order.
 
     Raises:
-        ExtractionRefused: A whole-output fault of a unit outside `LENGTH_FAULTS`;
-            a length fault splits the unit instead (`split_unit`).
-        ProviderError: A provider failure, which pauses the owner.
+        ProviderError: A call without an answer, which pauses the owner.
         QuoteMemError: ``budget_exceeded`` before any call, or an owner check.
     """
     owner.mark_phase("extraction")
@@ -1898,7 +1975,8 @@ def _rebased_refusals(
     stored reply of its highest call (the unit's request input digest is its
     context's), names every fact admission refused in its admission record. A
     unit whose last started call stored no reply ended with that call's sends
-    spent, beside call 0's standing reply when it was the fresh call,
+    spent, beside call 0's standing reply when it was the fresh call or the standing
+    reply when sentences were hidden from it,
     unless its call is marked split (``UnitCallEndV1``): its pieces stand in its place.
     A unit with neither rendered no readable source and made no call.
     An erased reply's content-free accounting supplies the same call number and
@@ -1926,10 +2004,11 @@ def _rebased_refusals(
     for unit_no, (_reference, record) in sorted(stored.items()):
         sources = tuple(binding.evidence_id for binding in record.unit.member_bindings)
         reply = standing.get(record.input_digest)
-        if unit_no not in split and (
+        hidden = sentences_hidden(owner.accounting, unit_no) is not None
+        if unit_no not in split and (hidden or (
             -1 if reply is None else reply.call_no
-        ) < owner.accounting.calls_started(unit_no) - 1:
-            spent.append(SpentUnit(unit_no, sources))
+        ) < owner.accounting.calls_started(unit_no) - 1):
+            spent.append(SpentUnit(unit_no, sources, replied=reply is not None and not hidden))
         if reply is None:
             continue
         notes = () if reply.admission is None else reply.admission.facts

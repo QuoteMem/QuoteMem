@@ -16,6 +16,7 @@ from typing import Literal, Protocol, assert_never, cast
 
 from pydantic import TypeAdapter, ValidationError
 
+from quotemem.core.back_reference import shown_version
 from quotemem.core.entities import ActivationMode, MemoryKind, MemoryLifecycle
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.forget_remainder import after_reteach, current_remainder, masked
@@ -461,7 +462,8 @@ class MemoryPresentation:
     spells the newest complete support's source day (or its coarser unit) and
     ``ingest_seq`` is the support's newest commit sequence; ``said`` is the
     single day all that support was said on, against which the statement's
-    relative words are read. ``kind`` is the version's state or event kind.
+    relative words are read. ``kind`` is the version's state or event kind. ``undated`` says
+    that the version stores a date no read may show (`quotemem.core.back_reference.shown_version`).
     """
 
     statement: str
@@ -476,6 +478,7 @@ class MemoryPresentation:
     said: date | None
     valid_through: bool = False
     kind: MemoryKind = "state"
+    undated: bool = False
 
     @property
     def source_removed(self) -> bool:
@@ -671,6 +674,13 @@ def delivery_projections(
                 raise QuoteMemError("delivery_stale", "World memory lost its interval")
             # World visibility returns the canonical interval order, including corrected targets.
             end = visible[0].end
+        stored = version
+        version = shown_version(
+            stored, sources.get,
+            lambda key: filter(read.p_ver, corpus.told_with.get(key, ())))
+        undated = version is not stored
+        if undated and end is not None and end.source == "valid_to":
+            end = None
         # Dates are shown on the sender's calendar: an HOUR bound moves by its offset.
         offset = version.anchored_from.utc_offset_minutes
         shown_from, shown_to = (
@@ -728,6 +738,7 @@ def delivery_projections(
                     said_on(support),
                     last is not None,
                     version.kind,
+                    undated,
                 ),
             )
         )

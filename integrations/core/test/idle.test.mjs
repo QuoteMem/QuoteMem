@@ -11,10 +11,10 @@ import { createHash } from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { after, test } from 'node:test';
+import { after, before, test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 
-import { CORE, TOKEN, ownProcesses, plan, sleep, stopOwn, stubServer, tempDir, testSettings, waitFor } from './helpers.mjs';
+import { CORE, TOKEN, logText, ownProcesses, plan, sleep, stopOwn, stubServer, tempDir, testSettings, waitFor } from './helpers.mjs';
 
 const CORE_URL = pathToFileURL(path.join(CORE, 'index.mjs')).href;
 const core = await import(CORE_URL);
@@ -23,9 +23,11 @@ const windows = process.platform === 'win32';
 // Every hook here is its own Node process, and on Windows each start of the
 // flusher goes through PowerShell: a turn takes about ten times longer there
 // than on Linux. The idle times, waits and limits are three times longer on
-// Windows, so that a turn still ends well within a chat's idle time.
-const SLOW = windows ? 3 : 1;
-const idle = (ms) => String(ms * SLOW);
+// Windows, so that a turn still ends well within a chat's idle time, and
+// longer where a turn takes longer than QUICK_TURN_MS (a busy computer).
+let SLOW = windows ? 3 : 1;
+const QUICK_TURN_MS = 250;
+const idle = (ms) => String(Math.round(ms * SLOW));
 const quiet = { warn() {}, warnOnce() {}, debug() {} };
 
 const root = tempDir('qm-core-idle-');
@@ -83,7 +85,7 @@ const memory = new HookMemory({ settings, log, host: 'test-host', idleWait: true
 const [method, input] = process.argv.slice(2);
 const out = await memory[method](JSON.parse(input));
 process.stdout.write(JSON.stringify(out ?? null));
-memory.armIdle();
+if (!process.env.SKIP_ARM) memory.armIdle();
 await settleLaunches(5000);
 if (process.env.TEST_HANG === '1') setInterval(() => {}, 1000);
 `);
@@ -127,7 +129,7 @@ function setup(server, env = {}) {
     return at;
   };
   const queue = new DiskQueue({ stateDir, url: server.url, userId: base.QUOTEMEM_USER_ID, token: base.QUOTEMEM_TOKEN, authMode: 'bearer' }, quiet);
-  const log = () => { try { return fs.readFileSync(path.join(stateDir, 'quotemem.log'), 'utf8'); } catch { return ''; } };
+  const log = () => logText(stateDir);
   // Every owner record the test saw in the idle lock, by pid (exited reads it).
   const owners = new Map();
   const lock = () => {
@@ -146,7 +148,7 @@ function idleLocks(stateDir) {
 }
 
 const users = (request) => request.body.messages.filter((m) => m.role === 'user').map((m) => m.content);
-const exits = (log) => log.split('\n').filter((line) => line.includes('flusher exit'));
+const exits = (log) => log.split('\n').filter((line) => line.includes('flusher-exit'));
 
 // The flusher that waited is gone and left no lock. Without its pid: the
 // lock is gone and `count` flushers wrote their last log line (it comes
@@ -156,9 +158,16 @@ const exits = (log) => log.split('\n').filter((line) => line.includes('flusher e
 async function exited(hooks, pid, count = 1) {
   const owner = pid ? hooks.owners.get(pid) : null;
   const ownerEnded = () => (owner ? core.ownerGone(owner, pid, 0, { quietMs: 0 }) : !alive(pid));
-  const gone = () => (pid ? exits(hooks.log()).some((line) => line.includes(` pid=${pid} `)) || ownerEnded() : exits(hooks.log()).length >= count);
+  const gone = () => (pid ? exits(hooks.log()).some((line) => JSON.parse(line).pid === pid) || ownerEnded() : exits(hooks.log()).length >= count);
   await waitFor(() => !fs.existsSync(hooks.queue.idleLockFile) && gone(), 8000 * SLOW, 'the waiting flusher to exit');
 }
+
+before(async () => {
+  const hooks = setup(await serve({ '/memory/add': stored }), { QUOTEMEM_IDLE_FLUSH_MS: '1' });
+  const began = Date.now();
+  await hooks.turn('A', 1, 'My kite is orange.');
+  SLOW = Math.max(SLOW, (Date.now() - began) / QUICK_TURN_MS);
+});
 
 test('idle: one flusher wakes after the idle time and saves exactly the pending turns, once, then exits', async () => {
   const server = await serve({ '/memory/add': stored });
@@ -176,7 +185,7 @@ test('idle: one flusher wakes after the idle time and saves exactly the pending 
   await exited(hooks, pid);
   assert.equal(server.of('/memory/add').length, 1, 'nothing is sent twice');
   assert.equal(hooks.queue.entries().length, 0);
-  assert.match(hooks.log(), /flusher exit: .*no idle chat left/);
+  assert.match(hooks.log(), /flusher-exit.*idle-empty/);
   assert.equal(exits(hooks.log()).length, 1, 'one flusher ran');
 });
 
@@ -459,21 +468,22 @@ test('idle: a flusher killed while it waited leaves a stale lock; the next hook 
 
 test('idle: a flusher lives a bounded time past the idle time, then hands a chat still in use to a new one', async () => {
   const server = await serve({ '/memory/add': stored });
-  const hooks = setup(server, { QUOTEMEM_IDLE_FLUSH_MS: idle(2000), QUOTEMEM_TEST_IDLE_LIFE_MS: idle(200) });
+  const hooks = setup(server, { QUOTEMEM_IDLE_FLUSH_MS: idle(2000), SKIP_ARM: '1' });
   // Turn 2 comes while the chat is still in use (before its idle time, from
   // the reply's write) and after the first flusher's life ends (its start,
   // plus the idle time, plus its life): it then hands the chat over. Timed
   // from the reply's start, as the reply's hook also waits for that start.
   const first = await hooks.turn('A', 1, 'My kite is orange.');
+  const waiter = runIdleWaiter(core.resolveSettings({}, hooks.env), quiet,
+    { env: hooks.env, extraLifeMs: 200 * SLOW });
   await sleep(Math.max(300 * SLOW, first + 1000 * SLOW - Date.now()));
   await hooks.turn('A', 2, 'My bike is blue.');
   assert.equal(server.of('/memory/add').length, 0, 'turn 2 came before the idle time');
-  await waitFor(() => /flusher exit: .*handed over/.test(hooks.log()), 8000 * SLOW, 'the first flusher to end its life');
+  assert.match(await waiter, /handed over/);
   await waitFor(() => server.of('/memory/add').length === 1, 6000 * SLOW, 'the idle save by the next one');
   assert.deepEqual(users(server.of('/memory/add')[0]), ['My kite is orange.', 'My bike is blue.']);
-  await exited(hooks, null, 2);
-  assert.match(hooks.log(), /flusher exit: .*handed over/);
-  assert.equal(exits(hooks.log()).length, 2);
+  await exited(hooks);
+  assert.equal(exits(hooks.log()).length, 1);
 });
 
 test('idle: the token is in no argument and no log line; a piped caller sees the hook end while the flusher waits', async () => {
@@ -515,7 +525,7 @@ test('idle: the Windows way of starting is chosen for win32; without PowerShell 
     const hooks = setup(server, { QUOTEMEM_IDLE_FLUSH_MS: '30000' });
     const settings = core.resolveSettings({}, hooks.env);
     const lines = [];
-    const log = { warn() {}, warnOnce(_key, message) { lines.push(message); }, debug() {} };
+    const log = { warn() {}, warnOnce(event) { lines.push(event); }, debug() {} };
     const memory = new HookMemory({ settings, log, host: 'test-host', idleWait: true });
     const session = `W${sync}`;
     await memory.prompt({ session, turn: 'p1', text: said(sync) });
@@ -524,11 +534,11 @@ test('idle: the Windows way of starting is chosen for win32; without PowerShell 
     const launch = { platform: 'win32', powershell: missing };
     assert.equal(memory.queue.startFlusher({ env: process.env, sync, idle: 'pending', launch }), true);
     await core.settleLaunches(5000);
-    assert.ok(lines.some((line) => /PowerShell could not start a background process/.test(line)), 'PowerShell was tried');
+    assert.ok(lines.some((line) => /detached-direct/.test(line)), 'PowerShell was tried');
     assert.ok(fs.existsSync(path.join(hooks.stateDir, DIRECT_START_FILE)), 'the direct start is recorded');
     // The direct child must release the lock and exit while the chat is still pending.
     await exited(hooks, null);
-    assert.match(hooks.log(), /started directly: sends the queue only/);
+    assert.match(hooks.log(), /flusher-direct/);
     const due = memory.idleDueAt();
     assert.ok(due !== null && Date.now() < due, 'no process waits for the idle time');
     assert.equal(saved(said(sync)), false, 'the idle chat is not saved by the direct start');

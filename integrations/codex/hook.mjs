@@ -28,7 +28,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { HookMemory, SERVICE_RELEASE, fileSink, forgetWaitWithin, homeDir, makeLog, processStartedAt, resolveSettings, settleLaunches, sha16 } from './core/index.mjs';
+import { HookMemory, SERVICE_RELEASE, endBy, fileSink, forgetWaitWithin, homeDir, makeLog, processStartedAt, resolveSettings, settleLaunches, sha16 } from './core/index.mjs';
 
 const HOST = 'codex';
 const MAX_STDIN_BYTES = 16 * 1024 * 1024;
@@ -150,10 +150,10 @@ export async function handle(event, input, { env = process.env } = {}) {
   const settings = resolveSettings({}, env, { defaultStateDir: defaultStateDir(env), configName: 'Codex hook config', client: HOST, version: SERVICE_RELEASE });
   const log = makeLog(settings, fileSink(path.join(settings.stateDir, 'quotemem.log')));
   if (settings.problem) {
-    if (event === 'SessionStart') log.warnOnce('problem', `automatic memory is off: ${settings.problem}`);
+    if (event === 'SessionStart') log.warnOnce('problem', { code: settings.problemCode });
     return '';
   }
-  if (event === 'SessionStart') for (const warning of settings.warnings) log.warnOnce(warning, warning);
+  if (event === 'SessionStart') for (const warning of settings.warnings) log.warnOnce('settings');
   // A prompt waits for a queued forget only as long as its guard leaves room
   // for the recall. idleWait: a chat's last turns are saved once it has been
   // idle for QUOTEMEM_IDLE_FLUSH_MS, by a background flusher that waits.
@@ -172,6 +172,7 @@ export async function handle(event, input, { env = process.env } = {}) {
   switch (event) {
     case 'SessionStart': {
       pruneMarkers(settings);
+      if (input.source === 'compact') await memory.compacted({ session });
       await memory.sweep();
       await memory.sessionStarted({ session });
       return captureStatus(memory, session);
@@ -259,8 +260,9 @@ async function main() {
   else if (argv[0] !== 'flush') input = parse(await readStdin());
   const event = eventOf(argv, input);
   // Counted from this process's start, as Codex counts its timeout.
-  const started = processStartedAt();
-  const guard = setTimeout(() => process.exit(0), Math.max(0, started + (GUARD_MS[event] ?? 2500) - Date.now()));
+  const stop = processStartedAt() + (GUARD_MS[event] ?? 2500);
+  endBy(stop);
+  const guard = setTimeout(() => process.exit(0), Math.max(0, stop - Date.now()));
   guard.unref();
   let out = '';
   try {
@@ -268,7 +270,7 @@ async function main() {
   } catch {
     out = '';
   }
-  finish(out, started + (GUARD_MS[event] ?? 2500) - 300);
+  finish(out, stop - 300);
 }
 
 const self = (() => {

@@ -14,21 +14,19 @@ from typing import Annotated, Final, Literal
 
 from pydantic import Field
 
-from quotemem.store.metadata import StrictModel
-
-DECISION_RECORD_KIND: Final = "decision_record"
-"""The artifact kind of `DecisionRecordV1`."""
+from quotemem.store.metadata import OpaqueIdSpec, StrictModel
 
 MAX_OFFERED: Final = 512
 MAX_VOTES: Final = 8
 MAX_KEY_CHARS: Final = 256
 MAX_READING_CHARS: Final = 4096
 
-type DecisionName = Literal["forget_ask", "forget_parse", "forget_screen", "relearn_tells"]
+type DecisionName = Literal[
+    "forget_ask", "forget_parse", "forget_screen", "plain_names", "relearn_same", "relearn_tells"]
 type ReasonName = Literal["agreed", "split", "unsure", "unavailable"]
 
 _Key = Annotated[str, Field(min_length=1, max_length=MAX_KEY_CHARS)]
-_Digest = Annotated[str, Field(min_length=1, max_length=128)]
+_Digest = Annotated[str, Field(min_length=1, max_length=128), OpaqueIdSpec("digest")]
 
 
 class VoteV1(StrictModel):
@@ -81,20 +79,23 @@ class DecisionRecordV1(StrictModel):
         store_version: The commit sequence the offer was built at.
         input_digest: The keyed digest of everything shown, texts included.
         offered: The offered ids, in the caller's order.
-        votes: Every vote asked, in order.
+        votes: Every vote, in the order they were asked.
         outcomes: One per decision key.
-        created_ms: When the decision ended (the server's clock).
+        created_ms: When its last round of votes ended (the server's clock).
+        unread: How often it was left without a reading it needs by a provider that answers
+            others (`KeptBook.unanswered`).
     """
 
     decision_id: _Digest
     decision: DecisionName
     operation: _Key
     prompt_version: Annotated[str, Field(min_length=1, max_length=128)]
-    prompt_digest: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
-    schema_id: Annotated[str, Field(min_length=1, max_length=128)]
+    prompt_digest: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$"), OpaqueIdSpec("digest")]
+    schema_id: Annotated[str, Field(min_length=1, max_length=128), OpaqueIdSpec("external")]
     store_version: Annotated[int, Field(ge=0)]
     input_digest: _Digest
     offered: Annotated[list[_Key], Field(max_length=MAX_OFFERED)] = []
     votes: Annotated[list[VoteV1], Field(max_length=MAX_VOTES)] = []
     outcomes: Annotated[list[OutcomeV1], Field(max_length=MAX_OFFERED + 1)] = []
     created_ms: Annotated[int, Field(ge=0)]
+    unread: Annotated[int, Field(ge=0)] = 0

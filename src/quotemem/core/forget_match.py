@@ -45,7 +45,7 @@ no other fact about them, and nothing for a request about anything else.
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Final, Literal
@@ -132,9 +132,12 @@ TIES: Final[Mapping[str, frozenset[str]]] = MappingProxyType({
 
 _LATIN_WORD = re.compile(r"[a-z]+")
 _HAN_TIES = sorted((word for word in TIES if not word.isascii()), key=len, reverse=True)
-_NEGATION_EN = re.compile(r"\b(?:not|never|cannot|nor|no longer)\b|n't\b", re.IGNORECASE)
+_NEGATION_EN = re.compile(r"\b(?:not|never|cannot|nor|no longer)\b|n['’]t\b", re.IGNORECASE)
 _NEGATION_ZH = re.compile(
     r"(?:不|没|无|别|未)(?![错同少久断但仅论管如然止安满足聊意限疑计人的来]|过(?!敏))")
+_DENIAL = re.compile(
+    rf"{_NEGATION_EN.pattern}|\b(?:no|without)\b|{_NEGATION_ZH.pattern}", re.IGNORECASE)
+_ABOUT_USER = re.compile(r"\W*(?:(?:the\s+)?user\b(?!['’]s)|用户(?!的))", re.IGNORECASE)
 _CLAUSE = re.compile(
     r"\s*(?:[;；。]|[,，、]\s*(?:and|but|while|并且|而且|同时|还)?|\s(?:and|but|while)\s|"
     r"并且|而且|同时|以及)\s*", re.IGNORECASE)
@@ -192,6 +195,11 @@ def _pieces(text: str) -> Iterator[tuple[str, frozenset[str]]]:
         yield text, _terms(text)
 
 
+def said_parts(text: str) -> tuple[str, ...]:
+    """What a text says between its clause marks and conjunctions ("流产" of "因为流产")."""
+    return tuple(piece for piece, _ in _pieces(text))
+
+
 def _claim(words: str, text: str) -> list[str]:
     """The clauses of ``text`` carrying the claim of ``words``: those sharing the most terms
     with them, at least ``CLAIM_SHARE`` of the words' terms; every clause of a text in
@@ -244,9 +252,29 @@ def asked_fact(words: str) -> str:
     return _ASKING_ZH.sub("", _ASKING_EN.sub("", words, count=1), count=1)
 
 
+def asking_words(words: str) -> str:
+    """The words opening a command about what to remember, up to what it names: "please forget
+    about", "stop keeping", "请不要再记着"; empty for a text that opens with none."""
+    match = (_ASKING_EN.match(words) or _ASKING_ZH.match(words)
+             or _ASKING.match(words) or _ZH_ASKING.match(words))
+    return match.group() if match else ""
+
+
 def negated(text: str) -> bool:
     """Whether a text negates its claim (an English or Chinese negation word)."""
     return bool(_NEGATION_EN.search(text) or _NEGATION_ZH.search(text))
+
+
+def denials(text: str) -> list[tuple[int, int]]:
+    """Where the words of a text that deny something stand: those `negated` reads, and "no" and
+    "without", which deny only what they stand before."""
+    return [found.span() for found in _DENIAL.finditer(text)]
+
+
+def about_user(statement: str) -> bool:
+    """Whether a clause of a memory's statement has the user as its subject: "The user paints
+    houses.", never "The user's father paints houses." """
+    return any(map(_ABOUT_USER.match, clauses(statement, min_terms=0)))
 
 
 def opposite(words: str, text: str) -> bool:
@@ -357,6 +385,11 @@ def clauses(text: str, *, min_terms: int = MIN_CLAUSE_TERMS) -> tuple[str, ...]:
     """
     return tuple(piece for piece in (part.strip() for part in _CLAUSE.split(text))
                  if not min_terms or len(content_terms(piece)) >= min_terms)
+
+
+def only_joins(text: str) -> bool:
+    """Whether a text has nothing but clause marks and conjunctions: "since", "and because"."""
+    return not any(_PIECE.sub("", f" {word} ").strip() for word in text.split())
 
 
 _ORDER: Final = {"younger": "younger", "little": "younger", "baby": "younger",
@@ -839,6 +872,25 @@ def subject_description(statement: str, name: str) -> str | None:
     if match is None or match.end("tie") != len(prefix):
         return None
     return match["tie"]
+
+
+def stated_role(facts: Iterable[str], names: Collection[str]) -> str | None:
+    """The one tie to the user that the ``facts`` of a person state right before a name of
+    theirs (`subject_description`). None where they state no tie or another role, or where a
+    fact speaks of the tie in any other way: "Elio is no longer the user's colleague."."""
+    roles: set[str] = set()
+    spoken: set[str] = set()
+    for fact in facts:
+        role = next((found for name in names if (found := subject_description(fact, name))), None)
+        if role:
+            roles.add(role)
+            fact = fact.replace(role, "", 1)
+        spoken |= ties(fact)
+    if len(roles) != 1:
+        return None
+    role, = roles
+    own = chain_ties(role)
+    return role if own and not own & spoken else None
 
 
 def direct_user_tie(prefix: str) -> frozenset[str] | None:

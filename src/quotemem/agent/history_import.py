@@ -9,61 +9,92 @@ model calls, tokens, cost and time. Nothing is sent then. The preview is kept as
 state ``previewed`` for `PREVIEW_TTL_MS`; `HistoryImports.start` confirms that very job,
 and only then does the service send anything.
 
+The chat file of any program (`transcripts.CHAT_FILE`) is handed over first and waits sealed in
+the service (`agent.chat_folder`). Its preview (`agent.chat_import`) says what was understood
+and takes the person's answers, counts its dates back from the newest message in it, and keeps
+the Adds as they will be sent; the job does with them what it does with any other.
+
 A turn is sent as the plugins send a live one (``integrations/core/capture.mjs``): the same
-gate (slash commands and acknowledgements are skipped), the same redaction of secrets unless
-the service keeps them, the same cut at `MAX_MESSAGE_CHARS`, the original times with this
+gate (slash commands and acknowledgements are skipped), the same privacy data taken out
+unless the service keeps it, cut at `MAX_MESSAGE_CHARS`, the original times with this
 computer's UTC offset, and the session id ``<host>:<session>``. Turns go in batches of up to
 `TURNS_PER_ADD` on a fixed grid of the session's turns, each one Add through the gateway with
 ``Prefer: respond-async`` and ``x-quotemem-client: import:<host>`` (the normal agent Add path:
 normalization, extraction, review, privacy, names, the spend guard and the sources record).
 Its request id comes from the session and the host's own turn ids, so a turn is never
-stored twice: the job's turn ledger skips a turn already imported, and the service answers a
-request id it already stored with its stored result. Turns at or after the time the service
-first saw the host's live plugin are left to it.
+stored twice: the job's turn ledger skips a turn already imported, the service answers a
+request id it already stored with its stored result, and the store tells which turns it holds,
+each known by its place and time, or by its own id (`Held`: a rebuilt store has neither the
+ledger nor the words a forget withheld). Turns at or after the time the host's live plugin
+first saved for that user are left to it.
+
+One user is meant everywhere: the service says which one a request's name is
+(`ServicePort.user_of`), and a job sends to that user or, should another service go on with
+its jobs that means another one by the name, to nobody (`HistoryImports._end_unmeant`). What was
+imported counts for one life of a user (`ServicePort.erasures`), and so does a preview. An
+erasure ends their jobs and drops the notes (`HistoryImports.drop_user`), the request ids after
+it differ from those before, and what the plugin had saved is no longer its own, so the same
+history can come in again.
 
 The job lives in ``<data-dir>/console/imports.sqlite3`` (`IMPORTS_FILE`): mode 600, one
 transaction per change, the job, its Adds (files, turn ids, request ids and times, never a
-word of content), the turn ledger and each host's last import. One job runs per host at a
-time. `HistoryImports.run`, a task of the service, sends one Add at a time and only while no
-live Add is in flight or arrived in the last `LIVE_QUIET_MS`, with a `PACE_MS` gap; it stops
-for the day at `IMPORT_SHARE` of a capped day's chat calls or budget and waits out a
-``spend_cap_reached``. After a restart it resumes a running job, sending an Add it had sent
-again under the same request id and body. Pause, resume and cancel take effect after the Add
-in flight.
+word of content), the turn ledger and each host's last import. One job runs per host and user
+at a time. `HistoryImports.run`, a task of the service, sends one Add at a time and only while no
+live Add is in flight or arrived in the last `LIVE_QUIET_MS`, the next as soon as the one before
+has ended; it stops for the day at `IMPORT_SHARE` of a capped day's chat calls or budget and
+waits out a ``spend_cap_reached``. After a restart it resumes a running job, sending an Add it
+had sent again under the same request id and body. Pause, resume and cancel take effect after
+the Add in flight.
 """
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
+import math
 import os
 import re
 import secrets
 import sqlite3
+import sys
 import threading
-import time
-from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from collections import Counter, defaultdict
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence, Set
+from contextlib import contextmanager, suppress
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Final, Literal, Protocol, cast
+from typing import Any, Final, Literal, NamedTuple, Protocol, cast
 
+from quotemem.agent import chat_import
+from quotemem.agent.chat_files import ChatParts
+from quotemem.agent.chat_folder import CHATS_DIR, GONE, ChatFolder, Seal
+from quotemem.agent.chat_shape import Reading, fields_of, reading_of
+from quotemem.agent.cut_values import TELLS, clip
 from quotemem.agent.secrets import redact_text
 from quotemem.agent.transcripts import (
-    HOSTS,
-    Host,
+    CHAT_FILE,
+    SOURCES,
+    ImportRefused,
     Said,
     Session,
+    Source,
     Turn,
     Unreadable,
-    host_root,
     read_session,
     session_files,
     sha16,
+    source_of,
     within,
 )
+from quotemem.agent.users import DATASET, MAX_USER_ID_CHARS, dataset_name
+from quotemem.core import service_log
+from quotemem.core.clock import now_ms as clock_now
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.platform_files import ensure_private_directory, open_private_file, sqlite_uri
+from quotemem.core.sqlite_transaction import transaction
+from quotemem.core.storage_faults import storage_fault
 
 IMPORTS_FILE: Final = Path("console") / "imports.sqlite3"
 """The jobs' file, relative to the data directory."""
@@ -72,7 +103,7 @@ DEFAULT_DAYS: Final = 30
 TURNS_PER_ADD: Final = 3
 """Turns per Add: the plugins' default ``QUOTEMEM_CAPTURE_EVERY``."""
 MAX_MESSAGE_CHARS: Final = 12_000
-"""The plugins' default ``QUOTEMEM_MAX_MESSAGE_CHARS``."""
+"""An import cuts a longer message here, whatever the plugins are set to."""
 REDACT_MARGIN: Final = 512
 MAX_MESSAGES: Final = 256
 MAX_CONTENT_BYTES: Final = 1_048_576
@@ -82,16 +113,22 @@ IN_PROGRESS_MS: Final = 120_000
 """A session's last turn without an end marker, in a file changed this recently, may still
 be going on: it is left for the plugin."""
 LIVE_QUIET_MS: Final = 5_000
-PACE_MS: Final = 1_000
+ENDED_POLL_SECONDS: Final = 0.25
+"""How often the job looks whether the Add it sent has ended (`HistoryImports._ended`)."""
+SWEEP_SECONDS: Final = 5
 IMPORT_SHARE: Final = 0.5
 MAX_SESSIONS_LISTED: Final = 200
 MAX_FILTERS: Final = 10_000
+"""The names a request may list, and so the conversations of a chat file that a preview does."""
 MAX_TRIES: Final = 5
+_WAITS: Final = {"spend_cap_reached": "daily_limit", "provider_unavailable": "provider"}
+"""What a running job waits for, by the code of an answer 429; ``service_busy`` for another."""
 POLL_LIMIT_MS: Final = 4 * 3_600_000
 """How long an acknowledged import Add is read back before it counts as failed."""
+UNTOLD_LIMIT_MS: Final = 60_000
+"""How long a stored Add is asked again what it did, which a forget hides while it runs."""
 SESSION_CACHE: Final = 16
 """Sessions kept read (their turns only) while a job sends their Adds."""
-CLIENT_PREFIX: Final = "import:"
 TRUNCATION: Final = "\n[truncated by the QuoteMem import]"
 
 # The estimate. An Add makes about three chat calls (measured), each reading the batch.
@@ -104,8 +141,13 @@ CALL_OUTPUT_TOKENS: Final = 400
 CHARS_PER_TOKEN: Final = 3
 SECONDS_PER_ADD: Final = 15
 """Measured: 5 to 13 seconds an Add with the default chat model, waits for live turns aside."""
+MEASURED_ADDS: Final = 20
+"""From so many of the service's own Adds on, their averages take the place of these numbers."""
+TESTED_ADDS: Final = 5_000
+"""No larger import was ever tested; the preview says so."""
+KEPT_READINGS: Final = 8
+"""How many readings of chat files are kept for a user."""
 
-type State = Literal["previewed", "running", "paused", "done", "cancelled", "failed", "expired"]
 type ItemState = Literal["pending", "sent", "stored", "skipped", "failed"]
 ACTIVE: Final[frozenset[str]] = frozenset({"running", "paused"})
 _SCHEMA: Final = (
@@ -127,26 +169,26 @@ _SCHEMA: Final = (
     "until_ms INTEGER NOT NULL, at_ms INTEGER NOT NULL, turns INTEGER NOT NULL, "
     "memories INTEGER NOT NULL, PRIMARY KEY (host, user_id)) WITHOUT ROWID",
 )
+"""An Add without a time has 0 in ``import_item.at_ms``."""
+_INDEX: Final = ("CREATE INDEX IF NOT EXISTS import_requests ON import_item"
+                 "(session_id, request_id) WHERE state='stored'")
+"""Not of the format: a ledger without it gets it when it is opened."""
 _TRIVIAL: Final = re.compile(
     r"^(ok(ay)?|k|thanks?( you)?|thx|ty|cool|nice|great|got it|hi|hello|hey|bye|好的?|好滴|嗯+|"
     r"哦+|噢+|谢谢(你)?|多谢|收到|明白了?|知道了|行|继续|在吗|你好)[\s.!?,。！？，~～]*$",
     re.IGNORECASE)
+_ROTATED: Final = r":r\d+"
+"""What `HistoryImports._rotate` adds to a planned request id."""
+_PLACES: Final = re.compile(rf":h(\d+)-(\d+):[0-9a-f]{{16}}(?:{_ROTATED})?$")
+"""The first and last turn's place in an import's request id (`request_id`), also a rotated
+one's."""
+_NAMES: Final = re.compile(rf":h\d+:([0-9a-f]{{16}}(?:-[0-9a-f]{{16}})*)(?:{_ROTATED})?$")
+"""The turns' own ids in the request id of an Add whose source names them."""
 _HOST_MARKUP: Final = ("<command-name>", "<command-message>", "<command-args>",
                        "<local-command-", "<bash-input>", "<bash-stdout>", "<bash-stderr>",
                        "<task-notification>", "<user-prompt-submit-hook>",
                        "[Request interrupted")
 """How a host writes a command, its output or an interruption into the user's turn."""
-
-
-class ImportRefused(Exception):
-    """An import action the job cannot take now (``code``: ``import_busy``,
-    ``import_expired``, ``import_not_found`` or ``import_state``). The import's own routes
-    answer it (`quotemem.agent.import_routes`); it never reaches the memory routes."""
-
-    def __init__(self, code: str, message: str) -> None:
-        super().__init__(f"{code}: {message}")
-        self.code = code
-        self.message = message
 
 
 def is_trivial(text: str) -> bool:
@@ -186,86 +228,71 @@ class Wired:
     truncated: int = 0
 
 
-def wire_message(role: str, said: Said, *, at: int, keep: bool,
-                 max_chars: int = MAX_MESSAGE_CHARS) -> tuple[dict[str, object] | None, bool, bool]:
+def wire_message(role: str, said: Said, *, at: int | None, keep: bool, commands: bool = True,
+                 before: str = "") -> tuple[dict[str, object] | None, bool, bool]:
     """One message as the plugins send it (``wireMessage``): redacted unless ``keep``, cut
-    to ``max_chars``; None for a command, an empty text or one that is mostly a secret. Also
-    whether it was redacted and whether it was cut."""
+    to `MAX_MESSAGE_CHARS`; None for a command (``commands``: `transcripts.Source`), an empty
+    text or one that is mostly a secret. Also whether it was redacted and whether it was cut.
+    ``before``: what was said right before it, which another Add may hold."""
     text = said.text
-    if not text or is_command(text):
+    if not text or (commands and is_command(text)):
         return None, False, False
-    cut = len(text) > max_chars + REDACT_MARGIN
-    said_text = text[:max_chars + REDACT_MARGIN] if cut else text
+    said_text = clip(text, end=MAX_MESSAGE_CHARS + REDACT_MARGIN)
+    cut = len(said_text) < len(text)
     redacted = False
     if not keep:
-        said_text, secret_only, kinds = redact_text(said_text)
+        said_text, secret_only, kinds = redact_text(said_text, before[-TELLS:])
         if secret_only:
             return None, bool(kinds), False
         redacted = bool(kinds)
     content = said_text.strip()
     if not content:
         return None, redacted, False
-    truncated = cut or len(content) > max_chars
+    truncated = cut or len(content) > MAX_MESSAGE_CHARS
     if truncated:
-        content = content[:max_chars] + TRUNCATION
-    message: dict[str, object] = {"role": role, "content": content, "timestamp": at}
-    offset = local_offset(at)
-    if offset:
-        message["utc_offset_minutes"] = offset
+        content = clip(content, end=MAX_MESSAGE_CHARS) + TRUNCATION
+    message: dict[str, object] = {"role": role, "content": content}
+    if at is None:
+        message["undated_import"] = True
+    else:
+        message["timestamp"] = at
+        if offset := local_offset(at):
+            message["utc_offset_minutes"] = offset
     return message, redacted, truncated
 
 
-@dataclass(frozen=True, slots=True)
-class Capture:
-    """The plugins' capture settings an import follows: ``assistant`` (the final reply is
-    saved, ``QUOTEMEM_CAPTURE_ASSISTANT`` not ``none``) and ``max_chars``
-    (``QUOTEMEM_MAX_MESSAGE_CHARS``)."""
-
-    assistant: bool = True
-    max_chars: int = MAX_MESSAGE_CHARS
-
-    @classmethod
-    def of(cls, request: Mapping[str, object], environment: Mapping[str, str]) -> Capture:
-        """From a preview request, else the plugins' variables in ``environment``."""
-        said = request.get("capture_assistant",
-                           environment.get("QUOTEMEM_CAPTURE_ASSISTANT", "final"))
-        chars = request.get("max_message_chars",
-                            environment.get("QUOTEMEM_MAX_MESSAGE_CHARS", MAX_MESSAGE_CHARS))
-        try:
-            limit = int(cast(int | str, chars))
-        except (TypeError, ValueError):
-            limit = MAX_MESSAGE_CHARS
-        return cls(str(said).strip().lower() != "none", min(500_000, max(200, limit)))
-
-    def document(self) -> dict[str, object]:
-        return {"assistant": self.assistant, "max_chars": self.max_chars}
+def _saves_replies(request: Mapping[str, object]) -> bool:
+    """Whether the assistant's final reply of a turn is saved: unless a preview request says
+    ``capture_assistant`` ``none``, as the plugins' ``QUOTEMEM_CAPTURE_ASSISTANT`` does."""
+    return str(request.get("capture_assistant", "final")).strip().lower() != "none"
 
 
-DEFAULT_CAPTURE: Final = Capture()
-"""The plugins' defaults: the final reply saved, messages cut at `MAX_MESSAGE_CHARS`."""
-
-
-def wire_turn(turn: Turn, *, question: bool, keep: bool,
-              max_chars: int = MAX_MESSAGE_CHARS, assistant: bool = True) -> Wired | str:
-    """One turn's messages (``recordTurn``), or why it is skipped: ``command`` (only slash
-    commands or host markup), ``trivial`` (only acknowledgements, not answering a question),
-    ``secret_only`` (only secrets) or ``untimed`` (the host gives no time)."""
+def wire_turn(turn: Turn, *, question: bool, keep: bool, assistant: bool = True,
+              commands: bool = True, before: str = "", include_undated: bool = False,
+              ) -> Wired | str:
+    """One turn's messages (``recordTurn``), or why it is skipped: ``secret_only`` (only
+    secrets), ``untimed`` (the host gives no time) or, where a source's turns can be commands
+    (``commands``: `transcripts.Source`), ``command`` (only slash commands or host markup) and
+    ``trivial`` (only acknowledgements, not answering a question). ``before``: what was said
+    right before it."""
     first = turn.users[0].time_ms if turn.users else None
-    if first is None:
+    if first is None and not include_undated:
         return "untimed"
-    texts = [said for said in turn.users if not is_command(said.text)]
+    heard = (before, *(said.text for said in turn.users))
+    texts = [(said, earlier) for said, earlier in zip(turn.users, heard, strict=False)
+             if not (commands and is_command(said.text))]
     if not texts:
         return "command"
-    kept = [said for said in texts if (said.text.strip() if question else not is_trivial(
-        said.text))]
+    kept = [(said, earlier) for said, earlier in texts if (
+        said.text.strip() if question or not commands else not is_trivial(said.text))]
     if not kept:
         return "trivial"
     wired = Wired([])
     last = first
-    for said in kept:
-        at = max(last, said.time_ms if said.time_ms is not None else last)
+    for said, earlier in kept:
+        at = said.time_ms if last is None else max(last, said.time_ms or last)
         message, redacted, truncated = wire_message("user", said, at=at, keep=keep,
-                                                    max_chars=max_chars)
+                                                    commands=commands, before=earlier)
         wired.redacted += int(redacted)
         if message is not None:
             wired.messages.append(message)
@@ -275,9 +302,9 @@ def wire_turn(turn: Turn, *, question: bool, keep: bool,
         return "secret_only"
     reply = turn.assistant if assistant else None
     if reply is not None:
-        at = max(last, reply.time_ms if reply.time_ms is not None else last)
+        at = reply.time_ms if last is None else max(last, reply.time_ms or last)
         message, redacted, truncated = wire_message("assistant", reply, at=at, keep=keep,
-                                                    max_chars=max_chars)
+                                                    commands=commands, before=heard[-1])
         wired.redacted += int(redacted)
         if message is not None:
             wired.messages.append(message)
@@ -285,17 +312,150 @@ def wire_turn(turn: Turn, *, question: bool, keep: bool,
     return wired
 
 
-def request_id(session_id: str, turns: Sequence[Turn]) -> str:
+def request_id(session_id: str, turns: Sequence[Turn], life: int = 0) -> str:
     """A batch's request id: the session, the turns' places and a hash of the host's turn
-    ids, so the same turns always give the same id."""
-    suffix = f":h{turns[0].ordinal}-{turns[-1].ordinal}:{sha16([turn.key for turn in turns])}"
+    ids, so the same turns always give the same id. After an erasure of the user (``life``:
+    how many there were) the hash counts them too: the store answers ``deleted`` for good to
+    the ids of an earlier life."""
+    hashed: list[object] = [*([life] if life else []), *(turn.key for turn in turns)]
+    suffix = f":h{turns[0].ordinal}-{turns[-1].ordinal}:{sha16(hashed)}"
     return f"{session_id[:MAX_ID_CHARS - len(suffix)]}{suffix}"
 
 
+def _planned_id(source: Source, session_id: str, turns: Sequence[Turn], life: int) -> str:
+    """The request id of an Add of a source: `request_id`, or, where the turns have ids made
+    from themselves, those (`Held.of` reads them)."""
+    if not source.named_turns:
+        return request_id(session_id, turns, life)
+    return f"{session_id}:h{life}:{'-'.join(turn.key for turn in turns)}"
+
+
+CHAT_PREFIXES: Final = (CHAT_FILE.session_prefix, chat_import.PEOPLE_PREFIX)
+
+
+def chat_add(session_id: str, request: str) -> bool:
+    """A file Add can be recognized without the import ledger."""
+    return (session_id.startswith(CHAT_PREFIXES) and imports_own(session_id, request)
+            and _NAMES.search(request) is not None)
+
+
+def imports_own(session_id: str, request: str) -> bool:
+    """Whether an Add of a session bears an import's request id (`_planned_id`)."""
+    return request.startswith(f"{session_id}:h")
+
+
+def planned_id(request: str) -> str:
+    """The request id an Add was planned under, from the id it was last sent under."""
+    return re.sub(rf"{_ROTATED}$", "", request)
+
+
 def turn_hash(host: str, session_id: str, key: str) -> str:
-    """A turn's entry in the ledger: never its words. A Claude Code turn is its record's
-    ``uuid`` alone, the same in every file that holds it (a resumed or forked session)."""
-    return sha16(["turn", host, "" if host == "claude-code" else session_id, key])
+    """A turn's entry in the ledger: never its words. A turn with an id of its own
+    (``own_ids``: `transcripts.Source`) is that id alone, the same in every file that holds it (a
+    resumed or forked session)."""
+    return sha16(["turn", host, "" if SOURCES[host].own_ids else session_id, key])
+
+
+type SaidKey = tuple[str, int, int]
+
+
+def _said_keys(source: Source, session_id: str, turn: Turn, messages: Sequence[
+        Mapping[str, object]]) -> set[SaidKey]:
+    """What an Add that holds a turn is known by."""
+    if source.named_turns:
+        return {(turn.key, 0, 0)}
+    return {said_key(source.key, session_id, turn.ordinal, cast(int, message["timestamp"]))
+            for message in messages}
+
+
+def said_key(host: str, session_id: str, place: int, at: int) -> SaidKey:
+    """One message as an Add keeps it, without its words: its session, its turn's place there
+    and when it was said. Times can be whole minutes, as Cursor's are, so only the place tells
+    two turns of a minute apart. A turn with an id of its own keeps its time, to the
+    millisecond, in every file that holds it (`turn_hash`), at any place."""
+    return ("", 0, at) if SOURCES[host].own_ids else (session_id, place, at)
+
+
+type HeldAdds = Mapping[tuple[str, str], tuple[
+    Set[int], bool, int, Mapping[int, tuple[str, str | None]]]]
+"""The Adds a store holds, by session and request id: when each one's messages were said,
+whether words of it are withheld, when the store received it, and the participants its
+messages name, by their places, each with his name there."""
+
+
+type HeldBy = Mapping[SaidKey, Set[str]]
+"""Messages, each with the planned ids of the Adds that name its place and time."""
+
+
+class Person(NamedTuple):
+    """Who said a message that the store holds: the participant, and his name there."""
+
+    participant: str
+    session_id: str
+    name: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class Held:
+    """The messages of a host the store holds for one user, by `said_key`.
+
+    ``withheld``: of the Adds with withheld words, which never go again; ``whole``: of the
+    others. ``unread``: the planned ids of the Adds an import sent whose result it did not
+    read or that failed. Such an Add may go again exactly as it was planned, as the store
+    answers its id with its result; its turns never go in another Add. ``live_since``: when the
+    store received the first Add the host's plugin sent for the user, None without one.
+    ``people``: who said a turn, by the turn's own id. ``ends``: the last time in each session,
+    0 in one without times, for a source whose request ids name the turns.
+    """
+
+    withheld: HeldBy = field(default_factory=dict[SaidKey, Set[str]])
+    whole: HeldBy = field(default_factory=dict[SaidKey, Set[str]])
+    unread: frozenset[str] = frozenset()
+    live_since: int | None = None
+    people: Mapping[str, Person] = field(default_factory=dict[str, Person])
+    ends: Mapping[str, int] = field(default_factory=dict[str, int])
+
+    @classmethod
+    def of(cls, host: str, adds: HeldAdds, unread: frozenset[str] = frozenset()) -> Held:
+        """From a store's Adds. Only an import's request id tells the places: those from its
+        first turn to its last, also one between them that it went without (`holds`); or the
+        turns' own ids."""
+        keys: dict[bool, dict[SaidKey, set[str]]] = {True: {}, False: {}}
+        people: dict[str, Person] = {}
+        ends: dict[str, int] = {}
+        for (session_id, request), (times, withheld, _, who) in adds.items():
+            if SOURCES[host].named_turns:
+                ends[session_id] = max(ends.get(session_id, 0), *times, 0)
+                named = _NAMES.search(request)
+                names = named[1].split("-") if named else []
+                for name in names:
+                    keys[withheld].setdefault((name, 0, 0), set()).add(planned_id(request))
+                # Each message of an Add with participants is a turn.
+                people |= {names[place]: Person(one, session_id, name)
+                           for place, (one, name) in who.items() if place < len(names)}
+                continue
+            places = range(1)
+            if not SOURCES[host].own_ids:
+                if (found := _PLACES.search(request)) is None:
+                    continue
+                first = int(found[1])
+                places = range(first, min(int(found[2]) + 1, first + TURNS_PER_ADD))
+            for place in places:
+                for at in times:
+                    keys[withheld].setdefault(said_key(host, session_id, place, at),
+                                              set()).add(planned_id(request))
+        live = (received for (session_id, request), (_, _, received, _) in adds.items()
+                if SOURCES[host].live and not imports_own(session_id, request))
+        return cls(keys[True], keys[False], unread, min(live, default=None), people, ends)
+
+
+def holds(adds: HeldBy, said: Set[SaidKey], without: str) -> bool:
+    """Whether one of ``adds`` holds a message of a turn (``said``). ``without``: the id of an
+    Add of the turns beside it, which names its place and yet does not hold it."""
+    return any(adds.get(key, frozenset[str]()) - {without} for key in said)
+
+
+HOLDS_NOTHING: Final = Held()
 
 
 # Plans ---------------------------------------------------------------------------------------
@@ -303,7 +463,7 @@ def turn_hash(host: str, session_id: str, key: str) -> str:
 class PlanRequest:
     """What a preview reads."""
 
-    host: Host
+    host: str
     user_id: str
     since_ms: int | None
     until_ms: int
@@ -311,6 +471,14 @@ class PlanRequest:
     projects: tuple[str, ...] = ()
     exclude_projects: tuple[str, ...] = ()
     exclude_sessions: frozenset[str] = frozenset()
+    include_undated: bool = False
+    sessions: frozenset[str] | None = None
+    """Only these, when it is not None."""
+
+    def leaves_out(self, session_id: str) -> bool:
+        """Whether a session is left out by its own id."""
+        return session_id in self.exclude_sessions or (
+            self.sessions is not None and session_id not in self.sessions)
 
 
 @dataclass(slots=True)
@@ -320,7 +488,7 @@ class PlannedAdd:
     session_id: str
     path: str
     turn_keys: list[str]
-    at_ms: int
+    at_ms: int | None
     request_id: str
     turns: int
     messages: int
@@ -356,24 +524,35 @@ def _matches(project: str | None, filters: Sequence[str]) -> bool:
                for entry in filters)
 
 
+def _session_id(session: Session) -> str:
+    prefix = chat_import.PEOPLE_PREFIX if session.turns and isinstance(
+        session.turns[0], chat_import.PersonTurn) else SOURCES[session.host].session_prefix
+    return prefix + session.session_id
+
+
 def session_adds(session: Session, request: PlanRequest, *, keep: bool, done: set[str],
                  live_since: int | None, now_ms: int, plan: Plan | None = None,
-                 only: frozenset[str] | None = None, capture: Capture = DEFAULT_CAPTURE,
+                 only: frozenset[str] | None = None, assistant: bool = True,
                  seen: set[str] | None = None, forgotten: bool = False,
-                 keys: list[list[str]] | None = None,
+                 keys: list[list[str]] | None = None, held: Held = HOLDS_NOTHING, life: int = 0,
                  ) -> list[tuple[list[Turn], list[dict[str, object]]]]:
     """The batches of one session to send, each with its messages, counting into ``plan``.
 
     ``only``: rebuild exactly these turns (a job sending a planned Add), ignoring the range,
     the ledger and the live cutoff, which the plan already applied. ``keys`` receives, for
-    each batch, the host's turn id of each message (``x-quotemem-turns``).
+    each batch, the host's turn id of each message (``x-quotemem-turns``). ``held``: what the
+    store holds; a turn with a message in it stays out. ``life``: as `request_id`'s.
     """
-    sid = f"{session.host}:{session.session_id}"
+    source = SOURCES[session.host]
+    sid = _session_id(session)
     cells: dict[int, list[tuple[Turn, Wired]]] = {}
-    question = False
+    known: set[str] = set()
+    question, said_last = False, ""
     for index, turn in enumerate(session.turns):
         asked, reply = question, turn.assistant
         question = reply is not None and ends_with_question(reply.text)
+        before = turn.before or said_last
+        said_last = next((said.text for said in (reply, *turn.users[-1:]) if said), "")
         if only is not None:
             if turn.key not in only:
                 continue
@@ -385,9 +564,9 @@ def session_adds(session: Session, request: PlanRequest, *, keep: bool, done: se
             reason: str | None = None
             if forgotten:
                 reason = "forgotten_conversation"
-            elif at is None:
+            elif at is None and not request.include_undated:
                 reason = "untimed"
-            elif live_since is not None and at >= live_since:
+            elif live_since is not None and at is not None and at >= live_since:
                 reason = "saved_live"
             elif turn_hash(session.host, sid, turn.key) in done:
                 reason = "already_imported"
@@ -400,13 +579,34 @@ def session_adds(session: Session, request: PlanRequest, *, keep: bool, done: se
                 if plan is not None:
                     plan.skip(reason)
                 continue
-        wired = wire_turn(turn, question=asked, keep=keep, max_chars=capture.max_chars,
-                          assistant=capture.assistant)
+        wired = wire_turn(turn, question=asked, keep=keep, assistant=assistant,
+                          commands=source.commands, before=before,
+                          include_undated=request.include_undated)
         if isinstance(wired, str):
             if plan is not None:
                 plan.skip(wired)
             continue
-        cells.setdefault(turn.ordinal // TURNS_PER_ADD, []).append((turn, wired))
+        said = _said_keys(source, sid, turn, wired.messages)
+        beside = [near for near in session.turns[max(0, index - 1):index + 2]
+                  if near is not turn]
+        without = _planned_id(source, sid, beside, life) if beside else ""
+        if holds(held.withheld, said, without):
+            if plan is not None:
+                plan.skip("already_imported")
+            continue
+        if holds(held.whole, said, without):
+            known.add(turn.key)
+        batch = turn.ordinal // TURNS_PER_ADD
+        if isinstance(turn, chat_import.PersonTurn):
+            batch = turn.batch
+            message = wired.messages[0]
+            if turn.speaker is None:
+                message["attributed"] = True  # the person's own words, but not to the assistant
+            else:
+                message.update(role="assistant", speaker=turn.speaker, source_participant={
+                    "schema_version": 1, "namespace": CHAT_FILE.key,
+                    "conversation_id": session.session_id, "participant_id": turn.participant})
+        cells.setdefault(batch, []).append((turn, wired))
     batches: list[tuple[list[Turn], list[dict[str, object]]]] = []
     for cell in (cells[key] for key in sorted(cells)):
         messages = [message for _, wired in cell for message in wired.messages]
@@ -415,31 +615,203 @@ def session_adds(session: Session, request: PlanRequest, *, keep: bool, done: se
         groups = [cell] if len(messages) <= MAX_MESSAGES and size <= MAX_CONTENT_BYTES \
             else [[entry] for entry in cell]
         for group in groups:
+            if known and _planned_id(source, sid, [turn for turn, _ in group], life
+                                     ) not in held.unread:
+                left = [entry for entry in group if entry[0].key not in known]
+                if plan is not None and len(left) < len(group):
+                    plan.skip("already_imported", len(group) - len(left))
+                group = left
+            if not group:
+                continue
             batches.append(([turn for turn, _ in group],
                             [message for _, wired in group for message in wired.messages]))
             if keys is not None:
                 keys.append([turn.key for turn, wired in group for _ in wired.messages])
-        if plan is not None:
-            for _, wired in cell:
-                plan.redacted += wired.redacted
-                plan.truncated += wired.truncated
+            if plan is not None:
+                for _, wired in group:
+                    plan.redacted += wired.redacted
+                    plan.truncated += wired.truncated
     return batches
 
 
-def build_plan(request: PlanRequest, *, environment: Mapping[str, str], keep: bool,
-               done: set[str], live_since: int | None, now_ms: int,
-               home: Path | None = None, capture: Capture = DEFAULT_CAPTURE,
-               live_from: Callable[[str], int | Literal["forgotten_conversation"] | None]
-               = lambda _session: None) -> Plan:
-    """Read a host's files for a preview; no content is kept beyond the counts.
+class _Known:
+    """What the store and the ledger know of the chats in files, by all that the files hold.
 
-    ``live_since``: when the host's plugin was first seen; ``live_from(session)``: when the
-    plugin's own Adds of one session begin in the store. A turn from the earlier on is the
-    plugin's.
+    One message alone does not tell who said it: two people say "Good night!" in one minute, and
+    one of them deletes his. So each message of a speaker that the store holds counts for the
+    participant who said it there, and `NAME_WORTH` more count for the one who has the speaker's
+    id and name, or else his name in a session that holds messages of the chat. Nobody is two
+    speakers of one chat.
+
+    Attributes:
+        met: The sessions of which the store or the ledger holds a message.
+        begins: The first time in each session.
+        people: The participant that a speaker of a session is, by the one that the file gives.
     """
-    plan = Plan(request)
-    seen: set[str] = set()
-    root = host_root(request.host, environment, home)
+
+    NAME_WORTH: Final = 2
+
+    def __init__(self, held: Held, done: Set[str], sessions: Iterable[Session]) -> None:
+        self.met: set[str] = set()
+        self.begins: dict[str, int] = {}
+        self.people: dict[tuple[str, str], str] = {}
+        # A participant without a name is named after his first message.
+        named = {one.participant for one in held.people.values()} - held.people.keys()
+        names: dict[tuple[str, str | None], set[str]] = defaultdict(set)
+        for one in held.people.values():
+            names[one.session_id, one.name].add(one.participant)
+        votes: dict[tuple[str, str], Counter[str]] = {}
+        shown: dict[tuple[str, str], str] = {}
+        where: dict[str, set[str]] = defaultdict(set)
+        for session in sessions:
+            sid = _session_id(session)
+            for turn in session.turns:
+                if (at := turn.users[0].time_ms) is not None:
+                    self.begins[sid] = min(self.begins.get(sid, at), at)
+                if (key := (turn.key, 0, 0)) in held.whole or key in held.withheld \
+                        or turn_hash(session.host, sid, turn.key) in done:
+                    self.met.add(sid)
+                if isinstance(turn, chat_import.PersonTurn) and turn.speaker is not None:
+                    shown[who := (sid, turn.participant)] = turn.speaker
+                    said = votes.setdefault(who, Counter())
+                    if one := held.people.get(turn.key):
+                        said[one.participant] += 1
+                        where[sid].add(one.session_id)
+        alike = {(sid, own): {own} if own in named else {
+            one for held_in in where[sid] for one in names[held_in, name]}
+            for (sid, own), name in shown.items()}
+        for who, those in alike.items():
+            votes[who].update(dict.fromkeys(those, self.NAME_WORTH))
+        taken: set[tuple[str, str]] = set()
+        for _, _, who, one in sorted(((-count, one not in alike[who], who, one) for who, said in
+                                      votes.items() for one, count in said.items())):
+            if who not in self.people and (who[0], one) not in taken:
+                self.people[who] = one
+                taken.add((who[0], one))
+        for sid, own in votes.keys() - self.people.keys():
+            self.people[sid, own] = own if (sid, own) not in taken else sha16(["another", own])
+
+
+type LiveFrom = Callable[[str], int | Literal["forgotten_conversation"] | None]
+"""When the plugin's own Adds of a session begin in the store."""
+
+
+class _Planner:
+    """Plans the Adds of one session after another. No content is kept beyond the counts.
+
+    Args:
+        request: What is asked for.
+        keep: The privacy setting (`ServicePort.verbatim`).
+        done: The turns in the ledger.
+        now_ms: The present.
+        assistant: As `wire_turn`'s.
+        live_from: A turn from this time of its session on, or from ``held.live_since`` on, is
+            the plugin's.
+        held: As `session_adds`'s, and ``life`` as `request_id`'s.
+        write: Keeps the messages of an Add and the turn id of each; the place it returns
+            stands for the file they are read from again.
+        sessions: All that the files hold, for a source whose turns name themselves.
+    """
+
+    def __init__(self, request: PlanRequest, *, keep: bool, done: set[str], now_ms: int,
+                 assistant: bool = True, live_from: LiveFrom = lambda _session: None,
+                 held: Held = HOLDS_NOTHING, life: int = 0,
+                 write: Callable[[Mapping[str, object]], str] | None = None,
+                 sessions: Iterable[Session] = ()) -> None:
+        self.plan = Plan(request)
+        self.source = SOURCES[request.host]
+        self.keep = keep
+        self.done = done
+        self.now_ms = now_ms
+        self.assistant = assistant
+        self.live_from = live_from
+        self.held = held
+        self.life = life
+        self.write = write
+        self.seen: set[str] = set()
+        self.listed: dict[str, dict[str, object]] = {}
+        self.known = _Known(held, done, sessions if held.ends else ())
+
+    def strangers(self, *, new_form: bool) -> int:
+        """The sessions with something to import under whose names the store holds others,
+        without one message of theirs in the files. Two programs may number their chats alike,
+        or one chat's messages have other ids or times than before. In files of a form that was
+        read before they count as none when all of them begin after all of those in the store:
+        such a file may hold what was said since the last one."""
+        there = {add.session_id for add in self.plan.adds
+                 if add.session_id in self.held.ends} - self.known.met
+        since = min((self.known.begins.get(sid, math.inf) for sid in there), default=0)
+        later = since >= max((self.held.ends[sid] for sid in there), default=0)
+        return 0 if later and not new_form else len(there)
+
+    def add(self, session: Session) -> None:
+        """Plan one session, or a further piece of the one before."""
+        plan, request = self.plan, self.plan.request
+        left_out = request.leaves_out(session.session_id)
+        excluded = left_out or _matches(session.project, request.exclude_projects) or (
+            bool(request.projects) and not _matches(session.project, request.projects))
+        sid = _session_id(session)
+        for turn in session.turns:
+            if isinstance(turn, chat_import.PersonTurn):
+                turn.participant = self.known.people.get((sid, turn.participant), turn.participant)
+        start = None if excluded else self.live_from(sid)
+        cutoffs = [at for at in (self.held.live_since, start) if isinstance(at, int)]
+        keys: list[list[str]] = []
+        batches = session_adds(session, request, keep=self.keep, done=self.done,
+                               live_since=min(cutoffs) if cutoffs else None, now_ms=self.now_ms,
+                               plan=None if excluded else plan, assistant=self.assistant,
+                               seen=self.seen, forgotten=start == "forgotten_conversation",
+                               keys=keys, held=self.held, life=self.life)
+        if not batches:
+            return
+        turns = sum(len(turns) for turns, _ in batches)
+        dates = [at for _, batch in batches for message in batch
+                 if isinstance(at := message.get("timestamp"), int)]
+        row = self.listed.get(sid)
+        if row is not None:
+            dates.extend(at for at in (row["first_ms"], row["last_ms"]) if isinstance(at, int))
+            row.update(first_ms=min(dates, default=None), last_ms=max(dates, default=None),
+                       turns=cast(int, row["turns"]) + turns)
+        elif left_out or not excluded:
+            # One that is left out by its own id stays in the list, where it was chosen.
+            self.listed[sid] = {"session_id": session.session_id, "title": session.title,
+                                "project": session.project, "first_ms": min(dates, default=None),
+                                "last_ms": max(dates, default=None),
+                                "turns": turns, "chosen": not excluded}
+        if excluded:
+            plan.skip("excluded", turns)
+            return
+        self.seen.update(turn_hash(session.host, sid, turn.key) for turns_of, _ in batches
+                         for turn in turns_of)
+        for (turns_of, messages), said in zip(batches, keys, strict=True):
+            chars = sum(len(str(message["content"])) for message in messages)
+            plan.messages += len(messages)
+            plan.chars += chars
+            plan.adds.append(PlannedAdd(
+                sid, str(session.path) if self.write is None else self.write(
+                    {"messages": messages, "turns": said}), [turn.key for turn in turns_of],
+                cast(int | None, messages[0].get("timestamp")),
+                _planned_id(self.source, sid, turns_of, self.life),
+                len(turns_of), len(messages), chars))
+        plan.turns += turns
+        plan.sessions += row is None
+        if self.source.folder is not None:
+            counts = plan.projects.setdefault(session.project or "", [0, 0])
+            counts[0] += row is None
+            counts[1] += turns
+
+    def finish(self) -> Plan:
+        plan = self.plan
+        # A file's order breaks ties, including all messages assigned the same day.
+        plan.adds.sort(key=lambda add: (add.at_ms is None, add.at_ms or 0))
+        plan.listed = sorted(self.listed.values(), key=lambda row: cast(int, row["last_ms"] or 0),
+                             reverse=True)
+        return plan
+
+
+def _tool_sessions(plan: Plan, root: Path, now_ms: int) -> Iterator[Session]:
+    """A tool's sessions that a request may mean, from its own files."""
+    request = plan.request
     plan.found = root.is_dir()
     for path, modified in session_files(request.host, root):
         if request.since_ms is not None and modified < request.since_ms:
@@ -449,48 +821,8 @@ def build_plan(request: PlanRequest, *, environment: Mapping[str, str], keep: bo
         except Unreadable as error:
             plan.unreadable[error.reason] = plan.unreadable.get(error.reason, 0) + 1
             continue
-        if session is None:
-            continue
-        excluded = session.session_id in request.exclude_sessions or _matches(
-            session.project, request.exclude_projects) or (
-            bool(request.projects) and not _matches(session.project, request.projects))
-        sid = f"{session.host}:{session.session_id}"
-        start = None if excluded else live_from(sid)
-        cutoffs = [at for at in (live_since, start) if isinstance(at, int)]
-        batches = session_adds(session, request, keep=keep, done=done,
-                               live_since=min(cutoffs) if cutoffs else None, now_ms=now_ms,
-                               plan=None if excluded else plan, capture=capture, seen=seen,
-                               forgotten=start == "forgotten_conversation")
-        turns = sum(len(turns) for turns, _ in batches)
-        if excluded:
-            if turns:
-                plan.skip("excluded", turns)
-            continue
-        if not batches:
-            continue
-        seen.update(turn_hash(session.host, sid, turn.key) for turns_of, _ in batches
-                    for turn in turns_of)
-        plan.sessions += 1
-        plan.turns += turns
-        first = min(int(cast(int, batch[1][0]["timestamp"])) for batch in batches)
-        last = max(int(cast(int, batch[1][-1]["timestamp"])) for batch in batches)
-        for turns_of, messages in batches:
-            chars = sum(len(str(message["content"])) for message in messages)
-            plan.messages += len(messages)
-            plan.chars += chars
-            plan.adds.append(PlannedAdd(
-                sid, str(path), [turn.key for turn in turns_of],
-                int(cast(int, messages[0]["timestamp"])), request_id(sid, turns_of),
-                len(turns_of), len(messages), chars))
-        project = session.project or ""
-        counts = plan.projects.setdefault(project, [0, 0])
-        counts[0] += 1
-        counts[1] += turns
-        plan.listed.append({"session_id": session.session_id, "project": session.project,
-                            "first_ms": first, "last_ms": last, "turns": turns})
-    plan.adds.sort(key=lambda add: (add.at_ms, add.request_id))
-    plan.listed.sort(key=lambda row: cast(int, row["last_ms"]), reverse=True)
-    return plan
+        if session is not None:
+            yield session
 
 
 @dataclass(frozen=True, slots=True)
@@ -504,30 +836,66 @@ class Prices:
     chat_host: str | None = None
 
 
-def estimate(adds: int, chars: int, prices: Prices) -> dict[str, object]:
+@dataclass(slots=True)
+class Measured:
+    """What Adds of imports took that were answered at the first try, by one chat model."""
+
+    model: str | None
+    adds: int = 0
+    seconds: float = 0.0
+    chat_calls: int = 0
+    embedding_calls: int = 0
+    chat_input: int = 0
+    chat_output: int = 0
+    embedding_tokens: int = 0
+
+    def count(self, more: Mapping[str, object]) -> None:
+        for name in ("adds", "seconds", "chat_calls", "embedding_calls", "chat_input",
+                     "chat_output", "embedding_tokens"):
+            number = more.get(name)
+            setattr(self, name, getattr(self, name) + (
+                number if isinstance(number, int | float) else 0))
+
+
+def estimate(adds: int, chars: int, prices: Prices, measured: Measured | None = None,
+             *, turns_per_add: int = TURNS_PER_ADD) -> dict[str, object]:
     """The model calls, tokens, cost and time an import of ``adds`` Adds holding ``chars``
-    characters may take: an estimate, with its basis."""
+    characters may take: an estimate, with its basis. From `MEASURED_ADDS` on, the averages of
+    the Adds this service sent (``measured``) are the basis."""
     content = chars // CHARS_PER_TOKEN
-    chat_calls = adds * CHAT_CALLS_PER_ADD
-    input_tokens = chat_calls * CALL_PROMPT_TOKENS + CHAT_CALLS_PER_ADD * content
-    output_tokens = chat_calls * CALL_OUTPUT_TOKENS
-    embed_tokens = EMBED_CALLS_PER_ADD * content
+    known = measured is not None and measured.adds >= MEASURED_ADDS
+    if measured is not None and known:
+        each = adds / measured.adds
+        chat_calls, embedding_calls = (round(each * number) for number in (
+            measured.chat_calls, measured.embedding_calls))
+        input_tokens, output_tokens, embed_tokens = (round(each * number) for number in (
+            measured.chat_input, measured.chat_output, measured.embedding_tokens))
+        calls_per_add = round(measured.chat_calls / measured.adds, 1)
+        seconds_per_add = round(measured.seconds / measured.adds, 1)
+    else:
+        chat_calls, embedding_calls = adds * CHAT_CALLS_PER_ADD, adds * EMBED_CALLS_PER_ADD
+        input_tokens = chat_calls * CALL_PROMPT_TOKENS + CHAT_CALLS_PER_ADD * content
+        output_tokens = chat_calls * CALL_OUTPUT_TOKENS
+        embed_tokens = EMBED_CALLS_PER_ADD * content
+        calls_per_add, seconds_per_add = CHAT_CALLS_PER_ADD, SECONDS_PER_ADD
     priced = prices.chat_input > 0 or prices.chat_output > 0
     cost = (input_tokens * prices.chat_input + output_tokens * prices.chat_output
             + embed_tokens * prices.embedding) / 1_000_000 if priced else None
     return {
-        "estimate": True, "chat_calls": chat_calls, "embedding_calls": adds * EMBED_CALLS_PER_ADD,
+        "estimate": True, "chat_calls": chat_calls, "embedding_calls": embedding_calls,
         "input_tokens": input_tokens, "output_tokens": output_tokens,
         "embedding_tokens": embed_tokens,
         "cost_usd": None if cost is None else round(cost, 4),
-        "seconds": adds * (SECONDS_PER_ADD + PACE_MS // 1000),
+        "seconds": round(adds * seconds_per_add),
+        "untested": adds > TESTED_ADDS,
         "basis": {
-            "chat_calls_per_add": CHAT_CALLS_PER_ADD, "turns_per_add": TURNS_PER_ADD,
+            "chat_calls_per_add": calls_per_add, "turns_per_add": turns_per_add,
             "chat_model": prices.chat_model, "chat_host": prices.chat_host,
             "prices_per_mtok": {"chat_input": prices.chat_input,
                                 "chat_output": prices.chat_output,
                                 "embedding": prices.embedding} if priced else None,
-            "seconds_per_add": SECONDS_PER_ADD,
+            "seconds_per_add": seconds_per_add,
+            "measured_adds": measured.adds if measured is not None and known else None,
         },
     }
 
@@ -621,19 +989,21 @@ class ImportStore:
                 tables = {row[0] for row in db.execute(
                     "SELECT name FROM sqlite_master WHERE type='table'")}
                 if not tables:
-                    db.execute("BEGIN IMMEDIATE")
-                    for statement in _SCHEMA:
-                        db.execute(statement)
-                    db.execute("INSERT INTO meta VALUES ('format', ?)", (str(FORMAT_VERSION),))
-                    db.execute("COMMIT")
+                    with transaction(db):
+                        for statement in _SCHEMA:
+                            db.execute(statement)
+                        db.execute("INSERT INTO meta VALUES ('format', ?)",
+                                   (str(FORMAT_VERSION),))
                 row = db.execute("SELECT value FROM meta WHERE key='format'").fetchone()
                 if row is None or row[0] != str(FORMAT_VERSION):
                     raise sqlite3.DatabaseError("format")
+                with suppress(sqlite3.OperationalError):  # it only makes a read faster
+                    db.execute(_INDEX)
                 return db
-            except sqlite3.DatabaseError:
+            except sqlite3.DatabaseError as error:
                 if db is not None:
                     db.close()
-                if attempt:
+                if attempt or storage_fault(error) is not None:
                     raise
                 # A file that is not this format is started again.
                 for stale in (self.path, Path(f"{self.path}-journal")):
@@ -646,39 +1016,70 @@ class ImportStore:
 
     def transact[T](self, work: Callable[[sqlite3.Connection], T]) -> T:
         """Run ``work`` in one transaction."""
-        with self._lock:
-            self._db.execute("BEGIN IMMEDIATE")
-            try:
-                result = work(self._db)
-            except BaseException:
-                self._db.execute("ROLLBACK")
-                raise
-            self._db.execute("COMMIT")
-            return result
+        with self._lock, transaction(self._db):
+            return work(self._db)
 
     def read[T](self, work: Callable[[sqlite3.Connection], T]) -> T:
         with self._lock:
             return work(self._db)
 
 
-def _totals(adds: int, turns: int, forgotten: int) -> dict[str, object]:
+def _totals(plan: Plan) -> dict[str, object]:
+    forgotten = plan.skipped.get("forgotten_conversation", 0)
     skipped = {"forgotten_conversation": forgotten} if forgotten else {}
-    return {"adds": adds, "turns": turns, "adds_done": 0, "turns_stored": 0, "memories": 0,
-            "held": 0, "skipped": skipped, "failed_adds": 0, "calls": {"chat": 0, "embedding": 0},
+    return {"adds": len(plan.adds), "turns": plan.turns, "chars": plan.chars, "adds_done": 0,
+            "turns_stored": 0, "memories": 0, "held": 0, "skipped": skipped, "failed_adds": 0,
+            "calls": {"chat": 0, "embedding": 0},
             "tokens": {"chat_input": 0, "chat_output": 0, "embedding": 0}}
+
+
+def _readings_key(user: str) -> str:
+    return f"readings:{sha16([user])}"
+
+
+def _life_key(user: str) -> str:
+    return f"life:{sha16([user])}"
+
+
+def _noted_life(db: sqlite3.Connection, user: str) -> int:
+    """The life of a user the notes are of (`ServicePort.erasures`)."""
+    row = db.execute("SELECT value FROM meta WHERE key=?", (_life_key(user),)).fetchone()
+    return 0 if row is None else int(row[0])
+
+
+def _drop_user(db: sqlite3.Connection, user: str) -> None:
+    """Drop a user's jobs, their Adds, the turn ledger, the last imports and the readings of
+    their chat files."""
+    db.execute("DELETE FROM import_item WHERE job_id IN "
+               "(SELECT job_id FROM import_job WHERE user_id=?)", (user,))
+    for table in ("import_job", "import_turn", "import_mark"):
+        db.execute(f"DELETE FROM {table} WHERE user_id=?", (user,))
+    db.execute("DELETE FROM meta WHERE key=?", (_readings_key(user),))
 
 
 # The service the job runs in ---------------------------------------------------------------
 class ServicePort(Protocol):
-    """What the job needs from the running service."""
+    """What the job needs from the running service. `erasures`, `live_session_start`,
+    `held_adds` and `holds_add` read its store and raise ``service_unhealthy`` while it is not
+    open."""
+
+    def user_of(self, name: str | None) -> str:
+        """The user a request's name means, None for one that names nobody."""
+        ...
+
+    def erasures(self, user_id: str) -> int:
+        """How often the user was erased, which numbers their present life. Raises
+        `ImportRefused` ``user_deleting`` while the user is being erased: the store then still
+        holds part of the life that ends."""
+        ...
 
     def serving(self) -> bool:
         """Whether the store is open and Adds are served."""
         ...
 
     def live_adds(self) -> int:
-        """Adds being answered or completing in the background (the import's own Add is
-        never in flight when this is read)."""
+        """Adds being answered or completing in the background, the import's own among them
+        until the service has completed it (`HistoryImports._ended`)."""
         ...
 
     def usage(self) -> dict[str, int]:
@@ -690,11 +1091,8 @@ class ServicePort(Protocol):
         """The spend guard's snapshot; None when uncapped."""
         ...
 
-    def keep_secrets(self) -> bool:
-        ...
-
-    def live_since(self, host: str) -> int | None:
-        """When the service first saw the host's live plugin; None if never."""
+    def verbatim(self) -> bool:
+        """Whether what is sent now is stored as written (``privacy.Rules.verbatim``)."""
         ...
 
     def session_labels(self, user_id: str) -> Callable[[str], str | None]:
@@ -704,7 +1102,16 @@ class ServicePort(Protocol):
     def live_session_start(self, user_id: str, session_id: str,
                            ) -> int | Literal["forgotten_conversation"] | None:
         """When the store's first Add of a session other than an import's was said; None
-        when it holds none (or cannot tell)."""
+        when it holds none."""
+        ...
+
+    def held_adds(self, user_id: str, host: str) -> HeldAdds:
+        """The Adds of a host's sessions the store holds."""
+        ...
+
+    def holds_add(self, user_id: str, session_id: str, request_id: str) -> bool:
+        """Whether the store holds an Add under these ids, also one it has yet to read,
+        whatever its words."""
         ...
 
     def prices(self) -> Prices:
@@ -725,78 +1132,194 @@ class HistoryImports:
     Args:
         data_dir: The service's data directory.
         port: The running service.
-        environment: Where the host folders' variables are read (`host_root`).
+        environment: Where the tools' own variables are read (`transcripts.Folder.root`).
+        store_key: The store's 32-byte key, which seals what a chat file leaves here.
         release: The service release, named in the import's client header.
         clock_ms: The wall clock.
         home: The home folder the hosts' files are under (tests).
     """
 
     def __init__(self, data_dir: Path, port: ServicePort, *, environment: Mapping[str, str],
-                 release: str = "", clock_ms: Callable[[], int] | None = None,
-                 home: Path | None = None) -> None:
+                 store_key: Callable[[], bytes], release: str = "",
+                 clock_ms: Callable[[], int] | None = None, home: Path | None = None) -> None:
         self.port = port
         self.environment = dict(environment)
         self.release = release
         self.home = home
-        self.clock_ms = clock_ms or (lambda: time.time_ns() // 1_000_000)
+        self.clock_ms = clock_ms or clock_now
         self.store = ImportStore(data_dir.expanduser() / IMPORTS_FILE)
+        self.chats = ChatFolder(data_dir.expanduser() / CHATS_DIR, store_key, self.clock_ms)
         self.wake = asyncio.Event()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._sessions: dict[str, tuple[int, Session]] = {}
         self._turns: dict[str, list[str]] = {}
         """The host turn id of each message of an Add about to be sent (`body_of`)."""
         self._last_live_ms = 0
-        self._last_sent_ms = 0
         self.log: Callable[[dict[str, object]], None] = lambda _line: None
+        self.store.transact(self._end_unmeant)
+        self.store.transact(lambda db: db.execute(
+            "UPDATE import_job SET state='expired', updated_ms=? WHERE host=? "
+            "AND state='previewed'", (self.clock_ms(), CHAT_FILE.key)))
+        self.sweep()
+
+    # Users -----------------------------------------------------------------------------------
+    def drop_user(self, user: str) -> None:
+        """End a user's imports and forget what they brought: part of the user's deletion."""
+        self.store.transact(lambda db: _drop_user(db, user))
+        self.chats.drop_user(user)
+        self.sweep()
+
+    def _life(self, user: str) -> int:
+        """The user's present life. What imports of an earlier one noted here goes first, if
+        their deletion did not reach it."""
+        life = self.port.erasures(user)
+
+        def settle(db: sqlite3.Connection) -> None:
+            if _noted_life(db, user) != life:
+                _drop_user(db, user)
+                db.execute("INSERT OR REPLACE INTO meta VALUES (?,?)",
+                           (_life_key(user), str(life)))
+
+        self.store.transact(settle)
+        return life
+
+    def _end_unmeant(self, db: sqlite3.Connection) -> None:
+        """End what a service before this one left under way for a user this one does not mean:
+        it would store the turns under another user than the person confirmed."""
+        now = self.clock_ms()
+        for (user,) in db.execute("SELECT DISTINCT user_id FROM import_job").fetchall():
+            if self.port.user_of(user) == user:
+                continue
+            db.execute("UPDATE import_job SET state='expired', updated_ms=? "
+                       "WHERE user_id=? AND state='previewed'", (now, user))
+            db.execute("UPDATE import_job SET state='failed', error='user_changed', "
+                       "finished_ms=?, updated_ms=? WHERE user_id=? "
+                       "AND state IN ('running','paused')", (now, now, user))
+            # An Add whose answer was never read is not asked for again, nor a cancelled job's.
+            db.execute("UPDATE import_item SET state='failed' WHERE state='sent' AND job_id IN "
+                       "(SELECT job_id FROM import_job WHERE user_id=?)", (user,))
 
     # Previews --------------------------------------------------------------------------------
-    def plan_request(self, request: Mapping[str, object], default_user: str) -> PlanRequest:
-        host = request.get("host")
-        if host not in HOSTS:
-            raise QuoteMemError("invalid_request", f"host is one of {', '.join(HOSTS)}")
-        user = request.get("user_id", default_user)
-        if not isinstance(user, str) or not 0 < len(user) <= 128:
-            raise QuoteMemError("invalid_request", "user_id is 1 to 128 characters")
+    def plan_request(self, request: Mapping[str, object], source: Source, user: str,
+                     newest_ms: int | None = None) -> PlanRequest:
+        """What a request asks for. ``newest_ms``: the latest message of a chat file, from
+        which a range of days counts back; such a file can be years old."""
+        host, now = source.key, self.clock_ms()
         mark = self.store.read(lambda db: db.execute(
             "SELECT until_ms FROM import_mark WHERE host=? AND user_id=?",
             (host, user)).fetchone())
-        since, until, label = resolve_range(request, now_ms=self.clock_ms(),
-                                            mark=None if mark is None else int(mark[0]))
+        if source.folder is None and request.get("range") == "new":
+            raise QuoteMemError("invalid_request", "A chat file has no range new: messages that "
+                                                   "were imported before are left out in any")
+        since, until, label = resolve_range(
+            request, now_ms=now if newest_ms is None or request.get("since") is not None
+            else min(now, newest_ms + 1), mark=None if mark is None else int(mark[0]))
         return PlanRequest(
             host, user, since, until, label,
             projects=_strings(request.get("projects"), "projects"),
             exclude_projects=_strings(request.get("exclude_projects"), "exclude_projects"),
             exclude_sessions=frozenset(_strings(request.get("exclude_sessions"),
-                                                "exclude_sessions")))
+                                                "exclude_sessions")),
+            include_undated=source.folder is None and label == "all"
+            and request.get("until") is None,
+            sessions=None if request.get("sessions") is None else frozenset(
+                _strings(request.get("sessions"), "sessions")))
 
-    def preview(self, request: Mapping[str, object], *, default_user: str) -> dict[str, object]:
-        """Scan the host's files and keep the plan as a job awaiting confirmation."""
-        plan_request = self.plan_request(request, default_user)
+    def preview(self, request: Mapping[str, object]) -> dict[str, object]:
+        """Read a tool's files, or the chat files that were handed over, and keep the plan as a
+        job awaiting confirmation."""
+        source = source_of(request.get("host"))
+        if source.folder is None:
+            return self._preview_chats(request, source)
+        user = self.port.user_of(_named_user(request))
+        life = self._life(user)
+        planner = self._planner(request, self.plan_request(request, source, user), life)
+        for session in _tool_sessions(planner.plan, source.folder.root(
+                self.environment, self.home), planner.now_ms):
+            planner.add(session)
+        return self._offer(f"imp-{secrets.token_hex(8)}", planner, {})
+
+    def _preview_chats(self, request: Mapping[str, object], source: Source,
+                       ) -> dict[str, object]:
+        """The preview of chat files. While a question is open that decides what is imported,
+        it says what was understood and has no ``preview_id``; so does a refusal that comes after
+        the files were understood."""
+        answers = chat_import.Answers.of(request)
+        with _understood() as found, chat_import.refused(), self.chats.reading(
+                request.get("upload_id")) as (upload, files), ChatParts(files) as parts:
+            user = self.port.user_of(_named_user(request) or DATASET + chat_import.dataset_for(
+                parts, answers.encoding, files[0].name))
+            life, before = self._life(user), [*map(reading_of, self._readings(user))]
+            look = chat_import.look(parts, answers, before, now_ms=self.clock_ms())
+            found |= {"user_id": user, "software": look.software, "chat": look.document()}
+            look.check_destination(dataset=bool(dataset_name(user)))
+            if look.open:
+                return {"preview_id": None, "host": source.key, **found}
+            newest = look.found.until_ms
+            if look.found.undated:
+                if look.day_ms is not None:
+                    newest = max(newest or 0, look.day_ms)
+                elif request.get("range") is None:
+                    request = {**request, "range": "all"}
+            plan_request = self.plan_request(request, source, user, newest)
+            job_id = f"imp-{secrets.token_hex(8)}"
+            with self.chats.adds(job_id) as adds:
+                planner = self._planner(request, plan_request, life, adds.write, replace(
+                    look, skipped=chat_import.Skipped()).sessions(None, sys.maxsize))
+                planner.plan.found = True
+                for session in look.sessions(
+                        plan_request.since_ms, plan_request.until_ms,
+                        include_undated=plan_request.include_undated):
+                    planner.add(session)
+                found["outside_chats"] = look.skipped.outside_chats
+                found["strangers"] = planner.strangers(new_form=look.new_form(before))
+                found["undated_only"] = look.found.since_ms is None
+                for reason in ("out_of_range", "duplicate"):
+                    if count := getattr(look.skipped, reason):
+                        planner.plan.skip(reason, count)
+                found["messages_skipped"] = {
+                    name: count for name in ("left_out", "before_me", "ai")
+                    if (count := getattr(look.skipped, name))}
+                document = self._offer(job_id, planner, found, replaces=upload.preview)
+            upload.user, upload.preview, upload.agreed = user, job_id, look.found.reading
+            return document
+
+    def _planner(self, request: Mapping[str, object], plan_request: PlanRequest, life: int,
+                 write: Callable[[Mapping[str, object]], str] | None = None,
+                 sessions: Iterable[Session] = ()) -> _Planner:
         host, user = plan_request.host, plan_request.user_id
-        busy = self.store.read(lambda db: db.execute(
-            "SELECT 1 FROM import_job WHERE host=? AND state IN ('running','paused') LIMIT 1",
-            (host,)).fetchone())
-        if busy is not None:
-            raise ImportRefused("import_busy", "An import of this source is under way")
-        keep = self.port.keep_secrets()
-        capture = Capture.of(request, self.environment)
+        self.store.read(lambda db: _refuse_second(db, host, user))
         done = set(self.store.read(lambda db: [row[0] for row in db.execute(
             "SELECT turn FROM import_turn WHERE host=? AND user_id=?", (host, user))]))
+        unread = frozenset(self.store.read(lambda db: [planned_id(row[0]) for row in db.execute(
+            "SELECT request_id FROM import_item JOIN import_job USING (job_id) "
+            "WHERE host=? AND user_id=? AND import_item.state IN ('sent','failed')",
+            (host, user))]))
         now = self.clock_ms()
-        live_since = self.port.live_since(host)
-        plan = build_plan(plan_request, environment=self.environment, keep=keep, done=done,
-                          live_since=live_since, now_ms=now, home=self.home, capture=capture,
-                          live_from=lambda session: self.port.live_session_start(user, session))
+        return _Planner(plan_request, keep=self.port.verbatim(), done=done, now_ms=now,
+                        assistant=_saves_replies(request),
+                        live_from=lambda session: _live_start(self.port, user, session),
+                        held=Held.of(host, self.port.held_adds(user, host), unread), life=life,
+                        write=write, sessions=sessions)
+
+    def _offer(self, job_id: str, planner: _Planner, found: Mapping[str, object],
+               replaces: str | None = None) -> dict[str, object]:
+        """Note a plan as a job and answer its preview. ``found``: what else the preview
+        says."""
+        plan, request, now = planner.finish(), planner.plan.request, planner.now_ms
+        host, user = request.host, request.user_id
         labels = self.port.session_labels(user)
-        listed = plan.listed[:MAX_SESSIONS_LISTED]
+        listed = plan.listed[:MAX_SESSIONS_LISTED if planner.source.folder else MAX_FILTERS]
         for row in listed:
             row["session_id"] = labels(str(row["session_id"]))
-        job_id = f"imp-{secrets.token_hex(8)}"
+            row["title"] = row["title"] and labels(chat_import.masked(row["title"]))
+        prices = self.port.prices()
         document: dict[str, object] = {
-            "preview_id": job_id, "host": host, "user_id": user, "found": plan.found,
-            "range": {"label": plan_request.label, "since_ms": plan_request.since_ms,
-                      "until_ms": plan_request.until_ms},
-            "live_since_ms": live_since, "redaction": not keep, "capture": capture.document(),
+            "preview_id": job_id, "host": host, "user_id": user, "found": plan.found, **found,
+            "range": {"label": request.label, "since_ms": request.since_ms,
+                      "until_ms": request.until_ms},
+            "live_since_ms": planner.held.live_since, "redaction": not planner.keep,
+            "saves_replies": planner.assistant,
             "sessions": plan.sessions, "turns": plan.turns, "adds": len(plan.adds),
             "messages": plan.messages, "redacted_messages": plan.redacted,
             "truncated_messages": plan.truncated, "skipped": dict(sorted(plan.skipped.items())),
@@ -804,67 +1327,127 @@ class HistoryImports:
             "projects": [{"project": project or None, "sessions": counts[0], "turns": counts[1]}
                          for project, counts in sorted(plan.projects.items())],
             "session_list": listed,
-            "sessions_listed": min(len(plan.listed), MAX_SESSIONS_LISTED),
-            "estimate": estimate(len(plan.adds), plan.chars, self.port.prices()),
+            "sessions_listed": len(listed),
+            "estimate": estimate(len(plan.adds), plan.chars, prices,
+                                 self.store.read(lambda db: _measured(db, prices.chat_model)),
+                                 turns_per_add=chat_import.PEOPLE_PER_ADD if any(
+                                     add.session_id.startswith(chat_import.PEOPLE_PREFIX)
+                                     for add in plan.adds) else TURNS_PER_ADD),
             "expires_at_ms": now + PREVIEW_TTL_MS,
         }
 
+        self._life(user)  # Notes an erasure since the scan began; refused while one runs.
+
         def keep_plan(db: sqlite3.Connection) -> None:
-            # A newer preview of the host replaces an unconfirmed one.
+            if _noted_life(db, user) != planner.life:
+                # The plan leaves out turns that the erasure took from the store since.
+                raise ImportRefused("import_expired", "This user's memory was erased while the "
+                                                      "preview was made; preview again")
+            # A newer preview of the same conversations replaces an unconfirmed one.
             stale = [row[0] for row in db.execute(
-                "SELECT job_id FROM import_job WHERE host=? AND state='previewed'", (host,))]
+                "SELECT job_id FROM import_job WHERE state='previewed' "
+                "AND (host=? AND user_id=? OR job_id=?)", (host, user, replaces))]
             for old in stale:
                 db.execute("DELETE FROM import_item WHERE job_id=?", (old,))
                 db.execute("DELETE FROM import_job WHERE job_id=?", (old,))
-            totals = _totals(len(plan.adds), plan.turns,
-                             plan.skipped.get("forgotten_conversation", 0))
             summary = {name: value for name, value in document.items()
-                       if name not in ("session_list", "projects")}
+                       if name not in ("session_list", "projects", "chat")}
             db.execute(
                 "INSERT INTO import_job VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (job_id, host, user, "previewed", plan_request.since_ms,
-                 plan_request.until_ms, int(keep), now, None, None, now,
-                 json.dumps(summary, sort_keys=True), json.dumps(totals), None, None))
+                (job_id, host, user, "previewed", request.since_ms, request.until_ms,
+                 int(planner.keep), now, None, None, now, json.dumps(summary, sort_keys=True),
+                 json.dumps(_totals(plan)), None, None))
             db.executemany(
                 "INSERT INTO import_item VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                [(job_id, seq, add.session_id, add.path, json.dumps(add.turn_keys), add.at_ms,
-                  add.request_id, add.turns, "pending", 0, None)
+                [(job_id, seq, add.session_id, add.path, json.dumps(add.turn_keys),
+                  add.at_ms or 0, add.request_id, add.turns, "pending", 0, None)
                  for seq, add in enumerate(plan.adds)])
 
         self.store.transact(keep_plan)
         self.log({"event": "import_previewed", "host": host, "adds": len(plan.adds),
-                  "turns": plan.turns})
+                  "turns": plan.turns, **({} if planner.source.folder is not None else {
+                      "software": found.get("software") or "other"})})
         return document
+
+    # Chat files ------------------------------------------------------------------------------
+    def hand_over(self, request: Mapping[str, object]) -> dict[str, object]:
+        """Take one part of a chat file (`ChatFolder.take`)."""
+        return self.chats.take(request, keep=self.port.verbatim())
+
+    def _readings(self, user: str) -> list[dict[str, object]]:
+        """How the chat files of a user were read before (`fields_of`), the latest first."""
+        key = _readings_key(user)
+        row = self.store.read(lambda db: db.execute(
+            "SELECT value FROM meta WHERE key=?", (key,)).fetchone())
+        opened = None if row is None else Seal.under(self.chats.store_key()).open(
+            base64.b64decode(row[0]), key)
+        return [] if opened is None else json.loads(opened)
+
+    def _keep_reading(self, user: str, reading: Reading) -> None:
+        """Keep a reading that the person confirmed, sealed: it tells who was in a chat."""
+        key, fields = _readings_key(user), fields_of(reading)
+        kept = [fields, *(one for one in self._readings(user) if one != fields)]
+        sealed = Seal.under(self.chats.store_key()).close(
+            json.dumps(kept[:KEPT_READINGS]).encode("ascii"), key)
+        self.store.transact(lambda db: db.execute(
+            "INSERT OR REPLACE INTO meta VALUES (?,?)",
+            (key, base64.b64encode(sealed).decode("ascii"))))
+
+    def sweep(self) -> None:
+        """Remove the chat files nobody waits for any more (`ChatFolder.sweep`). A change of the
+        privacy setting ends their imports, for what waits was written under the other one."""
+        if not self.chats.waiting():
+            return
+        keep, now = self.port.verbatim(), self.clock_ms()
+
+        def awaited(db: sqlite3.Connection) -> frozenset[str]:
+            db.execute("UPDATE import_job SET state='failed', error='secrets_setting_changed', "
+                       "finished_ms=?, updated_ms=?, wait=NULL WHERE host=? AND keep!=? "
+                       "AND state IN ('running','paused')", (now, now, CHAT_FILE.key, int(keep)))
+            db.execute("UPDATE import_job SET state='expired', updated_ms=? WHERE host=? "
+                       "AND state='previewed' AND (keep!=? OR created_ms<?)",
+                       (now, CHAT_FILE.key, int(keep), now - PREVIEW_TTL_MS))
+            # An Add that a cancelled job had sent is still read back.
+            return frozenset(row[0] for row in db.execute(
+                "SELECT job_id FROM import_job WHERE host=? AND (state IN "
+                "('previewed','running','paused') OR state='cancelled' AND EXISTS (SELECT 1 "
+                "FROM import_item WHERE import_item.job_id=import_job.job_id "
+                "AND import_item.state='sent'))", (CHAT_FILE.key,)))
+
+        self.chats.sweep(lambda: self.store.transact(awaited), keep=keep)
 
     def start(self, preview_id: object) -> dict[str, object]:
         """Confirm a preview: its job starts. Nothing was sent before."""
         if not isinstance(preview_id, str):
             raise QuoteMemError("invalid_request", "preview_id is required")
+        planned = self.store.read(lambda db: db.execute(
+            "SELECT user_id FROM import_job WHERE job_id=?", (preview_id,)).fetchone())
+        if planned is not None:
+            self._life(planned[0])  # A preview of an earlier life is gone after this.
         now = self.clock_ms()
-        keep = self.port.keep_secrets()
+        keep = self.port.verbatim()
 
         def confirm(db: sqlite3.Connection) -> str:
-            row = db.execute("SELECT host, state, created_ms FROM import_job WHERE job_id=?",
-                             (preview_id,)).fetchone()
+            row = db.execute("SELECT host, state, created_ms, user_id, keep FROM import_job "
+                             "WHERE job_id=?", (preview_id,)).fetchone()
+            if row is not None and row[0] == CHAT_FILE.key and (
+                    row[1] == "expired" or row[1] == "previewed"
+                    and not self.chats.holds(preview_id)):
+                raise ImportRefused("import_expired", GONE, reason="files")
             if row is None or row[1] != "previewed":
                 raise ImportRefused("import_not_found", "No preview with this id is waiting")
             if now - int(row[2]) > PREVIEW_TTL_MS:
                 db.execute("UPDATE import_job SET state='expired', updated_ms=? WHERE job_id=?",
                            (now, preview_id))
                 return "expired"
-            busy = db.execute("SELECT 1 FROM import_job WHERE host=? AND state IN "
-                              "('running','paused') LIMIT 1", (row[0],)).fetchone()
-            if busy is not None:
-                raise ImportRefused("import_busy", "An import of this source is under way")
-            # An import of the host that ended after this preview may have stored some of its
-            # turns, and the secrets setting decides what is sent: either change needs a new
-            # preview.
-            later = db.execute("SELECT 1 FROM import_job WHERE host=? AND finished_ms > ? "
-                               "AND state IN ('done','cancelled','failed') LIMIT 1",
-                               (row[0], int(row[2]))).fetchone()
-            kept = db.execute("SELECT keep FROM import_job WHERE job_id=?",
-                              (preview_id,)).fetchone()
-            if later is not None or bool(kept[0]) != keep:
+            _refuse_second(db, row[0], row[3])
+            # An import of the same conversations that ended after this preview may have stored
+            # some of its turns, and the secrets setting decides what is sent: each change needs
+            # a new preview.
+            later = db.execute("SELECT 1 FROM import_job WHERE host=? AND user_id=? "
+                               "AND finished_ms > ? AND state IN ('done','cancelled','failed') "
+                               "LIMIT 1", (row[0], row[3], int(row[2]))).fetchone()
+            if later is not None or bool(row[4]) != keep:
                 db.execute("UPDATE import_job SET state='expired', updated_ms=? WHERE job_id=?",
                            (now, preview_id))
                 return "expired"
@@ -875,6 +1458,8 @@ class HistoryImports:
         state = self.store.transact(confirm)
         if state == "expired":
             raise ImportRefused("import_expired", "The preview expired; preview again")
+        if (agreed := self.chats.release(preview_id)) is not None:
+            self._keep_reading(*cast(tuple[str, Reading], agreed))
         self._poke()
         self.log({"event": "import_started", "job": preview_id})
         return self.job(preview_id)
@@ -901,6 +1486,9 @@ class HistoryImports:
                        (target, now, finished, job_id))
 
         self.store.transact(move)
+        if target == "cancelled":
+            self.chats.release(job_id)
+        self.sweep()
         self._poke()
         return self.job(job_id)
 
@@ -915,29 +1503,54 @@ class HistoryImports:
             pass
 
     # Reads -----------------------------------------------------------------------------------
+    def tools_for(self, user: str, requests: Iterable[tuple[str, str]],
+                  ) -> dict[tuple[str, str], str]:
+        """The program each of a user's Adds came from, by session and request id, for those
+        that an import of this folder stored."""
+        def read(db: sqlite3.Connection) -> dict[tuple[str, str], str]:
+            jobs: dict[tuple[str, str], str] = {}
+            for session, request in requests:
+                if imports_own(session, request) and (row := db.execute(
+                        "SELECT job_id FROM import_item JOIN import_job USING(job_id) "
+                        "WHERE user_id=? AND session_id=? AND request_id=? "
+                        "AND import_item.state='stored' ORDER BY started_ms LIMIT 1",
+                        (user, session, request)).fetchone()):
+                    jobs[session, request] = row[0]
+            clients = {job: _client(*db.execute(
+                "SELECT host, json_extract(preview, '$.software') FROM import_job "
+                "WHERE job_id=?", (job,)).fetchone()) for job in set(jobs.values())}
+            return {add: clients[job] for add, job in jobs.items()}
+
+        return self.store.read(read)
+
+    _JOB = (
+        "SELECT job_id, host, user_id, state, since_ms, until_ms, created_ms, "
+        "started_ms, finished_ms, updated_ms, preview, totals, wait, error, "
+        "state IN ('paused','cancelled') AND EXISTS (SELECT 1 FROM import_item "
+        "WHERE import_item.job_id=import_job.job_id AND state='sent') FROM import_job ")
+
     def job(self, job_id: str) -> dict[str, object]:
+        prices = self.port.prices()
+
         def read(db: sqlite3.Connection) -> dict[str, object]:
             row = db.execute(
-                "SELECT job_id, host, user_id, state, since_ms, until_ms, created_ms, "
-                "started_ms, finished_ms, updated_ms, preview, totals, wait, error "
-                "FROM import_job WHERE job_id=?", (job_id,)).fetchone()
+                self._JOB + "WHERE job_id=?", (job_id,)).fetchone()
             if row is None:
                 raise ImportRefused("import_not_found", "No import with this id")
-            return _job_document(row)
+            return _job_document(row, prices, _measured(db, prices.chat_model))
 
         return self.store.read(read)
 
     def status(self, host: object = None) -> dict[str, object]:
-        """Every host: whether its folder exists, its last import and its jobs, newest first."""
-        if host is not None and host not in HOSTS:
-            raise QuoteMemError("invalid_request", f"host is one of {', '.join(HOSTS)}")
-        now = self.clock_ms()
+        """Every source, or the one named: whether its folder exists (true for a chat file, which
+        has none), its last imports and its jobs, newest first."""
+        asked = SOURCES.values() if host is None else (source_of(host),)
+        now, prices = self.clock_ms(), self.port.prices()
 
         def read(db: sqlite3.Connection) -> dict[str, object]:
-            jobs = [_job_document(row) for row in db.execute(
-                "SELECT job_id, host, user_id, state, since_ms, until_ms, created_ms, "
-                "started_ms, finished_ms, updated_ms, preview, totals, wait, error "
-                "FROM import_job WHERE state != 'previewed' OR created_ms > ? "
+            measured = _measured(db, prices.chat_model)
+            jobs = [_job_document(row, prices, measured) for row in db.execute(
+                self._JOB + "WHERE state != 'previewed' OR created_ms > ? "
                 "ORDER BY created_ms DESC LIMIT 50", (now - PREVIEW_TTL_MS,))]
             marks = {(row[0], row[1]): row for row in db.execute(
                 "SELECT host, user_id, until_ms, at_ms, turns, memories FROM import_mark")}
@@ -947,12 +1560,11 @@ class HistoryImports:
         jobs = cast(list[dict[str, object]], found["jobs"])
         marks = cast(dict[tuple[str, str], tuple[object, ...]], found["marks"])
         sources: list[dict[str, object]] = []
-        for name in HOSTS:
-            if host is not None and name != host:
-                continue
-            root = host_root(name, self.environment, self.home)
+        for source in asked:
+            name = source.key
             sources.append({
-                "host": name, "found": root.is_dir(), "live_since_ms": self.port.live_since(name),
+                "host": name, "found": source.folder is None or source.folder.root(
+                    self.environment, self.home).is_dir(),
                 "imports": [{"user_id": user, "until_ms": row[2], "at_ms": row[3],
                              "turns": row[4], "memories": row[5]}
                             for (mark_host, user), row in sorted(marks.items())
@@ -963,21 +1575,21 @@ class HistoryImports:
 
     # The runner ------------------------------------------------------------------------------
     def _next(self) -> tuple[str, str, str, bool, dict[str, object]] | None:
-        """The next Add: ``(job, host, user, keep, item)``. First an Add a cancelled job had
+        """The next Add: ``(job, host, user, keep, item)``. First an Add a stopped job had
         sent, read back so its turns are known stored; then the oldest running job's, a job
-        with none left being finished first. ``item["capture"]``: the job's capture settings,
-        ``item["settling"]``: the Add belongs to a cancelled job."""
+        with none left being finished first. ``item["preview"]``: what the job's preview said;
+        ``item["settling"]``: only settle an Add already sent."""
         now = self.clock_ms()
 
         def pick(db: sqlite3.Connection) -> tuple[str, str, str, bool, dict[str, object]] | None:
             jobs = db.execute(
                 "SELECT job_id, host, user_id, keep, state, preview FROM import_job "
-                "WHERE state IN ('running','cancelled') "
+                "WHERE state IN ('running','paused','cancelled') "
                 "ORDER BY state='running', started_ms, job_id").fetchall()
             for job_id, host, user, keep, state, preview in jobs:
-                settling = state == "cancelled"
+                settling = state != "running"
                 item = db.execute(
-                    "SELECT seq, session_id, path, turn_keys, at_ms, request_id, turns, state, "
+                    "SELECT seq, session_id, path, turn_keys, request_id, turns, state, "
                     "tries FROM import_item WHERE job_id=? AND state IN "
                     + ("('sent')" if settling else "('sent','pending')")
                     + " ORDER BY state='pending', seq LIMIT 1", (job_id,)).fetchone()
@@ -985,18 +1597,16 @@ class HistoryImports:
                     if not settling:
                         _finish(db, job_id, host, user, now)
                     continue
-                found: object = cast(dict[str, object], json.loads(preview)).get("capture")
-                capture = cast(dict[str, object], found) if isinstance(found, dict) else {}
                 return job_id, host, user, bool(keep), {
                     "seq": item[0], "session_id": item[1], "path": item[2],
-                    "turn_keys": json.loads(item[3]), "at_ms": item[4], "request_id": item[5],
-                    "turns": item[6], "state": item[7], "tries": item[8],
-                    "capture": capture, "settling": settling}
+                    "turn_keys": json.loads(item[3]), "request_id": item[4],
+                    "turns": item[5], "state": item[6], "tries": item[7],
+                    "preview": json.loads(preview), "settling": settling}
             return None
 
         return self.store.transact(pick)
 
-    def _session(self, host: Host, path: Path) -> Session | None:
+    def _session(self, host: str, path: Path) -> Session | None:
         try:
             modified = int(path.lstat().st_mtime * 1000)
         except OSError:
@@ -1015,30 +1625,40 @@ class HistoryImports:
                 del self._sessions[next(iter(self._sessions))]
         return session
 
-    def body_of(self, host: Host, user: str, keep: bool, item: Mapping[str, object],
-                ) -> dict[str, object] | None:
-        """The Add of a planned item, read again from its file; None when its turns are gone
-        or changed."""
+    def body_of(self, job_id: str, host: str, user: str, keep: bool,
+                item: Mapping[str, object], life: int) -> dict[str, object] | None:
+        """The Add of a planned item: as it waits in the service, or read again from its tool's
+        file. None when it is gone or its turns are changed."""
+        source = SOURCES[host]
+        if source.folder is None:
+            waiting = self.chats.add(job_id, cast(str, item["path"]))
+            if waiting is None:
+                return None
+            self._turns[cast(str, item["request_id"])] = waiting["turns"]
+            return {"user_id": user, "session_id": item["session_id"],
+                    "request_id": item["request_id"], "messages": waiting["messages"],
+                    **({"source_metadata_version": 1} if any(
+                        "source_participant" in message for message in waiting["messages"])
+                       else {})}
         path = Path(cast(str, item["path"]))
-        if not within(path, host_root(host, self.environment, self.home)):
+        if not within(path, source.folder.root(self.environment, self.home)):
             return None
         session = self._session(host, path)
         keys = cast(list[str], item["turn_keys"])
         if session is None:
             return None
-        sid = f"{host}:{session.session_id}"
+        sid = f"{source.session_prefix}{session.session_id}"
         never = PlanRequest(host, user, None, 0, "")
-        settings = cast(dict[str, object], item.get("capture") or {})
-        capture = Capture(bool(settings.get("assistant", True)),
-                          int(cast(int, settings.get("max_chars", MAX_MESSAGE_CHARS))))
+        said_first = cast(dict[str, object], item["preview"])
         turn_keys: list[list[str]] = []
         batches = session_adds(session, never, keep=keep, done=set(), live_since=None,
-                               now_ms=self.clock_ms(), only=frozenset(keys), capture=capture,
-                               keys=turn_keys)
+                               now_ms=self.clock_ms(), only=frozenset(keys),
+                               assistant=bool(said_first.get("saves_replies", True)),
+                               keys=turn_keys, life=life)
         for (turns, messages), said in zip(batches, turn_keys, strict=True):
-            # A rotated id (`_rotate`) keeps the planned id as its start.
             if [turn.key for turn in turns] == keys and sid == item["session_id"] \
-                    and cast(str, item["request_id"]).startswith(request_id(sid, turns)):
+                    and planned_id(cast(str, item["request_id"])) == request_id(
+                        sid, turns, life):
                 self._turns[cast(str, item["request_id"])] = said
                 return {"user_id": user, "session_id": sid, "request_id": item["request_id"],
                         "messages": messages}
@@ -1053,15 +1673,20 @@ class HistoryImports:
             "SELECT state FROM import_job WHERE job_id=?", (job_id,)).fetchone())
         return None if row is None else cast(str, row[0])
 
-    async def _gate(self, job_id: str, sleep: Sleep, *, settling: bool = False) -> bool:
-        """Wait until an import Add may go: serving, no live Add for `LIVE_QUIET_MS`, the
-        pace kept and the day's share left. False when the job is no longer running (or,
-        ``settling``, no longer cancelled)."""
+    async def _gate(self, job_id: str, keep: bool, sleep: Sleep, *, settling: bool = False,
+                    ) -> bool:
+        """Wait until an import Add may go: serving, no live Add for `LIVE_QUIET_MS` and the
+        day's share left. False when the job is no longer running (or, ``settling``, no longer
+        paused or cancelled). A job that was planned under another privacy setting (``keep``)
+        ends here, also while it waits: it is previewed again."""
+        allowed = ("paused", "cancelled") if settling else ("running",)
         while True:
-            if self._state_of(job_id) != ("cancelled" if settling else "running"):
+            if self._state_of(job_id) not in allowed:
+                return False
+            if not settling and self.port.verbatim() != keep:
+                await asyncio.to_thread(self._fail, job_id, "secrets_setting_changed")
                 return False
             now = self.clock_ms()
-            wait: str | None = None
             if not self.port.serving():
                 wait = "service_starting"
             elif self.port.live_adds() > 0:
@@ -1069,35 +1694,46 @@ class HistoryImports:
                 wait = "live_turns"
             elif now - self._last_live_ms < LIVE_QUIET_MS:
                 wait = "live_turns"
-            elif now - self._last_sent_ms < PACE_MS:
-                wait = None
+            elif (spend := self.port.spend()) is not None and _over_share(spend):
+                wait = "daily_share"
             else:
-                spend = self.port.spend()
-                if spend is not None and _over_share(spend):
-                    wait = "daily_share"
-                else:
-                    self._set_wait(job_id, None)
-                    return True
+                self._set_wait(job_id, None)
+                return True
             self._set_wait(job_id, wait)
             await sleep(0.5 if wait != "daily_share" else 60)
 
-    async def _send(self, host: str, keep: bool, body: Mapping[str, object], sleep: Sleep,
-                    job_id: str = "", settling: bool = False,
-                    ) -> tuple[int, dict[str, object], dict[str, str]]:
-        """Send one Add and read it until it is stored or refused. Status 0: left in flight
-        (the job was paused or cancelled; it is read again later under the same id); 504
-        ``import_timeout``: still not stored after `POLL_LIMIT_MS`."""
+    async def _ended(self, sleep: Sleep, longest: float) -> bool:
+        """Wait until the service completes no Add any more, the one just sent included, at most
+        ``longest`` seconds; whether it came to that. A live Add beside it is noted (`_gate`)."""
+        for _ in range(math.ceil(longest / ENDED_POLL_SECONDS)):
+            await sleep(ENDED_POLL_SECONDS)
+            completed = self.port.live_adds()
+            if completed == 0:
+                return True
+            if completed > 1:
+                self._last_live_ms = self.clock_ms()
+        return False
+
+    async def _send(self, client: str, keep: bool, body: Mapping[str, object], sleep: Sleep,
+                    job_id: str,
+                    ) -> tuple[int, dict[str, object], dict[str, str], bool]:
+        """Read the same Add to completion even after a pause or cancel, and whether the
+        service took it before that answer. An erased user ends the job (status 0). A timeout
+        leaves the request id for another try. An Add that is stored is asked again while its
+        answer cannot say what it did (``agent.added`` is null). One that is still being completed
+        is asked again once it has ended (`_ended`), and after a pause when it was started again
+        by that question."""
         started = self.clock_ms()
         turns = self._turns.pop(cast(str, body.get("request_id")), None)
         headers = {"prefer": "respond-async",
                    **({} if turns is None else {"x-quotemem-turns": json.dumps(turns)}),
-                   "x-quotemem-client": f"{CLIENT_PREFIX}{host}" + (
+                   "x-quotemem-client": client + (
                        f"/{self.release}" if 0 < len(self.release) <= 32 and all(
                            char.isascii() and (char.isalnum() or char in "._+-")
                            for char in self.release) else "")}
         if keep:
             headers["x-quotemem-secrets"] = "kept"
-        polls = 0
+        polls, stored, ended = 0, cast(int | None, None), False
         while True:
             status, answer_headers, raw = await self.port.post("/memory/add", body, headers)
             try:
@@ -1106,15 +1742,23 @@ class HistoryImports:
                 document = {}
             if not isinstance(document, dict):
                 document = {}
-            if status != 202:
-                return status, cast(dict[str, object], document), answer_headers
-            if job_id and self._state_of(job_id) != ("cancelled" if settling else "running"):
-                return 0, {}, {}
-            if self.clock_ms() - started > POLL_LIMIT_MS:
-                return 504, {"code": "import_timeout"}, {}
+            now = self.clock_ms()
+            untold = status == 200 and _untold(cast(dict[str, object], document))
+            stored = (stored or now) if untold else None
+            if status != 202 and (stored is None or now - stored > UNTOLD_LIMIT_MS):
+                return status, cast(dict[str, object], document), answer_headers, polls > 0
+            if self._state_of(job_id) is None:
+                return 0, {}, {}, True
+            if stored is None and now - started > POLL_LIMIT_MS:
+                return 504, {"code": "import_timeout"}, {}, True
             polls += 1
             hint = _retry_after(answer_headers)
-            await sleep(min(60.0, hint) if hint is not None else min(3.0, 2.0 ** min(polls, 2)))
+            pause = min(60.0, hint) if hint is not None else min(3.0, 2.0 ** min(polls, 2))
+            if untold or ended or hint is not None:
+                await sleep(pause)
+                ended = False
+            else:
+                ended = await self._ended(sleep, pause)
 
     async def run_once(self, sleep: Sleep) -> bool:
         """Send the next Add of a running job; False when there is none."""
@@ -1123,71 +1767,86 @@ class HistoryImports:
             return False
         job_id, host, user, keep, item = picked
         settling = bool(item.get("settling"))
-        if not settling and self.port.keep_secrets() != keep:
-            # What may be sent changed with the secrets setting: preview again.
-            await asyncio.to_thread(self._fail, job_id, "secrets_setting_changed")
-            return True
         if cast(int, item["tries"]) >= 2 * MAX_TRIES:
             await asyncio.to_thread(self._settle, job_id, host, user, item, "failed",
                                     {"code": "too_many_tries"}, None)
             return True
-        if not await self._gate(job_id, sleep, settling=settling):
+        if not await self._gate(job_id, keep, sleep, settling=settling):
             return True
-        # The conversation may have been forgotten while this job waited.
-        start = await asyncio.to_thread(self.port.live_session_start, user,
+        # The user may have been erased, or the conversation forgotten, while this job waited.
+        try:
+            life = await asyncio.to_thread(self._life, user)
+        except ImportRefused:
+            await sleep(1)  # The user is being erased, which ends this job too.
+            return True
+        start = await asyncio.to_thread(_live_start, self.port, user,
                                         cast(str, item["session_id"]))
         if start == "forgotten_conversation":
             await asyncio.to_thread(self._settle, job_id, host, user, item, "skipped",
                                     {"reason": start}, None)
             return True
-        body = await asyncio.to_thread(self.body_of, cast(Host, host), user, keep, item)
+        body = await asyncio.to_thread(self.body_of, job_id, host, user, keep, item, life)
         seq = cast(int, item["seq"])
         if body is None:
             await asyncio.to_thread(self._settle, job_id, host, user, item, "skipped",
                                     {"reason": "changed"}, None)
             return True
-        await asyncio.to_thread(self._mark_sent, job_id, seq)
-        before = self.port.usage()
-        status, document, headers = await self._send(host, keep, body, sleep, job_id, settling)
+        if not await asyncio.to_thread(self._mark_sent, job_id, seq):
+            return True
+        software = cast(dict[str, object], item["preview"]).get("software")
+        before, sent_ms = self.port.usage(), self.clock_ms()
+        status, document, headers, taken = await self._send(
+            _client(host, software), keep, body, sleep, job_id)
         after = self.port.usage()
-        self._last_sent_ms = self.clock_ms()
+        seconds = (self.clock_ms() - sent_ms) / 1000
         used = {name: max(0, after.get(name, 0) - before.get(name, 0)) for name in after}
+        first = item["state"] == "pending" and not item["tries"]
         code = document.get("code")
         if status == 0:
             return True
-        if status == 200:
-            report = document.get("agent")
-            agent = cast(dict[str, object], report) if isinstance(report, dict) else {}
+        if status in (429, 503) and item["state"] == "pending" and not taken:
+            # Nothing of it is stored: it waits like the others, and a pause or a cancel
+            # holds it back.
+            await asyncio.to_thread(self._send_later, job_id, seq)
+        report = document.get("agent")
+        agent = cast(dict[str, object], report) if isinstance(report, dict) else {}
+        erased = status == 200 and agent.get("status") == "deleted"
+        if status == 200 and not erased:
             reasons = agent.get("reasons")
             count = (cast(dict[str, object], reasons).get("possible_restatement")
                      if isinstance(reasons, dict) else None)
             held = count if type(count) is int else 0
-            if agent.get("refused_units"):
-                await asyncio.to_thread(self._settle, job_id, host, user, item, "failed",
-                                        {"status": status, "code": "extraction_refused",
-                                         "held": held}, used)
-                return True
             added = agent.get("added")
             await asyncio.to_thread(self._settle, job_id, host, user, item, "stored", {
                 "status": 200, "held": held, "memories": added if isinstance(added, int) else 0},
-                used)
-        elif status == 429 and code == "spend_cap_reached":
-            self._set_wait(job_id, "daily_limit")
-            hint = _retry_after(headers)
-            await sleep(min(3600.0, hint if hint is not None else 600.0))
-        elif status in (429, 503) or status >= 500:
+                used, seconds if first else None)
+        elif status == 429:
+            # The service does not take or finish it now: that can last a day (a reached cap, a
+            # provider that is out) and says nothing of the Add, so the answer uses up no try.
+            await asyncio.to_thread(self._untried, job_id, seq)
+            self._set_wait(job_id, _WAITS.get(cast(str, code), "service_busy"))
+            await sleep(min(300.0, _retry_after(headers) or 60.0))
+        elif status >= 500:
             tries = cast(int, item["tries"]) + 1
-            if tries >= MAX_TRIES and status >= 500 and status != 503:
+            if tries >= MAX_TRIES and status != 503:
                 await asyncio.to_thread(self._settle, job_id, host, user, item, "failed",
                                         {"status": status, "code": code}, used)
             else:
                 hint = _retry_after(headers)
                 await sleep(min(300.0, hint if hint is not None else 5.0 * tries))
-        elif status == 422 and code == "operation_conflict":
-            # Nothing was stored under this id now (a forget or a change committed while it
-            # was admitted, an acknowledgement that expired, or other words stored under it
-            # before): the turns go again under a new id.
-            if cast(int, item["tries"]) + 1 >= MAX_TRIES:
+        elif status == 422 and code == "operation_conflict" and await asyncio.to_thread(
+                self.port.holds_add, user, cast(str, item["session_id"]),
+                cast(str, item["request_id"])):
+            # The id names the turns: they are stored, in the words they had when it was first
+            # sent. The setting that takes values out, or the tool's file, changed since.
+            await asyncio.to_thread(self._settle, job_id, host, user, item, "stored",
+                                    {"status": status, "code": code}, used)
+        elif erased or status == 422 and code == "operation_conflict":
+            # Nothing is stored under this id (a forget or a change committed while it was
+            # admitted, an acknowledgement that expired, or an erasure of the user, which a
+            # rebuilt store counts from 0 again): the turns go again under a new id, unless
+            # the job was cancelled.
+            if settling or cast(int, item["tries"]) + 1 >= MAX_TRIES:
                 await asyncio.to_thread(self._settle, job_id, host, user, item, "failed",
                                         {"status": status, "code": code}, used)
             else:
@@ -1201,17 +1860,28 @@ class HistoryImports:
 
     def _rotate(self, job_id: str, item: Mapping[str, object]) -> None:
         """Give an Add a new request id: its planned id with ``:r<tries>``."""
-        planned = cast(str, item["request_id"])
-        if planned.rsplit(":", 1)[-1].startswith("r"):
-            planned = planned.rsplit(":", 1)[0]
+        planned = planned_id(cast(str, item["request_id"]))
         rotated = f"{planned[:MAX_ID_CHARS - 4]}:r{int(cast(int, item['tries'])) + 1}"
         self.store.transact(lambda db: db.execute(
-            "UPDATE import_item SET request_id=? WHERE job_id=? AND seq=?",
+            "UPDATE import_item SET request_id=?, state='pending' WHERE job_id=? AND seq=?",
             (rotated, job_id, item["seq"])))
 
-    def _mark_sent(self, job_id: str, seq: int) -> None:
+    def _mark_sent(self, job_id: str, seq: int) -> bool:
+        """Only a running job can start a new Add."""
+        return self.store.transact(lambda db: db.execute(
+            "UPDATE import_item SET state='sent', tries=tries+1 WHERE job_id=? AND seq=? "
+            "AND (state='sent' OR EXISTS (SELECT 1 FROM import_job "
+            "WHERE import_job.job_id=import_item.job_id AND state='running'))",
+            (job_id, seq)).rowcount) == 1
+
+    def _send_later(self, job_id: str, seq: int) -> None:
         self.store.transact(lambda db: db.execute(
-            "UPDATE import_item SET state='sent', tries=tries+1 WHERE job_id=? AND seq=?",
+            "UPDATE import_item SET state='pending' WHERE job_id=? AND seq=?", (job_id, seq)))
+
+    def _untried(self, job_id: str, seq: int) -> None:
+        """Give back the try an answer 429 took."""
+        self.store.transact(lambda db: db.execute(
+            "UPDATE import_item SET tries=max(0, tries-1) WHERE job_id=? AND seq=?",
             (job_id, seq)))
 
     def _fail(self, job_id: str, error: str) -> None:
@@ -1222,16 +1892,20 @@ class HistoryImports:
 
     def _settle(self, job_id: str, host: str, user: str, item: Mapping[str, object],
                 state: ItemState, outcome: dict[str, object],
-                used: Mapping[str, int] | None) -> None:
-        now = self.clock_ms()
+                used: Mapping[str, int] | None, seconds: float | None = None) -> None:
+        """Note how an Add ended. ``seconds``: what it took, when it was stored at the first
+        try."""
+        now, model = self.clock_ms(), self.port.prices().chat_model
         keys = cast(list[str], item["turn_keys"])
         session = cast(str, item["session_id"])
 
         def settle(db: sqlite3.Connection) -> None:
-            db.execute("UPDATE import_item SET state=?, outcome=? WHERE job_id=? AND seq=?",
-                       (state, json.dumps(outcome, sort_keys=True), job_id, item["seq"]))
             row = db.execute("SELECT totals FROM import_job WHERE job_id=?",
                              (job_id,)).fetchone()
+            if row is None:
+                return  # The job ended with its user, and so did the ledger.
+            db.execute("UPDATE import_item SET state=?, outcome=? WHERE job_id=? AND seq=?",
+                       (state, json.dumps(outcome, sort_keys=True), job_id, item["seq"]))
             totals = cast(dict[str, object], json.loads(row[0]))
             totals["held"] = (cast(int, totals.get("held", 0))
                               + cast(int, outcome.get("held", 0)))
@@ -1246,6 +1920,9 @@ class HistoryImports:
                 skipped[reason] = skipped.get(reason, 0) + len(keys)
             else:
                 totals["failed_adds"] = cast(int, totals["failed_adds"]) + 1
+                failed = cast(dict[str, int], totals.setdefault("failed", {}))
+                reason = str(outcome.get("code") or f"answer_{outcome.get('status')}")
+                failed[reason] = failed.get(reason, 0) + 1
             if used:
                 calls = cast(dict[str, int], totals["calls"])
                 tokens = cast(dict[str, int], totals["tokens"])
@@ -1254,9 +1931,19 @@ class HistoryImports:
                 tokens["chat_input"] += used.get("chat_input", 0)
                 tokens["chat_output"] += used.get("chat_output", 0)
                 tokens["embedding"] += used.get("embedding_tokens", 0)
+                if seconds is not None:
+                    by_model = cast(dict[str, dict[str, object]],
+                                    totals.setdefault("measured", {}))
+                    took = Measured(model)
+                    for more in (by_model.get(str(model), {}),
+                                 {**used, "adds": 1, "seconds": seconds}):
+                        took.count(more)
+                    by_model[str(model)] = {name: value for name, value in asdict(took).items()
+                                            if name != "model"}
             db.execute("UPDATE import_job SET totals=?, updated_ms=? WHERE job_id=?",
                        (json.dumps(totals, sort_keys=True), now, job_id))
-            if state in ("stored", "skipped"):
+            # A turn that was no longer there was not sent; it can come in when it is back.
+            if state == "stored" or outcome.get("reason") == "forgotten_conversation":
                 db.executemany("INSERT OR IGNORE INTO import_turn VALUES (?,?,?,?)",
                                [(host, user, turn_hash(host, session, key), now)
                                 for key in keys])
@@ -1276,6 +1963,7 @@ class HistoryImports:
 
         waiter = sleep or pause
         self._loop = asyncio.get_running_loop()
+        sweeping = asyncio.create_task(self._sweep_often())
         try:
             while not stop.is_set():
                 try:
@@ -1283,7 +1971,7 @@ class HistoryImports:
                 except asyncio.CancelledError:
                     raise
                 except Exception as error:  # noqa: BLE001 - the runner outlives one bad Add
-                    self.log({"event": "import_error", "error": type(error).__name__})
+                    service_log.fault(service_log.Place.IMPORT, error)
                     worked = False
                     await waiter(5)
                 if not worked:
@@ -1294,6 +1982,17 @@ class HistoryImports:
                         pass
         except asyncio.CancelledError:
             return
+        finally:
+            sweeping.cancel()
+
+    async def _sweep_often(self) -> None:
+        """`sweep` beside the Adds, for an erasure, a changed setting or time ends a wait too."""
+        while True:
+            await asyncio.sleep(SWEEP_SECONDS)
+            try:
+                await asyncio.to_thread(self.sweep)
+            except Exception as error:  # noqa: BLE001 - it is tried again
+                service_log.fault(service_log.Place.IMPORT, error)
 
     async def _woken(self, stop: asyncio.Event) -> None:
         waits = [asyncio.ensure_future(self.wake.wait()), asyncio.ensure_future(stop.wait())]
@@ -1304,24 +2003,85 @@ class HistoryImports:
                 waiting.cancel()
 
 
+def _untold(answer: Mapping[str, object]) -> bool:
+    """Whether the answer of a stored Add says that what it did cannot be read now."""
+    report = answer.get("agent")
+    return isinstance(report, dict) and "added" in report and report["added"] is None
+
+
+def _live_start(port: ServicePort, user: str, session_id: str,
+                ) -> int | Literal["forgotten_conversation"] | None:
+    """`ServicePort.live_session_start` of a conversation. One of a chat file is stored under
+    the prefix of who is said to speak in it, which another answer changes: it is forgotten
+    when it was forgotten under any."""
+    names = [session_id]
+    for prefix in CHAT_PREFIXES:
+        if session_id.startswith(prefix):
+            names = [one + session_id.removeprefix(prefix) for one in CHAT_PREFIXES]
+    starts = [start for name in names
+              if (start := port.live_session_start(user, name)) is not None]
+    return "forgotten_conversation" if "forgotten_conversation" in starts else min(
+        (start for start in starts if isinstance(start, int)), default=None)
+
+
+def _client(host: str, software: object) -> str:
+    """The name an import's Adds are sent under."""
+    return f"import:{software}" if software else SOURCES[host].client
+
+
+def _named_user(request: Mapping[str, object]) -> str | None:
+    named = request.get("user_id")
+    if named is not None and (
+            not isinstance(named, str) or not 0 < len(named) <= MAX_USER_ID_CHARS):
+        raise QuoteMemError("invalid_request", f"user_id is 1 to {MAX_USER_ID_CHARS} characters")
+    return named
+
+
+@contextmanager
+def _understood() -> Iterator[dict[str, object]]:
+    """What is understood of chat files: a refusal says it too, so that the person can answer
+    in another way."""
+    found: dict[str, object] = {}
+    try:
+        yield found
+    except ImportRefused as refusal:
+        refusal.details = {**found, **refusal.details}
+        raise
+
+
+def _refuse_second(db: sqlite3.Connection, host: str, user: str) -> None:
+    """Refuse an import beside one of the same source for the same user."""
+    if db.execute("SELECT 1 FROM import_job WHERE host=? AND user_id=? AND state IN "
+                  "('running','paused') LIMIT 1", (host, user)).fetchone() is not None:
+        raise ImportRefused("import_busy", "An import of this source is under way")
+
+
+def _measured(db: sqlite3.Connection, model: str | None) -> Measured:
+    """What the Adds of all imports took that ``model`` read."""
+    found = Measured(model)
+    for (totals,) in db.execute("SELECT totals FROM import_job"):
+        by_model = cast(dict[str, dict[str, object]], json.loads(totals).get("measured") or {})
+        found.count(by_model.get(str(model), {}))
+    return found
+
+
 def _finish(db: sqlite3.Connection, job_id: str, host: str, user: str, now: int) -> None:
-    row = db.execute("SELECT until_ms, totals FROM import_job WHERE job_id=?",
-                     (job_id,)).fetchone()
-    totals = cast(dict[str, object], json.loads(row[1]))
     db.execute("UPDATE import_job SET state='done', finished_ms=?, updated_ms=?, wait=NULL "
                "WHERE job_id=?", (now, now, job_id))
-    previous = db.execute("SELECT until_ms, turns, memories FROM import_mark WHERE host=? "
-                          "AND user_id=?", (host, user)).fetchone()
-    until = int(row[0]) if previous is None else max(int(row[0]), int(previous[0]))
-    turns = cast(int, totals["turns_stored"]) + (0 if previous is None else int(previous[1]))
-    memories = cast(int, totals["memories"]) + (0 if previous is None else int(previous[2]))
-    db.execute("INSERT OR REPLACE INTO import_mark VALUES (?,?,?,?,?,?)",
-               (host, user, until, now, turns, memories))
+    # Only a completed range advances --range new. Every stored Add counts, even after cancel.
+    db.execute(
+        "INSERT OR REPLACE INTO import_mark "
+        "SELECT host, user_id, max(until_ms) FILTER (WHERE state='done'), ?, "
+        "sum(json_extract(totals, '$.turns_stored')), sum(json_extract(totals, '$.memories')) "
+        "FROM import_job WHERE host=? AND user_id=? AND state IN ('done','cancelled','failed') "
+        "GROUP BY host, user_id", (now, host, user))
 
 
-def _job_document(row: Sequence[object]) -> dict[str, object]:
+def _job_document(row: Sequence[object], prices: Prices, measured: Measured,
+                  ) -> dict[str, object]:
+    """A job as it is shown; ``rest`` is what one under way may still take."""
     (job_id, host, user, state, since, until, created, started, finished, updated, preview,
-     totals, wait, error) = row
+     totals, wait, error, settling) = row
     counts = json.loads(cast(str, totals))
     counts.setdefault("held", 0)  # Jobs started before review counts were recorded.
     hint = ("Run `quotemem import held` for this user to review the original messages "
@@ -1330,7 +2090,14 @@ def _job_document(row: Sequence[object]) -> dict[str, object]:
             "range": {"since_ms": since, "until_ms": until}, "created_ms": created,
             "started_ms": started, "finished_ms": finished, "updated_ms": updated,
             "preview": json.loads(cast(str, preview)), "totals": counts, "held_hint": hint,
-            "wait": wait, "error": error}
+            "rest": _rest(counts, prices, measured) if state in ACTIVE else None,
+            "wait": wait, "error": error, "settling": bool(settling)}
+
+
+def _rest(counts: Mapping[str, Any], prices: Prices, measured: Measured) -> dict[str, object]:
+    adds, done = int(counts["adds"]), int(counts["adds_done"])
+    left = max(0, adds - done)
+    return estimate(left, int(counts.get("chars", 0)) * left // max(1, adds), prices, measured)
 
 
 def _retry_after(headers: Mapping[str, str]) -> float | None:

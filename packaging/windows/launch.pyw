@@ -29,8 +29,9 @@ gone or holds an older version: the older copy's service is stopped, and the sig
 app entries that pointed at it are pointed at this one. Two copies of one version each keep their
 own entries.
 
-When a step the user clicked fails, a message box says so, because a hidden program has no other
-way to tell. A session without a desktop (a service, a task run without a sign-in) gets no box.
+When a step the user clicked fails, a message box says so and ends with the reason the step gave,
+because a hidden program has no other way to tell. A session without a desktop (a service, a task
+run without a sign-in) gets no box.
 
 Exit codes (QuoteMem.exe passes them on): 0 done (for a start: the service serves), 1 the step
 could not be done (the reason is in launch.log), 2 usage or an incomplete folder, 3 QuoteMem is not
@@ -304,9 +305,24 @@ UNINSTALL_QUESTION = ("要把 QuoteMem 从这台电脑移除吗？"
 
 # --- running the steps ----------------------------------------------------------------------
 
+def said(log: Path) -> str:
+    """What the last step in ``log`` said of its failure, as the last paragraph of a box: its
+    last line that begins with the command's name. Empty when it said nothing."""
+    try:
+        lines = log.read_text("utf-8", errors="replace").splitlines()
+    except OSError:
+        return ""
+    for line in reversed(lines):
+        if line.startswith("quotemem"):
+            return f"\n\n{line}"
+        if line.startswith("== ") and not line.startswith("== exit "):
+            break
+    return ""
+
+
 def failure_text(step: str, code: int, log: Path) -> str:
     return (f"QuoteMem 未能完成“{step}”（退出码 {code}）。详情见：\n"
-            f"QuoteMem could not {step} (exit code {code}). Details:\n{log}")
+            f"QuoteMem could not {step} (exit code {code}). Details:\n{log}{said(log)}")
 
 
 def no_window_text(log: Path) -> str:
@@ -314,7 +330,7 @@ def no_window_text(log: Path) -> str:
             "请确认 Microsoft Edge（或其他浏览器）可以打开，然后再试一次。"
             f"详情见：\n{log}\n\n"
             "QuoteMem could not open a browser window for the setup page. Check that Microsoft "
-            f"Edge (or another browser) opens, then try again. Details:\n{log}")
+            f"Edge (or another browser) opens, then try again. Details:\n{log}{said(log)}")
 
 
 def _yes(_question: str) -> bool:

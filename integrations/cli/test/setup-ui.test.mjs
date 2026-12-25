@@ -8,6 +8,7 @@
 //   node --test integrations/cli/test/setup-ui.test.mjs
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
@@ -15,7 +16,10 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 
-import { WINDOWS_ENV, stopChild, tempDir, waitFor } from '../../core/test/helpers.mjs';
+import { nodePath } from '../../codex/install.mjs';
+import * as auto from '../../core/autostart.mjs';
+import { listenerProof } from '../../core/listener.mjs';
+import { WINDOWS_ENV, listen, stopChild, tempDir, waitFor } from '../../core/test/helpers.mjs';
 
 const INTEGRATIONS = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const CLI = path.join(INTEGRATIONS, 'cli', 'quotemem.mjs');
@@ -66,7 +70,33 @@ test('formValues: a preset takes one key for both models; an empty key keeps the
   assert.equal(kept.values.QUOTEMEM_CHAT_API_KEY, KEY, 'the saved key of the same URL is kept');
   assert.equal(kept.values.QUOTEMEM_CHAT_REASONING, 'high');
   assert.deepEqual(formValues({ preset: 'nope' }, {}).problems, [{ field: 'preset', code: 'invalid' }]);
-  assert.deepEqual(formValues({ preset: 'fast', key: KEY, review: 'full' }, {}, { storeReview: 'standard' }).problems, [{ field: 'review', code: 'fixed' }]);
+  assert.deepEqual(formValues({ preset: 'fast', key: KEY, review: 'full' }, {}, { fixedReview: 'standard' }).problems, [{ field: 'review', code: 'fixed' }]);
+});
+
+test('the page shows and saves the review of the store that the saved settings open', async () => {
+  const home = path.join(root, 'another store');
+  const store = path.join(home, 'new store');
+  const env = { HOME: home, USERPROFILE: home, PATH: process.env.PATH };
+  const file = auto.servicePaths(env).envFile;
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, `QUOTEMEM_REVIEW=standard\nQUOTEMEM_DATA_DIR=${store}\n`, { mode: 0o600 });
+  const shown = () => {
+    const { review, reviewFixed } = pageState(env, { release: 'test', autostart: { launcher: null } }).saved;
+    return [review, reviewFixed];
+  };
+  const save = (review) => saveSetup({ form: { preset: 'fast', key: KEY, review } }, { env, release: 'test', autostart: { launcher: null }, drop: async () => ({}), start: async () => 0 });
+  assert.deepEqual(shown(), ['standard', false]);
+  fs.mkdirSync(path.join(store, 'workspace'), { recursive: true });
+  for (const [providers, review] of [
+    [{ add_mode: 'agent' }, 'standard'], [{ add_mode: 'agent', review: 'fast' }, 'fast'], [{ add_mode: 'full' }, 'full'],
+    [{ add_mode: 'lean-local' }, 'fast'], [{ add_mode: 'agent', review: 'full' }, 'full'],
+  ]) {
+    fs.writeFileSync(path.join(store, 'workspace', 'workspace.json'), JSON.stringify({ providers }));
+    assert.deepEqual(shown(), [review, true]);
+  }
+  assert.deepEqual((await save('standard')).problems, [{ field: 'review', code: 'fixed' }]);
+  assert.equal((await save()).ok, true);
+  assert.equal(auto.readServiceEnv(env).QUOTEMEM_REVIEW, 'full');
 });
 
 test('formValues: custom endpoints are checked; the embedding side takes the chat URL and key on the same host', () => {
@@ -151,6 +181,9 @@ test('the page: guarded by Host, the one-time code and Origin; save writes the s
   assert.equal((await call(page, '/api/state', { code: 'f'.repeat(64) })).status, 403, 'a wrong code is refused');
   assert.equal((await call(page, '/api/state', { host: `localhost:${page.port}` })).status, 421, 'another Host is refused');
   assert.equal((await call(page, '/api/check', { body: {}, origin: 'http://evil.example' })).status, 403, 'another Origin is refused');
+  for (const target of ['//', '///', '//[', '/\\\\', '/%', '/../setup.js', '//evil.example/setup.js', 'http://evil.example/']) {
+    assert.equal((await call(page, target, { code: '' })).status, 404, `${target} is no page of the setup and ends nothing`);
+  }
 
   const state = (await call(page, '/api/state')).json();
   assert.match(state.session, /^[0-9a-f]{64}$/);
@@ -297,6 +330,20 @@ test('a key check ends at its limit with every process it started, and nothing e
   }
 });
 
+test('a key check outlives its limit while it downloads the local model', async () => {
+  const home = path.join(root, 'downloading');
+  const file = path.join(home, '.quotemem-models', 'download.json');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const script = `const fs = require('node:fs'); let n = 0; const news = setInterval(() => fs.writeFileSync(${JSON.stringify(file)}, String(n += 1)), 100);`
+    + ' setTimeout(() => { clearInterval(news); console.log(JSON.stringify({ ok: true })); }, 6000);';
+  const from = Date.now();
+  const result = await runCheck({ QUOTEMEM_EMBED_PROVIDER: 'local' }, {
+    env: { ...process.env, HOME: home, USERPROFILE: home }, timeoutMs: 3000, launcher: { kind: 'runtime', command: process.execPath, args: ['-e', script] },
+  });
+  assert.deepEqual(result, { ok: true });
+  assert.ok(Date.now() - from >= 5900);
+});
+
 test('a key check that ended answers although a process it started keeps the output open', async () => {
   const nested = nestedCheck('left', { ends: 1, says: JSON.stringify({ ok: false, role: 'chat', code: 'http_401', provider_code: 'InvalidApiKey' }) });
   const result = await runCheck({}, { env: { ...process.env }, timeoutMs: 60_000, launcher: nested.launcher });
@@ -372,6 +419,55 @@ test('saving Settings keeps an enabled sign-in item and points it to this copy',
   assert.equal(checked(true, { supported: true, on: false }), false);
   assert.equal(checked(false, { supported: true, on: false }), true);
   assert.equal(checked(false, { supported: false, on: false }), false);
+});
+
+test('a save over a store drops the models chosen on the memory console, and starts a service that uses them again', { skip: process.platform === 'win32' && 'POSIX processes' }, async () => {
+  const home = path.join(root, 'chosen models');
+  fs.mkdirSync(path.join(home, '.local', 'share', 'quotemem', 'workspace'), { recursive: true });
+  let source = 'chosen';
+  const service = http.createServer((req, res) => {
+    const token = 'fake-service-token';
+    if (req.url === '/agent/listener') {
+      const proof = listenerProof(token, '127.0.0.1', service.address().port, String(req.headers['x-quotemem-challenge']));
+      res.setHeader('content-type', 'application/json');
+      return res.end(JSON.stringify({ proof }));
+    }
+    return res.end(JSON.stringify(req.url === '/agent/status' ? { settings: { items: [{ name: 'models', source }], lines: [] } } : {}));
+  });
+  await listen(service);
+  const url = `http://127.0.0.1:${service.address().port}`;
+  const env = { HOME: home, USERPROFILE: home, PATH: process.env.PATH, QUOTEMEM_URL: url, QUOTEMEM_TOKEN: 'fake-service-token' };
+  // The recorded service: a program that ends when it is told to.
+  let child = null;
+  const record = () => {
+    child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', 'quotemem', 'serve'], { stdio: 'ignore' });
+    fs.writeFileSync(auto.servicePaths(env).lock, JSON.stringify({ pid: child.pid, url, startedAt: Date.now() }));
+  };
+  const save = async (stay = false) => {
+    const steps = [];
+    const outcome = await saveSetup({ form: { preset: 'fast', key: KEY } }, {
+      env, release: 'test', autostart: { launcher: null },
+      drop: async () => { steps.push(auto.serviceState(env).running ? 'drop while it runs' : 'drop'); return { stay, budget: false }; },
+      start: async () => { steps.push('start'); return 0; },
+    });
+    assert.equal(outcome.ok, true);
+    return [...steps, outcome.modelsStay];
+  };
+  try {
+    assert.deepEqual(await save(), ['drop', 'start', false], 'no service runs');
+    record();
+    assert.deepEqual(await save(), ['drop', 'start', false], 'the same settings, and it uses a choice');
+    record();
+    source = 'QUOTEMEM_CHAT_MODEL';
+    assert.deepEqual(await save(), ['start', false], 'the same settings, and no choice: it goes on');
+    assert.equal(auto.serviceState(env).running, true);
+    child.kill();
+    await once(child, 'exit');
+    assert.deepEqual(await save(true), ['drop', 'start', true]);
+  } finally {
+    child?.kill();
+    service.close();
+  }
 });
 
 test('autostart on macOS: a LaunchAgent that runs the launcher with --autostart; off removes only ours', () => {
@@ -502,7 +598,7 @@ test('the page shows WorkBuddy\'s entry to paste when WorkBuddy is not found', (
     const [first] = state.apps;
     assert.deepEqual([first.tool, first.action, first.missing, first.file], ['workbuddy', 'snippet', true, null]);
     const entry = JSON.parse(first.snippet).mcpServers.quotemem;
-    assert.deepEqual([entry.type, entry.command, entry.args.at(-1), entry.env], ['stdio', process.execPath, 'mcp', { QUOTEMEM_AUTO: '0' }]);
+    assert.deepEqual([entry.type, entry.command, entry.args.at(-1), entry.env], ['stdio', nodePath(), 'mcp', { QUOTEMEM_AUTO: '0' }]);
     assert.equal(state.apps.filter((app) => app.tool === 'workbuddy').length, 1);
   } finally {
     delete process.env.WORKBUDDY_CONFIG_DIR;
@@ -684,7 +780,7 @@ test('the page files: the Uninstall section starts hidden; both languages have t
  * The page's script over its own index.html, without a browser: `$` finds an element by its id,
  * and `answer(route, reply)` ends the request the page waits for.
  */
-function pageScript(language = 'en') {
+function pageScript(language = 'en', { preset = null } = {}) {
   const read = (name) => fs.readFileSync(path.join(INTEGRATIONS, 'cli', 'setup-ui', name), 'utf8');
   const all = new Set();
   class Node {
@@ -710,14 +806,16 @@ function pageScript(language = 'en') {
   };
   const $ = (id) => [...all].find((n) => n.id === id) ?? null;
   const waiting = {};
+  const timers = [];
   const page = vm.runInNewContext(`${read('setup.js')}
     api = wait; state = { apps: [], saved: {}, autostart: {}, uninstall: null };
     ({ check, save, uninstall, translate, changePreset, language(name) { lang = name; translate(); } })`, {
     location: { hash: '' }, history: { replaceState() {} }, navigator: { language }, URLSearchParams,
     wait: (route) => new Promise((resolve, reject) => { waiting[route] = { resolve, reject }; }),
+    setTimeout: (then) => { timers.push(then); },
     document: {
       documentElement: {}, addEventListener() {}, getElementById: $, createElement: (tag) => new Node(tag),
-      querySelector: () => null, querySelectorAll: (selector) => [...all].filter(find[selector]),
+      querySelector: (selector) => (preset && selector.includes('preset') ? { value: preset } : null), querySelectorAll: (selector) => [...all].filter(find[selector]),
     },
   });
   page.translate();
@@ -725,7 +823,8 @@ function pageScript(language = 'en') {
     waiting[route][reply instanceof Error ? 'reject' : 'resolve'](reply);
     await new Promise((resolve) => { setImmediate(resolve); });
   };
-  return { ...page, $, answer, red: () => [...all].filter(find['.wrong']).map((n) => n.id) };
+  const tick = () => { for (const then of timers.splice(0)) then(); };
+  return { ...page, $, answer, tick, asked: () => Object.keys(waiting), red: () => [...all].filter(find['.wrong']).map((n) => n.id) };
 }
 
 /** The error of a request the page's server refused with `code` (setup.js api). */
@@ -757,6 +856,40 @@ test('the page: while a check or a save runs, nothing the server would refuse ca
   }
   await page.answer('/api/open', { code: 0, message: '' });
   assert.deepEqual(off(), [...busy, 'close']);
+});
+
+test('the page: a check with a local model says how far its download is, in the language of the page', async () => {
+  for (const [lang, wait, texts] of [
+    ['en', 'Preparing the local embedding model. Keep this window open.', [
+      'Downloading m.gguf from ModelScope: 160.0 of 640.0 MB (25%), 2.0 MB/s, about 4 min left.',
+      'The download of m.gguf from ModelScope stopped. 160.0 of 640.0 MB are kept. Trying again in 20 s.',
+      'Downloaded m.gguf. Checking it.']],
+    ['zh-CN', '正在准备本机向量模型，请保持窗口打开。', [
+      '正在从 ModelScope 下载 m.gguf：160.0 / 640.0 MB（25%），2.0 MB/s，约剩 4 分钟。',
+      '从 ModelScope 下载 m.gguf 时中断，已保留 160.0 / 640.0 MB，20 秒后重试。',
+      'm.gguf 已下载，正在校验。']],
+  ]) {
+    const page = pageScript(lang, { preset: 'local' });
+    const box = page.$('checkResult');
+    page.check();
+    assert.equal(box.textContent, wait);
+    assert.equal(box['aria-busy'], 'true', 'a screen reader does not read every step');
+    const news = { name: 'm.gguf', source: 'ModelScope', received: 160e6, size: 640e6, rate: 2e6, retryIn: null };
+    for (const [i, download] of [news, { ...news, retryIn: 19.4 }, { ...news, received: 640e6 }].entries()) {
+      await page.answer('/api/progress', { download });
+      assert.equal(box.textContent, texts[i]);
+      page.tick();
+    }
+    await page.answer('/api/check', { ok: true });
+    const done = box.textContent;
+    await page.answer('/api/progress', { download: news });
+    assert.equal(box.textContent, done, 'late news does not replace the result');
+    assert.equal(box['aria-busy'], 'false');
+    page.tick();
+  }
+  const remote = pageScript();
+  remote.check();
+  assert.equal(remote.asked().includes('/api/progress'), false, 'nothing is downloaded for a remote model');
 });
 
 test('the page: Close says "without saving" only while nothing was saved', async () => {
@@ -799,6 +932,22 @@ test('the page: each line of a save that says something failed is red, and no ot
   assert.match(last(), /icon in the tray or menu bar, or run `quotemem open`/, 'what to do next');
   page.language('zh');
   assert.match(last(), /托盘或菜单栏里的 QuoteMem 图标，或在终端运行 `quotemem open`/);
+});
+
+test('a refused custom key gets no advice for a preset provider', async () => {
+  for (const preset of ['custom', 'fast', 'local', 'default']) {
+    const page = pageScript('en', { preset });
+    page.check();
+    await page.answer('/api/check', {
+      ok: false, kind: 'key', model: 'embedding', what: 'HTTP 401',
+    });
+    const result = () => page.$('checkResult').textContent;
+    assert.match(result(), /refused.*embedding model, HTTP 401/);
+    assert.equal(result().includes('Model Studio'), preset !== 'custom');
+    page.language('zh');
+    assert.match(result(), /被拒绝.*向量模型, HTTP 401/);
+    assert.equal(result().includes('百炼'), preset !== 'custom');
+  }
 });
 
 test('the page: a message follows the language, and "fix the fields in red" goes with the last red field', async () => {
@@ -850,6 +999,11 @@ test('the page words what the server reports by its code, in both languages; onl
   page.save();
   await page.answer('/api/save', { ...reply, service: { code: 1, message: 'English', reason: { code: 'never-seen' } } });
   assert.deepEqual(lines().slice(-2), [['The memory service did not start.', 'bad'], ['English', 'raw']]);
+  // What the service itself says of a wrong setting is shown as it is, after the page's words.
+  const why = 'QUOTEMEM_TRAY is on or off. Correct it in ~/.quotemem/service.env.';
+  page.save();
+  await page.answer('/api/save', { ...reply, service: { code: 1, message: 'English', reason: { code: 'stopped', log: '/l/service.log', reason: why } } });
+  assert.deepEqual(lines().slice(-2), [['The memory service did not start. It stopped soon after it started. The log says why: /l/service.log', 'bad'], [why, 'raw']]);
   page.check();
   await page.answer('/api/check', { ok: false, kind: 'other', model: null, what: 'exit 7', detail: 'its own words' });
   assert.equal(page.$('checkResult').textContent, 'The check failed. (exit 7)its own words');
@@ -864,14 +1018,13 @@ test('the page words what the server reports by its code, in both languages; onl
 test('every code the setup page can get has its words in both languages', async () => {
   const read = (...name) => fs.readFileSync(path.join(INTEGRATIONS, ...name), 'utf8');
   const { SERVICE_CODES } = await import('../open.mjs');
-  const { APP_CODES } = await import('../install.mjs');
   const { TEXT, PAGE_CODES, STEP_TEXT } = vm.runInNewContext(`${read('cli', 'setup-ui', 'setup.js')}\n({ TEXT, PAGE_CODES, STEP_TEXT })`, {
     location: { hash: '' }, history: { replaceState() {} }, navigator: { language: 'en' }, document: { addEventListener() {} }, URLSearchParams,
   });
   const found = (text, ...patterns) => [...new Set(patterns.flatMap((p) => [...text.matchAll(p)].map((m) => m[1])))].sort();
   const worded = (name) => { for (const lang of ['en', 'zh']) assert.ok(TEXT[lang][name], `setup.js has no ${lang} text for ${name}`); };
 
-  // A code in the source that its list leaves out fails here; then each list is worded.
+  // A code in the source that its list here or in open.mjs leaves out fails; then each is worded.
   const openText = read('cli', 'open.mjs');
   const used = found(openText, /fail\(\s*'([^']*)',/g, /\['([a-z-]+)', ['`]the memory/g, /reportOf\('([^']*)'/g, /'ELISTENER' \? '([a-z-]+)' :/g, /'ELISTENER' \? '[a-z-]+' : '([a-z-]+)'/g);
   const bare = [...openText.matchAll(/\bfail\((?!code,|\s*'[a-z-]+',|stateCode\(|\.\.\.problem\)|error\?\.code)/g)];
@@ -879,9 +1032,11 @@ test('every code the setup page can get has its words in both languages', async 
   // The states of ensureService that started nothing, as its contract lists them.
   const states = found(/@returns \{\{state: ('remote'[^,]*), pid/.exec(read('core', 'autostart.mjs'))[1], /'([^']+)'/g).filter((s) => !['started', 'starting', 'backoff'].includes(s));
   assert.deepEqual([...new Set([...used, ...states])].sort(), [...SERVICE_CODES].sort());
-  assert.deepEqual(found(read('cli', 'desktop.mjs'), /target: \w+, code: '([^']+)'/g), [...desktop.AUTOSTART_CODES].sort());
-  assert.deepEqual(found(read('cli', 'install.mjs'), /\bcode: '([^']+)', problem/g), [...APP_CODES].sort());
-  for (const [group, codes] of [['service', SERVICE_CODES], ['autostart', desktop.AUTOSTART_CODES], ['app', APP_CODES], ['page', [...Object.values(PAGE_CODES), 'fault']]]) {
+  const autostart = found(read('cli', 'desktop.mjs'), /target: \w+, code: '([^']+)'/g);
+  assert.deepEqual(autostart, ['kept', 'no-app', 'off', 'on', 'unsupported']);
+  const app = found(read('cli', 'install.mjs'), /\bcode: '([^']+)', problem/g);
+  assert.deepEqual(app, ['bad-servers', 'not-found', 'not-json', 'not-object']);
+  for (const [group, codes] of [['service', SERVICE_CODES], ['autostart', autostart], ['app', app], ['page', [...Object.values(PAGE_CODES), 'fault']]]) {
     for (const code of codes) worded(`${group}-${code}`);
   }
   // The steps of an uninstall.

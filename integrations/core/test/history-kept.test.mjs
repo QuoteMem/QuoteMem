@@ -84,7 +84,7 @@ test('a slow, failing or absent service leaves the last answered ranges in force
   assert.deepEqual(hidden(await requestHistory(settings, TURN)), MASKED);
   // Every old message was covered by an answer of the current generation: nothing to tell.
   assert.equal(userOf(settings).notice, undefined);
-  assert.doesNotMatch(logOf(settings), /not checked/);
+  assert.doesNotMatch(logOf(settings), /unchecked/);
 });
 
 test('a message never answered for goes as it is; the user hears of each message once, with the real cause', async () => {
@@ -105,8 +105,8 @@ test('a message never answered for goes as it is; the user hears of each message
   assert.equal(other[0].content, 'My cat Nimbus sleeps on the piano.');
   assert.equal(other[1].content[0].text, '██████, noted.');
   const log = logOf(settings);
-  assert.match(log, /old messages were not checked for forgotten text \(http_401\): 1 sent unchecked, 0 masked from an earlier or unfinished check, 3 masked from current ranges/);
-  assert.equal(log.split('\n').filter((line) => line.includes('not checked')).length, 4);
+  assert.match(log, /http_401.*"count":1,"stale":0,"held":3/);
+  assert.equal(log.split('\n').filter((line) => line.includes('unchecked')).length, 4);
   assert.doesNotMatch(log, /Nimbus|moth|piano/);
   assert.equal(userOf(settings).notice.unchecked.length, 2);
 
@@ -119,9 +119,44 @@ test('a message never answered for goes as it is; the user hears of each message
 
   // A service that is too slow is the one case called "did not answer in time".
   state.mode = 'slow';
-  await requestHistory(settings, grown);
+  await requestHistory(settings, [{ role: 'user', content: 'Another chat.' }, TURN[3]]);
   const third = await memory.prompt({ session: 's', turn: 't3', text: 'Once more' });
   assert.match(third.context, /did not answer in time, so 1 earlier message\(s\) went/);
+  await stub.close();
+});
+
+test('while the service is away a chat is told of once, however it grows; an answered check begins anew', async () => {
+  const { stub, state } = await service({ mode: 503, generation: A });
+  const settings = await testSettings(stub.url, tempDir());
+  const memory = new HookMemory({ settings: { ...settings, recall: 'off', forget: 'off' }, log: memoryLog(), host: 'opencode', env: {} });
+  let turn = 0;
+  // One turn as a program sends it: the user's prompt, then a model request with all that was said before.
+  const says = async (chat) => {
+    turn += 1;
+    const { context } = await memory.prompt({ session: chat[0].content, turn: `t${turn}`, text: `Message ${turn}` });
+    chat.push({ role: 'user', content: `Message ${turn}` });
+    await requestHistory(settings, chat);
+    chat.push({ role: 'assistant', content: `Answer ${turn}` });
+    return /without a check/.test(context ?? '');
+  };
+  const one = [{ role: 'user', content: 'Chat one' }];
+  const told = [];
+  for (let i = 0; i < 6; i++) told.push(await says(one));
+  assert.deepEqual(told, [false, true, false, false, false, false]);
+  // Another chat is told of, and the first one stays told, also when both go on.
+  const two = [{ role: 'user', content: 'Chat two' }];
+  assert.deepEqual([await says(two), await says(two), await says(two), await says(one), await says(two)],
+    [false, true, false, false, false]);
+  // The service answers for the first chat and is away again: that is told of once more.
+  state.mode = 'ok';
+  assert.equal(await says(one), false);
+  assert.equal(userOf(settings).told.keys.length > 0, true);
+  state.mode = 503;
+  assert.deepEqual([await says(one), await says(one), await says(one)], [false, true, false]);
+  state.mode = 'ok';
+  await says(one);
+  await says(two);
+  assert.equal(userOf(settings).told, undefined, 'nothing is kept once every chat was checked');
   await stub.close();
 });
 
@@ -142,7 +177,7 @@ test('a forget between checks marks the kept ranges, and the next answer renews 
   state.mode = 503;
   const out = await requestHistory(settings, TURN);
   assert.equal(out[0].content, MASKED[0]);
-  assert.match(logOf(settings), /0 sent unchecked, 3 masked from an earlier or unfinished check, 0 masked from current ranges/);
+  assert.match(logOf(settings), /"count":0,"stale":3,"held":3/);
   assert.equal(userOf(settings).notice.stale.length, 3);
 
   state.mode = 'ok';
@@ -172,7 +207,7 @@ test('M3: an answer to a request sent before a forget never makes old ranges cur
   assert.ok(Object.values(userOf(settings).entries).every((entry) => entry.g === A));
   state.mode = 503;
   await requestHistory(settings, TURN);
-  assert.match(logOf(settings), /0 sent unchecked, 3 masked from an earlier or unfinished check, 0 masked from current ranges/);
+  assert.match(logOf(settings), /"count":0,"stale":3,"held":3/);
 
   // Without any header: an id that was already replaced is late whenever it arrives,
   // and can only add to what is kept.
@@ -237,7 +272,7 @@ test('M2: a check cut short never takes away what an earlier answer gave, under 
   assert.ok(entries.every((entry) => entry.g === B && entry.p === 1), 'kept, but not as the full word of generation B');
   state.mode = 503;
   assert.deepEqual(hidden(await requestHistory(settings, TURN)), MASKED);
-  assert.match(logOf(settings), /0 sent unchecked, 3 masked from an earlier or unfinished check, 0 masked from current ranges/);
+  assert.match(logOf(settings), /"count":0,"stale":3,"held":3/);
 
   // An unfinished answer alone is kept as such; the next complete one makes it authoritative.
   const fresh = await testSettings(stub.url, tempDir());
@@ -291,7 +326,7 @@ test('L1: ranges are stored joined, and one malformed text does not unmask the o
   assert.deepEqual(hidden(out), [MASKED[0], 'Nimbus, noted.', 'The weather is mild.']);
   const stored = Object.values(userOf(settings).entries).map((entry) => JSON.stringify(entry.r)).sort();
   assert.deepEqual(stored, ['[[0,6]]', '[]']);
-  assert.match(logOf(settings), /\(answer_part\): 1 sent unchecked/);
+  assert.match(logOf(settings), /answer_part.*"count":1/);
   assert.equal(userOf(settings).notice.unchecked.length, 1);
   await stub.close();
 });
@@ -335,7 +370,7 @@ test('a damaged entry in the file costs its own text only, and is told', async (
   assert.equal(texts.filter((text) => text.includes('██████')).length, 1, 'the other mask still applies');
   assert.equal(texts.filter((text) => text.includes(SECRET)).length, 1);
   assert.equal(texts[2], 'The weather is mild.');
-  assert.match(logOf(settings), /\(http_503\): 1 sent unchecked, 0 masked from an earlier or unfinished check, 2 masked from current ranges/);
+  assert.match(logOf(settings), /http_503.*"count":1,"stale":0,"held":2/);
   assert.equal(userOf(settings).notice.unchecked.length, 1);
   await stub.close();
 });
@@ -421,7 +456,7 @@ test('an older service without a generation still has its ranges kept', async ()
   assert.equal(userOf(settings).generation, null);
   state.mode = 503;
   assert.equal((await requestHistory(settings, TURN))[0].content, MASKED[0]);
-  assert.doesNotMatch(logOf(settings), /not checked/);
+  assert.doesNotMatch(logOf(settings), /unchecked/);
   await stub.close();
 });
 

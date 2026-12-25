@@ -40,13 +40,24 @@ _Memories = Annotated[
     Field(exclude_if=lambda value: not value)]
 
 
+class StayV1(StrictModel):
+    """Words a forget was asked for and left: a memory that stays needs them."""
+
+    model_config = ConfigDict(frozen=True)
+    span: QuoteSpanV1
+    memory_id: Annotated[ULID, OpaqueIdSpec("local")]
+    about: bool = Field(default=False, exclude_if=lambda value: not value)
+    """They only say whom or what the words that went were about, or tell nothing alone."""
+
+
 class ForgetChangedV1(StrictModel):
     """What a person reads otherwise after one forget, by ids and byte ranges, never text.
 
     The Writer's comparison of the forget's whole effect found it before the first write
     (``store.consent.ReadableGuard.planned``), and no commit may change anything else. The
-    request's record keeps it from the transaction that releases the finished forget, so a
-    reply and a repeated reply name the same. The receipt is global and names no row."""
+    request's record keeps it from the transaction that releases the forget, so a reply and a
+    repeated reply name the same: of a forget that ended before its last step, the part that
+    was written. The receipt is global and names no row."""
 
     model_config = ConfigDict(frozen=True)
     taken: _Memories = ()
@@ -59,6 +70,15 @@ class ForgetChangedV1(StrictModel):
         tuple[QuoteSpanV1, ...], BeforeValidator(_array),
         Field(exclude_if=lambda value: not value)] = ()
     """The bytes that were readable in a stored message."""
+    stays: Annotated[
+        tuple[StayV1, ...], BeforeValidator(_array),
+        Field(exclude_if=lambda value: not value)] = ()
+    """The words it was asked for and left, each with a memory that needs them."""
+
+    @property
+    def anything(self) -> bool:
+        """Whether a reader finds anything otherwise."""
+        return bool(self.withheld) or not self.words_only
 
     @property
     def words_only(self) -> bool:
@@ -67,12 +87,19 @@ class ForgetChangedV1(StrictModel):
         return not (self.taken or self.reworded or self.earlier)
 
     def joined(self, other: ForgetChangedV1) -> ForgetChangedV1:
-        """What two forgets changed together."""
+        """What two forgets changed together. Words the one left and the other hid are gone,
+        and so are those a memory needed that went with the other."""
+        gone = {*self.taken, *other.taken}
+        withheld = tuple(dict.fromkeys((*self.withheld, *other.withheld)))
         return ForgetChangedV1(
             taken=tuple(sorted({*self.taken, *other.taken})),
             reworded=tuple(sorted({*self.reworded, *other.reworded})),
             earlier=tuple(sorted({*self.earlier, *other.earlier})),
-            withheld=tuple(dict.fromkeys((*self.withheld, *other.withheld))))
+            withheld=withheld, stays=tuple(dict.fromkeys(
+                stay for stay in (*self.stays, *other.stays) if stay.memory_id not in gone
+                and not any(stay.span.evidence_id == span.evidence_id
+                            and span.byte_start <= stay.span.byte_start
+                            and stay.span.byte_end <= span.byte_end for span in withheld))))
 
 
 class ErasureReceiptResultIndexV1(StrictModel):

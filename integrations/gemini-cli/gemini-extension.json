@@ -1,6 +1,6 @@
 {
   "name": "quotemem",
-  "version": "0.6.5",
+  "version": "0.6.6",
   "description": "QuoteMem long-term memory: saves the conversation, recalls memories with their source quotes, and forgets on request, without any extra step.",
   "contextFileName": "GEMINI.md",
   "mcpServers": {
@@ -24,7 +24,7 @@
     },
     {
       "name": "QuoteMem user id",
-      "description": "Whose memory to use. Leave empty for the OS user name, the default of every QuoteMem adapter.",
+      "description": "Whose memory to use. Leave empty for the name quotemem setup saved, else your OS user name: the default of every QuoteMem adapter.",
       "envVar": "QUOTEMEM_USER_ID"
     }
   ]

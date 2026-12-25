@@ -1,7 +1,7 @@
 {
   "name": "quotemem",
   "displayName": "QuoteMem",
-  "version": "0.6.5",
+  "version": "0.6.6",
   "description": "Auditable long-term memory: saves the conversation every few turns, recalls memories with their source quotes when you ask about the past, and forgets on request, all without extra steps.",
   "author": {
     "name": "Quei"
@@ -25,7 +25,7 @@
     "user_id": {
       "type": "string",
       "title": "Memory owner",
-      "description": "Whose memory to use. Leave empty to use QUOTEMEM_USER_ID, or your OS user name; use the same value in every tool to share one memory."
+      "description": "Whose memory to use. Leave empty to use QUOTEMEM_USER_ID, else the name quotemem setup saved, else your OS user name; use the same value in every tool to share one memory."
     }
   }
 }

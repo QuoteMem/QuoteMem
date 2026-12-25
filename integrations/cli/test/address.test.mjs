@@ -10,6 +10,8 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
+import { HANG_MS } from '../../core/test/helpers.mjs';
+
 const here = path.dirname(fileURLToPath(import.meta.url));
 const CORE = path.join(here, '..', '..', 'core');
 const { addressLines } = await import(pathToFileURL(path.join(here, '..', 'service.mjs')).href);
@@ -87,6 +89,19 @@ test('doctor: a QUOTEMEM_URL on the earlier default address is noted; the defaul
   assert.match(texts(other).join('\n'), /^note the service of this data folder runs at http:\/\/127\.0\.0\.1:9000 .*the plugins use it only with QUOTEMEM_URL=http:\/\/127\.0\.0\.1:9000/m);
 });
 
+test('doctor: an address used without its record is still said to be recorded there', async () => {
+  // On Windows the lookup asks no proof for the default address or a started one (autostart.mjs
+  // serviceUrl), so its source is not `recorded`; doctor asks for the record itself.
+  const box = home();
+  const url = auto.DEFAULT_URL;
+  const recorded = { ...auto, recordedAddress: () => ({ url, pid: 1, release: null, file: 'F' }) };
+  for (const urlSource of ['default', 'started', 'recorded']) {
+    const lines = await addressLines(box.env, { url, urlSource }, recorded, { probe: never });
+    const line = `ok the service runs at ${url}, as it recorded in F`;
+    assert.deepEqual(texts(lines), [line], urlSource);
+  }
+});
+
 // A listener that answers the address proof for one nonce, as the service does at
 // /agent/listener; it prints its port. It runs in its own process, because the
 // settings lookup waits for the proof synchronously.
@@ -123,14 +138,17 @@ function firstLine(stream) {
 test('a recorded address counts when its listener proves the record\'s nonce on Windows, and by its process on POSIX', async () => {
   const box = home();
   const nonce = randomBytes(16).toString('hex');
+  // A hang limit for each part of the proof, whatever the computer's load.
+  const patient = { startMs: HANG_MS, proofMs: HANG_MS };
+  const address = () => auto.recordedAddress(box.env, undefined, undefined, patient);
   const listener = spawn(process.execPath, ['-e', PROVING, nonce], { stdio: ['ignore', 'pipe', 'inherit'] });
   try {
     const url = `http://127.0.0.1:${Number(await firstLine(listener.stdout))}`;
     const file = path.join(box.dataDir, 'service.json');
     fs.writeFileSync(file, JSON.stringify({ url, pid: process.pid, nonce }), { mode: 0o600 });
-    assert.deepEqual(auto.recordedAddress(box.env), { url, pid: process.pid, release: null, file });
+    assert.deepEqual(address(), { url, pid: process.pid, release: null, file });
     fs.writeFileSync(file, JSON.stringify({ url, pid: process.pid, nonce: 'f'.repeat(32) }), { mode: 0o600 });
-    const other = auto.recordedAddress(box.env);
+    const other = address();
     if (process.platform === 'win32') assert.equal(other, null, 'a nonce the listener does not hold');
     else assert.equal(other?.url, url, 'POSIX reads the process, not the listener');
   } finally {

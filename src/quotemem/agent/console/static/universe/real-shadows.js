@@ -1,4 +1,4 @@
-/* QuoteMem memory universe: how often the real skin's sun shadows are drawn (imported by real-env.js).
+/* How often the real skin's sun shadows are drawn (imported by real-env.js).
 
    The sun light fits two shadow maps to the view, one for what is near and one for the rest, and
    three.js draws both every frame. Here each is drawn when it needs it (real-budget.js cascadePlan):

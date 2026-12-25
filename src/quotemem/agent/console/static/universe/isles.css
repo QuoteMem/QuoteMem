@@ -26,7 +26,6 @@ body.skin-isles {
   --isl-grass: #6cc24a;     /* meters: the islands' grass */
   --isl-plate: #241e40;     /* the name plates */
   --isl-plate-text: #fff7e2;
-  --isl-pick0: #4cc6ff; --isl-pick1: #45e0a2; --isl-pick2: #f06ad6; --isl-pick3: #c8ee5c;
   --isl-shadow: 3px 3px 0 var(--isl-ink);
   --isl-soft: 0 6px 18px rgba(31, 26, 48, 0.18);
   --isl-r: 10px;

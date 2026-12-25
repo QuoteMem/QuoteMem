@@ -12,11 +12,6 @@
 
 const NS = "http://www.w3.org/2000/svg";
 
-/* The kinds; any other type is drawn as "other". */
-export const ISLE_ICON_KINDS = Object.freeze([
-  "user", "person", "pet", "organization", "project", "place", "group", "activity", "object", "event", "other",
-]);
-
 /* Each icon on a 24 x 24 grid, stroked in the current colour (2 px, round ends); a shape marked
    `fill` is filled instead. */
 const ICONS = Object.freeze({

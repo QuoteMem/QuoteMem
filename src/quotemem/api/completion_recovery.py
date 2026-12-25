@@ -87,7 +87,7 @@ class CompletionResumeRequestV3(CompletionRecoveryRequestV3):
     It resumes an exhausted allowance or a refused budget (the
     whole-output fault on one unit); the refused unit runs again on
     the same owner and frozen prefix, never re-freezing a recorded unit. It also
-    resumes a provider pause after exhaustion or at the automatic limit, and
+    resumes a provider pause after exhaustion, and
     repairs a quarantined scope (failure cause ``integrity``) by resuming the
     owner its receipt names, which lifts the quarantine. Each
     grants a fresh allowance (``work_budget_ms``, or the scope's own when
@@ -114,7 +114,7 @@ class CompletedAddV1(StrictModel):
     outcome: AddOutcomeV1
     recovery_count: Annotated[int, Field(ge=0, le=MAX_OWNER_RESUMES)]
     skipped: Annotated[bool, Field(exclude_if=lambda value: not value)] = False
-    """An operator skipped the request's quarantined cycle (``store.quarantine_skip``)."""
+    """The request was set aside, unfinished (``store.set_aside``)."""
 
     @classmethod
     def from_completed(cls, value: CompletedAddOutcomeV1) -> CompletedAddV1:
@@ -227,60 +227,6 @@ def parse_completion_request[RequestT: CompletionRecoveryRequestV2 | CompletionR
         return model.model_validate(raw)
     except ValidationError:
         raise QuoteMemError("invalid_request", "Completion recovery fields are invalid") from None
-
-
-class QuarantineSkipRequestV1(StrictModel):
-    """An operator's explicit skip of one user's quarantined cycle (``store.quarantine_skip``).
-
-    Operator-only: nothing skips automatically. It names the owner, budget
-    version and resume count a V3 completion inspection observed, so a cycle
-    that moved since is refused (``operation_conflict``) rather than skipped.
-    """
-
-    model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
-    schema_version: Literal[1]
-    user_id: Annotated[ExternalId, Field(repr=False)]
-    owner_run_id: ULID
-    budget_version: Annotated[int, Field(ge=0)]
-    recovery_count: Annotated[int, Field(ge=0, le=MAX_OWNER_RESUMES)]
-
-    @field_validator("user_id")
-    @classmethod
-    def valid_user(cls, value: str) -> str:
-        try:
-            value.encode("utf-8")
-        except UnicodeEncodeError:
-            raise ValueError("User identity must contain valid Unicode") from None
-        return value
-
-
-def parse_skip_request(raw: object) -> QuarantineSkipRequestV1:
-    """Validate an exact skip request without retaining payload errors."""
-    if isinstance(raw, QuarantineSkipRequestV1):
-        raw = {**raw.__dict__, **(raw.__pydantic_extra__ or {})}
-    try:
-        return QuarantineSkipRequestV1.model_validate(raw)
-    except ValidationError:
-        raise QuoteMemError("invalid_request", "Quarantine skip fields are invalid") from None
-
-
-class QuarantineSkipResponseV1(StrictModel):
-    """What one skip did: the skipped owner, its requests completed as skipped and the
-    stored extraction records it dropped."""
-
-    model_config = ConfigDict(frozen=True)
-    schema_version: Literal[1] = 1
-    owner_run_id: ULID
-    skipped_requests: Annotated[int, Field(ge=0)]
-    dropped_records: Annotated[int, Field(ge=0)]
-
-
-@runtime_checkable
-class QuarantineSkipOperations(Protocol):
-    """The controller's operator-only skip of a quarantined cycle (``store.quarantine_skip``)."""
-
-    def skip_quarantined_cycle(self, request: QuarantineSkipRequestV1) -> QuarantineSkipResponseV1:
-        ...
 
 
 @runtime_checkable

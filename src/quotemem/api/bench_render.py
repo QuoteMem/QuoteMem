@@ -1,6 +1,6 @@
 """V1 Search bytes from mode-checked delivery projections; no I/O or providers."""
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from datetime import UTC, date, datetime, timedelta
 from html import escape
 
@@ -13,10 +13,8 @@ from quotemem.api.bench_temporal import temporal_note
 from quotemem.core.add_read_view import EvidenceRecord
 from quotemem.core.delivery import (
     DeliveryProjection,
-    MemoryMode,
     MemoryPresentation,
     QuoteKey,
-    delivery_projections,
     format_date,
     said_on,
     said_time,
@@ -24,9 +22,9 @@ from quotemem.core.delivery import (
 from quotemem.core.delivery import rendered_quotes as rendered_quotes
 from quotemem.core.entities import QuoteSpanV1
 from quotemem.core.errors import QuoteMemError
-from quotemem.core.query import ReturnedItemV1, ScopeV1
+from quotemem.core.query import ScopeV1
 from quotemem.core.readability import VersionContent
-from quotemem.core.recall_snapshot import RecallSnapshot, SourceRowV2
+from quotemem.core.recall_snapshot import SourceRowV2
 from quotemem.core.run_inputs import MESSAGE_ROLE_TOOL
 from quotemem.core.semantic import UNTRUSTED
 from quotemem.ingestion.sources import LabelView, attribute, source_runs
@@ -249,47 +247,6 @@ def render_projections(
             )
         )
     return SearchResult(tuple(hits))
-
-
-def render_bench(
-    returned: tuple[ReturnedItemV1, ...],
-    *,
-    root: RecallSnapshot,
-    scope: ScopeV1,
-    query_time: int,
-    mode: MemoryMode,
-    speakers: Mapping[QuoteKey, str | None],
-    as_of: int | None = None,
-) -> SearchResult:
-    """Recheck a ranked selection and render its V1 delivery content.
-
-    Args:
-        returned: Strict ranked locators.
-        root: Guarded current or reconstructed knowledge root.
-        scope: Exact authorized scope.
-        query_time: Trusted current readability clock.
-        mode: Explicit Search mode.
-        speakers: Per-span speakers from the frozen LabelView.
-        as_of: Explicit world instant.
-
-    Returns:
-        SearchResult: V1 response values, with no derived groups or status lines.
-
-    Raises:
-        QuoteMemError: If any hit is stale, malformed, or outside its scope.
-    """
-    return render_projections(
-        delivery_projections(
-            root,
-            scope=scope,
-            returned=returned,
-            mode=mode,
-            at_time=query_time,
-            speakers=speakers,
-            as_of=as_of,
-        ),
-        scope=scope,
-    )
 
 
 def frozen_quote_speakers(

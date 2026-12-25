@@ -19,6 +19,7 @@
 // document larger than DOCUMENT_MAX_BYTES gives null.
 import fs from 'node:fs';
 
+import { redactText } from './redact.mjs';
 import { sha16, textOf } from './capture.mjs';
 
 const TAIL_BYTES = 512 * 1024;
@@ -34,7 +35,7 @@ const HEAD_CHARS = 200;
  * a hook saw, without keeping the text.
  */
 export function promptHead(text) {
-  const clean = String(text ?? '')
+  const clean = redactText(String(text ?? '')).text
     .replace(/^[ \t]*<\/?pasted_content\b[^>\n]*>[ \t]*(\r?\n|$)/gm, '')
     .replace(/\s+/g, ' ')
     .trim()
@@ -270,7 +271,9 @@ export const CONVERSATION_MAX_BYTES = 32 * 1024 * 1024;
  *   `tooLarge`: more than CONVERSATION_MAX_BYTES to read, and no `tail`.
  *   Null when it cannot be read.
  */
-export function readConversation(file, { from = 0, guard = null, tail = false } = {}) {
+export function readConversation(file, {
+  from = 0, guard = null, tail = false, digest = sha16
+} = {}) {
   if (typeof file !== 'string' || file.length === 0 || file.length > MAX_PATH_CHARS) return null;
   let fd = null;
   try {
@@ -299,7 +302,9 @@ export function readConversation(file, { from = 0, guard = null, tail = false } 
       if (at <= 0) at = read;
     } else if (base < from) {
       // The guard line must end where the last reading stopped.
-      if (buffer[from - base - 1] !== 0x0a || sha16(lineAt(base, from)) !== guard.hash) return { changed: true };
+      if (buffer[from - base - 1] !== 0x0a || digest(lineAt(base, from)) !== guard.hash) {
+        return { changed: true };
+      }
     }
     const records = [];
     const ends = new Map();
@@ -311,7 +316,9 @@ export function readConversation(file, { from = 0, guard = null, tail = false } 
       ends.set(base + newline + 1, base + at);
       at = newline + 1;
     }
-    const markAt = (offset) => (ends.has(offset) ? { start: ends.get(offset), hash: sha16(lineAt(ends.get(offset), offset)) } : null);
+    const markAt = (offset) => (ends.has(offset)
+      ? { start: ends.get(offset), hash: digest(lineAt(ends.get(offset), offset)) }
+      : null);
     return { turns: turnsFromRecords(records), end: base + at, size, skipped, markAt };
   } catch {
     return null;

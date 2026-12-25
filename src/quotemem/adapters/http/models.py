@@ -7,11 +7,10 @@ Passing these contracts does not prove RowOp admission, storage, or visibility.
 
 from __future__ import annotations
 
-import json
 import re
 from datetime import UTC, datetime
 from decimal import Decimal, DecimalException
-from typing import Annotated, Literal, Self, cast
+from typing import Annotated, Final, Literal, Self, cast
 
 from pydantic import ConfigDict, Field, ValidationError, field_validator, model_validator
 
@@ -20,34 +19,18 @@ from quotemem.core.envelope import ENVELOPE_HEADER
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.ingestion_limits import MAX_ADD_MESSAGES
 from quotemem.core.query import AsOfV1
-from quotemem.core.run_inputs import MESSAGE_ROLE_TOOL, MESSAGE_ROLE_USER
+from quotemem.core.request_json import request_json
+from quotemem.core.run_inputs import MESSAGE_ROLE_TOOL, MESSAGE_ROLE_USER, PrivacyPosition
 from quotemem.core.technical_types import ExternalId
 from quotemem.core.time_order import TimeOrderV1
 from quotemem.ingestion.boundary import AddMessageV1, AddRequestV1, parse_add_request
 from quotemem.store.metadata import StrictModel
 
 
-def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    result: dict[str, object] = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError("Duplicate JSON field")
-        result[key] = value
-    return result
-
-
-def _invalid_constant(_: str) -> object:
-    raise ValueError("Nonfinite JSON number")
-
-
 def _object_body(body: bytes, *, exact_numbers: bool = True) -> dict[str, object]:
     try:
-        value: object = json.loads(
-            body.decode("utf-8"),
-            object_pairs_hook=_unique_object,
-            parse_constant=_invalid_constant,
-            parse_float=Decimal if exact_numbers else float,
-        )
+        value = request_json(
+            body.decode("utf-8"), parse_float=Decimal if exact_numbers else float)
         if not isinstance(value, dict):
             raise ValueError("Expected a JSON object")
         return cast(dict[str, object], value)
@@ -152,7 +135,13 @@ class _EmptyAddRequestV1(AddRequestV1):
     messages: Annotated[tuple[AddMessageV1, ...], Field(max_length=0, repr=False)]
 
 
-def parse_add_body(body: bytes) -> AddRequestV1:
+ARRIVED_SCOPE: Final = "quotemem.privacy_data"
+"""Where the service in front of this adapter says, in the request's scope, under which position
+of the privacy switch the request arrived. No client can say it: a body that names it is
+refused."""
+
+
+def parse_add_body(body: bytes, arrived: PrivacyPosition | None = None) -> AddRequestV1:
     """Normalize one HTTP Add payload before any application side effect.
 
     Messages retain only role, content, timestamp and ``utc_offset_minutes`` (the
@@ -179,6 +168,7 @@ def parse_add_body(body: bytes) -> AddRequestV1:
             Explicit ``source_metadata_version=1`` additionally admits the
             caller's speaker and source participant metadata for user/assistant
             messages. This selector is independent of the HTTP request budget.
+        arrived: The position of the privacy switch (``ARRIVED_SCOPE``).
 
     Returns:
         The immutable Add request, retaining normalized content and message order.
@@ -241,6 +231,9 @@ def parse_add_body(body: bytes) -> AddRequestV1:
                 fields.pop("utc_offset_minutes", None)
         normalized.append(fields)
     raw["messages"] = normalized
+    if "privacy_data" in raw:
+        raise QuoteMemError("invalid_request", "Add request fields are invalid")
+    raw["privacy_data"] = arrived
     if not normalized:
         try:
             return _EmptyAddRequestV1.model_validate(raw)
@@ -461,6 +454,9 @@ class SearchHitV1(_WireModel):
     trust_tier: Literal["untrusted"] | None = Field(
         default=None, exclude_if=lambda value: value is None,
     )
+    kind: Literal["memory", "message"] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
 
     @field_validator("id", "content")
     @classmethod
@@ -484,9 +480,14 @@ class SearchResponseV1(_WireModel):
 
     An empty result serializes as ``{"data":[]}``. Hit identities are unique, so
     a consumer can bind every hit to exactly one memory or Evidence locator.
+    ``keyword_only`` is there only for an interactive answer that compared words alone,
+    with or without a hit.
     """
 
     data: tuple[SearchHitV1, ...]
+    keyword_only: Literal[True] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
 
     @field_validator("data", mode="before")
     @classmethod
@@ -550,7 +551,7 @@ def parse_search_response(body: bytes) -> SearchResponseV1:
 
     Raises:
         QuoteMemError: ``service_unhealthy`` for malformed JSON, any field besides
-            ``data`` (a ``schema_version`` included), repeated identities or
-            invalid hit annotations.
+            ``data`` and ``keyword_only`` (a ``schema_version`` included), repeated
+            identities or invalid hit annotations.
     """
     return SearchResponseV1.from_body(body)

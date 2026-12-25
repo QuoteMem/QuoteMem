@@ -14,7 +14,10 @@ was started):
   the listener admits a request, ``freeze_started_heap`` runs a full collection
   and moves everything still alive to the permanent generation: the loaded
   application and the open workspace's runtime, which live as long as the
-  service. Later full collections no longer traverse them.
+  service. Later full collections no longer traverse them. What the first
+  Searches read of users' memories is built after it
+  (``BenchRuntime.warm_searches``): a frozen reference cycle is never reclaimed,
+  so forgotten text in one would stay in memory.
 
 Nothing is frozen after that. Freezing the survivors of every later full
 collection hid every reference cycle that was alive during one, and under
@@ -127,8 +130,9 @@ def tune_collector() -> bool:
 def freeze_started_heap() -> bool:
     """Collect and freeze the started heap, once per process.
 
-    Only what is alive before the first request is frozen; everything the
-    service builds afterwards stays collectable.
+    Call it before anything reads a user's memories ahead of the first request.
+    Only what is alive now is frozen; everything the service builds afterwards
+    stays collectable.
 
     Returns:
         bool: True when this call froze it; False when an earlier call had.

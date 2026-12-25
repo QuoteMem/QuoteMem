@@ -10,7 +10,7 @@
 // answers 200 when the batch is stored, as before.
 import { SECRETS_HEADER, maskForgotten } from './secrets.mjs';
 import { MAX_ID_CHARS } from './config.mjs';
-import { LOST_EFFECTS, choiceReference, effectCounts, holdsRequest, memoryKey, partOnly, receiptCounts, requestKey, stillOf } from './forget.mjs';
+import { LOST_EFFECTS, choiceReference, effectCounts, goesOn, holdsRequest, memoryKey, partOnly, receiptCounts, requestKey, stillOf } from './forget.mjs';
 import { codeOf, errKind, postJson, retryAfterMs, retryable } from './http.mjs';
 
 export const AUTH_PAUSE_MS = 600_000;
@@ -27,10 +27,10 @@ const POLL_HINT_MAX_MS = 60_000;
  * POST one /memory/add job and say what to do next.
  * @returns {Promise<{kind: 'stored', outcome: string, forgets: object[], asked: number} | {kind: 'deleted'}
  *   | {kind: 'pending', delay: number|null}
- *   | {kind: 'deferred', delay: number}
- *   | {kind: 'error', why: string}
+ *   | {kind: 'deferred', delay: number, reset: number}
+ *   | {kind: 'error', why: string, sent: boolean}
  *   | {kind: 'retry', why: string, delay: number|null} | {kind: 'held', why: string} | {kind: 'auth', status: number, why: string}
- *   | {kind: 'rotate'} | {kind: 'drop', why: string}>}
+ *   | {kind: 'rotate'} | {kind: 'drop', why: string, status: number}>}
  *   `stored`: `forgets` is what the service's in-chat forget did for a
  *   request in the batch (chatForgetsOf: counts only, no words); `asked`,
  *   how many requests to forget it read in the batch, whatever their outcome.
@@ -42,8 +42,9 @@ const POLL_HINT_MAX_MS = 60_000;
  *   `pending`: the service saved the batch and completes it by itself; send
  *   the job again unchanged after `delay` (the service's Retry-After), else
  *   pollDelayMs later, to read the result.
- *   `deferred`: the service's daily spend cap is reached; send it again after `delay` ms.
- *   `error` is a transport failure (the request may have reached the service);
+ *   `deferred`: the service's daily spend cap is reached; send it again after `delay` ms. The
+ *   cap ends by itself in `reset` ms.
+ *   `error` is a transport failure (`sent`: the request may have reached the service);
  *   `held`: not sent, the listener on the service's port failed the check;
  *   `retry` carries the Retry-After hint, if any; `rotate` means the first
  *   attempt ended without an answer and the service closed that request id.
@@ -56,7 +57,7 @@ export async function sendAdd(settings, job, signal) {
   } catch (error) {
     // Not sent: the program on the service's port did not prove it holds the token.
     if (error?.code === 'ELISTENER') return { kind: 'held', why: `listener ${error.kind ?? ''}`.trim() };
-    return { kind: 'error', why: errKind(error) };
+    return { kind: 'error', why: errKind(error), sent: error?.sent === true };
   }
   const { status, data } = response;
   const code = codeOf(response);
@@ -74,7 +75,6 @@ export async function sendAdd(settings, job, signal) {
     // `asked`: the requests to forget the service read in the batch, any outcome.
     const asked = Array.isArray(data?.agent?.forgets) ? data.agent.forgets.length : 0;
     maskForgotten(settings, data?.forgotten_value_digests, data?.forgotten_value_windows);
-    if (data?.agent?.refused_units) return { kind: 'held', why: 'extraction_refused' };
     const choices = [];
     for (const item of asked > 0 ? data.agent.forgets : []) {
       const reference = choiceReference(item);
@@ -85,8 +85,12 @@ export async function sendAdd(settings, job, signal) {
     }
     return { kind: 'stored', outcome, forgets: chatForgetsOf(data), asked, ...(choices.length ? { choices } : {}) };
   }
-  // The agent service's daily spend cap: the batch is kept until the reset.
-  if (status === 429 && code === 'spend_cap_reached') return { kind: 'deferred', delay: deferMs(response) };
+  // The agent service's daily spend cap: the batch is kept until the service takes it.
+  if (status === 429 && code === 'spend_cap_reached') {
+    const delay = deferMs(response);
+    const reset = Number(data?.reset_after_seconds) * 1000;
+    return { kind: 'deferred', delay, reset: reset > delay ? Math.min(DEFER_MAX_MS, reset) : delay };
+  }
   if (status === 409 && code === 'repair_required') return { kind: 'held', why: code };
   if (retryable(response)) return { kind: 'retry', why: code, delay: retryAfterMs(response) };
   // A one-user service does not keep a per-sender tool's users apart: the
@@ -97,7 +101,7 @@ export async function sendAdd(settings, job, signal) {
   // A batch the service acknowledged is never sent under a new id: that
   // would extract it twice.
   if (status === 422 && code === 'operation_conflict' && job.maybeSent && !job.rotated && !job.accepted) return { kind: 'rotate' };
-  return { kind: 'drop', why: `${status} ${code}` };
+  return { kind: 'drop', status, why: code };
 }
 
 const DEFER_MIN_MS = 60_000;
@@ -174,8 +178,8 @@ function lostOf(affected, keyed) {
  * sentences the service could not read or carry out for sure (`not_done`) one stands for
  * all, and none whose request has another outcome here.
  * @returns {{status: 'not_done'|'forgotten'|'nothing_matched'|'pending'|'which_one'|'incomplete'|'left', forgotten: number, withheld: number, bundled: number,
- *   part_only?: true, dependents?: number, unreadable?: number, reworded?: number, affectedKeys?: [string|null, string][],
- *   still?: {key: string, statement: string}[], stillMore?: number, earlier: boolean, key?: string, asked?: string}[]}
+ *   part_only?: true, ended?: 'declined'|'expired', dependents?: number, unreadable?: number, reworded?: number, affectedKeys?: [string|null, string][],
+ *   still?: {key: string, statement: string}[], stillMore?: number, unchecked?: number, earlier: boolean, key?: string, asked?: string}[]}
  */
 export function chatForgetsOf(data) {
   const rows = (Array.isArray(data?.agent?.forgets) ? data.agent.forgets : []).filter((item) => item && typeof item === 'object');
@@ -187,8 +191,10 @@ export function chatForgetsOf(data) {
       const earlier = handledEarlier(item.earlier);
       const key = earlier ? requestKey(item.request) : null;
       return {
-        status: item.status,
+        status: item.status === 'nothing_matched' && goesOn(item) ? 'incomplete' : item.status,
         ...partOnly(item),
+        // How the question about a request ended when its answer took nothing.
+        ...(['declined', 'expired'].includes(item.account?.reason) ? { ended: item.account.reason } : {}),
         forgotten: count(item.forgotten),
         withheld: count(item.withheld_spans),
         ...(item.photo_notice ? { photo_notice: item.photo_notice } : {}),
@@ -196,6 +202,8 @@ export function chatForgetsOf(data) {
         bundled: count(item.bundled),
         ...lostOf(item.affected, earlier),
         ...(['forgotten', 'incomplete', 'left'].includes(item.status) ? stillOf(item) : {}),
+        // How many places, farther from the request than those its readers saw, nobody read.
+        ...(count(item.account?.search?.remaining) ? { unchecked: item.account.search.remaining } : {}),
         earlier,
         ...(key ? { key } : {}),
         // The key the service issued for the request: the plugin's own forget of it may have asked already.

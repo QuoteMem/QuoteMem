@@ -6,6 +6,7 @@ import secrets
 from collections import Counter
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
+from functools import cached_property
 from typing import TYPE_CHECKING, Final
 
 from quotemem.core.early_check import letter_scripts
@@ -15,8 +16,10 @@ from quotemem.core.forget_gate import GateRecord, RoleIndex, Slot
 from quotemem.core.forget_left import currency_anchors
 from quotemem.core.forget_match import clauses
 from quotemem.core.forget_parts import BEARER, PLACE, RELATION, TIME, WHOLE
-from quotemem.core.privacy import clause_words
+from quotemem.core.forget_reword import HAN_CONTRAST, contrast_tail
+from quotemem.core.privacy import clause_words, fact_terms
 from quotemem.core.recall_agent import request_sentences
+from quotemem.core.relearn import RESTATE_TERMS
 from quotemem.core.statement import own_token, token_seq, token_spans
 from quotemem.core.written_names import name_words, unaccented
 from quotemem.forget_kernel.views import hanfold_text
@@ -26,6 +29,8 @@ from quotemem.store.forget_admission import after_action
 if TYPE_CHECKING:
     from quotemem.core.entities import EntityBindingV1
     from quotemem.core.forget_parts import Part, Parts, Wish
+
+type Places = list[tuple[int, int]]
 
 
 def _index(key: bytes, part: Part) -> RoleIndex:
@@ -231,14 +236,37 @@ class Decision:
     independent: bool = False
 
 
+def word_places(text: str) -> Iterator[tuple[frozenset[str], int, int]]:
+    """Each written word's stems and place. A contraction is one word ("don't", "Ana's")."""
+    start = end = -1
+    for _, low, high in token_spans(text, original=True):
+        if end < 0 or text[end:low] not in ("'", "\u2019"):
+            if end >= 0:
+                yield clause_words(text[start:end]), start, end
+            start = low
+        end = high
+    if end >= 0:
+        yield clause_words(text[start:end]), start, end
+
+
 class _Reading:
     """Tokenize a clause once. Cache only widths actually used by the sealed parts."""
 
     def __init__(self, key: bytes, text: str) -> None:
         self.key = key
+        self.text = text
         self.tokens = token_spans(text, original=True)
         self.stems = {form_digest(key, [word]) for word in clause_words(text)}
         self.widths: dict[int, dict[str, list[tuple[int, int]]]] = {}
+
+    @cached_property
+    def stemmed(self) -> dict[str, Places]:
+        """The places of each stem."""
+        found: dict[str, Places] = {}
+        for stems, start, end in word_places(self.text):
+            for stem in stems:
+                found.setdefault(form_digest(self.key, [stem]), []).append((start, end))
+        return found
 
     def spans(self, part: RoleIndex) -> Iterator[tuple[int, int]]:
         for size, hashes in part.phrases.items():
@@ -261,6 +289,17 @@ class _Reading:
                     and len(words) >= slot.end and set(other.spellings).isdisjoint(slot.spellings)):
                 return True
         return False
+
+    def places(self, part: RoleIndex) -> list[Places]:
+        """Every place of the part's written phrase, else of each of its stems."""
+        if phrase := list(self.spans(part)):
+            return [phrase]
+        return [place for stem in part.stems if (place := self.stemmed.get(stem))]
+
+    def mentions(self, part: RoleIndex) -> Places:
+        """Every place that shows the part or one of its words."""
+        return [*self.spans(part), *(place for stem in part.stems
+                                     for place in self.stemmed.get(stem, ()))]
 
     def matches(self, part: RoleIndex) -> bool:
         return (bool(part.stems) and self.stems.issuperset(part.stems)
@@ -293,6 +332,65 @@ def _translations(gate: GateRecord, forms: FormIndexV1,
                 if start and tokens[start - 1][2] in predicates:
                     hits.append((mapped[start][1], mapped[end - 1][2]))
     return hits
+
+
+def _adds(text: str) -> bool:
+    """Whether words beside a fact say something more: a name, a number or two terms."""
+    return (len(fact_terms(text)) >= RESTATE_TERMS or bool(name_words(text))
+            or any(map(str.isdecimal, text)))
+
+
+def _shortest(parts: Sequence[Places]) -> tuple[int, int]:
+    """The shortest stretch that shows a place of every part."""
+    last: dict[int, tuple[int, int]] = {}
+    found: list[tuple[int, int]] = []
+    for place, part in sorted((place, i) for i, places in enumerate(parts) for place in places):
+        last[part] = place
+        if len(last) == len(parts):
+            found.append((min(low for low, _ in last.values()),
+                          max(high for _, high in last.values())))
+    return min(found, key=lambda span: span[1] - span[0])
+
+
+def own_stretch(piece: str, parts: Sequence[Places]) -> tuple[int, int, bool]:
+    """The stretch of a clause that states a fact, without what the clause adds to it.
+
+    Args:
+        piece: A clause that states the fact.
+        parts: The places of each part of the fact that the clause shows, at least one part.
+
+    Returns:
+        The shortest stretch that shows every part, with the fact's words beside it, the light
+        words before it ("I'm", "my") and an end of the clause that adds nothing; and whether
+        it states the fact. A clause can name a value only to set it aside for another
+        ("Bergen now, not Oslo"). The stretch is then that value.
+    """
+    start, end = _shortest(parts)
+    rest = list(piece)
+    for low, high in (place for places in parts for place in places):
+        rest[low:high] = " " * (high - low)
+    other = "".join(rest)
+    # A contrast sets a value aside when its own word is none of the fact's.
+    at = aside = end
+    if (denied := contrast_tail(piece)) is not None:
+        at, aside = len(denied[0]) - 1, piece.rindex(denied[1])
+    elif (contrast := HAN_CONTRAST.search(piece)) is not None:
+        at = contrast.start()
+        aside = at + 1
+    if (start < at < aside < end and clause_words(other[start:at])
+            and clause_words(other[at:aside]) and not _adds(other[aside:])):
+        said = [place for places in parts for place in places if place[0] >= aside]
+        return min(low for low, _ in said), max(high for _, high in said), False
+    for stems, low, high in reversed(list(word_places(piece[:start]))):
+        if stems and other[low:high].strip():
+            break
+        start = low
+    last = end
+    for _, low, high in word_places(piece[last:]):
+        if other[last + low:last + high].strip():
+            break
+        end = last + high
+    return start if _adds(other[:start]) else 0, end if _adds(other[end:]) else len(piece), True
 
 
 def _decide(gate: GateRecord, forms: FormIndexV1, piece: str, offset: int,
@@ -336,7 +434,15 @@ def _decide(gate: GateRecord, forms: FormIndexV1, piece: str, offset: int,
                                    for word in clause_words(piece[left:right]))
             if read.stems - covered:
                 return
-        yield Decision(*span, True, span)
+        # What another language adds to a translation has no words to compare.
+        start, end, states = (0, len(piece), True) if translated else own_stretch(piece, [
+            places for part in (gate.bearer, gate.relation, *gate.targets)
+            for places in read.places(part)])
+        yield Decision(offset + start, offset + end, states, span)
+        # A value said again beside the fact is forgotten there too.
+        for low, high in {place for part in gate.targets for place in read.mentions(part)}:
+            if low < start or end < high:
+                yield Decision(offset + low, offset + high, False, span)
         return
     # A detail wish preserves the predicate. Hide the selected value only.
     for part in gate.targets:
@@ -373,12 +479,17 @@ def gate_ranges(gate: GateRecord, forms: FormIndexV1, text: str, *,
 
 
 def uncovered(text: str, hits: Sequence[Decision]) -> str:
-    """Leave offsets intact when an unresolved spelling needs the import guard."""
+    """Leave offsets intact when an unresolved spelling needs the import guard.
+
+    A clause that was read is settled. One that states the fact is settled where it does.
+    """
     if not hits:
         return text
+    stated = {hit.assertion for hit in hits if hit.review}
     pieces: list[str] = []
     end = 0
-    for low, high in sorted({hit.assertion for hit in hits}):
+    for low, high in sorted({(hit.start, hit.end) if hit.assertion in stated else hit.assertion
+                             for hit in hits}):
         if end < low:
             pieces.append(text[end:low])
         if end < high:

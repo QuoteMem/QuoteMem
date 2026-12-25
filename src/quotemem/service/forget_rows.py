@@ -15,26 +15,27 @@ Design: ``PLAN.md`` section 2.5. Lane ``plans`` owns this module.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from typing import TYPE_CHECKING, cast
 
-from quotemem.core.entities import DESCRIPTIVE, MemorySnapshotV2, QuoteSpanV1, given_naming
+from quotemem.core.delivery import instant
+from quotemem.core.entities import DESCRIPTIVE, QuoteSpanV1, given_naming
 from quotemem.core.recall import SUMMARY_ONLY_ORIGINS
+from quotemem.core.recall_agent import request_sentences
 from quotemem.core.run_inputs import MESSAGE_ROLE_USER
 from quotemem.core.statement import token_contained
+from quotemem.core.time_zone import wall_clock
 from quotemem.forget.units import CandidateRow, standing
-from quotemem.service.forget_evidence import quote_texts
+from quotemem.service.forget_evidence import grouped_quotes, original_evidence, quote_texts
 from quotemem.store.candidate_rows import candidate_rows
 from quotemem.store.entity_ops import TxnRows
-from quotemem.store.indexed import EvidenceRows, MemoryTableRows
-from quotemem.store.memory_commit import readability
 
 if TYPE_CHECKING:
     from quotemem.core.entities import QuoteSpanV1
     from quotemem.core.query import ScopeV1
-    from quotemem.core.readability import Readability
     from quotemem.service.forget_core import Rows
     from quotemem.service.forget_told import Reach
+    from quotemem.store.scope_reading import ScopeReading
     from quotemem.store.writer import Writer
 
 # The lifecycle state of an Item that no read shows whatever its head says.
@@ -43,27 +44,36 @@ _ACTIVE = "active"
 _USER_MESSAGE = "user_message"
 
 
-def candidate_row(
-    writer: Writer, read: Readability, item: Mapping[str, Any], head: Mapping[str, Any],
-    snapshot: MemorySnapshotV2, *, why: str = "",
-) -> CandidateRow:
-    """One stored memory as a candidate, read by its head."""
-    quotes = tuple(snapshot.quote_spans)
-    shown = [read.p_span(span) for span in quotes]
-    texts = quote_texts(writer, [span for span, ok in zip(quotes, shown, strict=True) if ok])
-    readable = iter(texts)
-    return CandidateRow(
-        memory_id=item["object_id"], revision_id=head["object_id"],
-        statement=snapshot.statement, statement_digest=snapshot.statement_digest,
-        lifecycle=item["lifecycle_state"], readable=read.p_ver(snapshot), quotes=quotes,
-        quote_texts=tuple(next(readable) if ok else "" for ok in shown),
-        groups=tuple(tuple(group) for group in snapshot.support_groups),
-        entity_id=snapshot.entity_id, about=tuple(snapshot.about_entity_ids),
-        names=tuple(entry.name for entry in given_naming(snapshot.naming)),
-        keywords=tuple(snapshot.keywords), why=why,
-        sensitive=bool(snapshot.sensitivity_classes),
-        labels=tuple(entry.name for entry in snapshot.naming
-                     if entry.name_kind == DESCRIPTIVE))
+def _quoted(reading: ScopeReading, places: Sequence[int]) -> Iterator[list[str]]:
+    return grouped_quotes(reading.writer, (reading.snapshot(place).quote_spans
+                                           for place in places), whole=reading.scope)
+
+
+def _pool(reading: ScopeReading) -> tuple[CandidateRow, ...]:
+    """`StoreRows.pool` of a reading at its moment."""
+    read = reading.reads()
+    # The quotes of a summary cover a whole session: it is withdrawn, never taken.
+    places = [place for place in reading.readable_places()
+              if reading.items[place]["lifecycle_state"] != _ERASED
+              and reading.snapshot(place).origin not in SUMMARY_ONLY_ORIGINS]
+    found: list[CandidateRow] = []
+    for place, texts in zip(places, reading.sourced(places, _quoted), strict=True):
+        item, snapshot = reading.items[place], reading.told(place)
+        quotes = tuple(snapshot.quote_spans)
+        found.append(CandidateRow(
+            memory_id=item["object_id"], revision_id=item["current_revision_id"],
+            statement=snapshot.statement, statement_digest=snapshot.statement_digest,
+            lifecycle=item["lifecycle_state"], readable=True, quotes=quotes,
+            quote_texts=tuple(text if read.p_span(span) else ""
+                              for span, text in zip(quotes, texts, strict=True)),
+            groups=tuple(tuple(group) for group in snapshot.support_groups),
+            entity_id=snapshot.entity_id, about=tuple(snapshot.about_entity_ids),
+            names=tuple(entry.name for entry in given_naming(snapshot.naming)),
+            keywords=tuple(snapshot.keywords),
+            sensitive=bool(snapshot.sensitivity_classes),
+            labels=tuple(entry.name for entry in snapshot.naming
+                         if entry.name_kind == DESCRIPTIVE)))
+    return tuple(found)
 
 
 class StoreRows:
@@ -90,14 +100,56 @@ class StoreRows:
 
         writer = self._writer
         with writer.write_scope():
-            txn = TxnRows(writer, scope.scope_kind, scope.scope_id, 0, self._clock(), "")
-            rows = txn.pages(EvidenceRows(scope_kind=scope.scope_kind, scope_id=scope.scope_id))
+            rows = writer.scope_messages().read(writer, scope.scope_kind, scope.scope_id)
             return requested_ranges(writer, scope.scope_id, statement, rows)
 
     def said(self, spans: Sequence[QuoteSpanV1]) -> Sequence[tuple[QuoteSpanV1, str]]:
         """Each span of a message that can still be read, with its words."""
         return [(span, text) for span, text in zip(
             spans, quote_texts(self._writer, spans), strict=True) if text.strip()]
+
+    def sentences(
+        self, spans: Sequence[QuoteSpanV1]) -> Mapping[QuoteSpanV1, tuple[QuoteSpanV1, str]]:
+        """The sentence, or the sentences, of a message that each span stands in, with their
+        place, as they can still be read."""
+        writer = self._writer
+        whole: dict[str, QuoteSpanV1] = {}
+        with writer.write_scope():
+            for span in spans:
+                if span.evidence_id not in whole and (
+                        row := original_evidence(writer, span.evidence_id)) is not None:
+                    whole[span.evidence_id] = QuoteSpanV1(
+                        evidence_id=span.evidence_id, byte_start=row["byte_start"],
+                        byte_end=row["byte_start"] + len(row["text"].encode()))
+        texts = {part.evidence_id: (part.byte_start, text)
+                 for part, text in self.said(list(whole.values()))}
+        found: dict[QuoteSpanV1, tuple[QuoteSpanV1, str]] = {}
+        for span in spans:
+            base, text = texts.get(span.evidence_id, (0, ""))
+            low, high = (len(text.encode()[:at - base].decode(errors="ignore"))
+                         for at in (span.byte_start, span.byte_end))
+            around = [(a, b) for a, b in request_sentences(text) if a < high and low < b]
+            if around:
+                start, end = around[0][0], around[-1][1]
+                at = base + len(text[:start].encode())
+                found[span] = span.model_copy(update={
+                    "byte_start": at,
+                    "byte_end": at + len(text[start:end].encode())}), text[start:end]
+        return found
+
+    def days(self, spans: Sequence[QuoteSpanV1]) -> Mapping[QuoteSpanV1, str]:
+        """The day the message of each span was said on, on its sender's clock."""
+        found: dict[QuoteSpanV1, str] = {}
+        with self._writer.write_scope():
+            for span in spans:
+                row = self._writer.get_row("evidence", span.evidence_id)
+                if row is None or (at := row["source_observed_at"]) is None:
+                    continue
+                offset = cast(Mapping[str, int | None], row["source_descriptor"] or {}).get(
+                    "utc_offset_minutes")
+                if (moment := instant(wall_clock(at, offset))) is not None:
+                    found[span] = moment.date().isoformat()
+        return found
 
     def given(self, scope: ScopeV1, memory_ids: Sequence[str]) -> Mapping[str, CandidateRow]:
         """`heads`, for a read-back: whatever of them the store still gives."""
@@ -111,12 +163,11 @@ class StoreRows:
         """
         writer = self._writer
         with writer.write_scope():
-            txn = TxnRows(writer, scope.scope_kind, scope.scope_id, 0, self._clock(), "")
             messages = [(row["role"] == MESSAGE_ROLE_USER, QuoteSpanV1(
                 evidence_id=row["object_id"], byte_start=row["byte_start"],
                 byte_end=row["byte_start"] + len(row["text"].encode())), str(row["text"]))
-                for row in txn.pages(EvidenceRows(
-                    scope_kind=scope.scope_kind, scope_id=scope.scope_id))
+                for row in writer.scope_messages().read(
+                    writer, scope.scope_kind, scope.scope_id)
                 if row["state"] == _ACTIVE and row["request_id"] != own and row["text"]]
         found: dict[str, tuple[QuoteSpanV1, ...]] = {}
         for form in forms:
@@ -133,28 +184,8 @@ class StoreRows:
         whose head still reads (the memory list shows those as past)."""
         writer = self._writer
         with writer.write_scope():
-            txn = TxnRows(writer, scope.scope_kind, scope.scope_id, 0, self._clock(), "")
-            read = readability(txn)
-            query = MemoryTableRows(scope_kind=scope.scope_kind, scope_id=scope.scope_id,
-                                    after_commit_seq=None)
-            rows = self._candidates(txn, read, txn.heads(txn.pages(query), sources=True))
-        return [row for row in rows.values()
-                if row.readable and row.lifecycle != _ERASED]
-
-    def _candidates(
-        self, txn: TxnRows, read: Readability,
-        heads: Iterable[tuple[Mapping[str, Any], Mapping[str, Any] | None]],
-    ) -> dict[str, CandidateRow]:
-        found: dict[str, CandidateRow] = {}
-        for item, head in heads:
-            if head is None:
-                continue
-            snapshot = MemorySnapshotV2.model_validate(head["snapshot"])
-            if snapshot.origin in SUMMARY_ONLY_ORIGINS:
-                continue  # Its quotes cover a whole session: it is withdrawn, never taken.
-            row = candidate_row(self._writer, read, item, head, txn.named_as_told(head, snapshot))
-            found[row.memory_id] = row
-        return found
+            return writer.scope_readings().of(TxnRows(
+                writer, scope.scope_kind, scope.scope_id, 0, self._clock(), "")).whole(_pool)
 
 
 class ReachedRows:
@@ -176,6 +207,13 @@ class ReachedRows:
 
     def said(self, spans: Sequence[QuoteSpanV1]) -> Sequence[tuple[QuoteSpanV1, str]]:
         return self.every.said(spans)
+
+    def sentences(
+        self, spans: Sequence[QuoteSpanV1]) -> Mapping[QuoteSpanV1, tuple[QuoteSpanV1, str]]:
+        return self.every.sentences(spans)
+
+    def days(self, spans: Sequence[QuoteSpanV1]) -> Mapping[QuoteSpanV1, str]:
+        return self.every.days(spans)
 
     def pool(self, scope: ScopeV1) -> Sequence[CandidateRow]:
         return [row for row in self.every.pool(scope) if self._reach.eligible(row.quotes)]

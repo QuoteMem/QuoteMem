@@ -20,30 +20,30 @@ from quotemem.core.run_inputs import (
     SessionBusinessKeyV1,
     SessionDurableRunInputV1,
 )
+from quotemem.core.storage_faults import storage_fault
 from quotemem.core.technical_types import RequestProgressV1
 from quotemem.ingestion.boundary import AddAdmissionBinding
 from quotemem.store.domain import SessionTargetRunRowV1
 from quotemem.store.indexed import ArtifactRows, IndexedQuery, IndexedReader, RunRows
+from quotemem.store.proof_reads import proved
 from quotemem.store.writer import Writer
 
 
 @dataclass(frozen=True)
 class DurableReplayProof:
-    """A complete surviving-family proof at one observed Writer generation.
+    """A complete surviving-family proof of one moment.
 
     Attributes:
         latest_run: Highest surviving Run generation, independent of ULID order.
         witness: Attached historical receipt from the highest generation that has one.
         family_count: Number of surviving family rows checked.
         durable_witness_count: Number of attached durable receipts checked.
-        ref_generation: Observed in-process mutation token; callers retry if stale.
     """
 
     latest_run: SessionTargetRunRowV1
     witness: SessionDurableRunInputV1
     family_count: int
     durable_witness_count: int
-    ref_generation: int
 
 
 def _pages(reader: IndexedReader, query: IndexedQuery) -> Iterator[dict[str, Any]]:
@@ -95,7 +95,7 @@ def _received_transport(
 
 
 def _verify(
-    writer: Writer, binding: AddAdmissionBinding, ledger_binding: RequestProgressV1, generation: int
+    writer: Writer, binding: AddAdmissionBinding, ledger_binding: RequestProgressV1,
 ) -> DurableReplayProof:
     reader = IndexedReader(
         writer.runtime.workspace,
@@ -192,7 +192,7 @@ def _verify(
         _creator_transport(writer, reader, run.object_id)
     if latest is None or selected is None:
         raise QuoteMemError("service_unhealthy", "Ledger has no proved surviving durable family")
-    return DurableReplayProof(latest, selected, count, witnesses, generation)
+    return DurableReplayProof(latest, selected, count, witnesses)
 
 
 def _previous_generation(run: SessionTargetRunRowV1) -> None:
@@ -222,13 +222,12 @@ def verify_durable_replay(
     Raises:
         QuoteMemError: service_unhealthy for missing/corrupt witness or unexpected raw
             staging; operation_conflict for different admission bytes only after
-            proof succeeds; reception_stale when concurrent writes require a retry;
-            unsupported_variant for requests outside ordinary messages Add.
+            proof succeeds; unsupported_variant for requests outside ordinary messages Add.
 
     Notes:
-        Indexed scans and logical reads occur outside the Writer commit mutex.
-        A short before/after mutation-token check detects concurrent changes;
-        reception_stale is a retry signal, never corruption evidence. The caller
+        Indexed scans and logical reads occur outside the Writer commit mutex, until
+        concurrent writes overtook them often enough (``proof_reads.proved``): what a scan
+        finds beside such a write is never corruption evidence. The caller
         retains session ownership and rechecks current grants/fences before reply.
         No provider is called, no bytes are deleted, and no receipt is adopted.
     """
@@ -236,24 +235,18 @@ def verify_durable_replay(
         binding.admission.request_payload, MessagesRequestPayloadV1
     ):
         raise QuoteMemError("unsupported_variant", "Replay proof requires an ordinary messages Add")
-    with writer.mutex:
-        generation = writer.ref_generation
-    error: Exception | None = None
-    proof: DurableReplayProof | None = None
     try:
         ledger = RequestProgressV1.model_validate(vars(ledger_binding))
-        proof = _verify(writer, binding, ledger, generation)
-    except Exception as caught:
-        error = caught
-    with writer.mutex:
-        if writer.ref_generation != generation:
-            raise QuoteMemError("reception_stale", "Concurrent writes require another replay proof")
-    if error is not None:
-        if isinstance(error, QuoteMemError) and error.code == "service_unhealthy":
-            raise error
+        with proved(writer, lambda: writer.mutex,
+                    lambda: _verify(writer, binding, ledger)) as current:
+            proof = current
+    except Exception as error:
+        if storage_fault(error) is not None or (
+            isinstance(error, QuoteMemError) and error.code == "service_unhealthy"
+        ):
+            raise
         raise QuoteMemError("service_unhealthy",
                             "Stored replay evidence cannot be verified") from None
-    assert proof is not None
     if ledger_binding.admission_digest != binding.admission_digest:
         raise QuoteMemError("operation_conflict",
                             "This request identity binds different input bytes")

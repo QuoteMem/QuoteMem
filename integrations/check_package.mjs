@@ -151,7 +151,7 @@ if (process.argv.includes('--pack') || process.argv.includes('--install')) {
     'integrations/cli/install.mjs', 'integrations/cli/service.mjs', 'integrations/cli/open.mjs', 'integrations/cli/setup-ui.mjs', 'integrations/cli/setup-ui/index.html', 'integrations/cli/setup-ui/setup.js', 'integrations/cli/setup-ui/setup.css', 'integrations/cli/desktop.mjs', 'integrations/cli/import-offer.mjs', 'integrations/dsh/automem.mjs', 'integrations/dsh/skills/quotemem/SKILL.md',
     'integrations/hooks/hosts.mjs', 'integrations/hooks/env.mjs', 'integrations/hooks/mcp.mjs', 'integrations/hooks/core/index.mjs',
     'integrations/claude-code/scripts/hook.mjs', 'integrations/claude-code/core/index.mjs', 'integrations/claude-code/server.mjs',
-    'integrations/codex/hook.mjs', 'integrations/codex/install.mjs', 'integrations/codex/server.mjs', 'integrations/codex/core/index.mjs',
+    'integrations/codex/hook.mjs', 'integrations/codex/install.mjs', 'integrations/codex/server.mjs', 'integrations/codex/toml.mjs', 'integrations/codex/core/index.mjs',
     'integrations/opencode/adapter.js', 'integrations/opencode/mcp.js', 'integrations/opencode/package.json', 'integrations/opencode/core/index.mjs',
     'integrations/openclaw/openclaw.plugin.json', 'integrations/openclaw/server.mjs', 'integrations/openclaw/core/index.mjs',
     'integrations/gemini-cli/gemini-extension.json', 'integrations/gemini-cli/hooks/hooks.json', 'integrations/gemini-cli/core/index.mjs',

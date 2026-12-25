@@ -14,7 +14,12 @@ import { Writable } from 'node:stream';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-import { plainHttpUrl } from '../core/autostart.mjs';
+import { isLoopbackUrl, plainHttpUrl, serviceEnvProblem, uvFailure } from '../core/autostart.mjs';
+import { homeDir } from '../core/proc.mjs';
+import { flag, hostEnv } from '../core/config.mjs';
+import { reportLines } from '../core/log.mjs';
+import { diskProblem, queuedLine, stateFolders } from '../core/folders.mjs';
+import { modelDownload } from './local-model.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const core = (name) => import(pathToFileURL(path.join(here, '..', 'core', name)).href);
@@ -51,24 +56,31 @@ const COMPETITION = Object.freeze({
   QUOTEMEM_EMBED_MODEL: 'qwen3.7-text-embedding',
 });
 
+/** The name a store has for the local model that QuoteMem downloads (agent/model_cache.py). */
 export const LOCAL_MODEL = 'quotemem-qwen3-0.6b-q8-v1';
 
+/** The service names the local model itself: the downloaded one, or the file QUOTEMEM_LOCAL_MODEL gives. */
 export function useLocal(values) {
   delete values.QUOTEMEM_EMBED_BASE_URL;
   delete values.QUOTEMEM_EMBED_API_KEY;
+  delete values.QUOTEMEM_EMBED_MODEL;
   values.QUOTEMEM_EMBED_PROVIDER = 'local';
-  values.QUOTEMEM_EMBED_MODEL = LOCAL_MODEL;
   return values;
 }
+
+/** Whether a provider at `url` is called with a key: a server on this computer may have none. */
+export const needsKey = (url) => !isLoopbackUrl(url ?? '');
 
 // Do this before saving even if the user skips the online check.
 export function fitsStore(dataDir, values, previous) {
   const local = values.QUOTEMEM_EMBED_PROVIDER === 'local';
-  if (!local && previous.QUOTEMEM_EMBED_PROVIDER !== 'local') return true;
-  if (local && (previous.QUOTEMEM_EMBED_COMMAND || ['0', 'false'].includes(previous.QUOTEMEM_EMBED_SEND_DIMENSIONS))) return false;
+  if (!local && word(previous.QUOTEMEM_EMBED_PROVIDER) !== 'local') return true;
+  if (local && (word(previous.QUOTEMEM_EMBED_COMMAND) || !flag(previous.QUOTEMEM_EMBED_SEND_DIMENSIONS, true))) return false;
+  // Only the service can name another model file: it compares that one with the store.
+  if (local && previous.QUOTEMEM_LOCAL_MODEL) return true;
   try {
     const binding = JSON.parse(fs.readFileSync(path.join(dataDir, 'agent.json'), 'utf8'));
-    return binding.embedding_model === values.QUOTEMEM_EMBED_MODEL && (!local || binding.embedding_dimensions === 1024);
+    return binding.embedding_model === (local ? LOCAL_MODEL : values.QUOTEMEM_EMBED_MODEL);
   } catch (error) {
     return error.code === 'ENOENT';
   }
@@ -112,17 +124,23 @@ const REVIEW = 'QUOTEMEM_REVIEW';
 const USER = 'QUOTEMEM_USER_ID';
 const MAX_USER_CHARS = 1024;
 const REVIEW_NAMES = Object.keys(REVIEWS);
-const normalReview = (value) => String(value ?? '').trim().toLowerCase();
+/** A word of the settings as the service reads it: in any letter case, and '' for an empty line. */
+const word = (value) => String(value ?? '').trim().toLowerCase();
 
-/**
- * The review service.env gives a new store: `{value, source}`, where source is
- * `service.env` or `default` (unset: the service's standard), and `value` is
- * null for a value the service would refuse.
- */
+/** The review service.env gives a new store; null for a value the service would refuse. */
 export function reviewOf(serviceEnv) {
-  const saved = normalReview(serviceEnv?.[REVIEW]);
-  if (!saved) return { value: DEFAULT_REVIEW, source: 'default' };
-  return { value: REVIEW_NAMES.includes(saved) ? saved : null, source: 'service.env' };
+  const saved = word(serviceEnv?.[REVIEW]) || DEFAULT_REVIEW;
+  return REVIEW_NAMES.includes(saved) ? saved : null;
+}
+
+/** The review of the store in `dataDir`, by the store's own file; null when there is none to read. */
+export function storeReview(dataDir) {
+  try {
+    const { add_mode: mode, review } = JSON.parse(fs.readFileSync(path.join(dataDir, 'workspace', 'workspace.json'), 'utf8')).providers;
+    return review ?? { agent: DEFAULT_REVIEW, full: 'full' }[mode] ?? 'fast';
+  } catch {
+    return null;
+  }
 }
 
 /** The variables `setup` writes; any other line of service.env is kept as it is. */
@@ -133,6 +151,9 @@ export const MANAGED = [
   REVIEW, USER,
 ];
 const KEYS = new Set(['QUOTEMEM_CHAT_API_KEY', 'QUOTEMEM_EMBED_API_KEY']);
+/** Those that take one of a few words: setup compares and writes them in their one spelling. */
+const WORDS = new Set(['QUOTEMEM_CHAT_STRUCTURED_OUTPUT', 'QUOTEMEM_CHAT_REASONING', 'QUOTEMEM_EMBED_PROVIDER', REVIEW]);
+const BUDGET = 'QUOTEMEM_DAILY_BUDGET_USD';
 const STRUCTURED = new Set(['json_schema', 'json_object']);
 /** The options that set one value each, with the variable they set. */
 const VALUE_OPTIONS = [
@@ -162,15 +183,15 @@ presets (--preset NAME):
   local     fast chat through Model Studio and Qwen3 embeddings on
             this computer (about 665 MB on first use).
   custom    any OpenAI-compatible chat and embedding endpoints, models and
-            keys.
+            keys. A server on this computer (http://127.0.0.1:...) needs no key.
 Default, fast and local take a Model Studio API key from ${MODEL_STUDIO_CONSOLE}
 (China region). A DeepSeek platform key or an international Model Studio key
 is refused there.
 
 review (--review NAME; asked after the models, Enter keeps the saved one,
 else standard). It decides whether a new memory repeats, updates or corrects
-a stored one, and it is fixed when the memory store is created: to change it
-within the same release, rebuild the store (\`quotemem rebuild --from <data dir>
+a stored one, and it is fixed when the memory store is created: to change it,
+rebuild the store with this release (\`quotemem rebuild --from <data dir>
 --to <new data dir> --review NAME\`, then point QUOTEMEM_DATA_DIR at the new one).
   fast      local review rules only, as in the competition submission: no
             review calls, the fastest and cheapest. A change said outright
@@ -181,7 +202,8 @@ within the same release, rebuild the store (\`quotemem rebuild --from <data dir>
             careful, with the most model calls.
 
 options (each skips its question):
-  --local-embeddings             Qwen3 0.6B on this computer (about 665 MB on first use)
+  --local-embeddings             Qwen3 0.6B on this computer (about 665 MB on first use), or
+               the GGUF embedding model QUOTEMEM_LOCAL_MODEL names in service.env
   --preset default|fast|custom|local   (the fast preset turns thinking off; it is not
                the fast review)
   --review fast|standard|full         written as QUOTEMEM_REVIEW
@@ -211,7 +233,8 @@ Every value stays editable in ~/.quotemem/service.env; for example
 QUOTEMEM_CHAT_REASONING=${CHAT_REASONING.off} turns thinking off. The memory
 review's judge uses the chat model unless QUOTEMEM_JUDGE_MODEL (and
 QUOTEMEM_JUDGE_BASE_URL, QUOTEMEM_JUDGE_API_KEY) name another. The memory
-console's Settings shows the models and changes them, checked and saved here.
+console's Settings page changes the models of the running service; that choice
+counts before this file until you run setup again.
 `;
 
 export function validUrl(value) {
@@ -225,12 +248,34 @@ export function validUrl(value) {
   }
 }
 
-function sameHost(a, b) {
+export function sameHost(a, b) {
   try {
     return new URL(a).host === new URL(b).host;
   } catch {
     return false;
   }
+}
+
+/** What `addressOf` says of the model on this computer. */
+const LOCAL = 'local';
+
+/**
+ * Where the service asks a part of the models (CHAT, JUDGE or EMBED) under these lines, as
+ * core/model_identity.py resolves it: its own address, else that of the provider it names, else
+ * where chat is asked.
+ */
+export function addressOf(lines, part) {
+  const provider = word(lines[`QUOTEMEM_${part}_PROVIDER`]);
+  if (provider === LOCAL) return LOCAL;
+  const own = lines[`QUOTEMEM_${part}_BASE_URL`];
+  if (!own && !provider && part !== 'CHAT') return addressOf(lines, 'CHAT');
+  return (own || lines.DASHSCOPE_BASE_URL || DASHSCOPE_URL).replace(/\/+$/, '');
+}
+
+/** The saved key of a part, when the new `values` ask it at the address the key was saved for. */
+export function savedKey(previous, values, part) {
+  const key = previous[`QUOTEMEM_${part}_API_KEY`];
+  return key && addressOf(previous, part) === addressOf({ ...others(previous), ...values }, part) ? key : '';
 }
 
 const printable = (value) => /^[\x20-\x7e]+$/.test(value) && value.trim() === value;
@@ -435,12 +480,12 @@ async function askName(ask, question, fallback) {
   }
 }
 
-async function askKey(ask, label, saved, fallbackLabel, out, where = null) {
-  const hint = saved ? 'Enter keeps the saved key' : fallbackLabel ? `Enter uses ${fallbackLabel}` : null;
+async function askKey(ask, label, saved, fallbackLabel, out, where = null, needed = true) {
+  const hint = saved ? 'Enter keeps the saved key' : fallbackLabel ? `Enter uses ${fallbackLabel}` : needed ? null : 'Enter for none';
   const notes = [where, hint].filter(Boolean).join('; ');
   for (;;) {
     const key = await ask(`${label}${notes ? ` (${notes})` : ''}: `, { secret: true });
-    if (key === '' && (saved || fallbackLabel)) return null;
+    if (key === '' && (saved || fallbackLabel || !needed)) return null;
     if (key && printable(key) && !/\s/.test(key)) return key;
     out.write(key ? '  a key is printable text without spaces\n' : '  a key is needed\n');
   }
@@ -448,12 +493,69 @@ async function askKey(ask, label, saved, fallbackLabel, out, where = null) {
 
 /** The preset whose model values `values` holds, keys and the review aside, else null. */
 export function presetOf(values) {
+  if (values.QUOTEMEM_EMBED_PROVIDER === 'local') values = useLocal({ ...values });
   for (const [name, preset] of Object.entries(PRESETS)) {
     const names = new Set([...Object.keys(preset.values), ...MANAGED.filter((n) => !KEYS.has(n) && n !== REVIEW && n !== USER)]);
     if ([...names].every((n) => (values[n] ?? '') === (preset.values[n] ?? ''))) return name;
   }
   return null;
 }
+
+/** The lines of service.env that setup asks nothing about. */
+const others = (lines) => Object.fromEntries(Object.entries(lines).filter(([name]) => !MANAGED.includes(name)));
+
+/** The address and the model a part of the models is asked at; a judge without its own is chat. */
+function askedAt(lines, part) {
+  const own = (name) => lines[`QUOTEMEM_${part}_${name}`];
+  const address = addressOf(lines, part);
+  if (address === LOCAL) return LOCAL;
+  const follows = part === 'JUDGE' && !own('PROVIDER') && !own('MODEL') && !own('BASE_URL');
+  return `${address} ${(follows ? lines.QUOTEMEM_CHAT_MODEL : own('MODEL')) || ''}`;
+}
+
+/**
+ * The lines of service.env that setup asks nothing about, as they go with new `values`. A key
+ * goes only to the address it was given for: where chat moves, a judge with a key and no address
+ * stays at chat's earlier one, and a judge at another address keeps the key it had from chat. A
+ * price goes with its model and address, and a daily budget with the prices it counts by.
+ */
+export function keptLines(previous, values) {
+  const kept = others(previous);
+  const now = () => ({ ...kept, ...values });
+  const had = (part) => previous[`QUOTEMEM_CHAT_${part}`];
+  const judged = addressOf(previous, 'JUDGE');
+  const itsProviders = kept.DASHSCOPE_API_KEY && word(kept.QUOTEMEM_JUDGE_PROVIDER) !== 'custom';
+  if (kept.QUOTEMEM_JUDGE_API_KEY && addressOf(now(), 'JUDGE') !== judged) {
+    kept.QUOTEMEM_JUDGE_BASE_URL = judged;
+    if (!kept.QUOTEMEM_JUDGE_MODEL && had('MODEL')) kept.QUOTEMEM_JUDGE_MODEL = had('MODEL');
+  } else if (addressOf(now(), 'JUDGE') !== addressOf(now(), 'CHAT') && needsKey(judged) && had('API_KEY')
+      && !kept.QUOTEMEM_JUDGE_API_KEY && !itsProviders) {
+    kept.QUOTEMEM_JUDGE_API_KEY = had('API_KEY');
+  }
+  for (const part of ['CHAT', 'JUDGE', 'EMBED']) {
+    if (askedAt(now(), part) === askedAt(previous, part)) continue;
+    for (const name of Object.keys(kept)) if (name.startsWith(`QUOTEMEM_${part}_PRICE_`)) delete kept[name];
+  }
+  // Prices chosen on the memory console do not count: setup drops that choice.
+  if (!priced(now())) delete kept[BUDGET];
+  return kept;
+}
+
+/**
+ * Whether the lines hold the prices a daily budget needs, as agent/spend.py asks for them: a
+ * judge without a price is counted at chat's, and embeddings made on this computer cost nothing.
+ */
+function priced(lines) {
+  const here = word(lines.QUOTEMEM_EMBED_COMMAND) !== '' || addressOf(lines, 'EMBED') === LOCAL;
+  return ['CHAT_PRICE_INPUT', 'CHAT_PRICE_OUTPUT', ...(here ? [] : ['EMBED_PRICE'])].every((name) => !unset(lines[`QUOTEMEM_${name}_PER_MTOK`]));
+}
+
+/** Whether a daily budget of service.env goes with the prices it counted by. */
+export const losesBudget = (previous, values) => Number.isFinite(Number.parseFloat(previous[BUDGET])) && !keptLines(previous, values)[BUDGET];
+
+/** What setup says when a choice of models may still stand, and when a daily budget is gone. */
+const MODELS_STAY = 'If you chose models on the memory console, they still count before these. Undo the choice on its Settings page, or run `quotemem settings clear models`.';
+const BUDGET_GONE = 'note: there is no daily budget any more. It needs the price of each model, and the prices belonged to the earlier models. Set the prices and the budget on the Settings page of the memory console.';
 
 export function serialize(values, previous) {
   const preset = presetOf(values);
@@ -467,7 +569,7 @@ export function serialize(values, previous) {
   else if (preset) lines.push(`# preset: ${preset}`);
   else lines.push('# preset: custom');
   for (const name of MANAGED) if (values[name]) lines.push(`${name}=${values[name]}`);
-  const kept = Object.entries(previous).filter(([name]) => !MANAGED.includes(name));
+  const kept = Object.entries(keptLines(previous, values));
   if (kept.length > 0) {
     lines.push('', '# kept from the previous file');
     for (const [name, value] of kept) lines.push(`${name}=${value}`);
@@ -492,23 +594,21 @@ export function writeServiceEnv(paths, text) {
 
 // The service commands that call the running service; the others work on a
 // store or check the model settings on this computer.
-export const CLIENT_COMMANDS = new Set(['memories', 'import', 'repair', 'delete-user', 'cloud']);
-// The settings the plugins take from the environment (and ~/.quotemem/env)
-// only, never from service.env.
-const PLUGIN_NAMES = ['QUOTEMEM_URL', 'QUOTEMEM_USER_ID', 'QUOTEMEM_TOKEN_FILE'];
+export const CLIENT_COMMANDS = new Set(['memories', 'import', 'repair', 'delete-user', 'cloud', 'forget', 'phone', 'place', 'settings', 'remove-kept']);
 const unset = (value) => value === undefined || value === null || value === '';
 
 /**
- * Where a client command is given the service URL: each `--url` (argparse
- * also takes `--ur`), as {index, prefix, value}: the argument that holds the
- * value, the text before the value in it, and the value. The last one counts.
+ * Where a command is given the option `name` (argparse also takes the start
+ * of it, `--ur` for `--url`), as {index, prefix, value}: the argument that
+ * holds the value, the text before the value in it, and the value. The last
+ * one counts.
  */
-function urlOptions(argv) {
+function optionValues(argv, name) {
   const found = [];
   for (const [index, arg] of argv.entries()) {
-    const match = /^(--url?)(=|$)/.exec(arg);
-    if (!match) continue;
-    found.push(match[2] === '=' ? { index, prefix: `${match[1]}=`, value: arg.slice(match[1].length + 1) } : { index: index + 1, prefix: '', value: argv[index + 1] ?? null });
+    const option = arg.split('=', 1)[0];
+    if (option.length < 3 || !name.startsWith(option)) continue;
+    found.push(arg !== option ? { index, prefix: `${option}=`, value: arg.slice(option.length + 1) } : { index: index + 1, prefix: '', value: argv[index + 1] ?? null });
   }
   return found;
 }
@@ -519,12 +619,32 @@ function urlOptions(argv) {
  * none, and the value is trimmed.
  */
 function calledUrl(argv, env) {
-  return (urlOptions(argv).at(-1)?.value || env.QUOTEMEM_URL || '').trim();
+  return (optionValues(argv, '--url').at(-1)?.value || env.QUOTEMEM_URL || '').trim();
+}
+
+/**
+ * Whether a client command names another data folder than the one of the
+ * agents' service: with `--data-dir`, else with this environment's
+ * QUOTEMEM_DATA_DIR where service.env has no such line (it counts first).
+ */
+async function namesAnotherFolder(argv, env, serviceEnv) {
+  const named = optionValues(argv, '--data-dir').at(-1)?.value || (unset(serviceEnv?.QUOTEMEM_DATA_DIR) ? env.QUOTEMEM_DATA_DIR : '');
+  if (!named?.trim()) return false;
+  const { dataDirOf, serviceEnvironment, servicePaths } = await core('autostart.mjs');
+  const real = (dir) => {
+    try {
+      return fs.realpathSync.native(dir);
+    } catch {
+      return dir;
+    }
+  };
+  return real(dataDirOf({ ...env, QUOTEMEM_DATA_DIR: named })) !== real(dataDirOf(serviceEnvironment(env, serviceEnv), servicePaths(env).dir));
 }
 
 /**
  * The environment and arguments of a client command (CLIENT_COMMANDS), so it
- * reaches the service the agents use. This environment with service.env (the data folder
+ * reaches the service the agents use, or the one of another data folder it
+ * names. This environment with service.env (the data folder
  * of a service that is not running), completed with the plugins' settings
  * (hooks/env.mjs): QUOTEMEM_URL, QUOTEMEM_USER_ID and QUOTEMEM_TOKEN_FILE as
  * the plugins read them (this environment, then ~/.quotemem/env), other
@@ -536,18 +656,33 @@ function calledUrl(argv, env) {
  * token and no token file at all. The command is given the URL exactly as it
  * was checked (QUOTEMEM_URL, and every `--url` value), so it connects to the
  * host the token was chosen for.
+ *
+ * For another folder (namesAnotherFolder) the URL and the token of
+ * ~/.quotemem/env and service.env are the wrong service's: only those this
+ * environment sets are given, and the command itself finds the folder's own
+ * (src/quotemem/agent/client.py).
  * @returns {Promise<{env: object, argv: string[]}>}
  */
 export async function clientEnvironment(env, serviceEnv, argv = []) {
   const { hostEnv } = await import(pathToFileURL(path.join(here, '..', 'hooks', 'env.mjs')).href);
   const { resolveSettings } = await core('config.mjs');
-  const plugin = hostEnv(env).env;
+  const { env: plugin, problem, savedUser } = hostEnv(env);
   const out = { ...env, ...(serviceEnv ?? {}) };
   for (const [name, value] of Object.entries(plugin)) if (name.startsWith('QUOTEMEM_') && unset(out[name])) out[name] = value;
-  for (const name of PLUGIN_NAMES) {
-    if (unset(plugin[name])) delete out[name];
-    else out[name] = plugin[name];
+  const take = (from, ...names) => {
+    for (const name of names) {
+      if (unset(from[name])) delete out[name];
+      else out[name] = from[name];
+    }
+  };
+  take(plugin, 'QUOTEMEM_USER_ID');
+  // A saved name that is no name: the command reads the file too, and says what is wrong in it.
+  if (problem && savedUser) delete out.QUOTEMEM_USER_ID;
+  if (await namesAnotherFolder(argv, env, serviceEnv)) {
+    take(env, 'QUOTEMEM_URL', 'QUOTEMEM_TOKEN_FILE', 'QUOTEMEM_TOKEN', 'QUOTEMEM_HTTP_AUTH_SECRET');
+    return { env: out, argv };
   }
+  take(plugin, 'QUOTEMEM_URL', 'QUOTEMEM_TOKEN_FILE');
   // The plugins' settings for the URL the command calls: its token, or none
   // when they refuse that URL.
   const target = resolveSettings({}, { ...plugin, QUOTEMEM_URL: calledUrl(argv, plugin) }, {});
@@ -559,9 +694,31 @@ export async function clientEnvironment(env, serviceEnv, argv = []) {
   } else {
     if (target.token) out.QUOTEMEM_TOKEN = target.token;
     out.QUOTEMEM_URL = target.url;
-    for (const { index, prefix } of urlOptions(argv)) if (index < args.length) args[index] = `${prefix}${target.url}`;
+    for (const { index, prefix } of optionValues(argv, '--url')) if (index < args.length) args[index] = `${prefix}${target.url}`;
   }
   return { env: out, argv: args };
+}
+
+// Resolve the output once so the writer and the collector agree across midnight.
+function reportTarget(argv, env) {
+  if (argv.includes('--help') || argv.includes('-h')) return null;
+  let target;
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === '--out') target = argv[++i];
+    else if (argv[i].startsWith('--out=')) target = argv[i].slice(6);
+  }
+  target ??= 'quotemem-report-' + new Date().toISOString().slice(0, 10) + '.txt';
+  if (target.startsWith('~/')) target = path.join(homeDir(env), target.slice(2));
+  return target;
+}
+
+export function appendPluginReport(target, env) {
+  const root = path.join(homeDir(env), '.quotemem');
+  const lines = reportLines(stateFolders(root, hostEnv(env).env));
+  if (!lines.length) return;
+  const text = '\nPlugin log\n' + lines.join('\n') + '\n';
+  if (target === '-') process.stdout.write(text);
+  else if (fs.lstatSync(target).isFile()) fs.appendFileSync(target, text);
 }
 
 /**
@@ -574,15 +731,23 @@ export async function clientEnvironment(env, serviceEnv, argv = []) {
  * `launcherOptions`: serviceLauncher's options (tests).
  */
 export async function runServiceCommand(command, argv, { env = process.env, stdio = 'inherit', release, exact = false, launcherOptions = {} } = {}) {
-  const { launchEnvironment, readServiceEnv, serviceEnvironment, serviceLauncher } = await core('autostart.mjs');
+  const { launchEnvironment, namingFile, readServiceEnv, serviceEnvironment, serviceLauncher, servicePaths } = await core('autostart.mjs');
   const serviceEnv = readServiceEnv(env);
   const client = !exact && CLIENT_COMMANDS.has(command) ? await clientEnvironment(env, serviceEnv, argv) : null;
-  const runEnv = exact ? serviceEnvironment(env, serviceEnv) : client?.env ?? { ...env, ...(serviceEnv ?? {}) };
+  const runEnv = namingFile(exact ? serviceEnvironment(env, serviceEnv) : client?.env ?? { ...env, ...(serviceEnv ?? {}) }, servicePaths(env).envFile);
   if (client) argv = client.argv;
   delete runEnv.QUOTEMEM_FLUSHER_SETTINGS;
   const launcher = serviceLauncher(runEnv, { release, extra: command === 'bench' ? 'bench' : null, ...launcherOptions });
   if (!launcher) return { code: 127, uvx: null, launcher: null };
+  const target = command === 'report' ? reportTarget(argv, env) : null;
+  if (target && !argv.some((arg) => arg === '--out' || arg.startsWith('--out='))) {
+    argv = [...argv, '--out', target];
+  }
   const child = spawn(launcher.command, [...launcher.args, command, ...argv], { stdio, env: launchEnvironment(launcher, runEnv) });
+  if (target) child.once('exit', (code) => {
+    if (code !== 0) return;
+    try { appendPluginReport(target, env); } catch { /* The service report is complete. */ }
+  });
   if (command === 'delete-user') {
     // A deleted user's kept ranges for old chat messages go too (they hold no
     // text; every other user's are kept anew by their next answered check).
@@ -597,12 +762,16 @@ export async function runServiceCommand(command, argv, { env = process.env, stdi
   return { child, uvx: launcher.kind === 'uvx' ? launcher.command : null, launcher };
 }
 
-const embedUrlOf = (values) => values.QUOTEMEM_EMBED_BASE_URL ?? values.QUOTEMEM_CHAT_BASE_URL;
-const nonKeys = (values) => Object.fromEntries(MANAGED.filter((name) => !KEYS.has(name) && values[name]).map((name) => [name, values[name]]));
+/** The saved settings that setup asks about, without the keys. */
+export function nonKeys(lines) {
+  const values = {};
+  for (const name of MANAGED) if (!KEYS.has(name) && lines[name]) put(values, name, lines[name]);
+  return values;
+}
 
 /** Set `name`, or remove it for an empty value (the service's default then applies). */
 function put(values, name, value) {
-  const text = value === undefined || value === null ? '' : String(value).trim();
+  const text = WORDS.has(name) ? word(value) : String(value ?? '').trim();
   if (text) values[name] = text;
   else delete values[name];
 }
@@ -643,12 +812,6 @@ function override(values, base, flags, env) {
   return fromEnv;
 }
 
-/** The saved key of `keyName`, when the saved settings send it to the same URL. */
-function savedKey(previous, values, keyName) {
-  const url = keyName === 'QUOTEMEM_CHAT_API_KEY' ? (v) => v.QUOTEMEM_CHAT_BASE_URL : embedUrlOf;
-  return previous[keyName] && url(previous) === url(values) ? previous[keyName] : '';
-}
-
 /** `--yes`: the values from the options, the environment and the preset or saved settings. */
 function settingsWithoutQuestions(presetName, flags, env, previous) {
   const preset = PRESETS[presetName];
@@ -656,32 +819,35 @@ function settingsWithoutQuestions(presetName, flags, env, previous) {
   const values = { ...base };
   const fromEnv = override(values, base, flags, env);
   // A preset's two models share one key, also when the saved settings are a preset.
-  const oneKey = Boolean(preset || presetOf(values)) && sameHost(embedUrlOf(values), values.QUOTEMEM_CHAT_BASE_URL);
+  const embedUrl = addressOf({ ...others(previous), ...values }, 'EMBED');
+  const oneKey = Boolean(preset || presetOf(values)) && sameHost(embedUrl, values.QUOTEMEM_CHAT_BASE_URL);
   const dashscope = preset ? (env.DASHSCOPE_API_KEY ?? '').trim() : '';
   if (env.QUOTEMEM_CHAT_API_KEY?.trim()) fromEnv.push('QUOTEMEM_CHAT_API_KEY');
   else if (dashscope) fromEnv.push('DASHSCOPE_API_KEY');
-  put(values, 'QUOTEMEM_CHAT_API_KEY', env.QUOTEMEM_CHAT_API_KEY?.trim() || dashscope || savedKey(previous, values, 'QUOTEMEM_CHAT_API_KEY'));
-  if (flags['local-embeddings'] || values.QUOTEMEM_EMBED_PROVIDER === 'local' || env.QUOTEMEM_EMBED_PROVIDER === 'local') {
+  put(values, 'QUOTEMEM_CHAT_API_KEY', env.QUOTEMEM_CHAT_API_KEY?.trim() || dashscope || savedKey(previous, values, 'CHAT'));
+  if (flags['local-embeddings'] || values.QUOTEMEM_EMBED_PROVIDER === 'local' || word(env.QUOTEMEM_EMBED_PROVIDER) === 'local') {
     return { values: useLocal(values), fromEnv };
   }
   if (env.QUOTEMEM_EMBED_API_KEY?.trim()) fromEnv.push('QUOTEMEM_EMBED_API_KEY');
   // Without its own key, the embedding endpoint uses the chat key when it is
   // on the same host (written out: the service would otherwise take
   // DASHSCOPE_API_KEY from whichever environment it starts in).
-  const sameKey = sameHost(embedUrlOf(values), values.QUOTEMEM_CHAT_BASE_URL) ? values.QUOTEMEM_CHAT_API_KEY : '';
-  put(values, 'QUOTEMEM_EMBED_API_KEY', env.QUOTEMEM_EMBED_API_KEY?.trim() || (oneKey ? sameKey : savedKey(previous, values, 'QUOTEMEM_EMBED_API_KEY') || sameKey));
+  const sameKey = sameHost(embedUrl, values.QUOTEMEM_CHAT_BASE_URL) ? values.QUOTEMEM_CHAT_API_KEY : '';
+  put(values, 'QUOTEMEM_EMBED_API_KEY', env.QUOTEMEM_EMBED_API_KEY?.trim() || (oneKey ? sameKey : savedKey(previous, values, 'EMBED') || sameKey));
   return { values, fromEnv };
 }
 
 /** Ask for the keys of `values`: one for a preset whose two models share a host. */
 async function askKeys(ask, out, values, previous, preset) {
-  const sharedHost = sameHost(embedUrlOf(values), values.QUOTEMEM_CHAT_BASE_URL);
-  const savedChat = savedKey(previous, values, 'QUOTEMEM_CHAT_API_KEY');
+  const embedUrl = addressOf({ ...others(previous), ...values }, 'EMBED');
+  const sharedHost = sameHost(embedUrl, values.QUOTEMEM_CHAT_BASE_URL);
+  const savedChat = savedKey(previous, values, 'CHAT');
+  const askChat = async () => {
+    const key = await askKey(ask, 'Chat API key', Boolean(savedChat), null, out, null, needsKey(values.QUOTEMEM_CHAT_BASE_URL));
+    put(values, 'QUOTEMEM_CHAT_API_KEY', key ?? savedChat);
+  };
   out.write('\n');
-  if (values.QUOTEMEM_EMBED_PROVIDER === 'local') {
-    values.QUOTEMEM_CHAT_API_KEY = (await askKey(ask, 'Chat API key', Boolean(savedChat), null, out)) ?? savedChat;
-    return;
-  }
+  if (values.QUOTEMEM_EMBED_PROVIDER === 'local') return askChat();
   if (preset && sharedHost) {
     // Both models, DeepSeek included, are called through Model Studio with its key.
     const modelStudio = values.QUOTEMEM_CHAT_BASE_URL === DASHSCOPE_URL;
@@ -690,13 +856,15 @@ async function askKeys(ask, out, values, previous, preset) {
     const key = (await askKey(ask, label, Boolean(savedChat), null, out, where)) ?? savedChat;
     values.QUOTEMEM_CHAT_API_KEY = key;
     values.QUOTEMEM_EMBED_API_KEY = key;
-    return;
+    return undefined;
   }
-  values.QUOTEMEM_CHAT_API_KEY = (await askKey(ask, 'Chat API key', Boolean(savedChat), null, out)) ?? savedChat;
-  const savedEmbed = savedKey(previous, values, 'QUOTEMEM_EMBED_API_KEY');
-  const embedKey = await askKey(ask, 'Embedding API key', Boolean(savedEmbed), sharedHost ? 'the chat key' : null, out);
-  // Enter takes the saved key, else the chat key: written out either way.
-  values.QUOTEMEM_EMBED_API_KEY = embedKey ?? (savedEmbed || values.QUOTEMEM_CHAT_API_KEY);
+  await askChat();
+  const savedEmbed = savedKey(previous, values, 'EMBED');
+  const chatKey = sharedHost ? values.QUOTEMEM_CHAT_API_KEY : '';
+  const embedKey = await askKey(ask, 'Embedding API key', Boolean(savedEmbed), chatKey ? 'the chat key' : null, out, null, needsKey(embedUrl));
+  // Enter takes the saved key, else the chat key on the same host: written out either way.
+  put(values, 'QUOTEMEM_EMBED_API_KEY', embedKey ?? (savedEmbed || chatKey));
+  return undefined;
 }
 
 /** The custom questions; each option given skips its question. */
@@ -722,7 +890,7 @@ async function askCustom(ask, out, flags, previous) {
   if (flags['local-embeddings']) return useLocal(values);
   out.write('\nEmbedding model (OpenAI-compatible; it searches memories):\n');
   put(values, 'QUOTEMEM_EMBED_BASE_URL', flags['embed-url'] ?? await askUrl(ask, out, '  base URL (Enter uses the chat URL): ', values.QUOTEMEM_CHAT_BASE_URL));
-  const savedModel = embedUrlOf(previous) === values.QUOTEMEM_EMBED_BASE_URL ? previous.QUOTEMEM_EMBED_MODEL : undefined;
+  const savedModel = addressOf(previous, 'EMBED') === addressOf(values, 'EMBED') ? previous.QUOTEMEM_EMBED_MODEL : undefined;
   put(values, 'QUOTEMEM_EMBED_MODEL', flags['embed-model'] ?? await askName(ask, `  model name${savedModel ? ` (Enter keeps ${savedModel})` : ''}: `, savedModel));
   return values;
 }
@@ -744,44 +912,24 @@ async function askUser(ask, out, fallback) {
   return answer || fallback;
 }
 
+/** Whether `user` names a dataset (agent/users.py dataset_name), however it is written, which is no memory name: every agent would save into it. Says why. */
+function refusedDataset(user) {
+  if (typeof user !== 'string' || !/^\s*dataset\s*:/i.test(user.normalize('NFKC').replace(/\p{Cf}/gu, ''))) return false;
+  process.stderr.write('quotemem setup: a name that begins with dataset: is a dataset, not the name every agent saves under. Give your own name with --user\n');
+  return true;
+}
+
 /** A memory name: one line without control characters, at most MAX_USER_CHARS. */
 export function validUser(value) {
   return typeof value === 'string' && value !== '' && value.trim() === value && value.length <= MAX_USER_CHARS
-    && !/[\u0000-\u001f\u007f]/.test(value);
+    && !/[\u0000-\u001f\u007f\ufffd]/.test(value);
 }
 
-/**
- * Save the memory name in the plugins' settings file (core/config.mjs
- * pluginEnvFile), so every agent, the Codex hook and the MCP servers included,
- * stores under it. Every other line of the file is kept.
- */
-export function writePluginUser(file, user) {
-  let lines = [];
-  try {
-    lines = fs.readFileSync(file, 'utf8').split(/\r?\n/);
-  } catch {
-    // no file yet
-  }
-  const ours = /^\s*(?:export\s+)?QUOTEMEM_USER_ID\s*=/;
-  const kept = lines.filter((line) => !ours.test(line));
-  while (kept.length > 0 && kept.at(-1) === '') kept.pop();
-  kept.push(`QUOTEMEM_USER_ID=${user}`);
-  // A folder that exists keeps its mode: the file may live anywhere (QUOTEMEM_ENV_FILE).
-  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  const tmp = `${file}.${process.pid}.tmp`;
-  try {
-    fs.writeFileSync(tmp, `${kept.join('\n')}\n`, { mode: 0o600 });
-    if (process.platform !== 'win32') fs.chmodSync(tmp, 0o600);
-    fs.renameSync(tmp, file);
-  } catch (error) {
-    try { fs.unlinkSync(tmp); } catch { /* none */ }
-    throw error;
-  }
-}
+export { writePluginUser } from '../core/config.mjs';
 
 /** Ask the review; Enter keeps the saved one, else standard. */
 async function askReview(ask, out, previous) {
-  const saved = reviewOf(previous).value ?? DEFAULT_REVIEW;
+  const saved = reviewOf(previous) ?? DEFAULT_REVIEW;
   const options = REVIEW_NAMES.map((name) => ({ label: REVIEWS[name], value: name }));
   return menu(ask, out, 'Review (fixed when the store is created):', options, REVIEW_NAMES.indexOf(saved));
 }
@@ -791,7 +939,7 @@ async function askReview(ask, out, previous) {
  * @returns {Promise<number>} the exit code.
  */
 export async function cmdSetup(flags, { env = process.env, input = process.stdin, output = process.stdout, echo = process.stderr, release }) {
-  if (flags.help || flags.h) {
+  if (flags.help) {
     output.write(SETUP_USAGE);
     return 0;
   }
@@ -807,7 +955,7 @@ export async function cmdSetup(flags, { env = process.env, input = process.stdin
     process.stderr.write('quotemem setup: --chat-reasoning is high, off or default\n');
     return 2;
   }
-  if (flags.review !== undefined && !REVIEW_NAMES.includes(normalReview(flags.review))) {
+  if (flags.review !== undefined && !REVIEW_NAMES.includes(word(flags.review))) {
     process.stderr.write('quotemem setup: --review is fast, standard or full\n');
     return 2;
   }
@@ -815,14 +963,25 @@ export async function cmdSetup(flags, { env = process.env, input = process.stdin
     process.stderr.write(`quotemem setup: --user is one line of at most ${MAX_USER_CHARS} characters\n`);
     return 2;
   }
-  const review = flags.review === undefined ? undefined : normalReview(flags.review);
+  const unread = serviceEnvProblem(env);
+  if (unread) {
+    process.stderr.write(`quotemem setup: ${unread}\n`);
+    return 1;
+  }
+  const review = flags.review === undefined ? undefined : word(flags.review);
   const { bundledRuntime, dataDirOf, readServiceEnv, resumeService, serviceEnvironment, servicePaths } = await core('autostart.mjs');
   const paths = servicePaths(env);
   const previous = readServiceEnv(env) ?? {};
-  const { pluginEnvFile, resolveUser } = await core('config.mjs');
+  const { hostEnv, pluginEnvFile, resolveUser, writePluginUser } = await core('config.mjs');
   // The memory name: the saved one, else the one the agents use now (QUOTEMEM_USER_ID, the
   // plugins' settings file, else the OS user name).
   const savedUser = previous[USER] || resolveUser(env).userId;
+  if (flags.user === undefined && savedUser.includes('\ufffd')) {
+    const why = previous[USER] ? `${USER} in ${paths.envFile} is not UTF-8 text` : hostEnv(env).problem;
+    process.stderr.write(`quotemem setup: ${why}. Give the name with --user\n`);
+    return 2;
+  }
+  if (refusedDataset(flags.user ?? savedUser)) return 2;
   const modelOption = MODEL_OPTIONS.some((flag) => flags[flag] !== undefined);
   let values;
 
@@ -832,13 +991,18 @@ export async function cmdSetup(flags, { env = process.env, input = process.stdin
     const result = settingsWithoutQuestions(presetName, flags, env, previous);
     values = result.values;
     // The review: --review, then QUOTEMEM_REVIEW of the environment, then the saved one, then standard.
-    const envReview = normalReview(env[REVIEW]);
+    const envReview = word(env[REVIEW]);
     if (review === undefined && envReview) result.fromEnv.push(REVIEW);
-    put(values, REVIEW, review ?? (envReview || normalReview(previous[REVIEW]) || DEFAULT_REVIEW));
+    put(values, REVIEW, review ?? (envReview || word(previous[REVIEW]) || DEFAULT_REVIEW));
     put(values, USER, flags.user ?? savedUser);
     output.write(`preset: ${presetName}${result.fromEnv.length > 0 ? `; from the environment: ${result.fromEnv.join(', ')}` : ''}\n`);
-    const missing = ['QUOTEMEM_CHAT_BASE_URL', 'QUOTEMEM_CHAT_MODEL', 'QUOTEMEM_CHAT_API_KEY', 'QUOTEMEM_EMBED_MODEL', 'QUOTEMEM_EMBED_API_KEY']
-      .filter((name) => !values[name] && !(name === 'QUOTEMEM_EMBED_API_KEY' && values.QUOTEMEM_EMBED_PROVIDER === 'local'));
+    const needed = ['QUOTEMEM_CHAT_BASE_URL', 'QUOTEMEM_CHAT_MODEL'];
+    if (needsKey(values.QUOTEMEM_CHAT_BASE_URL)) needed.push('QUOTEMEM_CHAT_API_KEY');
+    if (values.QUOTEMEM_EMBED_PROVIDER !== 'local') {
+      needed.push('QUOTEMEM_EMBED_MODEL');
+      if (needsKey(addressOf({ ...others(previous), ...values }, 'EMBED'))) needed.push('QUOTEMEM_EMBED_API_KEY');
+    }
+    const missing = needed.filter((name) => !values[name]);
     if (missing.length > 0) {
       process.stderr.write(`quotemem setup: missing ${missing.join(', ')} (give the options, or set them in the environment; keys only in the environment)\n`);
       return 2;
@@ -859,7 +1023,8 @@ export async function cmdSetup(flags, { env = process.env, input = process.stdin
           options.push({ label: `keep the saved settings (${savedPreset ? `preset ${savedPreset}` : `${previous.QUOTEMEM_CHAT_BASE_URL}, ${previous.QUOTEMEM_CHAT_MODEL}`})`, value: 'keep' });
         }
         options.push({ label: PRESETS.local.label, value: 'local' });
-        choice = await menu(ask.ask, output, 'Models:', options);
+        // Enter keeps what is saved, as at every other question.
+        choice = await menu(ask.ask, output, 'Models:', options, Math.max(0, options.findIndex((option) => option.value === 'keep')));
       }
       let keyPreset = null;
       if (choice === 'keep') {
@@ -912,6 +1077,7 @@ export async function cmdSetup(flags, { env = process.env, input = process.stdin
     process.stderr.write(`quotemem setup: the memory name is one line of at most ${MAX_USER_CHARS} characters\n`);
     return 2;
   }
+  if (refusedDataset(values[USER])) return 2;
   for (const [name, value] of Object.entries(values)) {
     if (name !== USER && !printable(String(value))) {
       process.stderr.write(`quotemem setup: ${name} must be one line of printable text\n`);
@@ -921,12 +1087,11 @@ export async function cmdSetup(flags, { env = process.env, input = process.stdin
 
   const storeDir = dataDirOf(serviceEnvironment(env, previous), paths.dir);
   if (!fitsStore(storeDir, values, previous)) {
-    echo.write('Settings unchanged. Local Qwen needs a new or rebuilt 1024-dimensional store. Remove any embedding command and enable dimensions.\n');
+    echo.write(`Settings unchanged: the memory store in ${storeDir} was made with another embedding model. Move it with \`quotemem rebuild\`, or set QUOTEMEM_DATA_DIR to a new folder. A local model also needs QUOTEMEM_EMBED_COMMAND and QUOTEMEM_EMBED_SEND_DIMENSIONS removed.\n`);
     return 2;
   }
-  if (values.QUOTEMEM_EMBED_PROVIDER === 'local') {
-    output.write('Local Qwen3 embeddings download about 665 MB on first use. Chat still uses the configured provider.\n');
-  }
+  const local = values.QUOTEMEM_EMBED_PROVIDER === 'local';
+  if (local) output.write('The local embedding model is downloaded on first use (about 665 MB). Chat still uses the configured provider.\n');
   writeServiceEnv(paths, serialize(values, previous));
   writePluginUser(pluginEnvFile(env), values[USER]);
   if (!resumeService(env, bundledRuntime())) {
@@ -937,25 +1102,30 @@ export async function cmdSetup(flags, { env = process.env, input = process.stdin
   output.write(`\nSaved to ${paths.envFile}${preset ? `: preset ${preset}` : ''}, review ${values[REVIEW]}.\n`);
   output.write(`Memory name: ${values[USER]} (saved for the agents in ${pluginEnvFile(env)}).\n`);
   // A store keeps the review it was created with; the service refuses another one.
-  const savedReview = reviewOf(previous).value;
   const dataDir = dataDirOf(serviceEnvironment(env, { ...previous, ...values }), paths.dir);
-  if (savedReview !== values[REVIEW] && fs.existsSync(path.join(dataDir, 'workspace'))) {
+  const kept = storeReview(dataDir);
+  if (kept && kept !== values[REVIEW]) {
     output.write([
-      `note: the memory store in ${dataDir} keeps the review it was created with${savedReview ? ` (${savedReview}, as saved before)` : ''}, and the`,
-      `service refuses to open it with review ${values[REVIEW]}. Within the same release, run \`quotemem stop\`, then`,
+      `note: the memory store in ${dataDir} keeps the review it was created with (${kept}), and the`,
+      `service refuses to open it with review ${values[REVIEW]}. To change it, run \`quotemem stop\`, then`,
       `\`quotemem rebuild --from ${dataDir} --to <new data dir> --review ${values[REVIEW]}\`, and set QUOTEMEM_DATA_DIR=<new data dir> in ${paths.envFile}.`,
-      `To keep the store as it is, run \`quotemem setup --review ${savedReview ?? DEFAULT_REVIEW}\`.`,
+      `To keep the store as it is, run \`quotemem setup --review ${kept}\`.`,
     ].join('\n') + '\n');
+  }
+  const dropped = fs.existsSync(path.join(dataDir, 'workspace')) ? await dropModels(env, { release }) : {};
+  if (dropped.stay) output.write(`${MODELS_STAY}\n`);
+  if (dropped.budget || losesBudget(previous, values)) output.write(`${BUDGET_GONE}\n`);
+  if (await serviceRuns(env)) {
+    output.write('The running service keeps its settings until you start it again. Run `quotemem stop`, then `quotemem start`.\n');
   }
   if (flags['no-check']) {
     output.write('Not checked (--no-check); `quotemem check` checks the settings.\n');
     return 0;
   }
-  const oneKey = values.QUOTEMEM_EMBED_PROVIDER === 'local' || values.QUOTEMEM_CHAT_API_KEY === values.QUOTEMEM_EMBED_API_KEY;
-  if (values.QUOTEMEM_EMBED_PROVIDER === 'local') {
-    output.write('Preparing local Qwen3 embeddings. Allow up to 25 minutes for downloads (about 665 MB). QuoteMem retries automatically and can switch to ModelScope for the weights. If interrupted, run `quotemem check` to resume.\n');
-  }
-  output.write(`Checking the ${oneKey ? 'key' : 'keys'} (one call to each model; the first check downloads the service)...\n`);
+  const oneKey = local || values.QUOTEMEM_CHAT_API_KEY === values.QUOTEMEM_EMBED_API_KEY;
+  const checked = values.QUOTEMEM_CHAT_API_KEY || values.QUOTEMEM_EMBED_API_KEY ? (oneKey ? 'key' : 'keys') : 'models';
+  if (local) output.write('Preparing the local embedding model. QuoteMem tries again by itself when a download stops. If you interrupt it, `quotemem check` goes on from the bytes received.\n');
+  output.write(`Checking the ${checked} (one call to each model; the first check downloads the service)...\n`);
   // The check's report (one JSON line) and its errors are read, not shown: setup sums them up.
   const { child } = await runServiceCommand('check', [], { env, stdio: ['ignore', 'pipe', 'pipe'], release, exact: true });
   if (!child) {
@@ -968,18 +1138,71 @@ export async function cmdSetup(flags, { env = process.env, input = process.stdin
       if (read[stream].length < REPORT_CHARS) read[stream] += chunk.toString('utf8');
     });
   }
+  const news = setInterval(() => {
+    const download = modelDownload(env);
+    if (download) output.write(`${download.text}\n`);
+  }, NEWS_MS);
   const code = await new Promise((resolve) => {
     child.on('error', () => resolve(127));
     child.on('close', (exitCode, signal) => resolve(signal ? 1 : exitCode ?? 1));
   });
+  clearInterval(news);
   if (code === 0) {
-    output.write(`${oneKey ? 'Key works' : 'Keys work'}. The memory service starts by itself when an agent needs it.\n`);
+    output.write(`${{ key: 'Key works', keys: 'Keys work', models: 'Both models answer' }[checked]}. The memory service starts by itself when an agent needs it.\n`);
     return 0;
   }
-  output.write(`${checkFailure(lastReport(read.stdout) ?? lastReport(read.stderr), code, preset).join('\n')}\n`);
+  output.write(`${checkFailure(lastReport(read.stdout) ?? lastReport(read.stderr), code, preset, read.stderr).join('\n')}\n`);
   return 1;
 }
 
+/** Whether a service runs on this computer: one a plugin started, or one that answers. */
+async function serviceRuns(env) {
+  const { serviceState } = await core('autostart.mjs');
+  const { resolveSettings } = await core('config.mjs');
+  const settings = resolveSettings({}, env);
+  return serviceState(env).running || Boolean(settings.localService && settings.url && await answers(`${settings.url}/health`));
+}
+
+/** How long setup waits for `quotemem settings` (uv may fetch the service first). */
+const DROP_MS = 300_000;
+
+/** Drop a choice made on the memory console for the next start. Returns why not (a code), else null. */
+async function dropChoice(name, env, { release, launcherOptions }) {
+  const { child } = await runServiceCommand('settings', ['clear', name, '--next-start'], {
+    env, stdio: ['ignore', 'ignore', 'pipe'], release, exact: true, launcherOptions,
+  });
+  let said = '';
+  const code = child ? await new Promise((resolve) => {
+    const late = setTimeout(() => child.kill(), DROP_MS);
+    child.stderr.on('data', (chunk) => { if (said.length < REPORT_CHARS) said += chunk.toString('utf8'); });
+    child.on('error', () => resolve(127));
+    child.on('close', (exitCode) => { clearTimeout(late); resolve(exitCode ?? 1); });
+  }) : 127;
+  return code === 0 ? null : lastReport(said)?.code ?? 'failed';
+}
+
+/**
+ * Drop the models chosen on the memory console, so that those setup has just saved count from
+ * the next start; a running service goes on with its own until then. Their prices go with them,
+ * and a daily budget chosen there that has no price left to count by goes too: no service
+ * starts with one.
+ * @returns {Promise<{stay: boolean, budget: boolean}>} stay: a choice of models may still
+ *   stand; budget: the chosen daily budget is gone.
+ */
+export async function dropModels(env, { release, launcherOptions } = {}) {
+  const drop = (name) => dropChoice(name, env, { release, launcherOptions });
+  let why = await drop('models');
+  let budget = false;
+  if (why === 'price_needed') {
+    budget = await drop('daily_budget_usd') === null;
+    why = await drop('models');
+  }
+  // Where the settings are locked, what a start is given counts before any choice.
+  return { stay: why !== null && why !== 'settings_locked', budget };
+}
+
+/** How often `setup` says how far a download is. */
+const NEWS_MS = 10_000;
 /** Characters of the check's output `setup` reads; its report is one short line. */
 const REPORT_CHARS = 1 << 16;
 
@@ -997,6 +1220,9 @@ export function lastReport(text) {
   return found;
 }
 
+/** One line of text in any language, without control or direction marks. */
+const oneLine = (value) => typeof value === 'string' && value.trim() !== '' && !/[\p{C}\p{Zl}\p{Zp}]/u.test(value);
+
 /** A word the check report gives (a code), shown only when it is a plain identifier. */
 const plainCode = (value) => (typeof value === 'string' && /^[A-Za-z0-9_.-]{1,64}$/.test(value) ? value : null);
 
@@ -1004,19 +1230,22 @@ const plainCode = (value) => (typeof value === 'string' && /^[A-Za-z0-9_.-]{1,64
  * Two lines for a failed check: what failed (the model, and the HTTP status
  * and the provider's error code when the report has them), then one hint.
  * The report is the check's own (`ok`, `role`, `code`, `provider_code`,
- * `hint`) or a refused configuration (`status: failed`, `code`, `message`).
+ * `hint`) or a refused configuration (`status: failed`, `code`, `message`);
+ * without one, `said` (the check's stderr) may hold uv's words (uvFailure).
  */
-export function checkFailure(report, exitCode, preset) {
+export function checkFailure(report, exitCode, preset, said = '') {
   const modelStudio = preset === 'default' || preset === 'fast';
   const code = plainCode(report?.code);
   if (!report || !code) {
-    return [`Check failed: \`quotemem check\` exited with ${exitCode}.`, 'Run `quotemem check` to see why; the settings are saved.'];
+    const uv = uvFailure(said);
+    return [`Check failed: \`quotemem check\` exited with ${exitCode}.`,
+      uv ? `${uv} The settings are saved.` : 'Run `quotemem check` to see why; the settings are saved.'];
   }
   if (code === 'schema_mismatch' && typeof report.upgrade === 'string' && printable(report.upgrade)) {
     return [`Check failed: ${code}.`, report.upgrade];
   }
   if (report.status === 'failed') {
-    const message = typeof report.message === 'string' && printable(report.message) ? report.message : 'Run `quotemem check` to see why.';
+    const message = oneLine(report.message) ? report.message : 'Run `quotemem check` to see why.';
     return [`Check failed: ${code}.`, message];
   }
   const model = report.role === 'embedding' ? 'embedding model' : report.role === 'chat' ? 'chat model' : 'model';
@@ -1057,33 +1286,82 @@ export async function cmdStatus(env = process.env, { release, probe }) {
   // A service on this computer is reached at one address (`localhost` is 127.0.0.1).
   const health = settings.url ? await probe(`${onThisComputer(settings.url) ? pinnedUrl(settings.url) : settings.url}/health`, { method: 'GET' }) : { status: 0, error: 'no URL' };
   const answering = health.status >= 200 && health.status < 300;
-  lines.push(`memory service: ${answering ? 'running' : state.running ? 'starting (not answering yet)' : 'not running'}`);
-  lines.push(`url: ${settings.url ?? '(invalid QUOTEMEM_URL)'}${health.status ? ` (/health ${health.status})` : ''}`);
+  const said = health.status > 0 ? await serviceSays(settings, env) : {};
+  // Any other answer is this user's service only by its own word: another program can hold the port.
+  const own = !answering && said.status?.service === 'quotemem' ? said.status : null;
+  const opening = own?.phase === 'probing' || own?.phase === 'opening';
+  const status = !settings.url ? 'invalid address' : answering ? 'running'
+    : opening ? 'starting (not ready yet)' : own ? 'answers, but is not ready'
+      : state.running ? 'starting (not answering yet)' : 'not running';
+  lines.push(`memory service: ${status}`);
+  const response = health.status ? ` (/health ${health.status})` : '';
+  lines.push(`url: ${settings.url ?? settings.problem}${response}`);
   if (state.record && state.running) {
-    lines.push(`pid: ${state.record.pid ?? 'unknown'} (started ${new Date(state.record.startedAt).toISOString()} by a plugin)`);
+    lines.push(`pid: ${state.record.pid ?? 'unknown'} (started ${new Date(state.record.startedAt).toISOString()})`);
     lines.push(`version: quotemem==${state.record.release ?? '?'}`);
-  } else if (answering) {
-    lines.push('pid: not recorded (started by hand, not by a plugin)');
+    const other = otherRelease(state, release);
+    if (other) lines.push(`update: ${other}`);
+  } else if (answering || own) {
+    lines.push('pid: not recorded (started by hand, for example with `quotemem serve`)');
   }
-  lines.push(`log: ${paths.log}`);
+  const failure = waitReason(own) ?? (answering || own || state.running ? null : auto.startFailure(env));
+  if (failure) lines.push(`why: ${failure}`);
+  lines.push(`log: ${paths.log} (for an issue: \`quotemem report\`)`);
   lines.push(`settings: ${fs.existsSync(paths.envFile) ? paths.envFile : 'none (run `quotemem setup`)'}`);
-  lines.push(`review: ${reviewLine(auto.readServiceEnv(env))}`);
+  const used = usedLines(said.status);
+  const problem = said.problem ?? diskProblem(said.status, settings.stateDir, env);
   const local = settings.localService;
   const stopped = local && pauseEpoch(paths.dir, { env, release });
-  const runEnv = auto.serviceEnvironment(env, auto.readServiceEnv(env));
+  const serviceEnv = auto.readServiceEnv(env);
+  const runEnv = auto.serviceEnvironment(env, serviceEnv);
   const launcher = local?.autostart ? auto.serviceLauncher(runEnv, { release, extra: auto.wantsTrayExtra(runEnv) ? 'tray' : null }) : null;
   const through = launcher && launcher.kind !== 'uvx' ? `the QuoteMem app's Python, ${launcher.command}` : 'uvx';
-  lines.push(`autostart: ${stopped ? STOPPED_MESSAGE : !local ? 'off (QUOTEMEM_URL is not on this computer)' : local.autostart ? `on (quotemem==${release} through ${through})` : !local.configured ? 'off (run `quotemem setup`)' : 'off (QUOTEMEM_AUTOSTART=0)'}`);
-  const other = answering && local ? await otherUserNote(settings, env) : null;
-  if (other) lines.push(`problem: ${other}`);
+  const start = !settings.url ? 'off (invalid QUOTEMEM_URL)' : stopped ? STOPPED_MESSAGE
+    : !local ? 'off (QUOTEMEM_URL is not on this computer)'
+      : local.autostart ? `on (quotemem==${release} through ${through})`
+        : local.problem ? `off (${local.problem})`
+          : !local.configured ? 'off (run `quotemem setup`)' : 'off (QUOTEMEM_AUTOSTART=0)';
+  lines.push(`autostart: ${start}`);
+  lines.push(...(used.length || problem ? used : startLines(serviceEnv, paths.envFile)));
+  if (problem) lines.push(`problem: ${problem}`);
+  const queued = queuedLine(settings.stateDir, env);
+  for (const text of [...waitingLines(said.status), ...(queued ? [queued] : [])]) lines.push(`waiting: ${text}`);
   process.stdout.write(`${lines.join('\n')}\n`);
-  return answering && !other ? 0 : 1;
+  return answering && !problem ? 0 : 1;
+}
+
+/** The sentences of /agent/status about saves whose memories are not made yet. */
+export function waitingLines(status) {
+  const waiting = status?.store?.waiting;
+  return Array.isArray(waiting) ? waiting.map((entry) => entry?.line).filter((text) => typeof text === 'string') : [];
+}
+
+/** What to do when the running service (serviceState) is of another release than this QuoteMem, or null. */
+export function otherRelease({ running, record }, release) {
+  return running && record?.release && record.release !== release
+    ? `the service that runs is release ${record.release}, and this QuoteMem is ${release}. Run \`quotemem stop\`, then \`quotemem start\`, to use ${release}`
+    : null;
 }
 
 /**
- * Two people signed in at once share the default port: the service there may
- * be another user's, which refuses this user's token. Null when it is not.
+ * Why a service that answers does not serve yet, when it waits for a model's provider, or null.
+ * @param {object} [status] - its GET /agent/status document.
  */
+export function waitReason(status) {
+  const probe = status?.probe;
+  if (status?.phase === 'serving' || probe?.ok !== false) return null;
+  const model = { embedding: 'embedding', judge: 'judge' }[probe.part ?? probe.role] ?? 'chat';
+  const hint = oneLine(probe.hint) ? probe.hint.replace(/\.$/, '') : `The ${model} provider does not answer`;
+  const code = plainCode(probe.code);
+  return `It waits for the ${model} model. ${hint}${code ? ` (${code})` : ''}. It asks again by itself; `
+    + 'after you change its settings, run `quotemem stop`, then `quotemem start`.';
+}
+
+/** waitReason of the service `settings` names, asked now. */
+export async function waitsFor(settings, env) {
+  return waitReason((await serviceSays(settings, env)).status);
+}
+
 // The user of the program on the service's port (null when it cannot be read).
 async function ownerOfPort(settings) {
   const proc = await core('proc.mjs');
@@ -1092,7 +1370,13 @@ async function ownerOfPort(settings) {
   return proc.portOwnerAsync(settings.localService.port, listenerAddress(parsed.hostname), { timeoutMs: OWNER_LOOKUP_MS });
 }
 
-async function otherUserNote(settings, env) {
+/**
+ * What the service that answers says of itself (`status`, GET /agent/status), or the
+ * `problem`: two people signed in at once share the default port, and the service there may be
+ * another user's, which refuses this user's token.
+ * @returns {Promise<{status?: object, problem?: string}>}
+ */
+export async function serviceSays(settings, env) {
   const proc = await core('proc.mjs');
   let owner = null;
   if (settings.token) {
@@ -1102,15 +1386,22 @@ async function otherUserNote(settings, env) {
     // The port's owner is read only to explain a refusal (describeRefusal,
     // or a 401 below), once.
     const checked = await checkedGet(settings, '/agent/status');
-    if (!checked.verdict.ok) return (await core('listener.mjs')).describeRefusal(settings, checked.verdict, { env });
-    if (checked.status !== 401) return null;
+    if (!checked.verdict.ok) return { problem: await (await core('listener.mjs')).describeRefusal(settings, checked.verdict, { env }) };
+    if (checked.status !== 401 || !settings.localService) return { status: checked.data };
     owner = await ownerOfPort(settings);
   } else {
     // No token to check with: only the port's owner can tell.
-    owner = await ownerOfPort(settings);
-    if (!(owner && !owner.mine)) return null;
+    owner = settings.localService ? await ownerOfPort(settings) : null;
+    if (!(owner && !owner.mine)) return {};
   }
-  return `the memory service at ${settings.url} ${owner && !owner.mine ? `runs as another user (${owner.owner})` : 'refused this user\'s token'}: it may be another user's QuoteMem on this computer (two people signed in at once). Give this user a port of its own: QUOTEMEM_URL=http://127.0.0.1:${proc.userPort(env)} in ~/.quotemem/env and in the environment Claude Code, Codex and DSH start in (its plugins then start its own service there)`;
+  const reason = owner && !owner.mine
+    ? `runs as another user (${owner.owner})`
+    : 'refused this user\'s token';
+  return { problem: `the memory service at ${settings.url} ${reason}: it may be `
+    + `another user's QuoteMem on this computer (two people signed in at once). `
+    + `Give this user a port of its own: `
+    + `QUOTEMEM_URL=http://127.0.0.1:${proc.userPort(env)} in ~/.quotemem/env `
+    + `(its plugins then start its own service there)` };
 }
 
 /**
@@ -1147,40 +1438,33 @@ export async function cmdStop(env = process.env, argv = []) {
   return 0;
 }
 
-/** The review of service.env, for `status` and `doctor`. */
-function reviewLine(serviceEnv) {
-  const review = reviewOf(serviceEnv);
-  if (!review.value) return `${REVIEW}=${serviceEnv[REVIEW]} in service.env is not fast, standard or full; the service refuses it (run \`quotemem setup\`)`;
-  return `${review.value}${review.source === 'default' ? ' (the default)' : ''}; fixed when a store is created`;
-}
-
-// The service's defaults when service.env names no model (src/quotemem/core/model_identity.py).
-const DEFAULT_CHAT_MODEL = 'deepseek-v4.1-flash';
-const DEFAULT_EMBED_MODEL = 'qwen3.7-text-embedding';
-
-function hostOf(url) {
-  try { return new URL(url).host; } catch { return url; }
+/** A model of the running service in words: its name, and the host it is asked at. */
+function modelAt(endpoint) {
+  let host = endpoint?.base_url;
+  try { host = new URL(host).host; } catch { /* as it is */ }
+  return `${endpoint?.model} at ${host}`;
 }
 
 /**
- * The doctor's line about the models service.env configures: each role's model and host,
- * whether the judge follows chat, and whether each key is set (never the key).
+ * What the running service says it uses (its answer to GET /agent/status): the models it
+ * asks, then its settings in its own words. Nothing for a service that says neither.
  */
-export function modelsLine(serviceEnv) {
-  const v = (name) => String(serviceEnv?.[name] ?? '').trim();
-  const chatUrl = v('QUOTEMEM_CHAT_BASE_URL') || DASHSCOPE_URL;
-  const chat = `${v('QUOTEMEM_CHAT_MODEL') || `${DEFAULT_CHAT_MODEL} (default)`} at ${hostOf(chatUrl)}`;
-  const judgeSet = ['PROVIDER', 'MODEL', 'BASE_URL', 'MODEL_PATTERN'].some((s) => v(`QUOTEMEM_JUDGE_${s}`));
-  const judge = judgeSet
-    ? `${v('QUOTEMEM_JUDGE_MODEL') || 'the chat model'} at ${hostOf(v('QUOTEMEM_JUDGE_BASE_URL') || chatUrl)}`
-    : 'follows chat';
-  const local = v('QUOTEMEM_EMBED_PROVIDER') === 'local';
-  const embed = local ? 'Qwen3 0.6B Q8 on this computer' : `${v('QUOTEMEM_EMBED_MODEL') || `${DEFAULT_EMBED_MODEL} (default)`} at ${hostOf(v('QUOTEMEM_EMBED_BASE_URL') || chatUrl)}`;
-  const key = (name) => (v(name) ? 'set' : 'not set');
-  return `models: chat ${chat}; judge ${judge}; embeddings ${embed}; keys: chat ${key('QUOTEMEM_CHAT_API_KEY')}, embeddings ${local ? 'none needed' : key('QUOTEMEM_EMBED_API_KEY')} (not shown; \`quotemem check\` calls each model, and the memory console's Settings changes them)`;
+export function usedLines(status) {
+  const models = status?.providers;
+  const lines = Array.isArray(status?.settings?.lines) ? status.settings.lines.filter((text) => typeof text === 'string') : [];
+  if (!models?.chat || !models.embedding) return lines;
+  const judge = models.judge ? `judge ${modelAt(models.judge)}` : 'the judge follows chat';
+  return [`models in use: chat ${modelAt(models.chat)}; ${judge}; embeddings ${modelAt(models.embedding)}`, ...lines];
 }
 
-/** Doctor lines about the setup and autostart: [good (true/false/null), text]. */
+/** Without an answer of the service: which settings service.env gives its next start. */
+export function startLines(serviceEnv, file) {
+  const names = Object.keys(serviceEnv ?? {}).filter((name) => serviceEnv[name] !== '');
+  if (!names.length) return [];
+  return [`the service does not say what it uses. ${file} gives its next start ${names.join(', ')}; \`quotemem settings\` shows the values, and what you chose on the memory console, which counts first`];
+}
+
+/** Doctor lines about the setup and whether agents start the service: [good (true/false/null), text]. */
 export async function doctorLines(env, settings) {
   const auto = await core('autostart.mjs');
   const { pauseEpoch, STOPPED_MESSAGE } = await core('lifecycle.mjs');
@@ -1188,25 +1472,38 @@ export async function doctorLines(env, settings) {
   const out = [];
   let stat = null;
   try { stat = fs.statSync(paths.envFile); } catch { /* none */ }
-  if (stat) {
+  const problem = serviceEnvProblem(env);
+  if (problem) {
+    out.push([false, problem]);
+  } else if (stat) {
     const loose = process.platform !== 'win32' && (stat.mode & 0o077) !== 0;
     out.push([loose ? false : true, loose ? `${paths.envFile} can be read by other users; run chmod 600 on it` : `service settings in ${paths.envFile} (keys not shown)`]);
   } else {
     out.push([null, `no service settings (${paths.envFile}); run \`quotemem setup\` once so the memory service starts by itself`]);
   }
-  const serviceEnv = auto.readServiceEnv(env);
-  if (serviceEnv) out.push([reviewOf(serviceEnv).value ? true : false, `review: ${reviewLine(serviceEnv)}`]);
-  if (serviceEnv) out.push([null, modelsLine(serviceEnv)]);
   const local = settings.localService;
-  if (!local) out.push([null, 'autostart: off, QUOTEMEM_URL is not on this computer']);
-  else if (pauseEpoch(paths.dir, { env, release: auto.SERVICE_RELEASE })) out.push([null, `autostart: ${STOPPED_MESSAGE}`]);
-  else if (local.autostart) out.push([true, `autostart: on; a plugin starts the service when nothing answers at ${settings.url}`]);
-  else if (local.configured) out.push([null, 'autostart: off (QUOTEMEM_AUTOSTART=0)']);
-  else out.push([null, 'autostart: off until `quotemem setup` is run']);
+  if (!settings.url) {
+    out.push([null, 'agents start the service: off (invalid QUOTEMEM_URL)']);
+  } else if (!local) {
+    out.push([null, 'agents start the service: off, QUOTEMEM_URL is not on this computer']);
+  } else if (pauseEpoch(paths.dir, { env, release: auto.SERVICE_RELEASE })) {
+    out.push([null, `agents start the service: ${STOPPED_MESSAGE}`]);
+  } else if (local.autostart) {
+    out.push([true, `agents start the service: on; `
+      + `a plugin starts the service when nothing answers at ${settings.url}`]);
+  } else if (local.configured) {
+    out.push([null, 'agents start the service: off (QUOTEMEM_AUTOSTART=0)']);
+  } else {
+    out.push([null, `agents start the service: off until ${local.problem ? 'its settings can be read' : '`quotemem setup` is run'}`]);
+  }
   for (const line of await addressLines(env, settings, auto)) out.push(line);
   const state = auto.serviceState(env);
-  if (state.record && state.running) out.push([true, `started by a plugin: pid ${state.record.pid ?? 'unknown'}, log ${paths.log}`]);
-  else if (state.record) out.push([null, `the last started service (pid ${state.record.pid ?? 'unknown'}) is not running; see ${paths.log}`]);
+  const other = otherRelease(state, auto.SERVICE_RELEASE);
+  if (other) out.push([null, other]);
+  if (state.record && state.running) out.push([true, `started by QuoteMem: pid ${state.record.pid ?? 'unknown'}, log ${paths.log}`]);
+  else if (state.record) out.push([null, `the last started service (pid ${state.record.pid ?? 'unknown'}) is not running; see ${paths.log}, or run \`quotemem report\` for a file to attach to an issue`]);
+  const failure = state.running ? null : auto.startFailure(env);
+  if (failure && !(settings.url && await answers(`${settings.url}/health`))) out.push([false, `the memory service did not start. It says why: ${failure}`]);
   out.push(...compactionLines(local));
   if (local?.dataDir) {
     const dir = path.join(local.dataDir, 'console');
@@ -1253,14 +1550,19 @@ export async function addressLines(env, settings, auto, { probe = answers } = {}
   }
   if (settings.urlSource === 'env') return out;
   const recorded = auto.recordedAddress(env);
-  if (settings.urlSource === 'recorded') out.push([true, `the service runs at ${settings.url}, as it recorded in ${recorded?.file ?? auto.RECORD_FILE}`]);
-  if (settings.urlSource === 'started') {
+  if (settings.urlSource === 'recorded' || recorded?.url === settings.url) {
+    const file = recorded?.file ?? auto.RECORD_FILE;
+    out.push([true, `the service runs at ${settings.url}, as it recorded in ${file}`]);
+  } else if (settings.urlSource === 'started') {
     out.push([null, port(settings.url) === auto.EARLIER_DEFAULT_PORT
       ? `the plugins use the service they started at ${settings.url}, the default address of earlier releases; once it stops (\`quotemem stop\`) the next one starts at ${auto.DEFAULT_URL}`
       : `the plugins use the service they started at ${settings.url}; it records its address in ${auto.RECORD_FILE} in its data folder once its store is open`]);
   }
   if (recorded && recorded.url !== settings.url) {
-    out.push([null, `the service of this data folder runs at ${recorded.url} (${recorded.file}); the plugins use it only with QUOTEMEM_URL=${recorded.url} in ~/.quotemem/env and in the environment the agents start in`]);
+    out.push([null,
+      `the service of this data folder runs at ${recorded.url} (${recorded.file}); `
+        + `the plugins use it only with QUOTEMEM_URL=${recorded.url} in ~/.quotemem/env`
+    ]);
   }
   if (port(settings.url) !== auto.EARLIER_DEFAULT_PORT && await probe(`${earlier}/health`)) {
     out.push([null, `a program answers at ${earlier}, the default address of earlier releases: if it is a QuoteMem service you started by hand, stop it and start the current release, so the plugins reach it at ${settings.url} (one data folder is open in one service at a time)`]);

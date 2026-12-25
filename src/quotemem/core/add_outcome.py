@@ -20,9 +20,10 @@ from quotemem.core.outcome_table import (
     outcome_rule,
     tally,
 )
+from quotemem.core.provider_diagnostics import ProviderErrorClass
 from quotemem.core.request_budget import MAX_OWNER_RESUMES
 from quotemem.core.statement import MAX_MESSAGE_BYTES
-from quotemem.core.technical_types import ContentDigest, NonNegativeInt
+from quotemem.core.technical_types import ContentDigest, NonNegativeInt, Timestamp
 from quotemem.store.metadata import OpaqueIdSpec, RefSpec, StrictModel
 
 if TYPE_CHECKING:
@@ -54,14 +55,16 @@ class AddOutcomeV1(StrictModel):
 
 
 class CompletedAddOutcomeV1(StrictModel):
-    """One request's immutable result, visible only after its owner succeeds.
+    """One request's result, visible only after its owner succeeds.
 
     ``recovery_count`` is the completing owner's counted automatic/explicit
     resumes: 0 for a normal completion, otherwise the durable total it needed.
-    ``skipped`` is an operator's skip of a quarantined cycle
-    (``store.quarantine_skip``): the request completed without the rest of its
-    owner's work, its counts are what that owner committed before its fault,
-    and it is visible once that owner failed ``input_abandoned``.
+    ``skipped`` is a request whose owner could not finish and was set aside
+    (``store.set_aside``): its counts are what that owner committed before it
+    stopped, it is visible once that owner failed ``input_abandoned``, and the
+    messages that owner left unread wait beside it (`AddWaitingV1`). A result
+    freezes with its first completion; one whose messages wait is replaced by the
+    completion of the owner that reads them.
     """
 
     state: Literal["completed", "skipped"] = "completed"
@@ -302,33 +305,6 @@ class OwnerCensusV1(StrictModel):
     judge_refused_members: NonNegativeInt | None
 
 
-ResultKind = Literal["verdict", "unavailable"]
-"""The raw kind of a position's latest judge result (``JudgeResultIndexV8.kind``)."""
-
-
-class CandidateStatusRowV1(StrictModel):
-    """One candidate of the formal export's content-free status census.
-
-    ``latest_result_kind`` is the raw kind of the position's latest judge result:
-    ``unavailable`` is never relabelled a verdict, and None means no result.
-    """
-
-    position_key: PositionKey
-    status: CandidateStatus
-    reason_code: ReasonCode
-    rejudge: Rejudge
-    reentry_count: NonNegativeInt
-    latest_result_kind: ResultKind | None
-
-    @model_validator(mode="after")
-    def follows_the_outcome_table(self) -> Self:
-        """A row holds a status its code allows and the code's own rejudge value."""
-        rule = OUTCOME_TABLE[self.reason_code]
-        if self.status not in rule.statuses or self.rejudge != rule.rejudge:
-            raise ValueError("Candidate status row contradicts the outcome table")
-        return self
-
-
 # The completion record: per request the frozen outcome and
 # its items, and the owner census. It is written once, before release, and never
 # rewritten. Its ids are historical locators: they never retain their targets, a
@@ -420,16 +396,30 @@ class CompletedItemV1(StrictModel):
         return f"{owner}.{unit}.{position}"
 
 
+WaitingParts = Annotated[list[ULID], RefSpec(
+    "evidence", cardinality="many", ref_mode="historical_locator", fulfillment="none",
+    scope_rule="same_scope", gc_root=False,
+)]
+"""The Evidence parts of messages that wait to be read again, sorted and unique."""
+
+
 class CompletedRequestV1(StrictModel):
-    """One completed request's frozen outcome and the items whose categories sum to it."""
+    """One completed request's frozen outcome and the items whose categories sum to it.
+
+    ``unread`` are the parts of its messages that no accepted reply covers: they wait to be
+    read again (`AddWaitingV1`).
+    """
 
     request_key: ContentDigest
     outcome: AddOutcomeV1
     items: list[CompletedItemV1]
+    unread: WaitingParts = Field(default_factory=list[ULID], exclude_if=lambda value: not value)
 
     @model_validator(mode="after")
     def items_sum_to_outcome(self) -> Self:
         """Items are sorted by position, each once, and their categories are the counts."""
+        if self.unread != sorted(set(self.unread)):
+            raise ValueError("Unread parts are sorted, each once")
         keys = [item.position_key for item in self.items]
         if keys != sorted(set(keys)):
             raise ValueError("Completed items are sorted by position, each once")
@@ -444,13 +434,94 @@ class CompletedRequestV1(StrictModel):
 class UnitRefusalV1(StrictModel):
     """One unit of the owner that a provider refusal ended.
 
-    Its extraction call's sends were spent with no accepted reply, so the unit
-    yields no fact; its messages stay as Evidence. Content-free.
+    Its extraction call's sends were spent with no accepted reply. Its messages stay
+    as Evidence and are read again (`CompletedRequestV1.unread`); a unit whose first
+    reply stands beside the refused second one has only that reply. Content-free.
     """
 
     unit_no: Annotated[int, Field(ge=0)]
     request_key: ContentDigest
     failure_code: Literal["provider_error"] = "provider_error"
+
+
+class AddWaitingV1(StrictModel):
+    """The messages of one request that no owner could finish, waiting to be read again
+    (``add_waiting:{scope}:{request_key}``, ``store.set_aside``). Content-free.
+
+    The request has its result (``add_outcome``), so the Adds behind it go on. An owner
+    admitted for this request alone reads ``evidence_ids`` again, at their own place in
+    time. What it learned is then checked against what the user forgot meanwhile; after that
+    the record goes, or keeps what still waits.
+
+    Attributes:
+        request_key: The request.
+        evidence_ids: The parts still unread; none once every part was read and only the
+            check is left.
+        since: When the request was first set aside.
+        tried_at: When its last owner began or stopped, whichever is known to be later.
+        tries: The owners that tried so far. One that ended while the provider was out for all
+            counts in neither.
+        stage, error_class, status: The provider call that failed last and how; all None
+            when no provider call stopped the owner.
+        owner_run_id: The owner admitted to read the parts again, None before the first.
+        items: What earlier owners decided of the request, as its next result keeps it.
+        unchecked: A part of the request, from the commit of what its last owner learned until
+            that is checked.
+    """
+
+    request_key: ContentDigest
+    evidence_ids: WaitingParts
+    since: Timestamp
+    tried_at: Timestamp
+    tries: Annotated[int, Field(ge=1)]
+    stage: Literal["extract", "embedding", "source_labels", "judge"] | None = None
+    error_class: ProviderErrorClass | None = None
+    status: Annotated[int, Field(ge=100, le=599)] | None = None
+    owner_run_id: Annotated[
+        ULID, RefSpec("run", ref_mode="historical_locator", fulfillment="none"),
+    ] | None = None
+    items: list[CompletedItemV1] = Field(default_factory=list[CompletedItemV1])
+    unchecked: Annotated[
+        ULID, RefSpec("evidence", ref_mode="historical_locator", fulfillment="none"),
+    ] | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    @model_validator(mode="after")
+    def canonical(self) -> Self:
+        """Parts are sorted, each once, and the record waits for something."""
+        if self.evidence_ids != sorted(set(self.evidence_ids)):
+            raise ValueError("Waiting parts are sorted, each once")
+        if not self.evidence_ids and self.unchecked is None:
+            raise ValueError("A waiting record waits to be read or to be checked")
+        if self.unchecked is not None and self.owner_run_id is None:
+            raise ValueError("Only what an owner read again is checked")
+        return self
+
+    @property
+    def any_part(self) -> str:
+        """A part of the request: the Add it belongs to."""
+        return self.unchecked or self.evidence_ids[0]
+
+
+def with_earlier_items(
+    request: CompletedRequestV1, earlier: AddWaitingV1 | None,
+) -> CompletedRequestV1:
+    """A request's result together with what earlier owners decided of it. A position decided
+    again counts as it stands now. Of the parts read again, only what an earlier owner changed
+    still counts: the rest is what the new reading says of them."""
+    if earlier is None:
+        return request
+    again = set(earlier.evidence_ids)
+    stand = (item for item in earlier.items if OUTCOME_TABLE[item.reason_code].formal
+             or again.isdisjoint(span.evidence_id for span in item.quote_spans))
+    items = {item.position_key: item for item in (*stand, *request.items)}
+    counted = Counter(item.category for item in items.values())
+    return CompletedRequestV1(
+        request_key=request.request_key,
+        outcome=AddOutcomeV1.model_validate({
+            category: counted[category] for category in OUTCOME_CATEGORIES}),
+        items=sorted(items.values(), key=lambda item: item.position_key),
+        unread=request.unread,
+    )
 
 
 class AddCompletionRecordV1(StrictModel):

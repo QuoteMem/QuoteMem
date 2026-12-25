@@ -136,10 +136,9 @@ const POST_FRAG = `
   }
 `;
 
-/* Light in this skin: every additive glow material of the kits (light streams, wakes, dust,
-   traces, ribs, strands, the fabric) is drawn as hard pixels instead: its colour where its
-   coverage beats the ordered dither threshold, nothing elsewhere. Done once per material, the
-   first time the stage meets it. */
+/* Light in this skin: every additive glow material of the kits (wakes, dust, ribs, strands, the
+   fabric) is drawn as hard pixels instead: its colour where its coverage beats the ordered dither
+   threshold, nothing elsewhere. Done once per material, the first time the stage meets it. */
 const LIGHT_MAIN = `
   float pxLightBayer2(vec2 a) { a = floor(a); return fract(dot(a, vec2(0.5, a.y * 0.75))); }
   float pxLightBayer(vec2 a) { return pxLightBayer2(0.5 * a) * 0.25 + pxLightBayer2(a); }
@@ -565,34 +564,6 @@ function lookFor(type, id, hue, hero, figure = (free) => free) {
   const known = ["place", "organization", "project", "group", "activity", "object", "event"].includes(type) ? type : "other";
   const hh = h % 2;
   return { key: known + ":" + hh + hue, draw: (g) => drawThing(g, known, hh, hue) };
-}
-
-/* A sheet of every figure (the QA tools' check that each type reads at 1x and 2x): a canvas with
-   one row per type, `count` ids each, outlined as in the atlas, each art pixel `scale` px. Never
-   used by the page itself. */
-export function pixelFigureSheet(scale = 1, count = 6) {
-  const types = ["user", "person", "pet", "place", "organization", "project", "group", "activity", "object", "event", "other"];
-  const cell = (SW + 2) * scale;
-  const canvas = document.createElement("canvas");
-  canvas.width = cell * count;
-  canvas.height = (SH + 2) * scale * types.length;
-  const ctx = canvas.getContext("2d");
-  ctx.fillStyle = PX.sky1;
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
-  types.forEach((type, row) => {
-    for (let k = 0; k < count; k++) {
-      const look = lookFor(type, type + "-" + k, type === "user" ? PX.amber : PIXEL_TYPE[type], type === "user");
-      const g = grid();
-      look.draw(g);
-      const o = outline(g, SW, SH);
-      for (let i = 0; i < SW * SH; i++) {
-        if (!o[i]) { continue; }
-        ctx.fillStyle = o[i] === "#" ? PX.ink : o[i];
-        ctx.fillRect(k * cell + (1 + (i % SW)) * scale, row * (SH + 2) * scale + (1 + Math.floor(i / SW)) * scale, scale, scale);
-      }
-    }
-  });
-  return canvas;
 }
 
 /* Islands: the vertex stage shared by the islands below (a colour and a rim weight per vertex). */

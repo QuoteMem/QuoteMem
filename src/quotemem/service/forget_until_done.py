@@ -5,13 +5,14 @@
 from __future__ import annotations
 
 import threading
+import time
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Annotated, Final
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from quotemem.api.memory_forget import (
     MAX_FORGET_TARGETS,
@@ -23,6 +24,7 @@ from quotemem.api.memory_forget import (
     MemoryForgetStatementRequestV1,
     MemoryForgetStatementResponseV1,
 )
+from quotemem.core import service_log
 from quotemem.core.controls import ForgetSeriesV1
 from quotemem.core.entities import QuoteSpanV1
 from quotemem.core.errors import QuoteMemError
@@ -30,6 +32,7 @@ from quotemem.core.forget_consent import PART_WHOLE
 from quotemem.core.forget_match import exclusion
 from quotemem.core.forget_pick import MAX_FORGET_CANDIDATES, pick_targets
 from quotemem.core.forget_reword import shows
+from quotemem.core.forget_state import MAX_FORGET_CHAIN
 from quotemem.core.identity import (
     ContentBindingDigest,
     IntegrityDigest,
@@ -41,8 +44,12 @@ from quotemem.core.request_budget import (
     RequestBudget,
     request_budget,
 )
+from quotemem.core.storage_faults import is_passing
+from quotemem.forget.request_record import UNFINISHED, LeftOpen
 from quotemem.providers.auth import PrincipalGrant
+from quotemem.providers.egress_guard import texts_of
 from quotemem.service import forget_hooks
+from quotemem.service.forget_outcome import verdict_places
 from quotemem.service.forget_preview import (
     PAGE_ROWS,
     Previews,
@@ -62,6 +69,18 @@ if TYPE_CHECKING:
     from quotemem.service.forget_statement import StatementForget, _Candidate
 
 
+_PAGE = 2
+_MOST = MAX_FORGET_CHAIN // 4
+"""The memories one page takes, at least and at most: a page and what its memories replaced
+are one plan, which holds ``MAX_FORGET_CHAIN``."""
+
+PAGE_SECONDS: Final = 3.0
+"""The time a page is sized for. A save that arrives meanwhile waits for its end."""
+
+MOST_CALLS: Final = 128
+"""The calls of `ForgetSeries.resume_left` from one try of a selection to the next, at most."""
+
+
 class _Work(StrictModel):
     """The cursor advances only after the corresponding intent has a verified receipt."""
 
@@ -71,11 +90,14 @@ class _Work(StrictModel):
     requests: list[str] = []
     """The records of the rows as they were shown, ``PAGE_ROWS`` targets each, in order."""
     intent: str | None = None
+    size: Annotated[int, Field(ge=1, le=_MOST)] = _PAGE
+    """How many targets the next page takes, or the one that has an intent."""
+    kept: Annotated[int, Field(ge=0)] = 0
+    """The targets passed so far that changed after they were shown. They stay."""
 
 
 _SERIES: ContextVar[ForgetSeries | None] = ContextVar("statement_series", default=None)
 _FAMILY = "forget_series"
-_PAGE = 2
 _SAME = "same_fact"
 
 
@@ -136,7 +158,7 @@ class Selection:
         # Each page gets only its own proven subset, with the same protected gaps.
         sources = self._sources(scope)
         bounded = self.series.service._owner.surviving_sources(
-            scope, [q for quotes in sources.values() for q in quotes], selected, set())
+            scope, [q for quotes in sources.values() for q in quotes], selected, set()).withheld
         places: dict[str, list[QuoteSpanV1]] = {}
         for span in bounded:
             places.setdefault(span.evidence_id, []).append(span)
@@ -229,6 +251,16 @@ def _key(scope: ScopeV1, binding: str) -> str:
     return f"{_FAMILY}:{scope.scope_id}:{binding}"
 
 
+def _next_size(count: int, seconds: float) -> int:
+    """The targets of the page after one that took ``count`` in ``seconds``: as many as fit
+    ``PAGE_SECONDS`` at its pace, and at most twice as many. Part of a page's time does not
+    grow with it, so after a page with time to spare one more fits at least."""
+    fit = int(count * PAGE_SECONDS / max(seconds, 0.001))
+    if seconds < PAGE_SECONDS:
+        fit = max(fit, count + 1)
+    return max(_PAGE, min(_MOST, 2 * count, fit))
+
+
 class ForgetSeries:
     """Durable page queue owned by the service that already owns this workspace."""
 
@@ -240,6 +272,10 @@ class ForgetSeries:
         self.stop = threading.Event()
         self.known: set[str] = set()
         self.pending: set[str] = set()
+        self.left: dict[str, int] = {}
+        """The selections that broke off: at which later call of `resume_left` each goes on."""
+        self.pauses: dict[str, int] = {}
+        """How many calls the last pause of each of them took."""
         self.lifetime: ServiceLifetime | None = None
 
     def _read(self, key: str) -> tuple[int, ForgetSeriesV1]:
@@ -271,7 +307,7 @@ class ForgetSeries:
                     expires=plan.expires_at)})
                 self._save(key, 0, row, work)
             elif self._open(key, self._read(key)[1]).model_copy(
-                    update={"requests": []}) != work:
+                    update={"requests": [], "size": work.size}) != work:
                 raise QuoteMemError("operation_conflict", "The statement selection changed")
             self.known.add(str(plan.plan_binding))
 
@@ -282,6 +318,8 @@ class ForgetSeries:
 
     def restore(self, lifetime: ServiceLifetime) -> None:
         """Restore all read barriers before exposing the listener."""
+        from quotemem.service import forget_conversation
+
         self.lifetime = lifetime
         with self.store.locked():
             keys = [str(r["key"]) for r in self.writer.iter_rows("control")
@@ -292,10 +330,14 @@ class ForgetSeries:
                     if self.service.grouped.restore(key, row):
                         self.pending.add(key)
                     continue
+                if forget_conversation.owns(key):
+                    if forget_conversation.restore(self.service, key, row):
+                        self.pending.add(key)
+                    continue
                 self.known.add(key.rsplit(":", 1)[1])
                 if row.started is None and row.expires <= self.service._now():
                     self.store.delete([key])
-                elif row.started is not None and row.sealed:
+                elif row.unfinished(key):
                     self._hide(key, self._open(key, row))
                     self.pending.add(key)
 
@@ -316,12 +358,13 @@ class ForgetSeries:
                 if now >= row.expires:
                     raise QuoteMemError("intent_expired", "Prepare the statement again")
                 work = self._open(key, row)
+                records = self._records(scope, work, now)
                 if self.service._epoch(scope) != plan.erase_epoch or any(
                         (item := self.writer.get_row("item", t.memory_id)) is None
                         or item["current_revision_id"] != t.expected_revision_id
                         for t in work.targets):
                     raise QuoteMemError("operation_conflict", "Prepare the changed selection again")
-                for record in work.requests:
+                for record in records:
                     self.previews.accept(scope, record, str(plan.plan_binding))
                 row = row.model_copy(update={"started": now})
                 self.store.write([(key, row, version + 1)])
@@ -333,6 +376,13 @@ class ForgetSeries:
             scope_state="ready", outcomes=[], affected=[], forgotten=row.forgotten,
             progress=progress)
 
+    def _records(self, scope: ScopeV1, work: _Work, accepted_at: int | None) -> list[str]:
+        """The records a confirmed selection holds until its end: one for each page, and the
+        request's own, which knows what the selection did not list."""
+        plan = self.service._statement_forget()._planned(
+            scope, work.plan.plan_binding, accepted_at=accepted_at)
+        return [*work.requests, *([] if plan.request is None else [plan.request])]
+
     @staticmethod
     def _progress(binding: str, row: ForgetSeriesV1) -> ForgetProgressV1:
         return ForgetProgressV1(plan_binding=ContentBindingDigest(binding),
@@ -341,15 +391,59 @@ class ForgetSeries:
                                 status="pending" if row.sealed else row.result or "incomplete")
 
     def progress(self, scope: ScopeV1, grant: PrincipalGrant, binding: str) -> ForgetProgressV1:
+        """How far a confirmed selection came.
+
+        Raises:
+            QuoteMemError: ``operation_conflict`` if this caller confirmed no such selection.
+        """
+        key = _key(scope, binding)
         with self.store.locked():
-            _, row = self._read(_key(scope, binding))
-            if row.started is None or row.principal != integrity_digest(grant.principal_id):
-                raise QuoteMemError("reference_missing", "No confirmed selection")
+            row = None if self.store.read(key) is None else self._read(key)[1]
+            if (row is None or row.started is None
+                    or row.principal != integrity_digest(grant.principal_id)):
+                raise QuoteMemError("operation_conflict", "No confirmed selection")
             return self._progress(binding, row)
 
+    @contextmanager
+    def unfinished(self, key: str) -> Iterator[None]:
+        """Keep the name of an accepted selection that a failure stops, for `resume_left`.
+
+        Its record says what is left to do, and what it takes stays hidden meanwhile. A failure
+        that may meet every try alike doubles the pause.
+        """
+        try:
+            yield
+        except Exception as error:
+            pause = 1 if is_passing(error) else min(2 * self.pauses.get(key, 0) or 1, MOST_CALLS)
+            self.left[key] = self.pauses[key] = pause
+            raise
+        self.pauses.pop(key, None)
+
+    def resume_left(self) -> None:
+        """Go on with each accepted selection that broke off and whose pause is over, as the
+        next start would. Its request may never come again."""
+        for key, calls in tuple(self.left.items()):
+            if self.stop.is_set():
+                return
+            if calls > 1:
+                self.left[key] = calls - 1
+                continue
+            with self.store.locked():
+                pair = self.store.read(key)
+            self.left.pop(key, None)
+            if pair is not None and ForgetSeriesV1.model_validate(pair[1]).unfinished(key):
+                self._start(key)
+            else:
+                self.pauses.pop(key, None)
+
     def _start(self, key: str) -> None:
-        threading.Thread(target=self._run, args=(key,), daemon=True,
+        threading.Thread(target=self._run_for, args=(service_log.asking(), key), daemon=True,
                          name="quotemem-forget").start()
+
+    def _run_for(self, asked: service_log.LogId | None, key: str) -> None:
+        """Run for the scope the key names, under the id of the request that began the forget."""
+        with service_log.working(asked), texts_of(key.split(":")[1]):
+            self._run(key)
 
     def _restore_read_index(self, work: _Work) -> None:
         """Build the scope's Add read state after a restart, outside the Writer's lock.
@@ -376,12 +470,17 @@ class ForgetSeries:
             return
 
     def _run(self, key: str) -> None:
+        from quotemem.service import forget_conversation
+
         lifetime = self.lifetime
         assert lifetime is not None
         try:
-            with lifetime.admission(), background():
+            with self.unfinished(key), lifetime.admission(), background():
                 if self.service.grouped.owns(key):
                     self.service.grouped.resume(key)
+                    return
+                if forget_conversation.owns(key):
+                    forget_conversation.resume(self.service, key)
                     return
                 recovering = key in self.pending
                 while not self.stop.is_set():
@@ -393,7 +492,7 @@ class ForgetSeries:
                         work = self._open(key, row)
                     try:
                         with request_budget(RequestBudget(DEFAULT_REQUEST_TIMEOUT_SECONDS)):
-                            if row.forgotten == row.total:
+                            if row.forgotten + work.kept == row.total:
                                 self._finish(key, version, row, work)
                                 return
                             if recovering and work.intent is None:
@@ -404,6 +503,23 @@ class ForgetSeries:
                     except (QuoteMemError, forget_hooks.Refusal) as exc:
                         if self.stop.is_set():
                             return
+                        if (isinstance(exc, QuoteMemError) and exc.code == "budget_exceeded"
+                                and work.size > _PAGE):
+                            # A plan over its bounds wrote nothing. Its rows go in smaller pages.
+                            with self.store.locked():
+                                version, row = self._read(key)
+                                self._save(key, version + 1, row, work.model_copy(
+                                    update={"intent": None, "size": _PAGE}))
+                            continue
+                        if (isinstance(exc, QuoteMemError)
+                                and exc.code in ("operation_conflict", *REFUSALS)
+                                and not all(self._stand(self._page(row, work)))):
+                            # Another request took or changed a memory of the page first.
+                            with self.store.locked():
+                                version, row = self._read(key)
+                                self._save(key, version + 1, row, work.model_copy(
+                                    update={"intent": None}))
+                            continue
                         if isinstance(exc, QuoteMemError) and exc.code not in (
                                 "operation_conflict", "intent_expired", "scope_denied",
                                 *REFUSALS):
@@ -412,11 +528,36 @@ class ForgetSeries:
                             version, row = self._read(key)
                             self._save(key, version + 1, row, None)
                             self._hide(key, None)
-                            self.previews.close(self.service._scope(work.plan.user_id)[0],
-                                                work.requests, done=False)
+                            scope = self.service._scope(work.plan.user_id)[0]
+                            self.previews.close(
+                                scope, self._records(scope, work, row.started), done=False)
                         return
         except ServiceUnavailable:
             return
+        except Exception as error:  # noqa: BLE001 - `resume_left` tries it again
+            service_log.fault(service_log.Place.FORGET, error)
+
+    @staticmethod
+    def _page(row: ForgetSeriesV1, work: _Work) -> list[ForgetStatementTargetV1]:
+        """The targets of the next page. It takes its rows from one record of what was shown."""
+        at = row.forgotten + work.kept
+        return work.targets[at:min(at + work.size, (at // PAGE_ROWS + 1) * PAGE_ROWS)]
+
+    def _stand(self, page: Sequence[ForgetStatementTargetV1]) -> list[bool]:
+        """Which targets are still as they were shown."""
+        return [item is not None and item["current_revision_id"] == target.expected_revision_id
+                for target, item in zip(page, self.writer.get_rows(
+                    "item", [target.memory_id for target in page]), strict=True)]
+
+    def _pass(self, key: str, version: int, row: ForgetSeriesV1, work: _Work,
+              page: Sequence[ForgetStatementTargetV1]) -> None:
+        """Move past targets another request has forgotten or changed since they were shown."""
+        changed = sum(item is not None for item in self.writer.get_rows(
+            "item", [target.memory_id for target in page]))
+        with self.store.locked():
+            self._save(key, version + 1, row.model_copy(update={
+                "forgotten": row.forgotten + len(page) - changed}),
+                work.model_copy(update={"kept": work.kept + changed}))
 
     def _advance(self, key: str, version: int, row: ForgetSeriesV1, work: _Work) -> None:
         service = self.service
@@ -426,10 +567,17 @@ class ForgetSeries:
                 grant.principal_id):
             raise QuoteMemError("scope_denied", "The statement grant changed")
         assert row.started is not None
-        page = work.targets[row.forgotten:row.forgotten + _PAGE]
+        page = self._page(row, work)
+        if work.intent is None and not all(stand := self._stand(page)):
+            page = page[:next((at for at, still in enumerate(stand) if still != stand[0]), None)]
+            if not stand[0]:
+                self._pass(key, version, row, work, page)
+                return
+            work.size = len(page)
         first, *rest = page
         owner = service._owner
         service._purge_early(scope)
+        began = time.monotonic()
         with (self.writer.reading_revisions(), service._hiding_queries(scope),
               forget_hooks.applying(), owner.refusing(work.intent),
               armed_run(self.writer, owner, scope, route="statement",
@@ -442,7 +590,7 @@ class ForgetSeries:
                     allowed=[], listed=[t.memory_id for t in page],
                     companions=[t.expected_revision_id for t in rest],
                     consent=self.previews.consent(
-                        scope, work.requests[row.forgotten // PAGE_ROWS],
+                        scope, work.requests[(row.forgotten + work.kept) // PAGE_ROWS],
                         [t.memory_id for t in page]))
                 work.intent = prepared.intent_key
                 version += 1
@@ -454,6 +602,7 @@ class ForgetSeries:
                 expected_content_hash=first.expected_content_hash, intent=work.intent)
             left = bool(forget_hooks.applied_remains())
         work.intent = None
+        work.size = _next_size(len(page), time.monotonic() - began)
         count = row.forgotten + len(page)
         updated = row.model_copy(update={
             "remains": row.remains or left,
@@ -479,15 +628,20 @@ class ForgetSeries:
                 for item in self.writer.get_rows("item", ids))
             stored = self.store.read(needle_key(scope.scope_id, plan.plan_binding))
         statements = service._statement_forget()
-        clear = gone and stored is not None and bool(forget_hooks.HOOKS.verdict_authority)
-        if clear:
-            clear = not statements._left_told(scope, [*work.spans, *plan.spans], ())
-        if clear:
-            clear = forget_hooks.verdict(forget_hooks.VerdictInput(
+        checked = gone and stored is not None and bool(forget_hooks.HOOKS.verdict_authority)
+        leads = LeftOpen(tuple(statements._left_told(scope, [*work.spans, *plan.spans], ())),
+                         None if checked else UNFINISHED).joined(
+            statements._left_beside(scope, statements._planned(
+                scope, plan.plan_binding, accepted_at=row.started)))
+        if checked:
+            verdict = forget_hooks.verdict(forget_hooks.VerdictInput(
                 "statement_confirm", "statement", scope.scope_id, plan.plan_binding, ids,
                 forget_hooks.facts_of(plan.plan_binding), store=WriterStore(
-                    self.writer, service._now)), True).clear
+                    self.writer, service._now)), True)
+            leads = leads.joined(verdict_places(self.writer, verdict))
         with self.store.locked():
-            result = row.model_copy(update={"result": "verified"}) if clear else row
+            account = self.previews.settle_all(
+                scope, self._records(scope, work, row.started), statements._candidate_rows,
+                leads=leads)
+            result = row.model_copy(update={"result": "verified"}) if account.complete else row
             self._save(key, version + 1, result, None)
-            self.previews.close(scope, work.requests, done=gone)

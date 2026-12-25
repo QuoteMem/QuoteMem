@@ -41,10 +41,11 @@ from quotemem.core.entities import (
     RevisionReason,
     SupersedeRelation,
 )
+from quotemem.core.privacy_words import WITHHELD
 from quotemem.core.semantic import AnchorV1, TimeGranularity
 from quotemem.core.time_zone import window_instant
 
-WITHHELD_MARKER = "[withheld]"
+WITHHELD_MARKER: Final = WITHHELD
 """The literal that replaces every maximal run of unreadable message bytes."""
 
 EndSource = Literal["valid_to", "corrected_valid_to", "witness"]

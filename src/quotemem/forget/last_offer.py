@@ -1,15 +1,17 @@
 """What a request that found nothing can still be a question about.
 
 Every finder came back empty, or the readers could not settle what was asked. Two things the
-store holds may still be what the person meant, and only their answer says so:
+store holds may still be what the person meant:
 
 - a word that stands in a message and in no memory, written otherwise there ("Mjke lent me
   his drill." of a memory that says Mike): the one change that takes those bytes and leaves
   every statement as it is, and each memory resting on them whole;
 - the one memory that holds all the asked words, or whose replaced value they name.
 
-Nothing here is ever taken by votes. A unit made here is in doubt from the start, so it is a
-line of a question when a person can answer and is named as left when nobody can.
+The votes are asked about the word by itself first, like about any other words that stand only in
+messages (``ForgetCore._in_messages``): what they settle is not asked about. A unit made here is
+in doubt from the start, so it is a line of a question when a person can answer and is named as
+left when nobody can. No vote takes it.
 """
 
 from __future__ import annotations

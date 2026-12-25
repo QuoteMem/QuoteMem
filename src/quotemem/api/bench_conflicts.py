@@ -47,6 +47,8 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Self
 
+from quotemem.agent.cut_values import clip
+
 TOP = 10
 """Only a negated statement among the first ``TOP`` delivered items is a candidate."""
 MIN_COVERAGE = 0.5
@@ -364,7 +366,7 @@ def _sentences(text: str) -> list[_Sentence]:
 
 
 def _quoted(sentence: str) -> str:
-    return sentence if len(sentence) <= MAX_QUOTE else sentence[: MAX_QUOTE - 1] + "…"
+    return sentence if len(sentence) <= MAX_QUOTE else clip(sentence, end=MAX_QUOTE - 1) + "…"
 
 
 def _same_speaker(items: Sequence[Said]) -> Callable[[Said, Said], bool]:

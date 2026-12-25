@@ -3,16 +3,11 @@
 QuoteMem is an auditable long-term memory service for conversational agents.
 Each memory is a short statement tied to the exact words it came from.
 
-**How it differs.** Many memory layers keep free-text summaries or embeddings
-only. QuoteMem keeps each memory with its source quote (exact UTF-8 byte
-ranges of the original message), its version history and the review decision
-that admitted it. An update writes a new version instead of overwriting, and
-forgetting is a two-step prepare and confirm that leaves an unreadable
-tombstone. Every later Add is checked against it, the assistant's replies
-and the forget request itself included, and so are earlier messages sent
-again. If the user states it again themselves later, it may be stored again:
-review judges it, and a statement that shows a name the forget took is cut
-around it or refused, unless the user's own words give that name again.
+QuoteMem keeps the source quote, the versions of a memory and the
+decision to save it. A forget has two steps, a preview and a confirmation.
+QuoteMem keeps a record of what went so it can check later messages,
+including replies and old chats you import. If you state a fact again
+in a new message, QuoteMem can save it again.
 
 **Result.** In the Agent Memory Leaderboard (AMLB) Cycle 2 official results,
 QuoteMem scored 59.83 overall and ranked 23rd of 125 entries in
@@ -60,7 +55,7 @@ Or install it from a packed tarball of a clone (`npm pack` in the clone's root
 writes `quotemem-<version>.tgz`):
 
 ```console
-dsh plugin --profile quotemem add file:/path/to/quotemem-0.6.5.tgz
+dsh plugin --profile quotemem add file:/path/to/quotemem-0.6.6.tgz
 ```
 
 ### 1. Set up the memory service, once
@@ -73,31 +68,32 @@ it needs (it asks for them, checks them, and saves them to
 npx quotemem setup
 ```
 
-Pressing Enter picks the recommended `default` preset, the competition
-configuration: chat model `deepseek-v4.1-flash-1017` with thinking at high
+Pressing Enter keeps saved models. For a new setup the recommended
+`default` preset uses chat model `deepseek-v4.1-flash-1017` with thinking at high
 effort and embedding model `qwen3.7-text-embedding` (1024 dimensions), both
 through Alibaba Cloud Model Studio with one API key, billed to your account.
 Thinking makes saving memories slower (a large batch of corrections can take
 several minutes) and adds output tokens. The `fast` preset is the same with
-thinking off: memories are saved in seconds. `custom` takes any OpenAI-compatible chat and
-embedding endpoints. Switch with `npx quotemem setup --preset fast` (or
-`custom`), or edit `~/.quotemem/service.env`, where each `QUOTEMEM_*` line
-overrides the preset (`QUOTEMEM_CHAT_REASONING=off` turns thinking off).
+thinking off. `local` uses fast chat and runs embeddings on this computer.
+`custom` takes OpenAI-compatible chat and embedding endpoints. Switch in the memory console, or with `npx quotemem setup
+--preset fast` (or `custom`), or edit `~/.quotemem/service.env`, where each
+`QUOTEMEM_*` line overrides the preset (`QUOTEMEM_CHAT_REASONING=off` turns
+thinking off).
 
 Setup also asks the review, which decides whether a new memory repeats,
 updates or corrects a stored one (`--review` skips the question; saved as
 `QUOTEMEM_REVIEW`): `fast` uses only the local review rules of the
 competition submission (no review calls; the fastest and cheapest),
-`standard`, the default, sends to the chat model only the new memories that
-may repeat, update or correct a stored one, and `full` sends every new
-memory to it (the slowest and most careful). The review is fixed when the
+`standard`, the default, sends a new memory to the judge model when it
+may change a stored one or needs another check. `full` sends every new
+memory to the judge. The review is fixed when the
 memory store is created; to change it later, run `npx quotemem stop`, then
 `npx quotemem rebuild --from <data dir> --to <new data dir> --review full`,
 and point `QUOTEMEM_DATA_DIR` in `~/.quotemem/service.env` at the new
 directory (with `npx quotemem setup --review full`).
 
 From then on the plugin starts the service by itself
-(`uvx --from quotemem==0.6.5 quotemem serve`, on 127.0.0.1:28765) when DSH
+(`uvx --from quotemem==0.6.6 quotemem serve`, on 127.0.0.1:28765) when DSH
 first needs memory, so [uv](https://docs.astral.sh/uv/) must be installed.
 The service keeps its data in `~/.local/share/quotemem` (a
 `QUOTEMEM_DATA_DIR` line in `~/.quotemem/service.env` moves it), and creates
@@ -133,7 +129,7 @@ also queued when the session ends, when DSH quits, after
 forget. A partial batch holds only new turns: the service reads the
 session's previous batch as context by itself.
 
-- The chat never waits for a write and never sees one fail.
+- Saving runs in the background. A recall or forget can wait for earlier saves.
 - The sender is a separate process. It keeps sending after DSH quits, and
   exits when the queue is empty. Turns that DSH could not queue before a
   crash are queued at the next start, after the idle time.
@@ -145,8 +141,9 @@ session's previous batch as context by itself.
 - Each batch has a deterministic `request_id` (session, turn range and a
   content hash), so a resend never stores it twice. It is written to the
   queue folder before it is sent. A failed write is retried with backoff
-  (honouring `Retry-After`); a batch is dropped after
-  `QUOTEMEM_CAPTURE_MAX_ATTEMPTS` attempts or `QUOTEMEM_CAPTURE_MAX_AGE_MS`.
+  (honouring `Retry-After`). After `QUOTEMEM_CAPTURE_MAX_ATTEMPTS` answered
+  attempts a batch lets the others go on, and is sent again about every five
+  minutes until it is stored or older than `QUOTEMEM_CAPTURE_MAX_AGE_MS`.
 - The service may hold a batch or a forget back for now and answer
   `429 delivery_busy`: for example after a forget, it holds a session's next
   batch while an earlier batch of that session completes (up to about two
@@ -154,13 +151,14 @@ session's previous batch as context by itself.
   `reception_stale`, `authorization_expired`, `budget_exceeded`,
   `extraction_busy` and `lease_lost`, and when its receiver is not
   available. In every case the job waits, as the service's `Retry-After`
-  says, without using its attempts, and the jobs behind it wait for it. It
-  is dropped only after `QUOTEMEM_CAPTURE_BUSY_MAX_WAIT_MS` of such answers
-  (default 2.5 hours) or at the age limit. Any other answer ends the wait
-  (only a failure uses an attempt); the next `delivery_busy` starts the
-  wait's clock again.
-- A refused token pauses writes for 10 minutes per attempt. The batches are
-  kept until the attempt or age limit above.
+  says, without using its attempts, and the jobs behind it wait for it. A
+  forget is given up only after `QUOTEMEM_CAPTURE_BUSY_MAX_WAIT_MS` of such
+  answers (default 2.5 hours). The usual age limits still apply.
+- The queue keeps up to 10,000 unsent batches per user and service by
+  default. While stopped it also limits them to 64 MiB and 30 days. The
+  newest that fit stay. Accepted batches and ones being sent do not count.
+- A refused token pauses writes for 10 minutes. The batches are kept until
+  the age limit above.
 
 **Recall.** Before the model answers a question about the past or about the
 user (for example "do you remember", "last time", "what's my", "where do I
@@ -184,7 +182,9 @@ does not search; `QUOTEMEM_RECALL_GATE=broad` makes it search too.
   is the head of a longer one, so the first 5 are the same either way.
 - The agent service scores each hit as a relevance from 0 to 1, not scaled
   to the best hit. It returns no hit below 0.25, and
-  when no hit comes back, nothing is inserted. A near topic can still match
+  for a user with no forget on record the plugin can also insert recent
+  words that the service cannot search yet. An empty search can give a
+  note that a message in another chat is still waiting. A near topic can still match
   (a question about your dog may find your cat). Gated recall adds no
   threshold of its own; set `QUOTEMEM_RECALL_MIN_SCORE` for one, from 0 to
   below 1 (any other value is reported as a warning and not used).
@@ -213,55 +213,37 @@ does not search; `QUOTEMEM_RECALL_GATE=broad` makes it search too.
 - In DSH's web chat the inserted block appears as a collapsed context row
   labelled `plugin:quotemem`, like other plugin context. It is part of the
   session history until compaction.
-- `QUOTEMEM_RECALL=always` searches on every user message instead, and
-  inserts only hits with a relevance of 0.3 or more, a step above the
-  service's floor of 0.25. `QUOTEMEM_RECALL=off` turns recall off.
+- `QUOTEMEM_RECALL=always` skips the topic check and sets the default
+  minimum score to 0.3. Slash commands and messages below the minimum
+  length still skip recall. `QUOTEMEM_RECALL=off` turns recall off.
 
-**Forget.** When the user asks to forget something ("please forget that I
-…", "please don't remember …", "忘掉…", "别记住…", "把…忘掉"), the plugin does it
-before the model answers:
+**Forget.** The plugin asks the service to read the message for a forget
+request (`/memory/forget/read`). If it finds one, the model gets a note
+instead of recall.
 
-1. The turns not yet saved are queued, with their context.
-2. The forget waits in the same queue, so everything said before it is
-   sent first. It waits at most 2 s for those turns to be stored when the
-   service also reads the request when the turn is saved; a request only the
-   plugin reads (such as "forget that I asked you for …") waits until they
-   are stored. Turns the service has not saved yet always go first: when
-   the service holds them back as busy (see "Saving" above), the forget waits
-   behind them for up to `QUOTEMEM_CAPTURE_BUSY_MAX_WAIT_MS` (default
-   2.5 hours).
-3. It runs QuoteMem's forget by statement: prepare, then confirm. The user's
-   own request is the consent.
-4. The model gets one short note, as a collapsed context row like the recall
-   block. It says what was forgotten, and names no tool and no id. The model
-   then confirms in its own words.
-   - Only what the service verified counts: the memories forgotten, and the
-     sentences forgotten when no memory stated the fact. What was gone
-     already, or changed meanwhile, is never counted.
-   - If a memory also holds other facts, only the part the user named goes
-     where the service can tell it apart. A memory that went whole is quoted,
-     so the model can tell the user what else went.
-   - When the request is unclear, the note holds numbered choices. The user
-     answers with a number in the next message.
-   - A look-alike the service kept (about another person, or saying the
-     opposite) is named, and never forgotten.
-   - When the forget cannot be confirmed, the note says so, and neither
-     "forgotten" nor "nothing deleted".
+1. The plugin queues unsent turns and the forget in order. A request with
+   a key waits for earlier batches of this chat to finish unless the
+   sender has passed them over. For other accepted batches it waits up to
+   two seconds from when it was queued.
+2. The plugin asks for a preview and sends the confirmation back unchanged.
+   Your request is the consent. If the service needs a choice, answer in
+   the same chat within ten minutes. Pick one number per memory, or say
+   which choice you mean. An unclear answer brings the choices back.
+3. The note says what went, what stayed or what could not be checked.
+   A forget can remove just one detail or a whole memory. Check the result
+   in **Memories**.
 
-The turn waits at most `QUOTEMEM_FORGET_TIMEOUT_MS` (default 1.8 s, at most
-2.5 s). When the forget takes longer, the note says it finishes in the
-background, and it does. How it ended is reported to the model on the next
-message of the same user in any session of the profile, also after the
-session that asked has ended; another user of the profile never sees it.
-"Forget that I asked you for …" and "forget that I said …" are requests;
-"forget it" as a dismissal, a bare "forget that I asked", a change of
-instructions ("forget that I asked you to use tabs; use spaces"), "don't
-forget that …" and questions about forgetting are not. `QUOTEMEM_FORGET=off` leaves
-forgetting to the tools.
+The wait for a result counts from the arrival of the message
+(`QUOTEMEM_FORGET_TIMEOUT_MS`, default 1.8 s). The initial read has its
+own recall deadline. Starting the sender can add up to a second. If the
+work continues in the background, a plain success waits for the next
+message in this chat. Other results can reach the same user in another
+chat of the profile. With `QUOTEMEM_FORGET=off` the plugin starts no
+forget itself.
 
 When the memory service itself finds a forget request while saving the
-conversation (one the plugin did not carry out), the next message of the same
-user gets a short note saying what it did.
+conversation (one the plugin did not carry out, also with `off`), the next
+message of the same user gets a short note saying what it did.
 
 **Explicit requests** still go through the tools: searching again with other
 words, a memory's history, its provenance, a list of what is remembered
@@ -295,30 +277,29 @@ and the MCP tools always act on the same memory; the row config ignores them.
 
 ## Privacy
 
-- Only the user's own messages and the final assistant replies are sent, and
-  only to `QUOTEMEM_URL`. Secrets are redacted on the client before anything is
-  sent or written: private keys, cloud and API keys, tokens, JWTs,
-  `password: …` style values, credentials in URLs, Stripe, Hugging Face and
-  npm tokens, card numbers (Luhn checked), US social security numbers and
-  Chinese resident ID numbers. Redaction is pattern-based: it redacts what
-  these patterns match. A message that is mostly a secret is skipped. The service
-  refuses to make a memory of a secret as a second line of defence; do not
-  paste secrets into the chat.
+- The plugin saves user messages and final replies. With privacy data off
+  it masks recognized passwords, keys, tokens, ID and card numbers, email
+  addresses and phone numbers. It skips a message that is mostly a secret
+  for saving. The service on this computer can still read the original
+  words for recall and forget requests.
+- With [Privacy data](https://github.com/QuoteMem/QuoteMem/blob/main/docs/configuration.md#privacy-data)
+  set to Keep on this computer, the plugin can save those values in its
+  files and send them to the local service. It masks recognized values
+  before sending to a service on another computer.
 - The state folder is `<profile>/quotemem/`, or `~/.quotemem/dsh/` when DSH
   gives no profile folder, or `QUOTEMEM_STATE_DIR`. Its files are readable
-  only by you (mode 0600, folder 0700). `sessions/` holds the redacted turns
-  of each session until they are queued, `queue/` holds the batches until the
-  service has stored them, and `quotemem.log` holds the sender's warnings. A
-  batch left by a profile that is never started again stays on disk until
-  you delete the folder.
+  only by you (mode 0600, folder 0700). `sessions/` holds the pending turns
+  of each session until they are queued. `queue/` holds batches awaiting
+  delivery or a result, subject to the limits above. `quotemem.log`
+  holds the sender's warnings. If a profile stops sending, old batches
+  can stay on disk until it runs again or you delete the folder.
 - By default the memory owner (`user_id`) is the memory name `quotemem setup`
-  saved, else your OS account name, and it is sent to the service with every
-  request. Set `QUOTEMEM_USER_ID` to use
-  another id. The MCP tools take no user argument and refuse a call that
-  names one, so the model cannot read or change another user's memory.
+  saved, else your OS account name. Set `QUOTEMEM_USER_ID` to use another
+  id. The MCP tools refuse a user argument. When you name a dataset,
+  `quotemem_search` can search just that dataset with its `dataset` argument.
 - Logs and warnings carry only counts, HTTP status, error codes and request
-  ids, never the token, a query or message text. Each kind of warning is
-  printed once.
+  ids. The log counts repeated warnings. It leaves out the token, queries
+  and message text.
 - All profiles and clients that use the same `QUOTEMEM_USER_ID` share one
   memory. Set a stable id per person.
 
@@ -335,23 +316,25 @@ and the MCP tools always act on the same memory; the row config ignores them.
 | `QUOTEMEM_IDLE_FLUSH_MS` | `300000` | Idle time before a partial batch is saved; `0` waits for the session end (or a week without activity) |
 | `QUOTEMEM_RECALL` | `gated` | `gated` (memory questions), `always` or `off` |
 | `QUOTEMEM_RECALL_GATE` | `questions` | `questions`, or `broad` to also search on plain statements about the user |
-| `QUOTEMEM_FORGET` | `auto` | `auto` (silent forget) or `off` (the tools only) |
+| `QUOTEMEM_FORGET` | `auto` | `auto` (silent forget) or `off` (the plugin starts none) |
 | `QUOTEMEM_FORGET_TIMEOUT_MS` | `1800` | How long a forget turn waits (from the message's arrival, 200 to 2500) before the note says it finishes in the background |
 | `QUOTEMEM_TOP_K` | `5` | Hits inserted at most (1–20); the search asks for 20 |
 | `QUOTEMEM_MAX_INJECT_CHARS` | `4000` | Size limit of the inserted memory block (2500–50000; a smaller value is raised to 2500) |
 | `QUOTEMEM_RECALL_TIMEOUT_MS` | `3000` | Recall deadline; the turn goes on without memory after it |
 | `QUOTEMEM_RECALL_MIN_SCORE` | none (the service's floor, 0.25); `0.3` with `always` | Hits below this relevance (from 0 to below 1; another value is not used) are not inserted |
+| `QUOTEMEM_RECALL_MIN_CHARS` | `2` | Shorter messages are not searched |
+| `QUOTEMEM_QUERY_MAX_CHARS` | `2000` | Most characters used for the search |
 | `QUOTEMEM_RECALL_REPEAT_TURNS` | `10` | User turns before an inserted memory may be inserted again |
 | `QUOTEMEM_SEARCH_OPTIONS` | none | Comma-separated `options` sent with each automatic search, for a service-side search mode |
 | `QUOTEMEM_CAPTURE_ASSISTANT` | `final` | `final` reply of each turn, or `none` for user messages only |
 | `QUOTEMEM_MAX_MESSAGE_CHARS` | `12000` | Longer saved messages are cut |
 | `QUOTEMEM_CAPTURE_TIMEOUT_MS` | `1860000` | Time limit of one background write |
-| `QUOTEMEM_CAPTURE_MAX_ATTEMPTS` | `8` | Failed attempts before a batch or forget is dropped; a `429 delivery_busy` answer is not counted |
-| `QUOTEMEM_CAPTURE_MAX_AGE_MS` | `86400000` | Unsent batches older than this are dropped |
-| `QUOTEMEM_CAPTURE_BUSY_MAX_WAIT_MS` | `9000000` | How long a batch or forget the service holds back as busy (`429 delivery_busy`) keeps waiting before it is dropped (60000 to 30 days) |
-| `QUOTEMEM_CAPTURE_QUEUE_MAX` | `200` | Batches kept at most; the oldest go first |
+| `QUOTEMEM_CAPTURE_MAX_ATTEMPTS` | `8` | Failed attempts before a batch lets the others go on, or a forget is given up; a `429 delivery_busy` answer is not counted |
+| `QUOTEMEM_CAPTURE_MAX_AGE_MS` | `2592000000` | Age limit for unsent batches in ms. While stopped it is 30 days. For forgets it is at most one day |
+| `QUOTEMEM_CAPTURE_BUSY_MAX_WAIT_MS` | `9000000` | How long a forget the service holds back as busy (`429 delivery_busy`) keeps waiting before it is given up (60000 to 30 days) |
+| `QUOTEMEM_CAPTURE_QUEUE_MAX` | `10000` | Unsent batches per user and service (1 to 10,000). The oldest go first |
 | `QUOTEMEM_CAPTURE_RETRY_BASE_MS` | `5000` | First retry delay; it triples up to 5 minutes |
-| `QUOTEMEM_FLUSHER_MAX_WAIT_MS` | `120000` | Longest retry wait the background sender sleeps through; a later turn starts it again |
+| `QUOTEMEM_FLUSHER_MAX_WAIT_MS` | `600000` | Longest retry wait the background sender sleeps through; a later turn starts it again |
 | `QUOTEMEM_STATE_DIR` | `<profile>/quotemem`, else `~/.quotemem/dsh` | Folder of the session files and the queue |
 | `QUOTEMEM_INCLUDE_SUBAGENTS` | off | Also recall and save in subagent sessions |
 | `QUOTEMEM_DEBUG` | off | Debug lines (counts and ids only) |
@@ -369,11 +352,11 @@ as `*_TOKEN`; the bundle passes every `QUOTEMEM_*` variable to it explicitly
 (`QUOTEMEM_TOKEN_FILE` included), so the server and the plugin see the same
 settings and read the same token file.
 
-A write through `quotemem_add` returns only after the new memories are
-stored and searchable, which usually takes tens of seconds, sometimes
-minutes. Its result holds the store's `status` (`stored`, or `partial` when
-some facts did not become memories) and `reasons` (the reason code of each
-such fact, with its count). When the messages ask to forget something,
+A write through `quotemem_add` waits for the Add result. Its `status` is
+`stored`, `partial` when a fact was rejected or left unresolved or a saved
+message waits to be read again, or `deleted` for a resend after the user
+was erased. `reasons` counts facts by reason when known. A waiting message
+can have no such counts. When the messages ask to forget something,
 `forgets` says what was done and `next` what to tell or ask the user; an answer
 to a numbered list goes back as the next `quotemem_add` of the same session.
 A user message is the user's own words, so its
@@ -383,19 +366,15 @@ early acknowledgement (`Prefer: respond-async`) and reads each batch's result
 later with the identical request. `quotemem_history` and `quotemem_provenance` take
 the id of a memory hit; for an Evidence hit's id the tool shows the service's
 own explanation. The MCP server retries `429` and `503` answers with
-the same request, honouring `Retry-After`.
+the same request, honouring `Retry-After`, but not a request that the service defers
+because the daily spend cap is reached or the model provider refuses for longer: the tool
+says so at once.
 
 ## See what is remembered
 
 Ask the agent, for example "what do you remember about me?": it lists the
-memories with the `quotemem_memories` tool. In a terminal,
-`quotemem memories` (or `npx quotemem memories`) prints each memory's status,
-statement, dates and quotes; `--json` prints the same list as JSON, and
-`--status current|past|possibly_outdated|all` and `--user` choose what to list.
-`quotemem memories --html memories.html` writes one local, read-only page
-with a search box: it holds no token, loads nothing from the network and only
-you can read it. These only read the memory, from the running service or,
-when it is stopped, from its data folder. Forgotten memories never appear.
+memories with the `quotemem_memories` tool. In a terminal, run
+[`quotemem memories`](https://github.com/QuoteMem/QuoteMem/blob/main/docs/cli.md#see-what-is-remembered).
 
 ## Check the installation
 
@@ -423,7 +402,7 @@ To keep DSH's state out of your home directory, set `DSH_HOME` and
 `DSH_AGENTS_HOME` to private folders and disable telemetry with
 `DSH_TELEMETRY_DISABLED=1` before these commands. On the day a version is
 published, DSH's pnpm may refuse it as too new; pin it, for example
-`dsh plugin --profile quotemem add quotemem@0.6.5`.
+`dsh plugin --profile quotemem add quotemem@0.6.6`.
 
 ## Other MCP clients
 

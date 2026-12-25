@@ -20,11 +20,15 @@ from quotemem.agent.console.phone_network import (
     addresses,
     certificate,
     private,
+)
+from quotemem.core import service_log
+from quotemem.core.errors import QuoteMemError
+from quotemem.core.platform_files import (
+    ensure_private_directory,
     read_private,
     replace_private,
+    validate_private_path,
 )
-from quotemem.core.errors import QuoteMemError
-from quotemem.core.platform_files import ensure_private_directory, validate_private_path
 from quotemem.service.listener import ConnectionLimits, UvicornListener
 
 # A longer pause between two checks means the computer slept: an unknown network may differ.
@@ -118,6 +122,7 @@ class Phone:
         self._watch = asyncio.create_task(self._monitor())
 
     async def _monitor(self) -> None:
+        told = False
         while not self._closed:
             if self.settings.address:
                 setting = self.settings
@@ -126,7 +131,11 @@ class Phone:
                     if self.settings is setting and not self._closed:
                         try:
                             await self._refresh(choices)
-                        except (OSError, ValueError):
+                            told = False
+                        except (OSError, ValueError) as error:
+                            if not told:  # It is tried again every five seconds.
+                                service_log.fault(service_log.Place.PHONE, error)
+                            told = True
                             await self._stop()
             await asyncio.sleep(5)
 

@@ -31,14 +31,6 @@ from pydantic import (
 
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.extraction_bounds import OUTPUT_CANONICAL_CHARS, canonical_limit
-from quotemem.core.extraction_structure import (
-    extend_schema,
-    observe_decode,
-    requests_structure,
-    split_reply,
-    stash,
-    structure_enabled,
-)
 from quotemem.core.extraction_template_agent import (
     WORKFLOW_EXTRACTION_TEMPLATE_AGENT_V2,
     WORKFLOW_TEMPLATE_AGENT_V2_DIGEST,
@@ -49,6 +41,7 @@ from quotemem.core.extraction_template_v50 import (
 )
 from quotemem.core.identity import IntegrityDigest, canonical_json
 from quotemem.core.name_check import RecordedNameChecks
+from quotemem.core.plain_names import PlainNamesV1
 from quotemem.core.semantic import TimeGranularity
 from quotemem.core.sensitivity import SensitivityClass
 from quotemem.core.statement import (
@@ -482,8 +475,7 @@ def advertise_extract_v12(request: AdvertisedRequest) -> dict[str, Any]:
         dict[str, Any]: The request's strict schema.
 
     A request to the ``agent`` template gets each new entity's ``name_type``
-    (`with_name_type`), and one whose system message asks for the extraction structure
-    (``core/extraction_structure.requests_structure``) gets the structure arrays on each fact.
+    (`with_name_type`).
 
     Raises:
         QuoteMemError: binding_mismatch if the user message is not an ``ExtractRequestV12``.
@@ -497,10 +489,7 @@ def advertise_extract_v12(request: AdvertisedRequest) -> dict[str, Any]:
     schema = extract_schema(issued)
     if len(request.messages) > 1 and request.messages[0].content.startswith(
             WORKFLOW_EXTRACTION_TEMPLATE_AGENT_V2):
-        schema = with_name_type(schema, [*issued.entity_handles, *NEW_ENTITY_HANDLES])
-    if len(request.messages) > 1 and requests_structure(request.messages[0].content):
-        return extend_schema(schema, [*issued.entity_handles, *NEW_ENTITY_HANDLES,
-                                      *UNRESOLVED_HANDLES])
+        return with_name_type(schema, [*issued.entity_handles, *NEW_ENTITY_HANDLES])
     return schema
 
 
@@ -672,12 +661,18 @@ class ExtractOutputV12(StrictModel):
     ``supplement_from`` it is never advertised and the decoder refuses a provider reply that
     carries it. The reply's size bound counts the reply without it: the checks keep their own
     bound."""
+    plain_names: PlainNamesV1 | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
+    """What the ``agent`` mode's question about names (``core/plain_names.py``) answered, without
+    the names; None (left out) when nothing was asked. The facts already hold whoever was linked
+    by it. Never advertised, and the size bound leaves it out, as with ``name_checks``."""
 
     @model_validator(mode="after")
     def bounded_reply(self) -> Self:
         """Refuse an overlarge whole reply instead of keeping a prefix of it."""
-        canonical_limit(self if self.name_checks is None
-                        else self.model_copy(update={"name_checks": None}),
+        canonical_limit(self if self.name_checks is None and self.plain_names is None
+                        else self.model_copy(update={"name_checks": None, "plain_names": None}),
                         OUTPUT_CANONICAL_CHARS, "provider output")
         if self.name_checks is not None and any(
                 entry.position >= len(self.facts) for entry in self.name_checks.items):
@@ -747,7 +742,7 @@ def _beyond_output_bound(raw: object) -> bool:
 
 
 _RECORDED: Final = frozenset({"supplement_from", "rollup_from", "name_checks",
-                              "clause_groups"})
+                              "plain_names", "clause_groups"})
 """The reply fields the program records after the provider answers; a provider reply that
 carries one is refused."""
 
@@ -764,28 +759,12 @@ def decode_extract_reply(content: str) -> ExtractOutputV12:
     Returns:
         ExtractOutputV12: The structurally valid verbatim reply.
 
-    Under ``QUOTEMEM_EXTRACT_STRUCTURE=on`` each fact's structure arrays are taken off before
-    any check and stashed beside the decoded reply (``core/extraction_structure.py``), and the
-    decode's outcome is recorded; the returned reply has the extract-v12 shape either way.
-
     Raises:
         ExtractReplyRefused: ``provider_schema_invalid`` for content that is not
             standard JSON, repeats an object key or has the wrong structure;
             ``output_bound`` for a top-level array beyond its bound or a canonical
             form over 200,000 characters.
     """
-    if not structure_enabled():
-        return _decode_extract_reply(content)
-    try:
-        output = _decode_extract_reply(content, structured=True)
-    except ExtractReplyRefused as refused:
-        observe_decode(refused.fault)
-        raise
-    observe_decode("ok")
-    return output
-
-
-def _decode_extract_reply(content: str, *, structured: bool = False) -> ExtractOutputV12:
     try:
         raw: object = json.loads(
             content, object_pairs_hook=_distinct_keys, parse_constant=_finite_only,
@@ -794,9 +773,6 @@ def _decode_extract_reply(content: str, *, structured: bool = False) -> ExtractO
         raise ExtractReplyRefused(
             "provider_schema_invalid", "Extraction reply is not standard JSON with distinct keys",
         ) from error
-    structures = None
-    if structured:
-        raw, structures = split_reply(raw)
     if _beyond_output_bound(raw):
         raise ExtractReplyRefused("output_bound", "Extraction reply exceeds its output bound")
     if isinstance(raw, dict) and not _RECORDED.isdisjoint(cast(dict[str, object], raw)):
@@ -804,11 +780,8 @@ def _decode_extract_reply(content: str, *, structured: bool = False) -> ExtractO
             "provider_schema_invalid", "Extraction reply has the wrong structure",
         )
     try:
-        output = ExtractOutputV12.model_validate(raw)
+        return ExtractOutputV12.model_validate(raw)
     except ValidationError as error:
         raise ExtractReplyRefused(
             "provider_schema_invalid", "Extraction reply has the wrong structure",
         ) from error
-    if structures is not None:
-        stash(canonical_json(output), structures)
-    return output

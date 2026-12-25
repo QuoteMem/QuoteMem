@@ -1,3 +1,4 @@
+import "./prefs.js";
 /* QuoteMem memory universe: the transit map view.
 
    The same memories as the other two views, laid out as a transit map: the left pane is one
@@ -11,7 +12,7 @@
    It is calm on purpose: at most three lines and seven arms, a few named stations, a grey bar or
    two, and one fold on each side of the magnifier. */
 
-import { t, tn, formatDate, number, locale } from "./i18n.js";
+import { t, tn, formatDate, memoryDate, number, locale } from "./i18n.js";
 import { statusAt, ownQuote } from "./common.js";
 import {
   calendar, subjectsIndex, sealsFor, planLine, planStrip, planSystem, quickKey, systemKey, lensStartAt, lensTarget, nowX, tailPoints, ownerOf,
@@ -60,7 +61,7 @@ const pathOf = (pts) => pts.map(([x, y], i) => `${i ? "L" : "M"}${x} ${y}`).join
 /* The theme the console chose (or the system's), read again when either changes. */
 function readTheme() {
   let saved = null;
-  try { saved = window.localStorage.getItem(THEME_KEY); } catch (e) { /* storage may be blocked */ }
+  try { saved = QMPrefs.getItem(THEME_KEY); } catch (e) { /* storage may be blocked */ }
   if (saved === "light" || saved === "dark") { return saved; }
   return window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
 }
@@ -295,7 +296,7 @@ export function create(container, state) {
     const lensIds = lastLine && lastLine.subjectId === state.entityId
       ? lastLine.stations.filter((s) => s.mode === "named").map((s) => s.id) : [];
     const opts = { subjectId: state.entityId, T, size: sizes.system, phone: phone(), selectedId: selectedId(), lensIds };
-    right.title.textContent = systemTitle(T);
+    right.title.title = right.title.textContent = systemTitle(T);
     const key = systemKey(index, opts, env) + "|" + theme;
     if (!force && lastSys && key === lastSysKey) { return; }
     const plan = planSystem(index, opts, env);
@@ -305,10 +306,13 @@ export function create(container, state) {
     drawSystem(plan);
   }
 
-  function lineTitle(id) { return id === "user" ? t("transit.line_title_you") : t("transit.line_title", { name: name(id) }); }
+  function lineTitle(id) {
+    return id === "user" ? t("transit.line_title_you")
+      : t("transit.line_title", { name: data.fullName(id) });
+  }
 
   function writeHeaders(plan, T) {
-    left.title.textContent = lineTitle(plan.subjectId);
+    left.title.title = left.title.textContent = lineTitle(plan.subjectId);
     left.svg.setAttribute("aria-label", lineTitle(plan.subjectId));
     right.svg.setAttribute("aria-label", systemTitle(T));
   }
@@ -318,7 +322,7 @@ export function create(container, state) {
   function systemTitle(T) {
     const hubId = index.byId.has(state.entityId) ? state.entityId : index.userId;
     const key = hubId === index.userId ? "transit.system_title" : "transit.system_title_hub";
-    return t(key, { date: formatDate(T, "day"), name: name(hubId) });
+    return t(key, { date: formatDate(T, "day"), name: data.fullName(hubId) });
   }
 
   /* Only the now line, its label and the line ends move. */
@@ -399,7 +403,7 @@ export function create(container, state) {
     const m = data.memory(id);
     if (!m) { return ""; }
     const st = statusAt(m, state.time) || "current";
-    return t("transit.station_label", { text: m.statement, date: formatDate(m.created_at_ms, "day"), status: t("status." + st) });
+    return t("transit.station_label", { text: m.statement, date: memoryDate(m), status: t("status." + st) });
   }
 
   // the names of the lines a station meets ("Mike, Paris"), for the route strip's tooltips
@@ -500,11 +504,16 @@ export function create(container, state) {
 
     // the lens's tab (clear of the now label) and its dates under it (under the lines)
     const lensG = sv("g", { class: "tm-lens-g" }, svg);
+    const memories = index.byId.get(plan.subjectId).ms;
+    const lensDate = (ms, m) => m && m.created_at_ms === ms && ["year", "month"].includes(m.granularity)
+      ? memoryDate(m) : dayText(ms);
+    const a = lensDate(plan.lens.from, memories[plan.lens.start]);
+    const b = lensDate(plan.lens.to, memories[plan.lens.end - 1]);
     const tabText = lensTabText(plan);
     const nowL = nowX0 - nowW / 2 - 8;
     const tab = sv("g", {
       class: "tm-lens-tab tm-hit", "data-lens": "1", role: "slider", tabindex: 0,
-      "aria-label": t("transit.lens_label", { from: formatDate(plan.lens.from, "day"), to: formatDate(plan.lens.to, "day") }),
+      "aria-label": t("transit.lens_label", { from: a, to: b }),
       "aria-valuemin": 1, "aria-valuemax": Math.max(1, plan.lens.total), "aria-valuenow": plan.lens.start + 1,
       "aria-valuetext": tabText,
     }, lensG);
@@ -519,8 +528,6 @@ export function create(container, state) {
       sv("rect", { x: tabX, y: plan.lens.tabY, width: tabW, height: 24, rx: 6, class: "tm-lens-tabbox", "data-lens": "1" }, face);
       svText(face, tabX + tabW / 2, plan.lens.tabY + 16, text, { "text-anchor": "middle", class: "tm-muted tm-lens-text", "font-size": 12, "data-lens": "1" });
     }
-    const a = dayText(plan.lens.from);
-    const b = dayText(plan.lens.to);
     svText(lensG, plan.lens.x + plan.lens.w / 2, plan.axisY, a === b ? a : `${a} – ${b}`, { "text-anchor": "middle", class: "tm-muted", "font-size": 12 });
 
     // lines: lanes first, the trunk last; each a button that picks its subject

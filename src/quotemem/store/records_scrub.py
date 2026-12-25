@@ -14,10 +14,11 @@ the records that did show it (`ForgottenBytes`):
   one, states a tombstoned fact or came from such a request (a proposal a pending candidate
   still needs stays, with its embedding entries, until an Add settles that candidate);
 - each embedding entry of a deleted proposal;
-- the words of every Search query of the scope still kept (`RecordsScrub._hide_queries`): a
-  plugin searches with the message that asks to forget before the forget, and may write the
-  forgotten value as no memory does ("47-21" of a saved "4721"), so no comparison finds
-  each; the row stays, as a later Search's does (``api.bench_search.kept_bundle``);
+- the words of every Search query of the scope still kept (`RecordsScrub._hide_queries`, and
+  `queue_queries` for a row not yet written): a plugin searches with the message that asks to
+  forget before the forget, and may write the forgotten value as no memory does ("47-21" of a
+  saved "4721"), so no comparison finds each; the row stays, as a later Search's does
+  (``api.bench_search.kept_bundle``);
 - each review record group of a judge call that showed a forgotten range or a version that
   states forgotten content, whole (``privacy_compensation._close_judge_records``).
 
@@ -47,6 +48,11 @@ later. A clean stop of the service drains the queue once its Add owners have end
 Seal status is never read: a version is shown forgotten content only by what it holds (a
 quote inside a forgotten range, a tombstoned statement or a forgotten keyword).
 
+While kept privacy data is removed for good (``store.value_removal``), the same pass also
+deletes each record that says one of the user's values or holds the plain digest of words that
+did, what a unit's model was shown included, and gives the result list of a Search the digests
+its rows have now. It leaves the scope alone until its rows are done.
+
 The first start of this version on a store an earlier version wrote (`upgrade_store`, boot step
 ``store_scrub``, before the cold builds) overwrites the words that store's forgets withheld,
 stores sealed the earlier versions its forgets and privacy erases changed and the tombstones'
@@ -57,7 +63,6 @@ from __future__ import annotations
 
 import itertools
 import json
-import logging
 import os
 import threading
 import time
@@ -66,6 +71,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, cast
 
+from quotemem.core import service_log
 from quotemem.core.controls import (
     MAX_SCRUB_OWNERS,
     SCRUB_DONE_KEY,
@@ -92,6 +98,8 @@ from quotemem.store.indexed import (
     ScopedRunRows,
     TombstoneRows,
 )
+from quotemem.store.search_rows import queue_of
+from quotemem.store.value_removal import Leaving, leaving_of
 
 if TYPE_CHECKING:
     from quotemem.core.extraction_context import ExtractContextV2
@@ -103,8 +111,6 @@ if TYPE_CHECKING:
     from quotemem.store.writer import RowWrite, Writer
 
 Row = dict[str, Any]
-_LOG = logging.getLogger(__name__)
-
 ENDED: Final = frozenset({"succeeded", "failed"})
 """An Add owner whose records the scrub may read: it never reads or writes them again."""
 RETRY_MS: Final = 30_000
@@ -113,7 +119,8 @@ MAX_RETRY_MS: Final = 3_600_000
 YIELD_SECONDS: Final = 120.0
 """How long the background scrub waits, at most, while Adds are under way (`RecordsScrubRunner`):
 its reads compete with theirs, and an Add after a forget waited for a whole pass; past this it
-runs beside them, so Adds that never stop do not hold forgotten words at rest."""
+runs beside them until its queue is done, so Adds that never stop, or come and go, do not hold
+forgotten words at rest."""
 YIELD_CHECK_SECONDS: Final = 0.25
 """How often the scrub looks for Adds under way, and how soon the runner first looks again at
 a scope that gave way (`RecordsScrubRunner._run`)."""
@@ -202,9 +209,12 @@ def pending_rows(
 def queue_queries(writer: Writer, scope_id: str, *, now: int) -> None:
     """Queue the scope for the words of its Search queries alone, when one is still kept, and
     wake the runner: a forget's answer calls it, also one that took nothing or not all it was
-    asked for, whose fence queues nothing (`pending_rows`)."""
+    asked for, whose fence queues nothing (`pending_rows`). A Search's row that still waits
+    for its write (``store.search_rows``) loses its words there: no later pass looks for it."""
     from quotemem.store.indexed import RecallDeliveries
 
+    if (waiting := queue_of(writer)) is not None:
+        waiting.hide_words(scope_id)
     registration = writer.get_control(f"scope:{scope_id}")
     if registration is None or not any(
             row["query_bundle"] is not None and row["query_bundle"]["query"] != QUERY_NOT_KEPT
@@ -229,6 +239,24 @@ def scrub_seq(writer: Writer) -> int:
     return 0 if row is None else CounterV1.model_validate(row["value"]).seq
 
 
+def advanced_seq(writer: Writer, now: int) -> RowWrite:
+    """``scrub_seq`` advanced: a copy taken before this transaction may hold what it deletes or
+    rewrites (``cloud.service``)."""
+    from quotemem.store.writer import RowWrite
+
+    counter = writer.get_control(SCRUB_SEQ_KEY)
+    return RowWrite("control", writer.materialize_control(
+        SCRUB_SEQ_KEY, {"seq": scrub_seq(writer) + 1},
+        0 if counter is None else counter["version"] + 1, now))
+
+
+def outdate_copies(writer: Writer, now: int) -> None:
+    """Have the cloud copy made anew: the folder gave up what an earlier copy still holds."""
+    with writer.write_scope():
+        _, plan = writer.plan_rows([advanced_seq(writer, now)], None)
+        writer.write_plan(plan)
+
+
 def compacted_at(root: Path) -> int | None:
     """When ``quotemem compact`` last rewrote the store in the workspace folder ``root``
     (`COMPACTED_NAME`), in epoch milliseconds; None when it never did or its record is not a
@@ -246,12 +274,6 @@ def compacted_at(root: Path) -> int | None:
         return None
     found = cast(dict[str, object], value).get("compacted_at")
     return found if type(found) is int else None
-
-
-def compaction_leftovers(root: Path) -> list[str]:
-    """The files of `COMPACTION_LEFTOVERS` in the workspace folder ``root``, by name."""
-    return [name for name in COMPACTION_LEFTOVERS
-            if (root / name).exists() or (root / name).is_symlink()]
 
 
 def remove_compaction_leftovers(root: Path) -> list[str]:
@@ -517,6 +539,7 @@ def needed_proposals(writer: Writer, scope: tuple[str, str]) -> frozenset[str]:
 
 def owner_records(
     writer: Writer, owner_run_id: str, forgotten: ForgottenBytes, needed: frozenset[str],
+    leaving: Leaving | None = None,
 ) -> tuple[frozenset[str], frozenset[tuple[str, int, int]]]:
     """The extraction records of one ended Add owner that showed forgotten content, and the
     positions whose proposals leave.
@@ -524,7 +547,8 @@ def owner_records(
     A reply leaves when its unit's request showed some; a proposal when it states some,
     when context outside its fresh parts showed some, or when its unit showed some and no
     pending candidate needs it; an embedding entry when a proposal it embeds leaves and no
-    needed proposal uses it.
+    needed proposal uses it. With ``leaving`` a record that holds what it names counts as one
+    that showed some, and what such a unit's model was shown leaves with the rest.
     """
     from quotemem.core.extraction_context import ExtractContextV2
     from quotemem.core.inference import StoredInferenceOutput
@@ -534,18 +558,22 @@ def owner_records(
     shown: dict[int, bool] = {}
     context_shown: dict[int, bool] = {}
     units: dict[str, int] = {}
-    for _reference, body in writer.find_logical_candidates(owner_run_id, "decision_set"):
+    found: set[str] = set()
+    for reference, body in writer.find_logical_candidates(owner_run_id, "decision_set"):
         if isinstance(body, ExtractContextV2):
             unit_no = body.unit.unit_no
-            shown[unit_no] = forgotten.shown_by(body)
-            context_shown[unit_no] = forgotten.context_shown_by(body)
+            gone = leaving is not None and leaving.holds(body)
+            if gone:
+                found.add(reference)
+            shown[unit_no] = gone or forgotten.shown_by(body)
+            context_shown[unit_no] = gone or forgotten.context_shown_by(body)
             units[body.input_digest] = unit_no
-    found: set[str] = set()
     for reference, body in writer.find_logical_candidates(owner_run_id, "llm_output"):
         if not isinstance(body, StoredInferenceOutput):
             raise QuoteMemError("binding_mismatch", "An Add owner stored another reply variant")
         unit = units.get(body.input_digest)
-        if body.purpose == "extract" and unit is not None and shown.get(unit, False):
+        if body.purpose == "extract" and unit is not None and shown.get(unit, False) or (
+                leaving is not None and leaving.holds(body)):
             found.add(reference)
     leaves: dict[tuple[str, int, int], bool] = {}
     kept: set[str] = set()
@@ -557,7 +585,7 @@ def owner_records(
             gone = False
         else:
             gone = context_shown.get(unit_no, False) or shown.get(unit_no, False) or (
-                forgotten.proposal_states(body))
+                forgotten.proposal_states(body)) or leaving is not None and leaving.holds(body)
         leaves[body.position_key] = gone
         if gone:
             found.add(reference)
@@ -567,8 +595,9 @@ def owner_records(
     for reference, body in writer.find_logical_candidates(owner_run_id, "semantic_embedding"):
         if not isinstance(body, StatementEmbeddingV1):
             raise QuoteMemError("binding_mismatch", "An Add owner stored another embedding variant")
-        if reference not in kept and any(leaves.get(use, False)
-                                         for entry in body.entries for use in entry.uses):
+        if reference not in kept and (any(
+                leaves.get(use, False) for entry in body.entries for use in entry.uses)
+                or leaving is not None and leaving.holds(body)):
             found.add(reference)
     return frozenset(found), frozenset(
         cast(tuple[str, int, int], tuple(key)) for key, gone in leaves.items() if gone)
@@ -673,14 +702,15 @@ def _extend_judges(
 def judge_groups(
     writer: Writer, scope: tuple[str, str], owner_run_id: str, forgotten: ForgottenBytes,
     index: _JudgeIndex, ended: Callable[[str], bool],
-    positions: frozenset[tuple[str, int, int]] = frozenset(),
+    positions: frozenset[tuple[str, int, int]] = frozenset(), leaving: Leaving | None = None,
 ) -> list[RecordGroup]:
     """The review record groups of one owner's judge calls that showed forgotten content.
 
     A neighbour snapshot did when it is the member input of a position whose proposal leaves
     (``positions``), or showed a version stating forgotten content or a tombstone; a call did
     when one of its input ranges lies on a forgotten range, one of its versions states
-    forgotten content, or a member snapshot did. Each group is whole
+    forgotten content, or a member snapshot did. With ``leaving`` so did a snapshot, a call
+    and a reply that holds what it names. Each group is whole
     (``privacy_compensation._close_judge_records``); a group holding a record of an owner
     that has not ended stays for a later pass.
     """
@@ -699,17 +729,27 @@ def judge_groups(
     owned = index.by_owner.get(owner_run_id, ())
     gone_snapshots = {reference for reference in owned
                       if (body := records.snapshots.get(reference)) is not None
-                      and snapshot_shows(body)}
+                      and (snapshot_shows(body) or leaving is not None and leaving.holds(body))}
     gone_calls = {
         reference for reference in owned
         if (call := records.calls.get(reference)) is not None and (
             any(_overlaps(span.byte_start, span.byte_end, forgotten.ranges(span.evidence_id))
                 for span in call.evidence_spans)
-            or any(forgotten.quoted(revision_id) for revision_id in call.revision_ids))
+            or any(forgotten.quoted(revision_id) for revision_id in call.revision_ids)
+            or leaving is not None and leaving.holds(call))
     }
-    if not gone_snapshots and not gone_calls:
+    gone_outputs: set[str] = set()
+    if leaving is not None:
+        mine = set(owned)
+        gone_outputs = {
+            result.output_ref for result in records.results.values()
+            if result.call_ref in mine and result.output_ref is not None
+            and writer.get_row("artifact", result.output_ref) is not None
+            and leaving.holds(writer.read_logical(result.output_ref, "llm_output"))}
+    if not gone_snapshots and not gone_calls and not gone_outputs:
         return []
-    groups = _close_judge_records(writer, scope, records, gone_snapshots, gone_calls, set())
+    groups = _close_judge_records(writer, scope, records, gone_snapshots, gone_calls,
+                                  gone_outputs)
     kept: list[RecordGroup] = []
     for group in groups:
         creators = {row.get("created_by_run_id") or row.get("updated_by_run_id")
@@ -729,6 +769,7 @@ class _Pass:
     needed: frozenset[str]
     index: _JudgeIndex
     by_proposal: dict[str, list[str]]
+    leaving: Leaving | None = None
 
 
 @dataclass(frozen=True)
@@ -799,6 +840,9 @@ class RecordsScrub:
             if gate.withheld(scope_id) or gate.busy(scope_id):
                 # A forget of the scope is accepted, waits or runs: it goes first.
                 return False
+            leaving = leaving_of(writer, scope_id)
+            if leaving is not None and not leaving.ready:
+                return False
             try:
                 scope = self._scope(scope_id)
                 selected: _Selected | None = None
@@ -806,9 +850,9 @@ class RecordsScrub:
                     # Read outside the Writer mutex: an ended owner's records change only by
                     # deletion, which the commit below checks.
                     if state is None:
-                        if not self._hide_queries(scope, stop):
+                        if not self._hide_queries(scope, stop, leaving):
                             return False
-                        state = self._read_pass(scope, stop)
+                        state = self._read_pass(scope, stop, leaving)
                         if state is None:
                             return False
                     selected = self._select(scope, value, state)
@@ -829,21 +873,37 @@ class RecordsScrub:
                     writer.release_erased_caches()
             except QuoteMemError as error:
                 self._failed(scope_id, error.code)
-                _LOG.warning("records scrub of a scope failed: %s", error.code)
+                service_log.fault(service_log.Place.VALUE_SWEEP, error, file=RecordsScrub)
                 return False
             if not more:
                 return writer.get_control(f"scrub:pending:{scope_id}") is None
 
-    def _hide_queries(self, scope: tuple[str, str], stop: Callable[[], bool] | None) -> bool:
+    def _hide_queries(self, scope: tuple[str, str], stop: Callable[[], bool] | None,
+                      leaving: Leaving | None = None) -> bool:
         """Take the words out of the scope's Search deliveries that still keep them, a bounded
-        batch a transaction; False when it has to stop or wait first."""
+        batch a transaction, and give a result the digest its row has now where ``leaving``
+        names the one it had; False when it has to stop or wait first."""
         from quotemem.store.indexed import RecallDeliveries
         from quotemem.store.writer import RowWrite
 
         writer = self._writer
+
+        def worded(row: Row) -> bool:
+            return row["query_bundle"] is not None and (
+                row["query_bundle"]["query"] != QUERY_NOT_KEPT)
+
+        def stale(item: Row) -> bool:
+            return leaving is not None and item["content_hash"] in leaving.prints
+
+        def now(item: Row) -> Row:
+            found = writer.get_row("revision", item["revision_id"]) \
+                if item["kind"] == "memory" else writer.get_row("evidence", item["object_id"])
+            return item if found is None or not stale(item) else {
+                **item, "content_hash": found["content_hash"]}
+
         kept = (row for row in _pages(writer, RecallDeliveries(
             scope_kind=cast(ScopeKind, scope[0]), scope_id=scope[1]))
-            if row["query_bundle"] is not None and row["query_bundle"]["query"] != QUERY_NOT_KEPT)
+            if worded(row) or any(stale(item) for item in row["returned"]))
         while batch := list(itertools.islice(kept, _QUERY_ROWS)):
             if stop is not None and stop():
                 return False
@@ -851,23 +911,14 @@ class RecordsScrub:
                 if self._erasing() or self._fenced(scope[1]):
                     return False
                 rows = [RowWrite("recall", writer.parse_row("recall", {
-                    **row, "query_bundle": QueryBundleV1.model_validate(
+                    **row, "returned": [now(item) for item in row["returned"]],
+                    "query_bundle": None if row["query_bundle"] is None
+                    else QueryBundleV1.model_validate(
                         row["query_bundle"]).without_words().model_dump(mode="json")}))
                     for row in batch if writer.get_row("recall", row["object_id"]) is not None]
                 if rows:
-                    self._plan([*rows, self._advanced(self._clock())], [])
+                    self._plan([*rows, advanced_seq(self._writer, self._clock())], [])
         return True
-
-    def _advanced(self, now: int) -> RowWrite:
-        """``scrub_seq`` advanced: a copy taken before this transaction may hold what it
-        deletes or rewrites (``cloud.service``)."""
-        from quotemem.store.writer import RowWrite
-
-        writer = self._writer
-        counter = writer.get_control(SCRUB_SEQ_KEY)
-        return RowWrite("control", writer.materialize_control(
-            SCRUB_SEQ_KEY, {"seq": scrub_seq(writer) + 1},
-            0 if counter is None else counter["version"] + 1, now))
 
     def _erasing(self) -> bool:
         """Whether a privacy erase of any user waits or runs now (under the Writer mutex). Its
@@ -886,8 +937,8 @@ class RecordsScrub:
         registration = self._writer.get_control(f"scope:{scope_id}")
         return None if registration is None else (registration["value"]["scope_kind"], scope_id)
 
-    def _read_pass(self, scope: tuple[str, str],
-                   stop: Callable[[], bool] | None = None) -> _Pass | None:
+    def _read_pass(self, scope: tuple[str, str], stop: Callable[[], bool] | None = None,
+                   leaving: Leaving | None = None) -> _Pass | None:
         writer = self._writer
         by_proposal: dict[str, list[str]] = {}
         for row in _pages(writer, CandidateRows(scope_kind=cast(ScopeKind, scope[0]),
@@ -899,7 +950,7 @@ class RecordsScrub:
         if index is None:
             return None
         return _Pass(ForgottenBytes(writer, scope), needed_proposals(writer, scope), index,
-                     by_proposal)
+                     by_proposal, leaving)
 
     def _ended(self, run_id: str) -> bool:
         """Whether a record's creator has ended, and its owner too for a judge child."""
@@ -957,10 +1008,11 @@ class RecordsScrub:
         owner = self._next_owner(scope, value)
         if not isinstance(owner, str):
             return _Selected(owner, ())
-        records, positions = owner_records(writer, owner, state.forgotten, state.needed)
+        records, positions = owner_records(writer, owner, state.forgotten, state.needed,
+                                           state.leaving)
         groups = [*_record_groups(writer, records),
                   *judge_groups(writer, scope, owner, state.forgotten, state.index, self._ended,
-                                positions)]
+                                positions, state.leaving)]
         merged: dict[str, RecordGroup] = {}
         for group in groups:
             merged.setdefault(_identity(group[0]), group)
@@ -1033,10 +1085,9 @@ class RecordsScrub:
                 row = writer.get_row("candidate", candidate_id)
                 if row is None or row["status"] == "pending":
                     continue
-                if row["statement_digest"] == proposal.statement_digest:
+                if seal.forgotten_key(row["statement_digest"]) == proposal.statement_digest:
                     rows.append(RowWrite("candidate", writer.parse_row("candidate", {
-                        **row, "statement_digest": seal.forgotten_key(row["statement_digest"]),
-                    })))
+                        **row, "statement_digest": proposal.statement_digest})))
                     keyed.append(candidate_id)
         if record is not None and (record.erased_extraction or record.proposals or keyed):
             key = f"scrub:records:{scope[1]}:{owner}"
@@ -1049,8 +1100,7 @@ class RecordsScrub:
                 replies.setdefault((reply.input_digest, reply.call_no), reply)
             proposals = {proposal.position_key: proposal for proposal in before.proposals}
             for proposal in record.proposals:
-                proposals.setdefault(proposal.position_key, proposal.model_copy(update={
-                    "statement_digest": seal.forgotten_key(proposal.statement_digest)}))
+                proposals.setdefault(proposal.position_key, proposal)
             value = ScrubRecordsV1(
                 owner_run_id=owner,
                 erased_extraction=sorted(replies.values(),
@@ -1063,7 +1113,7 @@ class RecordsScrub:
                 now)))
         removed = [pair for group in groups for pair in group]
         if removed:
-            rows.append(self._advanced(now))
+            rows.append(advanced_seq(self._writer, now))
         if pending is not None:
             self._write(rows, pending[0], pending[1], scope, removed, now)
         elif rows or removed:
@@ -1143,8 +1193,8 @@ class RecordsScrub:
                 self._write([], stored, value.model_copy(update={
                     "failures": value.failures + 1, "error_code": code,
                     "retry_at": self._clock() + wait}), ("", scope_id), [], self._clock())
-        except QuoteMemError:
-            _LOG.warning("records scrub could not record its failure")
+        except QuoteMemError as error:
+            service_log.fault(service_log.Place.VALUE_SWEEP, error, file=RecordsScrub)
 
     def drain(self, stop: Callable[[], bool] | None = None) -> int:
         """Run every queued scope once, oldest first, until ``stop`` returns True before a
@@ -1259,8 +1309,8 @@ class RecordsScrubRunner:
                     return True
                 self._scrub.drain(lambda: time.monotonic() >= min(deadline, until))
                 after = self._waiting()
-            except Exception:  # noqa: BLE001 - the stop goes on; the next start resumes
-                _LOG.exception("records scrub pass failed at the stop")
+            except Exception as error:  # noqa: BLE001 - the next start resumes
+                service_log.fault(service_log.Place.VALUE_SWEEP, error, file=RecordsScrubRunner)
                 return True
             now = time.monotonic()
             if not after or now >= until:
@@ -1295,9 +1345,11 @@ class RecordsScrubRunner:
             try:
                 self._scrub.drain(lambda: self._stopped.is_set() or self._yields())
                 gave_way = self._gave_way()
-            except Exception:  # noqa: BLE001 - the thread outlives one failed pass
-                _LOG.exception("records scrub pass failed")
+            except Exception as error:  # noqa: BLE001 - the thread outlives one failed pass
+                service_log.fault(service_log.Place.VALUE_SWEEP, error, file=RecordsScrubRunner)
                 gave_way = False
+            if not gave_way:
+                self._yielding_since = None
             pause = (IDLE_SECONDS if not gave_way
                      else min(2 * pause, IDLE_SECONDS) if again else YIELD_CHECK_SECONDS)
 
@@ -1312,15 +1364,15 @@ class RecordsScrubRunner:
         """Whether the background pass stops for Adds under way (finalize roots that have
         not ended). It competes with them for the store and the interpreter. It
         yields for `YIELD_SECONDS` at most since it first found them, so a run left for
-        attention holds it no longer; the runner looks again soon (`_run`).
-        Checked at most every `YIELD_CHECK_SECONDS`."""
+        attention holds it no longer; the runner looks again soon (`_run`). The time ends with
+        the queue, not with a moment without an Add: beside Adds that come and go the reading
+        would else begin anew without end. Checked at most every `YIELD_CHECK_SECONDS`."""
         now = time.monotonic()
         checked_at, busy = self._checked
         if now - checked_at >= YIELD_CHECK_SECONDS:
             busy = bool(self._writer.indexed_reader().pending_finalizes(limit=1))
             self._checked = (now, busy)
         if not busy:
-            self._yielding_since = None
             return False
         if self._yielding_since is None:
             self._yielding_since = now

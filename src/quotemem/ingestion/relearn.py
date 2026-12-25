@@ -12,12 +12,14 @@ refusing a real restatement that happens to name forgetting only keeps the fact 
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable
-from typing import Final
+from collections.abc import Iterable, Mapping
+from typing import Any, Final
 
+from quotemem.core.forget_left import user_verb
 from quotemem.core.relearn import Told, after
 from quotemem.ingestion.extraction_admission import only_questions
 from quotemem.ingestion.forget_requests import is_request
+from quotemem.ingestion.resend_lexicon import asserts_personal_fact
 
 FORGET_CUE: Final = re.compile(
     r"\b(?:forget|forgot|forgetting|erase|erasing|delete|deleting|remove|removing|wipe|"
@@ -39,10 +41,18 @@ def asserts(text: str) -> bool:
             and not is_request(text, complete=True) and not only_questions([text]))
 
 
-def told_after(groups: Iterable[Told | None], at: int) -> bool:
+def only_names(run: Mapping[str, Any], words: str) -> bool:
+    """Whether the words that a forget ``run`` kept only name what to forget ("the old
+    address"): its request found no memory, and what it asked says nothing of the person."""
+    asked = words.partition(" — ")[0]
+    return (run.get("target_kind") == "scope" and user_verb(asked) is None
+            and not asserts_personal_fact(asked))
+
+
+def told_after(groups: Iterable[Told | None], at: int, ran: int | None) -> bool:
     """Whether one of a member's support groups is the user's own statement
-    (``relearn.group_told``) received and dated after a forget admitted at ``at``
-    (``relearn.after``): the structural
+    (``relearn.group_told``) told after a fact was forgotten from ``at`` by a forget that
+    ``ran`` (``relearn.after``): the structural
     test that lets the judge find the forgotten fact ``told_again``. It reads no words; what
     those words say is the judge's to decide."""
-    return any(group is not None and after(group, at) for group in groups)
+    return any(group is not None and after(group, at, ran) for group in groups)

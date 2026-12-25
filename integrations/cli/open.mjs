@@ -21,11 +21,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
+import { downloadWait } from './local-model.mjs';
+
 const here = path.dirname(fileURLToPath(import.meta.url));
 const core = (name) => import(pathToFileURL(path.join(here, '..', 'core', name)).href);
 const { powershellEnv, powershellPath } = await core('proc.mjs');
 
-/** How long `quotemem open` waits for the service to serve (a first start downloads it). */
+/** How long `quotemem open` waits for the service to serve (a first start downloads it), as START_WAIT_MS. */
 export const READY_WAIT_MS = 90_000;
 /** The size of the console window (Chromium's --window-size). */
 export const WINDOW_SIZE = '1240,820';
@@ -195,12 +197,22 @@ export function canShowWindow(platform = process.platform, env = process.env) {
   return Boolean(envValue(env, 'DISPLAY') || envValue(env, 'WAYLAND_DISPLAY'));
 }
 
-/** Start `argv` on its own; resolves true once it started, false when it could not. */
+// QuoteMem's settings, the model keys and the service's token among them. No browser reads one.
+const OWN_SETTINGS = /^(?:QUOTEMEM|DASHSCOPE)_/i;
+
+/** The environment a browser starts with: `env` without QuoteMem's settings. */
+export function browserEnv(env = process.env) {
+  return Object.fromEntries(Object.entries(env).filter(([name]) => !OWN_SETTINGS.test(name)));
+}
+
+/** Start the browser command `argv` on its own; resolves true once it started, else false. */
 export function launchDetached(argv) {
   return new Promise((resolve) => {
     let child;
     try {
-      child = spawn(argv[0], argv.slice(1), { detached: true, stdio: 'ignore', windowsHide: false });
+      child = spawn(argv[0], argv.slice(1), {
+        env: browserEnv(), detached: true, stdio: 'ignore', windowsHide: false,
+      });
     } catch {
       resolve(false);
       return;
@@ -256,7 +268,7 @@ export function readyState(base, timeoutMs = PROBE_TIMEOUT_MS) {
 
 const pause = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
 
-/** How long `quotemem start` waits for the service to serve. */
+/** How long `quotemem start` waits for the service to serve, counted anew while it downloads the local model. */
 export const START_WAIT_MS = 60_000;
 
 /**
@@ -280,10 +292,16 @@ export const SERVICE_CODES = Object.freeze([
   'other-url', 'failed', 'slow', 'unreachable', 'old', 'token', 'answer', 'no-browser',
 ]);
 
-/** A report of `code` with what is known by then: the service's address, its log file, the seconds waited. */
-function reportOf(code, { url, log, seconds }) {
-  return { code, ...(url ? { url: new URL(url).origin } : {}), ...(log ? { log } : {}), ...(seconds ? { seconds } : {}) };
+/**
+ * A report of `code` with what is known by then: the service's address, its log file, the
+ * seconds waited, and why the service stopped, in its own words.
+ */
+function reportOf(code, { url, log, seconds, reason }) {
+  return { code, ...(url ? { url: new URL(url).origin } : {}), ...(log ? { log } : {}), ...(seconds ? { seconds } : {}), ...(reason ? { reason } : {}) };
 }
+
+/** Why a start failed, after `text`: the service's own words when it left some in its log. */
+const because = (text, reason) => `${text}. ${reason ? `It says why: ${reason}` : '`quotemem doctor` looks for the reason'}`;
 
 /** The code of an ensureService state that started nothing. */
 const stateCode = (state) => (SERVICE_CODES.includes(state) ? state : 'failed');
@@ -294,7 +312,8 @@ export const NOT_SET_UP = 3;
 export const START_USAGE = `usage: quotemem start
 
 Starts the QuoteMem memory service on this computer when it is not running,
-and waits until it serves (at most a minute). The QuoteMem desktop app runs
+and waits until it serves (at most a minute, and longer only while it
+downloads the local embedding model). The QuoteMem desktop app runs
 it when you sign in. Exit code: 0 once the service serves, ${NOT_SET_UP} when QuoteMem
 is not set up yet (run \`quotemem setup\`), 1 when it could not be started.
 `;
@@ -318,7 +337,7 @@ export async function cmdStart(env = process.env, {
   const { resolveSettings } = await core('config.mjs');
   const { pinnedUrl } = await core('http.mjs');
   const auto = await core('autostart.mjs');
-  const { CLI_CLIENT } = await import(pathToFileURL(path.join(here, 'service.mjs')).href);
+  const { CLI_CLIENT, otherRelease, waitsFor } = await import(pathToFileURL(path.join(here, 'service.mjs')).href);
   const full = hostEnv(env).env;
   const known = {};
   const fail = (code, text, exit = 1) => {
@@ -332,8 +351,11 @@ export async function cmdStart(env = process.env, {
   known.url = settings.url;
   const local = settings.localService;
   if (!local) return fail('remote', `QUOTEMEM_URL (${settings.url}) is another computer's; start the memory service there`);
+  if (local.problem) return fail('settings', local.problem);
   if (!local.configured) return fail('no-setup', 'QuoteMem is not set up yet: run `quotemem setup` once', NOT_SET_UP);
   if (!local.enabled) return fail('disabled', 'automatic start is off (QUOTEMEM_AUTOSTART=0); start the service with `quotemem serve`');
+  // The start names the plugins' user as the main one (startEnvironment) unless service.env has one.
+  if (settings.problemCode && !auto.readServiceEnv(full)?.QUOTEMEM_USER_ID) return fail('settings', settings.problem);
   try {
     if (!auto.resumeService(full, runtime)) return fail('paused', 'this copy is uninstalled or QuoteMem is still being stopped');
   } catch (error) {
@@ -346,8 +368,16 @@ export async function cmdStart(env = process.env, {
   const shared = startDeadline(full);
   if (shared !== null) waitMs = Math.min(waitMs, shared - Date.now());
   const deadline = Date.now() + waitMs;
+  const downloading = downloadWait(full, waitMs);
+  const over = () => (shared === null ? downloading.over(pollMs) : Date.now() + pollMs > deadline);
   const wait = consoleWait();
   let started = false;
+  // Why a service that answers does not serve yet, told once for each reason.
+  const tellWait = async () => {
+    const reason = await waitsFor(resolveSettings({}, full, { client: CLI_CLIENT, version: release }), full);
+    if (reason && reason !== known.reason) out.write(`The memory service does not serve yet. ${reason}\n`);
+    known.reason = reason;
+  };
   const interrupted = () => fail(
     'interrupted', `stopped waiting (${wait.signal}); ${started ? 'the memory service keeps starting in the background' : 'nothing was started'}; `
     + `\`quotemem status\` shows whether it serves (see ${logFile})`, 128 + (os.constants.signals[wait.signal] ?? 0));
@@ -357,24 +387,31 @@ export async function cmdStart(env = process.env, {
       const state = await readyState(base);
       if (state === 'ready') {
         out.write(`The QuoteMem memory service is running at ${settings.url}.\n`);
+        const other = otherRelease(auto.serviceState(full), auto.SERVICE_RELEASE);
+        if (other) out.write(`Note: ${other}.\n`);
         return 0;
       }
       if (state === 'other') return fail('port', `a program that is not the current QuoteMem memory service answers at ${settings.url}; run \`quotemem doctor\``);
+      if (state === 'starting') await tellWait();
       if (state === 'down') {
         if (!started) {
           const result = (autostart ?? ((s, e) => auto.ensureService(s, { env: e, log, retryAfterCrash: true })))(settings, full);
           started = true;
-          if (result?.state === 'backoff') return fail('stopped', `the memory service stopped soon after its last start; see ${logFile}`);
+          if (result?.state === 'backoff') {
+            known.reason = auto.startFailure(full);
+            return fail('stopped', because(`the memory service stopped soon after its last start; see ${logFile}`, known.reason));
+          }
           if (result?.state === 'paused') return fail('paused', 'QuoteMem is being stopped or uninstalled');
           if (!['started', 'starting'].includes(result?.state)) return fail(stateCode(result?.state), auto.setupNote(result?.state) ?? `the memory service could not be started (${result?.state ?? 'unknown'}); see ${logFile}`);
           if (result.state === 'started') out.write('Starting the memory service...\n');
         } else if (!auto.serviceState(full, { checkCommand: false }).running) {
-          return fail('stopped', `the memory service stopped while it was starting; see ${logFile}`);
+          known.reason = auto.startFailure(full);
+          return fail('stopped', because(`the memory service stopped while it was starting; see ${logFile}`, known.reason));
         }
       }
-      if (Date.now() + pollMs > deadline) {
+      if (over()) {
         known.seconds = Math.round(waitMs / 1000);
-        return fail('slow', `the memory service is not serving yet after ${Math.round(waitMs / 1000)} s; it may still be starting (see ${logFile})`);
+        return fail('slow', because(`the memory service is not serving yet after ${known.seconds} s; it may still be starting (see ${logFile})`, known.reason));
       }
       await wait.pause(pollMs);
     }
@@ -430,7 +467,7 @@ export async function cmdOpen(env = process.env, {
   const { resolveSettings } = await core('config.mjs');
   const { codeOf, pinnedUrl, postJson } = await core('http.mjs');
   const auto = await core('autostart.mjs');
-  const { CLI_CLIENT } = await import(pathToFileURL(path.join(here, 'service.mjs')).href);
+  const { CLI_CLIENT, waitsFor } = await import(pathToFileURL(path.join(here, 'service.mjs')).href);
   const full = hostEnv(env).env;
   const settings = resolveSettings({}, full, { client: CLI_CLIENT, version: release });
   const known = {};
@@ -451,7 +488,7 @@ export async function cmdOpen(env = process.env, {
   const base = pinnedUrl(settings.url);
   const logFile = auto.servicePaths(full).log;
   known.log = logFile;
-  const deadline = Date.now() + readyWaitMs;
+  const wait = downloadWait(full, readyWaitMs);
   let announced = false;
 
   // Wait until the service serves, starting it once when nothing listens: null, or [code, text].
@@ -466,24 +503,32 @@ export async function cmdOpen(env = process.env, {
       if (state === 'other') return null;
       if (state === 'down' && !started) {
         if (!settings.localService.autostart) {
+          if (settings.localService.problem) return ['settings', settings.localService.problem];
           return settings.localService.configured
             ? ['disabled', `the memory service is not running at ${settings.url}, and automatic start is off (QUOTEMEM_AUTOSTART=0); start it with \`quotemem serve\``]
             : ['no-setup', `the memory service is not running at ${settings.url}; run \`quotemem setup\` once (the service then starts by itself), or start it with \`quotemem serve\``];
         }
-        const result = (autostart ?? ((s, e) => auto.ensureService(s, { env: e, log })))(settings, full);
+        const result = (autostart ?? ((s, e) => auto.ensureService(s, { env: e, log, retryAfterCrash: true })))(settings, full);
         started = true;
         if (result?.state === 'paused') return ['paused', 'the memory service is stopped. Run `quotemem start` to start it again.'];
-        if (!['started', 'starting', 'backoff'].includes(result?.state)) {
+        if (!['started', 'starting'].includes(result?.state)) {
           return [stateCode(result?.state), auto.setupNote(result?.state) ?? `the memory service could not be started (${result?.state ?? 'unknown'}); see ${logFile}`];
+        }
+      } else if (state === 'down') {
+        const { record, running } = auto.serviceState(full, { checkCommand: false });
+        if (record && !running) {
+          known.reason = auto.startFailure(full);
+          return ['stopped', because(`the memory service stopped while it was starting; see ${logFile}`, known.reason)];
         }
       }
       if (!announced) {
         out.write('Starting the memory service (the first start downloads it and can take a few minutes)...\n');
         announced = true;
       }
-      if (Date.now() + pollMs > deadline) {
+      if (wait.over(pollMs)) {
         known.seconds = Math.round(readyWaitMs / 1000);
-        return ['slow', `the memory service is not serving yet after ${Math.round(readyWaitMs / 1000)} s; it may still be starting (see ${logFile}); run \`quotemem open\` again in a minute`];
+        known.reason = await waitsFor(resolveSettings({}, full, { client: CLI_CLIENT, version: release }), full);
+        return ['slow', because(`the memory service is not serving yet after ${known.seconds} s; it may still be starting (see ${logFile}); run \`quotemem open\` again in a minute`, known.reason)];
       }
       await pause(pollMs);
     }
@@ -497,7 +542,7 @@ export async function cmdOpen(env = process.env, {
       answer = await postJson(settings, '/agent/console/code', { show_tray: true }, AbortSignal.timeout(CODE_TIMEOUT_MS));
     } catch (error) {
       // An older service the plugins started is being replaced: wait for the new one.
-      if (error?.autostart === 'restarting' && Date.now() + pollMs < deadline) {
+      if (error?.autostart === 'restarting' && !wait.over(pollMs)) {
         await pause(pollMs);
         problem = await waitReady();
         if (problem) return fail(...problem);
@@ -505,7 +550,7 @@ export async function cmdOpen(env = process.env, {
       }
       return fail(error?.code === 'ELISTENER' ? 'port' : 'unreachable', error?.code === 'ELISTENER' ? error.message : `could not reach the memory service at ${settings.url} (${error?.code ?? error?.name ?? 'error'})`);
     }
-    if (answer.status === 503 && Date.now() + pollMs < deadline) {
+    if (answer.status === 503 && !wait.over(pollMs)) {
       await pause(pollMs);
       continue;
     }

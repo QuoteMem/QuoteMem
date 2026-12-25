@@ -13,10 +13,11 @@ import itertools
 import json
 import logging
 import math
+import sqlite3
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -28,6 +29,7 @@ from weakref import ref as weak_ref
 from pydantic import TypeAdapter, ValidationError
 from pydantic_core import to_json
 
+from quotemem.core import privacy_epoch, service_log
 from quotemem.core.artifacts import (
     ArtifactRowV1,
     BootstrapPolicyReleaseV1,
@@ -36,6 +38,7 @@ from quotemem.core.artifacts import (
     placement_refusal,
 )
 from quotemem.core.calibration import REFERENCE, Calibration
+from quotemem.core.clock import now_ms
 from quotemem.core.controls import (
     POLICY_POINTERS,
     ActiveEmbeddingSpaceV1,
@@ -70,6 +73,8 @@ from quotemem.core.identity import (
 from quotemem.core.references import ReferenceProjectionV1
 from quotemem.core.run_inputs import MESSAGE_ROLE_TOOL
 from quotemem.core.semantic import UNTRUSTED, SystemTimestamp
+from quotemem.core.storage_faults import storage_fault
+from quotemem.decide.book import DECISION_FAMILY
 from quotemem.forget.request_record import OPEN_FAMILY, RECORD_FAMILY
 from quotemem.providers.canary import CANARY_TEXT_VERSION
 from quotemem.providers.config import (
@@ -81,15 +86,9 @@ from quotemem.providers.config import (
 from quotemem.providers.keyring import ContentArrayBinding
 from quotemem.service.forget_hooks import (
     HOOKS,
-    AnchorSlot,
-    CommitFieldsInput,
     CommitFilterInput,
     FilterMessage,
-    RowRef,
-    SpanRef,
-    commit_fields,
     commit_filtered,
-    component_candidates,
 )
 from quotemem.service.request_measurement import resource_session_event
 from quotemem.store.catalog_ledger import (
@@ -115,11 +114,12 @@ from quotemem.store.finalize_ticket import FinalizeLeaseTicket
 from quotemem.store.forget_values import values_key
 from quotemem.store.guard_add import valid_ranges, within_mask
 from quotemem.store.hb_runtime import HBRuntime
-from quotemem.store.indexed import MAX_PAGE_SIZE, EntityNameRows
+from quotemem.store.indexed import MAX_PAGE_SIZE
 from quotemem.store.metadata import StrictModel
 from quotemem.store.pending_recall import (
     PendingRecallReferenceRegistry,
 )
+from quotemem.store.proof_reads import proved
 from quotemem.store.readable_effect import READABLE_KINDS, remaining
 from quotemem.store.reference_context import (
     contextual_references,
@@ -159,6 +159,8 @@ from quotemem.store.sealed_rows import (
     register_seal,
     seal_version,
 )
+from quotemem.store.settlement import Attempted
+from quotemem.store.value_rows import check_removed
 from quotemem.store.withheld_bytes import (
     WithheldSeal,
     merged_ranges,
@@ -192,14 +194,22 @@ if TYPE_CHECKING:
 
     from heavenbase.workspace.rows.writer import UpsertPlan
 
+    from quotemem.core.add_outcome import AddWaitingV1
     from quotemem.core.add_read_view import MessageRecord
     from quotemem.core.artifacts import RequestLedgerV1
     from quotemem.core.inference import StoredInferenceOutput
-    from quotemem.core.privacy_persistence import PrivacyEraseInputV1, ResidualKind
+    from quotemem.core.privacy_persistence import (
+        AffectedEvidenceV1,
+        CredentialFindingsV1,
+        PrivacyCountsV1,
+        PrivacyEraseInputV1,
+        ResidualKind,
+    )
     from quotemem.core.privacy_scan import ArtifactScans
     from quotemem.core.query import ScopeV1
     from quotemem.core.run_inputs import (
         MessagesRequestPayloadV1,
+        PrivacyPosition,
         SessionAdmissionRunInputV1,
         SessionDurableRunInputV1,
     )
@@ -229,8 +239,12 @@ if TYPE_CHECKING:
     )
     from quotemem.store.scope_evidence import ScopeEvidenceIndex
     from quotemem.store.scope_ledgers import ScopeLedgerIndex
+    from quotemem.store.scope_messages import ScopeMessages
+    from quotemem.store.scope_reading import ScopeReadings
     from quotemem.store.scope_runs import ScopeRunIndex
     from quotemem.store.source_labels import LabelOwner, SourceLabelsPreparation
+    from quotemem.store.value_removal import RemovalUnit
+    from quotemem.store.value_rows import Finder
 
 MAX_BODY_CHARS = 262144
 MAX_TX_ROWS = 2000
@@ -296,11 +310,13 @@ FORGET_STATE_FAMILIES: Final = ("forget_shadow", "forget_marks", "forget_kept",
 marked sentences reads hide, what complete forgets judged and kept, the withdrawn overviews,
 the Adds whose in-chat forget matched nothing, and the handled forget requests."""
 FORGET_PLAN_FAMILIES: Final = ("forget_armed", "forget_needles",
-                               "add_review", "forget_series", RECORD_FAMILY, OPEN_FAMILY)
+                               "add_review", "add_owed", "forget_series", RECORD_FAMILY,
+                               OPEN_FAMILY, DECISION_FAMILY)
 """The scope's per-plan forget state (``{family}:{s}:{plan digest}``): the armed values
 withheld from later commits (``store.forgotten_needles``) and the sealed needle sets of the
-plans' checks (``forget_kernel.engine``), and the records of the user's forget requests
-(``store.forget_request``)."""
+plans' checks (``forget_kernel.engine``), the Adds whose forget work is not done
+(``store.owed_adds``), the records of the user's forget requests (``store.forget_request``)
+and the readings of a check under way (``decide.book``)."""
 
 
 CLEAN_ROWS: Final = 2_000_000
@@ -435,6 +451,18 @@ class _LogicalMemo(
         self.size = 0
 
 
+def _artifact_batch(rows: Iterable[ArtifactRowV1]) -> tuple[ArtifactRowV1, ...]:
+    """Keep one physical row per address, in first occurrence order."""
+    unique: dict[str, ArtifactRowV1] = {}
+    for row in rows:
+        previous = unique.setdefault(row.object_id, row)
+        if previous is not row and previous != row:
+            raise QuoteMemError(
+                "artifact_digest_collision", "One Artifact address has different rows",
+            )
+    return tuple(unique.values())
+
+
 class SessionArtifactCapacity:
     """Retain only measured counts for one ordinary checkpoint handoff.
 
@@ -483,6 +511,21 @@ class _ReceiptStamp(StrictModel):
     ingested_commit_seq: Nonnegative
 
 
+@dataclass(frozen=True)
+class ReplayedReceipt:
+    """What the old store recorded with the Add a rebuild sends next, which no request says.
+
+    Attributes:
+        add: The Add's scope, session and request ids.
+        received_at: When the old store received it.
+        reviews: The opened reviews of its messages, by ordinal.
+    """
+
+    add: tuple[str, str, str]
+    received_at: int
+    reviews: Mapping[int, Sequence[str]]
+
+
 def _clock_ahead(rows: list[EvidenceRowV1], received: int) -> list[EvidenceRowV1]:
     """An Add's parts, each told how far the Add's latest date ran ahead of ``received``,
     the server's receipt (``SourceDescriptorV1.clock_ahead_ms``); unchanged when no date is
@@ -515,6 +558,20 @@ class _PreparedAddCommit:
     evidence: tuple[RowWrite, ...]
     read_keys: frozenset[tuple[str, str]]
     token: int
+
+
+@dataclass(frozen=True)
+class _EraseProof:
+    """What `Writer.finish_privacy_erase` read before it completes an erase."""
+
+    run: dict[str, Any]
+    control: dict[str, Any]
+    parent: dict[str, Any] | None
+    """The rejected Add this erase is a child of; it fails in the same transaction."""
+    request: PrivacyEraseInputV1
+    targets: tuple[AffectedEvidenceV1, ...]
+    counts: PrivacyCountsV1
+    findings: CredentialFindingsV1
 
 
 @dataclass(frozen=True)
@@ -716,11 +773,12 @@ def _membership_of(kind: str, values: dict[str, Any]) -> tuple[tuple[str, str] |
 WRITE_RUN_SECONDS = 1.0
 """Longest run of back-to-back write scopes after which a thread yields the Writer.
 
-Neither the Writer mutex nor HeavenBase's writer-preferring workspace lock is
-fair: a thread that enters its next write scope at once takes both back before
-a woken waiter runs. In the full a7 workload one owner's 976 judge-child
-admissions kept them for 51 s in one run, and the scheduler's heartbeat and
-discovery passes waited 49 s and 51 s for one borrowed read each.
+HeavenBase's writer-preferring workspace lock is not fair, unlike the Writer
+mutex (``writer_mutex.TURN_SECONDS``): a thread that enters its next write scope
+at once takes it back before a woken reader runs. In the full a7 workload one
+owner's 976 judge-child admissions kept it for 51 s in one run, and the
+scheduler's heartbeat and discovery passes waited 49 s and 51 s for one borrowed
+read each.
 """
 WRITE_YIELD_SECONDS = 0.01
 """How long a thread stays out of the Writer when its run ends, so waiters go first."""
@@ -795,7 +853,8 @@ class Writer:
     ) -> None:
         self.runtime = runtime
         self.tenant_id = tenant_id
-        self.review_replay: dict[tuple[str, str, str, int], list[str]] = {}
+        self.replayed: ReplayedReceipt | None = None
+        """Set by a rebuild on its private store alone, never by a client's request."""
         self.dimension = dimension
         self.canary_version = CANARY_TEXT_VERSION
         if calibration.fingerprint:
@@ -809,7 +868,6 @@ class Writer:
         )
         self._boot_writer_lease_json: str | None = None
         self._clean_reopen = False
-        self._job_cas_needs_restart = False
         self.mutex = WriterMutex()
         self._owner_probe_lock = threading.Lock()
         self._row_cache = RowCache()
@@ -819,9 +877,6 @@ class Writer:
         # finalize lease renewal, which changes nothing a fence may read
         # (``_write_finalize_lease_cas``).
         self.ref_generation = 0
-        # Plans whose reserved ``ref_generation`` wrote nothing: HeavenBase rolled
-        # their transaction back on a constraint (``write_plan``).
-        self._rolled_back_plans = 0
         self._pending_reference_registry = PendingRecallReferenceRegistry()
         self._artifact_generations: dict[str, int] = {}
         self._artifact_change_tokens: dict[tuple[str | None, str | None], int] = {}
@@ -1239,7 +1294,8 @@ class Writer:
                     or existing["parent_run_id"] != parent_run_id
                 ):
                     raise QuoteMemError("operation_conflict", "Privacy family binds another input")
-                return self.issue_ticket(existing["object_id"])
+                if not self._ended_unstarted(existing):
+                    return self.issue_ticket(existing["object_id"])
             self.check_ticket(ticket)
             if self.get_counter(f"scope_seq:{scope.scope_id}") != frozen.expected_scope_seq:
                 raise QuoteMemError("reception_stale", "Privacy selection changed before admission")
@@ -1257,7 +1313,7 @@ class Writer:
                     raise QuoteMemError("invalid_request", "A source-expiry target has not expired")
             run = SessionTargetRunRowV1.model_validate(
                 {
-                    "object_id": new_ulid(),
+                    "object_id": new_ulid() if existing is None else existing["object_id"],
                     "run_kind": "retention",
                     "commit_mode": "destructive_scan",
                     "status": "queued",
@@ -1277,19 +1333,62 @@ class Writer:
                     "created_at": now,
                 }
             )
-            result = self._admit_run(run, privacy=True)
+            if existing is None:
+                result = self._admit_run(run, privacy=True)
+            else:
+                # The selection that ended unstarted is asked for again and still names the
+                # stored state: its one owner is admitted anew.
+                _, plan = self.plan_rows([RowWrite("run", run)], None)
+                self.write_plan(plan)
+                result = self.issue_ticket(run.object_id)
             from quotemem.store.read_model import StoreReadModel
 
             publisher = StoreReadModel.get(self)
             if publisher is not None:
-                try:
-                    publisher.publish_privacy(
-                        self, scope, None, self.get_counter("commit_seq"), maintenance=True
-                    )
-                except BaseException:
-                    publisher.fail_closed(discard_finalize_baselines=True)
-                    raise
+                publisher.publish_privacy(
+                    self, scope, None, self.get_counter("commit_seq"), maintenance=True
+                )
             return result
+
+    @staticmethod
+    def _ended_unstarted(run: Mapping[str, Any]) -> bool:
+        """Whether a privacy erase was ended before it had a plan (`end_unstarted_erase`)."""
+        return (run["status"] == "failed" and run["failure_code"] == "input_abandoned"
+                and run["stage"] == "await_input" and run["input_ref"] is None)
+
+    def end_unstarted_erase(self, run_id: str, *, now: int) -> None:
+        """End an admitted privacy erase that never got its frozen plan, and open its scope.
+
+        Its admission changed nothing and its row names no selection, so nobody could go on
+        with it. That it has no effect is proved from the store.
+
+        Args:
+            run_id: The queued root owner, which nobody runs.
+            now: Trusted time in integer milliseconds.
+
+        Raises:
+            QuoteMemError: ``service_unhealthy`` when something stored came from it; the
+                refusals of its publication, whose scope must be drained first.
+        """
+        from quotemem.core.query import ScopeV1
+        from quotemem.ingestion.privacy_recovery import check_unstarted
+        from quotemem.store.read_model import StoreReadModel
+
+        with self.write_scope():
+            run, lease = self.get_row("run", run_id), self.get_control("lease:writer")
+            if run is None or lease is None or run["parent_run_id"] is not None:
+                raise QuoteMemError("invalid_write_mode", "Only an admitted erase root can end")
+            check_unstarted(self.indexed_reader(), run)
+            run.update(status="failed", failure_code="input_abandoned", updated_at=now,
+                       finished_at=now, writer_epoch=lease["value"]["writer_epoch"])
+            _, plan = self.plan_rows([RowWrite("run", self.parse_row("run", run))], None)
+            self.write_plan(plan)
+            publisher = StoreReadModel.get(self)
+            if publisher is not None:
+                publisher.publish_privacy(
+                    self, ScopeV1(scope_kind=run["scope_kind"], scope_id=run["scope_id"]), None,
+                    self.get_counter("commit_seq"), maintenance=False,
+                )
 
     def start_privacy_erase(
         self,
@@ -1315,7 +1414,7 @@ class Writer:
             The exact active maintenance key after durable and in-memory publication.
 
         Raises:
-            QuoteMemError: If the chain, any pre-state, or the optimistic generation changed.
+            QuoteMemError: If the chain or any pre-state of the scope changed.
         """
         from quotemem.core.ingestion_cleanup import validate_cleanup_run_input
         from quotemem.core.privacy_persistence import ZERO_COUNTS, PrivacyEraseProgressV1
@@ -1331,35 +1430,33 @@ class Writer:
             self.read_logical(input_ref, "run_input").model_dump(mode="json")
         )
         frozen = body.business_key
-        with self.mutex:
-            generation = self.ref_generation
-        proof = load_privacy_plan(
-            self,
-            body.plan_ref,
-            owner_run_id=ticket.run_id,
-            supplied=frozen,
-            expected_plan_digest=plan_digest,
-            input_ref=input_ref,
-            allow_unattached_input=True,
-        )
-        for batch in proof.batches:
-            if reconstruct_privacy_batch(self, proof, batch.batch_no).already_applied:
-                raise QuoteMemError("parity_mismatch",
-                                    "Unfenced cleanup already contains effect rows")
-        anchor = privacy_targets(proof)[0].evidence_id
-        key = maintenance_fence_key(ticket.scope_id, anchor, self.bind_content)
-        with self.write_scope():
+        run_id, scope_id = ticket.run_id, ticket.scope_id
+
+        def prove() -> str:
+            proof = load_privacy_plan(
+                self,
+                body.plan_ref,
+                owner_run_id=run_id,
+                supplied=frozen,
+                expected_plan_digest=plan_digest,
+                input_ref=input_ref,
+                allow_unattached_input=True,
+            )
+            for batch in proof.batches:
+                if reconstruct_privacy_batch(self, proof, batch.batch_no).already_applied:
+                    raise QuoteMemError("parity_mismatch",
+                                        "Unfenced cleanup already contains effect rows")
+            return privacy_targets(proof)[0].evidence_id
+
+        def commit(anchor: str) -> str:
+            key = maintenance_fence_key(scope_id, anchor, self.bind_content)
             self.check_ticket(ticket)
-            if self.ref_generation != generation:
-                raise QuoteMemError(
-                    "reception_stale", "Privacy source changed during complete preflight"
-                )
-            run = self.get_row("run", ticket.run_id)
+            run = self.get_row("run", run_id)
             if run is None or run["input_ref"] is not None or run["status"] != "queued":
                 raise QuoteMemError(
                     "invalid_write_mode", "Only an unattached cleanup can create its fence"
                 )
-            if self.get_counter(f"scope_seq:{ticket.scope_id}") != frozen.expected_scope_seq:
+            if self.get_counter(f"scope_seq:{scope_id}") != frozen.expected_scope_seq:
                 raise QuoteMemError("reception_stale", "Privacy scope changed before its fence")
             progress = PrivacyEraseProgressV1.model_validate(
                 {
@@ -1394,7 +1491,10 @@ class Writer:
             publish(self.get_counter("commit_seq"))
             if checkpoint is not None:
                 checkpoint("cleanup_fence_published")
-        return key
+            return key
+
+        with proved(self, self.write_scope, prove) as anchor:
+            return commit(anchor)
 
     def apply_privacy_erase(
         self,
@@ -1593,11 +1693,12 @@ class Writer:
             entries = () if batch is None else batch.entries
             bumps = frozenset[str]() if batch is None else batch.bumps
             sequence = self.get_counter("commit_seq") + 1
+            key = self.withheld_seal().forgotten_key
             planned: list[RowWrite] = [] if reconstructed is None else [
                 *reconstructed.rows,
                 *(
                     RowWrite("candidate", self.parse_row(
-                        "candidate", expire_candidate(row, commit_seq=sequence, now=now),
+                        "candidate", expire_candidate(row, commit_seq=sequence, now=now, key=key),
                     ))
                     for row in reconstructed.expiring
                 ),
@@ -1647,7 +1748,8 @@ class Writer:
                             break
                         records += group
                         record_expiries += [RowWrite("candidate", self.parse_row(
-                            "candidate", expire_candidate(row, commit_seq=sequence, now=now),
+                            "candidate", expire_candidate(
+                                row, commit_seq=sequence, now=now, key=key),
                         )) for row in expires]
                         groups += 1
                         left -= size
@@ -1696,7 +1798,7 @@ class Writer:
                     )
                     for record in candidate_expiry_records(self, record_expiries)
                 ]
-                expiry_rows = [row for _body, rows in expiry_records for row in rows]
+                expiry_rows = _artifact_batch(row for _, rows in expiry_records for row in rows)
                 try:
                     prepared = self._prepare_commit(
                         ticket, [*planned, *compensation.rows, *record_expiries],
@@ -1780,15 +1882,15 @@ class Writer:
             fence_key: Its unique strict maintenance progress key.
             now: Trusted completion time.
             publisher: The exact registered read-model owner. Its real drained-root
-                and residual checks run outside the Writer mutex; it publishes the
-                complete clean generation before this method returns.
+                and residual checks run beside other writes (`proved`); it publishes
+                the complete clean generation before this method returns.
             checkpoint: Optional crash observer without external side effects.
 
         Returns:
             The verified, same-owner redaction receipt after clean-root publication.
 
         Raises:
-            QuoteMemError: If any postcondition, residual scan, ownership, or generation fails.
+            QuoteMemError: If any postcondition, residual scan or ownership check fails.
                 An uncertain commit requires owner recovery before any further service.
         """
         from quotemem.core.artifacts import ReceiptResultIndexV1
@@ -1817,70 +1919,72 @@ class Writer:
             raise QuoteMemError(
                 "binding_mismatch", "Privacy completion requires its registered publisher"
             )
-        with self.write_scope():
-            self.check_ticket(ticket)
-            generation = self.ref_generation
-            run = self.get_row("run", ticket.run_id)
-            control = self.get_control(fence_key)
-        if run is None or control is None or not self._owns_privacy_fence(run, control):
-            raise QuoteMemError("lease_lost", "Privacy completion lost its exact fence")
-        body = validate_cleanup_run_input(
-            self.read_logical(run["input_ref"], "run_input").model_dump(mode="json")
-        )
-        progress = PrivacyEraseProgressV1.model_validate(control["value"])
-        proof = load_privacy_plan(
-            self,
-            body.plan_ref,
-            owner_run_id=ticket.run_id,
-            supplied=body.business_key,
-            expected_plan_digest=progress.plan_digest,
-        )
-        if (
-            progress.phase != "verifying"
-            or progress.cursor != len(proof.batches)
-            or progress.last_completed_digest
-            != ingestion_batch_postcondition_digest(
-                progress.cursor - 1, proof.batches[-1].entries
-            )
-        ):
-            raise QuoteMemError("parity_mismatch",
-                                "Privacy completion has no complete cursor proof")
-        if progress.erase_epoch_bumps != planned_erase_epoch_bumps(proof, progress.cursor):
-            raise QuoteMemError("parity_mismatch", "Privacy completion lost its erase_epoch bumps")
-        counts = verify_privacy_completion(self, proof)
-        if counts != progress.affected_counts:
-            raise QuoteMemError("parity_mismatch",
-                                "Privacy receipt counts differ from applied effects")
-        parent_before = None
-        if isinstance(body, SplitSecretChildRunInputV1):
-            parent = self.get_row("run", run["parent_run_id"])
-            if parent is None:
-                raise QuoteMemError("binding_mismatch", "Privacy completion lost its parent")
-            if parent["input_ref"] is None:
-                from quotemem.ingestion.privacy_recovery import privacy_rejected_parent
-
-                parent_before = privacy_rejected_parent(
-                    self, parent["object_id"], ticket.run_id, allow_active_child=True
-                )
-        retained = self.scan_privacy_residuals((run["scope_kind"], run["scope_id"]))
+        run_id = ticket.run_id
         scope = ScopeV1.model_validate(
             {"scope_kind": ticket.scope_kind, "scope_id": ticket.scope_id}
         )
-        targets = privacy_targets(proof)
-        publisher.verify_privacy_projection(scope, [target.evidence_id for target in targets])
-        publisher.verify_owned_content(scope, [], retained=bool(retained))
-        findings = CredentialFindingsV1(
-            records_deleted=progress.credential_records_deleted, retained=retained,
-        )
-        with self.write_scope():
-            self.check_ticket(ticket)
+
+        def prove() -> _EraseProof:
+            with self.mutex:
+                self.check_ticket(ticket)
+                run = self.get_row("run", run_id)
+                control = self.get_control(fence_key)
+            if run is None or control is None or not self._owns_privacy_fence(run, control):
+                raise QuoteMemError("lease_lost", "Privacy completion lost its exact fence")
+            body = validate_cleanup_run_input(
+                self.read_logical(run["input_ref"], "run_input").model_dump(mode="json")
+            )
+            progress = PrivacyEraseProgressV1.model_validate(control["value"])
+            proof = load_privacy_plan(
+                self,
+                body.plan_ref,
+                owner_run_id=run_id,
+                supplied=body.business_key,
+                expected_plan_digest=progress.plan_digest,
+            )
             if (
-                self.ref_generation != generation
-                or self.get_control(fence_key) != control
-                or self.get_row("run", ticket.run_id) != run
+                progress.phase != "verifying"
+                or progress.cursor != len(proof.batches)
+                or progress.last_completed_digest
+                != ingestion_batch_postcondition_digest(
+                    progress.cursor - 1, proof.batches[-1].entries
+                )
             ):
-                raise QuoteMemError("reception_stale",
-                                    "Privacy verification changed before completion")
+                raise QuoteMemError("parity_mismatch",
+                                    "Privacy completion has no complete cursor proof")
+            if progress.erase_epoch_bumps != planned_erase_epoch_bumps(proof, progress.cursor):
+                raise QuoteMemError("parity_mismatch",
+                                    "Privacy completion lost its erase_epoch bumps")
+            counts = verify_privacy_completion(self, proof)
+            if counts != progress.affected_counts:
+                raise QuoteMemError("parity_mismatch",
+                                    "Privacy receipt counts differ from applied effects")
+            rejected = None
+            if isinstance(body, SplitSecretChildRunInputV1):
+                parent = self.get_row("run", run["parent_run_id"])
+                if parent is None:
+                    raise QuoteMemError("binding_mismatch", "Privacy completion lost its parent")
+                if parent["input_ref"] is None:
+                    from quotemem.ingestion.privacy_recovery import privacy_rejected_parent
+
+                    rejected = privacy_rejected_parent(
+                        self, parent["object_id"], run_id, allow_active_child=True
+                    ).model_dump(mode="json")
+            retained = self.scan_privacy_residuals((run["scope_kind"], run["scope_id"]))
+            targets = privacy_targets(proof)
+            publisher.verify_privacy_projection(scope, [target.evidence_id for target in targets])
+            publisher.verify_owned_content(scope, [], retained=bool(retained))
+            return _EraseProof(
+                run=run, control=control, parent=rejected,
+                request=body.business_key, targets=targets, counts=counts,
+                findings=CredentialFindingsV1(
+                    records_deleted=progress.credential_records_deleted, retained=retained,
+                ),
+            )
+
+        def commit(proof: _EraseProof) -> ArtifactId:
+            self.check_ticket(ticket)
+            run = proof.run
             # Admission excludes ordinary checkpoint and successor selection
             # until this owner completes. Its selected receipt therefore binds
             # erasure ordering to this final transaction, not to wall time or
@@ -1888,13 +1992,15 @@ class Writer:
             completion_sequence = self.get_counter("commit_seq") + 1
             receipt = RedactionReceiptV1(
                 receipt_kind="redaction",
-                reason_code=body.business_key.reason_code,
+                reason_code=proof.request.reason_code,
                 status="verified",
-                affected_digests=sorted(target.expected_row_digest for target in targets),
-                counts=counts,
+                affected_digests=sorted(
+                    target.expected_row_digest for target in proof.targets
+                ),
+                counts=proof.counts,
                 not_covered=NOT_COVERED,
                 completion_commit_seq=completion_sequence,
-                credential_findings=findings,
+                credential_findings=proof.findings,
             )
             reference = self._put_physical(
                 ticket, "receipt", receipt, "restricted", now, privacy_completion=True
@@ -1917,12 +2023,8 @@ class Writer:
                 result_ref=result, status="succeeded", stage="scan", updated_at=now, finished_at=now
             )
             rows = [RowWrite("run", self.parse_row("run", run))]
-            if parent_before is not None:
-                parent = parent_before.model_dump(mode="json")
-                if self.get_row("run", parent_before.object_id) != parent:
-                    raise QuoteMemError(
-                        "reception_stale", "Privacy rejection parent changed before completion"
-                    )
+            if proof.parent is not None:
+                parent = proof.parent
                 parent.update(
                     status="failed",
                     stage="settle",
@@ -1934,7 +2036,7 @@ class Writer:
             rows += self._visibility_counters(ticket, scope_changed=True, updated_at=now)
             _, plan = self.plan_rows(rows, ticket)
             target = self._ws._row_inputs.delete_target(
-                (self.entities["control"], control["object_id"])
+                (self.entities["control"], proof.control["object_id"])
             )
             deletion = self._ws._writer.prepare_delete_rows([target])
             if deletion.deleted != [True]:
@@ -1965,6 +2067,9 @@ class Writer:
             if checkpoint is not None:
                 checkpoint("cleanup_clear_published")
             return reference
+
+        with proved(self, self.write_scope, prove) as proof:
+            return commit(proof)
 
     def scan_privacy_residuals(
         self, scope: tuple[str, str] | None = None,
@@ -2173,7 +2278,7 @@ class Writer:
         existing = self.get_rows("evidence", [row.object_id for row in evidence])
         for part, row, present in zip(parts, evidence, existing, strict=True):
             # A part the commit filters withheld is filled and sealed already
-            # (`_hooked_rows`): its original bytes are the source's.
+            # (`_hooked_evidence`): its original bytes are the source's.
             dumped = row.model_dump()
             text = row.text if sealed_of(dumped) is None else restore(
                 self.withheld_seal(), dumped)
@@ -2323,14 +2428,15 @@ class Writer:
 
     def receive_add_input(
         self, ticket: WriteTicket, binding: AddAdmissionBinding, grant: PrincipalGrant, *,
-        clock: Callable[[], int],
+        clock: Callable[[], int], privacy_data: PrivacyPosition | None = None,
     ) -> SessionAdmissionRunInputV1:
         """Save exact source bytes before indexing, without changing the semantic prefix.
 
         The caller holds its existing session admission mutex and has completed
         secret preflight. Replays retain the same Run, source bytes and original
-        reception metadata. This bookkeeping does not create Evidence or a visible
-        commit, so a preceding semantic owner keeps its frozen input.
+        reception metadata, the position of the privacy switch (``privacy_data``) included:
+        this is the one place that writes it, once. This bookkeeping does not create Evidence
+        or a visible commit, so a preceding semantic owner keeps its frozen input.
         """
         from quotemem.core.query import ScopeV1
         from quotemem.core.request_budget import DEFAULT_COMPLETION_WORK_BUDGET_MS
@@ -2360,6 +2466,7 @@ class Writer:
                 "reception_sequence": received[0].reception_sequence if received else (
                     self.add_admission.reception_sequence(run["scope_id"], run["object_id"])
                 ),
+                "privacy_data": received[0].privacy_data if received else privacy_data,
                 "work_deadline_at": run["created_at"] + DEFAULT_COMPLETION_WORK_BUDGET_MS,
             })
             if received:
@@ -2521,6 +2628,18 @@ class Writer:
             self.write_plan(plan)
         self.add_admission.discard(run["scope_id"], run["object_id"])
 
+    def replayed_receipt(self, scope: str, request: AddRequestV1) -> ReplayedReceipt | None:
+        """What the old store recorded with this Add, while a rebuild sends it."""
+        found = self.replayed
+        return found if found is not None and found.add == (
+            scope, request.session_id, request.request_id) else None
+
+    def received_at(self, scope: str, request: AddRequestV1, clocked: int) -> int:
+        """When the server received an Add: ``clocked``, or for one a rebuild sends again the
+        time the old store received it."""
+        found = self.replayed_receipt(scope, request)
+        return clocked if found is None else found.received_at
+
     def commit_add(
         self,
         ticket: WriteTicket,
@@ -2537,6 +2656,7 @@ class Writer:
         publish: Callable[[SessionDurableRunInputV1, Sequence[EvidenceRowV1]], None],
         checkpoint: Callable[[str], None] | None = None,
         completion_required: bool = False,
+        owed: bool = False,
     ) -> str:
         """Commit one ordinary Add with its ledger and historical no-content witness.
 
@@ -2565,6 +2685,8 @@ class Writer:
             completion_required: Freeze the original completion deadline for a
                 completed-prefix serving Add; receipt-only SDK inputs retain
                 their independent later owner allowance.
+            owed: Keep the sealed request until its forget work is done
+                (``store.owed_adds``).
 
         Returns:
             The attached durable run_input Artifact identity.
@@ -2584,6 +2706,7 @@ class Writer:
         from quotemem.ingestion.inventory import freeze_source_coordinates, source_coordinate
         from quotemem.service.forget_answers import somebody_there
         from quotemem.store.input_fence import require_input_mutation_allowed
+        from quotemem.store.owed_adds import owed_control
 
         masks: dict[str, tuple[tuple[int, int], ...]] = {}
         if ticket.scope_id is not None and any(row.withheld_spans for row in evidence):
@@ -2598,7 +2721,7 @@ class Writer:
             for row in evidence:
                 if row.withheld_spans:
                     masks[row.object_id] = tuple(projected.ranges.get(row.ordinal, ()))
-        if (HOOKS.commit_filters or HOOKS.commit_fields) and ticket.scope_id is not None:
+        if HOOKS.commit_filters and ticket.scope_id is not None:
             evidence = _hooked_evidence(self, ticket.scope_id, evidence, ticket.run_id, masks)
         prepared = self._prepare_add_commit(
             ticket,
@@ -2690,18 +2813,19 @@ class Writer:
                 raise QuoteMemError("binding_mismatch",
                                     "Evidence indexing lost its received source")
             reception = receptions[0]
-            stamp = _ReceiptStamp(ingested_at=now, ingested_commit_seq=generation).model_dump()
+            add = cast(str, run["scope_id"]), request
+            received = self.received_at(*add, now)
+            stamp = _ReceiptStamp(
+                ingested_at=received, ingested_commit_seq=generation).model_dump()
             source_rows = _clock_ahead([
                 cast(EvidenceRowV1, item.row).model_copy(update=stamp) for item in validated
-            ], now)
-            # Only the private replay store sets this, never a client request. The
-            # rendered source still contains its withheld marker, exactly as on export.
-            if self.review_replay:
-                from quotemem.store.add_review import HeldReview
+            ], received)
+            # The rendered source still contains its withheld marker, exactly as on export.
+            if (replayed := self.replayed_receipt(*add)) is not None and replayed.reviews:
+                from quotemem.store.add_review import HeldReview, kept_tool
 
                 for i, row in enumerate(source_rows):
-                    reviews = self.review_replay.get((
-                        row.scope_id, row.session_id, row.request_id, row.ordinal))
+                    reviews = replayed.reviews.get(row.ordinal)
                     if row.part_no or not reviews:
                         continue
                     sealed = [self.withheld_seal().seal_words(
@@ -2711,13 +2835,14 @@ class Writer:
                     source_rows[i] = row.model_copy(update={
                         "source_descriptor": descriptor.model_copy(update={
                             "reviews": sealed,
-                            "tool_name": HeldReview.model_validate_json(reviews[0]).tool})})
+                            "tool_name": kept_tool(
+                                self.withheld_seal(), row.scope_id, row.object_id,
+                                HeldReview.model_validate_json(reviews[0]).tool)})})
             port = self._forgotten_values_port()
             if port is not None and port.active(cast(str, ticket.scope_id)):
-                received = (reception.received_at if reception.received_at is not None
-                            else cast(int | None, run.get("created_at")))
-                source_rows = self._withhold_forgotten_values(
-                    port, ticket, received, source_rows, masks)
+                source_rows = self._withhold_forgotten_values(port, ticket, self.received_at(
+                    *add, run["created_at"] if reception.received_at is None
+                    else reception.received_at), source_rows, masks)
             for part, row in zip(prepared.parts, source_rows, strict=True):
                 if row.withheld_spans or row.text != part.text:
                     prior: dict[str, Any] = {"text": part.text, "byte_start": part.byte_start,
@@ -2782,6 +2907,7 @@ class Writer:
                     "message_count": len(request.messages),
                     "received_at": reception.received_at,
                     "reception_sequence": reception.reception_sequence,
+                    "privacy_data": reception.privacy_data,
                     "work_deadline_at": deadline,
                     "evidence_set_digest": self.bind_content(
                         "finalize-evidence-row",
@@ -2806,6 +2932,10 @@ class Writer:
                 RowWrite("control", post_ledger),
                 RowWrite("run", self.parse_row("run", run)),
             ]
+            if owed:
+                bookkeeping.append(RowWrite("control", owed_control(
+                    self, run["scope_id"], binding.request_key, request, reception,
+                    run["object_id"], now)))
             bookkeeping += self._visibility_counters(ticket, scope_changed=True, updated_at=now)
             plan = self._materialize_plan(
                 [
@@ -2941,26 +3071,15 @@ class Writer:
                         return
                     self.runtime.owner.validate()
                     self.__dict__["_owner_probed_at"] = time.monotonic()
-        except BaseException:
+        except BaseException as error:
+            if storage_fault(error) is not None:
+                raise  # The disk did not answer; it told nothing about the owner.
             from quotemem.store.read_model import StoreReadModel
 
             publisher = StoreReadModel.get(self)
             if publisher is not None:
                 publisher.fail_closed(discard_finalize_baselines=True)
             raise
-
-    @property
-    def n_reserved_writes(self) -> int:
-        """Count the reserved writes that may have reached storage.
-
-        Every reference-bearing write reserves ``ref_generation`` before its
-        attempt, because a committed write can lose its acknowledgement. A plan
-        that a constraint rolled back whole (``storage_conflict``) reserved one
-        and wrote nothing, so it is subtracted. A caller that fails the read
-        model closed on a changed marker therefore keeps it open when the only
-        failed attempt wrote nothing; ``ref_generation`` itself never moves back.
-        """
-        return self.ref_generation - self.__dict__.get("_rolled_back_plans", 0)
 
     @contextmanager
     def write_scope(self) -> Iterator[None]:
@@ -2977,10 +3096,22 @@ class Writer:
         back-to-back outermost scopes have run ``WRITE_RUN_SECONDS`` first stays out
         ``WRITE_YIELD_SECONDS`` (``_WriteRun``), so no run of them keeps the Writer
         or the workspace lock from a waiter for longer.
+
+        A section an error leaves is settled at its end (``_section_end``): the read
+        model takes what the store holds. One that the store could not answer then is
+        settled here, before the next section writes anything. A root that only the
+        whole store can restore holds back no write: a scope whose own records keep it from
+        its rebuild is quarantined by one.
         """
         outermost = not self.mutex._is_owned()  # pyright: ignore[reportPrivateUsage]
         with self._write_run(outermost), self.mutex:
             self.validate_storage_owner()
+            if outermost and self.attempted:
+                try:
+                    self._settle()  # The last section's; a settled one left no record.
+                except QuoteMemError as error:
+                    if error.code != "index_rebuilding":
+                        raise
             with self._ws._lock:
                 self._ws._need_live()
                 context = self._ws.context
@@ -2988,7 +3119,6 @@ class Writer:
                     self._ws._need_live()
                     config = context.config
                     with config.scoped(f"{config.base_scope}.{self._ws.id}"):
-                        generation = self.n_reserved_writes
                         acting: dict[str, FinalizeLeaseTicket] | None = None
                         if outermost:
                             acting = self.__dict__["_acting_owners"] = {}
@@ -2998,14 +3128,6 @@ class Writer:
                                 from quotemem.store.owner_lease import renew_due_leases
 
                                 renew_due_leases(self, acting)
-                        except BaseException:
-                            if self.n_reserved_writes != generation:
-                                from quotemem.store.read_model import StoreReadModel
-
-                                publisher = StoreReadModel.get(self)
-                                if publisher is not None:
-                                    publisher.fail_closed()
-                            raise
                         finally:
                             if outermost:
                                 self.__dict__["_acting_owners"] = None
@@ -3060,9 +3182,24 @@ class Writer:
         """The current forget's item and revision view, if one is open."""
         return self._rows_cache().head_token()
 
-    def reading_revisions(self) -> AbstractContextManager[None]:
-        """Reuse unchanged physical revisions within one forget operation."""
-        return self._rows_cache().reading_revisions()
+    @contextmanager
+    def reading_revisions(self) -> Iterator[None]:
+        """Reuse unchanged physical revisions within one forget operation, and what it derives
+        of the texts it reads (``privacy_epoch.operation``)."""
+        with privacy_epoch.operation(), self._rows_cache().reading_revisions():
+            yield
+
+    def forget_page(
+        self, kind: str, key: Hashable,
+    ) -> tuple[int, tuple[dict[str, Any], ...] | None]:
+        """The admission token, and the indexed page the open forget kept, if any."""
+        return self._rows_cache().forget_page(kind, key)
+
+    def keep_page(
+        self, token: int, kind: str, key: Hashable, rows: Sequence[dict[str, Any]],
+    ) -> None:
+        """Keep an indexed page for the open forget until a row of its kind is written."""
+        self._rows_cache().keep_page(token, kind, key, rows)
 
     def get_row(self, kind: str, object_id: str) -> dict[str, Any] | None:
         """Read the historical V1 image from its actual physical authorities.
@@ -3117,6 +3254,18 @@ class Writer:
         packed, size = sized_copy(image)
         proof = (("evidence", image["object_id"]), MEMBERSHIP_ANY)
         self.binding_memo().store(key, epoch, proof, packed, value_bytes=size)
+
+    def cover_revision(self, epoch: int, row: dict[str, Any], size: int) -> None:
+        """Cover the durable Revision index with a row a cold scan read, as it is stored (a
+        sealed version sealed): a forget's walk then reads no revision again.
+
+        Args:
+            epoch: The storage epoch read before the row.
+            row: The row, its vector packed. The index owns it from here on.
+            size: Its estimated bytes.
+        """
+        key = ("revision", row["object_id"])
+        self.forget_index().store(key, epoch, (key,), row, value_bytes=size)
 
     def keeps_evidence_image(self, object_id: str) -> bool:
         """Whether ``get_row`` reads an Evidence row from its memoized image, with no physical
@@ -3287,20 +3436,8 @@ class Writer:
         return IndexedReader(
             self._ws, self.entities, tenant_id=self.tenant_id,
             artifact_image=self._restore_artifact_image, evidence_image=self._evidence_images,
-            revision_index=self._revision_index,
             forget_reads=ForgetReads(self) if self.head_token() is not None else None,
         )
-
-    def _revision_index(self) -> Callable[[dict[str, Any]], None]:
-        """Cover the durable Revision index while the cold audit already has each row."""
-        index, epoch = self.forget_index(), self.storage_epoch
-
-        def cover(row: dict[str, Any]) -> None:
-            key = ("revision", row["object_id"])
-            packed, size = sized_copy(row)
-            index.store(key, epoch, (key,), packed, value_bytes=size)
-
-        return cover
 
     def _get_physical_row(self, kind: str, object_id: str) -> dict[str, Any] | None:
         """Read one explicit Entity row, without trusting a Catalog projection.
@@ -3697,6 +3834,28 @@ class Writer:
             known = self.__dict__.setdefault("_occurrences", Occurrences(self._rows_cache()))
         return cast("Occurrences", known)
 
+    def scope_readings(self) -> ScopeReadings:
+        """The process-local reading of one user's memories that every reader of a forget shares
+        (``quotemem.store.scope_reading``), kept current by this Writer's retirement ledger. It
+        grants no lease, guard or write authority."""
+        from quotemem.store.scope_reading import ScopeReadings
+
+        kept = self.__dict__.get("_scope_readings")
+        if kept is None:
+            kept = self.__dict__.setdefault("_scope_readings", ScopeReadings())
+        return cast("ScopeReadings", kept)
+
+    def scope_messages(self) -> ScopeMessages:
+        """The process-local reading of one user's messages that every reader of a forget shares
+        (``quotemem.store.scope_messages``), kept current by this Writer's retirement ledger. It
+        grants no lease, guard or write authority."""
+        from quotemem.store.scope_messages import ScopeMessages
+
+        kept = self.__dict__.get("_scope_messages")
+        if kept is None:
+            kept = self.__dict__.setdefault("_scope_messages", ScopeMessages())
+        return cast("ScopeMessages", kept)
+
     def scope_runs(self) -> ScopeRunIndex:
         """Return the process-local per-scope ``session_ingestion`` Run index
         (``quotemem.store.scope_runs``), kept current by this Writer's retirement ledger as
@@ -3764,6 +3923,14 @@ class Writer:
         row_writer = self._ws._writer
         row_writer.write_ops = self._hook_retiring(row_writer.write_ops, _keys_of_write_ops)
         self.__dict__["_mutators_hooked"] = True
+        ref = weak_ref(self)
+
+        def section_end(suspended: bool) -> None:
+            writer = ref()
+            if writer is not None:
+                writer._section_end(suspended)
+
+        self.mutex.on_outermost_release(section_end)
         for _, backend in self._ws.backends.items():
             for name, keys_of in (
                 ("upsert", _keys_of_upsert), ("delete", _keys_of_delete),
@@ -3772,7 +3939,7 @@ class Writer:
                 original = getattr(backend, name, None)
                 if callable(original):
                     setattr(backend, name, self._hook_retiring(
-                        original, keys_of, atomic=name == "upsert",
+                        original, keys_of, atomic=name in {"upsert", "compare_upsert"},
                     ))
 
     def _hook_retiring(
@@ -3787,8 +3954,8 @@ class Writer:
         or deletes; only those memoized rows are dropped. A mutator without a
         key extractor, or a call whose keys cannot be named, retires every row.
         An ``atomic`` mutator runs as one backend transaction (a backend's
-        ``upsert``): a constraint that refused it rolled it back whole, so it
-        cannot have left main rows without their Catalog rows.
+        ``upsert`` and ``compare_upsert``): it reaches the store whole or not at
+        all, so it cannot leave main rows without their Catalog rows.
         """
         ref = weak_ref(self)
 
@@ -3798,21 +3965,25 @@ class Writer:
             ops = _rowops_of(keys_of, args, kwargs)
             writer = ref()
             if writer is not None:
+                writer._prove_store()
                 if writer.__dict__.get("_catalog_sealed", False):
                     # A mutation after a sealed Catalog proof voids the proof.
                     writer.__dict__["_catalog_unproven"] = True
                 writer._ledger_mutation()
+                writer.attempted.note(ops, writer._kinds_by_entity_id(), writer.get_row)
                 writer._rows_mutated(keys, writer._memberships_of(ops))
                 writer._admission_mutation(ops)
             try:
                 return original(*args, **kwargs)
             except BaseException as error:
                 writer = ref()
-                if writer is not None and not (atomic and constraint_violation(error)):
-                    # A mutation that did not finish may have left main rows
-                    # without their Catalog rows: only a complete audit proves it.
-                    writer.__dict__["_catalog_unproven"] = True
-                    writer._ledger_unproven()
+                if writer is not None:
+                    writer.attempted.failed(error)
+                    if not atomic:
+                        # Its main rows may be there without their Catalog rows:
+                        # only a complete audit proves it.
+                        writer.__dict__["_catalog_unproven"] = True
+                        writer._ledger_unproven()
                 raise
             finally:
                 writer = ref()
@@ -3822,20 +3993,88 @@ class Writer:
 
         return wrapped
 
-    @contextmanager
-    def _catalog_steps(self) -> Iterator[None]:
-        """Leave the Catalog unproven when a main write's Catalog step does not follow it.
+    def _prove_store(self) -> None:
+        """Refuse to write to a file that is not the store this Writer left.
 
-        A ``storage_conflict`` wrote no main row (``write_plan``), so its Catalog
-        step had nothing to follow and the Catalog stays as proven as it was.
+        Every storage mutation passes here first, and the first one of a critical section
+        asks the file itself (``StoreWitness``): it must hold this start's Writer lease and a
+        commit sequence between the published root's and the last one written. Another content is
+        damage: the read view is withdrawn and only a new start, which checks the whole
+        store, opens it again.
+
+        Raises:
+            QuoteMemError: ``service_unhealthy`` when the file holds another store's content or
+                an earlier state of this one.
+            sqlite3.Error: The disk did not answer; nothing was written.
         """
+        if self.__dict__.get("_store_proved", False):
+            return
+        left = cast(str | None, self.__dict__.get("_boot_writer_lease_json"))
+        witness = None if left is None else self.runtime.witness
+        if left is None or witness is None:
+            return  # No start has taken this store yet.
+        backend = self._ws.backends.get("main")
         try:
-            yield
-        except BaseException as error:
-            if not (isinstance(error, QuoteMemError) and error.code == "storage_conflict"):
-                self.__dict__["_catalog_unproven"] = True
-                self._ledger_unproven()
-            raise
+            lease, sequence = witness.read(
+                backend.tables[self.entities["control"].schema().entity_id].name)
+        except (sqlite3.Error, ValueError) as error:
+            if storage_fault(error) is not None:
+                raise
+            lease = sequence = None  # It is no store, or not one that can be read.
+        if lease != json.loads(left)["value"] or not self._explains(sequence):
+            damage = QuoteMemError("service_unhealthy",
+                                   "The memory store's file holds another content")
+            self.attempted.found_damaged(damage)
+            with suppress(QuoteMemError):
+                self._settle()  # It withdraws the read view.
+            raise damage
+        self.__dict__["_store_proved"] = self.mutex._is_owned()  # pyright: ignore[reportPrivateUsage]
+
+    def _explains(self, sequence: object) -> bool:
+        """Whether the published root and what was written since account for ``sequence``."""
+        from quotemem.store.read_model import StoreReadModel
+
+        try:
+            publisher = StoreReadModel.get(self)
+        except QuoteMemError:
+            return True  # Closed for good: there is no root to compare with.
+        return publisher is None or isinstance(sequence, int) and publisher.accounts_for(sequence)
+
+    @property
+    def attempted(self) -> Attempted:
+        """What the critical sections tried to write since the root last agreed with the store."""
+        attempted = cast(Attempted | None, self.__dict__.get("_attempted"))
+        if attempted is None:
+            attempted = self.__dict__["_attempted"] = Attempted()
+        return attempted
+
+    def _section_end(self, suspended: bool) -> None:
+        """End a critical section: note its Catalog steps and leave the read model settled.
+
+        Runs before the outermost release of the Writer mutex
+        (``WriterMutex.on_outermost_release``). A section that no error left and whose
+        publication covers its commit forgets what it wrote. Any other one is settled now; a
+        store that cannot answer yet leaves the record to the next section and to
+        the next request (``StoreReadModel.recover_if_needed``).
+        """
+        self.__dict__["_store_proved"] = False
+        self._ledger_section_end(suspended)
+        if self.attempted and not suspended:
+            if self.mutex.interrupted:
+                self.attempted.open = True
+            with suppress(Exception):
+                self._settle()
+                self.attempted.clear()
+
+    def _settle(self) -> None:
+        from quotemem.store.read_model import StoreReadModel
+
+        try:
+            publisher = StoreReadModel.get(self)
+        except QuoteMemError:
+            return  # Closed for good: there is no root left to settle.
+        if publisher is not None:
+            publisher.settle()
 
     def _ledger_mutation(self) -> None:
         """Record a storage mutation in flight in this lifetime's Catalog ledger.
@@ -3863,10 +4102,8 @@ class Writer:
     def _ledger_section_end(self, suspended: bool) -> None:
         """Record at a critical section's end that its storage mutations finished.
 
-        Runs before the outermost release of the Writer mutex (``WriterMutex
-        .on_outermost_release``): every mutation of the section has returned, each
-        with its Catalog step, or the Catalog is unproven. A section suspended by a
-        condition wait proves nothing.
+        Every mutation of the section has returned, each with its Catalog rows, or the
+        Catalog is unproven. A section suspended by a condition wait proves nothing.
         """
         ledger = cast(CatalogLedger | None, self.__dict__.get("_catalog_ledger"))
         if ledger is None or ledger.state != DIRTY:
@@ -4153,37 +4390,16 @@ class Writer:
             self._storage_mutated()
 
     def iter_rows(self, kind: str) -> Iterator[dict[str, Any]]:
-        """Yield restored historical images from bounded physical scan pages."""
-        for page in itertools.batched(self._iter_physical_rows(kind), 128):
+        """Yield the restored historical image of every row of a kind, in id order.
+
+        The workspace lock is released before a row is yielded: callers may consume a bounded
+        batch and enter the Writer. This scan is not a snapshot.
+        """
+        for page in itertools.batched(self.indexed_reader().stored_rows(kind), 128):
             restored = self._restore_physical_rows(kind, page)
             for row in restored:
                 assert row is not None
                 yield row
-
-    def _iter_physical_rows(self, kind: str) -> Iterator[dict[str, Any]]:
-        """Decode real bounded Backend.iter_scan rows using HB's storage codec."""
-        entity = self.entities[kind]
-        decoded_pages = cast(
-            Callable[..., Iterator[dict[str, Any]]] | None, getattr(self._ws, "iter_rows", None),
-        )
-        if decoded_pages is not None:
-            # HeavenBase's decoded keyset iteration holds the read lock per page
-            # and releases it before yielding, as this method always did.
-            yield from decoded_pages(entity, batch_size=128)
-            return
-        rows = iter(self._backend.iter_scan(entity.schema().entity_id, batch_size=128))
-        while True:
-            # Release shared ownership before yielding: callers may consume a
-            # bounded batch and enter the Writer. This scan is not a snapshot.
-            with self._ws._lock.read():
-                self._ws._need_live()
-                raw = next(rows, None)
-                if raw is None:
-                    return
-                decoded = cast(
-                    dict[str, Any], self._ws._row_codec.decode_schema_row(entity.schema(), raw)
-                )
-            yield decoded
 
     def get_control(self, key: str) -> dict[str, Any] | None:
         """Read a Control by its canonical namespace identity."""
@@ -4191,19 +4407,38 @@ class Writer:
 
     def delete_controls(self, keys: Sequence[str]) -> int:
         """Remove the stored Controls of ``keys`` in one write (an absent one is skipped): the
-        rows of the forget plan ledger (``store.forget_ledger``) and of the request records
-        (``store.forget_request``) only, which collect a plan's or a request's rows after its
-        receipt time. How many rows were removed.
+        rows of the forget plan ledger (``store.forget_ledger``), of the request records
+        (``store.forget_request``) and of the selections (``service.forget_until_done``),
+        which collect a plan's or a request's rows after its receipt time, the readings of an
+        ended check (``decide.book``), the record of messages that were read and checked
+        (``store.set_aside``) and that of an Add whose forget work is done
+        (``store.owed_adds``) only. How many rows were removed.
 
         Raises:
             QuoteMemError: ``invalid_write_mode`` for a key of another family.
         """
+        self._need_collectable(keys)
+        return self._delete_controls(keys)
+
+    def plan_control_deletes(self, plan: Any, keys: Sequence[str]) -> None:
+        """Plan what `delete_controls` does into ``plan``, whose write then also removes the
+        stored Controls of ``keys``. The caller holds the write scope."""
+        self._need_collectable(keys)
+        if removed := self._stored_controls(keys):
+            self.plan_deletes(plan, removed)
+
+    @staticmethod
+    def _need_collectable(keys: Sequence[str]) -> None:
         from quotemem.store.forget_ledger import CONTROL_FAMILIES, KEPT_FAMILY
 
-        families = {*CONTROL_FAMILIES, KEPT_FAMILY, RECORD_FAMILY, OPEN_FAMILY}
+        families = {*CONTROL_FAMILIES, KEPT_FAMILY, RECORD_FAMILY, OPEN_FAMILY, DECISION_FAMILY,
+                    "forget_series", "add_waiting", "add_owed"}
         if any(key.split(":", 1)[0] not in families for key in keys):
             raise QuoteMemError("invalid_write_mode", "Only the plan ledger's rows are removed")
-        return self._delete_controls(keys)
+
+    def _stored_controls(self, keys: Sequence[str]) -> list[tuple[str, dict[str, Any]]]:
+        return [("control", row) for key in dict.fromkeys(keys)
+                if (row := self.get_control(key)) is not None]
 
     def drop_forget_state(self, scope_id: str) -> int:
         """Remove a deleted user's forget state (`FORGET_STATE_FAMILIES`,
@@ -4226,10 +4461,13 @@ class Writer:
         return sum(self._delete_controls(keys[start:start + MAX_PAGE_SIZE])
                    for start in range(0, len(keys), MAX_PAGE_SIZE))
 
+    def end_user_deletion(self, scope_id: str) -> None:
+        """Remove what says that the user is being deleted (``UserDeletionV1``)."""
+        self._delete_controls([f"user_deletion:{scope_id}"])
+
     def _delete_controls(self, keys: Sequence[str]) -> int:
         with self.write_scope():
-            removed = [("control", row) for key in dict.fromkeys(keys)
-                       if (row := self.get_control(key)) is not None]
+            removed = self._stored_controls(keys)
             if not removed:
                 return 0
             plan = self._ws._writer.prepare_upsert_rows([], overwrite=True, catalog_mode="merge")
@@ -4311,19 +4549,11 @@ class Writer:
                 now,
             )
             _, plan = self.plan_rows([RowWrite("control", intended)], None)
-            self._ws._router._near.cache.invalidate(self.entities["control"].schema().entity_id)
             self._invalidate_pending_recall_references(plan)
             self.ref_generation += 1
-            with self._catalog_steps():
-                changed = self._mutate_storage(lambda: self._backend.compare_upsert(
-                    plan.entity_ops["main"][0],
-                    revision_field="version",
-                    expected_revision=None if lease is None else lease["version"],
-                ))
-                if not changed:
-                    raise QuoteMemError("lease_lost",
-                                        "Writer lease changed during boot acquisition")
-                self._mutate_storage(lambda: self._ws._writer.write_ops(plan.catalog_ops))
+            if not self._swap_row(plan, None if lease is None else lease["version"]):
+                raise QuoteMemError("lease_lost",
+                                    "Writer lease changed during boot acquisition")
             self._boot_writer_lease_json = canonical_json(intended)
             return epoch
 
@@ -4348,8 +4578,6 @@ class Writer:
         from quotemem.core.retained_policy import read_released_extraction_config
         from quotemem.providers.bindings import job_provider_bindings
 
-        if self._job_cas_needs_restart:
-            raise QuoteMemError("service_unhealthy", "Job CAS requires startup Catalog recovery")
         if self._provider_config_json is None:
             raise QuoteMemError("unsupported_variant",
                                 "Job binding requires initialized bench config")
@@ -4473,7 +4701,7 @@ class Writer:
     def _compare_job_control(
         self, previous: ControlRowV1 | None, intended: ControlRowV1,
     ) -> ControlRowV1:
-        """Apply one no-Run job CAS; only exact readback can resolve a lost reply."""
+        """Apply one no-Run job CAS."""
         if not self.mutex._is_owned():  # pyright: ignore[reportPrivateUsage]
             raise QuoteMemError("reader_busy", "Job CAS requires the Writer mutex")
         if not intended.key.startswith("job:") or not isinstance(intended.value, JobValueV1) or (
@@ -4488,11 +4716,9 @@ class Writer:
         _, plan = self.plan_rows([RowWrite("control", intended)], None)
         if len(plan.entity_ops["main"]) != 1:
             raise QuoteMemError("invalid_write_mode", "Job CAS requires exactly one main row")
-        self._ws._router._near.cache.invalidate(self.entities["control"].schema().entity_id)
         # A first binding changes workspace authority. Later traffic updates
         # change only a reference-free watermark, not any provenance or issued
-        # Why cursor. Raw row retirement still brackets every storage attempt;
-        # the restart latch still protects a failed Catalog acknowledgement.
+        # Why cursor. Raw row retirement still brackets every storage attempt.
         self._invalidate_pending_recall_references(plan)
         if previous is None:
             self.ref_generation += 1
@@ -4501,27 +4727,8 @@ class Writer:
         ):
             raise QuoteMemError("binding_mismatch",
                                 "Traffic cannot replace its immutable job binding")
-        self._job_cas_needs_restart = True
-        with self._catalog_steps():
-            try:
-                changed = self._mutate_storage(lambda: self._backend.compare_upsert(
-                    plan.entity_ops["main"][0], revision_field="version",
-                    expected_revision=None if previous is None else previous.version,
-                ))
-            except Exception:
-                changed = False
-            if not changed:
-                actual = self.get_control(intended.key)
-                if actual != intended.model_dump(mode="json"):
-                    if actual == raw_previous:
-                        raise QuoteMemError(
-                            "service_unhealthy", "Job CAS did not commit; retain traffic",
-                        )
-                    raise QuoteMemError(
-                        "parity_mismatch", "Job CAS has an unrecognized durable outcome",
-                    )
-            self._mutate_storage(lambda: self._ws._writer.write_ops(plan.catalog_ops))
-        self._job_cas_needs_restart = False
+        if not self._swap_row(plan, None if previous is None else previous.version):
+            raise QuoteMemError("parity_mismatch", "Job CAS has an unrecognized durable outcome")
         return intended
 
     def bind_bench_job(
@@ -4996,7 +5203,7 @@ class Writer:
 
     def finalize_ticket(
         self, owner_run_id: str, *,
-        clock: Callable[[], int] = lambda: time.time_ns() // 1_000_000,
+        clock: Callable[[], int] = now_ms,
     ) -> FinalizeLeaseTicket:
         """Bind an existing lease to a live identity (``owner_lease.finalize_ticket``)."""
         from quotemem.store.owner_lease import finalize_ticket
@@ -5029,7 +5236,6 @@ class Writer:
         _, plan = self.plan_rows([RowWrite("control", intended)], None)
         if len(plan.entity_ops["main"]) != 1:
             raise QuoteMemError("service_unhealthy", "Finalize lease did not encode one main row")
-        self._ws._router._near.cache.invalidate(self.entities["control"].schema().entity_id)
         self._invalidate_pending_recall_references(plan)
         # A heartbeat-only renewal keeps the same owner, cycle, epoch and state
         # and only moves the expiry later, so it reserves no reference
@@ -5061,21 +5267,8 @@ class Writer:
         before = self.storage_epoch
         self.__dict__["_heartbeat_watch"] = watch
         try:
-            with self._catalog_steps():
-                try:
-                    changed = self._mutate_storage(lambda: self._backend.compare_upsert(
-                        plan.entity_ops["main"][0], revision_field="version",
-                        expected_revision=previous.version,
-                    ))
-                except Exception:
-                    observed = self.get_control(intended.key)
-                    if observed != intended.model_dump(mode="json"):
-                        raise
-                    changed = True
-                if not changed:
-                    raise QuoteMemError("lease_lost",
-                                        "Finalize lease CAS lost its expected version")
-                self._mutate_storage(lambda: self._ws._writer.write_ops(plan.catalog_ops))
+            if not self._swap_row(plan, previous.version):
+                raise QuoteMemError("lease_lost", "Finalize lease CAS lost its expected version")
             if watch is not None:
                 # Journaled while the watch is still set: a proof read in
                 # between waits for exactly this (``_heartbeat_run``).
@@ -5083,8 +5276,7 @@ class Writer:
         except BaseException:
             if heartbeat_only:
                 # A renewal that did not complete is not known to have changed
-                # only the heartbeat: reserve a generation, so the enclosing
-                # write scope fails its readers closed as for any other write.
+                # only the heartbeat: reserve a generation like any other write.
                 self.ref_generation += 1
             raise
         finally:
@@ -5188,6 +5380,7 @@ class Writer:
         resources: ResourceObserver | None = None,
         admission_trigger: Literal["first_search", "idle", "add_completion"] | None = None,
         completion_policy: RequestCompletionPolicyV2 | None = None,
+        waiting: AddWaitingV1 | None = None,
     ) -> FinalizeLeaseTicket:
         """Admit or reuse one exact cycle (``owner_lease.admit_finalize``)."""
         from quotemem.store.owner_lease import admit_finalize
@@ -5195,7 +5388,7 @@ class Writer:
         return admit_finalize(
             self, scope=scope, grant=grant, clock=clock, resources=resources,
             admission_trigger=admission_trigger,
-            completion_policy=completion_policy,
+            completion_policy=completion_policy, waiting=waiting,
         )
 
     def close_finalize_drain(
@@ -5577,24 +5770,62 @@ class Writer:
             A current-epoch ticket without mutation or orphan attachment.
 
         Raises:
-            QuoteMemError: If startup adoption is incomplete, the proof is stale, or
-                the Run has unsupported input, execution effects, or an old epoch.
+            QuoteMemError: If startup adoption is incomplete, or the Run has unsupported
+                input, execution effects, or an old epoch.
         """
         if self._add_boot_recovery_open:
             raise QuoteMemError("service_unhealthy", "Startup Add recovery has not completed")
-        run, generation = self._inputless_add_proof(run_id)
-        with self.write_scope():
-            self._recheck_inputless_add(run, generation)
+        with proved(self, self.write_scope,
+                    lambda: self._inputless_add_proof(run_id)) as (run, _):
+            self._recheck_inputless_add(run)
             if run["status"] != "queued":
                 raise QuoteMemError("run_terminal", "Terminal Add requires a new request identity")
             return self.issue_ticket(run_id)
+
+    def rebind_unsaved_add(self, run_id: str, admission_digest: str, now: int) -> dict[str, Any]:
+        """Give an Add root without saved words to the request that comes under its id now.
+
+        The attempt that admitted it ended before it saved a word or answered anybody, so the
+        root holds nothing of what that attempt said. The words of the same request can differ
+        now: the privacy setting decides how they are written.
+
+        Args:
+            run_id: The queued root of the request's family, selected under its session mutex.
+            admission_digest: The binding of the request that comes now.
+            now: Trusted current time.
+
+        Returns:
+            The root as it is stored now.
+
+        Raises:
+            QuoteMemError: ``operation_conflict`` for a root with saved words, an ordered one
+                or one that has ended; the proof's refusals (`adopt_add_run`).
+        """
+        root = self.get_row("run", run_id)
+        if root is None or root["status"] != "queued" or root["input_ref"] is not None or (
+                self.has_received_add_input(run_id)):
+            raise QuoteMemError("operation_conflict", "Request family binds another input")
+        with proved(self, self.write_scope, lambda: self._inputless_add_proof(run_id)) as (
+                run, _), self._reception_bookkeeping(run_id):
+            self._recheck_inputless_add(run)
+            run.update(admission_digest=admission_digest, updated_at=now)
+            _, plan = self.plan_rows([RowWrite("run", self.parse_row("run", run))], None)
+            self.write_plan(plan)
+            return run
+
+    def has_received_add_input(self, run_id: str) -> bool:
+        """Whether an Add Run's saved input is in the store."""
+        from quotemem.core.run_inputs import SessionAdmissionRunInputV1
+
+        return any(isinstance(body, SessionAdmissionRunInputV1)
+                   for _, body in self.find_logical_candidates(run_id, "run_input"))
 
     def read_received_add_input(self, run_id: str) -> SessionAdmissionRunInputV1 | None:
         """Read one proved, saved Add for its existing scheduler to reconstruct.
 
         The inputless proof checks its original admission family, source binding
-        and absence of accepted effects. The final generation check rejects a
-        concurrent commit or mutation. This read grants no execution authority;
+        and absence of accepted effects, all read as of one moment (``proved``).
+        This read grants no execution authority;
         the Add service must still resolve current authority and reuse the same
         Run, session lock and ordinary commit path.
 
@@ -5607,10 +5838,8 @@ class Writer:
 
         Raises:
             QuoteMemError: For an absent or unsupported Run, ambiguous saved input,
-                invalid recovery proof, changed generation or stale Writer epoch.
+                invalid recovery proof or stale Writer epoch.
         """
-        from quotemem.core.run_inputs import SessionAdmissionRunInputV1
-
         raw = self.get_row("run", run_id)
         if raw is None:
             raise QuoteMemError("reference_missing", "Received Add Run does not exist")
@@ -5625,14 +5854,23 @@ class Writer:
                 raise QuoteMemError("reference_missing", "Received Add Run does not exist")
             if current["input_ref"] is not None or current["status"] != "queued":
                 return None
-            run, generation = self._inputless_add_proof(run_id)
-            saved = [body for _, body in self.find_logical_candidates(run_id, "run_input")
-                     if isinstance(body, SessionAdmissionRunInputV1)]
-            if len(saved) > 1:
-                raise QuoteMemError("binding_mismatch", "Received Add has ambiguous source inputs")
-            with self.mutex:
-                self._recheck_inputless_add(run, generation)
-            return saved[0] if saved else None
+            with proved(self, lambda: self.mutex,
+                        lambda: self._saved_add_proof(run_id)) as (run, saved):
+                self._recheck_inputless_add(run)
+            return saved
+
+    def _saved_add_proof(
+        self, run_id: str,
+    ) -> tuple[dict[str, Any], SessionAdmissionRunInputV1 | None]:
+        """The proved Run of an inputless Add and its one saved admission, if it has one."""
+        from quotemem.core.run_inputs import SessionAdmissionRunInputV1
+
+        run, _ = self._inputless_add_proof(run_id)
+        saved = [body for _, body in self.find_logical_candidates(run_id, "run_input")
+                 if isinstance(body, SessionAdmissionRunInputV1)]
+        if len(saved) > 1:
+            raise QuoteMemError("binding_mismatch", "Received Add has ambiguous source inputs")
+        return run, saved[0] if saved else None
 
     def _inputless_add_proof(self, run_id: str) -> tuple[dict[str, Any], int]:
         """Treat concurrent scan changes as retry signals, including apparent corruption."""
@@ -5824,17 +6062,23 @@ class Writer:
             inspect_ledger(value, run["admission_digest"], read, self.bind_content, observe=observe)
         return run, generation
 
-    def _recheck_inputless_add(self, run: dict[str, Any], generation: int) -> None:
+    def _recheck_inputless_add(self, run: dict[str, Any]) -> None:
         """Recheck constant-size proof identities under the existing commit mutex."""
-        if self.ref_generation != generation or self.get_row("run", run["object_id"]) != run:
+        if self.get_row("run", run["object_id"]) != run:
             raise QuoteMemError("reception_stale",
                                 "Inputless recovery proof changed during its scan")
         lease = self.get_control("lease:writer")
         if lease is None or run["writer_epoch"] != lease["value"]["writer_epoch"]:
             raise QuoteMemError("lease_lost", "Inputless Run has not been adopted by this startup")
 
-    def recover_privacy_admissions(self) -> tuple[PendingPrivacy, ...]:
+    def recover_privacy_admissions(self, now: int) -> tuple[PendingPrivacy, ...]:
         """Prove and adopt unresolved ingestion cleanup before ordinary startup recovery.
+
+        An erase root that was only admitted is ended (`end_unstarted_erase`), whatever
+        happened in its scope since: it holds nothing that could be lost.
+
+        Args:
+            now: Trusted startup time in integer milliseconds.
 
         Returns:
             Read-only reservations for attached resume, matching-client replay,
@@ -5863,6 +6107,9 @@ class Writer:
             epoch = lease["value"]["writer_epoch"]
             reserved: set[str] = set()
             for record in records:
+                if record.state == "unstarted":
+                    self.end_unstarted_erase(record.owner_run_id, now=now)
+                    continue
                 identities = [record.owner_run_id]
                 if record.parent_run_id is not None:
                     reserved.add(record.parent_run_id)
@@ -5893,7 +6140,7 @@ class Writer:
                     self.write_plan(plan)
             self._reserved_privacy_parents = frozenset(reserved)
             self._privacy_boot_recovery_open = False
-        return records
+        return tuple(record for record in records if record.state != "unstarted")
 
     def recover_inputless_adds(self, now: int) -> tuple[str, ...]:
         """Adopt ordinary inputless Adds and restore accepted source before healthy.
@@ -5910,7 +6157,10 @@ class Writer:
                 changes, or intent/internal recovery would be required.
 
         Notes:
-            Adoption changes only writer_epoch. Only an unsaved inputless root
+            Adoption changes only writer_epoch. A quarantined scope's Adds are adopted
+            too and stay behind the quarantine: a repair lifts it while the service
+            runs, and discovery then queues them. One whose proof fails there is left as
+            it is and does not refuse the start. Only an unsaved inputless root
             can subsequently expire. Accepted source retains its original
             identity, timestamps and queue position for autonomous processing.
         """
@@ -5928,12 +6178,16 @@ class Writer:
         while page := reader.inputless_adds(after=after):
             after = page[-1]["object_id"]
             for row in page:
-                if self.is_scope_quarantined(row["scope_id"]):
-                    continue
                 if row["object_id"] in self._reserved_privacy_parents:
                     continue
+                quarantined = self.is_scope_quarantined(row["scope_id"])
                 with self.session_mutex(row["scope_id"], row["target_id"]):
-                    run, generation = self._inputless_add_proof(row["object_id"])
+                    try:
+                        run, generation = self._inputless_add_proof(row["object_id"])
+                    except QuoteMemError:
+                        if quarantined:
+                            continue
+                        raise
                     with self.write_scope():
                         if (
                             self.ref_generation != generation
@@ -5950,7 +6204,8 @@ class Writer:
                                 [RowWrite("run", self.parse_row("run", run))], None
                             )
                             self.write_plan(plan)
-                    waiting.append(row["object_id"])
+                    if not quarantined:
+                        waiting.append(row["object_id"])
         # An inputless root with no saved source can expire after epoch-only
         # adoption. Accepted bytes survive any client or reception deadline.
         remaining = tuple(run_id for run_id in waiting if not self.abandon_add_run(run_id, now))
@@ -6154,7 +6409,6 @@ class Writer:
                 effects, ownership, the saved input or the proof are invalid.
         """
         from quotemem.core.request_budget import DEFAULT_COMPLETION_WORK_BUDGET_MS
-        from quotemem.core.run_inputs import SessionAdmissionRunInputV1
 
         raw = self.get_row("run", run_id)
         if raw is None:
@@ -6196,16 +6450,12 @@ class Writer:
             if self.is_scope_quarantined(current["scope_id"]):
                 raise QuoteMemError("scope_quarantined",
                                     "The scope requires explicit recovery repair")
-            run, generation = self._inputless_add_proof(run_id)
-            if run["status"] != "queued":
-                raise QuoteMemError("run_terminal", "Only queued inputless Add can expire")
-            saved = [body for _, body in self.find_logical_candidates(run_id, "run_input")
-                     if isinstance(body, SessionAdmissionRunInputV1)]
-            if len(saved) > 1:
-                raise QuoteMemError("binding_mismatch", "Received Add has ambiguous source inputs")
-            with self.write_scope():
-                self._recheck_inputless_add(run, generation)
-                if saved:
+            with proved(self, self.write_scope,
+                        lambda: self._saved_add_proof(run_id)) as (run, saved):
+                self._recheck_inputless_add(run)
+                if run["status"] != "queued":
+                    raise QuoteMemError("run_terminal", "Only queued inputless Add can expire")
+                if saved is not None:
                     return False
                 self._delete_received_inputs(run, None, {
                     **run, "status": "failed", "failure_code": "input_abandoned",
@@ -6922,6 +7172,7 @@ class Writer:
         kind: str,
         model: StrictModel,
         post: dict[tuple[str, str], StrictModel],
+        *, rewritten: bool = False,
     ) -> None:
         row = model.model_dump(mode="json")
         if row.get("tenant_id", self.tenant_id) != self.tenant_id:
@@ -7046,8 +7297,9 @@ class Writer:
                     raise QuoteMemError(
                         "immutable_field", "Evidence reception identity cannot be changed"
                     )
-            check_evidence_change(old, row, original=lambda part: restore(
-                self.withheld_seal(), part))
+            if not rewritten:
+                check_evidence_change(old, row, original=lambda part: restore(
+                    self.withheld_seal(), part))
         if old is None and kind == "tombstone":
             check_tombstone_statement(row, opened=lambda stone: self.withheld_seal(
             ).open_statement(stone["scope_id"], stone["object_id"], stone["statement"]))
@@ -7119,26 +7371,29 @@ class Writer:
         self, post_rows: Mapping[tuple[str, str], Mapping[str, Any]],
     ) -> frozenset[str]:
         """The stored candidates of a batch whose statement digest becomes its keyed form
-        (``WithheldSeal.forgotten_key``) with the accounting that names them: the batch writes
-        their owner's ``scrub:records:{s}:{owner}`` Control (``store.records_scrub``), which
-        lists each one as keyed for the first time. `_check_candidate` then lets such a
-        candidate change that one field, even when it is settled."""
+        (``WithheldSeal.forgotten_key``) as it may: a pending one expires with its erased
+        source (``core.privacy.expire_candidate``); for a settled one the batch writes its
+        owner's ``scrub:records:{s}:{owner}`` Control (``store.records_scrub``), which lists it
+        as keyed for the first time. `_check_candidate` then lets it change that field."""
         found: set[str] = set()
         for (kind, identity), row in post_rows.items():
             if kind != "candidate":
                 continue
             old = self.get_row("candidate", identity)
-            if old is None or old["statement_digest"] == row["statement_digest"]:
+            if old is None or old["statement_digest"] == row["statement_digest"] or (
+                    self.withheld_seal().forgotten_key(old["statement_digest"])
+                    != row["statement_digest"]):
+                continue
+            if old["status"] == "pending":
+                if (row["status"], row["reason_code"]) == ("expired", "evidence_invalidated"):
+                    found.add(identity)
                 continue
             key = f"scrub:records:{row['scope_id']}:{row['owner_run_id']}"
             control = post_rows.get(("control", control_id(key)))
             if control is None or identity not in control["value"]["keyed"]:
                 continue
             before = self.get_control(key)
-            if before is not None and identity in before["value"]["keyed"]:
-                continue
-            if self.withheld_seal().forgotten_key(old["statement_digest"]) == row[
-                    "statement_digest"]:
+            if before is None or identity not in before["value"]["keyed"]:
                 found.add(identity)
         return frozenset(found)
 
@@ -7176,6 +7431,7 @@ class Writer:
         *,
         deleted: frozenset[tuple[str, str]] = frozenset(),
         artifacts: Mapping[tuple[str, str], StrictModel] | None = None,
+        removing: frozenset[tuple[str, str]] = frozenset(),
     ) -> list[RowWrite]:
         """Parse and validate one main-row batch against its admission and current rows.
 
@@ -7193,6 +7449,9 @@ class Writer:
                 deletes; the cross-row proofs read them as absent.
             artifacts: The Artifact rows the same transaction creates
                 (``commit_artifacts``); the reference proofs read them as present.
+            removing: The stored rows `commit_removal` rewrites in place. Each is proved to
+                differ from its stored row only by marks (``value_rows.check_removed``), and
+                by no other rule for a row that is new or that only grows.
 
         Returns:
             The strictly parsed post-images in batch order.
@@ -7260,9 +7519,14 @@ class Writer:
                     raise QuoteMemError(
                         "parity_mismatch", "Control write must advance exactly one version"
                     )
-            if item.kind in _APPEND_ONLY and self.get_row(item.kind, row["object_id"]) is not None:
+            rewritten = (item.kind, row["object_id"]) in removing
+            if rewritten:
+                check_removed(item.kind, cast(dict[str, Any], self.get_row(
+                    item.kind, row["object_id"])), row, seal=self.withheld_seal())
+            elif item.kind in _APPEND_ONLY and self.get_row(
+                    item.kind, row["object_id"]) is not None:
                 raise QuoteMemError("immutable_field", "Append-only row identity already exists")
-            self._validate_projection(item.kind, item.row, post)
+            self._validate_projection(item.kind, item.row, post, rewritten=rewritten)
             if item.kind in MEMORY_ROW_KINDS:
                 check_row(
                     item.kind, row, latest=latest, stored=self.get_row, batch=post_rows,
@@ -7276,7 +7540,8 @@ class Writer:
                 raise QuoteMemError("scope_denied",
                                     "The batch spans a different scope from its Run")
         check_batch(
-            (kind, value) for (kind, _), value in post_rows.items() if kind in MEMORY_ROW_KINDS
+            (kind, value) for (kind, identity), value in post_rows.items()
+            if kind in MEMORY_ROW_KINDS and (kind, identity) not in removing
         )
         return parsed
 
@@ -7324,7 +7589,9 @@ class Writer:
         """
         inputs = self._prepare_row_inputs(parsed)
         plan = self._ws._writer.prepare_upsert_rows(inputs, overwrite=True, catalog_mode="merge")
-        if set(plan.entity_ops) != {"main"} or len(plan.entity_ops["main"]) > MAX_TX_ROWS:
+        if {*plan.entity_ops, *plan.catalog_ops} != {"main"} or (
+            len(plan.entity_ops["main"]) > MAX_TX_ROWS
+        ):
             raise QuoteMemError(
                 "budget_exceeded", "The materialized main-row transaction exceeds its budget"
             )
@@ -7339,17 +7606,20 @@ class Writer:
         ))
 
     def write_plan(self, plan: Any) -> None:
-        """Commit one prepared plan's main rows, then its derived Catalog rows.
+        """Commit one prepared plan, its main rows and their Catalog rows, in one transaction.
+
+        A plan is in the store whole or not at all. When the attempt reports a failure,
+        the store is asked which one it is (``_is_stored``): a transaction that is there
+        was written, whatever became of its acknowledgement.
 
         Args:
             plan: HeavenBase upsert plan prepared under this Writer's mutex.
 
         Raises:
             QuoteMemError: ``storage_conflict`` when a database constraint refused the
-                main rows; their transaction was rolled back whole and nothing
-                was written. ``catalog_repair_required`` after committed main
-                rows whose Catalog step failed. Any other storage failure
-                propagates unchanged and stays fatal (``quotemem.store.failures``).
+                rows; their transaction was rolled back whole and nothing was written.
+            Exception: Any other storage failure, unchanged
+                (``quotemem.store.failures``).
         """
         # Reserve before the attempt: a committed write can lose its acknowledgement.
         self._invalidate_pending_recall_references(plan)
@@ -7364,30 +7634,76 @@ class Writer:
         if owner is not None and scope is not None and before is not None:
             self._credit_own_source_advance(owner, scope, before)
         self.ref_generation += 1
-        row_writer = self._ws._writer
-        write_rows = row_writer.write_dependency_ordered_ops
-        with self._catalog_steps():
-            try:
-                self._mutate_storage(lambda: write_rows(plan.entity_ops))
-            except Exception as error:
-                if not constraint_violation(error):
-                    raise
-                # The main rows are one HeavenBase transaction on the one main
-                # backend (``_materialize_plan``): a constraint that refused any of them
-                # rolled all of them back, so this plan wrote nothing durable and
-                # leaves nothing unpublished. Its scope's caller isolates it.
-                self.__dict__["_rolled_back_plans"] = self.__dict__.get(
-                    "_rolled_back_plans", 0,
-                ) + 1
+        self._commit_plan(plan)
+
+    def _commit_plan(self, plan: Any) -> None:
+        rows = [*plan.entity_ops["main"], *plan.catalog_ops.get("main", ())]
+        write_rows = self._ws._writer.write_dependency_ordered_ops
+        try:
+            self._mutate_storage(lambda: write_rows({"main": rows}))
+        except Exception as error:
+            if constraint_violation(error):
                 raise QuoteMemError(
                     "storage_conflict", "A storage constraint refused the whole transaction",
                 ) from error
-            try:
-                self._mutate_storage(lambda: self._ws._writer.write_ops(plan.catalog_ops))
-            except Exception as error:
-                raise QuoteMemError(
-                    "catalog_repair_required", "Main rows committed; Catalog needs repair"
-                ) from error
+            self._need_stored(plan, error)
+
+    def _need_stored(self, plan: Any, error: Exception) -> None:
+        """Return when a failed attempt is in the store after all; raise its failure otherwise.
+
+        A store that the attempt found damaged is asked nothing.
+        """
+        if self.attempted.damaged or not self._is_stored(plan):
+            raise error
+
+    def _is_stored(self, plan: Any) -> bool:
+        """Whether the store holds every main row of a plan as the plan writes it.
+
+        Asked after an attempt that failed. A store that cannot be read now answers
+        nothing, and the attempt's own failure stands.
+        """
+        operations: list[Any] = plan.entity_ops["main"]
+        by_entity: dict[str, list[Any]] = {}
+        for operation in operations:
+            by_entity.setdefault(operation.entity_id, []).append(operation)
+        try:
+            return all(
+                stored is None if operation.op == "delete" else stored is not None and all(
+                    stored.get(name) == value for name, value in operation.values.items()
+                )
+                for entity_id, group in by_entity.items()
+                for operation, stored in zip(group, self._backend.get_many(
+                    entity_id, [operation.object_id for operation in group],
+                ), strict=True)
+            )
+        except Exception as error:
+            service_log.hidden(error)
+            return False
+
+    def _swap_row(self, plan: Any, expected_version: int | None) -> bool:
+        """Replace a plan's one Control row while the store holds the expected version.
+
+        The Catalog row of an existing Control names only its identity, so nothing of it
+        changes. A Control that must be new is written with its Catalog row; the caller read
+        its absence under this Writer's mutex.
+
+        Returns:
+            False when the stored row has another version, or exists although none may.
+        """
+        operation = plan.entity_ops["main"][0]
+        if expected_version is None:
+            if self.get_row("control", operation.object_id) is not None:
+                return False
+            self._commit_plan(plan)
+            return True
+        self._ws._router._near.cache.invalidate(operation.entity_id)
+        try:
+            return bool(self._mutate_storage(lambda: self._backend.compare_upsert(
+                operation, revision_field="version", expected_revision=expected_version,
+            )))
+        except Exception as error:
+            self._need_stored(plan, error)
+            return True
 
     def recover_catalog(
         self, *, proof: CatalogProofV1 | None = None, ledger: CatalogLedgerV1 | None = None,
@@ -7473,14 +7789,12 @@ class Writer:
             if ledger is None:
                 return False
             self.__dict__["_catalog_ledger"] = ledger
-            self.mutex.on_outermost_release(self._ledger_section_end)
             return True
 
     def close_catalog_ledger(self) -> None:
         """Stop recording and close this lifetime's Catalog ledger; its state stays."""
         ledger = cast(CatalogLedger | None, self.__dict__.pop("_catalog_ledger", None))
         if ledger is not None:
-            self.mutex.on_outermost_release(None)
             ledger.close()
 
     def seal_catalog_proof(
@@ -7853,6 +8167,74 @@ class Writer:
                 return None
             self._check_heads(heads)
             committed = self._commit_prepared(ticket, *prepared, journal=journal,
+                                              updated_at=updated_at)
+            publish(committed)
+            return committed
+
+    def commit_removal(
+        self, ticket: WriteTicket, units: Sequence[RemovalUnit], finder: Finder, *,
+        first: bool, updated_at: int, publish: Callable[[CommittedRows], None],
+    ) -> CommittedRows | None:
+        """Take the privacy data out of stored rows for good, in one transaction.
+
+        The caller only names what to read: messages, memories with all their versions,
+        facts that wait for a review, and old forgets (``store.value_removal``). The rows
+        are read here, their new form is computed here (``store.value_rows``) and proved
+        against the stored one: every byte outside the marks stays. Only this transaction
+        changes a message's received words, a version or a name in place, and only for the
+        rows it computed itself.
+
+        Args:
+            ticket: The admitted owner: an ``entity_update`` run whose input is a
+                ``remove_kept`` request of the rows' scope.
+            units: What to read. A unit that holds no value any more writes nothing.
+            finder: What says which characters are privacy data.
+            first: Advance the scope's ``erase_epoch``: the first transaction of a user, so
+                nothing read or kept before it is used afterwards. Such a transaction, and one
+                that changes an old forget, ends the run: the next one needs its own.
+            updated_at: The transaction's time.
+            publish: The read model's publication (``commit_rows``).
+
+        Returns:
+            The committed rows, or None when no named unit held a value.
+
+        Raises:
+            QuoteMemError: ``invalid_write_mode`` for another owner; ``finalize_pending``
+                while the scope has an Add that is not finished; ``immutable_field`` when a
+                row would change anywhere else; and the refusals of ``commit_rows``.
+        """
+        from quotemem.store.value_removal import check_owner, removal_rows
+
+        with self.write_scope():
+            check_owner(self, ticket)
+            work = removal_rows(self, ticket, units, finder, now=updated_at)
+            if not work:
+                return None
+            bumps = _TOMBSTONE_BUMPS if work.stones else frozenset(
+                {"erase_epoch"} if first else ())
+            ended: list[RowWrite] = []
+            if bumps:
+                # Its ticket names the epoch this transaction leaves behind.
+                run = cast(dict[str, Any], self.get_row("run", cast(str, ticket.run_id)))
+                ended.append(RowWrite("run", self.parse_row("run", {
+                    **run, "status": "succeeded", "updated_at": updated_at,
+                    "finished_at": updated_at})))
+            prepared = self._prepare_commit(
+                ticket, work.rows, deletes=work.deletes, bumps=bumps, journal=None,
+                mark_run=False, updated_at=updated_at, owner_rows=ended,
+                removing=frozenset(work.removing))
+            assert prepared is not None
+            parsed, removed, plan, anchored = prepared
+            if work.versions:
+                earlier = self._ws._writer.prepare_upsert_rows(
+                    [self._ws._row_inputs.upsert_row(self.entities["revision"], row, {})
+                     for row in work.versions], overwrite=True, catalog_mode="merge")
+                if set(earlier.entity_ops) != {"main"}:
+                    raise QuoteMemError("parity_mismatch", "A removal left the main backend")
+                plan.entity_ops["main"].extend(earlier.entity_ops["main"])
+                for route, operations in earlier.catalog_ops.items():
+                    plan.catalog_ops.setdefault(route, []).extend(operations)
+            committed = self._commit_prepared(ticket, parsed, removed, plan, anchored,
                                               updated_at=updated_at)
             publish(committed)
             return committed
@@ -8237,6 +8619,7 @@ class Writer:
         updated_at: int,
         owner_rows: Sequence[RowWrite] = (),
         progress: Sequence[RowWrite] = (),
+        removing: frozenset[tuple[str, str]] = frozenset(),
     ) -> tuple[list[RowWrite], list[tuple[str, dict[str, Any]]], Any, frozenset[str]] | None:
         """Prove and plan one NL transaction under the write scope, writing nothing.
 
@@ -8249,6 +8632,7 @@ class Writer:
         past its deleted rows; and the sealed value vectors of a tombstone the transaction
         writes (``store.forget_values``); and the scope's forget shadow, which a forget grows
         only together with its first effects.
+        ``removing`` names the stored rows `commit_removal` rewrites in place.
 
         Returns:
             The parsed post-images, the deleted rows' pre-images, the main plan
@@ -8280,8 +8664,6 @@ class Writer:
                 "Only the erasure fence, its outliving holds, the terms it forgets and its "
                 "tombstones' values record transaction progress",
             )
-        if HOOKS.commit_fields or HOOKS.commit_filters:
-            rows = _hooked_rows(self, ticket.scope_id, rows, ticket.run_id)
         tombstones = any(item.kind == "tombstone" for item in (*rows, *deletes))
         if not bumps <= _TOMBSTONE_BUMPS or tombstones and bumps != _TOMBSTONE_BUMPS:
             raise QuoteMemError(
@@ -8359,7 +8741,8 @@ class Writer:
         counters = self._visibility_counters(
             ticket, scope_changed=visible, updated_at=updated_at, scoped=sorted(bumps),
         )
-        parsed = self._parse_rows([*rows, *owner, *counters], ticket, deleted=gone)
+        parsed = self._parse_rows([*rows, *owner, *counters], ticket, deleted=gone,
+                                  removing=removing)
         for item in parsed:
             for ref in contextual_references(item.row):
                 if ref.spec.ref_mode != "historical_locator" and (
@@ -8381,7 +8764,8 @@ class Writer:
             )
 
         for kind, row in removed:
-            check_deletion(kind, row, latest=latest)
+            if (kind, row["object_id"]) not in removing:
+                check_deletion(kind, row, latest=latest)
         guard = self.readable_guard()
         readable: dict[tuple[str, str], Mapping[str, Any]] = {
             key: row.model_dump(mode="json") for key, row in written.items()
@@ -8625,18 +9009,9 @@ class Writer:
                 raise QuoteMemError(
                     "service_unhealthy", "Control CAS does not encode exactly one main row"
                 )
-            self._ws._router._near.cache.invalidate(self.entities["control"].schema().entity_id)
             self._invalidate_pending_recall_references(plan)
             self.ref_generation += 1
-            with self._catalog_steps():
-                changed = self._mutate_storage(lambda: self._backend.compare_upsert(
-                    plan.entity_ops["main"][0],
-                    revision_field="version",
-                    expected_revision=expected_version,
-                ))
-                if changed:
-                    self._mutate_storage(lambda: self._ws._writer.write_ops(plan.catalog_ops))
-            return cast(bool, changed)
+            return self._swap_row(plan, expected_version)
 
     LOGICAL_MEMO_CAPACITY = 16384
     """Parsed logical Artifacts memoized between mutations of their own row.
@@ -8748,6 +9123,8 @@ class Writer:
         for memo in (self.scan_memo(), self.binding_memo(), self.forget_index()):
             memo.release_stale()
         self.occurrences().release_stale()
+        self.scope_readings().release_stale()
+        self.scope_messages().release_stale()
         cache = self._rows_cache()
         logical = self._logical_memo_table()
         for key, (token, _body, keys, _size) in list(logical.items()):
@@ -8913,12 +9290,8 @@ class Writer:
     ) -> ArtifactRowV1:
         """Share exact envelope and derived-column construction between preflight and put-once.
 
-        A sizing row (``sizing=True``) is never stored: it carries a sizing
-        address derived from the creator and a per-Writer sequence instead of
-        the canonical envelope address, so a capacity measurement does not
-        hash every body it measures. Every other field, the body bytes and
-        the byte count are exactly the stored row's, so the StoragePlan routes
-        and counts it identically; the put-once path derives the real address.
+        Sizing uses a disposable address for the logical root. Parts keep
+        their content addresses so repeated bytes cost just one physical row.
         """
         if ticket.run_id is None:
             raise QuoteMemError("invalid_write_mode", "Artifact creator must be an admitted Run")
@@ -8999,7 +9372,7 @@ class Writer:
             "created_by_run_id": ticket.run_id,
             "body": serialized,
         }
-        if sizing:
+        if sizing and kind != "part":
             sequence = self.__dict__.setdefault("_sizing_sequence", itertools.count())
             address = artifact_id({"sizing": ticket.run_id, "kind": kind, "seq": next(sequence)})
         else:
@@ -9026,9 +9399,8 @@ class Writer:
         The final row identifies the logical Artifact. This read-only operation
         grants no admission, reference validation or write authority; callers
         must independently authorize an actual creator and all stored effects.
-        With ``sizing`` the rows carry sizing addresses instead of canonical
-        ones: byte-identical for routing and counting, never stored, and not
-        comparable with stored rows (capacity measurement only).
+        With ``sizing`` only the root address is synthetic. These rows are
+        for capacity measurement only and are never stored.
         """
         if kind in {"part", "manifest"}:
             raise QuoteMemError("invalid_write_mode", "Preflight requires a logical producer")
@@ -9043,11 +9415,9 @@ class Writer:
     def _parsed_logical_artifact_rows(
         self, ticket: WriteTicket, kind: str, typed: StrictModel, *,
         body_type: type[object], created_at: int, security_level: str, sizing: bool,
-        text: str | None = None,
+        text: str | None = None, references: tuple[Reference, ...] | None = None,
     ) -> tuple[ArtifactRowV1, ...]:
         """Finish this call's freshly parsed body through the sole physical codec."""
-        references: tuple[Reference, ...] | None = None
-
         def logical_text() -> str:
             # The first call stays at the codec's original serialization point.
             # Only an inline row consumes the same detached body's text again.
@@ -9069,7 +9439,7 @@ class Writer:
                 references = contextual_references(typed)
             return references
 
-        return tuple(self._materialize_artifact_row(
+        return _artifact_batch(self._materialize_artifact_row(
             ticket, physical_kind, physical, security_level, created_at,
             logical=typed if physical_kind in {"part", "manifest"} else None, parts=parts,
             sizing=sizing, _references=logical_references,
@@ -9099,8 +9469,7 @@ class Writer:
             self.probe_storage_owner()
         else:
             self.validate_storage_owner()
-        # Sizing rows carry sizing addresses (never stored), so there is nothing
-        # to compare; the put-once path derives the real address and checks it.
+        # Preflight measures a whole batch. Only a write checks stored rows.
         existing_rows = (
             [None] * len(rows) if sizing
             else self.get_rows("artifact", [row.object_id for row in rows])
@@ -9185,116 +9554,111 @@ class Writer:
         security_level: str,
         created_at: int,
         *,
-        logical: StrictModel | None = None,
-        parts: Sequence[str] = (),
         privacy_completion: bool = False,
-        action_check: Callable[[WriteTicket], None] | None = None,
         forget_receipt: bool = False,
-        _references: Callable[[], tuple[Reference, ...]] | None = None,
-        _serialize: Callable[[], str] | None = None,
     ) -> ArtifactId:
+        """Put one inline body, whose creator the caller's own proof admits."""
         with self.write_scope():
-            source = logical if logical is not None else typed
-            # The resume, Subject-failure, reextract-failure, source-label recovery,
-            # forget, erasure and maintenance write roles went with their owners.
             self.check_ticket(ticket)
             self._check_artifact_source(
-                ticket, source, privacy_completion=privacy_completion,
+                ticket, typed, privacy_completion=privacy_completion,
                 forget_receipt=forget_receipt,
             )
-            walked: list[tuple[Reference, ...]] = []
-
-            def references() -> tuple[Reference, ...]:
-                # One walk of the body serves its row's projections and its
-                # reference proof, at the point the row first needs it.
-                if not walked:
-                    walked.append(contextual_references(source) if _references is None
-                                  else _references())
-                return walked[0]
-
+            references = contextual_references(typed)
             row = self._materialize_artifact_row(
-                ticket,
-                kind,
-                typed,
-                security_level,
-                created_at,
-                logical=logical,
-                parts=parts,
-                _references=references,
-                _serialize=_serialize,
+                ticket, kind, typed, security_level, created_at, _references=lambda: references,
             )
-            envelope = self._artifact_envelope(row)
-            address = row.object_id
-            self._validate_refs("artifact", row, {})
-            existing = self.get_row("artifact", address)
-            if existing is not None:
-                old = ArtifactRowV1.model_validate(existing)
-                if canonical_json(self._artifact_envelope(old)) != canonical_json(envelope):
-                    raise QuoteMemError(
-                        "artifact_digest_collision",
-                        "Existing Artifact has different envelope bytes",
-                    )
-                if old.artifact_refs != row.artifact_refs or old.size_bytes != row.size_bytes:
-                    raise QuoteMemError(
-                        "parity_mismatch", "Existing Artifact derived columns are inconsistent"
-                    )
-                if action_check is not None:
-                    action_check(ticket)
-                return address
-            self._validate_body_references(source, row, _references=references())
-            inputs = self._prepare_row_inputs([RowWrite("artifact", row)])
-            plan = self._ws._writer.prepare_upsert_rows(
-                inputs, overwrite=False, catalog_mode="fresh"
-            )
-            if set(plan.entity_ops) != {"main"} or len(plan.entity_ops["main"]) > MAX_TX_ROWS:
-                raise QuoteMemError(
-                    "budget_exceeded", "Artifact materialization exceeds the main-row budget"
-                )
-            owner = self.get_row("run", row.created_by_run_id)
-            if owner is not None and owner.get("input_ref") is not None:
-                frozen = self.read_bound_input(owner)
-                if "artifact_rowops" in frozen:
-                    from quotemem.store.indexed import IndexedReader
+            return self._put_rows(typed, (row,), references)
 
-                    reader = IndexedReader(
-                        self._ws,
-                        self.entities,
-                        tenant_id=self.tenant_id,
-                    )
-                    count, after = 0, None
-                    while identifiers := reader.artifact_ids(row.created_by_run_id, after=after):
-                        count += len(identifiers)
-                        if count > frozen["artifact_rowops"]:
-                            raise QuoteMemError("budget_exceeded",
-                                                "Stored slice exceeds its row budget")
-                        after = identifiers[-1]
-                    if len(plan.entity_ops["main"]) != 1:
-                        raise QuoteMemError("schema_mismatch",
-                                            "Artifact budget requires one main owner")
-                    if count + len(plan.entity_ops["main"]) > frozen["artifact_rowops"]:
-                        raise QuoteMemError(
-                            "budget_exceeded", "Artifact writes exceed the frozen slice budget"
-                        )
-            # Existence was checked under this same exclusive write scope. An
-            # exception after main commit is an uncertain acknowledgement, never
-            # a create-once hit; propagate it so recovery can repair the Catalog.
-            if action_check is not None:
-                action_check(ticket)
-            self._artifact_generations[row.created_by_run_id] = (
-                self._artifact_generations.get(row.created_by_run_id, 0) + 1
-            )
-            self.write_plan(plan)
+    def _put_rows(
+        self, body: StrictModel, rows: Sequence[ArtifactRowV1], references: tuple[Reference, ...],
+    ) -> ArtifactId:
+        """Store the rows of one body in one transaction; the last one is its reference.
+
+        A body is in the store whole or not at all. Parts without their manifest
+        would say nothing of what they hold, and every later erasure's residual scan
+        would refuse them. An equal stored row is kept. The caller holds the write
+        scope, has admitted the creator and the body, and read the body's references.
+        """
+        created: list[ArtifactRowV1] = []
+        for row, existing in zip(
+            rows, self.get_rows("artifact", [row.object_id for row in rows]), strict=True,
+        ):
+            if existing is None:
+                created.append(row)
+                continue
+            old = ArtifactRowV1.model_validate(existing)
+            if canonical_json(self._artifact_envelope(old)) != canonical_json(
+                self._artifact_envelope(row),
+            ):
+                raise QuoteMemError(
+                    "artifact_digest_collision", "Existing Artifact has different envelope bytes",
+                )
+            if old.artifact_refs != row.artifact_refs or old.size_bytes != row.size_bytes:
+                raise QuoteMemError(
+                    "parity_mismatch", "Existing Artifact derived columns are inconsistent"
+                )
+        post: dict[tuple[str, str], StrictModel] = {
+            ("artifact", row.object_id): row for row in created
+        }
+        for row in rows:
+            self._validate_refs("artifact", row, post)
+        address = ArtifactId(rows[-1].object_id)
+        if not created:
             return address
+        self._validate_body_references(body, rows[-1], _references=references)
+        plan = self._ws._writer.prepare_upsert_rows(
+            self._prepare_row_inputs([RowWrite("artifact", row) for row in created]),
+            overwrite=False, catalog_mode="fresh",
+        )
+        if set(plan.entity_ops) != {"main"} or len(plan.entity_ops["main"]) > MAX_TX_ROWS:
+            raise QuoteMemError(
+                "budget_exceeded", "Artifact materialization exceeds the main-row budget"
+            )
+        creator = rows[-1].created_by_run_id
+        self._check_artifact_budget(creator, created, len(plan.entity_ops["main"]))
+        # Existence was checked under this same exclusive write scope. An
+        # exception after main commit is an uncertain acknowledgement, never
+        # a create-once hit; propagate it so recovery can repair the Catalog.
+        self._artifact_generations[creator] = (
+            self._artifact_generations.get(creator, 0) + len(created)
+        )
+        self.write_plan(plan)
+        return address
+
+    def _check_artifact_budget(
+        self, creator: str, created: Sequence[ArtifactRowV1], rowops: int,
+    ) -> None:
+        """Keep a Run whose input froze an Artifact row budget inside it."""
+        owner = self.get_row("run", creator)
+        if owner is None or owner.get("input_ref") is None:
+            return
+        frozen = self.read_bound_input(owner)
+        if "artifact_rowops" not in frozen:
+            return
+        from quotemem.store.indexed import IndexedReader
+
+        reader = IndexedReader(self._ws, self.entities, tenant_id=self.tenant_id)
+        count, after = 0, None
+        while identifiers := reader.artifact_ids(creator, after=after):
+            count += len(identifiers)
+            if count > frozen["artifact_rowops"]:
+                raise QuoteMemError("budget_exceeded", "Stored slice exceeds its row budget")
+            after = identifiers[-1]
+        if rowops != len(created):
+            raise QuoteMemError("schema_mismatch", "Artifact budget requires one main owner")
+        if count + rowops > frozen["artifact_rowops"]:
+            raise QuoteMemError(
+                "budget_exceeded", "Artifact writes exceed the frozen slice budget"
+            )
 
     def _check_artifact_source(
         self, ticket: WriteTicket, source: StrictModel, *, privacy_completion: bool,
         forget_receipt: bool,
     ) -> None:
         """Refuse a body that only its dedicated producer may write."""
-        from quotemem.core.artifacts import ReceiptResultIndexV1
         from quotemem.core.forget import ForgetPrepareReceiptV3, ForgetReceiptV3
         from quotemem.core.forget_receipts import ErasureReceiptResultIndexV1
-        from quotemem.core.privacy_persistence import RedactionReceiptV1
 
         if isinstance(
             source, ErasureReceiptResultIndexV1 | ForgetPrepareReceiptV3 | ForgetReceiptV3,
@@ -9326,10 +9690,16 @@ class Writer:
             raise QuoteMemError(
                 "invalid_write_mode", "Head-stale outputs require their complete atomic graph",
             )
-        if (
-            isinstance(source, RedactionReceiptV1 | ReceiptResultIndexV1)
-            and not privacy_completion
-        ):
+        if not privacy_completion:
+            self._check_no_cleanup_receipt(source)
+
+    @staticmethod
+    def _check_no_cleanup_receipt(source: StrictModel) -> None:
+        """Refuse the receipt of a cleanup by its type alone, before anything it names is read."""
+        from quotemem.core.artifacts import ReceiptResultIndexV1
+        from quotemem.core.privacy_persistence import RedactionReceiptV1
+
+        if isinstance(source, RedactionReceiptV1 | ReceiptResultIndexV1):
             raise QuoteMemError(
                 "invalid_write_mode", "A verified cleanup receipt requires final verification"
             )
@@ -9444,8 +9814,7 @@ class Writer:
     ) -> Iterator[tuple[str, StrictModel, tuple[str, ...]]]:
         """Materialize the one canonical direct/part/manifest encoding without writes.
 
-        ``sizing`` gives the parts sizing addresses (see ``_materialize_artifact_row``);
-        the manifest then names those, which keeps its byte count exact.
+        The manifest names every occurrence, even when parts share an address.
         """
         from quotemem.core.artifacts import SHARDABLE_KINDS
 
@@ -9485,7 +9854,7 @@ class Writer:
         security_level: str = "internal",
         created_at: int,
     ) -> ArtifactId:
-        """Validate complete logical content before emitting any bounded physical parts."""
+        """Store one complete body, a large one in parts with their manifest, in one transaction."""
         typed = parse_artifact_body(
             kind, body.model_dump(mode="json") if isinstance(body, StrictModel) else body
         )
@@ -9500,41 +9869,20 @@ class Writer:
         misplaced = placement_refusal(kind, ticket.scope_id, security_level, typed)
         if misplaced is not None:
             raise QuoteMemError("scope_denied", misplaced)
-        text: str | None = None
-        references: tuple[Reference, ...] | None = None
-
-        def logical_text() -> str:
-            nonlocal text
-            if text is None:
-                text = canonical_json(typed)
-            return text
-
-        def logical_references() -> tuple[Reference, ...]:
-            # Every fragment represents the same detached typed body. Its
-            # projection walk stays after the physical row's role checks and
-            # is shared only for this one put, never across stored reads.
-            nonlocal references
-            if references is None:
-                references = contextual_references(typed)
-            return references
-
-        # A strict body's JSON dump detached its nested values before parsing.
-        # Raw dictionaries can instead retain caller-owned model instances.
-        detached = type(body) is type(typed)
-        reference: ArtifactId | None = None
-        for physical_kind, physical, parts in self._logical_fragments(
-            ticket, kind, typed, security_level, created_at,
-            _references=logical_references if detached else None,
-            _serialize=logical_text if detached else None,
-        ):
-            reference = self._put_physical(
-                ticket, physical_kind, physical, security_level, created_at,
-                logical=typed if physical_kind in {"part", "manifest"} else None, parts=parts,
-                _references=logical_references if detached else None,
-                _serialize=logical_text if detached and physical is typed else None,
+        self._check_no_cleanup_receipt(typed)
+        # The encoding reads no more than its creator's row, so a large body is encoded
+        # while others write; the write scope proves what the store must hold.
+        references = contextual_references(typed)
+        rows = self._parsed_logical_artifact_rows(
+            ticket, kind, typed, body_type=type(body), created_at=created_at,
+            security_level=security_level, sizing=False, references=references,
+        )
+        with self.write_scope():
+            self.check_ticket(ticket)
+            self._check_artifact_source(
+                ticket, typed, privacy_completion=False, forget_receipt=False,
             )
-        assert reference is not None
-        return reference
+            return self._put_rows(typed, rows, references)
 
     def prepare_artifact(
         self, ticket: WriteTicket, kind: str, body: StrictModel, *, created_at: int,
@@ -9585,7 +9933,7 @@ class Writer:
         writes for its creator, the ticket's Run or one of its child Runs: an
         equal stored one is kept, and every proof reads the batch's own
         Artifacts and rows. A creator with a frozen Artifact row budget is
-        refused; ``_put_physical`` counts that budget row by row.
+        refused; ``_check_artifact_budget`` counts that budget for ``put_logical_artifact``.
 
         Args:
             ticket: The admitted owner of the transaction and of ``rows``.
@@ -9610,7 +9958,7 @@ class Writer:
             self.check_ticket(ticket)
             references: list[ArtifactId] = []
             bodies: list[tuple[StrictModel, ArtifactRowV1]] = []
-            created: dict[str, ArtifactRowV1] = {}
+            pending_rows: list[ArtifactRowV1] = []
             for artifact in artifacts:
                 body: StrictModel | None = None
                 if isinstance(artifact, PreparedArtifact):
@@ -9662,7 +10010,7 @@ class Writer:
                 for row in physical:
                     stored = self.get_row("artifact", row.object_id)
                     if stored is None:
-                        created[row.object_id] = row
+                        pending_rows.append(row)
                         continue
                     old = ArtifactRowV1.model_validate(stored)
                     if canonical_json(self._artifact_envelope(old)) != canonical_json(
@@ -9673,15 +10021,16 @@ class Writer:
                         )
                 bodies.append((typed, physical[-1]))
                 references.append(ArtifactId(physical[-1].object_id))
+            created = _artifact_batch(pending_rows)
             post: dict[tuple[str, str], StrictModel] = {
-                ("artifact", address): row for address, row in created.items()
+                ("artifact", row.object_id): row for row in created
             }
             parsed = self._parse_rows(rows, ticket, artifacts=post) if rows else []
             post.update(
                 ((item.kind, cast(str, item.row.model_dump()["object_id"])), item.row)
                 for item in parsed
             )
-            for row in created.values():
+            for row in created:
                 self._validate_refs("artifact", row, post)
             # The batch's own targets (a call manifest its result indexes share) are
             # parsed once per batch; stored targets go through the read memo.
@@ -9693,7 +10042,7 @@ class Writer:
                 # The Artifacts come first: the rows reference them.
                 artifact_plan = self._ws._writer.prepare_upsert_rows(
                     self._prepare_row_inputs([RowWrite("artifact", row)
-                                              for row in created.values()]),
+                                              for row in created]),
                     overwrite=False, catalog_mode="fresh",
                 )
                 if set(artifact_plan.entity_ops) != {"main"}:
@@ -9710,7 +10059,7 @@ class Writer:
             if len(plan.entity_ops["main"]) > MAX_TX_ROWS:
                 raise QuoteMemError("budget_exceeded",
                                     "The Artifact transaction exceeds its budget")
-            for row in created.values():
+            for row in created:
                 self._artifact_generations[row.created_by_run_id] = (
                     self._artifact_generations.get(row.created_by_run_id, 0) + 1
                 )
@@ -9724,12 +10073,28 @@ class Writer:
 
         Each page releases HB read ownership before logical validation. This is
         not a multi-page snapshot; mutable callers must prove their fixed keys.
+        A record that leaves the store meanwhile is left out (`read_listed`).
         A listing is reused from the scan memo while no Artifact
         joined the creator's outputs and no row it read changed; every body is
         still served by ``read_logical``.
         """
-        return [(reference, self.read_logical(reference, kind))
-                for reference in self.find_logical_candidate_refs(creator, kind)]
+        return [(reference, body) for reference in self.find_logical_candidate_refs(creator, kind)
+                if (body := self.read_listed(reference, kind)) is not None]
+
+    def read_listed(self, reference: str, kind: str) -> StrictModel | None:
+        """Read one record of a listing; None where it left the store since it was listed.
+
+        The end of an Add and the cleaner of a forget delete records at any time, and a later
+        listing does not name them. A record that stands without its parts raises as
+        ``read_logical`` does.
+        """
+        try:
+            return self.read_logical(reference, kind)
+        except QuoteMemError as error:
+            if error.code != "reference_missing" or (
+                    self.get_row("artifact", reference) is not None):
+                raise
+            return None
 
     def find_logical_candidate_refs(self, creator: str, kind: str) -> tuple[ArtifactId, ...]:
         """List the addresses ``find_logical_candidates`` would read, parsing none twice.
@@ -9780,9 +10145,8 @@ class Writer:
                     manifest = parse_artifact_body("manifest", json.loads(envelope.body))
                     if manifest.model_dump(mode="json")["logical_kind"] != kind:
                         continue
-                found.append(
-                    (ArtifactId(row["object_id"]), self.read_logical(row["object_id"], kind))
-                )
+                if (body := self.read_listed(row["object_id"], kind)) is not None:
+                    found.append((ArtifactId(row["object_id"]), body))
             if len(page) < 128:
                 return found
             after = page[-1]["object_id"]
@@ -9911,7 +10275,7 @@ class Writer:
         summary_context_digest: ContentBindingDigest | None = None,
         *,
         action_check: Callable[[WriteTicket], None] | None = None,
-        clock: Callable[[], int] = lambda: time.time_ns() // 1_000_000,
+        clock: Callable[[], int] = now_ms,
     ) -> StoredInferenceOutput:
         """Persist an exact output using the application's trusted action clock.
 
@@ -10010,10 +10374,6 @@ def _row_ref(item: RowWrite) -> str:
     return f"{item.kind}:{item.row.model_dump().get('object_id', '')}"
 
 
-def _updated[R: StrictModel](row: R, values: Mapping[str, object]) -> R:
-    return type(row).model_validate({**row.model_dump(), **values})
-
-
 def _filter_input(writer: Writer, scope_id: str, evidence: Sequence[EvidenceRowV1],
                   refs: Sequence[str], run_id: str,
                   received_at: int | None = None) -> CommitFilterInput:
@@ -10036,7 +10396,7 @@ def _filter_input(writer: Writer, scope_id: str, evidence: Sequence[EvidenceRowV
     return CommitFilterInput(
         scope_id, {ref: row.text for ref, row in zip(refs, evidence, strict=True)}, whole,
         add_mode=writer.add_mode, run_id=run_id,
-        store=WriterStore(writer, lambda: time.time_ns() // 1_000_000))
+        store=WriterStore(writer, now_ms))
 
 
 def _filtered[R: StrictModel](writer: Writer, row: R, ranges: Sequence[tuple[int, int]],
@@ -10054,124 +10414,42 @@ def _filtered[R: StrictModel](writer: Writer, row: R, ranges: Sequence[tuple[int
     return row if written is None else type(row).model_validate(written)
 
 
-def _part_text(row: Mapping[str, Any], byte_start: int, byte_end: int) -> str:
-    """The text of the message bytes ``[byte_start, byte_end)`` one part holds: the part's
-    text starts at its own ``byte_start`` in the message."""
-    base = int(row["byte_start"])
-    data = str(row["text"]).encode("utf-8")
-    return data[max(byte_start - base, 0):max(byte_end - base, 0)].decode(
-        "utf-8", errors="replace")
-
-
-def _fields_input(writer: Writer, scope_id: str, rows: Sequence[RowWrite]) -> CommitFieldsInput:
-    """What a field builder reads of ``rows``: their refs and each anchor slot's entity."""
-    anchors: list[AnchorSlot] = []
-    for item in rows:
-        if item.kind == "revision":
-            snapshot = item.row.model_dump()["snapshot"]
-            anchors.append(AnchorSlot(_row_ref(item), "entity_id", snapshot["entity_id"] or None))
-            anchors += [AnchorSlot(_row_ref(item), "about_entity_ids", entity_id)
-                        for entity_id in snapshot.get("about_entity_ids", ())]
-
-    def quote_text(span: SpanRef) -> str:
-        from quotemem.store.withheld_bytes import original_row
-
-        row = original_row(writer, writer.get_row("evidence", span.evidence_id))
-        if row is None:
-            return ""
-        return _part_text(row, span.byte_start, span.byte_end)
-
-    def user_names() -> tuple[str, ...]:
-        query = EntityNameRows(scope_kind="user", scope_id=scope_id, entity_id="user")
-        names: list[str] = []
-        after: str | None = None
-        while True:
-            page = writer.indexed_reader().page(query, after=after, limit=MAX_PAGE_SIZE)
-            names += [str(row["name"]) for row in page]
-            if len(page) < MAX_PAGE_SIZE:
-                return tuple(names)
-            after = str(page[-1]["object_id"])
-
-    candidates = {str(row["object_id"]): (str(row["owner_run_id"]), int(row["unit_no"]),
-                                          int(row["position"]))
-                  for row in (item.row.model_dump() for item in rows if item.kind == "candidate")}
-    positions = {_row_ref(item): candidates[source] for item in rows if item.kind == "revision"
-                 and (source := item.row.model_dump().get("source_candidate_id")) in candidates}
-    from quotemem.service.forget_sequence import WriterStore
-
-    return CommitFieldsInput(
-        scope_id, tuple(RowRef(item.kind, _row_ref(item).split(":", 1)[1], 0) for item in rows),
-        tuple(anchors), quote_text, user_names, component_candidates(), positions,
-        tuple((item.kind, item.row.model_dump(mode="json")) for item in rows),
-        WriterStore(writer, lambda: time.time_ns() // 1_000_000))
-
-
-def _hooked_rows(writer: Writer, scope_id: str, rows: Sequence[RowWrite],
-                 run_id: str | None, received_at: int | None = None) -> list[RowWrite]:
-    """``rows`` with what the commit hooks give: the Evidence bytes the filters withhold, under
-    ``run_id`` (`_filtered`), and the builders' field values. A withholding the row's model
-    refuses stops the write; a builder's refused values are dropped."""
-    out = list(rows)
-    # Apply input filters at reception only. A transaction later changing a
-    # stored row must supply its own bounds and cannot rescan unrelated text.
-    if HOOKS.commit_filters and received_at is not None:
-        index = [i for i, item in enumerate(out) if item.kind == "evidence"]
-        if index:
-            if run_id is None:
-                raise QuoteMemError("invalid_request",
-                                    "A commit of user text withholds only under its Add's run")
-            refs = [_row_ref(out[i]) for i in index]
-            evidence = [cast(EvidenceRowV1, out[i].row) for i in index]
-            request = _filter_input(writer, scope_id, evidence, refs, run_id, received_at)
-            found = commit_filtered(request)
-            if any(
-                row.role == MESSAGE_ROLE_TOOL and row.trust_tier == UNTRUSTED for row in evidence
-            ):
-                from quotemem.store.forgotten_needles import tool_repetitions
-
-                tools = [msg for msg in request.messages if msg.role == MESSAGE_ROLE_TOOL]
-                for key, hits in tool_repetitions(writer, scope_id, tools).items():
-                    found[key] = tuple(sorted(set(found.get(key, ())).union(hits)))
-            for i, ref in zip(index, refs, strict=True):
-                if ref in found:
-                    # An approved message interval may cross a part boundary.
-                    # Keep only the intersection with this named part.
-                    part = cast(EvidenceRowV1, out[i].row)
-                    inside = [(max(low, part.byte_start), min(high, part.byte_end))
-                              for low, high in found[ref]]
-                    allowed = tuple(sorted(valid_ranges(part.model_dump(), inside)))
-                    out[i] = RowWrite(out[i].kind,
-                                      _filtered(writer, part, allowed, run_id), allowed)
-    if HOOKS.commit_fields:
-        built = commit_fields(_fields_input(writer, scope_id, out))
-        for i, item in enumerate(out):
-            if item.kind == "evidence":
-                # A field builder has no authority to edit reception or its mask.
-                continue
-            values = built.get(_row_ref(item))
-            if not values:
-                continue
-            try:
-                out[i] = RowWrite(item.kind, _updated(item.row, values))
-            except ValidationError:
-                _log.warning("Commit fields of a %s row were refused and dropped", item.kind)
-    return out
-
-
 def _hooked_evidence(writer: Writer, scope_id: str, evidence: Sequence[EvidenceRowV1],
                      run_id: str | None,
                      masks: dict[str, tuple[tuple[int, int], ...]]) -> list[EvidenceRowV1]:
-    """An Add's ``evidence`` after the commit hooks (`_hooked_rows`). The rows are not
-    stamped yet (their ``ingested_at`` is the reception's placeholder), so the filters read
-    the time they are ordered as their receipt."""
-    rows = _hooked_rows(
-        writer, scope_id, [RowWrite("evidence", row) for row in evidence], run_id,
-        time.time_ns() // 1_000_000)
-    for item in rows:
-        if item.add_mask:
-            key = cast(EvidenceRowV1, item.row).object_id
-            masks[key] = (*masks.get(key, ()), *item.add_mask)
-    return [cast(EvidenceRowV1, item.row) for item in rows]
+    """An Add's ``evidence`` with the bytes the commit filters withhold, under ``run_id``
+    (`_filtered`), and those bytes in ``masks``. The rows are not stamped yet (their
+    ``ingested_at`` is the reception's placeholder), so the filters read the time they are
+    ordered as their receipt. A withholding the row's model refuses stops the write.
+
+    Input filters apply at reception only. A transaction later changing a stored row must
+    supply its own bounds and cannot rescan unrelated text."""
+    out = list(evidence)
+    if not out:
+        return out
+    if run_id is None:
+        raise QuoteMemError("invalid_request",
+                            "A commit of user text withholds only under its Add's run")
+    refs = [_row_ref(RowWrite("evidence", row)) for row in out]
+    request = _filter_input(writer, scope_id, out, refs, run_id, now_ms())
+    found = commit_filtered(request)
+    if any(row.role == MESSAGE_ROLE_TOOL and row.trust_tier == UNTRUSTED for row in out):
+        from quotemem.store.forgotten_needles import tool_repetitions
+
+        tools = [msg for msg in request.messages if msg.role == MESSAGE_ROLE_TOOL]
+        for key, hits in tool_repetitions(writer, scope_id, tools).items():
+            found[key] = tuple(sorted(set(found.get(key, ())).union(hits)))
+    for i, (part, ref) in enumerate(zip(evidence, refs, strict=True)):
+        if ref in found:
+            # An approved message interval may cross a part boundary.
+            # Keep only the intersection with this named part.
+            inside = [(max(low, part.byte_start), min(high, part.byte_end))
+                      for low, high in found[ref]]
+            allowed = tuple(sorted(valid_ranges(part.model_dump(), inside)))
+            out[i] = _filtered(writer, part, allowed, run_id)
+            if allowed:
+                masks[part.object_id] = (*masks.get(part.object_id, ()), *allowed)
+    return out
 
 
 _log = logging.getLogger(__name__)

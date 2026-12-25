@@ -10,8 +10,10 @@ reader refuses, is asked once more with the same input; a second refusal makes t
 unavailable. The votes are counted by `policy.settle` only, and a decision that does not
 agree lands on its safe side (`policy.SAFE_SIDE`).
 
-Every decision ends with a `DecisionRecordV1`. Votes already recorded for the same input
-are read back and never asked again (`call`'s ``votes``).
+Every decision ends with a `DecisionRecordV1`, which `call` can also hand over after each
+round (``keep``). Votes already recorded for the same input are read back and never asked
+again (`call`'s ``votes``). An operation that may stop and run again opens a book for both
+(`keeping`), and `call_kept` uses it.
 """
 
 from __future__ import annotations
@@ -20,16 +22,29 @@ import contextvars
 import hashlib
 import json
 import random
-import time
 import unicodedata
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Final
+from itertools import count, islice
+from typing import TYPE_CHECKING, Final
 
-from quotemem.decide.policy import SAFE_SIDE, DecisionKind, Reason, settle
+from quotemem.core.clock import now_ms as clock_now
+from quotemem.decide.policy import (
+    NO_RULES,
+    SAFE_SIDE,
+    DecisionKind,
+    Reason,
+    RuleName,
+    last_round,
+    settle,
+)
 from quotemem.decide.records import DecisionRecordV1, OutcomeV1, VoteV1
 from quotemem.store.metadata import StrictModel
+
+if TYPE_CHECKING:
+    from quotemem.decide.book import Book
 
 DEFAULT_TIMEOUT_MS: Final = 20_000
 """One call's timeout: a decision on the forget path is short."""
@@ -189,7 +204,7 @@ class Spec:
     """One decision: its prompt, its reply model and how a vote is shown and read.
 
     Attributes:
-        decision: Which decision (its rule and safe side are `policy`'s).
+        decision: Which decision (its safe side is `policy`'s).
         prompt_version: The pinned prompt's version.
         prompt: The system prompt.
         prompt_digest: SHA-256 hex of ``prompt``; `call` refuses a prompt that differs.
@@ -198,6 +213,12 @@ class Spec:
         render: Builds one vote's user message.
         read: Reads one reply into readings, ids and offsets only; None refuses it.
         unsure: Readings that mean the votes could not tell.
+        counts: Reading to the answer it votes for, for readings that say more than the
+            decision asks; any other reading votes for itself.
+        scale: The answers by how much they ask for, where a middle answer can decide.
+        rules: The vote rule (`policy.RULES`) of a key that has another than the decision's own.
+        open: Whether the readings given leave something open that the last round could settle,
+            for a decision whose keys do not each need a majority. Without it every key does.
         per_candidate: Decision keys are the candidates' ids; otherwise ``whole_keys``.
         whole_keys: The keys of a decision over its whole input (each settled on its own).
         handle_prefix: The letter of a vote's handles (``m`` gives m1, m2, ...).
@@ -214,6 +235,10 @@ class Spec:
     render: Render
     read: Read
     unsure: frozenset[str] = frozenset()
+    counts: Mapping[str, str] = field(default_factory=dict[str, str])
+    scale: tuple[str, ...] = ()
+    rules: Mapping[str, RuleName] = NO_RULES
+    open: Callable[[Sequence[Mapping[str, str]], Inputs], bool] | None = None
     per_candidate: bool = True
     whole_keys: tuple[str, ...] = (WHOLE,)
     handle_prefix: str = "m"
@@ -321,22 +346,59 @@ def resume(record: DecisionRecordV1 | None, spec: Spec, inputs: Inputs,
     return tuple(record.votes)
 
 
+_BOOK: Final = contextvars.ContextVar[tuple["Book", str] | None]("kept_votes", default=None)
+
+
+@contextmanager
+def keeping(book: Book, scope_id: str) -> Iterator[None]:
+    """Keep the votes of every `call_kept` inside in ``book`` under ``scope_id``, and read back
+    those an earlier run of the operation left there."""
+    token = _BOOK.set((book, scope_id))
+    try:
+        yield
+    finally:
+        _BOOK.reset(token)
+
+
+def call_kept(spec: Spec, inputs: Inputs, *, send: Send, bind: Bind, operation: str,
+              store_version: int) -> Decision:
+    """Run one decision (`call`) with the votes the operation under way keeps (`keeping`). A
+    reading the provider did not give is asked again; a given one never is.
+
+    A page asked twice on purpose has to differ in its ``Inputs``, or its first votes would
+    answer for the second ones too.
+    """
+    held = _BOOK.get()
+    if held is None:
+        return call(spec, inputs, send=send, bind=bind, operation=operation,
+                    store_version=store_version)
+    book, scope_id = held
+    recorded = resume(book.decision(scope_id, input_digest(spec, inputs, bind)),
+                      spec, inputs, bind)
+    return call(spec, inputs, [vote for vote in recorded if vote.readings is not None],
+                send=send, bind=bind, operation=operation, store_version=store_version,
+                keep=lambda record: book.keep_decision(scope_id, record))
+
+
 def call(spec: Spec, inputs: Inputs, votes: Sequence[VoteV1] = (), *, send: Send,
          bind: Bind, operation: str, store_version: int,
-         now_ms: Callable[[], int] | None = None) -> Decision:
+         now_ms: Callable[[], int] | None = None,
+         keep: Callable[[DecisionRecordV1], None] | None = None) -> Decision:
     """Run one decision to its outcomes.
 
     Args:
         spec: The decision.
         inputs: What it shows.
-        votes: Votes already recorded for this decision and input (a resumed operation):
-            they are read back and never asked again; only votes its rule still needs are
-            asked.
+        votes: Votes already recorded for this decision and input (a resumed operation), in
+            the order they were asked: they are read back and never asked again; only votes
+            its rule still needs are asked, under the lowest numbers none of them has.
         send: The transport of one call.
         bind: The keyed content binder for the digests.
         operation: The operation (plan reference) the record belongs to.
         store_version: The commit sequence the offer was built at.
         now_ms: The clock of ``created_ms``; the wall clock by default.
+        keep: Takes the record as it stands after every round asked now, so that a stop
+            before the end loses no vote.
 
     Returns:
         Decision: The outcome of every key, the record and the calls made now.
@@ -353,21 +415,42 @@ def call(spec: Spec, inputs: Inputs, votes: Sequence[VoteV1] = (), *, send: Send
     keys = spec.keys(inputs)
     digest = input_digest(spec, inputs, bind)
     asked: list[VoteV1] = []
-    for number, recorded in enumerate(votes, start=1):
-        if recorded.vote != number or (recorded.readings is not None
-                                       and set(recorded.readings) != set(keys)):
+    for recorded in votes:
+        if any(recorded.vote == vote.vote for vote in asked) or (
+                recorded.readings is not None and set(recorded.readings) != set(keys)):
             raise ValueError("A recorded vote does not fit its decision")
         asked.append(recorded)
     calls, refusals = 0, list[bool]()
+    clock = now_ms or clock_now
     while True:
-        settled = {key: settle(spec.decision, [
-            None if vote.readings is None else vote.readings[key] for vote in asked],
-            spec.unsure) for key in keys}
+        settled = {key: settle(spec.rules.get(key, spec.decision), [
+            None if vote.readings is None else spec.counts.get(
+                vote.readings[key], vote.readings[key]) for vote in asked],
+            spec.unsure, spec.scale) for key in keys}
+        outcomes = {key: Outcome(found.value, found.reason,
+                                 None if found.reason == "agreed" else SAFE_SIDE[spec.decision])
+                    for key, found in settled.items()}
+        record = DecisionRecordV1(
+            decision_id=bind("decide-decision", [operation, spec.decision, digest]),
+            decision=spec.decision, operation=operation, prompt_version=spec.prompt_version,
+            prompt_digest=spec.prompt_digest, schema_id=spec.schema_id,
+            store_version=store_version, input_digest=digest, offered=ids, votes=asked,
+            outcomes=[OutcomeV1(key=key, value=outcome.value,
+                                reason=outcome.reason,
+                                safe_side=outcome.safe_side)
+                      for key, outcome in outcomes.items()],
+            created_ms=clock())
+        if calls and keep is not None:
+            keep(record)
         more = max((found.more for found in settled.values()), default=0)
+        if spec.open is not None and (
+                last := last_round(spec.decision, [vote.readings for vote in asked])):
+            more = last if spec.open(
+                [vote.readings for vote in asked if vote.readings is not None], inputs) else 0
         if more == 0:
-            break
-        ballots = [ballot(spec, inputs, digest, len(asked) + number)
-                   for number in range(1, more + 1)]
+            return Decision(outcomes, record, calls, refused=bool(refusals) and all(refusals))
+        free = (number for number in count(1) if all(vote.vote != number for vote in asked))
+        ballots = [ballot(spec, inputs, digest, number) for number in islice(free, more)]
         if more == 1:
             answers = [_ask(spec, inputs, ballots[0], send, bind, keys)]
         else:
@@ -381,18 +464,3 @@ def call(spec: Spec, inputs: Inputs, votes: Sequence[VoteV1] = (), *, send: Send
             asked.append(vote)
             calls += made
             refusals.append(refused)
-    outcomes = {key: Outcome(found.value, found.reason,
-                             None if found.reason == "agreed" else SAFE_SIDE[spec.decision])
-                for key, found in settled.items()}
-    clock = now_ms or (lambda: int(time.time() * 1000))
-    record = DecisionRecordV1(
-        decision_id=bind("decide-decision", [operation, spec.decision, digest]),
-        decision=spec.decision, operation=operation, prompt_version=spec.prompt_version,
-        prompt_digest=spec.prompt_digest, schema_id=spec.schema_id,
-        store_version=store_version, input_digest=digest, offered=ids, votes=asked,
-        outcomes=[OutcomeV1(key=key, value=outcome.value,
-                            reason=outcome.reason,
-                            safe_side=outcome.safe_side)
-                  for key, outcome in outcomes.items()],
-        created_ms=clock())
-    return Decision(outcomes, record, calls, refused=bool(refusals) and all(refusals))

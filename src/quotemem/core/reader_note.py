@@ -121,7 +121,11 @@ def compact_result(content: str) -> str:
     body = _WRAPPER.sub("", content)
     lines = [_HEADER_NOISE.sub("", line.strip()) for line in unescape(body).split("\n")]
     text = " ".join(" | ".join(line for line in lines if line).split())
-    return text if len(text) <= READER_HIT_CHARS else text[:READER_HIT_CHARS - 1] + "…"
+    if len(text) <= READER_HIT_CHARS:
+        return text
+    from quotemem.agent.cut_values import clip
+
+    return clip(text, end=READER_HIT_CHARS - 1) + "…"
 
 
 def reader_message(query: str, contents: Sequence[str]) -> str:

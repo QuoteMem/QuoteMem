@@ -4,9 +4,9 @@
 import { formatRecall } from './format.mjs';
 import { isCommand, isMemoryRelated } from './gate.mjs';
 import { codeOf, errKind, postJson, retryAfterMs, sleep } from './http.mjs';
-import { userPort } from './proc.mjs';
-import { REDACT_MARGIN } from './redact.mjs';
-import { redactFor } from './secrets.mjs';
+import { onThisComputer } from './listener.mjs';
+import { REDACT_MARGIN, headOf } from './redact.mjs';
+import { redactHead } from './secrets.mjs';
 import { AUTH_PAUSE_MS } from './send.mjs';
 
 const BREAKER_MIN_MS = 30_000;
@@ -22,12 +22,14 @@ const MAX_MEMO_IDS = 2000;
  */
 export function recallQuery(settings, text, { statements = settings.recallGate === 'broad' } = {}) {
   if (settings.recall === 'off') return null;
-  const raw = String(text ?? '').trim().slice(0, settings.queryMaxChars + REDACT_MARGIN);
-  if (raw.length < settings.recallMinChars || isCommand(raw)) return null;
-  if (settings.recall === 'gated' && !isMemoryRelated(raw, { statements })) return null;
-  const redacted = redactFor(settings, raw);
+  const raw = String(text ?? '').trim();
+  const head = raw.slice(0, settings.queryMaxChars + REDACT_MARGIN);
+  if (head.length < settings.recallMinChars || isCommand(head)) return null;
+  if (settings.recall === 'gated' && !isMemoryRelated(head, { statements })) return null;
+  if (onThisComputer(settings.url)) return headOf(raw, settings.queryMaxChars) || null;
+  const redacted = redactHead(settings, raw, settings.queryMaxChars);
   if (redacted.secretOnly) return null;
-  return redacted.text.slice(0, settings.queryMaxChars);
+  return redacted.text || null;
 }
 
 // Recall asks the service once for its largest list and inserts the first
@@ -50,6 +52,8 @@ export function searchBody(settings, query) {
  * minutes); a refused token pauses recall for 10 minutes. One slow search
  * does not turn recall off: the next memory question searches again. So a
  * down service adds no delay and a busy one costs at most two deadlines.
+ * A pause after a lost connection ends when another call reaches the
+ * service (`heard`).
  * JSON-safe (`toJSON`/`from`), so a hook process can keep it in a file.
  */
 export class RecallBreaker {
@@ -57,6 +61,8 @@ export class RecallBreaker {
     this.blockedUntil = Number(state.blockedUntil) || 0;
     this.failures = Number(state.failures) || 0;
     this.timeouts = Number(state.timeouts) || 0;
+    // When the connection failed that opened this pause; 0 for a pause of another cause.
+    this.lostAt = Number(state.lostAt) || 0;
   }
 
   static from(state) {
@@ -75,20 +81,35 @@ export class RecallBreaker {
     }
     this.timeouts = 0;
     this.failures += 1;
+    this.lostAt = kind === 'timeout' ? 0 : Date.now();
     this.blockedUntil = Date.now() + Math.min(BREAKER_MAX_MS, BREAKER_MIN_MS * 2 ** (this.failures - 1));
   }
 
   authPause() {
+    this.lostAt = 0;
     this.blockedUntil = Date.now() + AUTH_PAUSE_MS;
+  }
+
+  /** The service answered a call of this plugin at `at`: a connection lost before that is back. */
+  heard(at) {
+    if (this.lostAt > 0 && at > this.lostAt) {
+      this.lostAt = 0;
+      this.blockedUntil = 0;
+    }
+    return this;
   }
 
   ok() {
     this.failures = 0;
     this.timeouts = 0;
+    this.lostAt = 0;
   }
 
   toJSON() {
-    return { blockedUntil: this.blockedUntil, failures: this.failures, timeouts: this.timeouts };
+    return {
+      blockedUntil: this.blockedUntil, failures: this.failures, timeouts: this.timeouts,
+      ...(this.lostAt > 0 ? { lostAt: this.lostAt } : {}),
+    };
   }
 }
 
@@ -168,7 +189,8 @@ function rebuildWait(response, leftMs) {
  *   `skipIds` (recently injected), `breaker` (a RecallBreaker), `log`,
  *   `report` (an object; `report.unavailable` is set true when the service
  *   could not answer: skipped by the breaker, unreachable, too slow, or an
- *   error answer), `recent` (recent.mjs readRecent's function: given the
+ *   error answer; `report.nothing` when its answer holds no hit and `recent`
+ *   gives no message), `recent` (recent.mjs readRecent's function: given the
  *   answer's x-quotemem-forgets header, the user's messages memory has not
  *   stored yet, which go first in the block: recallBlock).
  * @returns {Promise<{text: string, ids: string[], recentKeys: string[]} | null>} null when
@@ -201,6 +223,7 @@ export async function searchRecall(settings, query, {
     if (signal?.aborted) return null;
     report.unavailable = true;
     if (error?.autostart) report.autostart = error.autostart;
+    if (error?.reason) report.reason = error.reason;
     // A deadline spent waiting for a rebuilt index: the service answered.
     const why = deadline.aborted ? (rebuilding ? 'index_rebuilding' : 'timeout') : errKind(error);
     // A local service that is being started on demand is not a failure: a
@@ -211,7 +234,7 @@ export async function searchRecall(settings, query, {
     // (`no-answer`) is: a busy or paused service, as for any request.
     const answered = error?.code === 'ELISTENER' && error.kind !== 'no-answer';
     if (why !== 'index_rebuilding' && !answered && error?.autostart !== 'started' && error?.autostart !== 'starting') breaker.fail(why === 'timeout' || error?.kind === 'no-answer' ? 'timeout' : 'error');
-    log?.warnOnce(`recall:${why}`, `recall skipped: ${why}`);
+    log?.warnOnce('recall', { code: why });
     return null;
   }
   if (response.status < 200 || response.status >= 300) report.unavailable = true;
@@ -219,21 +242,25 @@ export async function searchRecall(settings, query, {
     breaker.authPause();
     // A local service that refuses this user's token may be another OS
     // user's (two people signed in at once share the default port).
-    log?.warnOnce('recall-auth', settings.localService
-      ? `recall skipped: the memory service at ${settings.url} refused this user's token (${response.status}); it may be another user's QuoteMem on this computer (two people signed in at once). Give this user a port of its own: QUOTEMEM_URL=http://127.0.0.1:${userPort()} in ~/.quotemem/env and in the environment Claude Code, Codex and DSH start in (see \`quotemem doctor\`)`
-      : `recall skipped: the service refused the token (${response.status})`);
+    log?.warnOnce('recall-auth', { status: response.status, req: response.request });
+
+
     return null;
   }
   if (response.status < 200 || response.status >= 300) {
     const code = codeOf(response);
-    log?.warnOnce(`recall:${code}`, `recall skipped: ${response.status} ${code}`);
+    log?.warnOnce('recall', { code, status: response.status, req: response.request });
     return null;
   }
   breaker.ok();
   report.reached = true;
   // The user's recent messages only when the answer says the user has no forget on record.
   const said = typeof recent === 'function' ? recent(response.forgets) : [];
-  const block = recallBlock(settings, response.data?.data, skipIds, said);
-  log?.debug(`recall ${block ? block.ids.length : 0} hit(s) in ${Date.now() - started} ms`);
+  const hits = response.data?.data;
+  const block = recallBlock(settings, hits, skipIds, said);
+  report.nothing = said.length === 0 && !(Array.isArray(hits) && hits.length > 0);
+  log?.debug('recall', {
+    count: block?.ids.length ?? 0, ms: Date.now() - started, req: response.request,
+  });
   return block;
 }

@@ -4,8 +4,7 @@ projection.
 Every answer the service sends passes `project_body` once, at its final delivery, after
 every enrichment (``AgentGateway.__call__``); a stopped store's listing and an export pass
 `project_document` or the same masks. Nothing else masks an answer. The rule reads one
-`PrivacySnapshot`, taken at delivery from one snapshot of the privacy-data setting
-(``secrets.SecretsSetting``):
+`PrivacySnapshot`, taken at delivery from the privacy rules then (``privacy.Rules.leaving``):
 
 - ``withheld``: every value whose forget is planned, marked or incomplete, and every long
   value a forget marked in the last days (``value_sweeps.ValueSweeps.hidden_values``);
@@ -13,6 +12,10 @@ every enrichment (``AgentGateway.__call__``); a stopped store's listing and an e
   detector recognizes;
 - ``pii``: with the setting off, every email address and phone number
   (``agent.pii.mask_pii``), whatever the folder kept.
+
+``withheld`` and the registered values are those of the user the answer is about (`Owner`):
+one user's password is another user's ordinary word. A row that names its own user is read
+under that user's (`Egress.rows`), and text about no user under every user's.
 
 How a route may show them is its `Disclosure` in `EGRESS`:
 
@@ -25,19 +28,22 @@ How a route may show them is its `Disclosure` in `EGRESS`:
   with the setting off.
 - `Disclosure.MEDIA`: project metadata as above. Only the declared image or thumbnail
   passes unchanged, after the vault checks the current forget state in this request.
-- `Disclosure.STATIC` (the console's files): application text, not read.
+- `Disclosure.STATIC` (the console's files, a changed setting, the list of faults): the
+  application's own words, not read. A kept value that is one of those words is hidden
+  everywhere else.
+- `Disclosure.SETTINGS` (the report of the settings): its texts as metadata above, its other
+  words as static ones (``core.settings.masked``).
 - `Disclosure.BINARY` (a place model's binary glTF, ``agent.place_models``): a body that
   is not a JSON object is a file, sent as written and never read as text: a matcher could
   rewrite bytes of a model, which are no user text. Its route checks the user's current
   forget state before it answers. A refusal (a JSON object) is projected as metadata.
-- `Disclosure.PROVIDER` (a read result the service forwards to a model provider, by its
-  ``provider:`` entry, `ASSIST_PROVIDER`): ``withheld``, ``stored`` and ``pii`` hidden
-  whatever the setting, since a read the provider's model can transform (SQL) could carry
-  a value past the request's own placeholders (``agent.routing``), which apply on top.
+
+A read the console's assistant forwards to its model provider is hidden as its own route
+hides it, and every value still in it is written as a placeholder (`provider_read`).
 
 A route's sub-tree can carry its own disclosure (an Add's in-chat forget report is
 ``REPORT``). A route can also derive words from its stored text that it sends on their own
-(`Egress.derived`): a listing's keywords, values, subjects' names and time words, a graph's
+(`Egress.derived`): a listing's keywords, subjects' names and time words, a graph's
 entity names, and either (and System data's names) in a read the assistant forwards. Those
 are sent when a statement shows them in any case, but a value is hidden by its own
 characters, so after the projection (``pii`` included) each such word that shows, in any
@@ -51,7 +57,8 @@ keeps its place (`rows_words`): it holds the value, is a piece of it, or shares 
 
 Identifier fields and object keys pass the same rule without the detector or
 ``pii``, so a digest or an id is never rewritten but a kept value copied into one is
-hidden; a route's `Egress.shown_ids` (ids it answers only to be shown) pass ``pii`` too. A
+hidden; a route's `Egress.shown_ids` (ids it answers only to be shown) pass ``pii`` too,
+read as names, where a sign joins a number to a word (``agent.pii.mask_name``). A
 marker already written is never read again as a value, so projecting twice changes
 nothing. With the setting keep, a folder that never kept privacy data has nothing to hide.
 
@@ -73,17 +80,19 @@ is hidden as before.
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping, MutableMapping
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from functools import cache
-from typing import Final, cast
+from typing import Any, Final, Protocol, cast
 
 from quotemem.agent.cut_values import SHOWN_RUN
-from quotemem.agent.pii import mask_pii
+from quotemem.agent.pii import mask_name, mask_pii
 from quotemem.agent.secret_reads import describe, identifier
-from quotemem.agent.secrets import REDACTION, SecretMatcher, span_values
+from quotemem.agent.secrets import REDACTION, SecretMatcher, merge, span_values
+from quotemem.core.settings import masked
 from quotemem.core.statement import folded
+from quotemem.core.tool_names import plain_name
 
 type Matchers = Callable[[str | None], SecretMatcher | None]
 type Mask = Callable[[str], str]
@@ -102,8 +111,26 @@ class Disclosure(StrEnum):
     REPORT = "report"
     METADATA = "metadata"
     STATIC = "static"
+    SETTINGS = "settings"
     BINARY = "binary"
-    PROVIDER = "provider"
+
+
+@dataclass
+class Owner:
+    """The user one answer is about, set by its route once it has read the request; None,
+    until then and for an answer about no user, stands for every user."""
+
+    user_id: str | None = None
+
+
+OWNER_SCOPE: Final = "quotemem.answer_owner"
+"""The ASGI scope key of an answer's `Owner`. A request the console makes for its own answer
+copies its scope, so the route that reads the memory names the owner of both."""
+
+
+def owner(scope: MutableMapping[str, Any]) -> Owner:
+    """The `Owner` of the answer to ``scope``'s request."""
+    return cast(Owner, scope.setdefault(OWNER_SCOPE, Owner()))
 
 
 EACH: Final = "[]"
@@ -182,12 +209,15 @@ class Egress:
     """One owned route: its disclosure, the sub-trees with their own, whether it streams
     server-sent events (each event projected on its own), the fields that carry an
     image as a data URI (`media`), passed unread: an image is no text, and its route
-    checks the user's current forget state (``agent.photos``), and the identifier fields it
-    answers only to be shown (`shown_ids`: the activity log's user ids), which also hide
-    every email address and phone number with the setting off. ``derived`` drops the words
+    checks the user's current forget state (``agent.photos``), and the fields that hold an id
+    only to show it (`shown_ids`: the activity log's user ids, a user's label), which also hide
+    every email address and phone number of a name with the setting off
+    (``agent.pii.mask_name``). ``derived`` drops the words
     the route derives from its stored text that hold a hidden value (a route without
     parts). ``issued`` are the places of the values the service itself issued (`Issued`),
-    sent as written: keys only on a `Disclosure.METADATA` route."""
+    sent as written: keys only on a `Disclosure.METADATA` route. ``rows`` names the field
+    of a list about several users: each of its objects is projected under the values of the
+    user its ``user_id`` names."""
 
     disclosure: Disclosure
     parts: Mapping[str, Disclosure] = field(default_factory=dict[str, Disclosure])
@@ -196,12 +226,15 @@ class Egress:
     shown_ids: frozenset[str] = frozenset()
     derived: Derived | None = None
     issued: tuple[Issued, ...] = ()
+    rows: str = ""
 
     def __post_init__(self) -> None:
+        if self.rows and (self.issued or self.parts or self.derived is not None):
+            raise ValueError("a list about several users has no other places of its own")
         if not self.issued:
             return
         if self.disclosure is Disclosure.STATIC:
-            raise ValueError("the console's files hold no values the service issued")
+            raise ValueError("the console's files and the settings hold no issued values")
         if self.disclosure is not Disclosure.METADATA and any(
                 one.path[-1] == KEYS for one in self.issued):
             raise ValueError("only a metadata answer has keys the service issued")
@@ -248,9 +281,9 @@ def _named(value: object, shows: Shows) -> object:
 
 
 def listed_words(document: object, shows: Shows) -> object:
-    """A listing (``api.memory_list.MemoryListV1``) without the keywords, values, subjects'
-    names and time words `Shows` finds a hidden value in (a time keeps its kind without its
-    words); any other answer as it is."""
+    """A listing (``api.memory_list.MemoryListV1``) without the keywords, subjects' names
+    and time words `Shows` finds a hidden value in (a time keeps its kind without its words);
+    any other answer as it is."""
     listing = _fields(document)
     memories = None if listing is None else _items(listing.get("memories"))
     if listing is None or memories is None:
@@ -262,11 +295,9 @@ def listed_words(document: object, shows: Shows) -> object:
             shown.append(memory)
             continue
         own = dict(fields)
-        keywords, values, subjects = own.get("keywords"), own.get("values"), own.get("subjects")
+        keywords, subjects = own.get("keywords"), own.get("subjects")
         if keywords is not None:
             own["keywords"] = _kept(keywords, shows)
-        if values is not None:
-            own["values"] = _kept(values, shows, "text")
         if subjects is not None:
             own["subjects"] = _named(subjects, shows)
         stated = _fields(own.get("time"))
@@ -310,7 +341,7 @@ def _marked(row: Mapping[str, object], key: str, shows: Shows) -> Mapping[str, o
 
 
 def read_words(document: object, shows: Shows) -> object:
-    """A read the assistant forwards to its provider (`ASSIST_PROVIDER`): a listing's or a
+    """A read the assistant forwards to its provider (`provider_read`): a listing's or a
     graph's derived words dropped as their own routes drop them (`listed_words`,
     `graph_words`), System data's names and speakers marked (`rows_words`: the provider hides
     what the owner's own read may show); any other read as it is."""
@@ -362,6 +393,10 @@ _FORGOTTEN: Final = (
     Issued("forgotten_value_windows.windows[].digest"),
     Issued("secrets.also_forgotten[].memory_id"))
 """The digests of forgotten values and the memories a value's forget also took."""
+_ACCOUNT: Final = _under("account", (
+    Issued("gone[]"), Issued("reworded[]"), Issued("left[].row_ref"), Issued("left[].part_id"),
+    Issued("kept[].row_ref"), Issued("kept[].part_id")))
+"""The memories and places a forget's account names (``core.forget.ForgetAccountV1``)."""
 _CHOOSE: Final = (Issued("choose_ref"), Issued("choices[].memory_id"))
 """A forget that asks which memory: its one-use handle and the memories it offers."""
 _FORGET_DONE: Final = (
@@ -369,11 +404,12 @@ _FORGET_DONE: Final = (
     Issued("controller_run_id"), Issued("affected[].memory_id"),
     *_under("outcomes[]", _OUTCOME), *_under("receipt", _RECEIPT),
     Issued("receipt_ref"), Issued("remains[].row_ref"), Issued("request_digest"),
-    Issued("request_key"), Issued("memory_ids[]"), *_FORGOTTEN)
+    Issued("request_key"), Issued("memory_ids[]"), *_ACCOUNT, *_FORGOTTEN)
 """What a forget did (``/memory/forget/confirm``)."""
 _CONFIRMATION: Final = _under("confirmation", (
     Issued("bundled[]"), Issued("candidates[].memory_id"),
     Issued("candidates[].revision_id"), Issued("conversation"),
+    Issued("delete_sources[].memory_id"), Issued("delete_sources[].expected_revision_id"),
     Issued("expected_content_hash"), Issued("expected_revision_id"), Issued("intent_key"),
     Issued("memory_id"), Issued("memory_ids[].expected_revision_id"),
     Issued("memory_ids[].memory_id"), Issued("reword[]"), Issued("plan_binding"),
@@ -390,8 +426,9 @@ _PREPARED: Final = (
     Issued("decision.prompt_digest"), Issued("memory_ids[]"),
     Issued("photo_fates[].item_id"), *_under("receipt", (
         Issued("affected[].memory_id"), *_under("outcomes[]", _OUTCOME),
-        Issued("request_digest"), Issued("request_key"), Issued("still_mentions[].memory_id"))),
-    Issued("request_key"), Issued("selected[].memory_id"),
+        Issued("request_digest"), Issued("request_key"), Issued("still_mentions[].memory_id"),
+        *_ACCOUNT)),
+    *_ACCOUNT, Issued("request_key"), Issued("selected[].memory_id"),
     Issued("selected[].revision_id"), Issued("spans[].evidence_id"), *_CHOOSE,
     Issued("secrets.also_forgotten[].memory_id"))
 """A forget prepare (``/memory/forget/prepare``)."""
@@ -403,8 +440,8 @@ _ADDED: Final = (
         Issued("still_mentions[].memory_id"),
         *_under("receipt.statement", (
             Issued("affected[].memory_id"), *_under("outcomes[]", _OUTCOME),
-            Issued("remains[].row_ref"), Issued("request_digest"))),
-        Issued("remains[].row_ref"), Issued("request_key"), *_CHOOSE)),
+            Issued("remains[].row_ref"), Issued("request_digest"), *_ACCOUNT)),
+        Issued("remains[].row_ref"), Issued("request_key"), *_ACCOUNT, *_CHOOSE)),
     *_FORGOTTEN)
 """An Add's report (``/memory/add``)."""
 _MEMORY_IDS: Final = (Issued("memory_id"), Issued("superseded_by"), Issued("supersedes[]"))
@@ -437,7 +474,7 @@ _MESSAGES: Final = (
 _ROW_IDS: Final = (Issued("forget_mark"), *_under("rows[]", (
     Issued("memory_id"), Issued("subject_id"), Issued("from_id"), Issued("to_id"))))
 _IMPORTS: Final = (
-    Issued("job_id"), Issued("preview_id"), Issued("preview.preview_id"),
+    Issued("job_id"), Issued("preview_id"), Issued("preview.preview_id"), Issued("upload_id"),
     Issued("sources[].jobs[].job_id"),
     Issued("sources[].jobs[].preview.preview_id"))
 """The past-history import's jobs and previews (``agent.import_routes``)."""
@@ -446,6 +483,11 @@ _SUBJECT_ID: Final = (Issued("subject_id"),)
 
 _STORED: Final = Egress(Disclosure.STORED)
 _METADATA: Final = Egress(Disclosure.METADATA)
+_SETTINGS: Final = Egress(Disclosure.STATIC)
+"""A changed setting (``core.settings.Changed.answer``) or the refusal of a change: words of
+the settings' table, times and numbers, and nothing a user wrote."""
+_STATUS: Final = Egress(Disclosure.METADATA, {"settings": Disclosure.SETTINGS})
+"""The status, with the report of the settings (``core.settings.Snapshot.report``)."""
 _PREPARE: Final = Egress(Disclosure.PREPARE, {"secrets": Disclosure.REPORT}, issued=_PREPARED)
 _FORGET_REPORT: Final = Egress(Disclosure.REPORT, issued=_FORGET_DONE)
 _ADD: Final = Egress(Disclosure.STORED, {"agent": Disclosure.REPORT,
@@ -460,7 +502,7 @@ _ADD_RESULTS: Final = Egress(Disclosure.STORED, issued=(
         Issued("items[].memory_ids[]"), Issued("items[].owner_run_id")))))
 _FORGET_READ: Final = Egress(Disclosure.STORED, issued=(
     Issued("requests[].request_key"), Issued("requests[].choose_ref"),
-    *_CHOOSE))
+    Issued("still_mentions[].memory_id"), *_ACCOUNT, *_CHOOSE))
 _SEARCH: Final = Egress(Disclosure.STORED, issued=(Issued("data[].id"),))
 _HISTORY_READ: Final = Egress(Disclosure.STORED, issued=_HISTORY)
 _PROVENANCE_READ: Final = Egress(Disclosure.STORED, issued=_PROVENANCE)
@@ -473,10 +515,18 @@ _NEIGHBOURHOOD: Final = Egress(Disclosure.STORED, issued=(
 _SYSTEM_ROWS: Final = Egress(Disclosure.STORED, issued=_ROW_IDS)
 _MARKED: Final = Egress(Disclosure.STORED, issued=(Issued("forget_mark"),))
 _MARK_ANSWER: Final = Egress(Disclosure.METADATA, issued=(Issued("mark"),))
+_USERS: Final = frozenset({"users"})
+"""The field of a tool or a receipt that lists the ids of its users (`Egress.shown_ids`)."""
 _DELETE_USER: Final = Egress(Disclosure.METADATA, issued=(Issued("scope_id"),))
 _IMPORT: Final = Egress(Disclosure.METADATA, issued=_IMPORTS)
-_CLOUD: Final = Egress(Disclosure.METADATA, issued=(Issued("receipts[].id"),))
-"""The cloud copy's answers that hold its status: each receipt's id."""
+_CLOUD: Final = Egress(Disclosure.METADATA, issued=(Issued("receipts[].id"),),
+                      shown_ids=_USERS)
+"""The cloud copy's answers that hold its status: each receipt's id, and the users it names."""
+_REMOVAL: Final = Egress(Disclosure.METADATA, issued=(
+    Issued("look.id"), Issued("memories[].memory_id")),
+    shown_ids=frozenset({"user", "named", "not_done_for"}))
+"""The removal of kept privacy data (``agent.removal_routes``): counts, users, and memories in
+the words they will have."""
 _PHOTO_CHANGE: Final = Egress(Disclosure.METADATA, issued=_PHOTO_ID)
 _SUBJECT_CHANGE: Final = Egress(Disclosure.METADATA, issued=_SUBJECT_ID)
 _FIGURES: Final = Egress(Disclosure.METADATA, issued=(Issued("figures{}"),))
@@ -489,14 +539,14 @@ _PAIRING: Final = Egress(Disclosure.METADATA, issued=(
 """``/console/api/phone``: the pairing link, its barcode, the certificate's fingerprint
 and each paired phone's id (``console.phone.Phone.manage``)."""
 _CLOUD_DRAW: Final = Egress(Disclosure.METADATA, issued=(
-    Issued("setup_id"), Issued("words[]"), Issued("receipts[].id")))
+    Issued("setup_id"), Issued("words[]"), Issued("receipts[].id")), shown_ids=_USERS)
 """A setup's or a new recovery key's id and recovery words (``cloud.service``)."""
 _CLOUD_APPROVAL: Final = Egress(Disclosure.METADATA, issued=(
-    Issued("approval_id"), Issued("reference"), Issued("receipts[].id")))
+    Issued("approval_id"), Issued("reference"), Issued("receipts[].id")), shown_ids=_USERS)
 """An approval's handle and reference (``cloud.approval``)."""
 _CLOUD_SIGN_IN: Final = Egress(Disclosure.METADATA, issued=(
     Issued("requests[].session"), Issued("requests[].public"),
-    Issued("requests[].code"), Issued("receipts[].id")))
+    Issued("requests[].code"), Issued("receipts[].id")), shown_ids=_USERS)
 """The sign-ins browsers ask the cloud server for: each one's session, public key and the
 code to compare (``cloud.view.pending``)."""
 
@@ -554,11 +604,6 @@ itself as a file (`Disclosure.BINARY`)."""
 PLACE_MODEL_API: Final = "/agent/place-models/"
 
 CONSOLE_API: Final = "/console/api/"
-ASSIST_PROVIDER: Final = "provider:/console/api/assist"
-"""The console assistant's provider request: every read its tools and its screen context
-make passes `project_document` under this entry before the model sees it
-(``agent.console.app``); the panel's memory cards are built from the same results, so they
-show no privacy data either."""
 
 EGRESS: Final[Mapping[str, Egress]] = {
     # The product routes (``agent.gateway``).
@@ -584,7 +629,7 @@ EGRESS: Final[Mapping[str, Egress]] = {
     "/health": _METADATA,
     "/agent/ready": _METADATA,
     "/agent/listener": Egress(Disclosure.METADATA, issued=(Issued("proof"),)),
-    "/agent/status": _METADATA,
+    "/agent/status": _STATUS,
     "/agent/history": _METADATA,
     "/agent/admin/delete-user": _DELETE_USER,
     "/agent/admin/repair": _METADATA,
@@ -594,8 +639,9 @@ EGRESS: Final[Mapping[str, Egress]] = {
     "/agent/cloud/approval": _CLOUD_APPROVAL,
     "/agent/cloud/web/pending": _CLOUD_SIGN_IN,
     "/agent/import/": _IMPORT,
+    "/agent/remove-kept/": _REMOVAL,
     "/agent/console/code": _CONSOLE_CODE,
-    "/agent/privacy": _METADATA,
+    "/agent/settings": _SETTINGS,
     PLACE_MODEL_API: _METADATA,
     **{PLACE_MODEL_API + route: answer for route, answer in _PLACE_MODELS.items()},
     "/console": Egress(Disclosure.STATIC),
@@ -604,22 +650,27 @@ EGRESS: Final[Mapping[str, Egress]] = {
     "/console/api/session": _SIGN_IN,
     "/console/api/reopen": _METADATA,
     "/console/api/logout": _METADATA,
-    "/console/api/overview": _METADATA,
+    "/console/api/overview": _STATUS,
     "/console/api/places": Egress(Disclosure.METADATA, issued=(Issued("places[].id"),)),
-    "/console/api/clients": _METADATA,
-    "/console/api/activity": Egress(Disclosure.METADATA, shown_ids=frozenset({"user_id"})),
-    "/console/api/users": _METADATA,
+    "/console/api/clients": Egress(Disclosure.METADATA, shown_ids=_USERS),
+    "/console/api/activity": Egress(Disclosure.METADATA, shown_ids=frozenset({"user_id"}),
+                                    rows="events"),
+    "/console/api/users": Egress(Disclosure.METADATA, shown_ids=frozenset({"label"}),
+                                 rows="users"),
     "/console/api/phone": _PAIRING,
     "/console/api/pair": _METADATA,
-    "/console/api/privacy": _METADATA,
+    "/console/api/settings": _SETTINGS,
     "/console/api/tray": _METADATA,
     "/console/api/providers": _METADATA,
-    "/console/api/providers/change": _METADATA,
+    "/console/api/report": _METADATA,
+    "/console/api/faults": Egress(Disclosure.STATIC),
     "/console/api/graph_mark": _MARK_ANSWER,
     "/console/api/imports": _IMPORT,
+    "/console/api/import/file": _IMPORT,
     "/console/api/import/preview": _IMPORT,
     "/console/api/import/start": _IMPORT,
     "/console/api/import/control": _IMPORT,
+    "/console/api/remove-kept/": _REMOVAL,
     "/console/api/assist/status": _METADATA,
     "/console/api/delete-user": _DELETE_USER,
     "/console/api/memories": _LISTING,
@@ -672,12 +723,9 @@ EGRESS: Final[Mapping[str, Egress]] = {
     "/console/api/subject-photo/keep": _SUBJECT_CHANGE,
     "/console/api/subject-photo/permit": _SUBJECT_CHANGE,
     **{CONSOLE_API + route: answer for route, answer in _PLACE_MODELS.items()},
-    # What the service's own reads forward to a model provider, by name (no request path).
-    ASSIST_PROVIDER: Egress(Disclosure.PROVIDER, derived=read_words),
 }
-"""Every route the service answers, by path, and every read result it forwards to a model
-provider, by its ``provider:`` name; a key ending in ``/`` covers the paths it begins (the
-longest wins; the console's files never cover its API). A path not listed is projected as
+"""Every route the service answers, by path; a key ending in ``/`` covers the paths it begins
+(the longest wins; the console's files never cover its API). A path not listed is projected as
 `Disclosure.METADATA`."""
 
 
@@ -703,7 +751,7 @@ def registered(path: str) -> bool:
 @dataclass(frozen=True)
 class PrivacySnapshot:
     """One delivery's view of the privacy-data setting and the values (see the module
-    docstring), from one snapshot of the setting (``secrets.SecretsSetting``).
+    docstring), from the rules at that moment (``privacy.Rules.leaving``).
 
     Attributes:
         keep: Whether privacy data is shown (the setting keep).
@@ -729,12 +777,9 @@ class PrivacySnapshot:
             return None
         withheld = self.withheld(user_id)
         stored = self.stored(user_id) if self.hidden or disclosure in {
-            Disclosure.REPORT, Disclosure.PREPARE, Disclosure.PROVIDER} else None
+            Disclosure.REPORT, Disclosure.PREPARE} else None
         hiding = [matcher for matcher in (withheld, stored) if matcher is not None]
-        # What reaches a model provider never holds privacy data, whatever the setting:
-        # a read it can transform (SQL) could carry a value past the wire's placeholders.
-        pii = self.pii or disclosure is Disclosure.PROVIDER
-        if not hiding and not pii:
+        if not hiding and not self.pii:
             return None
         if found is not None:
             found.update(value for matcher in hiding if matcher.exact is not None
@@ -744,7 +789,7 @@ class PrivacySnapshot:
         if disclosure is Disclosure.PREPARE and self.keep and stored is not None:
             return _described(stored, withheld), names
         text = _hiding(hiding, found)
-        return (_then_pii(text), names) if pii else (text, names)
+        return (_then_pii(text), names) if self.pii else (text, names)
 
     def word_mask(self, disclosure: Disclosure, user_id: str | None) -> Mask | None:
         """The mask of a word a read derives and masks on its own (a subject's name in
@@ -758,6 +803,20 @@ class PrivacySnapshot:
         text = masks[0]
         shows = _shows(found) if found else None
         return lambda word: REDACTION if shows is not None and shows(word) else text(word)
+
+    def shows_label(self, user_id: str | None) -> Callable[[str], bool]:
+        """Whether a label a program chose (a tool's name, a session's title) may stand beside
+        stored text: it shows nothing that text hides (`word_mask`). A tool's name is kept in
+        its plain form (``core.tool_names.plain_name``), so a value is looked for in that form
+        too, unless too little of it is left to tell it from any other word."""
+        found: set[str] = set()
+        masks = self.masks(Disclosure.STORED, user_id, found)
+        if masks is None:
+            return lambda _: True
+        text = masks[0]
+        shows = _shows(found | {plain for value in found
+                                if len(plain := plain_name(value) or "") >= SHOWN_RUN})
+        return lambda label: not shows(label) and text(label) == label
 
     def read_masks(self, disclosure: Disclosure, user_id: str | None,
                    ) -> tuple[Mask, Mask] | None:
@@ -787,11 +846,6 @@ class PrivacySnapshot:
         return text, word
 
 
-NOTHING: Final = PrivacySnapshot(keep=False, hidden=False, stored=lambda _: None,
-                                 withheld=lambda _: None)
-"""A snapshot that hides nothing (a folder that never kept privacy data, read with the
-setting keep, or a bench that keeps none)."""
-
 PII_ONLY: Final = PrivacySnapshot(keep=False, hidden=False, stored=lambda _: None,
                                   withheld=lambda _: None, pii=True)
 """The snapshot of a folder that never kept privacy data, with the setting off: it hides
@@ -799,36 +853,18 @@ every email address and phone number (stored before the setting existed, or by a
 that kept them), nothing else."""
 
 
-def _then_pii(mask: Mask) -> Mask:
-    """``mask``, then every email address and phone number hidden (``agent.pii.mask_pii``,
-    which leaves the markers it and ``mask`` wrote alone)."""
+def _then_pii(mask: Mask, pii: Mask = mask_pii) -> Mask:
+    """``mask``, then every email address and phone number hidden (``agent.pii.mask_pii``, or
+    `mask_name` for an id; both leave the markers they and ``mask`` wrote alone)."""
     if mask is _as_written:
-        return mask_pii
-    return lambda text: mask_pii(mask(text)) if text else text
+        return pii
+    return lambda text: pii(mask(text)) if text else text
 
 
 def _spans(matchers: list[SecretMatcher], text: str) -> list[tuple[str, int, int]]:
-    """The values ``matchers`` find in ``text``, merged, none inside a marker already
-    written (so a projected text projected again is unchanged)."""
-    if not text:
-        return []
-    found = sorted((span for matcher in matchers for span in matcher.spans(text)),
-                   key=lambda span: (span[1], span[2]))
-    markers: list[tuple[int, int]] = []
-    start = text.find(REDACTION)
-    while start != -1:
-        markers.append((start, start + len(REDACTION)))
-        start = text.find(REDACTION, start + len(REDACTION))
-    merged: list[tuple[str, int, int]] = []
-    for kind, begin, end in found:
-        if any(begin < stop and first < end for first, stop in markers):
-            continue
-        if merged and begin <= merged[-1][2]:
-            last = merged[-1]
-            merged[-1] = (last[0], last[1], max(last[2], end))
-        else:
-            merged.append((kind, begin, end))
-    return merged
+    """The values ``matchers`` find in ``text``, merged; a marker already written is none of
+    them (``privacy_rule.MARKER``), so a projected text projected again is unchanged."""
+    return merge(span for matcher in matchers for span in matcher.spans(text)) if text else []
 
 
 def _written(text: str, spans: list[tuple[str, int, int]], name: Callable[[str, str], str],
@@ -890,17 +926,18 @@ class _Projection:
         text: The mask of stored text.
         names: The mask of identifiers and keys.
         media: Fields passed unread (`Egress.media`).
-        shown: The mask of ``shown_ids`` fields, with all they hold; None for none.
+        shown: The masks of ``shown_ids`` fields, with all they hold; None for none.
         shown_ids: `Egress.shown_ids`.
     """
 
     def __init__(self, masks: tuple[Mask, Mask], *, media: frozenset[str] = frozenset(),
-                 shown: Mask | None = None, shown_ids: frozenset[str] = frozenset()) -> None:
+                 shown: tuple[Mask, Mask] | None = None,
+                 shown_ids: frozenset[str] = frozenset()) -> None:
         self.text, self.names = masks
         self.media, self.shown_ids = media, shown_ids
         self.shown = None if shown is None else (
-            self if masks == (shown, shown) else _Projection(
-                (shown, shown), media=media, shown=shown, shown_ids=shown_ids))
+            self if masks == shown else _Projection(
+                shown, media=media, shown=shown, shown_ids=shown_ids))
         self._plans: dict[tuple[bool, tuple[str, ...]], _Plan] = {}
 
     def read(self, value: object, *, name: bool = False, trie: _Trie | None = None) -> object:
@@ -1001,9 +1038,12 @@ def _memo(masks: tuple[Mask, Mask] | None) -> tuple[Mask, Mask] | None:
 
 def project_document(document: object, route: Egress, snapshot: PrivacySnapshot,
                      user_id: str | None = None) -> object:
-    """``document`` as ``route`` may show it under ``snapshot``, then without the words it
-    derives that hold a value the projection hid (`Egress.derived`). The values the service
-    issued (`Egress.issued`) are sent as written: no matcher reads them."""
+    """``document``, about ``user_id`` (`Owner`), as ``route`` may show it under ``snapshot``,
+    then without the words it derives that hold a value the projection hid
+    (`Egress.derived`). The values the service issued (`Egress.issued`) are sent as written:
+    no matcher reads them."""
+    if route.rows:
+        return _rows(document, route, snapshot, user_id)
     found: set[str] = set()
     trie = _trie(route.issued) if route.issued else None
     masks = _memo(snapshot.masks(route.disclosure, user_id,
@@ -1012,7 +1052,8 @@ def project_document(document: object, route: Egress, snapshot: PrivacySnapshot,
         if masks is None:
             return document
         # Ids the route answers only to be shown hide email addresses and phone numbers too.
-        shown = _then_pii(masks[1]) if snapshot.pii and route.shown_ids else None
+        shown = _memo((_then_pii(masks[0], mask_name), _then_pii(masks[1], mask_name))
+                      ) if snapshot.pii and route.shown_ids else None
         projected = _Projection(masks, media=route.media, shown=shown,
                                 shown_ids=route.shown_ids).read(document, trie=trie)
         if route.derived is None or not found:
@@ -1025,11 +1066,83 @@ def project_document(document: object, route: Egress, snapshot: PrivacySnapshot,
     for key, item in cast(dict[str, object], document).items():
         part = route.parts.get(key)
         own = masks if part is None else _memo(snapshot.masks(part, user_id))
+        if part is Disclosure.SETTINGS:
+            fields[key] = item if own is None else masked(cast(dict[str, Any], item), own[0])
+            continue
         fields[key if masks is None else masks[1](key)] = (
             item if own is None or key in route.media else _Projection(
                 own, media=route.media).read(item, name=identifier(key),
                                              trie=None if trie is None else trie.get(key)))
     return fields
+
+
+class Placeholders(Protocol):
+    """What writes a value as a placeholder for a model provider
+    (``agent.routing.Conversation``)."""
+
+    def begin(self) -> object:
+        """Look for the values registered since."""
+        ...
+
+    def heard(self, text: str) -> str:
+        """``text`` as it is, once its values are known."""
+        ...
+
+    def text(self, text: str) -> str:
+        """Stored text with every value as its placeholder."""
+        ...
+
+    def name(self, text: str) -> str:
+        """An identifier or an object key with every registered value as its placeholder."""
+        ...
+
+    def originals(self) -> Iterable[str]:
+        """The secret values replaced so far."""
+        ...
+
+
+def provider_read(document: object, path: str, snapshot: PrivacySnapshot, user_id: str,
+                  written: Placeholders) -> object:
+    """An answer of ``path`` that the console's assistant reads, as its model provider gets it:
+    what the route shows the owner under ``snapshot`` (`project_document`), then every value
+    still in it as its placeholder, whatever the setting, and without the derived words that
+    show one (`read_words`). The model writes the SQL that runs over these rows, so a value
+    must be gone before it can be cut or written another way."""
+    route = egress(path)
+    trie = _trie(route.issued) if route.issued else None
+    shown = project_document(document, route, snapshot, user_id)
+    written.begin()
+    for masks in ((written.heard, _as_written), (written.text, written.name)):
+        own = _memo(masks)
+        assert own is not None
+        shown = _Projection(own).read(shown, trie=trie)
+    found = set(written.originals())
+    for matcher in (snapshot.stored(user_id), snapshot.withheld(user_id)):
+        if matcher is not None and matcher.exact is not None:
+            found.update(matcher.exact.values)
+    return read_words(shown, _shows(found)) if found else shown
+
+
+def _rows(document: object, route: Egress, snapshot: PrivacySnapshot, user_id: str | None,
+          ) -> object:
+    """An answer about several users: each object of its list (`Egress.rows`) under the values
+    of the user it names, every user's when it names none, and the rest under ``user_id``'s."""
+    whole = replace(route, rows="")
+    page = _fields(document)
+    rows = None if page is None else _items(page.get(route.rows))
+    if page is None or rows is None:
+        return project_document(document, whole, snapshot, user_id)
+    places: dict[str | None, list[int]] = {}
+    for index, row in enumerate(rows):
+        user = (_fields(row) or {}).get("user_id")
+        places.setdefault(user if isinstance(user, str) else None, []).append(index)
+    shown = list(rows)
+    for user, own in places.items():
+        projected = project_document([rows[index] for index in own], whole, snapshot, user)
+        for index, row in zip(own, cast(list[object], projected), strict=True):
+            shown[index] = row
+    rest = project_document({**page, route.rows: None}, whole, snapshot, user_id)
+    return {**cast(dict[str, object], rest), route.rows: shown}
 
 
 def file_body(route: Egress, body: bytes) -> bool:
@@ -1073,8 +1186,14 @@ def _event(line: bytes, route: Egress, snapshot: PrivacySnapshot, user_id: str |
                                     user_id) + ending
 
 
-def hides_anything(route: Egress, snapshot: PrivacySnapshot) -> bool:
-    """Whether ``route`` under ``snapshot`` may change an answer (an answer too large to
-    hold is refused when it may)."""
-    return snapshot.masks(route.disclosure, None) is not None or any(
-        snapshot.masks(part, None) is not None for part in route.parts.values())
+def about(route: Egress, user_id: str | None) -> str | None:
+    """Whose values an answer of ``route`` about ``user_id`` may hold: every user's (None) for
+    a list about several (`Egress.rows`)."""
+    return None if route.rows else user_id
+
+
+def hides_anything(route: Egress, snapshot: PrivacySnapshot, user_id: str | None) -> bool:
+    """Whether ``route`` under ``snapshot`` may change an answer about ``user_id`` (an answer
+    too large to hold is refused when it may)."""
+    return any(snapshot.masks(disclosure, about(route, user_id)) is not None
+               for disclosure in (route.disclosure, *route.parts.values()))

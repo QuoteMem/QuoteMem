@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Annotated, Any, Literal, NoReturn, Protocol, cast
@@ -64,9 +63,6 @@ from quotemem.core.inference import (
     RetryPolicyV1,
     judge_timeout_policy_digest,
 )
-from quotemem.core.inference import (
-    StoredInferenceOutput as StoredInferenceOutput,
-)
 from quotemem.core.judge_output import (
     JUDGE_BATCH_V8_SCHEMA_ID,
     JUDGE_BATCH_V8_SCHEMA_REVISION,
@@ -78,6 +74,11 @@ from quotemem.core.judge_output import (
 )
 from quotemem.core.judge_timeout import JUDGE_FIRST_TIMEOUT_MS, JUDGE_SECOND_TIMEOUT_MS
 from quotemem.core.name_check import NAME_CHECK_SCHEMA_ID, NameCheckOutputV3, advertise_name_check
+from quotemem.core.plain_names import (
+    PLAIN_NAMES_SCHEMA_ID,
+    PlainNamesReplyV1,
+    advertise_plain_names,
+)
 from quotemem.core.pool_rerank import RERANK_SCHEMA_ID, RerankOrderV1, advertise_rerank
 from quotemem.core.premise_judge import PREMISE_SCHEMA_ID, PremiseVerdictV1, advertise_premise
 from quotemem.core.provider_budget import (
@@ -88,13 +89,13 @@ from quotemem.core.provider_budget import (
 )
 from quotemem.core.provider_diagnostics import ProviderAttemptV1
 from quotemem.core.reader_note import READER_SCHEMA_ID, ReaderNoteV1, advertise_reader
+from quotemem.core.semantic import has_direction
 from quotemem.core.session_rollup import ROLLUP_SCHEMA_ID, SessionRollupV1, advertise_rollup
 from quotemem.core.source_labels import (
     SOURCE_LABEL_LIMIT,
     SOURCE_LABELS_VERSION,
     SourceLabelsOutputV1,
 )
-from quotemem.forget.ask import ASK_SCHEMA_ID, AskReplyV1, advertise_forget_ask
 from quotemem.forget.effect import (
     EFFECT_SCHEMA_ID,
     EffectReplyV1,
@@ -165,7 +166,8 @@ class InferenceRequest(StrictModel):
     (Search's premise judge, ``core/premise_judge.py``, its pool re-rank,
     ``core/pool_rerank.py``, its conflict check, ``core/conflict_judge.py``, its reader
     note, ``core/reader_note.py``, the ``agent`` mode's forget picks,
-    ``service/forget_statement.py``, the name check, ``core/name_check.py``, the early check,
+    ``service/forget_statement.py``, the name check, ``core/name_check.py``, its question about
+    names in small letters, ``core/plain_names.py``, the early check,
     ``core/early_check.py``, the extraction
     supplement, ``core/extraction_supplement.py``, and the session rollup,
     ``core/session_rollup.py``)."""
@@ -196,14 +198,15 @@ class InferenceRequest(StrictModel):
                                     EFFECT_SCHEMA_ID,
                                     EARLY_CHECK_SCHEMA_ID,
                                     EARLY_WORD_SCHEMA_ID, NAME_CHECK_SCHEMA_ID,
-                                    ASK_SCHEMA_ID, PARSE_SCHEMA_ID, SCREEN_SCHEMA_ID})
+                                    PLAIN_NAMES_SCHEMA_ID, PARSE_SCHEMA_ID, SCREEN_SCHEMA_ID})
             or (self.purpose == "extract"
                 and self.schema_id in {EXTRACT_V12_SCHEMA_ID, ROLLUP_SCHEMA_ID})
         ):
             raise QuoteMemError(
                 "binding_mismatch",
                 "Only Search's premise, re-rank and conflict checks, its reader note, the"
-                " agent mode's forget picks, name check and forget questions, the early check,"
+                " agent mode's forget picks, name check, name question and forget questions, the"
+                " early check,"
                 " the extraction supplement and the session rollup go without reasoning",
             )
         if (self.judge_attempt is None) != (self.judge_timeout_policy_digest is None):
@@ -281,24 +284,6 @@ class OutputIdentity(StrictModel):
     call_no: Literal[0, 1] = Field(default=0, exclude_if=lambda value: value == 0)
 
 
-class InferenceOutputStore(Protocol):
-    """The authoritative Writer supplies persistence; providers never write HeavenBase."""
-
-    def get_output(self, identity: OutputIdentity) -> StoredInferenceOutput | None:
-        """Load the creating Run's exact output identity, if already durable."""
-        ...
-
-    def put_output_once(
-        self,
-        identity: OutputIdentity,
-        request: InferenceRequest,
-        result: InferenceResult,
-        summary_context_digest: ContentBindingDigest | None = None,
-    ) -> StoredInferenceOutput:
-        """Persist an immutable llm_output or reject conflicting envelope bytes."""
-        ...
-
-
 class StructuredInferenceProvider(Protocol):
     """One external structured inference boundary."""
 
@@ -336,11 +321,7 @@ class EmbeddingResult(StrictModel):
     def finite_dimensions(self) -> EmbeddingResult:
         """Validate dimension, finite components, and usable nonzero vector norms."""
         for vector in self.vectors:
-            if (
-                len(vector) != self.dimensions
-                or any(not math.isfinite(value) for value in vector)
-                or not any(vector)
-            ):
+            if len(vector) != self.dimensions or not has_direction(vector):
                 raise ValueError("Embedding vector must be finite, nonzero, and dimension-correct")
         return self
 
@@ -747,6 +728,13 @@ register_output(
     json_decoder(NameCheckOutputV3, distinct_keys=True),
 )
 
+# The agent mode's question whom the names in small letters name (core/plain_names): one strict
+# answer per name.
+register_output(
+    "judge", PLAIN_NAMES_SCHEMA_ID, PlainNamesReplyV1, advertise_plain_names,
+    json_decoder(PlainNamesReplyV1, distinct_keys=True),
+)
+
 # Search's premise judge (core/premise_judge): one strict verdict per vote.
 register_output(
     "judge", PREMISE_SCHEMA_ID, PremiseVerdictV1, advertise_premise,
@@ -780,13 +768,6 @@ register_output(
 register_output(
     "judge", EARLY_WORD_SCHEMA_ID, EarlyWordReplyV1, advertise_early_word,
     json_decoder(EarlyWordReplyV1, distinct_keys=True),
-)
-
-# The forget planner's question to the user (quotemem.forget.ask): which one of several
-# people or facts a request means.
-register_output(
-    "judge", ASK_SCHEMA_ID, AskReplyV1, advertise_forget_ask,
-    json_decoder(AskReplyV1, distinct_keys=True),
 )
 
 # The forget request parse (quotemem.forget.parse): whether a sentence asks to forget, and what.

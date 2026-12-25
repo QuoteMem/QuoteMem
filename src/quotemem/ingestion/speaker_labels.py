@@ -80,6 +80,7 @@ from quotemem.core.add_read_view import (
 )
 from quotemem.core.entities import EvidenceKind
 from quotemem.core.envelope import envelope_end
+from quotemem.core.privacy_rule import MARKER, SECRET_MARK, stated
 from quotemem.core.readability import WITHHELD_MARKER, MaskedText, Readability
 from quotemem.core.run_inputs import MESSAGE_ROLE_ASSISTANT, MESSAGE_ROLE_USER
 from quotemem.core.source_labels import SourceLabelState
@@ -96,7 +97,6 @@ from quotemem.core.statement import (
 from quotemem.core.written_names import fold
 from quotemem.ingestion.agent_provenance import session_host
 from quotemem.ingestion.alias_naming import addressed_aliases
-from quotemem.ingestion.boundary import placeholder_at, recognized_credential_value_spans
 from quotemem.ingestion.catalog import Catalog
 from quotemem.ingestion.source_assertion_tokens import assertion_tokens
 from quotemem.ingestion.sources import (
@@ -683,18 +683,20 @@ def scan_labels(
     return tuple(found)
 
 
+_ANY_VALUE: Final = "0000"
+"""What every label of the privacy rule takes for a value."""
+
+
 def _labels_a_value(text: str, end: int) -> bool:
     """Whether the colon ending at ``end`` labels a credential's value, not a turn: what
-    follows it on its line is a value the service's credential detector reads after a
-    label ("旧密码：1745 作废了"), or the placeholder that hid one ("旧密码：[redacted
-    credential] 作废了"). No speaker's name is read there."""
+    follows it on its line is a value the privacy rule reads after a label ("旧密码：1745
+    作废了"), any mark in the place of one ("旧密码：[withheld] 作废了"), or, whatever stands
+    before the colon, the mark that hid a secret. No speaker's name is read there. A speaker may
+    well say an address, so the mark of a contact alone makes no label."""
     line = text[end:].split("\n", 1)[0]
     value = len(line) - len(line.lstrip())
-    if placeholder_at(line, value):
-        return True
-    data = (text[:end] + line).encode("utf-8")
-    at = len((text[:end] + line[:value]).encode("utf-8"))
-    return any(start == at for _, start, _end in recognized_credential_value_spans(data))
+    return SECRET_MARK.match(line, value) is not None or any(
+        one.start == end + value for one in stated(text[:end] + MARKER.sub(_ANY_VALUE, line)))
 
 
 def label_state(name: str, speaker: str | None, *, framed: bool = False) -> LabelState:
@@ -715,30 +717,6 @@ def label_state(name: str, speaker: str | None, *, framed: bool = False) -> Labe
     if speaker is not None:
         return "speaker" if norm == name_norm(speaker) else "ambiguous"
     return "speaker" if framed or norm in GENERIC_USER_FORMS else "ambiguous"
-
-
-def locate_labels(
-    text: str, speaker: str | None = None, role: str | None = None,
-) -> tuple[TurnLabel, ...]:
-    """Locate and settle the labels of a wholly readable message text.
-
-    Args:
-        text (str): The whole message text, from its first byte.
-        speaker (str | None): The message's metadata speaker.
-        role (str | None): The message's wire role.
-
-    Returns:
-        tuple[TurnLabel, ...]: The turn labels in message byte coordinates.
-    """
-    labels: list[TurnLabel] = []
-    char = byte = 0
-    for match in scan_labels(text, speaker, role):
-        byte += len(text[char:match.start].encode("utf-8"))
-        char = match.start
-        end = byte + len(text[match.start:match.end].encode("utf-8"))
-        state = label_state(match.name, speaker, framed=match.framed)
-        labels.append(TurnLabel(byte, end, match.name, state, match.framed))
-    return tuple(labels)
 
 
 @dataclass(frozen=True, slots=True)

@@ -46,6 +46,8 @@ VOTE_NOT_ASKED: Final = "not_asked"
 VOTE_UNSURE: Final = "unsure"
 VOTE_PART: Final = "part"
 """The closed answers of an effect vote the decision table reads (``forget.effect``)."""
+type EffectAnswer = Literal["asked", "part", "not_asked", "unsure"]
+"""What one vote says of one row a forget would take or change."""
 
 _Local = Annotated[ULID, OpaqueIdSpec("local")]
 

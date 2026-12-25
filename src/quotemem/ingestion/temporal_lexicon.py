@@ -17,7 +17,10 @@ their English equivalents get, and nothing more:
   full-date forms;
 - `NAMED_MONTH_FORMS` and `YEAR_MONTH_FORMS`: "this, last or next <month>" and
   "<month> of this, last or next year";
-- `DATE_FORMS`: a day, a month and a year.
+- `DATE_FORMS`: a day, a month and a year;
+- `BACK_REFERENCES`: "at that time" and "that year", which name no date of their own;
+- `SHIFTS_BEFORE`, `SHIFTS_AFTER` and `POSSESSIVES`: the words beside a time expression
+  that make it part of another time (`SEQUELS` do not).
 
 Every phrase is matched whole against `fold_time` of the expression, never searched
 inside it, so an expression with any other word stays unanchored. A word whose
@@ -35,7 +38,7 @@ from types import MappingProxyType
 from typing import Final, Literal
 
 from quotemem.core.extraction_structure import locate
-from quotemem.core.statement import folded
+from quotemem.core.statement import folded, token_seq
 
 Relation = Literal["last", "this", "next"]
 Unit = Literal["week", "month", "year"]
@@ -211,6 +214,84 @@ PERIODS: Final[Mapping[str, _Period]] = _table({
     "tahun lalu": _LY, "tahun ini": _TY, "tahun depan": _NY,
 })
 """Exact phrases for last, this and next week, month and year."""
+
+BackReference = Literal["time", "year"]
+
+
+def _back_references() -> Mapping[str, BackReference]:
+    """The closed back references, each phrase with what it takes from its date."""
+    same_time = (
+        "at that time", "at the time", "that time", "back then", "in those days",
+        "那个时候", "那时候", "那时", "当时", "那会儿", "在那个时候", "在那时候", "在那时",
+        "那個時候", "那時候", "那時", "當時", "那會兒", "在那個時候", "在那時候", "在那時",
+        "当時", "その時", "そのとき", "あの時", "あのとき", "その頃", "あの頃",
+        "그때", "그 때", "그때에", "당시", "당시에", "그 당시", "그 당시에",
+        "en ese momento", "en aquel momento", "en ese entonces", "en aquel entonces",
+        "en esa época", "en aquella época",
+        "naquele momento", "naquela altura", "nessa altura", "naquela época", "nessa época",
+        "à ce moment-là", "à cette époque", "à cette époque-là", "à l'époque",
+        "in quel momento", "a quel tempo", "a quell'epoca", "all'epoca",
+        "damals", "zu der zeit", "zu jener zeit",
+        "в то время", "в тот момент", "в те времена",
+        "في ذلك الوقت", "في تلك الفترة", "آنذاك",
+        "उस समय", "उस वक़्त", "उस वक्त", "उन दिनों", "us samay", "us waqt",
+        "ตอนนั้น", "ในตอนนั้น", "เวลานั้น", "ในเวลานั้น", "ขณะนั้น", "ในขณะนั้น",
+        "o zamanlar", "o sırada", "o dönemde",
+        "lúc đó", "vào lúc đó", "khi đó", "hồi đó", "thời điểm đó", "vào thời điểm đó",
+        "saat itu", "pada saat itu", "waktu itu", "pada waktu itu", "ketika itu",
+    )
+    same_year = (
+        "that year", "in that year", "that same year", "in that same year",
+        "那年", "那一年", "在那年", "在那一年", "その年", "その年に",
+        "그해", "그 해", "그해에", "그 해에",
+        "ese año", "en ese año", "aquel año", "en aquel año", "ese mismo año",
+        "nesse ano", "naquele ano", "nesse mesmo ano", "naquele mesmo ano",
+        "cette année-là", "quell'anno", "in quell'anno", "in jenem jahr",
+        "в том году", "в тот год",
+        "ذلك العام", "في ذلك العام", "تلك السنة", "في تلك السنة",
+        "उस साल", "उसी साल", "उस वर्ष", "उसी वर्ष", "us saal", "usi saal",
+        "ปีนั้น", "ในปีนั้น", "o yıl", "o sene",
+        "năm đó", "vào năm đó", "cùng năm đó", "tahun itu", "pada tahun itu",
+    )
+    rows: dict[str, BackReference] = {}
+    rows.update((phrase, "time") for phrase in same_time)
+    rows.update((phrase, "year") for phrase in same_year)
+    if len(rows) != len(same_time) + len(same_year):
+        raise ValueError("A back reference is listed twice")
+    return _table(rows)
+
+
+BACK_REFERENCES: Final[Mapping[str, BackReference]] = _back_references()
+"""Whole expressions that only point back at a date said before them: "at that time" takes
+its date, "that year" only its year. A word that also orders events or draws a consequence
+("then", ``entonces``, ``тогда``) is left out, and so is "the same year" without "that"
+(``同年``, ``el mismo año``): it also compares two people or events with each other ("we were
+born in the same year")."""
+
+SHIFTS_BEFORE: Final = tuple(tuple(token_seq(phrase)) for phrase in (
+    "after", "before", "since", "until", "till", "by", "from", "around", "about", "从", "從",
+    "自", "到", "después de", "antes de", "a partir de", "alrededor de", "desde", "hasta", "tras",
+    "depois de", "por volta de", "até", "após", "après", "avant", "depuis", "dès", "vers",
+    "à partir de", "jusqu'à", "dopo", "prima di", "fino a", "da", "verso", "nach", "vor", "seit",
+    "bis", "ab", "um", "после", "до", "с", "к", "около", "بعد", "قبل", "منذ", "حتى", "หลัง",
+    "หลังจาก", "ก่อน", "ตั้งแต่", "จน", "จนถึง", "sau", "trước", "từ", "đến", "khoảng", "setelah",
+    "sesudah", "sebelum", "sejak", "sampai", "hingga", "sekitar",
+))
+"""Words that, directly before a time expression, name another time: "after that time"."""
+
+SHIFTS_AFTER: Final = tuple(tuple(token_seq(phrase)) for phrase in (
+    "之后", "之後", "以后", "以後", "后", "後", "之前", "以前", "前", "起", "开始", "開始",
+    "以来", "以來", "左右", "以降", "から", "まで", "より", "頃", "ごろ", "이후", "이전", "부터",
+    "까지", "쯤", "के बाद", "से", "तक",
+))
+"""Words that, directly after a time expression, name another time: ``那时以后``."""
+
+SEQUELS: Final = tuple(tuple(token_seq(phrase)) for phrase in ("后来", "後來"))
+"""Words that begin as one of `SHIFTS_AFTER` and only tell what came next: ``那年后来``."""
+
+POSSESSIVES: Final = ("的", "の", "의", " के ", " का ", " की ")
+"""What joins a back reference to the noun it describes, which may be another time:
+``那个时候的第二年``."""
 
 WeekdayReading = Literal[
     "previous", "current_week", "following", "previous_week", "following_week",

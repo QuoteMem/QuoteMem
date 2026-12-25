@@ -20,6 +20,10 @@ from typing import Final
 MINUTE_MS: Final = 60_000
 MAX_UTC_OFFSET_MINUTES: Final = 1080
 """The widest offset admitted: 18 hours either side of UTC."""
+_FIRST_MS: Final = -62_135_596_800_000
+"""0001-01-01T00:00:00.000Z."""
+_LAST_MS: Final = 253_402_300_799_999
+"""9999-12-31T23:59:59.999Z."""
 
 
 def valid_utc_offset(value: object) -> bool:
@@ -38,6 +42,19 @@ def wall_clock(source_time: int, utc_offset_minutes: int | None) -> int:
         ``source_time`` moved by the offset; unchanged without one.
     """
     return source_time + (utc_offset_minutes or 0) * MINUTE_MS
+
+
+def calendar_time(source_time: int, utc_offset_minutes: int | None) -> int:
+    """The time nearest to ``source_time`` that the calendar (years 1 to 9999) has, in UTC and
+    on the clock ``utc_offset_minutes`` ahead of it."""
+    ahead = (utc_offset_minutes or 0) * MINUTE_MS
+    return min(max(source_time, _FIRST_MS - min(ahead, 0)), _LAST_MS - max(ahead, 0))
+
+
+def in_calendar(source_time: int, utc_offset_minutes: int | None) -> bool:
+    """Whether the calendar has ``source_time``, in UTC and on the sender's clock: every date
+    shown for a message is one of the two."""
+    return calendar_time(source_time, utc_offset_minutes) == source_time
 
 
 def window_instant(value: int, granularity: str, utc_offset_minutes: int | None) -> int:

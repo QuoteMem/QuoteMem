@@ -37,9 +37,9 @@ from quotemem.core.review_rounds import RoundNo
 from quotemem.core.statement import HexDigest
 from quotemem.store.metadata import OpaqueIdSpec, StrictModel
 
-CommitTxn = Literal["withholding", "settlement", "rejection", "component"]
+CommitTxn = Literal["withholding", "settlement", "rejection", "component", "told"]
 """The transaction kinds of an Add owner: withholding, settlement and rejection chunks,
-components."""
+components, and the sentences withheld once every fact is written."""
 JOURNAL_PURPOSE: Final = "commit-journal-v1"
 """The binding purpose of `journal_key`."""
 JournalKind = Literal["item", "revision", "link", "candidate", "evidence", "entity", "entity_name"]
@@ -68,8 +68,8 @@ def key_positions(txn: CommitTxn, positions: Sequence[PositionKey]) -> tuple[Pos
         ValueError: If there are no positions, or a component lists one twice.
     """
     if not positions:
-        if txn == "withholding":
-            return ()  # The chunk of the unquoted cut (`CommitJournalV1.unquoted`).
+        if txn in ("withholding", "told"):
+            return ()  # Spans no position quotes (`CommitJournalV1.unquoted`).
         raise ValueError("A transaction journal covers at least one position")
     if txn == "component":
         if len(set(positions)) != len(positions):
@@ -142,8 +142,9 @@ class CommitJournalV1(StrictModel):
         written: Every row it wrote, sorted by kind and id.
         deleted: Every row it deleted, sorted by kind and id.
         unquoted: A withholding chunk's spans of the unquoted cut
-            (``DigestSettlementSetV1.unquoted_cut``), sorted and unique; such a chunk names
-            no position, and only such a chunk holds them (`store.memory_commit`).
+            (``DigestSettlementSetV1.unquoted_cut``), or the spans of the sentences told
+            again, sorted and unique; such a transaction names no position, and only such a
+            one holds them (`store.memory_commit`).
     """
 
     journal_key: Annotated[ContentBindingDigest, _Digest]
@@ -167,7 +168,7 @@ class CommitJournalV1(StrictModel):
             raise ValueError("A journal names positions or an unquoted cut, sorted and unique")
         if not _sorted_rows(self.written) or not _sorted_rows(self.deleted):
             raise ValueError("Journal rows are sorted by kind and id and unique")
-        if self.txn in ("withholding", "settlement") and self.round != 1:
+        if self.txn in ("withholding", "settlement", "told") and self.round != 1:
             raise ValueError("Settlement chunks are journaled in round 1")
         return self
 

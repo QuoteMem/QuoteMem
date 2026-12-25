@@ -102,27 +102,28 @@ ERRORS: Final[Mapping[str, tuple[int, str]]] = {
     "cloud_setup_expired": (409, "This setup expired. Start again"),
     "cloud_words_mismatch": (422, "That word does not match. Check your paper"),
     "cloud_folder_invalid": (422, "Choose an existing folder by its full path"),
-    "cloud_folder_not_writable": (422, "QuoteMem cannot write in this folder"),
+    "cloud_folder_not_writable": (422, "The folder or the server does not let QuoteMem write"),
     "cloud_folder_inside_store": (422, "Choose a folder outside QuoteMem's own data folder"),
     "cloud_folder_in_use": (409, "This folder holds the encrypted copy of a store. Restore "
                                  "from it with `quotemem cloud restore`, or choose another "
                                  "folder"),
-    "cloud_folder_unavailable": (409, "The folder is not available. Connect the disk or drive"),
+    "cloud_folder_unavailable": (409, "The folder or the server is not available. Connect the disk "
+                                      "or drive, or check the network"),
     "cloud_folder_busy": (409, "The folder is busy. Try again in a moment"),
-    "cloud_folder_full": (507, "The folder's disk is full. Free some space or choose another "
-                               "folder"),
+    "cloud_folder_full": (507, "There is no room left for the copy. Free some space there, or "
+                               "choose another place"),
     "storage_full": (507, "This computer's disk is too full to make the copy"),
     "cloud_recovery_invalid": (422, "These are not 24 words of a recovery key. Check each word"),
     "cloud_recovery_mismatch": (422, "This recovery key belongs to another copy"),
-    "cloud_copy_damaged": (502, "Part of the copy in the folder is damaged. Make a new copy"),
-    "cloud_copy_missing": (409, "The copy is no longer in the folder"),
-    "cloud_copy_incomplete": (502, "Part of the copy is missing from the folder. If a cloud "
-                                   "drive syncs it, wait until the drive finishes "
-                                   "downloading, then try again"),
+    "cloud_copy_damaged": (502, "Part of the copy is damaged. Make a new copy"),
+    "cloud_copy_missing": (409, "The copy is no longer there"),
+    "cloud_copy_incomplete": (502, "Part of the copy is missing. If a cloud drive syncs its "
+                                   "folder, wait until the drive finishes downloading, then "
+                                   "try again"),
     "cloud_not_needed": (409, "Nothing needs to be done"),
-    "cloud_folder_foreign": (409, "The folder holds a copy this computer does not keep"),
-    "cloud_takeover_conflict": (409, "The other computer is still copying to this folder. Turn "
-                                     "its cloud copy off; then make a new copy here"),
+    "cloud_folder_foreign": (409, "This computer does not keep the copy that is there"),
+    "cloud_takeover_conflict": (409, "The other computer still makes this copy. Turn its cloud "
+                                     "copy off; then make a new copy here"),
     "cloud_run_failed": (500, "The last copy failed. It is tried again soon"),
     "cloud_store_needs_repair": (409, "A database in the store needs repair"),
     "cloud_waiting_long": (409, "A forget or its cleanup has not finished for over an hour, so "
@@ -131,6 +132,7 @@ ERRORS: Final[Mapping[str, tuple[int, str]]] = {
     "cloud_release_mismatch": (409, "This copy was made by another release of QuoteMem"),
     "cloud_restore_target_not_empty": (409, "The target data folder is not empty"),
     "service_unhealthy": (503, "The store is not open"),
+    "settings_locked": (409, "The settings are locked"),
     "cloud_confirm_required": (403, "Approve this action with the code from the service's "
                                     "tray notification or foreground terminal"),
     "cloud_confirm_invalid": (403, "The approval is invalid, expired or already used. "
@@ -190,7 +192,7 @@ def repair_instructions(files: list[str]) -> str:
 
 
 def damaged(why: str) -> CloudError:
-    message = f"Part of the copy in the folder is damaged: {why}"
+    message = f"Part of the copy is damaged: {why}"
     # Restore checks SQLite after authenticating the file. If SQLite rejects it, the
     # store that made the copy needs repair before making a replacement.
     if why.endswith(" fails its integrity check"):

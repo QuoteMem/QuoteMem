@@ -13,13 +13,15 @@ and the names its replies may report. Settings come from variables, per role
   where chat is when chat names one;
 - ``MODEL``: a catalog name or alias, or the provider's own model name;
 - ``BASE_URL``: overrides the provider's URL (``DASHSCOPE_BASE_URL`` sets the provider's);
-- ``API_KEY``: else the provider's key variable (``DASHSCOPE_API_KEY``), else the chat key;
+- ``API_KEY``: else the provider's key variable (``DASHSCOPE_API_KEY``), else the chat key. A
+  server on this computer gets the provider's key only when a setting names that provider,
+  and the chat key only when chat is on this computer too;
 - ``MODEL_PATTERN``: a full-match pattern for reported model names, else the catalog's, else
   the name and the name with a date suffix.
 
 The defaults are DeepSeek v4.1 flash for chat and the judge and ``qwen3.7-text-embedding``
-for embeddings, both on Model Studio. ``describe_roles`` shows the resolved settings with
-every key redacted.
+for embeddings, both on Model Studio. ``ResolvedRole.describe`` shows the resolved settings
+with the key redacted.
 
 The frozen extraction pipelines bind a logical chat model, ``PIPELINE_CHAT_MODEL``: it names
 the pipelines' chat role in every stored binding and binding digest. A call names the
@@ -227,6 +229,25 @@ def model_name(value: str, name: str) -> str:
     return text
 
 
+def provider_key(value: str, name: str) -> str:
+    """Validate one key, which goes out in the header of every request.
+
+    Args:
+        value: The configured key.
+        name: The variable or field that supplied it, named in a refusal.
+
+    Returns:
+        The key without surrounding blanks.
+
+    Raises:
+        QuoteMemError: ``schema_invalid`` unless it is visible ASCII characters without blanks.
+    """
+    text = value.strip()
+    if not text or not all(0x21 <= ord(c) <= 0x7E for c in text):
+        raise QuoteMemError("schema_invalid", f"{name} must be visible ASCII")
+    return text
+
+
 def model_pattern(value: str, name: str) -> re.Pattern[str] | None:
     """Compile a configured reply-model pattern; a blank value is None.
 
@@ -269,6 +290,22 @@ def endpoint_url(value: str, name: str) -> str:
     return value.strip().rstrip("/")
 
 
+def provider_kind(base_url: str) -> ProviderName | Literal["local"]:
+    """Whose service a root is: one on this computer, a listed provider's, or any other."""
+    if on_this_computer(base_url):
+        return "local"
+    for name, spec in PROVIDERS.items():
+        if spec.base_url == base_url:
+            return name
+    return "custom"
+
+
+def on_this_computer(base_url: str) -> bool:
+    """Whether a service root is a program or a loopback address here."""
+    address = urlsplit(base_url)
+    return address.scheme not in {"https", "http"} or address.hostname in LOOPBACK_HOSTS
+
+
 def catalog_model(name: str) -> ModelSpec | None:
     """The catalog model a name or alias selects, else None."""
     found = MODELS.get(name)
@@ -306,11 +343,17 @@ class ResolvedRole:
         """Whether a reply reporting ``reported`` comes from this model."""
         return admits_model(self.model, self.pattern, reported)
 
+    @property
+    def keyless(self) -> bool:
+        """Whether this role runs on this computer and has no key, which it may do without."""
+        return on_this_computer(self.base_url) and not self.api_key
+
     def describe(self) -> dict[str, object]:
         """A JSON-ready view with the key redacted."""
+        key = "set" if self.api_key else "not_needed" if self.keyless else "missing"
         return {
             "provider": self.provider, "model": self.model, "catalog_model": self.catalog,
-            "base_url": self.base_url, "api_key": "set" if self.api_key else "missing",
+            "base_url": self.base_url, "api_key": key,
             "model_pattern": None if self.pattern is None else self.pattern.pattern,
             "sources": dict(self.sources),
         }
@@ -408,10 +451,14 @@ def resolve_role(environment: Mapping[str, str], role: Role) -> ResolvedRole:
     else:
         pattern = DEFAULT_CHAT_PATTERN if DEFAULT_CHAT_PATTERN.fullmatch(wire) else None
     key = _read(environment, role, "API_KEY")
-    if key is None and provider.api_key_variable:
+    here = on_this_computer(base_url)
+    named = sources["provider"] != "default" or sources["base_url"] == provider.base_url_variable
+    if key is None and provider.api_key_variable and (named or not here):
         value = environment.get(provider.api_key_variable, "").strip()
         key = (provider.api_key_variable, value) if value else None
-    if key is None and role != "chat":
+    if key is None and role != "chat" and (
+        not here or on_this_computer(resolve_role(environment, "chat").base_url)
+    ):
         key = _read(environment, "chat", "API_KEY")
     if key is not None:
         sources["api_key"] = key[0]
@@ -422,16 +469,9 @@ def resolve_role(environment: Mapping[str, str], role: Role) -> ResolvedRole:
     )
 
 
-def describe_roles(environment: Mapping[str, str]) -> dict[str, object]:
-    """Every role's resolved settings with keys redacted, or the refusal of a role that
-    does not resolve (its code and message, which never hold a value)."""
-    described: dict[str, object] = {}
-    for role in ROLES:
-        try:
-            described[role] = resolve_role(environment, role).describe()
-        except QuoteMemError as error:
-            described[role] = {"error": error.code, "message": str(error)}
-    return described
+PROFILE_EXTENSION: Final = "quotemem_model"
+"""The request extension with the `ChatModelProfile` a chat call reads its replies by. It never
+leaves the process."""
 
 
 @dataclass(frozen=True)

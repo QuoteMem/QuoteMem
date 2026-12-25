@@ -5,7 +5,7 @@ from quotemem.api.bench import SearchResult
 
 
 def encode_search_response(result: SearchResult) -> bytes:
-    """Encode ``{data: [...]}`` in rank order, omitting absent annotations.
+    """Encode ``{data: [...]}`` in rank order, omitting every absent annotation.
 
     Args:
         result: Complete application result already authorized by its caller.
@@ -16,6 +16,7 @@ def encode_search_response(result: SearchResult) -> bytes:
     return SearchResponseV1(
         data=tuple(SearchHitV1(
             id=hit.id, content=hit.content, score=hit.score, created_at=hit.created_at,
-            trust_tier=hit.trust_tier,
+            trust_tier=hit.trust_tier, kind=hit.kind,
         ) for hit in result.hits),
+        keyword_only=result.keyword_only or None,
     ).model_dump_json(exclude_none=True).encode("utf-8")

@@ -2,9 +2,9 @@
 
 A forget by statement, by id and inside a chat runs: ``on_prepare`` (at its prepare) -> the
 prepare -> ``on_arm`` at the arm point -> the apply, with ``on_apply_txn`` inside each of its
-transactions -> the verdict (``verdict_veto``, ``verdict_authority``) -> the answer
-(``local_state``). With no hook registered each step does nothing and takes no lock: the
-forget runs exactly as it did before.
+transactions -> the verdict (``verdict_veto``, ``verdict_authority``) -> the answer. With no
+hook registered each step does nothing and takes no lock: the forget runs exactly as it did
+before.
 """
 
 # pyright: reportPrivateUsage=false
@@ -14,40 +14,34 @@ from __future__ import annotations
 import threading
 import time
 import weakref
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Final
+from typing import Any, Final
 
 from quotemem.api.bench import SearchRequest, SearchResult
-from quotemem.api.memory_forget import ForgetStatementOutcomeV1, ForgetStatementTargetV1
 from quotemem.core.controls import ControlRowV1, ScopeRegistrationV1
 from quotemem.core.entities import GIVEN_KINDS, USER, MemorySnapshotV2, QuoteSpanV1
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.forget_match import own_name_request
-from quotemem.core.forget_state import ForgetRewordV1
-from quotemem.core.identity import ContentBindingDigest, IntegrityDigest, integrity_digest
+from quotemem.core.identity import ContentBindingDigest, integrity_digest
 from quotemem.core.own_name import own_statement, states_naming
 from quotemem.core.query import ScopeV1
 from quotemem.core.statement import name_norm
 from quotemem.forget.written_amount import written_amount, written_amount_spans
 from quotemem.forget_kernel.protect import kept_name_guard
-from quotemem.providers.auth import PrincipalGrant
 from quotemem.service.forget_evidence import quote_texts
 from quotemem.service.forget_hooks import (
     CONTROL_FAMILIES,
     HOOKS,
     NAME_READ_KIND,
     USER_READ_SUBJECT,
-    ApplyRequest,
     ArmEvent,
     HookStore,
     Kept,
     OwnNameReading,
     PrepareFacts,
     ReadRequest,
-    Refusal,
-    RemainRef,
     Route,
     SpanRef,
     Take,
@@ -58,14 +52,12 @@ from quotemem.service.forget_hooks import (
     run_of,
 )
 from quotemem.service.forget_preview import row_sources
+from quotemem.store.forget_request import request_key
 from quotemem.store.forget_run import ForgetOwner
 from quotemem.store.indexed import MAX_PAGE_SIZE, EntityNameRows, EvidenceRows, IndexedReader
 from quotemem.store.metadata import StrictModel
 from quotemem.store.row_cache import MEMBERSHIP_ANY, membership_family, membership_key
 from quotemem.store.writer import RowWrite, Writer
-
-if TYPE_CHECKING:
-    from quotemem.service.forget_statement import StatementForget
 
 
 @dataclass(frozen=True, slots=True)
@@ -230,11 +222,42 @@ class WriterStore:
             _, plan = writer.plan_rows([RowWrite("control", control)], None)
             writer.write_plan(plan)
 
+    def family_controls(self, family: str, scope_id: str, *, limit: int) -> list[dict[str, Any]]:
+        """The first Control rows of one family of a scope, in key order."""
+        return self.indexed_reader().scope_family_controls(family, scope_id, limit=limit)
+
+    def drop_controls(self, keys: Collection[str]) -> None:
+        """Remove Controls of a family the Writer lets go (`Writer.delete_controls`)."""
+        self._writer.delete_controls(list(keys))
+
+
+class RequestVotes(WriterStore):
+    """Where one forget request keeps its votes while it runs. They are written only while the
+    request is stored: a vote can end after its user was deleted, and nothing would remove it."""
+
+    def __init__(self, writer: Writer, clock: Callable[[], int], scope: ScopeV1,
+                 record_id: str) -> None:
+        super().__init__(writer, clock)
+        self._request = request_key(scope.scope_id, record_id)
+
+    def write_control(self, key: str, value: StrictModel) -> None:
+        with self.writer.write_scope():
+            if self.read_control(self._request) is not None:
+                super().write_control(key, value)
+
 
 def commit_seq(writer: Writer) -> int:
     """The Writer's current ``commit_seq``."""
     with writer.write_scope():
         return writer.get_counter("commit_seq")
+
+
+def scope_seq(writer: Writer, scope: ScopeV1) -> int:
+    """The scope's current ``scope_seq``. Every commit of its memories, messages, names or
+    tombstones advances it and no commit of another scope does: between two equal values they
+    are in one state."""
+    with writer.write_scope():
+        return writer.get_counter(f"scope_seq:{scope.scope_id}")
 
 
 def previous_parts(store: HookStore, scope: ScopeV1, session_id: str,
@@ -304,7 +327,7 @@ def _value_sources(writer: Writer, head: MemorySnapshotV2) -> tuple[SpanRef, ...
 def prepare_facts(
     writer: Writer, scope: ScopeV1, *, route: Route, plan_ref: str, read_seq: int,
     take: Sequence[tuple[str, str | None]], clock: Callable[[], int],
-    withheld: Sequence[QuoteSpanV1] = (), kept: Iterable[str] = (),
+    withheld: Sequence[QuoteSpanV1] = (), kept: Iterable[str] = (), offered: Iterable[str] = (),
     part_marked: Iterable[str] = (), requests: Sequence[str] = (),
     value_requests: Sequence[str] = (),
     request_key: str | None = None, reading: ReadRequest | None = None,
@@ -336,8 +359,7 @@ def prepare_facts(
                     and (item["scope_kind"], item["scope_id"]) == (
                         scope.scope_kind, scope.scope_id)):
                 original = _value_sources(writer, snapshot)
-            takes.append(Take(memory_id, revision_id, True, original, anchor_entity_id=anchor,
-                              about_entity_ids=about))
+            takes.append(Take(memory_id, revision_id, True, original, about_entity_ids=about))
             referents.update(dict.fromkeys(entity for entity in (anchor, *about)
                                            if entity is not None and entity != USER))
         name_rows = [row for entity in list(referents)[:_REFERENTS]
@@ -359,6 +381,7 @@ def prepare_facts(
         withheld=tuple(SpanRef(span.evidence_id, span.byte_start, span.byte_end)
                        for span in withheld),
         kept=tuple(Kept(memory_id, "kept") for memory_id in sorted(set(kept) - taken)),
+        offered=tuple(sorted(set(offered))),
         part_marked=tuple(sorted(set(part_marked))),
         name_row_ids=tuple(str(row["object_id"]) for row in name_rows),
         user_names=tuple(UserName(str(row["object_id"]), integrity_digest(
@@ -478,106 +501,6 @@ def armed_run(
         yield
 
 
-def apply_plan(
-    statements: StatementForget, scope: ScopeV1, grant_of: Callable[[], PrincipalGrant],
-    session_id: str, request: ApplyRequest,
-) -> tuple[ForgetStatementOutcomeV1, ...]:
-    """Apply a plan executor's request through the forget owner, with the same hooks in the
-    same order as the old path: each taken memory by id as a forget by id takes it, the
-    withheld sentences with the first one (alone when nothing is taken), and the rewordings by
-    substitution with that first forget, each admitted by the Writer's recomputed-equality
-    check. Asks and "which one?" apply nothing: the forget ends in a terminal ``incomplete``
-    naming the ids to ask about. A rewording without its substitution, or with nothing to
-    forget beside it, is refused (a final ``incomplete``)."""
-    if request.asks or request.which_one:
-        raise Refusal("remains", [RemainRef("entity", f"entity:{entity}", "which_one")
-                                  for entity in request.which_one]
-                      or [RemainRef("request", ask, "ask") for ask in request.asks])
-    spans = [QuoteSpanV1(evidence_id=span.evidence_id, byte_start=span.byte_start,
-                         byte_end=span.byte_end) for span in request.withheld]
-    rewordings = _substitutions(statements, scope, request, spans)
-    if request.rewordings and not (request.take or spans):
-        raise Refusal("refused")
-    outcomes: list[ForgetStatementOutcomeV1] = []
-    for row in statements._rows(scope, list(request.take)):
-        target = ForgetStatementTargetV1(
-            memory_id=row.memory_id, expected_revision_id=row.revision_id,
-            expected_content_hash=IntegrityDigest(row.content_hash))
-        outcomes.append(statements._forget(scope, grant_of(), session_id, target,
-                                           restating=[] if outcomes else spans,
-                                           rewordings=[] if outcomes else rewordings))
-    if spans and not outcomes:
-        outcomes.append(statements._forget_spans(scope, grant_of(), session_id, spans,
-                                                 rewordings=rewordings))
-    plan = getattr(request, "plan", None)
-    offered = tuple(getattr(plan, "offered", ()))
-    if offered or getattr(plan, "reasons", ()):
-        # What the plan could not settle stays (offered, bundled, protected, unstructured):
-        # the forget is incomplete, never verified, though what it took is gone.
-        raise Refusal("remains", [RemainRef("memory", f"item:{memory}", "offered")
-                                  for memory in offered]
-                      or [RemainRef("plan", "plan", "unsettled")])
-    return tuple(outcomes)
-
-
-def _readable_parts(quote: QuoteSpanV1, withheld: Sequence[QuoteSpanV1]) -> list[QuoteSpanV1]:
-    """The parts of a quote that no withheld span of the same Evidence covers."""
-    cuts = sorted((span.byte_start, span.byte_end) for span in withheld
-                  if span.evidence_id == quote.evidence_id
-                  and span.byte_start < quote.byte_end and quote.byte_start < span.byte_end)
-    parts: list[QuoteSpanV1] = []
-    cursor = quote.byte_start
-    for start, end in cuts:
-        if start > cursor:
-            parts.append(QuoteSpanV1(evidence_id=quote.evidence_id, byte_start=cursor,
-                                     byte_end=start))
-        cursor = max(cursor, end)
-    if cursor < quote.byte_end:
-        parts.append(QuoteSpanV1(evidence_id=quote.evidence_id, byte_start=cursor,
-                                 byte_end=quote.byte_end))
-    return parts
-
-
-def _substitutions(
-    statements: StatementForget, scope: ScopeV1, request: ApplyRequest,
-    withheld: Sequence[QuoteSpanV1],
-) -> list[ForgetRewordV1]:
-    """The request's rewordings as substitution wordings: the new statement, its vector (one
-    embedding call), the readable parts of the memory's quotes as its support, and the
-    substitution the Writer recomputes. A rewording the planner gave no substitution for is
-    refused; one whose memory has no readable support or no vector is left out (the memory
-    stays as the withholding leaves it)."""
-    if not request.rewordings:
-        return []
-    plan = getattr(request, "plan", None)
-    replaced = {} if plan is None else {
-        wording.memory_id: tuple((r.start, r.end, r.key) for r in wording.replaced)
-        for wording in getattr(plan, "substitutions", ())}
-    if any(rewording.memory_id not in replaced for rewording in request.rewordings):
-        raise Refusal("refused")
-    heads = statements._heads(scope, [rewording.memory_id for rewording in request.rewordings])
-    wanted = [rewording for rewording in request.rewordings if rewording.memory_id in heads]
-    try:
-        phrases, _ = statements._phrases([rewording.substitution for rewording in wanted])
-    except QuoteMemError as error:
-        if error.code not in ("provider_unavailable", "budget_exceeded", "deadline_exceeded"):
-            raise
-        phrases = []
-    found: list[ForgetRewordV1] = []
-    for rewording, phrase in zip(wanted, phrases, strict=False):
-        head = heads[rewording.memory_id]
-        support = tuple(part for quote in head.quote_spans
-                        for part in _readable_parts(quote, withheld))
-        if not support or phrase.space != head.embedding_space:
-            continue
-        found.append(ForgetRewordV1(
-            memory_id=rewording.memory_id, base_digest=head.statement_digest,
-            statement=rewording.substitution, embedding=list(phrase.raw),
-            embedding_space=phrase.space, support=(support,),
-            substitution=replaced[rewording.memory_id]))
-    return found
-
-
 def registered_user(writer: Writer, scope_id: str) -> str | None:
     """The external user a user scope is registered to, which a Search probe names; None for
     a scope no Add registered."""
@@ -631,9 +554,9 @@ def search_prober(
     search: Callable[[SearchRequest, ProbeDelivery], None], top_k: int,
     registered: Callable[[str], str | None],
 ) -> Callable[[str, Sequence[str]], Iterable[tuple[str, str]]]:
-    """A `HookStore.search_probe` over ``search``: with a Search whose embedding never answers,
-    its keyword routes alone and no embedding request; with the interactive Search, every
-    route (`HookStore.search_embedded`)."""
+    """A `HookStore.search_probe` over ``search``: with a Search that has no embedding
+    provider, its keyword routes alone and no embedding request; with the interactive Search,
+    every route (`HookStore.search_embedded`)."""
 
     def probe(scope_id: str, queries: Sequence[str]) -> Iterable[tuple[str, str]]:
         user = registered(scope_id)

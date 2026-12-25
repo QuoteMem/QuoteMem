@@ -11,7 +11,7 @@ from pathlib import Path
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
 
-from quotemem.agent.routing import EMBEDDING_PROBE_EXTENSION, ProviderRoutes
+from quotemem.agent.routing import ProviderRoutes
 from quotemem.agent.settings import CANONICAL_EMBEDDING_BASE_URL
 from quotemem.core.calibration import REFERENCE, Calibration, CalibrationError, fit, samples
 from quotemem.core.errors import QuoteMemError
@@ -58,7 +58,6 @@ def _measure(client: httpx.Client, routes: ProviderRoutes) -> list[float]:
                 "encoding_format": "float",
             },
             timeout=command.timeout if command else 60,
-            extensions={EMBEDDING_PROBE_EXTENSION: True},
         )
         response.raise_for_status()
         try:

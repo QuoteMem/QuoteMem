@@ -4,8 +4,8 @@ This page covers installing the Python package, running `quotemem serve` and its
 
 ## Start fresh
 
-**From 0.6.1, 0.6.2 or 0.6.4, keep your folder.** 0.6.5 opens their data folder as
-it is. Stop the service, update QuoteMem and start it again.
+**From 0.6.1 or later, keep your folder.** The new release opens it as it is.
+Stop the service, [update QuoteMem](agents.md#update-quotemem) and start it again.
 
 **From 0.6.0 or an earlier release, start with an empty folder. Import your
 conversations.** Before you start the new release, quit connected agents and
@@ -17,7 +17,19 @@ for the default location.
 
 If QuoteMem finds a store from 0.6.0 or earlier, it stops with a message and
 leaves your memories as they are. `export`, `rebuild` and `compact` refuse it
-too. The release that made the store can still open it.
+too. The release that made the store can still open it, once the folder is back
+in its old place.
+
+**A store opens only in the folder it was made in.** A folder that you move or
+copy to another place is refused with a message and stays as it is. Move it
+back, or [rebuild it](architecture.md#export-rebuild-and-deleting-a-user) into a new
+folder with this release. An earlier release leaves out the privacy data you kept,
+unless you add `--privacy-data keep`.
+
+**Do not go back to an earlier release** once this one has used your folder. The
+earlier release may refuse to start. Or it starts and shows your memories, but
+stores no new message. Nothing is lost: start this release again on the same
+folder, and it goes on with the messages that waited.
 
 After setup, [import past conversations](#import-past-conversations) from
 Claude Code, Codex or Cursor. Import reads the original chat files. It
@@ -40,11 +52,11 @@ Run the service without installing it, or install the `quotemem` command:
 
 ```bash
 uvx quotemem serve       # run it straight from PyPI
-pip install "quotemem>=0.3"   # or install it, then run `quotemem serve`
+pip install quotemem     # or install it, then run `quotemem serve`
 ```
 
 On a Linux desktop the tray icon also needs the `tray` extra:
-`uvx --from "quotemem[tray]" quotemem serve` or `pip install "quotemem[tray]>=0.4"`
+`uvx --from "quotemem[tray]" quotemem serve` or `pip install "quotemem[tray]"`
 ([Tray icon](configuration.md#tray-icon)).
 
 Or install from a clone:
@@ -112,11 +124,18 @@ quotemem serve   # http://127.0.0.1:28765; the bearer token goes to <data-dir>/t
   when the system tells (on Windows, a port in a reserved range is named as
   such) and how to choose another port.
 - The main service listens on loopback only, unless `--allow-remote` is given.
+- A proxy on this computer that serves other computers must add their address
+  (`X-Forwarded-For`). Without it the service knows only the address a request
+  names (`Host`), and the caller writes that: a holder of the token who names
+  this computer there can change its settings from another one.
 - Data lives in `QUOTEMEM_DATA_DIR` or `--data-dir` (default
   `$XDG_DATA_HOME/quotemem` or `~/.local/share/quotemem`). By default every
-  request uses the service's one main user, whatever `user_id` it names; in
-  multi-user mode one store serves every `user_id`, each in its own scope
-  ([Which user](#which-user)).
+  request uses the service's one main user, whatever `user_id` it names,
+  unless it names a [dataset](#datasets); in multi-user mode one store serves
+  every `user_id`, each in its own scope ([Which user](#which-user)).
+- Only your account can open the data folder. QuoteMem sees to that itself, also
+  when another program made the folder ([Who can open the data
+  folder](#who-can-open-the-data-folder)).
 - To delete a whole data folder, stop the service first. The store keeps
   some of its folders read-only, so a plain `rm -rf` stops with "Permission
   denied"; make them writable first:
@@ -136,11 +155,35 @@ quotemem serve   # http://127.0.0.1:28765; the bearer token goes to <data-dir>/t
   unreachable, the memory routes and `GET /health` answer 503 with
   `Retry-After`, and `GET /agent/status` says what is failing and how to fix
   it.
-- Stop it with Ctrl-C; it drains in-flight requests before it exits.
-  Once it is stopping, it answers every request except a `GET` with 503
-  `service_stopping` and `Retry-After`, so a plugin keeps the turn and sends
-  it again after the next start. An Add it already accepted is completed
-  after that start.
+- Stop it with Ctrl-C. It does not wait for an Add still in work: that Add gets
+  503 `service_stopping` with `Retry-After`. At the same time the port closes,
+  so a new request of any kind cannot connect. Send both again after the next
+  start, as the plugins do. An Add whose words were saved is finished after
+  that start in any case.
+- When the disk with the memories is full, the requests that need it answer
+  503 `storage_full`; when it cannot be read or written, 503
+  `storage_failed`; both with `Retry-After`. Nothing stored is lost. Free some
+  space or repair the disk: the service goes on by itself, finishes a forget
+  that was interrupted, and takes the same request again. It needs no restart.
+  A start on such a disk ends and says so; start the service again once the
+  disk works.
+- A request that needs a model gets 429 while none answers. `status: deferred` in
+  that answer says that waiting a moment does not help: a daily cap is reached
+  (`spend_cap_reached`), or the provider said for how long it refuses
+  (`provider_unavailable`). `reset_after_seconds` is the time until that ends by
+  itself. The tools tell the user at once instead of trying again.
+- When the computer's clock is set back, the service goes on from the time it
+  had reached until the clock has caught up. New memories carry that time.
+- When the memory file is damaged or replaced while the service runs, the
+  service writes nothing more to it and answers 503 `service_unhealthy`.
+  Stop it, put the right file back and start it again.
+- A start checks the memory files, their indexes included. It ends on a damaged
+  one before it answers anything, and names the file and what helps. Put a
+  sound copy of the whole data folder in its place. Without one, copy the folder
+  and run `quotemem compact`: it makes the indexes anew from the rows, without a
+  model call, but it cannot mend a row. If the next start ends too,
+  `quotemem rebuild --from OLD --to NEW` stores the messages that can still be
+  read.
 
 Write a conversation turn, then search it. The token file is `token` in the
 data directory; with `--data-dir`, use that directory instead. If
@@ -153,18 +196,33 @@ TOKEN_FILE="${QUOTEMEM_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/quotemem}/
 curl -s http://127.0.0.1:28765/memory/add \
   -H "Authorization: Bearer $(cat "$TOKEN_FILE")" \
   -H "Content-Type: application/json" \
+  -H "x-quotemem-client: my-tool" \
   -d '{"user_id": "u1", "session_id": "s1", "request_id": "r1",
        "messages": [{"role": "user", "content": "I moved to Lisbon last spring."}]}'
 
 curl -s http://127.0.0.1:28765/memory/search \
   -H "Authorization: Bearer $(cat "$TOKEN_FILE")" \
   -H "Content-Type: application/json" \
+  -H "x-quotemem-client: my-tool" \
   -d '{"user_id": "u1", "query": "Where do I live?"}'
 ```
 
+- Write your program's name in place of `my-tool`: the header tells the service
+  which tool sends the request, and the console shows it by that name
+  ([Name your tool](#name-your-tool)).
 - `/memory/add` returns after the new memories are stored and searchable.
   With the header `Prefer: respond-async` it answers `202` as soon as the
   turns are durably saved; send the same request again to read the result.
+- While the model provider is down or refuses its key, a saved Add waits: it
+  answers `202` (`429` without that header), asks the provider again every 15
+  to 60 seconds, also after a restart, and finishes by itself when the
+  provider answers. When the provider answers other requests but not the
+  message's own, the Add ends `partial` with `agent.waiting`, the user's next
+  message goes on, and the message is read again later
+  ([Messages that wait](#messages-that-wait)).
+- What the user says meanwhile is saved too and follows in the order it was
+  sent. Erasing the user does not wait for the provider: it ends the waiting
+  messages with everything else.
 - What the user said in a saved message is usually searchable as a message hit
   within about a second, before its memories are made, even while the user's
   earlier messages are still being read into memory. Such a hit ends with the
@@ -246,7 +304,11 @@ curl -s http://127.0.0.1:28765/memory/search \
   (`interactive`) shows them; `QUOTEMEM_EARLY_SEARCH=0` turns this off.
 - `/memory/add` and `/memory/search` take the AMLB `/add` and `/search`
   bodies, relaxed for ordinary chat: `user_id`, `session_id`, `request_id`
-  and `top_k` may be omitted.
+  and `top_k` may be omitted. Each hit of `/memory/search` has its `kind`: a
+  `memory`, or a `message` of a conversation. The answer has
+  `"keyword_only": true` when only words were compared, because the embedding
+  model refused or was late; it can then have no hit although a memory
+  answers the question. (The Search profile `bench` sends neither field.)
 - Session IDs can be conversation titles. After a forget, QuoteMem checks
   them locally against the user's forgotten values. A matching title is
   null in import previews and System data, including filters and statistics.
@@ -268,27 +330,33 @@ curl -s http://127.0.0.1:28765/memory/search \
   at that time (480 for UTC+8, -300 for UTC-5); an ISO 8601 timestamp with an
   offset (`2026-11-28T07:30:00+08:00`) gives it too. It is a whole number of
   minutes from -1080 to 1080 (18 hours either side of UTC), and an offset
-  other than 0 needs a `timestamp`; any other value makes the Add invalid.
+  other than 0 needs a `timestamp`; any other value makes the Add invalid, as
+  does a time outside the years 1 to 9999.
   With an offset, such dates count from the sender's own day, month and year,
   a time in hours ("3 hours ago") is the moment it names, and Search shows
   the message's date as the sender's day. Without one, they count in UTC. The
   plugins send a timestamp with each timed message they save, and its offset
-  with it (none when the computer is on UTC); the MCP tool `quotemem_add`
-  sends neither.
+  with it (none when the computer is on UTC). The MCP tool `quotemem_add` dates
+  its messages with the time of the call.
 - In the `agent` Add mode (the default), a `user` message is the user's own
   words. A `speaker` or `source_participant` set on it is ignored, so
   first-person facts and updates always bind to the user. Put another person's
   words in the content with a line label (`Alice: I moved to Lisbon.`). An
-  `assistant` message keeps its `speaker`. To save a conversation between
-  the user and another person, send that person's turns as `assistant`
-  messages with their name as `speaker`; what they say about themselves is
-  then saved under them. Without a `speaker`, two people who address each
-  other by name are read the same way. The `lean-local` and `full` Add
+  `assistant` message keeps its `speaker` when the Add says
+  `"source_metadata_version": 1`; without that field no speaker is read. To
+  save a conversation between the user and another person, send that field
+  and that person's turns as `assistant` messages with their name as
+  `speaker`; what they say about themselves is then saved under them. Without
+  a `speaker`, two people who address each other by name are read the same
+  way. To save a chat with an AI, begin the `session_id` with `qm-ai-chat:`
+  ([Datasets](#datasets)). With the field, the `lean-local` and `full` Add
   modes keep the `speaker` of every message. `quotemem rebuild` applies the
   rule of the new store's Add mode. The MCP tool `quotemem_add` sends a
   `speaker` only on `assistant` messages, in every Add mode.
 - A successful Add also carries an `agent` object: `status` (`stored`,
-  `partial` when a fact was rejected or left unresolved, or `deleted` when the
+  `partial` when a fact was rejected or left unresolved or messages wait to
+  be read again (`waiting`, as in [Messages that wait](#messages-that-wait)),
+  or `deleted` when the
   Add is a resend of one said before its user was deleted: nothing is stored
   again and every count is 0), `reasons` (the
   reason codes of those facts, with counts), `items` (each fact's category,
@@ -302,13 +370,16 @@ curl -s http://127.0.0.1:28765/memory/search \
   does not exist, with no reference, id or time of it, and `/memory/add-results`
   leaves the item out), `added` (how many new memories a read still shows) and
   `forgets` (what each forget request in the chat did:
-  `withheld_spans` counts the sentences restating the fact withheld besides
-  the forgotten memories' own quotes; a request whose forget could not run is
+  `withheld_spans` counts the sentences in which words are hidden, those the
+  forgotten memories quote included and the request's own not; where one
+  message tells the fact and asks to forget it, the fact's sentence there is
+  not counted either; a request whose forget could not run is
   `not_done`, with a `message`: nothing was forgotten, and asking again
   retries it; so is a sentence that may ask to forget something and could not
   be read for sure: say plainly what to forget; a `which_one` with
   `part_only: true` asked for only a part of what a memory says: ask which
-  words to forget). `/memory/forget/prepare` marks such a `which_one` the same
+  words to forget; `null` when the report could not be read: send the same Add
+  again). `/memory/forget/prepare` marks such a `which_one` the same
   way. In a folder that keeps secrets, a forget confirmation that cannot
   first record which kept values it hides answers 503 `service_unhealthy`
   (retryable) and forgets nothing.
@@ -346,14 +417,20 @@ Routes:
 | `POST /memory/list` | One page of a user's memories, with their status and quotes ([List the memories](cli.md#list-the-memories)) |
 | `POST /memory/graph`, `POST /memory/graph/mark` | The console's reads for the Memory universe and the Memory web: all of a user's memories with their entities; a mark that changes with each forget ([Memory graph](#memory-graph)) |
 | `POST /memory/sessions`, `POST /memory/messages` | The console's reads for the Original text: a user's conversations; one conversation's messages in their own words, with what a forget withheld left out ([Original text](#original-text)) |
-| `POST /memory/forget/prepare` | Preview a forget by `statement`, `memory_id` with `expected_revision_id`, `memory_ids`, or `conversation` |
+| `POST /memory/forget/prepare` | Preview a forget by `statement`, `memory_id` with `expected_revision_id`, `memory_ids`, `conversation`, or `delete_sources` |
 | `POST /memory/forget/confirm` | Send back the preview’s `confirmation` unchanged ([Forget replies](#forget-replies)) |
+| `POST /memory/forget/read` | For a plugin: whether a message of the user asks to forget something, and what |
+| `POST /memory/neighbourhood` | The console's read of what surrounds one memory ([Original text](#original-text)) |
+| `POST /memory/add-held`, `POST /memory/add-review` | What an Add held back, and your decision about it ([Review held items](#review-held-items)) |
+| `POST /memory/system/stats`, `tables`, `rows` | The console's reads for **System data** |
 | `POST /agent/history` | For a plugin on this computer: `{"user_id", "texts"}` in, the ranges to mask in each text and the user's history `generation` out ([History check](#history-check)) |
 | `GET /agent/ready` | 200 once serving (no token) |
-| `GET /agent/listener` | With `x-quotemem-challenge`: proof that this service holds the token, for the address and port it listens on (no token sent; only on a loopback address, to a client on this computer); the plugins and the `quotemem` commands check it before they send the token (a `localhost` URL is checked and used as 127.0.0.1) |
+| `GET /agent/listener` | With `x-quotemem-challenge`: proof that this service holds the token, for the address and port it listens on (no token sent; only to a client on this computer that asks at that port by that address or `localhost`); the plugins and the `quotemem` commands check it before they send the token (a `localhost` URL is checked and used as 127.0.0.1) |
 | `GET /agent/status` | Phase, store binding, provider health and counters, without content |
+| `POST /agent/settings` | Change a setting while the service runs, on this computer only ([Changing a setting](configuration.md#changing-a-setting-while-the-service-runs)) |
+| `POST /agent/remove-kept/<action>` | Count the privacy data that is stored but hidden, or remove it for good, on this computer only ([Remove for good what was kept](configuration.md#remove-for-good-what-was-kept)) |
 | `POST /agent/admin/delete-user` | Erase one user |
-| `POST /agent/admin/repair` | Inspect, resume or skip a quarantined user |
+| `POST /agent/admin/repair` | Send `user_id` and `action` to inspect (`inspect`, the default) or resume (`resume`) a stopped Add, including one in quarantine |
 | `GET /health` | 200 once the store is open and accepts traffic, 503 before |
 
 ### Forget replies
@@ -369,28 +446,38 @@ again and show the new plan.
 **Questions.** A `choose` reply from `POST /memory/forget/prepare` or
 `POST /memory/forget/read` carries `choices` and a `choose_ref`.
 An Add can also report a question in `agent.forgets[]`. Show each
-choice’s number (`n`, 1 to 5) with its `statement`. Preserve the numbering even
-when two entries have the same `memory_id`.
+choice’s number (`n`, 1 to 5) with its `statement`. Words of a message, and
+choices that read alike, carry the sentence they stand in. Where that is the same too,
+the day it was said on follows it (`2026-12-15`). Preserve the numbering even when two
+entries have the same `memory_id`.
 
 | Optional `choices[].takes` | What choosing this number does |
 |---|---|
 | `part` | Remove a detail. The statement shows what stays. |
 | `nothing` | Keep this memory unchanged. |
-| `whole` | Remove the whole memory shown. |
+| `whole` | Remove the whole memory shown. With `memory_id` null, remove the words shown from a message. |
 | Absent | An ordinary numbered match. |
 
 For a direct preview, send the latest `choose_ref` and the reply as
 `statement` to prepare again for the same user and session. Use one
 explicit number for alternatives on the same memory. Separate matches
-can be chosen together by number. If another list comes back, show it
+can be chosen together by number. An answer that picks two alternatives, or
+says “all” of a list that holds some, takes nothing: the same list comes back
+with the account’s `reason` `unclear`. An answer in words does what the number
+of the line it names does, in an Add, a read and a prepare alike. The list comes
+back when it names none for sure. If a line can no longer be shown, the question
+is over and the `reason` is `expired`. If another list comes back, show it
 and use its reference. A new list keeps the original ten-minute deadline.
 For `which_one` with `part_only: true`, ask which detail to remove.
 
-**Nobody there.** A request in an import, in an Add that holds more than one
-user message or in a message dated more than 30 days from its receipt never
-ends in a question. What stays unclear is left and named. A prepare counts as
-sent by a person. Send `"unattended": true` with an Add or a prepare, or set
-[`QUOTEMEM_UNATTENDED=1`](configuration.md#quotemem-serve) for the service,
+**Nobody there.** A prepare counts as sent by a person. An Add can ask a
+question only for one live user turn. It must have exactly one user message,
+with no `forget_turn_key`, `speaker` or `source_participant`. It must not
+have `undated_import` set to true. Its date, if given, must be within 30
+days of receipt.
+The Add must omit `source_metadata_version`. Otherwise what stays unclear
+is left and named. Send `"unattended": true` with an Add or a prepare, or set
+[`QUOTEMEM_UNATTENDED=1`](configuration.md#settings) for the service,
 if nobody reads the answers. `quotemem bench serve` starts that way; `0` turns
 it off.
 
@@ -399,12 +486,54 @@ it off.
 `agent.forgets[]`, or inside `receipt` when prepare returns the result
 for an existing `request_key`.
 
-- `still_mentions` lists one to five memories the user can still read.
+- `still_mentions` lists one to five other memories the user can still read.
   Each entry has two strings, `memory_id` and `statement`. The statement
-  is the current text of the surviving memory.
-- `still_mentions_more` is the positive integer count beyond those shown.
+  is the current text of the surviving memory. What is still there of the
+  memories the request itself named is in `account` alone.
+- `still_mentions_more` is the positive integer count of the others: those
+  beyond five, and those marked sensitive, whose text only a question shows.
   Each field is omitted when its count is zero. Other reasons for an
   incomplete result can still appear in `remains`.
+
+**The account.** Every reply to a request to forget carries `account`:
+the confirm response, each Add result in `agent.forgets[]`, the `receipt`
+of a repeated `request_key`, a prepare that issues no confirmation, and every
+reply with `choices`, also of a read. The
+same request gives the same account by every route, again and after a
+restart. `message` is worded for each reply, from the user's current list.
+
+| Field | Meaning |
+|---|---|
+| `state` | `asks` while a question waits, even if part is done. Otherwise `nothing` if nothing changed, `forgotten` if the change is complete, `partly` if something changed but something remains or could not be checked. |
+| `reason` | Why nothing, or not everything, happened: `nothing_matched`, `refused` (what looked close was read as something else), `held` (it was read as meant, and a rule kept it because more could go with it), `undecided` (the readings did not agree), `unfinished` (a step could not be completed; ask again), `unclear` (beside `choices`: the answer did not say for sure which lines it picks), `declined` (the message after the question picked no line that takes anything) or `expired` (the question was no longer open, so its answer took nothing). A place that nobody read for want of room is no `unfinished` step: it is in `left` as `unchecked` |
+| `gone`, `reworded` | The memory ids no read shows any more, and those that now read otherwise |
+| `sentences` | How many sentences have words hidden, without the request's own |
+| `left` | What can still be read, or was not checked, in the form of `remains`. Beside `choices`: what may be meant too and no line takes, `protected` where a line would take words that stay |
+| `kept` | What shows the asked words and stays, because it was read as something else, the user did not pick it, or it only gives the date of what went as the date of another fact |
+| `unread` | How many places are still open beyond those listed in `left` |
+| `search` | Only when a search ended before the last memory. `checked` and `remaining` count memories and sentences. `near` is true when the rest may hold a match: `state` is then never `forgotten`, and the same request goes on from there. `stopped` is `quiet` (two pages named nothing), `budget` (its time or its calls were used up) or `unavailable` (no reader answered) |
+| `message` | The account in English, with the current text of the memories it names. A memory marked sensitive is counted and not quoted |
+
+A field that is empty is omitted, except `state`. `status` keeps its older words.
+A read with `choose_ref` says in `pick` how the question ended when the message
+took nothing of it. The answer is `no` when the reply picked nothing (`none`) or
+its list was over (`expired`). A message about something else ends the question
+(`other`), and the rest of the answer is what the message itself asks. A message
+that comes when the list is over and is no reply to it has no `pick`. The status
+`unread` says that the list is over and no model answers about the message now:
+its Add reads it later. While no model can read what an answer in words means, a
+read or a prepare with `choose_ref` fails with `provider_unavailable`. The question
+stays open until its time is up. The same message sent again, or the next one,
+answers it. A number needs no model.
+
+**After an error.** An error can come between a forget and its answer: the
+disk is full, the provider is gone, or the service stops. The answer to an Add
+or to a confirmation is then 503, with `maybe_done: true` and a `message` that
+says part of the request may be done. A confirmation that must wait is answered
+429 with both. Send the same request again, after a restart if the service
+keeps failing. The answer then comes from what is stored: `gone` names each
+memory that went, once, and `left` what is still there. A forget that ended on
+its way is not started again: ask for what is left with a new request.
 
 The service looks up readable memory matches in the user's current list
 when it delivers the reply. A replay can therefore show different text
@@ -419,11 +548,16 @@ statement alone to a model.
 
 **Partial Add.** `agent.status` describes saving the message.
 `agent.forget_status` summarizes its forget requests. Read each result
-in `agent.forgets[]` independently. For a partial save, `agent.reasons`
-maps reason codes to counts. For example, `{"identity_unresolved": 2}`
-means two facts could not be assigned to a person. A message held before
-extraction can report `possible_restatement`. A stored result has `{}`,
-and unknown item counts give `null`. In Activity, `events[].reasons`
+in `agent.forgets[]` independently. A save is `partial` if any fact was
+rejected or left unresolved, or if a saved message waits to be read again.
+For a waiting message, `agent.waiting` says since when and why
+([Messages that wait](#messages-that-wait)).
+
+`agent.reasons` counts facts by reason. For example,
+`{"identity_unresolved": 2}` means two facts could not be assigned to a
+person. A message held before extraction can report `possible_restatement`.
+The counts can be `{}` even on a partial save if only a message waits.
+Unknown counts are `null`. In Activity, `events[].reasons`
 appears only for a partial Add with known reasons. It contains positive
 counts without message text or IDs.
 
@@ -448,43 +582,77 @@ A `200` answer of `/memory/forget/confirm`, and of `/memory/add` when its
 `agent.forgets` reports an in-chat forget, carries the header
 `x-quotemem-history-generation` with the generation after that forget.
 
-To forget one conversation, copy its opaque `conversation` handle from
-`/memory/sessions` and run `quotemem forget --conversation HANDLE --user USER`.
-Review the counts and memory list, then type `yes` to confirm. Over HTTP, send
-the handle in `conversation` alongside `schema_version: 1`, `user_id`,
-`client_session_id` and `request_id` to `/memory/forget/prepare`. The preview's
-`conversation` object counts `messages`, `memories_forgotten` and `memories_kept`.
-A memory in `affected` with `effect` set to `requoted` keeps its statement and
-its independent support elsewhere. The preview includes no message text.
-Send the returned `confirmation` unchanged to `/memory/forget/confirm`.
-An import skips that user's forgotten conversation and counts its turns under
-`skipped.forgotten_conversation` in the preview and the job totals.
-
 - A successful `/memory/search` answer carries the header
   `x-quotemem-forgets`: `none` when the user has no forget on record, `some`
   when they have one, of any age and made in any way. In the agent Add mode,
   a forget the service prepared a plan for counts, even if it is never
   confirmed. The header is left out when the store cannot say. The plugins add the user's
   recent messages, which the service has not received yet, only on `none`.
-- Privacy data ([Privacy data](configuration.md#privacy-data)). `GET /agent/status` and
-  `quotemem check` always report `controls.privacy_data` (`keep` or `off`, from
-  `QUOTEMEM_PRIVACY_DATA`, `--privacy-data`, the data directory or the console's switch),
-  `controls.privacy_data_source`, `controls.privacy_data_pinned` (the variable or the flag
-  set it, so the console cannot change it) and `controls.privacy_data_hidden` (it is off in
-  a data directory that kept privacy data). `POST /agent/privacy`
-  `{"privacy_data": "off"}`, or `{"privacy_data": "keep", "confirm": "keep"}` (service token),
-  changes it, saved in the data directory
-  and applied to the next request; 409 `operation_conflict` while it is pinned. With it
-  off, every answer that carries stored text hides email addresses, phone numbers and the
-  secrets kept earlier. A forget statement's own email addresses and phone numbers are
+- Settings ([Changing a setting](configuration.md#changing-a-setting-while-the-service-runs)).
+  `GET /agent/status` and `quotemem check` report `settings`: a `revision`, which is another
+  number after every change and every start, whether the settings are `locked`, the `items`,
+  and the same items in words as `lines`. The items are the switches and every other setting
+  that is not at its default. An item has its `name`, `value`, `kind` and
+  `source` (`default`, `chosen`, `last_run`, or the variable or flag that set it), with
+  `chosen_at_ms` for a choice, `start_value`, and `note: kept_earlier_hidden` when `keep` was
+  in force in this data directory before, so that recognized values kept then are hidden now.
+  `replaced` is the choice this start's value replaced, and `set_aside` the choice that does
+  not count because the settings were locked at the start.
+  `acts` says when a change acts (`now`, `next_call`, `next_message`, `next_start` or
+  `new_folder`) and
+  `earlier` what it does to messages and memories that are there: nothing (`later`, `none`),
+  it also acts on waiting messages (`waiting`), or it hides or shows what is stored (`shown`).
+  A setting that can be changed while the service runs has `takes`, the values it accepts,
+  `confirm`, the one a change must confirm, and `locked_by`, what locked the settings; any
+  other has `given_with`, the variable or flag that gave it at this start, or that can give it.
+- `POST /agent/settings` `{"name": "privacy_data", "value": "off"}` changes a setting (service
+  token, only on the computer the service runs on; any other computer gets 404). It answers
+  the item with the new `revision`. `value: null` drops the choice. Turning `privacy_data` to
+  `keep` needs `"confirm": "keep"` too, else 400 `confirm_needed`; other refusals are 400
+  `invalid_value` and `price_needed` (a budget without the price of a model in use), 409
+  `not_a_switch` and `settings_locked`, and 500 `settings_not_saved` when
+  the data directory could not be written, in which case nothing changed. `follow_up: failed`
+  in the answer says that the change holds, but the service could not flush the data directory
+  to the disk or could not empty one of its caches: restart it.
+  `models` takes an object of the parts to change (`chat_model`, `chat_base_url`, `chat_api_key`,
+  …; `null` takes a part's own value away) and `since`, the `revision` it was made from. It
+  answers after one call to each new model. It can also be refused with 400 `key_required` (an
+  address without the key it needs, [Models](configuration.md#models)) and
+  `provider_unavailable` (a model that did not answer), and with 409 `settings_changed` when the
+  models were changed after `since`. No answer holds a key.
+- `POST /agent/remove-kept/<action>` takes a JSON object, `{}` where nothing is named. `look`
+  counts, `list` `{"look", "start"}` shows 50 memories as they will read, `confirm` `{"look"}`
+  removes for good what that look counted, and `stop`, `resume` and `end` steer it. Each but
+  `list` answers with what `status` answers: `state` (`idle`, `looking`, `looked`, `removing`,
+  `stopped`, `failed`, `incomplete` or `done`), `off`, `held`, `look`, `job`, `error`, `result`
+  and `blocked`. In a `result`, `files` counts the files that were read, `short` the values that
+  could be checked only in the entries, `inside` the values whose characters stay where Off
+  shows them, and `logs` names the log files that were deleted. A look holds for ten minutes.
+  When the store changed since and the counts differ, `confirm` answers with a new look to
+  confirm. It can be refused with 409 `look_expired`, `removal_state` (the setting is `keep`,
+  or there is nothing to stop or go on with), `removal_blocked` (an import or a rebuild lies
+  unfinished) and `settings_locked`. While a removal is not finished, turning the setting to
+  `keep` is 409 `removal_unfinished`.
+- Privacy data ([Privacy data](configuration.md#privacy-data)). A change of the setting is
+  applied at once: an answer still being prepared leaves under the new setting. When the
+  setting or a forget keeps changing it, it is 429 `delivery_busy`, and an answer on its way
+  whose rest would now be hidden ends with the connection closed: ask again in both cases.
+  An Add keeps the setting its words were first saved under, also when it is sent again,
+  finished after a restart or rebuilt into another folder.
+  With it off, every answer that carries stored text hides email addresses, phone numbers and
+  the secrets kept earlier. A forget statement's own email addresses and phone numbers are
   redacted too, so with it off an email address or phone number stored while it was `keep`
-  can be forgotten only by what it is ("forget my work email"), not by writing it out. In a
-  data directory that keeps or kept privacy data, each provider
-  role's record also counts `scrubbed_secrets` (values
-  replaced by placeholders) and `secret_binding_refused` (facts refused because a reply
-  moved a placeholder to a fact whose quotes do not hold it).
+  can be forgotten only by what it is ("forget my work email"), not by writing it out.
+  With the setting on or off, every request to a model provider carries placeholders in
+  place of the email addresses, phone numbers and secrets the service recognizes in it and
+  of the secrets the data directory keeps. A secret recognized beside its label is
+  replaced everywhere in that request; an ordinary word only beside the label. Each
+  provider role's record counts `scrubbed_secrets` (secret values replaced) and
+  `secret_binding_refused` (facts refused because a reply moved a placeholder to a fact
+  whose quotes do not hold it).
   - With the setting on, every successful answer of `/memory/add`, `/memory/search`, the
-    forget routes and `/agent/status` carries the header `x-quotemem-secrets: kept`.
+    forget routes and `/agent/status` carries the header `x-quotemem-secrets: kept`, by the
+    setting its body was shown under.
   - A client that sends content it did not redact says so with the request header
     `x-quotemem-secrets: kept`; a service with the setting off then hides every secret it
     recognizes in that request before anything else, and refuses such a request too large
@@ -494,6 +662,9 @@ An import skips that user's forgotten conversation and counts its turns under
     in `query` (a string or text parts) and `options`, and a forget prepare in its
     `statement`, with `[redacted credential]` before it searches, from every client, and
     `/memory/search` refuses a body too large to read with 413 `invalid_request`.
+    A forget prepare and `/memory/forget/read` keep a value that the user's stored text
+    still holds ([Forget an address, a number or a
+    key](forgetting.md#forget-an-address-a-number-or-a-key)); no answer shows it.
     In either position, the store's record of each Search holds its query with the
     secrets hidden.
   - A prepare can show a kept secret's kind and the last four characters of a value
@@ -506,7 +677,8 @@ An import skips that user's forgotten conversation and counts its turns under
     The digests use HMAC-SHA256. Each window gives the length, rolling fingerprint,
     and digest of a long value in composed Unicode.
   - With the setting off in such a data directory, every answer that carries stored text
-    shows `[redacted credential]` in place of each kept value, and a Search query has its
+    shows `[redacted credential]` in place of each value kept for the user it is about, or
+    for any user when it is about none, and a Search query has its
     kept values and the credentials it holds hidden before the Search. Such an answer too
     large to read whole (over 16 MiB) answers 500 `response_too_large`.
 - The bodies of three read routes:
@@ -532,6 +704,8 @@ An import skips that user's forgotten conversation and counts its turns under
   `readable`, `protected`, `bundled` and `changed` as kinds.
 - Treat `incomplete` with `remains` as final. If a confirmation is still in progress,
   resend the same confirmation. A repeat for a completed request gives the same verdict.
+- Every answer has the header `x-quotemem-request`: ten letters that name the
+  request in the log of the service. Show them with an error.
 - The bench route names (`/add`, `/search`, `/memory/why`,
   `/memory/add-items`, `/memory/forget`, `/memory/forget/statement/prepare`
   and `/memory/forget/statement`) answer 422 `invalid_request` here; there
@@ -541,50 +715,129 @@ Other commands, all with `--help`:
 
 - `quotemem export` writes a backup of the store's source messages and
   forgets; `quotemem rebuild --from OLD --to NEW` replays one into a new store.
-  Export and rebuild work within the same release only: a journal or store of
-  another release is refused. Rebuild writes only into the new data folder.
+  They take a store that this release opens. A journal is replayed only by the
+  release that wrote it
+  ([Export and rebuild](architecture.md#export-rebuild-and-deleting-a-user)).
+  Rebuild writes only into the new data folder.
 - `quotemem compact` rewrites the stopped store's database files with only
-  their live rows; `quotemem doctor --compact` runs it
-  ([What stays in the store's files](forgetting.md)). A store of another release
-  is refused and left as it is.
+  their live rows and with new indexes; `quotemem doctor --compact` runs it
+  ([What stays in the store's files](forgetting.md#what-stays-in-the-stores-files)).
+- `quotemem report` writes a report file about a problem
+  ([Report a problem](#report-a-problem)).
 - `quotemem delete-user --user-id X` erases one user.
-- Run `quotemem repair --user-id <id>` to resume a user's stopped Adds in `agent` mode.
-  After repair, the client sends the refused Add again. Use `--inspect` to see the
-  current state or `--skip` to release a stopped Add without resuming it. Repair runs
-  any pending forget for the user first.
+- Use `quotemem repair --user-id <id> --inspect` to see why a user's Add
+  stopped and whether it is in quarantine. Once the cause is cleared, omit
+  `--inspect` to resume it. A message set aside for another try
+  [waits by itself](#messages-that-wait).
 - `delete-user` and `repair` call the running service
   ([Reaching the service](cli.md#reaching-the-service)).
-- `quotemem memories` lists one user's memories ([List the memories](cli.md#list-the-memories)).
+- [Commands](cli.md) lists every command.
 - Each command exits 0 on success, 1 on a failure and 2 on a usage error.
-- `install`, `mcp`, `hook`, `doctor`, `setup`, `status` and `stop` are commands
-  of the npm package `quotemem`. The Python command answers them with
+- `install`, `mcp`, `hook`, `doctor`, `setup`, `start`, `status`, `stop`,
+  `autostart` and `uninstall` are commands of the npm package `quotemem`. The Python command answers them with
   ``that is a plugin command: run `npx quotemem <command>` `` on stderr and
   exits 2.
 
+### Messages that wait
+
+A saved message can have no memories yet for one of two reasons.
+
+- **The model provider is out,** or your daily spending cap is reached. Every
+  Add of the user waits in its order. QuoteMem asks the provider again by
+  itself and goes on when it answers.
+- **One message could not be read.** The provider answers, but not for this
+  message, or not in a form QuoteMem can use. The message is set aside with
+  its words, and the messages after it go on. It is read again at the next
+  start of the service, when you change the models, when a new message can be
+  read after several could not, and after 15 minutes, then 30, up to once a
+  day. A new message that comes meanwhile soon goes first. A message set aside
+  keeps its place in time: a forget or a correction said after it still
+  applies, and it never brings back something you forgot.
+
+Nothing is needed from you, except when the reason names a setting such as the
+key. The Overview page of the console, `quotemem status`, `quotemem doctor` and
+the tool `quotemem_health` say how many saves wait, since when and why.
+`GET /agent/status` counts them in `adds.waiting`, and lists the reasons in
+`store.waiting` (`saves`, `since_ms`, `why`, `held`, `later_stored`, and `line`,
+one sentence for a person). `held` is true while every later save waits too.
+`later_stored` is true once a save sent after the waiting ones was stored.
+
+The plugins keep a turn on this computer until the service has saved it, for up
+to 30 days. `quotemem status` says when some wait there.
+
 ## Chat through a desktop host
 
-If your desktop host runs an OpenAI-compatible chat gateway, have it start
-`quotemem serve` with these settings in the service's environment:
+A desktop program with an OpenAI-compatible chat gateway of its own can start
+`quotemem serve` on that gateway:
+[Launch from a desktop host](configuration.md#launch-from-a-desktop-host).
 
-- Set `QUOTEMEM_CHAT_PROVIDER=custom`, `QUOTEMEM_CHAT_BASE_URL` to the
-  gateway's API root (for example `http://127.0.0.1:<port>/v1`), and
-  `QUOTEMEM_CHAT_MODEL` to the host's model alias. Plain HTTP is allowed
-  on loopback. The QuoteMem settings take precedence over `OPENAI_*`.
-- Put the host's scoped token in `QUOTEMEM_CHAT_API_KEY`. QuoteMem sends
-  it as a bearer token, so the host can keep its upstream credentials.
-- If the gateway replies with a different model id, set
-  `QUOTEMEM_CHAT_MODEL_PATTERN` to match that id in full. Use
-  `QUOTEMEM_CHAT_REASONING=none` to omit reasoning parameters.
-- If the service inherits a proxy, include the loopback address in
-  `NO_PROXY` (or `no_proxy`).
+## Who can open the data folder
 
-Set the embedding endpoint separately if the chat gateway serves only chat.
-For a host that exposes local embeddings over an OpenAI-compatible API, set
-`QUOTEMEM_EMBED_PROVIDER=custom`, `QUOTEMEM_EMBED_BASE_URL`,
-`QUOTEMEM_EMBED_MODEL` and `QUOTEMEM_EMBED_API_KEY` for that endpoint. Use its
-own key so the chat key is kept with the chat gateway. The embedding model
-and dimensions are bound to the store. Run `quotemem check` with the same
-environment to probe both endpoints before starting the service.
+The memories are not encrypted on the disk. What keeps them private is that no
+other account of the computer can open the data folder. On Windows the system
+and the administrators may have rights to it as well, for they can open every
+file anyway. QuoteMem looks after this itself:
+
+- It makes the folder when there is none.
+- When other accounts can open an empty folder, or one with QuoteMem's own
+  files, the start closes it to them. Nothing in it is changed, moved or
+  deleted. The start says so once, in a JSON line with the status
+  `closed_to_others`.
+- When another program lets an account in while the service runs, QuoteMem
+  closes the folder again. That can take half a minute. Saving and Search go on.
+
+An account that could open the folder before may have read what was in it. For a
+new service token, stop the service, delete `token` in the folder and start it
+again.
+
+**For a program that brings QuoteMem along** there is nothing to do: name a
+folder that does not exist yet, or make it in the ordinary way. Both work. Three
+things help:
+
+- Give QuoteMem a folder of its own. Once memories are in a folder, all that is
+  in it is closed to other accounts, your other files too. Only the home folder
+  is left as it is, and the start refuses it while others can open it.
+- Start the service as the person who uses it, not as an administrator.
+- Do not give a sandbox account rights to the folder. QuoteMem takes them away.
+  Let the sandbox reach the memories through the service's address.
+
+### When the start refuses the folder
+
+The start then ends with exit code 1 and one JSON line on standard error, with
+the code `workspace_unsafe`. `message` says it in words, with the command that
+helps. `path` names the file or folder, and `reason` is one of these:
+
+| `reason` | What is wrong | What to do |
+|---|---|---|
+| `shared` | Other accounts can open the folder, and it holds files that are not QuoteMem's. | Name an empty folder with `--data-dir`. |
+| `no_access` | Your account lacks rights to it, or an entry on Windows denies some. | Give them back, as below. If the start still refuses a folder with a denial, name another one. |
+| `other_owner` | It belongs to another account. | Take it over, as below, or name another folder. |
+| `link` | It is a link, or a file with a second name. | Put the folder or a copy of the file in its place. For the data folder itself, you can name the folder behind the link with `--data-dir`. |
+| `no_rights` | Its disk keeps no access rights, as with FAT and exFAT. | Name a folder on another disk. |
+| `network_drive` | It is on a network drive. | Name a folder on a disk of this computer. |
+| `elevated` | The service runs as administrator, and its files would not belong to you. | Start it from an ordinary terminal. |
+| `sandboxed` | The service runs in the sandbox of another program (on Windows an AppContainer), which may not open what only your account can open. | Start it outside the sandbox. |
+| `path_too_long` | Windows takes no path of this length. | Name a folder with a shorter path. |
+
+**On Windows**, copy the command from the message into a terminal that you opened
+as administrator. It looks like this:
+
+```powershell
+icacls "C:\Users\you\.local\share\quotemem" /grant "*S-1-5-21-...:F" "*S-1-5-21-...:(OI)(CI)F" /T /C
+```
+
+It gives your account its rights and takes nobody's away; the next start closes
+the folder to the others. The number stands for your account: `whoami /user`
+shows it. Do not write the account's name instead, for a name can lead to
+another account. And do not begin with `/inheritance:r`: when the grant after it
+fails, nobody can open the folder any more.
+
+**On macOS and Linux**, give your account its rights back, or make it the owner:
+
+```bash
+chmod 700 ~/.local/share/quotemem
+sudo chown -R "$USER" ~/.local/share/quotemem   # only for a folder of another account
+```
 
 ## Storage on a network share
 
@@ -609,10 +862,12 @@ a new directory with `quotemem cloud restore --folder PATH --data-dir NEW
 
 One person is one user. `quotemem serve` keeps one main user, and every
 request uses it, whatever `user_id` it names: `default`, `admin`, an OS account
-name or a name an app made up all reach the same memories. This holds for
-saving, Search, the memory list, forgetting and every other memory route. Each
-answer names the user it used in the `x-quotemem-user` header (percent-encoded),
-and `GET /agent/status` names it as `default_user_id`.
+name or a name an app made up all reach the same memories. The one exception is
+a [dataset](#datasets), a name that begins with `dataset:`. This holds for
+saving, Search, the memory list, forgetting, an import and every other memory
+route. Each answer to a request with the token names the user it used in the
+`x-quotemem-user` header (percent-encoded), and `GET /agent/status` names the
+main user as `default_user_id`.
 
 The main user is the memory name `npx quotemem setup` asks for last. Enter
 keeps the saved name, or on a first setup your OS user name. Use the same name
@@ -623,6 +878,61 @@ on every device that shares one memory, for example through the cloud copy.
 starts. A service started with no name (`--user-id`, else `QUOTEMEM_USER_ID`)
 keeps the one its first start chose, your OS account name, in
 `<data-dir>/main-user`.
+
+### Datasets
+
+A dataset is a store of memories beside yours, for conversations that should not
+mix with your own: old chats with another AI, the talk of one project, a test.
+Its name is `dataset:` and any words, `dataset:Work`, and it stands in place of
+the `user_id`. The first Add that names a dataset creates it. On a one-user service,
+case and spaces around `dataset:` make no difference. In multi-user mode,
+`Dataset: Work` and `dataset:Work` are different users. A name with a letter of
+another alphabet in `dataset` or with `%3A` for the colon is refused with 400
+`invalid_request`, and so is `dataset:` with nothing behind it.
+
+- Your memories and each dataset are apart. Saving, Search, the list, the graph,
+  History, forgetting, photos, export and erasing act on the one that is named.
+- A request reaches a dataset only when it names it. The plugins and the MCP
+  server name your memory name, so no agent reads a dataset or writes to it by
+  itself. A name that nobody filled is empty; it never shows your memories.
+- The main user cannot be a dataset. `quotemem serve` does not start with such a
+  `QUOTEMEM_USER_ID` or `--user-id`, and setup does not save one: every agent
+  would save into it.
+- The daily caps, the privacy-data setting and the cloud copy are the store's, so
+  they cover the datasets too.
+
+This script saves one turn of a chat with an AI in the dataset `Work` and
+searches it (`TOKEN_FILE` as in the [Quickstart](#quickstart-quotemem-serve)):
+
+```bash
+curl -s http://127.0.0.1:28765/memory/add \
+  -H "Authorization: Bearer $(cat "$TOKEN_FILE")" \
+  -H "Content-Type: application/json" \
+  -H "x-quotemem-client: my-script" \
+  -d '{"user_id": "dataset:Work", "session_id": "qm-ai-chat:42", "request_id": "42:1",
+       "messages": [
+         {"role": "user", "content": "Our office moves to Porto in March.",
+          "timestamp": "2026-10-05T09:30:00+01:00"},
+         {"role": "assistant", "content": "Porto is lovely in spring!",
+          "timestamp": "2026-10-05T09:30:04+01:00"}]}'
+
+curl -s http://127.0.0.1:28765/memory/search \
+  -H "Authorization: Bearer $(cat "$TOKEN_FILE")" \
+  -H "Content-Type: application/json" \
+  -H "x-quotemem-client: my-script" \
+  -d '{"user_id": "dataset:Work", "query": "Where is the office?"}'
+```
+
+- A session id that begins with `qm-ai-chat:` says that the other voice is an AI.
+  What the AI says is kept as the conversation's text and makes no memory; only a
+  question of its own counts, together with your answer. Without it, the other
+  voice may be a person's.
+- Send the turns in the order they were said, each with its own `request_id`. A
+  request sent again with the same `session_id` and `request_id` saves nothing
+  twice.
+- `quotemem memories --user "dataset:Work"` lists a dataset, and
+  `quotemem delete-user --user-id "dataset:Work"`, spelled just so, erases it. The
+  console lists the datasets in the user list.
 
 ### Several users
 
@@ -651,24 +961,26 @@ memories these are. It shows:
 
 - the service: its state, Add mode, review, models and provider hosts (never
   a key), the store's health and the day's spend;
-- the tools that use the memory, each named by the `x-quotemem-client`
-  header its requests carry (`claude-code/<version>`, `mcp:cursor`; the plugins,
-  the MCP server and the `quotemem` commands send one): whether it is using
+- the tools that use the memory, each under its own name
+  ([Name your tool](#name-your-tool)): whether it is using
   memory now, connected in the last 15 minutes or idle, its version, users,
   sessions, counts for today and in all, and its latest requests;
 - each user's memories in three views: the Memory list, a table you can
   sort (or cards), with the tool that saved each
   ([Which tool saved a memory](#which-tool-saved-a-memory)), their quotes,
   history and provenance, a search, and buttons to add, correct or forget
-  a memory, or erase a user. The table's columns come in the order people
-  read them: status, the memory, its subjects (who or what it is about,
-  each in the colour the Memory web and Memory universe give it, with an
-  icon for its type and how it is tied to the user, and a link to the
-  Memory web), its quote, when it holds (the whole range, short), the
+  a memory, to import chats
+  ([Import past conversations](#import-past-conversations)), or erase a
+  user. The table's columns come in the order people
+  read them: status, the memory, its subjects (the one it is about first,
+  you among the others, and a count of those that do not fit, each in the
+  colour the Memory web and Memory universe give it, with an icon for its
+  type and how it is tied to the user, and a link to the Memory web), its
+  quote, when it holds (the whole range, short), the
   tool that saved it, its type, when it changed and was said, what its
   quotes quote and its links. A Columns menu hides any but the first two,
   or adds every other stored field: importance, sensitivity and why,
-  keywords, the values its statement states, versions, support groups,
+  keywords, versions, support groups,
   when it was remembered and its id; the browser remembers the choice.
   While a forget request is in progress, `/memory/list` sets `pending_forget`
   to true, even on an empty page. The list, Memory web and Memory universe
@@ -676,15 +988,18 @@ memories these are. It shows:
   nothing and clears when the flag is false or absent.
   The cards and a phone's rows show a memory's subjects right under it.
   A memory's panel has a section for each field (its subjects with the
-  main one first), its quotes by support group and every quote of every
-  version.
+  main one first, all of them), its quotes by support group and every quote
+  of every version.
   It shows the main user
-  ([Which user](#which-user)). Users that hold memories under other names
-  are listed apart, as **Other users, not written by your apps**, with their
-  counts, and the console never opens on one by itself; with none, there is
-  no user list. Add names the user it saves for, and for another user it asks
-  you to press Remember again. In multi-user mode the list shows every user. The Memory universe and the Memory web draw the same
-  memories in 3D ([Memory universe and Memory web](#memory-universe-and-memory-web)).
+  ([Which user](#which-user)). The [datasets](#datasets) that hold memories
+  are listed in a group of their own, **Datasets**, and users that hold
+  memories under other names in another, **Other users, not written by your
+  apps**, each with its count. The console never opens on one of these by
+  itself; with none, there is no user list. Add names the user it saves for,
+  and for another user that is no dataset it asks you to press Remember
+  again. In multi-user mode the list shows every user, then the datasets.
+  The Memory universe and the Memory web draw the same memories in 3D
+  ([Memory universe and Memory web](#memory-universe-and-memory-web)).
 
 `quotemem open` ([Open the memory console](cli.md#open-the-memory-console))
 opens it with a fresh sign-in, and so does the tray icon the service shows in
@@ -732,9 +1047,10 @@ The desktop console on the main service has the following protections.
   JSON body, which a form on another site cannot send. Bodies are limited to
   64 KiB (an Add to 256 KiB).
 - Every answer carries a strict `Content-Security-Policy` (no inline script,
-  no other origin), `X-Frame-Options: DENY`, `nosniff` and `no-referrer`. The
+  no other origin), `nosniff`, `no-referrer` and an `X-Frame-Options` that keeps
+  other pages from showing it in a frame. The
   page's files are a fixed list read when the service starts: at most
-  16 MiB together. A file past that is not served, and the service writes
+  32 MiB together. A file past that is not served, and the service writes
   a JSON line `{"event": "console_file_skipped", "file", "bytes", "limit"}`
   to its output naming it.
 - The console's own reads and changes run through the same routes as any
@@ -810,7 +1126,8 @@ to the remaining items in the list. Saving always takes one decision per
 item.
 
 **Save it anyway** submits the original words to Add again, including
-its usual provider checks. The dialog reports the outcome. If the
+its usual provider checks. Whatever you forgot after the item was held
+stays out of them and is held again. The dialog reports the outcome. If the
 connection fails, check Memories and the held list before trying again.
 A used or expired choice is no longer available.
 
@@ -830,16 +1147,67 @@ checks, with the usual 64 KiB limit.
   references. The response counts how many were dropped and how many
   were already unavailable.
 
+### Delete memories and conversations
+
+In **Memories**, select up to 100 memories to delete them with the messages they
+came from. The rest of the conversation stays. **Original text** can delete a whole
+conversation with the memories made from it. Both first show what goes and what
+stays: a memory that another message supports is kept. A message goes whole, so
+save the parts you want to keep first and enter them again. Neither an import nor
+a rebuild brings a deleted message back.
+
+In a terminal, copy a conversation's opaque `conversation` handle from
+`/memory/sessions` and run `quotemem forget --conversation HANDLE --user USER`.
+Review the counts and memory list, then type `yes` to confirm. Over HTTP, send
+the handle in `conversation` alongside `schema_version: 1`, `user_id`,
+`client_session_id` and `request_id` to `/memory/forget/prepare`. The preview's
+`conversation` object counts `messages`, `memories_forgotten` and `memories_kept`.
+A memory in `affected` with `effect` set to `requoted` keeps its statement and
+its independent support elsewhere. The preview includes no message text.
+Send the returned `confirmation` unchanged to `/memory/forget/confirm`.
+An import skips that user's forgotten conversation and counts its turns under
+`skipped.forgotten_conversation` in the preview and the job totals.
+
+To delete only the messages behind some memories, send `delete_sources` in place
+of `conversation`: a list of `memory_id` with `expected_revision_id`. An import
+still brings in the conversation's new turns.
+
+If the service stops while it deletes a conversation or messages, the next start
+finishes the work and hides what is left until then. Sending the same
+`confirmation` again also finishes it, and returns the answer.
+
+### Ask the memory assistant
+
+**Assistant** opens the memory assistant. It answers from your memories and shows
+the ones it used. Ask it to forget something, and it shows the plan first: only
+your confirmation changes anything.
+
+It uses the service's chat model, so a question counts toward the
+[caps](configuration.md#caps-and-prices) of the day. The model's provider gets your
+question and the memories that were read for it, with placeholders for the privacy
+data QuoteMem recognizes. The conversation stays in the browser, and is cleared when
+something is forgotten or the privacy-data switch changes.
+
+### System data
+
+**System data** in **Memories** shows what else the store keeps for you, such as
+quotes, names, versions and the search log, by the same rules as the memory list: what
+was forgotten is never shown. When the store changes while it is read, it is read
+again, up to three times in all. Then the page asks you to reload it.
+
 ### Console settings and routes
 
-Under **Settings**, open **Models and providers**. Set the provider, model and base URL
-for Chat, Judge or Embeddings. The Judge can follow **Same as chat**. **Check and save**
-applies settings after the provider checks pass. The embedding model must match the model
-bound to the store. See [Models and providers](configuration.md#models-and-providers).
+Under **Settings**, open **Models and providers**. Set the provider, model, address, key and
+prices for Chat, Judge or Embeddings. The Judge can follow **Same as chat**. **Test and save**
+calls each new model once and saves the change only if they answer; the next call uses them, and
+they stay after a restart. For a new address, type its key: a saved key is never sent there.
+**Undo my choice** goes back to the models the service was started with. The embedding model
+belongs to the data directory. See [Models](configuration.md#models).
 
-The records of the tools (ids, versions, counts, times and user ids; no
+The records of the tools (names, versions, counts, times and user ids; no
 memory, quote or query) are kept in `<data-dir>/console/clients.json`
-(mode 600).
+(mode 600). A name that holds words a user forgot is taken out of it
+([Name your tool](#name-your-tool)), and so is the id of an erased user.
 
 | Route | Purpose |
 |---|---|
@@ -851,8 +1219,18 @@ memory, quote or query) are kept in `<data-dir>/console/clients.json`
 | `POST /console/api/memories`, `history`, `provenance`, `search` | The memory reads (`/memory/list`, `/memory/history`, `/memory/provenance`, `/memory/search`) |
 | `POST /console/api/graph`, `graph_mark` | The reads of the Memory universe and the Memory web (`/memory/graph`, `/memory/graph/mark`; [Memory graph](#memory-graph)) |
 | `POST /console/api/sessions`, `messages` | The reads of the Original text (`/memory/sessions`, `/memory/messages`; [Original text](#original-text)) |
-| `POST /console/api/add`, `forget/prepare`, `forget/confirm`, `delete-user` | Add a memory in the user's words; forget; erase a user |
+| `POST /console/api/neighbourhood`, `add-held`, `add-review` | What surrounds a memory; what an Add held back, and your decision ([Review held items](#review-held-items)) |
+| `POST /console/api/add`, `forget/prepare`, `forget/confirm`, `delete-user` | Add a memory in the user's words; forget; erase a user. An `add` with a `request_id` answers 202 once its words are saved, and the same call again reads its result. `erased` is the user's number in `users`, how often the user was erased: an `add` that names an older number is answered `deleted` and stores nothing |
+| `POST /console/api/remove-kept/<action>` | The same as `/agent/remove-kept/<action>`, for the page |
 | `POST /console/api/tray` | Show or hide the tray icon |
+| `GET /console/api/report` | The report file: its name and its text ([Report a problem](#report-a-problem)) |
+| `GET /console/api/faults` | The last 50 faults of the log, the newest first: `id`, `at_ms`, `times`, `work`, `tool` and `reasons`; `null` when the log cannot be read ([Report a problem](#report-a-problem)) |
+
+Until the service answers that it holds a message written in the console, the
+page sends the same message again, one user's messages in the order they were
+written, and a forget waits for them. This browser keeps the message for that
+time and goes on when the console is opened again. A phone keeps it only while
+the page is open. **End session** gives up what is not saved yet, after asking.
 
 ### Memory universe and Memory web
 
@@ -870,6 +1248,8 @@ table").
   and you can play time or move through it.
 - The Memory web shows one moment: who is connected to whom, each shared
   memory a filament of light between them.
+- A memory stands at the time it happened when it says so, and its card also
+  shows when you said it. What is still to come stands where you told it.
 - The page shows the user the console tab shows. It reads the graph once
   per load (`POST /console/api/graph`) and keeps memory text and names in
   the page only, never in the browser's storage or the address. When its
@@ -883,10 +1263,21 @@ table").
 - The page loads again when what it shows may be stale: after an Add, a
   forget or an erasure in another console tab of the same browser, when it
   comes back into view or from the browser's back and forward cache, and
-  when the forget mark (`POST /console/api/graph_mark`, asked every 30
-  seconds while the page is visible) shows a forget made anywhere. The page
-  is answered `no-store`, so going back to it loads it again rather than
-  showing a copy that may hold a memory forgotten since.
+  when the forget mark (`POST /console/api/graph_mark`, asked every 5
+  seconds while the page is visible, as on the console's other pages) shows
+  a forget made anywhere. A graph read while a forget runs already leaves
+  out what that forget takes; the page loads again once more when that forget
+  has ended, or after 25 seconds at most. The console's lists and the memory
+  that is open follow the same rule; what an agent adds shows when the page
+  comes back into view or its section is opened. While forgets keep the
+  service from delivering the graph, the memory list or the original text
+  (`429 delivery_busy` or `index_rebuilding`), the page says that a forget is
+  in progress, watches the mark, and asks again when the forget has ended, or
+  every 25 seconds while it runs. A forget confirmed in the assistant's panel keeps the panel
+  open over the emptied page until its result is there, or until you close
+  an error or a changed plan. The page is answered `no-store`,
+  so going back to it loads it again rather than showing a copy that may
+  hold a memory forgotten since.
 - The console's Activity lists a tool's `/memory/graph` reads as "Memory
   universe" and counts them as reads; `/memory/graph/mark` reads are not
   listed.
@@ -937,6 +1328,16 @@ table").
     universe keeps the Cosmos look. Its scene files (the people, the clips,
     the props, the surfaces and the sky) ship with the package.
 
+    **Free walk** takes you into the street at eye level. The camera glides
+    in, the people and pets of the web walk up to you, and they walk back to
+    their places when you press Esc or switch it off; the web then opens
+    where you stopped. They wait for passing cars. The small area map in the
+    top right corner shows the streets, the people and where you look: press
+    M or click it for a larger one. Walk with WASD or the arrow keys, hold
+    Shift to run, and press E near something to use it: a car, a bench, the
+    coffee stand, the library or a person. The keys stand at the bottom of the
+    scene.
+
     Open **Place** beside the look switch to move from the built-in
     **Waterfront** to **Lyon, Place Bellecour**, a real square rebuilt from
     open data from Métropole de Lyon and IGN, 2018 to 2026. The download is
@@ -978,10 +1379,8 @@ table").
     separate from your memories. If a square can’t open, the waterfront
     returns. Use **Place → Remove** to clear damaged files.
 
-    To install without GitHub, replace `<zip>` with the path to your copy
-    of the ZIP file in `quotemem place install lyon-bellecour --file <zip>`.
-    Run `quotemem place list` to check the installation. To free the space
-    later, run `quotemem place remove lyon-bellecour`.
+    [Manage Parallel City places](cli.md#manage-parallel-city-places) has the
+    commands, also for a computer that cannot reach GitHub.
   - Cosmos: space, light and glow.
   - Comic: ink outlines, flat colours and halftone dots, with the scene's
     motion stepped at 12 frames a second. The memory card is a comic panel
@@ -1029,7 +1428,8 @@ table").
 
   The switch sits with the view's own controls at the bottom right of the
   Memory web and the Memory universe, beside 2D / 3D and Best view (on a
-  screen 840 px wide or narrower, on its own row above them). It remembers
+  screen 1160 px wide or narrower, on its own row above them, except on a
+  wide phone held sideways). It remembers
   the choice in this browser and reloads the page. `#skin=isles`, `#skin=real`,
   `#skin=comic`, `#skin=pixel` or `#skin=cosmos` in the address picks one
   for that load and remembers it too; `#twos=0` keeps the Comic and Pixel
@@ -1099,6 +1499,63 @@ subject, and the time bar (and Play) sets the moment both panes show.
   Pixel, Cosmos or Comic (it has no look switch; the other two views have
   it), and follows the console's light or dark theme.
 
+### Name your tool
+
+Any program can use the service, and the console shows it under its own name.
+Nothing has to be registered. Send the name, and the version if you like, in the
+header `x-quotemem-client` with every request:
+
+```bash
+curl -s http://127.0.0.1:28765/memory/add \
+  -H "Authorization: Bearer $(cat "$TOKEN_FILE")" \
+  -H "Content-Type: application/json" \
+  -H "x-quotemem-client: my-harness/1.4.0" \
+  -d '{"user_id": "u1", "session_id": "my-harness:chat-7", "request_id": "r1",
+       "messages": [{"role": "user", "content": "I moved to Lisbon last spring."}]}'
+```
+
+The **Agents** and **Activity** pages then show `my-harness`, a memory this Add
+saved reads "Saved by my-harness 1.4.0", and `quotemem memories` prints
+`saved by my-harness 1.4.0`.
+
+- A name has 1 to 48 characters: lower-case letters and digits of any script,
+  and `. _ : -`. It begins and ends with a letter or a digit. A name written
+  otherwise is made plain: `My Harness` is shown as `my-harness`. A longer name
+  ends before the word that would cross the limit.
+- A header holds plain ASCII text. Percent-encode a name with other letters, as
+  `encodeURIComponent` does: `Caf%C3%A9%20Helper` is shown as `café-helper`.
+- A version has 1 to 32 letters, digits and `. _ + -`; any other is left out.
+- A program that connects through the QuoteMem MCP server needs no header. The
+  server sends the name its client gives in `initialize`, shown as
+  `my-harness · MCP`.
+- A plugin built on `integrations/core` gives its name to `resolveSettings`
+  ([README](../integrations/core/README.md#settings)).
+- Without the header, the service takes the first product of the `User-Agent`,
+  so a script may show as `python-httpx` or `curl`, and a Node program that calls
+  `fetch` as `node`. Node's `http.request` sends no `User-Agent`. A browser's
+  `Mozilla/5.0` names no tool, and neither does the `session_id`. A request with
+  nothing else is an **Unknown tool**.
+- `console`, `quotemem-diary` and names that begin with `import:` belong to the
+  service. From outside they count as no name.
+
+A tool chooses its name, and the service does not verify it. A name can hold
+words that a user forgot, or privacy data that a user wrote while the service
+kept it and that it now hides. Such a tool is shown as **Another tool**.
+
+- After a forget, the name is also taken out of the service's own files. The
+  Agents and Activity pages show the tools of all users, so there a word that one
+  user forgot hides the name for everyone.
+- With the privacy setting off, a memory's tool is hidden as the memories are:
+  the record of who saved it stays in the data folder until a forget
+  ([Privacy data](configuration.md#privacy-data)).
+- While the service cannot check a name, for example while a forget runs, it
+  also shows **Another tool**.
+
+A name in which the service recognizes a secret, an email address or a phone
+number ([what it recognizes](configuration.md#off-recognized-privacy-data-is-not-stored-the-default))
+is never read as a name. A bare run of digits, as in `bot-5551234567`, is not a
+phone number.
+
 ### Which tool saved a memory
 
 Each memory in the console, in `POST /memory/list` and in `quotemem memories`
@@ -1107,11 +1564,11 @@ saved it, for example
 `{"client": "claude-code", "version": "<version>", "at_ms": 1764600000000,
 "action": "added"}`.
 
-- `client` and `version` are what the Add's `x-quotemem-client` header said
-  (`claude-code`, `codex`, `mcp:cursor`, `quotemem-cli`, `console`, ...). A
-  tool names itself; the service does not verify it. An Add without a valid
-  header is `"client": "unknown"`, which `quotemem memories` shows as "an
-  unknown tool".
+- `client` and `version` name the tool the Add came from (`claude-code`,
+  `mcp:cursor`, `quotemem-cli`, `console`, `my-harness`, ...;
+  [Name your tool](#name-your-tool)). An Add that says nothing of its tool is
+  `"client": "unknown"`, which `quotemem memories` shows as "an unknown tool".
+  A tool whose name is hidden is `"client": "other"`, "another tool".
 - `at_ms` is when the service received the Add.
 - `action` is what that Add did: `added` (it created the memory),
   `corrected` (it wrote the memory as a correction or update of another, or
@@ -1130,7 +1587,7 @@ saved it, for example
 The History and Provenance reads of the console carry the same `source` on
 the memory and on each version. The service keeps one row per memory in
 `<data-dir>/console/sources.sqlite3` (mode 600): the user id, the memory id,
-the tool's id and version, the time and the action, and, for an Add
+the tool's name and version, the time and the action, and, for an Add
 acknowledged early, its session and request ids until its result is read
 (at most 7 days). It never holds a memory, quote or query. Every write is one
 transaction, and deleted rows are zeroed in the database file.
@@ -1324,18 +1781,20 @@ shape serves the console: it is schema 1 and may change.
   `limit` (1 to 5,000, the default) and `before_ms` (only memories told
   before that time, in Unix milliseconds). It reads the user's
   memories at one moment, with the same status and forget rules as
-  `/memory/list`, and answers `now_ms`, `forget_mark`, `truncated`, the
-  `counts` of each status, `forgotten`, `memories` and `entities`. Its text
-  is masked as the list's is: kept secrets while they are hidden, and a
-  forgotten value whose sweep has not finished, show as
+  `/memory/list`, and answers `now_ms`, `forget_mark`, `pending_forget`,
+  `truncated`, the `counts` of each status, `forgotten`, `memories` and
+  `entities`. Its text is masked as the list's is: kept secrets while they
+  are hidden, and a forgotten value whose sweep has not finished, show as
   `[redacted credential]`.
 - Each memory carries its `statement`, `status`, `kind`, its delivered
   `quotes` (who said each, when, its text and which message it quotes), when
   it was told (`told_at_ms`, the earliest said time of those quotes, else
-  when it was recorded, with `told_basis`), its anchors and `supersedes`
-  links, and, for a memory that is no longer current, when its status began
-  as far as the store can tell (`status_since_ms`, with `status_basis`
-  `ended`, `replaced` or `unknown`). It carries no `source`.
+  when the first of them was received, with `told_basis`), whom it is about in
+  the order `/memory/list` gives its `subjects` (`entity_id`, then
+  `about_entity_ids`), its `supersedes` links, and, for a memory that is no
+  longer current, when its status began as far as the store can tell
+  (`status_since_ms`, with `status_basis` `ended`, `replaced` or `unknown`). It
+  carries no `source`.
 - Each entity carries its `entity_type` (`user`, `person`, `pet`, `project`,
   `place`, `organization`, `group`, `activity`, `object`, `event`, or
   `other`) and the `names` the returned memories give it, so a name leaves
@@ -1359,13 +1818,16 @@ shape serves the console: it is schema 1 and may change.
   `quotemem rebuild` counts only the forgets it ran itself, so the number
   there is usually lower.
 - `/memory/graph/mark` takes `{"schema_version": 1, "user_id"}` and answers
-  `{"schema_version": 1, "mark"}`: a short digest that every forget of the user
-  changes when it is accepted (before it runs), released, expired or
-  committed, and so does every erasure, turning the switch that hides kept
-  secrets and restarting the service (null when the store has no scope for
-  the user). The graph carries the same value in `forget_mark`, so a page
-  that holds a graph, or an assistant transcript made under it, can tell when
-  to drop it.
+  `{"schema_version": 1, "mark", "pending_forget"}`. `mark` is a short digest
+  that every forget of the user changes when it is accepted (before it runs),
+  released, expired or committed, and so does every erasure, turning the
+  switch that hides kept secrets and restarting the service (null when the
+  store has no scope for the user). The graph carries the same value in
+  `forget_mark`, so a page that holds a graph, or an assistant transcript
+  made under it, can tell when to drop it. `pending_forget` says, as in
+  `/memory/list`, whether an accepted forget is still running; in the graph's
+  answer, whether one was when the graph was built. The mark's answer says so
+  while the user is being deleted too.
 - A body either route does not accept answers 422 `invalid_request`. The
   service keeps the last graph it built for up to a minute while the store
   is unchanged; every forget and user deletion drops it.
@@ -1388,14 +1850,15 @@ token and are schema 1, shaped for the console.
   opaque `conversation` handle that opens and pages it (the session id a tool
   sent is a label that may hold forgotten words, and is never returned or
   matched), a `preview` (the first words of its first shown user message, as
-  pieces like a message's), the time of its first and last shown message, how
-  many messages it holds, the memories quoting it (`memory_ids`, the same memories
-  `/memory/list` shows) and the `tools` that saved those memories (a known
-  agent by its id; any other label a tool chose, which may hold forgotten
-  words, as `other`). Newest first; a conversation that shows no message is not listed. While a forget of
-  the user is accepted and not yet erased, every message is withheld and the
-  answer says so (`pending_forget` true), so the console does not present the
-  history as empty.
+  pieces like a message's), the time of its first and last shown message (with
+  `time_basis` `said`, or `received` when no shown message says when it was said),
+  how many messages it holds, the memories quoting it (`memory_ids`, the same memories
+  `/memory/list` shows) and the `tools` that saved those memories or that it was
+  imported from, by the names
+  they are shown under ([Name your tool](#name-your-tool)). Newest first; a
+  conversation that shows no message is not listed. While a forget of the user is
+  accepted and not yet erased, every message is withheld and the answer says so
+  (`pending_forget` true), so the console does not present the history as empty.
   The service keeps the last conversation list it rendered for up to a minute
   while the store and what a Search hides are unchanged (never while a forget is
   pending or a message shows that only the quick check has read, and never past
@@ -1424,8 +1887,8 @@ token and are schema 1, shaped for the console.
   took words from whose rest could not be embedded; a later forget embeds it, and
   the rest shows again. A message still being processed has `state` `processing`
   and no text (while a forget holds any part of it, `withheld`, without its role
-  or times); one erased with its user, or with nothing left to show, is
-  `withheld`.
+  or times); one with nothing left to show is `withheld`. A deleted message, or
+  one erased with its user, is not listed at all.
 - Both routes build every field of an answer at one moment of the store, so a
   forget that commits while an answer is built fails the read instead of
   showing what it removes. Each answer carries the view mark it was read under
@@ -1474,7 +1937,12 @@ each message once, in either order, also across a restart:
 - Without turn ids, two copies are one message when their `timestamp` values
   (or, without one, the times the service received them) are at most 10 minutes
   apart. Copies sent by the same tool are always kept, so words said twice stay
-  two quotes.
+  two quotes, also after `quotemem rebuild`.
+- A change of the [privacy setting](configuration.md#privacy-data) between the
+  two copies does not make them two when their turn ids match, or when the
+  second one arrives while the setting is `off`. While it is `keep`, copies
+  without turn ids must have the same words, so two passwords told by two tools
+  are both saved.
 
 A message already saved is left out of the Add. When every message was saved
 before, the Add answers 200 with all counts 0 and stores nothing. The `agent`
@@ -1482,8 +1950,53 @@ object of the answer counts the messages left out in `already_saved`. A resend
 of the same request id sends exactly what its first sending sent.
 
 The service records this in `<data-dir>/console/utterances.sqlite3` (mode 600).
-It holds user ids, tool ids, times and keyed hashes, never a message, a session
-id or a turn id. Erasing a user drops that user's rows.
+It holds user ids, times and keyed hashes, never a message, a session id, a turn
+id or a tool's name. Erasing a user drops that user's rows, and nothing saved before
+an erasure counts as saved after it.
+
+## Report a problem
+
+The service keeps a log of what it did and what failed in `<data-dir>/log/`,
+for 30 days and at most 20 MB. It holds times, tools, numbers, error codes and
+places in the program. The program cannot write a text into it, so it holds no
+memory, message, question, name, address, key or path. A tool or a model that
+QuoteMem does not know is `other` with a number.
+
+1. In the console, open **Settings** and click **Save a report file**, or run
+   `npx quotemem report`. The command works when the service does not start,
+   too. It writes `quotemem-report-<date>.txt`, readable by you alone, into the
+   current folder; `--out` names another file, and `--data-dir` another data folder.
+   When a turn of a chat was not saved, use the command: its file also has the
+   lines of the plugins' own logs. While the log folder takes no lines, as on a
+   full disk, use the page of the running service: it has the lines that wait.
+2. Read the file. QuoteMem sends nothing by itself.
+3. Attach it to an [issue](https://github.com/QuoteMem/QuoteMem/issues) and
+   say what you did and what you saw. An issue on GitHub is public.
+
+An error message in the console or from a tool has a code of ten
+letters, such as `kqmzrtpwxb`. The line of that request in the log has the same
+code, so copy it into the issue.
+
+When the service does not start because of a setting, `npx quotemem doctor` and
+`npx quotemem status` name the setting, what it takes and the file to correct
+([Settings](configuration.md#settings)).
+
+In the console, **Activity** lists the last 50 faults of the log under **Recent
+faults**: when each happened, what was being done, for which tool, why, and its
+code. **Report it** leads to the button that saves the report file. Faults from
+before a restart are in the list too, a start that was refused or that waits for a
+model provider among them, and the page says so when the log cannot be read. A
+fault that comes back has ten rows, and one more counts the earlier ones. A
+request whose caller stopped waiting is no fault, unless something failed that
+would have been one with an answer too.
+
+If the command does not start either, attach the newest file in the log folder
+whose name is a date, such as `2026-12-23.jsonl`. Do not send a `crash-….txt`
+from there, nor `service.log` or `launch.log`: they can hold paths with your
+account name.
+
+Report a security problem in private, as
+[SECURITY.md](https://github.com/QuoteMem/QuoteMem/blob/main/SECURITY.md) says.
 
 ## Import past conversations
 
@@ -1506,55 +2019,79 @@ The tools read are Claude Code (`~/.claude/projects`, or `$CLAUDE_CONFIG_DIR/pro
 runs as. Compressed Codex sessions (`.jsonl.zst`) are read when the `zstandard` package is
 installed, or on Python 3.14; otherwise the preview counts them as not read.
 
+Import a chat with people or an AI from a file using **Import chats** on the console's
+Memories page or `quotemem import chats.json`
+([a chat file of your own](chat-file.md)). Chats between people go only into a dataset.
+The import groups up to 30 human messages or 12,000 characters per Add, with
+`source_metadata_version` set to 1. Other people speak as `assistant` with a name and a
+participant ID. Your messages are attributed so a request to a friend cannot erase a memory.
+
 - **Preview first.** The preview lists the sessions and turns the import would send, the turns
   it skips and why (commands, acknowledgements, turns the plugin already saved, turns imported
   before, a turn still in progress), the projects, how many messages had secrets redacted, and an
   estimate of the model calls, tokens, cost and time. The estimate counts about three chat calls
-  for each Add of up to three turns. The cost uses the prices in
-  `QUOTEMEM_CHAT_PRICE_INPUT_PER_MTOK`, `QUOTEMEM_CHAT_PRICE_OUTPUT_PER_MTOK` and
-  `QUOTEMEM_EMBED_PRICE_PER_MTOK`; without them no cost is shown. Nothing is sent until you
+  for each Add of up to three turns, until 20 Adds of an import were read by your chat model: from
+  then on it uses what those took. The cost uses the
+  [prices](configuration.md#caps-and-prices) of the models in use; without them no cost is
+  shown. Nothing is sent until you
   answer `y`, or give `--yes`. A preview waits 30 minutes for its confirmation.
 - **Choose what goes in.** `--project PATH` imports only that project folder (for Cursor, the
   folder name under `~/.cursor/projects`), and
   `--exclude-project PATH` and `--exclude-session ID` leave some out. Imported turns go to the
-  memory your live turns use (`QUOTEMEM_USER_ID`, else your OS user name); `--user` names
-  another. The project is kept only to choose what to import.
+  memory your live turns use, whichever user or dataset the console shows. In the terminal,
+  `--user` names a dataset, or with several users another user
+  ([Which user](#which-user)). The preview names the user, and the import
+  reaches that user or nobody: should the service come back with another main user before it
+  ends, it stops, the console and `quotemem import status` say why, and that user can preview
+  an import of their own. The project is kept only to choose what to import.
 - **The same write path.** Each turn is sent as the plugins send a live one: the same skipped
   commands and acknowledgements, secrets redacted unless the service keeps them, long messages
   cut at 12,000 characters, the original dates and your UTC offset. Turns go in Adds of up to
   three, through extraction and review like any other Add, named `import:<tool>` among the tools
   that saved a memory.
 - **In the background.** The service runs the import; closing the terminal or the console does
-  not stop it, and `--follow` prints its progress. One import runs per tool at a time, and a
-  new preview of that tool waits until it ends. It sends
-  one Add at a time, only while no live Add is being read and none arrived in the last 5
-  seconds, with a pause of at least one second between Adds. With a daily cap set, it stops for
-  the day once half of the day's chat calls or budget is used. It resumes after a restart, and
-  pause and resume take effect after the Add in flight. A cancelled import still reads back the
-  Add it had sent, so its turns are known stored.
+  not stop it, and `--follow` prints its progress and ends with exit code 1 when an Add failed.
+  One import of a tool runs for a user at a time, and a new preview of it waits until it ends. The
+  service sends one Add at a time, the next as soon as the one before has ended, and only while no
+  live Add is being read and none arrived in the last 5 seconds. With a daily cap set, it stops once
+  half of the day's chat calls or budget is used, until the next day or a higher cap. It resumes
+  after a restart, and pause and resume take effect after the Add in flight. A cancelled import
+  still reads back the Add it had sent, so its turns are known stored.
 - **Never twice.** Each Add's request id comes from the tool's own session and turn ids, and the
-  service keeps which turns were imported: importing the same range again sends nothing, and a
+  service keeps which turns were imported and reads which ones the store holds, also a store
+  rebuilt from its journal: importing the same range again sends nothing, and a
   wider range sends only the turns not imported yet; a turn found in two files (a resumed or
   forked session) goes once. Turns a plugin saved are left to it: in a session the store already
-  holds, the turns from its first saved message on, and anywhere, the turns from the time the
-  service first saw that tool's plugin. `--range new` starts a day before the last import
-  ended, so a turn then still in progress is not missed. The import follows the plugins'
-  `QUOTEMEM_CAPTURE_ASSISTANT` and `QUOTEMEM_MAX_MESSAGE_CHARS`. A change of the secrets setting
-  after a preview needs a new preview.
+  holds, the turns from its first saved message on, and anywhere, the turns from the time that
+  tool's plugin first saved something for the same user. What it saves for you is no reason to
+  leave a turn out of a [dataset](#datasets). `--range new` starts a day before the last import
+  ended, so a turn then still in progress is not missed. A change of the secrets setting after a
+  preview needs a new preview.
+- **The agent's replies.** They are saved beside your words. The console's preview has a tick to
+  leave them out; the command follows the plugins' `QUOTEMEM_CAPTURE_ASSISTANT`.
 - **After a forget.** Imported messages keep their original dates. QuoteMem
   usually blocks repeats of forgotten facts in the same store. A fact can
   still come back in other words, especially in another language. Exclude
   sessions you do not want to import and check Search after import.
+- **After a user was erased.** Erasing a user ends their imports and what the service kept
+  about them. The same conversations can then be imported again, with the turns the plugin had
+  saved before; nothing comes back until you confirm an import. While the user is being erased
+  a preview is refused, and one made before has to be made again. What that user had forgotten
+  one by one before is no longer known, so such an import can bring it back too.
 - **When a tool is connected.** `quotemem install <tool> --write` asks once how much of that
   tool's past history to import: the last month (the default), the last 3 months, a date range,
   everything, or none. Any choice shows the same preview and asks again; declining it imports
   nothing. Without a terminal, or with `--yes`, nothing is imported unless
   `--import-history` is given: `--import-history` imports the last month,
   `--import-history=3m`, `=all` or `=2026-09-01..2026-10-31` another range.
-- **In the console.** The Overview and Settings show each tool found on this computer with its
-  own range (for a tool imported before, "only what is new since then" first), the preview, an
-  import button, the progress with pause, resume and cancel, and the report at the end: turns
-  stored and skipped, memories created, and the model calls made.
+- **In the console.** Press **Import chats** on the Memories page, next to **Add memory**. An
+  empty Memories page and the dialog **Add memory** lead there too, and the Overview and Settings
+  show the same. First stands **From a file**: choose the files or drop them, or read
+  [In the console](chat-file.md#in-the-console). Then comes each tool found on this computer with
+  its own range (for a tool imported before, "only what is new since then" first). Each has the
+  preview, an import button, the progress with pause, resume and cancel, and the report at the
+  end: turns stored and skipped, memories created, and the model calls made. The page of a
+  paired phone has no import.
 
 ## Cloud copy
 
@@ -1600,13 +2137,20 @@ when done. A new encryption epoch or device takeover ends access on the next
 check. Anyone with the open page can save what it shows. Only approve a
 server you trust to deliver the reader code.
 
-What a copy holds: the two store databases (`memory.db`, `hb-system.db`), the
-secrets registry and the memory sources when present, and the small files the
-store needs to open (`workspace.json`, `tenant.key`, `agent.json`, and when
-present `journal.key`, `kept-secrets.json` and `compacted.json`). It never
-holds the service token, the spend record, the address record, the console's
-client records, the cloud copy's own keys and settings, lock files, boot
-proofs, write-ahead logs, files HeavenBase recreates, or your provider keys.
+What a copy holds: the two store databases (`memory.db`, `hb-system.db`), when
+present the secrets registry (`secret-values.sqlite`), the memory sources
+(`sources.sqlite3`) and the portraits and memory photos (`photos.sqlite3`), the
+small files the store needs to open (`workspace.json`, `tenant.key`,
+`agent.json`, and when present `journal.key`, `kept-secrets.json`,
+`compacted.json` and `calibration.json`), and the main user of a one-user
+service. It never
+holds the service token, the spend record, the caps and models chosen in the
+console with their keys (`settings.json`), the address record, the console's
+client records, the list of past imports, the phones, the places and their 3D
+models, the cloud copy's own keys and settings, lock files, boot
+proofs, write-ahead logs, or files HeavenBase recreates. On the computer a copy
+is restored to, the models, the caps and the icon follow what the service is
+started with there.
 A copy is taken while the service serves, at a moment when no forget, cleanup
 or Add is under way, and it reads the store without writing to it. In the
 staged copy, QuoteMem zeros the usable bytes on free leaf pages, the unused space in free-list
@@ -1643,7 +2187,8 @@ into a small encrypted file, and folds small and mostly superseded files
 together from time to time. `quotemem cloud pause` stops copying, and
 `resume` starts again.
 
-**Forgetting reaches the copy.** A forget, an erase or a user's deletion
+**Forgetting reaches the copy.** A forget, an erase, a user's deletion or
+[a removal of kept privacy data](configuration.md#remove-for-good-what-was-kept)
 replaces the copy at once, in every frequency, manual included: a new copy
 under a new key, then every older copy is deleted from the folder, with its
 key. The console and `quotemem cloud status` keep a receipt of each
@@ -1653,9 +2198,10 @@ status says that the folder still holds what you forgot; it runs first when the
 folder returns. While copying is paused, a forget deletes the copy and nothing
 is uploaded; resuming makes a new copy. A forget whose cleanup has not
 finished after an hour deletes the older copy first and makes the new one
-once it is finished. A forget leaves in place the model records that a memory
-still waiting for review needs; when a later Add settles that memory, the
-cleanup deletes them and the copy is replaced again in the same way.
+once it is finished. No copy is begun while a removal writes. A forget
+leaves in place the model records that a memory still waiting for review
+needs; when a later Add settles that memory, the cleanup deletes them and
+the copy is replaced again in the same way.
 
 **Restore on another computer.** Install the same release of QuoteMem,
 connect the folder, and run `quotemem cloud restore --folder PATH [--data-dir
@@ -1670,7 +2216,12 @@ computer then stops copying ("Another computer restored this copy"). Your
 words certify the new computer: the old one stops only for a computer restored
 with them, and a restore refuses a copy that no computer your words set up has
 written. To test a restore without moving the copy to the test computer, add
-`--no-continue`.
+`--no-continue`. The restore names the main user of the copy and keeps it in
+`<data-dir>/main-user`: give the same name when setup asks for one. For a copy
+of a service that keeps [several users](#several-users) apart, it says to start
+the new service in multi-user mode too. A restore that was cut off leaves a
+folder that no service opens; run the same command again. While one restore
+still runs, a second one into the same folder is refused.
 
 **Limits.**
 
@@ -1696,8 +2247,8 @@ written. To test a restore without moving the copy to the test computer, add
   here"). Only a computer restored with your words takes the copy over.
 - A folder shared over a network without file locks must be written by only
   one computer at a time: two computers could both replace the copy's pointer
-  at once. The certificates and counters limit the damage, and the planned
-  server will close the gap.
+  at once. The certificates and counters limit the damage. A QuoteMem server
+  takes one change at a time, so it has no such gap.
 - A store rebuilt with `quotemem rebuild` starts with the cloud copy off: turn
   the old copy off and set up a new one.
 

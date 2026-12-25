@@ -208,8 +208,21 @@ def project_checked_normalized_row(
     Raises:
         QuoteMemError: If the tenant, parent projection or physical shape differs.
     """
+    return project_image(
+        kind, checked.model_dump(mode="json"), tenant_id=tenant_id, parent_recall=parent_recall)
+
+
+def project_image(
+    kind: str,
+    image: Mapping[str, Any],
+    *,
+    tenant_id: str,
+    parent_recall: StrictModel | None = None,
+) -> dict[str, Any]:
+    """`project_checked_normalized_row` of a row whose validated strict JSON image the caller
+    holds. The projection shares the image's nested values and leaves the image as it is."""
     _TENANT_ID.validate_python(tenant_id)
-    raw = checked.model_dump(mode="json")
+    raw = dict(image)
     if raw.get("tenant_id", tenant_id) != tenant_id:
         raise QuoteMemError("tenant_mismatch", "Normalization row belongs to another workspace")
     if kind == "recall" and raw["record_class"] == "interaction":

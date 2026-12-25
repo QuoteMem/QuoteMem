@@ -11,16 +11,23 @@ and the service stays at 503 "probing" (measured on a Windows 11 host with a dea
 The provider clients (`routing.RoutedClient`, `routing.RoutedAsyncClient`) therefore
 choose per request:
 
-1. A proxy named in the environment (``HTTP_PROXY``, ``HTTPS_PROXY`` or ``ALL_PROXY``, any
+1. A server on this computer: direct, whatever is set. A proxy would read the request and
+   look for the server on its own computer.
+2. A proxy named in the environment (``HTTP_PROXY``, ``HTTPS_PROXY`` or ``ALL_PROXY``, any
    case): httpx's own handling, unchanged, ``NO_PROXY`` included.
-2. Otherwise, on Windows, the registry proxy for the request's scheme, when the proxy is
-   enabled, the host is not loopback, not in ``ProxyOverride`` and not in ``NO_PROXY``, and
-   the proxy accepts a TCP connection (checked at most every `RECHECK_SECONDS`).
-3. Otherwise direct.
+3. Otherwise, on Windows, the registry proxy for the request's scheme, when the proxy is
+   enabled, the host is not in ``ProxyOverride`` and not in ``NO_PROXY``, and the proxy
+   accepts a TCP connection (checked at most every `RECHECK_SECONDS`).
+4. Otherwise direct.
+
+Each connection asks the other end now and then whether it is still there (`KEEPALIVE`). A
+reply may take minutes to begin, and the network of a laptop that slept or changed its place
+drops the connection without a word: the call then waited minutes for a reply that no longer
+came. Behind a proxy on this computer the other end is that proxy, which is still there.
 
 ``NO_PROXY`` alone no longer turns the system proxy off: before, any ``*_proxy`` variable
-made Python skip the registry. Other platforms keep httpx's default. Proxy auto-config
-(PAC, WPAD) is not read, as before.
+made Python skip the registry. Other platforms keep httpx's default after rule 1. Proxy
+auto-config (PAC, WPAD) is not read, as before.
 """
 
 from __future__ import annotations
@@ -29,7 +36,6 @@ import asyncio
 import fnmatch
 import functools
 import ipaddress
-import json
 import os
 import socket
 import sys
@@ -37,16 +43,32 @@ import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Any, Final
+from typing import Any, Final, Literal
 from urllib.parse import urlsplit
+from urllib.request import getproxies
 
 import httpx
+
+from quotemem.core import service_log
 
 REGISTRY_KEY: Final = "Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings"
 """The current user's WinINet settings: ``ProxyEnable``, ``ProxyServer``, ``ProxyOverride``."""
 
 ENVIRONMENT_PROXIES: Final = ("http_proxy", "https_proxy", "all_proxy")
 """The variables (any case) that name a proxy; httpx reads exactly these schemes."""
+
+_PROXIED: Final = ("http", "https", "all")
+"""The schemes httpx takes from the proxies macOS names."""
+
+_LOOPBACK: Final = ("localhost", "*.localhost", "127.0.0.1", "[::1]")
+"""This computer, as httpx names the hosts of a mount."""
+
+KEEPALIVE: Final = [(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1), *(
+    (socket.IPPROTO_TCP, getattr(socket, name), value) for name, value in (
+        ("TCP_KEEPIDLE", 30), ("TCP_KEEPALIVE", 30), ("TCP_KEEPINTVL", 10), ("TCP_KEEPCNT", 3))
+    if hasattr(socket, name))]
+"""Socket options that end a connection whose other end is gone a minute after its last byte.
+macOS names the idle time ``TCP_KEEPALIVE``, the others ``TCP_KEEPIDLE``."""
 
 PROBE_SECONDS: Final = 1.0
 """How long a proxy has to accept a TCP connection."""
@@ -217,20 +239,6 @@ def accepts_connection(proxy: str, timeout: float = PROBE_SECONDS) -> bool:
         return False
 
 
-def _shown(proxy: str) -> str:
-    """``proxy`` without credentials, for the log."""
-    parts = urlsplit(proxy)
-    return f"{parts.scheme}://{parts.hostname}:{parts.port}"
-
-
-def _notice(value: dict[str, object]) -> None:
-    """One content-free JSON status line on stderr (the service's log)."""
-    try:
-        print(json.dumps(value, sort_keys=True), file=sys.stderr, flush=True)
-    except (OSError, ValueError):
-        pass
-
-
 @dataclass(frozen=True)
 class _Reading:
     """One reading: the settings, the proxies that answered, and when it was taken."""
@@ -241,7 +249,7 @@ class _Reading:
 
 
 class ProxyChoice:
-    """Per request URL, the system proxy to use, or None for direct (rules 2 and 3 above).
+    """Per request URL, the system proxy to use, or None for direct (rules 3 and 4 above).
 
     One reading of the settings and of the proxies' answers is reused for
     `RECHECK_SECONDS`, so a proxy started or stopped later is noticed. A proxy skipped
@@ -254,7 +262,7 @@ class ProxyChoice:
         reachable: Callable[[str], bool] = accepts_connection,
         environ: Mapping[str, str] = os.environ,
         clock: Callable[[], float] = time.monotonic,
-        report: Callable[[dict[str, object]], None] = _notice,
+        report: Callable[[Literal["proxy_used", "proxy_skipped"]], None] = service_log.phase,
     ) -> None:
         self._system = system
         self._reachable = reachable
@@ -296,11 +304,10 @@ class ProxyChoice:
             alive = frozenset(proxy for proxy in proxies if self._reachable(proxy))
             reading = self._reading = _Reading(system, alive, self._clock())
             skipped = frozenset(proxies - alive)
-            for proxy in sorted(skipped - self._skipped):
-                self._report({"status": "system_proxy_skipped", "proxy": _shown(proxy),
-                              "reason": "no_answer"})
-            for proxy in sorted((self._skipped - skipped) & alive):
-                self._report({"status": "system_proxy_used", "proxy": _shown(proxy)})
+            for _ in skipped - self._skipped:
+                self._report("proxy_skipped")
+            for _ in (self._skipped - skipped) & alive:
+                self._report("proxy_used")
             self._skipped = skipped
             return reading
 
@@ -310,7 +317,7 @@ class ProviderTransport(httpx.BaseTransport):
 
     def __init__(self, choice: ProxyChoice) -> None:
         self._choice = choice
-        self._direct = httpx.HTTPTransport()
+        self._direct = httpx.HTTPTransport(socket_options=KEEPALIVE)
         self._proxied: dict[str, httpx.HTTPTransport] = {}
         self._lock = threading.Lock()
 
@@ -324,7 +331,8 @@ class ProviderTransport(httpx.BaseTransport):
         with self._lock:
             transport = self._proxied.get(proxy)
             if transport is None:
-                transport = self._proxied[proxy] = httpx.HTTPTransport(proxy=proxy)
+                transport = self._proxied[proxy] = httpx.HTTPTransport(
+                    proxy=proxy, socket_options=KEEPALIVE)
             return transport
 
     def close(self) -> None:
@@ -340,7 +348,7 @@ class AsyncProviderTransport(httpx.AsyncBaseTransport):
 
     def __init__(self, choice: ProxyChoice) -> None:
         self._choice = choice
-        self._direct = httpx.AsyncHTTPTransport()
+        self._direct = httpx.AsyncHTTPTransport(socket_options=KEEPALIVE)
         self._proxied: dict[str, httpx.AsyncHTTPTransport] = {}
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
@@ -351,7 +359,8 @@ class AsyncProviderTransport(httpx.AsyncBaseTransport):
         if proxy is None:
             transport = self._direct
         elif (transport := self._proxied.get(proxy)) is None:
-            transport = self._proxied[proxy] = httpx.AsyncHTTPTransport(proxy=proxy)
+            transport = self._proxied[proxy] = httpx.AsyncHTTPTransport(
+                proxy=proxy, socket_options=KEEPALIVE)
         return await transport.handle_async_request(request)
 
     async def aclose(self) -> None:
@@ -370,17 +379,22 @@ def provider_options(
     options: dict[str, Any], *, asynchronous: bool = False,
     environ: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    """A provider client's ``httpx`` options with the system-proxy rules above.
+    """A provider client's ``httpx`` options with the rules above.
 
-    On Windows, when the environment names no proxy and the options give no transport,
-    mounts, proxy or ``trust_env=False``, the client gets a `ProviderTransport` (an
-    `AsyncProviderTransport` when ``asynchronous``); otherwise the options are unchanged.
+    Options that give a transport, mounts or a proxy are unchanged. Where the environment or
+    macOS names a proxy, httpx's own handling stays. Otherwise the client gets a transport with
+    `KEEPALIVE`: a direct one, and on Windows a `ProviderTransport` (an `AsyncProviderTransport`
+    when ``asynchronous``) unless ``trust_env`` is False.
     """
-    if sys.platform != "win32" or environment_proxied(
-            os.environ if environ is None else environ) or any(
-            options.get(name) is not None for name in ("transport", "mounts", "proxy")) or (
-            options.get("trust_env", True) is False):
+    if any(options.get(name) is not None for name in ("transport", "mounts", "proxy")):
         return options
-    choice = _shared_choice()
-    transport = AsyncProviderTransport(choice) if asynchronous else ProviderTransport(choice)
-    return {**options, "transport": transport}
+    trusted = options.get("trust_env", True) is not False
+    if trusted and (environment_proxied(os.environ if environ is None else environ)
+                    or sys.platform == "darwin" and any(map(getproxies().get, _PROXIED))):
+        return {**options, "mounts": {f"all://{host}": None for host in _LOOPBACK}}
+    if trusted and sys.platform == "win32":
+        choice = _shared_choice()
+        return {**options, "transport": AsyncProviderTransport(choice) if asynchronous
+                else ProviderTransport(choice)}
+    direct = httpx.AsyncHTTPTransport if asynchronous else httpx.HTTPTransport
+    return {**options, "transport": direct(trust_env=trusted, socket_options=KEEPALIVE)}

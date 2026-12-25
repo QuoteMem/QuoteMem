@@ -2,7 +2,9 @@
 
    One column of groups beside a list of their names, which marks the group in view and goes to
    the one clicked. Every setting is one row: what it is, what it does, and its value or control
-   at the right. What needs a form (a role's model, an import) opens under its row. */
+   at the right. A setting of the service is drawn by `settingRow` from what its owner reports;
+   the language and the theme are this browser's own. What needs a form (an import, the model
+   of a role) opens under its row. */
 (function () {
   "use strict";
   var QM = window.QM;
@@ -10,8 +12,9 @@
   var el = QM.el, icon = QM.icon, t = QM.t;
   var view = QM.views.settings = {};
   var dom = {};
-  var lastSig = null;
-  var editing = null; // the role whose form is open
+  var lastSig = null, lastRevision;
+  var changing = {}; // the settings whose change, or the question before it, has no answer yet, and the buttons at work
+  var asked = null; // the control that a question about its change took the focus from
 
   view.mount = function (root) {
     dom.root = root;
@@ -19,13 +22,19 @@
     QM.on("lang", function () { if (!root.hidden) { render(true); } });
     QM.on("prefs", function () { if (!root.hidden) { render(true); } });
     QM.on("users", function () { if (!root.hidden) { fillUsers(); } }); // it comes every half minute
+    // The page may have been drawn again under the question.
+    QM.on("overlays-closed", function () {
+      var at = asked && fieldOf(asked);
+      asked = null;
+      if (at && !dom.root.contains(document.activeElement)) { at.focus({ preventScroll: true }); }
+    });
     window.addEventListener("scroll", mark, { passive: true });
-    ["wheel", "touchmove", "keydown"].forEach(function (name) {
-      root.addEventListener(name, function () { chosen = null; }, { passive: true });
+    ["wheel", "touchmove", "keydown", "pointerdown"].forEach(function (name) {
+      root.addEventListener(name, function () { chosen = null; aimed = null; }, { passive: true });
     });
   };
   // Coming back starts afresh: nothing typed on an earlier visit stays.
-  view.show = function () { QM.state.providers = null; editing = null; QM.clear(dom.root); render(true); };
+  view.show = function () { QM.state.providers = editing = readAt = null; QM.clear(dom.root); render(true); };
 
   function seg(name, options, current, onPick, label) {
     var group = el("div.seg", { role: "group", "aria-label": label });
@@ -36,8 +45,8 @@
     return group;
   }
 
-  /* The service's own words for why there is no tray icon, and its repair policy, in the
-     page's language; a value it does not know is shown as the service gave it. */
+  /* The service's own words for why there is no tray icon, in the page's language; a reason it
+     does not know is shown as the service gave it. */
   var TRAY_REASONS = {
     "no desktop session": "no_desktop", "turned off by QUOTEMEM_TRAY": "off",
     "install quotemem[tray]": "extra", "the tray host stopped": "stopped",
@@ -50,28 +59,27 @@
     var key = Object.prototype.hasOwnProperty.call(TRAY_REASONS, reason) ? TRAY_REASONS[reason] : null;
     return key ? t("tray_reason." + key) : String(reason);
   }
-  function repairText(policy) {
-    if (!policy) { return "–"; }
-    if (policy === "off") { return t("common.off"); }
-    return QM.i18n.has("repair_policy." + policy) ? t("repair_policy." + policy) : String(policy);
-  }
 
-  /* A redraw (another language, a switch, a saved model) keeps what is typed in the page and the
-     focus: each field has a name of its own (data-keep). */
+  /* A redraw (another language, a switch, a saved model) keeps what somebody typed and the focus:
+     each field has a name of its own (data-keep). A field nobody touched, or whose value the
+     service has taken, shows what the service says now. */
+  var drawn = {}; // each field as the last redraw left it, by its name
   function kind(n) { return n.tagName.toLowerCase(); }
   function fields() { return Array.prototype.slice.call(dom.root.querySelectorAll("[data-keep]")); }
+  function fieldOf(name) { return fields().filter(function (n) { return n.getAttribute("data-keep") === name; })[0]; }
+  function look(node) { return { name: node.getAttribute("data-keep"), value: node.value, checked: node.checked }; }
+  function typed(node) {
+    var was = drawn[node.getAttribute("data-keep")];
+    return kind(node) !== "button" && !(was && was.value === node.value && was.checked === node.checked);
+  }
   function held() {
     var active = document.activeElement;
     return { focus: active && active.getAttribute && dom.root.contains(active) ? active.getAttribute("data-keep") : null,
-      values: fields().filter(function (n) { return kind(n) !== "button"; }).map(function (n) {
-        return { name: n.getAttribute("data-keep"), value: n.value, checked: n.checked };
-      }) };
+      values: fields().filter(typed).map(look) };
   }
   function putBack(kept) {
-    var now = fields();
-    function find(name) { return now.filter(function (n) { return n.getAttribute("data-keep") === name; })[0]; }
     kept.values.forEach(function (was) {
-      var node = find(was.name);
+      var node = fieldOf(was.name);
       if (!node || (node.value === was.value && node.checked === was.checked)) { return; }
       var list = kind(node) === "select";
       if (list && !Array.prototype.some.call(node.children, function (o) { return o.getAttribute("value") === was.value; })) { return; }
@@ -79,7 +87,7 @@
       node.checked = was.checked;
       node.dispatchEvent(new Event(list || node.type === "checkbox" ? "change" : "input"));
     });
-    var at = kept.focus && find(kept.focus);
+    var at = kept.focus && fieldOf(kept.focus);
     if (at) { at.focus({ preventScroll: true }); }
   }
 
@@ -103,176 +111,372 @@
       el("div.card.set-card", rows));
   }
 
-  /* Models and providers: one row for each role with what it uses now; Change opens its provider,
-     model, base URL and key under the row (the key is never shown; an empty key field keeps the
-     saved one). The service checks a change with one call to the new endpoint before it saves it;
-     another embedding model is refused (the store holds its vectors). */
+  /* The models: one setting with three parts. Its row says where they come from and what a
+     change does; under it each part has a row with what it uses now, and Change opens its form
+     there. A form sends the fields that differ, with the revision it was filled from: the
+     service tests the new models before it saves and uses them. No key is ever shown, and
+     another address needs its key typed. The embedding model is only shown, since the stored
+     vectors belong to it. */
   var ROLES = ["chat", "judge", "embed"];
-  var FIELDS = ["provider", "model", "base_url", "api_key", "model_pattern"];
+  var IDENTITY = ["provider", "model", "base_url", "model_pattern"];
+  var editing = null; // the open form: its `role`, the `doc` it was filled from, and `more`
+  var readAt = null; // the revision of the settings the models were read for
 
-  function loadProviders() {
-    function shown() { if (!dom.root.hidden) { render(true); } }
-    return QM.api.providers().then(function (doc) { QM.state.providers = doc; shown(); },
-      function (error) { QM.state.providers = { error: error }; shown(); });
+  function loadModels(revision) {
+    readAt = revision;
+    function shown(doc) {
+      if (readAt !== revision) { return; } // a change was answered meanwhile
+      QM.state.providers = doc;
+      if (!dom.root.hidden) { render(true); }
+    }
+    QM.api.providers().then(shown, function (error) { shown({ error: error }); });
+  }
+  function hold(doc) { QM.state.providers = doc; readAt = doc.revision; }
+
+  function modelRows(doc) {
+    if (!doc.settings) { return el("div.set-pad", QM.skeletonLines(3)); }
+    if (readAt !== doc.settings.revision) { loadModels(doc.settings.revision); }
+    var item = itemOf(doc, "models"), models = QM.state.providers;
+    return [settingRow(item)].concat(!models ? el("div.set-pad", QM.skeletonLines(3))
+      : models.error ? el("p.set-pad.small.muted", { text: t("settings.models_unavailable") })
+        : ROLES.map(function (role) { return partRow(item, role, models); }));
   }
 
-  function roleRow(role, info, doc) {
-    var follows = role === "judge" && doc.judge_follows_chat;
-    var catalog = doc.catalog || {};
-    var key = info.api_key === "set" ? "settings.has_key" : "settings.no_key";
+  function partRow(item, role, doc) {
+    var info = doc.roles[role], follows = role === "judge" && doc.judge_follows_chat;
+    var key = info.api_key === "set" ? "settings.has_key" : info.api_key === "not_needed" ? "settings.key_unneeded" : "settings.no_key";
+    var missing = info.api_key !== "set" && info.api_key !== "not_needed";
     var value = el("div.set-value", follows ? el("span", { text: t("settings.judge_same") }) : [
       el("span.set-value-main", { text: info.model || "–" }),
       info.provider === "local" ? el("span.set-value-sub", { text: t("settings.local") }) :
-      el("span.set-value-sub" + (info.api_key === "set" ? "" : ".is-missing"), { text: (info.provider ? info.provider + " · " : "") + t(key) })]);
-    var open = editing === role;
-    var change = el("button.btn.btn-secondary.btn-sm", { type: "button", "aria-expanded": String(open), "aria-controls": "set-role-" + role,
-      "aria-label": t("settings.change_role", { role: t("settings.role_" + role) }),
-      on: { click: function () { edit(open ? null : role, role); } } }, el("span", { text: t(open ? "common.close" : "settings.change") }));
+      el("span.set-value-sub" + (missing ? ".is-missing" : ""), { text: QM.hostOf(info.base_url) + " · " + t(key) })]);
+    var open = !!editing && editing.role === role && !item.locked_by;
+    var change = el("button.btn.btn-secondary.btn-sm", { type: "button", "data-keep": role + ":change", disabled: !!item.locked_by,
+      "aria-expanded": String(open), "aria-controls": "set-role-" + role, "aria-label": t("settings.change_role", { role: t("settings.role_" + role) }),
+      on: { click: function () { if (open) { shut(role); } else { edit(role, doc); } } } }, el("span", { text: t(open ? "common.close" : "settings.change") }));
     return [el("div.setting-row", { "data-role": role }, textOf(t("settings.role_" + role), t("settings.role_" + role + "_line")), value, change),
-      open ? roleForm(role, info, catalog, follows) : null];
+      open ? partForm(role, editing) : null];
   }
 
-  function edit(role, focus) {
-    editing = role;
+  function edit(role, doc) {
+    editing = { role: role, doc: doc, more: false };
     render(true);
-    var at = dom.root.querySelector(role ? "#set-role-" + role + " select, #set-role-" + role + " input" : '[data-role="' + focus + '"] button');
-    if (at) { at.focus(); }
+    fieldOf(role === "judge" ? "judge:same" : role + ":provider").focus();
+  }
+  function shut(role) {
+    if (editing && editing.role === role) { editing = null; } // another form may be open by now
+    render(true);
+    var at = fieldOf(role + ":change");
+    if (at && !editing) { at.focus({ preventScroll: true }); }
   }
 
-  function roleForm(role, info, catalog, follows) {
-    var inputs = {};
-    var models = (catalog.models || []).filter(function (m) { return m.kind === (role === "embed" ? "embed" : "chat"); });
-    var listId = "qm-models-" + role;
-    var datalist = el("datalist", { id: listId });
-    models.forEach(function (m) { datalist.appendChild(el("option", { value: m.model })); });
-    function keep(name) { return role + ":" + name; }
-    var provider = el("select.select", { "data-keep": keep("provider"), "aria-label": t("settings.provider") });
-    (catalog.providers || []).forEach(function (p) { provider.appendChild(el("option", { value: p.provider, text: p.provider })); });
-    if (role === "embed" && catalog.local_embedding) {
-      provider.appendChild(el("option", { value: "local", text: t("settings.local") }));
+  function partForm(role, form) {
+    var doc = form.doc, info = doc.roles[role], catalog = doc.catalog, local = role === "embed" && catalog.local_embedding;
+    var follows = role === "judge" && doc.judge_follows_chat;
+    var prices = role === "embed" ? ["price_per_mtok"] : ["price_input_per_mtok", "price_output_per_mtok"];
+    var inputs = {}, was = {}, busy = false;
+    function labelled(name, control, value) {
+      control.setAttribute("data-keep", role + ":" + name);
+      inputs[name] = control;
+      was[name] = value;
+      return el("label.field", el("span.field-label", { text: t("settings.part." + name) }), control);
     }
-    provider.value = info.provider || "dashscope";
-    inputs.provider = provider;
-    inputs.model = el("input.input", { type: "text", "data-keep": keep("model"), autocomplete: "off", spellcheck: "false", list: listId,
-      value: info.model || "", "aria-label": t("settings.model"), readonly: role === "embed" });
-    inputs.base_url = el("input.input", { type: "url", "data-keep": keep("base_url"), autocomplete: "off", spellcheck: "false",
-      value: info.provider === "local" ? "" : info.base_url || "", "aria-label": t("settings.base_url") });
-    inputs.api_key = el("input.input", { type: "password", "data-keep": keep("api_key"), autocomplete: "off",
-      placeholder: t(info.api_key === "set" ? "settings.key_set" : "settings.key_missing"), "aria-label": t("settings.api_key") });
-    inputs.model_pattern = el("input.input", { type: "text", "data-keep": keep("model_pattern"), autocomplete: "off", spellcheck: "false",
-      value: info.model_pattern || "", placeholder: t("settings.pattern_default"), "aria-label": t("settings.model_pattern") });
+    function text(name, value, more) {
+      return labelled(name, el("input.input", Object.assign({ type: "text", autocomplete: "off", spellcheck: "false", value: value }, more)), value);
+    }
+    function pick(name, value, options) {
+      var list = el("select.select", options.map(function (one) { return el("option", { value: one[0], text: one[1], selected: one[0] === value }); }));
+      list.value = value;
+      return labelled(name, list, value);
+    }
+    function named(name) { return el("p.tiny.muted", { id: "set-" + name + "-" + role, text: t("settings." + name) }); }
+
+    var known = el("datalist", { id: "set-models-" + role }, catalog.models.filter(function (one) { return one.kind === "chat"; })
+      .map(function (one) { return el("option", { value: one.model }); }));
+    var newKey = named("new_address"), priceNote = named("price_note"), localNote = local ? named("local_note") : null;
     var body = el("div.role-fields",
-      el("label.field", el("span.field-label", { text: t("settings.provider") }), provider),
-      el("label.field", el("span.field-label", { text: t("settings.model") }), inputs.model, datalist),
-      el("label.field", el("span.field-label", { text: t("settings.base_url") }), inputs.base_url),
-      el("label.field", el("span.field-label", { text: t("settings.api_key") }), inputs.api_key),
-      role === "embed" ? null : el("label.field", el("span.field-label", { text: t("settings.model_pattern") }), inputs.model_pattern),
+      pick("provider", info.provider, catalog.providers.map(function (one) { return [one.provider, one.provider]; })
+        .concat(local || info.provider === "local" ? [["local", t("settings.local")]] : [])),
+      text("model", info.model || "", role === "embed" ? { readonly: true } : { list: "set-models-" + role, required: true }), known,
+      text("base_url", info.provider === "local" ? "" : info.base_url || "", { type: "url" }),
+      text("api_key", "", { type: "password", "aria-describedby": "set-new_address-" + role }),
+      newKey,
+      prices.map(function (name) {
+        return text(name, doc.parts[role + "_" + name] || "", { type: "number", min: 0, step: "any",
+          placeholder: t(role === "judge" ? "settings.price_of_chat" : "settings.price_unknown") });
+      }),
+      priceNote,
       role === "chat" && info.resolved_model ? el("p.tiny.muted", { text: t("settings.resolved", { model: info.resolved_model }) }) : null,
-      role === "embed" ? el("p.tiny.muted", { text: t("settings.embed_bound") }) : null);
-    var save = el("button.btn.btn-primary.btn-sm", { type: "submit" }, el("span", { text: t("settings.models_save") }));
-    var blocked = false;
-    if (role === "embed" && catalog.local_embedding) {
-      var note = el("p.tiny.muted", { text: t("settings.local_note") });
-      body.appendChild(note);
-      function selectEmbedding() {
-        var local = provider.value === "local";
-        note.hidden = !local;
-        inputs.model.value = local ? catalog.local_embedding : info.model;
-        inputs.base_url.parentNode.hidden = inputs.api_key.parentNode.hidden = local;
-        blocked = local && info.model !== catalog.local_embedding;
-        save.disabled = blocked;
-      }
-      provider.addEventListener("change", selectEmbedding);
-      selectEmbedding();
-    }
-    var same = null;
-    if (role === "judge") {
-      same = el("input", { type: "checkbox", "data-keep": keep("same"), checked: follows });
-      body.hidden = follows;
-      same.addEventListener("change", function () { body.hidden = same.checked; });
-    }
-    return el("form.set-form", { id: "set-role-" + role, "aria-label": t("settings.role_" + role), on: { submit: function (e) {
-      e.preventDefault();
-      if (blocked) { return; }
-      var change = provider.value === "local" ? (info.provider === "local" ? {} : { provider: "local" }) : changeOf(inputs, info, same, follows);
-      if (info.provider === "local" && provider.value !== "local") { change.model = info.model; }
-      if (!Object.keys(change).length) { QM.toast("ok", t("settings.models_unchanged")); return; }
-      var request = {};
-      request[role] = change;
-      save.disabled = true;
-      QM.api.changeProviders(request).then(function (res) {
-        QM.state.providers = res;
-        QM.toast("ok", t(res && res.saved ? "settings.models_saved" : "settings.models_applied"));
-        if (editing === role) { edit(null, role); } else { render(true); } // another form may be open by now
-      }, function (error) {
-        save.disabled = false;
-        /* A failed check names the model and why, in English: the page's words for the same. */
-        var check = /^The (chat|embedding) check failed \((\w+)\)/.exec(error && error.message || "");
-        if (check && QM.i18n.lang === "zh") {
-          QM.toast("error", t("settings.models_failed"), t("state.probe_failed", { role: t("provider." + check[1]), code: check[2] }));
-        } else { QM.errorToast(error, "settings.models_failed"); }
-      });
-    } } },
-      same ? el("label.check", same, el("span", { text: t("settings.judge_same") })) : null, body,
-      el("div.form-actions", el("button.btn.btn-secondary.btn-sm", { type: "button", on: { click: function () { edit(null, role); } } },
-        el("span", { text: t("common.cancel") })), save));
-  }
+      role === "embed" ? el("p.tiny.muted", { text: t("settings.embed_bound") }) : null,
+      localNote);
+    var more = el("details.set-more", { open: form.more, on: { toggle: function () { form.more = more.open; } } },
+      el("summary", { "data-keep": role + ":more", text: t("settings.more") }),
+      el("div.role-fields", text("model_pattern", info.model_pattern || "", { placeholder: t("settings.pattern_default") }),
+        Object.keys(doc.options).filter(function (part) { return part.indexOf(role + "_") === 0; }).map(function (part) {
+          return pick(part.slice(role.length + 1), doc.options[part].value, doc.options[part].choices.map(function (one) {
+            return [one, valueText({ name: part }, one)];
+          }));
+        })));
+    var save = el("button.btn.btn-primary.btn-sm", { type: "submit", "data-keep": role + ":save" }, el("span", { text: t("settings.models_save") }));
+    var same = role === "judge" ? el("input", { type: "checkbox", "data-keep": "judge:same", checked: follows }) : null;
+    if (same) { same.checked = follows; }
 
-  /* What a role's form changes: the fields that differ. A judge that follows chat again gives up
-     its own; one that stops following it takes every field shown, since what is not sent would
-     fall back to the service's defaults, not to chat's. */
-  function changeOf(inputs, info, same, follows) {
-    var out = {};
-    if (same && same.checked) {
-      if (!follows) { FIELDS.forEach(function (f) { if (f !== "api_key") { out[f] = ""; } }); }
+    /* What the fields say together. Another provider brings its own address; another model or
+       address has no price yet; a model on this computer has none of these at all. */
+    function here() { return inputs.provider.value === "local"; }
+    function homeOf(name) {
+      var one = catalog.providers.filter(function (each) { return each.provider === name; })[0];
+      return (one && one.base_url) || "";
+    }
+    function other(names) { return names.some(function (name) { return inputs[name].value.trim() !== was[name]; }); }
+    function sync() {
+      var moved = other(["model", "base_url"]);
+      prices.forEach(function (name) {
+        if (moved && inputs[name].value === was[name]) { inputs[name].value = ""; }
+        else if (!moved && !inputs[name].value) { inputs[name].value = was[name]; }
+      });
+      newKey.hidden = here() || info.api_key !== "set" || !other(["base_url"]);
+      inputs.api_key.placeholder = t(!newKey.hidden ? "settings.key_missing" : info.api_key === "set" ? "settings.key_set" :
+        info.api_key === "not_needed" ? "settings.key_unneeded" : "settings.key_missing");
+      inputs.base_url.required = !here() && !homeOf(inputs.provider.value);
+      body.hidden = more.hidden = !!same && same.checked;
+      if (!local) { return; }
+      ["base_url", "api_key"].concat(prices).forEach(function (name) { inputs[name].parentNode.hidden = here(); });
+      priceNote.hidden = more.hidden = here();
+      localNote.hidden = !here();
+      inputs.model.value = here() ? local : info.provider === "local" ? doc.embedding_bound : info.model;
+      save.disabled = here() && doc.embedding_bound !== local;
+    }
+    inputs.provider.addEventListener("change", function () {
+      inputs.base_url.value = inputs.provider.value === was.provider ? was.base_url : homeOf(inputs.provider.value);
+      sync();
+    });
+    ["model", "base_url"].forEach(function (name) { inputs[name].addEventListener("input", sync); });
+    if (same) { same.addEventListener("change", sync); }
+    sync();
+
+    /* The parts to change. A judge that follows chat again gives up all of its own; one that
+       stops following it takes every field shown, for what is not sent would be a default. */
+    function changes() {
+      var out = {}, moved = other(["model", "base_url"]);
+      if (same && same.checked) {
+        if (!follows) { IDENTITY.concat("api_key", prices).forEach(function (name) { out[role + "_" + name] = null; }); }
+        return out;
+      }
+      if (here()) { return info.provider === "local" ? out : { embed_provider: "local" }; }
+      Object.keys(inputs).forEach(function (name) {
+        var value = inputs[name].value.trim(), typed = value && (name === "api_key" || (moved && prices.indexOf(name) >= 0));
+        if (role === "embed" && name === "model") { return; }
+        if (typed || (name !== "api_key" && value !== (follows ? "" : was[name]))) { out[role + "_" + name] = value || null; }
+      });
       return out;
     }
-    FIELDS.forEach(function (f) {
-      var value = inputs[f].value.trim();
-      if (f === "api_key") { if (value) { out[f] = value; } return; }
-      if (value !== (follows || info[f] === null || info[f] === undefined ? "" : String(info[f]))) { out[f] = value; }
-    });
-    return out;
+
+    var self = el("form.set-form", { id: "set-role-" + role, "aria-label": t("settings.role_" + role), on: { submit: function (e) {
+      e.preventDefault();
+      if (busy || save.disabled) { return; }
+      var parts = changes();
+      if (!Object.keys(parts).length) { QM.toast("ok", t("settings.models_unchanged")); return; }
+      busy = true;
+      save.setAttribute("aria-disabled", "true"); // it keeps the focus
+      save.firstChild.textContent = t("settings.models_testing");
+      QM.api.changeModels(parts, doc.revision).then(function (now) {
+        taken(now);
+        shut(role);
+      }, function (error) {
+        busy = false;
+        save.removeAttribute("aria-disabled");
+        save.firstChild.textContent = t("settings.models_save");
+        refused(error);
+        if (error.code === "key_required" && error.body.about.role === role) { inputs.api_key.focus(); }
+        if (error.code !== "settings_changed") { return; }
+        // Filled again: what was typed here belongs to models that are no longer there.
+        hold(error.body.models);
+        if (self.parentNode) { self.parentNode.removeChild(self); }
+        if (editing === form) { edit(role, error.body.models); } else { render(true); }
+      });
+    } } },
+      same ? el("label.check", same, el("span", { text: t("settings.judge_same") })) : null, body, more,
+      el("div.form-actions", el("button.btn.btn-secondary.btn-sm", { type: "button", on: { click: function () { shut(role); } } },
+        el("span", { text: t("common.cancel") })), save));
+    return self;
   }
 
-  function modelRows() {
-    var doc = QM.state.providers;
-    if (!doc) { loadProviders(); return el("div.set-pad", QM.skeletonLines(3)); }
-    if (doc.error) { return el("p.set-pad.small.muted", { text: t("settings.models_unavailable") }); }
-    return ROLES.map(function (role) { return roleRow(role, (doc.roles || {})[role] || {}, doc); });
+  /* A setting of the service ------------------------------------------------------------------
+     `settingRow` draws every one from the item its owner reports (`Snapshot.item` of
+     core/settings.py): the value in force, where it comes from, what it takes, when a change
+     acts and what it does to what is stored, and what locks it. The page adds only the words:
+     `settings.<name>` and, after a dot, `line` or `is.<value>` (what it does), `value.<value>`
+     (a value's name), `to.<value>` or `change` (what a change does, instead of the common
+     words), `now.<value>` or `now` (said after the change, with the item's note where it has
+     one), `ask` (the question before a value to confirm). */
+  function own(item, part) {
+    var key = "settings." + item.name + "." + part;
+    return QM.i18n.has(key) ? t(key) : null;
   }
-  function modelsLine() {
-    var doc = QM.state.providers;
-    return !doc || doc.error ? null : t(doc.saved_to ? "settings.models_note" : "settings.models_note_unsaved", { file: doc.saved_to || "" });
+  function sentences(list) { return list.filter(Boolean).join(QM.i18n.lang === "zh" ? "" : " "); }
+  /* The word a number setting takes for no number at all; null when it has none. */
+  function noNumber(item) { return (item.takes && item.takes.number && item.takes.number.none) || null; }
+  function valueText(item, value) {
+    if (item.takes && item.takes.parts) { return t("settings.models.others"); }
+    if (noNumber(item) && (!value || value === noNumber(item))) { return t("settings.no_cap"); }
+    if (value === null || value === undefined || value === "") { return "–"; }
+    return own(item, "value." + value) || (value === "on" || value === "off" ? t("common." + value) : String(value));
+  }
+  function choiceText(item, made) {
+    var value = valueText(item, made.value);
+    return typeof made.chosen_at_ms !== "number" ? t("settings.choice", { value: value })
+      : t("settings.choice_of", { value: value, date: QM.absTime(made.chosen_at_ms, false) });
+  }
+  function sourceText(item) {
+    if (!item.source) { return null; }
+    var from = "settings.from." + item.source;
+    return sentences([
+      item.file ? t("settings.from.file", { file: item.file })
+        : typeof item.chosen_at_ms === "number" ? t("settings.from.chosen_on", { date: QM.absTime(item.chosen_at_ms, false) })
+        : t(QM.i18n.has(from) ? from : "settings.from.start"),
+      item.replaced ? t("settings.replaced", { choice: choiceText(item, item.replaced) }) : null,
+      item.set_aside ? t("settings.set_aside", { choice: choiceText(item, item.set_aside) }) : null,
+      item.last_run && !item.replaced && !item.set_aside ? t("settings.last_run", { value: valueText(item, item.last_run) }) : null]);
+  }
+  /* What a change does: of a switch with two values, to the other one. */
+  function effectText(item) {
+    var choices = (item.takes && item.takes.choices) || [];
+    var other = choices.length === 2 ? choices.filter(function (one) { return one !== item.value; })[0] : null;
+    return (other && own(item, "to." + other)) || own(item, "change") || sentences([t("settings.acts." + item.acts, { name: item.given_with }),
+      item.earlier && item.earlier !== "none" ? t("settings.earlier." + item.earlier) : null]);
   }
 
-  /* Privacy data: one switch for secrets and email addresses and phone numbers. Turning it on
-     asks first; turning it off hides what was kept at once. A setting the service's start pins
-     (QUOTEMEM_PRIVACY_DATA or --privacy-data) shows as set by the environment, the switch off
-     limits. */
-  function setPrivacy(value) {
-    return QM.api.privacy(value).then(function (res) {
-      if (res && res.controls && QM.state.overview) { QM.state.overview.controls = res.controls; }
-      QM.toast("ok", t(value === "keep" ? "settings.privacy_kept" : "settings.privacy_stopped"));
-      QM.emit("memories-changed");
-      render(true);
-    }, function (error) { QM.errorToast(error, "settings.privacy_failed"); render(true); });
+  function settingRow(item, shown) {
+    return el("div.setting-row", { "data-setting": item.name },
+      el("div.setting-text", el("div.setting-name", { text: t("settings." + item.name) }),
+        el("div.setting-desc", { text: own(item, "is." + item.value) || own(item, "line") || "" }),
+        item.note && own(item, item.note) ? el("div.setting-desc.is-note", { text: own(item, item.note) }) : null,
+        el("div.setting-more", { text: sentences([sourceText(item), item.locked_by ? null : effectText(item)]) }),
+        item.locked_by ? el("div.setting-more.is-locked", icon("lock", "icon-sm"), el("span", { text: t("settings.locked", { by: item.locked_by }) })) : null),
+      item.takes ? shown : shown || el("div.set-value", el("span.set-value-main", { text: valueText(item, item.value) })),
+      item.takes ? settingControl(item) : null);
   }
 
-  function confirmKeep() {
-    var dlg = QM.dialog({ title: t("privacy.confirm_title"), icon: "shield", tone: "warn",
-      onClose: function () { if (!dlg.done) { render(true); } } });
-    dlg.body.appendChild(el("p.lead", { text: t("privacy.confirm_line") }));
-    dlg.body.appendChild(el("ul.privacy-kinds",
-      ["privacy.kind_passwords", "privacy.kind_keys", "privacy.kind_ids", "privacy.kind_email", "privacy.kind_phone"]
-        .map(function (k) { return el("li", { text: t(k) }); })));
-    dlg.body.appendChild(el("p.small.muted", { text: t("privacy.confirm_note") }));
-    var go = el("button.btn.btn-primary", { type: "button" }, icon("shield"), el("span", { text: t("privacy.confirm_btn") }));
+  /* The control of a setting that can be changed while the service runs: a switch when it is one
+     value or off, a list of its values, or a field for a number or a text with its own button.
+     A number that may be none has a button for that too. A setting of several parts has only
+     the way back from a choice to what the start gave: its parts have their own rows.
+     What the service says counts: a switch and a list show the new value when it has answered.
+     Until then the control takes no other change, and keeps the focus: it is not disabled. */
+  function settingControl(item) {
+    var takes = item.takes, choices = takes.choices;
+    if (takes.parts) {
+      if (item.source !== "chosen") { return null; }
+      var back = el("button.btn.btn-ghost.btn-sm", { type: "button", "data-keep": "setting:" + item.name,
+        disabled: !!item.locked_by, "aria-disabled": changing[item.name] ? "true" : null,
+        on: { click: function () {
+          var next = fieldOf("chat:change"); // this button goes with the choice
+          if (next) { next.focus(); }
+          choose(item, null, back);
+        } } }, el("span", { text: own(item, "back") }));
+      return back;
+    }
+    var attrs = { "data-keep": "setting:" + item.name, disabled: !!item.locked_by, "aria-label": t("settings." + item.name),
+      "aria-disabled": changing[item.name] ? "true" : null };
+    if (choices && choices.length === 2 && choices.indexOf("off") >= 0) {
+      var on = choices.filter(function (one) { return one !== "off"; })[0];
+      var box = el("input", Object.assign(attrs, { type: "checkbox", role: "switch", checked: item.value === on }));
+      box.addEventListener("change", function () {
+        var wanted = box.checked ? on : "off";
+        box.checked = !box.checked;
+        choose(item, wanted, box);
+      });
+      return el("label.switch" + (item.locked_by ? ".is-pinned" : ""), box, el("span", { text: valueText(item, item.value) }));
+    }
+    if (choices) {
+      var list = el("select.select", attrs, choices.map(function (one) {
+        return el("option", { value: one, text: valueText(item, one), selected: one === item.value });
+      }));
+      list.addEventListener("change", function () {
+        var wanted = list.value;
+        list.value = item.value;
+        choose(item, wanted, list);
+      });
+      return el("div.set-controls", list);
+    }
+    var number = takes.number, none = noNumber(item);
+    var shown = none && item.value === none ? "" : String(item.value);
+    var field = el("input.input", Object.assign(attrs, { autocomplete: "off", value: shown, placeholder: none ? t("settings.no_cap") : null },
+      number ? { type: "number", min: number.low, max: number.high, step: number.whole ? 1 : "any" } : { type: "text", spellcheck: "false" }));
+    var save = el("button.btn.btn-secondary.btn-sm", { type: "submit", disabled: true }, el("span", { text: t("common.save") }));
+    field.addEventListener("input", function () { save.disabled = !!item.locked_by || field.value.trim() === shown; });
+    var lift = none && shown ? el("button.btn.btn-ghost.btn-sm", { type: "button", disabled: !!item.locked_by,
+      on: { click: function () { field.focus(); choose(item, none, field); } } }, el("span", { text: t("settings.no_cap") })) : null;
+    return el("form.set-controls", { on: { submit: function (e) {
+      e.preventDefault();
+      if (save.disabled) { return; }
+      field.focus(); // the button may have it, and has nothing to save when the answer is there
+      choose(item, field.value.trim() || none || "", field); // an empty field reads "No cap"
+    } } }, field, save, lift);
+  }
+
+  function choose(item, value, control) {
+    if (changing[item.name]) { return; }
+    changing[item.name] = { typed: control.value };
+    control.setAttribute("aria-disabled", "true");
+    if (item.confirm === value) { confirmChange(item, value); } else { changeTo(item, value); }
+  }
+  function settled(item) {
+    delete changing[item.name];
+    render(true);
+  }
+
+  /* The answer is the setting as it is now. Its own revision does not make this page read
+     everything again (`settingsAt` of app.js), so what shows memories reads here. */
+  function changeTo(item, value) {
+    return QM.api.changeSetting(item.name, value, item.confirm === value).then(function (now) {
+      taken(now);
+      var name = "setting:" + item.name, node = fieldOf(name);
+      if (node && node.value === changing[item.name].typed) { drawn[name] = look(node); }
+      settled(item);
+    }, function (error) { refused(error); settled(item); });
+  }
+  function taken(now) {
+    var settings = QM.state.overview && QM.state.overview.settings;
+    if (now.models) { hold(now.models); }
+    if (settings) {
+      QM.state.revision = settings.revision = now.revision;
+      settings.items = settings.items.map(function (one) { return one.name === now.name ? now : one; });
+    }
+    QM.toast(now.follow_up ? "warn" : "ok", (now.note && own(now, "now." + now.value + "." + now.note)) || own(now, "now." + now.value)
+      || own(now, now.source === "chosen" ? "now" : "now.start") || t("settings.changed", { name: t("settings." + now.name), value: valueText(now, now.value) }),
+      now.follow_up ? t("settings.follow_up") : null);
+    if (now.earlier === "shown") { QM.emit("memories-changed"); }
+  }
+  /* Why nothing changed. Of a part of the models it names the part, in the page's words. */
+  function refused(error) {
+    var about = (error && error.body && error.body.about) || {}, test = "settings.test." + about.why;
+    var role = about.role && t("settings.role_" + about.role);
+    if (about.why) {
+      QM.toast("error", t("settings.not_changed"), t("settings.test", { role: role,
+        why: t(QM.i18n.has(test) ? test : "settings.test.other", { code: about.why }) }));
+    } else if (about.part) {
+      QM.toast("error", t("settings.not_changed"), t("settings.part_refused",
+        { role: role, part: t("settings.part." + about.part), why: QM.describeError(error) }));
+    } else if (role || (error && ["price_needed", "settings_changed"].indexOf(error.code) >= 0)) {
+      QM.toast("error", t("settings.not_changed"), t("refused." + error.code, { role: role }));
+    } else { QM.errorToast(error, "settings.not_changed"); }
+  }
+
+  /* A value that loosens a protection asks first. Leaving the question leaves the setting. */
+  function confirmChange(item, value) {
+    var accepted = false;
+    asked = "setting:" + item.name;
+    var dlg = QM.dialog({ title: own(item, "ask.title"), icon: "shield", tone: "warn",
+      onClose: function () { if (!accepted) { settled(item); } } });
+    for (var n = 1; own(item, "ask." + n); n++) { dlg.body.appendChild(el(n === 1 ? "p.lead" : "p", { text: own(item, "ask." + n) })); }
+    var go = el("button.btn.btn-primary", { type: "button" }, icon("shield"), el("span", { text: own(item, "ask.button") }));
     go.addEventListener("click", function () {
       go.disabled = true;
       dlg.setBusy(true);
-      dlg.done = true;
-      setPrivacy("keep").then(function () { dlg.setBusy(false); dlg.close(); });
+      accepted = true;
+      changeTo(item, value).then(function () { dlg.setBusy(false); dlg.close(); });
     });
     dlg.footer.appendChild(el("button.btn.btn-secondary", { type: "button", on: { click: function () { dlg.close(); } } },
       el("span", { text: t("common.cancel") })));
@@ -280,20 +484,28 @@
     requestAnimationFrame(function () { go.focus(); });
   }
 
-  function privacyRow(controls) {
-    var keep = controls.privacy_data === "keep";
-    var pinned = controls.privacy_data_pinned === true;
-    var box = el("input", { type: "checkbox", role: "switch", checked: keep, disabled: pinned,
-      "aria-label": t("settings.privacy_data") });
-    box.addEventListener("change", function () {
-      // Keeping waits for the confirmation: the switch stays off until the service says keep.
-      if (box.checked) { box.checked = false; confirmKeep(); } else { box.disabled = true; setPrivacy("off"); }
-    });
-    var control = el("label.switch" + (pinned ? ".is-pinned" : ""), box,
-      el("span", { text: t(keep ? "common.on" : "common.off") }));
-    var desc = keep ? "settings.privacy_keep" : controls.privacy_data_hidden ? "settings.privacy_hidden" : "settings.privacy_off";
-    return [row("settings.privacy_data", t(desc), control),
-      pinned ? el("div.note.set-note", icon("lock"), el("span", { text: t("settings.privacy_pinned") })) : null];
+  /* The settings with a place of their own. Any other one that is reported has a row in the group
+     Service when it can be changed here (`takes`) or the page has words for it (`line`);
+     `quotemem settings` lists them all. */
+  var CAPS = ["daily_budget_usd", "daily_chat_calls", "daily_embed_calls"];
+  var PLACED = ["privacy_data", "review", "models"].concat(CAPS);
+  function otherRows(doc) {
+    return ((doc.settings && doc.settings.items) || []).filter(function (item) {
+      return PLACED.indexOf(item.name) < 0 && (item.takes || own(item, "line"));
+    }).map(function (item) { return settingRow(item); });
+  }
+
+  /* A setting as its owner reports it. The report leaves out one at its default: that is `value`,
+     and the rest is what the owner would say of it. */
+  function itemOf(doc, name, value, variable, acts, earlier) {
+    return ((doc.settings && doc.settings.items) || []).find(function (item) { return item.name === name; })
+      || { name: name, value: value, acts: acts, earlier: earlier, given_with: variable };
+  }
+
+  function privacyRow(doc) {
+    if (!doc.settings) { return el("div.set-pad", QM.skeletonLines(2)); } // the service has not said it yet
+    var item = itemOf(doc, "privacy_data");
+    return [settingRow(item), QM.keptRows ? QM.keptRows(item) : null];
   }
 
   function serviceRows(doc) {
@@ -305,37 +517,108 @@
       fact("settings.url", info.url, true),
       fact("settings.pid", info.pid),
       fact("settings.data_dir", info.data_dir || store.data_dir, true),
-      fact("settings.default_user", info.default_user_id || QM.state.defaultUser),
-      fact("settings.add_mode", info.add_mode || store.add_mode),
-      fact("settings.review", info.review || store.review)),
-    row("settings.auto_repair", t("settings.auto_repair_line"),
-      el("div.set-value", el("span", { text: repairText((doc.controls || {}).auto_repair) })))].concat(spendRow(doc.spend));
+      fact("settings.default_user", QM.userName(info.default_user_id || QM.state.defaultUser))),
+    settingRow(itemOf(doc, "review", info.review || store.review, "QUOTEMEM_REVIEW", "new_folder", "none"))].concat(otherRows(doc), spendRows(doc));
   }
 
-  function spendRow(spend) {
-    if (!spend || !spend.limits) { return [row("settings.spend", t("settings.no_cap_line"), null)]; }
-    var budget = spend.limits.budget_usd;
-    var capped = typeof budget === "number";
-    var ratio = capped && budget > 0 ? Math.min(1, (spend.spent_usd || 0) / budget) : 0;
-    var fill = el("div.meter-fill" + (ratio >= 1 ? ".danger" : ratio > 0.8 ? ".warn" : ""));
-    fill.style.setProperty("--w", Math.round(ratio * 100) + "%");
-    return [row("settings.spent_today", !capped ? t("settings.no_cap_line") : spend.resets_at_ms ? t("settings.resets_at", { time: QM.absTime(spend.resets_at_ms) }) : null,
-      el("div.set-value", el("span.set-value-main", { text: QM.money(spend.spent_usd || 0) + (capped ? " / " + QM.money(budget) : "") }),
-        capped ? el("div.meter", fill) : null)),
-    spend.exhausted ? el("div.note.note-danger.set-note", icon("alert"), el("span", { text: t("state.spend_reached") })) : null];
+  /* A button of the page: `work` begins what it does. Until that ends another press does nothing
+     and the button keeps the focus: it is not disabled. */
+  function action(name, attrs, textKey, work) {
+    var button = el("button.btn.btn-secondary.btn-sm", Object.assign({ type: "button", "data-keep": name,
+      "aria-disabled": changing[name] ? "true" : null, on: { click: function () {
+        if (changing[name]) { return; }
+        changing[name] = true;
+        button.setAttribute("aria-disabled", "true");
+        function ended() { // the page may have been drawn again meanwhile
+          delete changing[name];
+          (fieldOf(name) || button).removeAttribute("aria-disabled");
+        }
+        work().then(ended, ended);
+      } } }, attrs), el("span", { text: t(textKey) }));
+    return button;
+  }
+
+  /* The browser saves the report; the person reads it and sends it by hand. */
+  function reportRow() {
+    return row("settings.report", t("settings.report_line"), action("report", { id: "set-report" }, "settings.report_btn", function () {
+      return QM.api.report().then(function (file) { QM.download(file.name, file.text, "text/plain"); },
+        function (error) { QM.errorToast(error, "settings.report_failed"); });
+    }));
+  }
+  /* From another page to a control of this one, which stays in view while the rest of the page
+     loads, until the viewer moves: the report of a fault, the caps of the day. */
+  var aimed = null;
+  function aim() {
+    var control = aimed && aimed();
+    if (!control) { return; }
+    control.focus({ preventScroll: true });
+    control.scrollIntoView({ block: "center" });
+  }
+  QM.showReport = function () { show(function () { return document.getElementById("set-report"); }); };
+  QM.showCaps = function () { show(function () { return CAPS.map(fieldOf).filter(Boolean)[0]; }); };
+  function show(control) {
+    aimed = control;
+    chosen = "set-service";
+    window.addEventListener("hashchange", aim, { once: true }); // after the page of the address is shown
+    window.location.hash = "#settings";
+  }
+
+  /* The caps of a day: money, chat calls and embedding calls, each beside what the day used. */
+  function capItems(doc) {
+    return ((doc.settings && doc.settings.items) || []).filter(function (item) { return CAPS.indexOf(item.name) >= 0; });
+  }
+  function spendRows(doc) {
+    dom.used = {};
+    dom.reachedLine = el("span");
+    dom.reached = el("div.note.note-danger.set-note", icon("alert"), dom.reachedLine);
+    var rows = capItems(doc).map(function (item) {
+      dom.used[item.name] = el("div.set-value");
+      return settingRow(item, dom.used[item.name]);
+    });
+    fillSpend(doc);
+    return rows.concat(dom.reached);
+  }
+  /* What the day used, and that a cap is reached: no control stands in it, so `render` keeps it
+     true while somebody is in the page. */
+  function fillSpend(doc) {
+    var spend = doc.spend || {}, calls = spend.calls || {}, tokens = spend.unpriced_tokens;
+    var used = { daily_budget_usd: QM.money(spend.spent_usd || 0), daily_chat_calls: QM.number(calls.chat || 0), daily_embed_calls: QM.number(calls.embedding || 0) };
+    var share = { daily_budget_usd: spend.spent_usd || 0, daily_chat_calls: calls.chat || 0, daily_embed_calls: calls.embedding || 0 };
+    capItems(doc).forEach(function (item) {
+      var limit = item.value === "" || item.value === noNumber(item) ? null : Number(item.value);
+      var ratio = limit === null ? 0 : limit > 0 ? Math.min(1, share[item.name] / limit) : 1;
+      var fill = el("div.meter-fill" + (ratio >= 1 ? ".danger" : ratio > 0.8 ? ".warn" : ""));
+      fill.style.setProperty("--w", Math.round(ratio * 100) + "%");
+      var box = QM.clear(dom.used[item.name]);
+      [el("span.set-value-main", { text: t("settings.used_today", { used: used[item.name] }) }), limit === null ? null : el("div.meter", fill),
+        limit !== null && spend.resets_at_ms ? el("span.set-value-sub", { text: t("settings.resets_at", { time: QM.absTime(spend.resets_at_ms) }) }) : null,
+        item.name === "daily_budget_usd" && tokens ? el("span.set-value-sub", { text: t("settings.unpriced", { n: QM.number(tokens) }) }) : null,
+      ].forEach(function (part) { if (part) { box.appendChild(part); } });
+    });
+    dom.reached.hidden = !spend.exhausted;
+    dom.reachedLine.textContent = spend.exhausted ? QM.capReached(spend) : "";
+  }
+
+  function endSession() {
+    function end() { QM.api.logout().then(QM.sessionEnded, QM.sessionEnded); }
+    if (!QM.adds.unsaved()) { end(); return; }
+    var dlg = QM.dialog({ title: t("settings.end_session"), icon: "alert", tone: "warn" });
+    dlg.body.appendChild(el("p.lead", { text: t("settings.end_unsaved") }));
+    dlg.footer.appendChild(el("button.btn.btn-secondary", { type: "button", on: { click: function () { dlg.close(); } } },
+      el("span", { text: t("common.cancel") })));
+    dlg.footer.appendChild(el("button.btn.btn-danger", { type: "button", on: { click: end } },
+      el("span", { text: t("settings.end_session_btn") })));
   }
 
   function generalRows(doc) {
     var tray = doc.tray || {};
-    var trayBtn = el("button.btn.btn-secondary.btn-sm", { type: "button", disabled: !tray.available,
-      on: { click: function () {
-        trayBtn.disabled = true;
-        QM.api.tray(!tray.visible).then(function (res) {
-          if (res && res.tray && QM.state.overview) { QM.state.overview.tray = res.tray; }
-          QM.toast("ok", t(res && res.tray && res.tray.visible ? "settings.tray_shown" : "settings.tray_hidden"));
-          render(true);
-        }, function (error) { trayBtn.disabled = false; QM.errorToast(error); });
-      } } }, el("span", { text: t(tray.visible ? "settings.tray_hide" : "settings.tray_show") }));
+    var trayBtn = action("tray", { disabled: !tray.available }, tray.visible ? "settings.tray_hide" : "settings.tray_show", function () {
+      return QM.api.tray(!tray.visible).then(function (res) {
+        if (res && res.tray && QM.state.overview) { QM.state.overview.tray = res.tray; }
+        QM.toast("ok", t(res && res.tray && res.tray.visible ? "settings.tray_shown" : "settings.tray_hidden"));
+        render(true);
+      }, function (error) { QM.errorToast(error); });
+    });
     var trayLine = t(tray.available ? (tray.visible ? "settings.tray_visible" : "settings.tray_hidden_now") : "settings.tray_unavailable",
       { reason: trayReason(tray.reason) });
     return [
@@ -343,10 +626,8 @@
       row("settings.theme", null, seg("theme", [["auto", t("theme.auto"), null, "monitor"], ["light", t("theme.light"), null, "sun"], ["dark", t("theme.dark"), null, "moon"]],
         QM.theme, function (th) { QM.setTheme(th); }, t("settings.theme"))),
       row("settings.tray", trayLine + (tray.available && !tray.visible ? " " + t("settings.tray_note") : ""), trayBtn),
-      row("settings.end_session", t("settings.end_session_line"),
-        el("button.btn.btn-secondary.btn-sm", { type: "button", on: { click: function () {
-          QM.api.logout().then(function () { QM.sessionEnded(); }, function () { QM.sessionEnded(); });
-        } } }, el("span", { text: t("settings.end_session_btn") })))];
+      row("settings.end_session", t(tray.available && tray.visible ? "settings.end_session_line" : "settings.end_session_open"),
+        el("button.btn.btn-secondary.btn-sm", { type: "button", on: { click: endSession } }, el("span", { text: t("settings.end_session_btn") })))];
   }
 
   /* The users to erase from: the list is read again every half minute, and only a changed one is
@@ -357,7 +638,12 @@
     if (!pick || pick.getAttribute("data-users") === sig) { return; }
     var chosenUser = pick.value || QM.state.user;
     QM.clear(pick);
-    users.forEach(function (u) { pick.appendChild(el("option", { value: u.user_id, text: u.label || u.user_id })); });
+    var datasets = el("optgroup", { label: t("user.datasets") });
+    users.forEach(function (u) {
+      (QM.datasetOf(u.user_id) === null ? pick : datasets)
+        .appendChild(el("option", { value: u.user_id, text: QM.userName(u.user_id) }));
+    });
+    if (datasets.firstChild) { pick.appendChild(datasets); }
     pick.setAttribute("data-users", sig);
     var known = users.some(function (u) { return u.user_id === chosenUser; });
     if (users.length) { pick.value = known ? chosenUser : users[0].user_id; }
@@ -369,15 +655,17 @@
     fillUsers();
     var typed = el("input.input", { type: "text", "data-keep": "erase:typed", autocomplete: "off", spellcheck: "false", placeholder: t("settings.erase_type") });
     var go = el("button.btn.btn-danger", { type: "button", disabled: true }, icon("trash"), el("span", { text: t("settings.erase_btn") }));
-    function sync() { go.disabled = !pick.value || typed.value !== pick.value; }
+    /* A dataset is confirmed by its name, a person by his id. */
+    function sure() { return !!pick.value && typed.value === (QM.datasetOf(pick.value) || pick.value); }
+    function sync() { go.disabled = !sure(); }
     pick.addEventListener("change", function () { typed.value = ""; sync(); });
     typed.addEventListener("input", sync);
     go.addEventListener("click", function () {
-      var user = pick.value;
-      if (!user || typed.value !== user) { return; }
+      var user = pick.value, name = QM.userName(user);
+      if (!sure()) { return; }
       go.disabled = true;
-      QM.api.deleteUser(user, typed.value).then(function (result) {
-        var title = t("settings.erased", { user: user });
+      QM.api.deleteUser(user, user).then(function (result) {
+        var title = t("settings.erased", { user: name });
         if (result && (result.photo_notice || result.photos_removed) && QM.memoryPhotos) {
           var done = QM.dialog({ title: title });
           QM.memoryPhotos.report(done.body, result);
@@ -461,12 +749,12 @@
         if (action !== "status" || previous !== signature) { draw(data); }
         previous = signature;
         if (data.enabled) { phoneTimer = setTimeout(function () { load("status"); }, 5000); }
-      }, function () {
+      }, function (error) {
         if (request !== serial || dom.phone !== panel) { return; }
         acting = false;
         previous = "";
         link = null;
-        QM.clear(panel).append(el("p", { role: "alert", text: t("phone.error") }), button("refresh", "status"));
+        QM.clear(panel).append(el("p", { role: "alert", text: t(error && error.code === "settings_locked" ? "refused.settings_locked" : "phone.error") }), button("refresh", "status"));
       });
     }
     function button(label, action, id) {
@@ -524,25 +812,35 @@
 
   function render(force) {
     var doc = QM.state.overview;
-    var sig = JSON.stringify([doc && doc.console, doc && doc.tray, doc && doc.spend && doc.spend.spent_usd, doc && doc.controls, doc && doc.version]);
+    var sig = JSON.stringify([doc && doc.console, doc && doc.tray, doc && doc.spend, doc && doc.settings, doc && doc.version]);
     if (!force && sig === lastSig) { return; }
+    // A setting turned elsewhere is drawn at once, and so is what the day used; anything else
+    // waits until nobody is in the page.
+    var revision = doc && doc.settings && doc.settings.revision;
     var active = document.activeElement;
-    if (!force && active && active !== document.body && dom.root.contains(active)) { return; }
+    if (!force && revision === lastRevision && active && active !== document.body && dom.root.contains(active)) {
+      if (doc) { fillSpend(doc); }
+      return;
+    }
     lastSig = sig;
+    lastRevision = revision;
     var kept = held();
     var root = QM.clear(dom.root);
     if (!doc) { root.appendChild(QM.skeletonLines(6)); return; }
     var groups = [
       group("general", "settings", "settings.general", generalRows(doc)),
-      group("models", "chip", "settings.models", modelRows(), modelsLine()),
+      group("models", "chip", "settings.models_title", modelRows(doc), t("settings.models_note")),
       group("phone", "monitor", "phone.title", phoneRows(force), t("phone.intro")),
-      group("privacy", "shield", "settings.privacy", privacyRow(doc.controls || {})),
-      QM.importRows ? group("import", "download", "import.title", QM.importRows("settings"), t("import.intro")) : null,
-      group("service", "database", "settings.service", serviceRows(doc)),
+      group("privacy", "shield", "settings.privacy", privacyRow(doc)),
+      QM.importRows ? group("import", "import", "import.title", QM.importRows("settings"), t("import.intro")) : null,
+      group("service", "database", "settings.service", serviceRows(doc).concat(reportRow())),
       group("erase", "trash", "settings.erase", eraseRows(), t("settings.erase_line")),
     ].filter(Boolean);
     root.appendChild(el("div.settings", groupList(groups), el("div.set-main", groups)));
+    drawn = {};
+    fields().forEach(function (node) { drawn[node.getAttribute("data-keep")] = look(node); });
     putBack(kept);
     mark();
+    aim();
   }
 })();

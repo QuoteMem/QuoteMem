@@ -48,6 +48,7 @@ from quotemem.core.run_inputs import (
     MessagesRequestPayloadV1,
     PolicyBootstrapKeyV1,
     PublishCommitSeedV1,
+    RemoveKeptV1,
     SessionBusinessKeyV1,
     SourceLabelsAdmissionSeedV1,
     TextRequestPayloadV1,
@@ -129,6 +130,7 @@ class CanonicalRunAdmission(StrictModel):
         | EntityCreateV1
         | EntitySetTypeV1
         | MemoryRetireV1
+        | RemoveKeptV1
         | PublishCommitSeedV1
         | JudgmentAdmissionSeedV1
     )
@@ -219,7 +221,8 @@ class CanonicalRunAdmission(StrictModel):
         elif self.run_kind == "entity_update":
             if (
                 not isinstance(key, EntityUpdateKeyV1)
-                or not isinstance(payload, EntityCreateV1 | EntitySetTypeV1 | MemoryRetireV1)
+                or not isinstance(payload, EntityCreateV1 | EntitySetTypeV1 | MemoryRetireV1
+                                      | RemoveKeptV1)
                 or key.request_id != payload.request_id
                 or not scoped
                 or self.target_kind != "scope"
@@ -473,41 +476,6 @@ def finalize_admission(
             "target_locator": scope.scope_id,
             "raw_business_key": {"scope_id": scope.scope_id, "finalize_cycle": cycle},
             "request_payload": {"finalize_cycle": cycle},
-            "options": {"internal": True},
-        }
-    )
-
-
-
-def publish_admission(
-    *, principal_id: str, scope: ScopeV1, seed: PublishCommitSeedV1,
-) -> CanonicalRunAdmission:
-    """Bind one ``publish`` child of an Add owner to the component it commits.
-
-    Args:
-        principal_id: The owner's principal.
-        scope: The owner's exact scope.
-        seed: The component: owner, round, members and journal key.
-
-    Returns:
-        CanonicalRunAdmission: The scoped ``single_compensatable`` admission whose
-        business key names the owner, round and members. This helper allocates
-        no Run and proves neither the owner's lease nor its plan.
-
-    Raises:
-        QuoteMemError: If the scope, principal or seed is malformed.
-    """
-    return canonicalize_admission(
-        {
-            "v": 1,
-            "run_kind": "publish",
-            "commit_mode": "single_compensatable",
-            "principal_id": principal_id,
-            **scope.model_dump(mode="json"),
-            "target_kind": "scope",
-            "target_locator": scope.scope_id,
-            "raw_business_key": publish_commit_business_key(seed),
-            "request_payload": seed.model_dump(mode="json"),
             "options": {"internal": True},
         }
     )

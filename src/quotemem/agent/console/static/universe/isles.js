@@ -583,7 +583,6 @@ export function isleSoftwareGL(renderer) {
     return false;
   }
 }
-export function isSoftwareRendererName(name) { return SOFTWARE_GL.test(String(name || "")); }
 
 /* Contact blobs: a soft dark disc on the ground under a figure (radius 1, lying flat), drawn only
    while no real-time shadow is (stage.isleShadows "none"). A blob is an anchor placed in its
@@ -855,7 +854,6 @@ export function createIsleBridges(stage, capacity = 4096) {
   const tc = new THREE.Color();
   const scr = {};
   const scr2 = {};
-  const scr3 = {};
 
   function put(target, center, along, up, side, sx, sy, sz, color) {
     if (target.n >= target.max) { return -1; }

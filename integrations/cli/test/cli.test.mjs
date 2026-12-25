@@ -7,13 +7,17 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { HIT, TOKEN, stubServer, tempDir, waitFor } from '../../core/test/helpers.mjs';
+import {
+  DOWN_URL, HIT, TOKEN, listen, stubServer, tempDir, waitFor,
+} from '../../core/test/helpers.mjs';
 import { listenerProof } from '../../core/listener.mjs';
+import { bootTime } from '../../core/proc.mjs';
 
 const INTEGRATIONS = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const CLI = path.join(INTEGRATIONS, 'cli', 'quotemem.mjs');
@@ -182,7 +186,9 @@ test('install: a dry run writes nothing; --write merges and keeps other entries;
   // It is a /bin/sh script, which Windows does not start by its #! line.
   if (process.platform !== 'win32') {
     const cline = await new Promise((resolve) => {
-      const child = spawn(clineHook, [], { env: { ...env, QUOTEMEM_URL: 'http://127.0.0.1:9' }, stdio: ['pipe', 'pipe', 'pipe'] });
+      const child = spawn(clineHook, [], {
+        env: { ...env, QUOTEMEM_URL: DOWN_URL }, stdio: ['pipe', 'pipe', 'pipe'],
+      });
       let out = '';
       child.stdout.on('data', (d) => { out += d; });
       child.on('exit', (code) => resolve({ code, out }));
@@ -199,8 +205,41 @@ test('install: a dry run writes nothing; --write merges and keeps other entries;
   fs.writeFileSync(path.join(home, 'Documents', 'Cline', 'Hooks', 'TaskComplete'), '#!/bin/sh\necho mine\n');
   const refused = await quotemem(['install', 'cline', '--write'], { env, cwd: project });
   assert.equal(refused.code, 1);
-  assert.match(refused.err, /is another hook/);
+  assert.match(refused.err, /TaskComplete was not written by QuoteMem; move it first \(nothing was changed\)/);
   assert.equal(fs.readFileSync(path.join(home, 'Documents', 'Cline', 'Hooks', 'TaskComplete'), 'utf8'), '#!/bin/sh\necho mine\n');
+});
+
+test('a command says what it does not know and does nothing; --help shows how it is used', async () => {
+  const home = freshHome();
+  const options = { env: { PATH: process.env.PATH, HOME: home, USERPROFILE: home }, cwd: path.join(home, 'project') };
+  const wrong = [
+    ['install', 'codex', '--uninstall', '--write'], ['install', 'cursor', '--wrote'], ['install', 'cursor', 'cline', '--write'],
+    ['install', 'cursor', '--remove', '--all', '--write'], ['install', 'devin', '--write', '--project'], ['install', '-w', 'cursor'],
+    ['setup', '--nonsense', '--yes'], ['setup', '--yes', 'custom'], ['setup', '--chat-key=sk-typed-9d2c', '--yes'], ['setup', '--yes', '--preset'],
+    ['status', '--json'], ['doctor', '--fix'], ['stop', '--now'], ['start', '--fast'], ['open', 'memories'],
+  ];
+  for (const args of wrong) {
+    const result = await quotemem(args, options);
+    assert.equal(result.code, 2, `${args.join(' ')}: ${result.out}${result.err}`);
+    assert.match(result.err, new RegExp(`^quotemem ${args[0]}: .+ \\(nothing was done\\)\\. \`quotemem ${args[0]} --help\` shows how it is used\\.\\n$`));
+    assert.ok(!result.err.includes('sk-typed-9d2c'), 'a key typed by mistake is not shown');
+  }
+  for (const command of ['install', 'setup', 'status', 'doctor', 'stop', 'start', 'open', 'autostart', 'uninstall']) {
+    const help = await quotemem([command, '--help'], options);
+    assert.deepEqual([help.code, help.err], [0, ''], command);
+    assert.match(help.out, new RegExp(`^usage: quotemem ${command}`));
+  }
+  assert.deepEqual(fs.readdirSync(home), ['project']);
+});
+
+test('install: a file the user may not write ends in one sentence that names it', { skip: process.platform === 'win32' || process.getuid?.() === 0 ? 'POSIX modes, not as root' : false }, async () => {
+  const home = freshHome();
+  const options = { env: { PATH: process.env.PATH, HOME: home, USERPROFILE: home }, cwd: path.join(home, 'project') };
+  const dir = path.join(home, '.cursor');
+  fs.mkdirSync(dir, { mode: 0o500 });
+  const result = await quotemem(['install', 'cursor', '--write'], options);
+  assert.equal(result.code, 1);
+  assert.equal(result.err, `quotemem: ${path.join(dir, 'hooks.json')} (EACCES): your user may not read or change it. Give your user the right to it and to its folder, then run the command again.\n`);
 });
 
 test('install cursor: a QUOTEMEM_* setting set only in the shell is named (the CLI\'s MCP server would not see it)', async () => {
@@ -289,8 +328,63 @@ test('install: print-only tools, an unknown tool, and invalid JSON in a config f
 
 // /agent/status as the service answers it: 200 with the right credential header, else 401.
 const statusRoute = (header, value) => (_body, entry) => (entry.headers[header] === value
-  ? { body: { phase: 'serving' } }
+  ? { body: { phase: 'serving', multi_user: false } }
   : { status: 401, body: { code: 'authentication_failed' } });
+
+test('doctor: names a one-user service only where OpenClaw asks for more users', async () => {
+  const server = await serve({
+    '/health': () => ({ body: {} }),
+    '/agent/status': statusRoute('authorization', `Bearer ${TOKEN}`),
+  });
+  const { registerQuoteMem } = await import('../../openclaw/index.mjs');
+  const home = freshHome();
+  const env = { HOME: home, USERPROFILE: home, QUOTEMEM_URL: server.url, QUOTEMEM_TOKEN: TOKEN };
+  const hooks = {};
+  const on = (name, run) => { hooks[name] = run; };
+  const start = (userScope) => registerQuoteMem({ on, logger: {}, pluginConfig: { userScope } }, { env });
+  const advised = async (url = server.url) => {
+    const { out } = await quotemem(['doctor'], {
+      env: { PATH: process.env.PATH, ...env, QUOTEMEM_URL: url }, cwd: path.join(home, 'project'),
+    });
+    assert.match(out, /the service accepts the token/);
+    return /one user.*OpenClaw.*userScope sender.*QUOTEMEM_MULTI_USER=1/.test(out);
+  };
+  start('owner');
+  assert.equal(await advised(), false);
+  // No sender has written yet; the doctor's address may be written in another way.
+  start('sender');
+  assert.equal(await advised(), true);
+  assert.equal(await advised(server.url.replace('127.0.0.1', 'localhost')), true);
+  // OpenClaw starts no more, or it runs on and is written to again.
+  const file = path.join(home, '.quotemem', 'openclaw', 'user-scope.json');
+  const noted = JSON.parse(fs.readFileSync(file, 'utf8'));
+  fs.writeFileSync(file, JSON.stringify({ ...noted, at: noted.at - 8 * 86_400_000 }));
+  assert.equal(await advised(), false);
+  await hooks.before_prompt_build({ prompt: 'Hello.' }, { sessionId: 's1', channel: 'telegram', senderId: '7' });
+  assert.equal(await advised(), true);
+  start('owner');
+  assert.equal(await advised(), false);
+});
+
+test('doctor: names what is no setting in ~/.quotemem/env, and an unreadable file', async () => {
+  const home = freshHome();
+  const file = path.join(home, '.quotemem', 'env');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const env = {
+    PATH: process.env.PATH, HOME: home, USERPROFILE: home,
+    QUOTEMEM_URL: DOWN_URL, QUOTEMEM_TOKEN: TOKEN,
+  };
+  const run = () => quotemem(['doctor'], { env, cwd: path.join(home, 'project') });
+  fs.writeFileSync(file, 'QUOTEMEM_CAPTURE_EVRY=off\n');
+  assert.match((await run()).out,
+    /note {2}QUOTEMEM_CAPTURE_EVRY in the plugin settings file is not a setting of the plugins/);
+  fs.writeFileSync(file, '\ufeffQUOTEMEM_CAPTURE_EVRY=off\n', 'utf16le');
+  assert.match((await run()).out, /note {2}QUOTEMEM_CAPTURE_EVRY in the plugin settings file/);
+  fs.writeFileSync(file, 'QUOTEMEM_CAPTURE_EVERY=off\n', 'utf16le');
+  const bad = await run();
+  assert.equal(bad.code, 1);
+  assert.ok(bad.out.includes(`FAIL  the plugin settings file ${file} is not UTF-8 text; `));
+});
 
 test('doctor: reports the token check and the shared default owner, never the token', async () => {
   const server = await serve({
@@ -303,6 +397,7 @@ test('doctor: reports the token check and the shared default owner, never the to
   const good = await quotemem(['doctor'], { env: { PATH: process.env.PATH, HOME: home, USERPROFILE: home, QUOTEMEM_URL: server.url, QUOTEMEM_TOKEN: TOKEN }, cwd });
   assert.equal(good.code, 0, good.out);
   assert.match(good.out, /the service accepts the token/);
+  assert.doesNotMatch(good.out, /OpenClaw|MULTI_USER/, 'no agent here asks for more users');
   assert.match(good.out, new RegExp(`memory owner \\(QUOTEMEM_USER_ID\\): ${OS_USER} \\(the OS user name`));
   assert.ok(!good.out.includes(TOKEN));
   const bad = await quotemem(['doctor'], { env: { PATH: process.env.PATH, HOME: home, USERPROFILE: home, QUOTEMEM_URL: server.url, QUOTEMEM_TOKEN: 'wrong-token-1' }, cwd });
@@ -337,6 +432,174 @@ test('doctor: reports the token check and the shared default owner, never the to
   const missing = await quotemem(['doctor'], { env: { PATH: process.env.PATH, HOME: missingHome, USERPROFILE: missingHome, QUOTEMEM_URL: server.url, QUOTEMEM_TOKEN_FILE: '~/no-such-token' }, cwd });
   assert.equal(missing.code, 1);
   assert.match(missing.out, /FAIL {2}no token: QUOTEMEM_TOKEN_FILE cannot be read/);
+});
+
+test('doctor and status say what the running service uses, whatever service.env says', async () => {
+  let body;
+  const server = await serve({ '/health': () => ({ body: {} }), '/agent/status': () => ({ body: { phase: 'serving', ...body } }) });
+  const home = freshHome();
+  fs.mkdirSync(path.join(home, '.quotemem'), { recursive: true });
+  fs.writeFileSync(path.join(home, '.quotemem', 'service.env'), 'QUOTEMEM_CHAT_MODEL=model-of-the-file\n', { mode: 0o600 });
+  const told = async (command, answer) => {
+    body = answer;
+    const { out } = await quotemem([command], { env: { PATH: process.env.PATH, HOME: home, USERPROFILE: home, QUOTEMEM_URL: server.url, QUOTEMEM_TOKEN: TOKEN }, cwd: path.join(home, 'project') });
+    return out;
+  };
+  const lines = ['privacy data: off (chosen on 23 Dec 2026); what was kept earlier is hidden', 'locked at the start (--lock-settings)'];
+  const providers = {
+    chat: { base_url: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
+    embedding: { base_url: 'http://127.0.0.1:8080/v1', model: 'bge-m3' },
+  };
+  const judge = { base_url: 'https://judge.example/v1', model: 'judge-model' };
+  for (const command of ['doctor', 'status']) {
+    const said = await told(command, { settings: { revision: 3, locked: true, items: [], lines }, providers });
+    for (const text of ['models in use: chat deepseek-chat at api.deepseek.com; the judge follows chat; embeddings bge-m3 at 127.0.0.1:8080', ...lines]) {
+      assert.ok(said.includes(text), said);
+    }
+    assert.doesNotMatch(said, /model-of-the-file|QUOTEMEM_CHAT_MODEL/);
+    assert.match(await told(command, { providers: { ...providers, judge } }), /; judge judge-model at judge\.example; /);
+    // An answer without them, as another release gives, says nothing of either.
+    for (const other of [undefined, null, { items: [] }, { lines: 'off' }, { lines: [7] }]) {
+      assert.doesNotMatch(await told(command, { settings: other }), /privacy data:|models in use:/);
+    }
+  }
+});
+
+test('doctor and status say which model a service that does not serve yet waits for', async () => {
+  const body = { service: 'quotemem', phase: 'probing', probe: { ok: false, role: 'embedding', code: 'ConnectError', hint: 'Check the network' }, settings: { lines: [] } };
+  const server = await serve({ '/health': () => ({ status: 503, body: {} }), '/agent/status': () => ({ body }) });
+  const home = freshHome();
+  const cwd = path.join(home, 'project');
+  const env = { PATH: process.env.PATH, HOME: home, USERPROFILE: home, QUOTEMEM_URL: server.url, QUOTEMEM_TOKEN: TOKEN };
+  const waits = 'It waits for the embedding model. Check the network (ConnectError). It asks again by itself; ';
+  const status = await quotemem(['status'], { env, cwd });
+  assert.ok(status.code === 1 && status.out.includes(`why: ${waits}`), status.out);
+  const doctor = await quotemem(['doctor'], { env, cwd });
+  assert.ok(doctor.code === 1 && doctor.out.includes(`FAIL  the service does not serve yet. ${waits}`), doctor.out);
+});
+
+test('status, doctor and start say when the running service is of another release', async () => {
+  const server = await serve({ '/agent/ready': () => ({ body: { ready: true, phase: 'serving' } }) });
+  const home = freshHome();
+  const cwd = path.join(home, 'project');
+  fs.mkdirSync(path.join(home, '.quotemem'), { mode: 0o700 });
+  fs.writeFileSync(path.join(home, '.quotemem', 'service.env'), 'QUOTEMEM_CHAT_MODEL=stub-model\nQUOTEMEM_CHAT_API_KEY=fixture-key\n', { mode: 0o600 });
+  const env = { PATH: process.env.PATH, HOME: home, USERPROFILE: home, QUOTEMEM_URL: server.url, QUOTEMEM_TOKEN: TOKEN };
+  const service = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', 'quotemem', 'serve'], { stdio: 'ignore' });
+  try {
+    for (const release of ['0.0.1', VERSION]) {
+      fs.writeFileSync(path.join(home, '.quotemem', 'service.lock'), JSON.stringify({ pid: service.pid, startedAt: Date.now(), nonce: release, url: server.url, release, boot: bootTime() }), { mode: 0o600 });
+      for (const command of ['status', 'doctor', 'start']) {
+        const { out, err } = await quotemem([command], { env, cwd });
+        const said = `the service that runs is release 0.0.1, and this QuoteMem is ${VERSION}. Run \`quotemem stop\`, then \`quotemem start\`, to use ${VERSION}`;
+        assert.equal(out.includes(said), release !== VERSION, `${command}: ${out}${err}`);
+        assert.doesNotMatch(out, /by a plugin/, 'a plugin or a command may have started it');
+      }
+    }
+  } finally {
+    service.kill('SIGKILL');
+  }
+});
+
+test('doctor: a URL that is no address is the one fault; the token is not called missing', async () => {
+  const home = freshHome();
+  const env = { PATH: process.env.PATH, HOME: home, USERPROFILE: home, QUOTEMEM_URL: 'not a url' };
+  const run = await quotemem(['doctor'], { env, cwd: path.join(home, 'project') });
+  assert.equal(run.code, 1);
+  assert.match(run.out, /FAIL {2}service URL \(invalid\): QUOTEMEM_URL is not a valid URL/);
+  assert.doesNotMatch(run.out, /no token/);
+});
+
+test('status and doctor explain why a plugin cannot use a blocked port', async () => {
+  const home = freshHome();
+  const env = {
+    PATH: process.env.PATH, HOME: home, USERPROFILE: home, QUOTEMEM_URL: 'http://127.0.0.1:10080',
+  };
+  for (const command of ['status', 'doctor']) {
+    const run = await quotemem([command], { env, cwd: path.join(home, 'project') });
+    assert.equal(run.code, 1);
+    assert.match(run.out, /browsers and plugins block.*another port.*QUOTEMEM_URL/i);
+    assert.doesNotMatch(run.out, /not answering|not running|not on this computer/);
+  }
+});
+
+test('doctor: a program that holds the port and says nothing is named, with the way on', async () => {
+  const silent = net.createServer(() => {});
+  await listen(silent);
+  const home = freshHome();
+  const url = `http://127.0.0.1:${silent.address().port}`;
+  const env = { PATH: process.env.PATH, HOME: home, USERPROFILE: home, QUOTEMEM_URL: url };
+  try {
+    const { code, out } = await quotemem(['doctor'], { env, cwd: path.join(home, 'project') });
+    assert.equal(code, 1, out);
+    assert.match(out, /FAIL {2}no token and no memory data were sent to .*it did not answer the check.*give QuoteMem a port of its own: QUOTEMEM_URL=/);
+    assert.doesNotMatch(out, /not running|unreachable/);
+  } finally {
+    silent.close();
+  }
+});
+
+test('a service.env that cannot be read: each command names it, nothing overwrites it, and a report still comes', async () => {
+  const home = freshHome();
+  const file = path.join(home, '.quotemem', 'service.env');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, 'QUOTEMEM_CHAT_API_KEY=private-value\n', 'utf16le');
+  const kept = fs.readFileSync(file);
+  const env = {
+    PATH: `${fakeUvx(home)}${path.delimiter}${process.env.PATH}`,
+    HOME: home, USERPROFILE: home, QUOTEMEM_URL: DOWN_URL,
+    QM_FAKE_UVX_ARGS: path.join(home, 'uvx-args'), QM_FAKE_UVX_STDIN: path.join(home, 'uvx-stdin'),
+  };
+  const cwd = path.join(home, 'project');
+  const why = `the service settings file ${file} is not UTF-8 text; repair it, or move it away and run \`quotemem setup\``;
+  const setup = ['setup', '--yes', '--chat-url', 'http://127.0.0.1:9/v1', '--chat-model', 'm', '--no-check'];
+  for (const args of [['start'], ['check'], ['memories'], setup, ['setup', '--ui', '--no-open']]) {
+    const run = await quotemem(args, { env, cwd });
+    assert.equal(run.code, 1, args.join(' '));
+    assert.ok(run.err.includes(why), `${args.join(' ')}: ${run.err}`);
+  }
+  assert.deepEqual(fs.readFileSync(file), kept);
+  const doctor = await quotemem(['doctor'], { env, cwd });
+  assert.ok(doctor.code === 1 && doctor.out.includes(`FAIL  ${why}`) && !/ ok {2}service settings/.test(doctor.out), doctor.out);
+  assert.ok((await quotemem(['status'], { env, cwd })).out.includes(`autostart: off (${why})`));
+  if (process.platform !== 'win32') assert.equal((await quotemem(['report'], { env, cwd })).code, 0);
+});
+
+test('a saved memory name that is not UTF-8: each command names its place, and only --user corrects it', async () => {
+  const home = freshHome();
+  const file = path.join(home, '.quotemem', 'env');
+  const settings = path.join(home, '.quotemem', 'service.env');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, 'QUOTEMEM_USER_ID=Jos\xe9\nQUOTEMEM_CAPTURE_EVERY=off\n', 'latin1');
+  const service = 'QUOTEMEM_CHAT_BASE_URL=http://127.0.0.1:9/v1\nQUOTEMEM_CHAT_MODEL=m\n';
+  fs.writeFileSync(settings, service, { mode: 0o600 });
+  const env = {
+    PATH: `${fakeUvx(home)}${path.delimiter}${process.env.PATH}`,
+    HOME: home, USERPROFILE: home, QUOTEMEM_URL: DOWN_URL,
+    QM_FAKE_UVX_ARGS: path.join(home, 'uvx-args'), QM_FAKE_UVX_STDIN: path.join(home, 'uvx-stdin'),
+  };
+  const cwd = path.join(home, 'project');
+  const why = `QUOTEMEM_USER_ID in the plugin settings file ${file} is not UTF-8 text; the agents use no memory until it is`;
+  const setup = ['setup', '--yes', '--chat-url', 'http://127.0.0.1:9/v1', '--chat-model', 'm', '--embed-model', 'e', '--no-check'];
+  for (const args of [['start'], ['open'], ['memories'], ['import', 'codex'], setup]) {
+    const run = await quotemem(args, { env, cwd });
+    assert.notEqual(run.code, 0, args.join(' '));
+    assert.ok(run.err.includes(why), `${args.join(' ')}: ${run.err}`);
+  }
+  assert.ok(!fs.existsSync(env.QM_FAKE_UVX_ARGS), 'nothing was run for a user of another name');
+  assert.equal(fs.readFileSync(settings, 'utf8'), service);
+  const doctor = await quotemem(['doctor'], { env, cwd });
+  assert.ok(doctor.code === 1 && doctor.out.includes(`FAIL  ${why}\n`) && !doctor.out.includes('memory owner'), doctor.out);
+  const named = await quotemem([...setup, '--user', 'Jos\u00e9'], { env, cwd });
+  assert.equal(named.code, 0, named.err);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'QUOTEMEM_CAPTURE_EVERY=off\nQUOTEMEM_USER_ID=Jos\u00e9\n');
+  assert.match(fs.readFileSync(settings, 'utf8'), /^QUOTEMEM_USER_ID=Jos\u00e9$/m);
+  assert.match((await quotemem(['doctor'], { env, cwd })).out, / ok {3}memory owner \(QUOTEMEM_USER_ID\): Jos\u00e9$/m);
+  // The name in service.env is setup's to keep, too.
+  fs.writeFileSync(settings, `${service}QUOTEMEM_USER_ID=Jos\xe9\n`, 'latin1');
+  const kept = await quotemem(setup, { env, cwd });
+  assert.equal(kept.code, 2);
+  assert.ok(kept.err.includes(`QUOTEMEM_USER_ID in ${settings} is not UTF-8 text. Give the name with --user`), kept.err);
 });
 
 test('doctor and status send no token to a program on the port that cannot prove it holds it', async () => {
@@ -380,6 +643,38 @@ test('doctor and status reach a localhost service at 127.0.0.1 only, where they 
   assert.ok(server.requests.every((r) => r.headers.host === `127.0.0.1:${port}`), JSON.stringify(server.requests.map((r) => [r.route, r.headers.host])));
 });
 
+test('doctor and status say what waits for memories, in the service and in the plugins\' queues', async () => {
+  const line = '1 save waits for memories since 2026-12-23 10:00. The model\'s reply could not be used.';
+  const handlers = {
+    '/health': () => ({ body: {} }),
+    '/agent/status': () => ({ body: { phase: 'serving', adds: { waiting: 1 }, store: { waiting: [{ saves: 1, line }] } } }),
+  };
+  const server = await serve(handlers);
+  const port = new URL(server.url).port;
+  handlers['/agent/listener'] = (_body, entry) => ({ body: { proof: listenerProof(TOKEN, '127.0.0.1', Number(port), String(entry.headers['x-quotemem-challenge'])) } });
+  const home = freshHome();
+  const cwd = path.join(home, 'project');
+  const env = { PATH: process.env.PATH, HOME: home, USERPROFILE: home, QUOTEMEM_URL: server.url, QUOTEMEM_TOKEN: TOKEN };
+  const queue = path.join(home, '.quotemem', 'cursor', 'queue');
+  fs.mkdirSync(queue, { recursive: true });
+  const batch = (n, created, extra = {}) => fs.writeFileSync(path.join(queue, `${String(created).padStart(15, '0')}-1-00000${n}-${'a'.repeat(16)}-${'b'.repeat(16)}.json`), JSON.stringify({
+    version: 1, request_id: `r${n}`, created, attempts: 0, nextAt: 0, body: { messages: [{ role: 'user', content: 'My kite is orange.' }] }, ...extra,
+  }));
+  const hourAgo = Date.now() - 3_600_000;
+  batch(1, hourAgo, { lastFailure: 'ECONNREFUSED', unreachableAt: hourAgo });
+  batch(2, hourAgo + 1000);
+  batch(3, hourAgo - 1000, { accepted: true }); // the service holds it
+  batch(4, Date.now()); // on its way
+  for (const command of ['doctor', 'status']) {
+    const { out } = await quotemem([command], { env, cwd });
+    assert.ok(out.includes(line), out);
+    assert.ok(out.includes(`2 parts of conversations wait in the plugins' queue since ${new Date(hourAgo).toISOString()}. The service did not answer.`), out);
+    assert.doesNotMatch(out, /kite/);
+  }
+  for (const name of fs.readdirSync(queue)) fs.unlinkSync(path.join(queue, name));
+  assert.doesNotMatch((await quotemem(['status'], { env, cwd })).out, /queue since/);
+});
+
 test('doctor and status check the token in the configured header mode (x-api-key)', async () => {
   const server = await serve({
     '/health': () => ({ body: {} }),
@@ -401,6 +696,75 @@ test('doctor and status check the token in the configured header mode (x-api-key
   assert.ok(!(doctor.out + status.out).includes(TOKEN));
 });
 
+/** `quotemem status` against a program with these handlers, in a home whose last start failed. */
+async function statusOf(handlers) {
+  const server = await serve(handlers);
+  const home = freshHome();
+  const folder = path.join(home, '.quotemem');
+  fs.mkdirSync(folder, { recursive: true });
+  fs.writeFileSync(path.join(folder, 'service.log'), `${JSON.stringify({ status: 'failed', code: 'key_missing', message: 'The key is missing' })}\n`);
+  const env = { PATH: process.env.PATH, HOME: home, USERPROFILE: home, QUOTEMEM_URL: server.url, QUOTEMEM_TOKEN: TOKEN };
+  return quotemem(['status'], { env, cwd: path.join(home, 'project') });
+}
+
+const says = (document) => () => ({ body: { service: 'quotemem', ...document } });
+
+test('status says of a service that refuses that it is not ready, and why, not that it is down', async () => {
+  const refusing = (status) => ({ '/health': () => ({ status, body: { code: 'service_unhealthy' } }) });
+  const busy = await statusOf({ ...refusing(503), '/agent/status': says({ phase: 'serving' }) });
+  assert.match(busy.out, /memory service: answers, but is not ready\n/);
+  assert.ok(busy.code === 1 && busy.out.includes('(/health 503)') && !/not running|why:|problem:/.test(busy.out), busy.out);
+  const probe = { ok: false, role: 'chat', part: 'judge', code: 'http_401', hint: 'Check QUOTEMEM_JUDGE_API_KEY' };
+  const waiting = await statusOf({ ...refusing(503), '/agent/status': says({ phase: 'probing', probe }) });
+  assert.match(waiting.out, /memory service: starting \(not ready yet\)\n/);
+  assert.match(waiting.out, /why: It waits for the judge model\. Check QUOTEMEM_JUDGE_API_KEY \(http_401\)\. /);
+});
+
+test('status takes another program on the port for no service of this user, whatever it answers', async () => {
+  for (const status of [404, 401, 500, 503]) {
+    const said = await statusOf({
+      '/health': () => ({ status, body: 'no such page' }), '/agent/listener': () => ({ status: 404, body: '' }),
+      '/agent/status': () => ({ status: 404, body: '' }),
+    });
+    assert.match(said.out, /memory service: not running\n/, said.out);
+    assert.match(said.out, /why: The key is missing\.\n/);
+    assert.match(said.out, /problem: no token and no memory data were sent/);
+    assert.equal(said.code, 1);
+  }
+});
+
+test('status says that a running service can save nothing for its disk', async () => {
+  for (const [store, words] of [[{ disk: 'storage_full' }, /problem: the disk is full: /],
+    [{ unavailable: 'storage_failed' }, /problem: the disk with the memories cannot be read/]]) {
+    const said = await statusOf({ '/health': () => ({ body: {} }), '/agent/status': says({ phase: 'serving', store }) });
+    assert.match(said.out, /memory service: running\n/);
+    assert.match(said.out, words);
+    assert.equal(said.code, 1);
+  }
+});
+
+test('status and doctor say that a disk takes nothing new, the service\'s or a plugin\'s', { skip: process.platform === 'win32' ? 'POSIX modes' : false }, async (t) => {
+  let store = {};
+  const server = await serve({ '/health': () => ({ body: {} }), '/agent/status': () => ({ body: { service: 'quotemem', phase: 'serving', store } }) });
+  const home = freshHome();
+  const plugin = path.join(home, '.quotemem', 'codex');
+  fs.mkdirSync(path.join(plugin, 'sessions'), { recursive: true });
+  const env = { PATH: process.env.PATH, HOME: home, USERPROFILE: home, QUOTEMEM_URL: server.url, QUOTEMEM_TOKEN: TOKEN };
+  const told = (command) => quotemem([command], { env, cwd: path.join(home, 'project') });
+  const refuses = /the plugins cannot write in .*codex \(EACCES\): nothing new is saved/;
+  for (const command of ['status', 'doctor']) assert.doesNotMatch((await told(command)).out, /cannot write|disk is full/);
+  assert.deepEqual(fs.readdirSync(plugin), ['sessions'], 'the look leaves nothing behind');
+  store = { disk: 'storage_full' };
+  const full = await told('doctor');
+  assert.match(full.out, /FAIL {2}the disk is full: nothing new is saved/);
+  assert.equal(full.code, 1);
+  store = {};
+  fs.chmodSync(plugin, 0o500);
+  t.after(() => fs.chmodSync(plugin, 0o700));
+  assert.match((await told('status')).out, /problem: the plugins cannot write in/);
+  assert.match((await told('doctor')).out, refuses);
+});
+
 /** A folder with a fake `uvx` that records its arguments and stdin, then exits with QM_FAKE_UVX_EXIT. */
 function fakeUvx(home) {
   const bin = path.join(home, 'fake-bin');
@@ -418,6 +782,23 @@ function fakeUvx(home) {
   return bin;
 }
 
+test('a blocked plugin port leaves the user known for an explicit service URL', {
+  skip: process.platform === 'win32' ? 'POSIX shell fake' : false,
+}, async () => {
+  const home = freshHome();
+  const args = path.join(home, 'uvx-args');
+  const env = {
+    PATH: `${fakeUvx(home)}${path.delimiter}${process.env.PATH}`, HOME: home, USERPROFILE: home,
+    QM_FAKE_UVX_ARGS: args, QM_FAKE_UVX_STDIN: path.join(home, 'uvx-stdin'),
+    QUOTEMEM_USER_ID: 'alice', QUOTEMEM_URL: 'http://127.0.0.1:10080',
+  };
+  const url = 'https://memory.example.com';
+  const run = await quotemem(['memories', '--url', url], { env, cwd: path.join(home, 'project') });
+  assert.equal(run.code, 0, run.err);
+  assert.deepEqual(fs.readFileSync(args, 'utf8').trim().split('\n').slice(-4),
+    ['--url', url, '--user', 'alice']);
+});
+
 test('service commands: handed to `uvx --from quotemem==<this version> quotemem` with their arguments, stdio and exit code', { skip: process.platform === 'win32' ? 'POSIX shell fake' : false }, async () => {
   const home = freshHome();
   const cwd = path.join(home, 'project');
@@ -428,6 +809,7 @@ test('service commands: handed to `uvx --from quotemem==<this version> quotemem`
   const cases = [
     ['serve', '--port', '9000', '--data-dir', 'my dir'],
     ['check'],
+    ['report', '--data-dir', 'my dir', '--out', 'my report.txt'],
     ['memories', '--user', 'alice', '--status', 'all', '--limit', '5', '--json'],
     ['memories', '--data-dir', 'my dir', '--html', 'my memories.html'],
     ['export', '--out', 'journal.jsonl'],
@@ -441,6 +823,8 @@ test('service commands: handed to `uvx --from quotemem==<this version> quotemem`
     ['phone', 'status'],
     ['forget', '--help'],
     ['compact', '--help'],
+    ['settings', 'set', 'privacy_data', 'off'],
+    ['remove-kept', '--stop'],
   ];
   for (const [index, args] of cases.entries()) {
     const run = await quotemem(args, { env: { ...env, QM_FAKE_UVX_EXIT: String(index + 3) }, cwd, input: `stdin ${index}\n` });
@@ -540,7 +924,8 @@ test('service commands: memories, repair and delete-user get the plugins\' URL a
     assert.equal(`${run.out}${run.err}`, '', 'nothing is printed, no token either');
     return { vars, text, args: fs.readFileSync(argsOut, 'utf8').split('\n').slice(0, -1) };
   };
-  const CLIENT = [['memories'], ['repair', '--user-id', 'alice', '--inspect'], ['delete-user', '--user-id', 'alice', '--yes'], ['cloud', 'sync']];
+  const CLIENT = [['memories'], ['repair', '--user-id', 'alice', '--inspect'], ['delete-user', '--user-id', 'alice', '--yes'], ['cloud', 'sync'],
+    ['forget', '--conversation', 'c1'], ['phone'], ['place', 'model'], ['settings'], ['remove-kept']];
   const REMOTE = 'QUOTEMEM_URL=https://memory.example.com\nQUOTEMEM_USER_ID=bob\n';
   const leaked = (run) => ['service-env-token', 'service-env-secret'].filter((token) => run.text.includes(token));
 
@@ -635,6 +1020,39 @@ QUOTEMEM_TOKEN_FILE=~/remote-token
   assert.deepEqual(checked.args.slice(3, 7), ['memories', '--url', 'http://localhost:9200', '--ur=http://localhost:9200']);
   assert.equal(checked.vars.QUOTEMEM_URL, 'http://localhost:9200');
   assert.equal(checked.vars.QUOTEMEM_TOKEN, 'service-env-token');
+  // Another data folder than the agents' service has: nothing that leads to that service, by
+  // whichever way the folder is named. The person and the model settings stay.
+  const HOST = 'QUOTEMEM_URL=http://127.0.0.1:9000\nQUOTEMEM_USER_ID=bob\nQUOTEMEM_TOKEN_FILE=~/remote-token\n';
+  const two = path.join(home, 'two');
+  const otherFolder = async (args, env) => {
+    const other = await forwarded(args, env, HOST);
+    const found = Object.entries(other.vars).filter(([name]) => /^QUOTEMEM_(?:URL|TOKEN|TOKEN_FILE|HTTP_AUTH_SECRET|DATA_DIR)$/.test(name));
+    assert.deepEqual(Object.fromEntries(found), { QUOTEMEM_DATA_DIR: '~/store', ...env }, args.join(' '));
+    assert.equal(other.vars.QUOTEMEM_USER_ID, 'bob');
+    assert.equal(other.vars.QUOTEMEM_CHAT_MODEL, 'm1');
+    assert.deepEqual(other.args.slice(3, 3 + args.length), args, 'the arguments are handed on as typed');
+  };
+  for (const [args, env] of [
+    ...CLIENT.map((command) => [[...command, '--data-dir', two], {}]),
+    [['forget', '--data-dir=~/two', '--id', 'x'], {}], [['settings', '--data', '../two'], {}],
+    [['settings', '--data-dir', two, '--url', 'http://127.0.0.1:9200/'], {}],
+    [['memories', '--data-dir', two], { QUOTEMEM_URL: 'http://127.0.0.1:9200', QUOTEMEM_TOKEN: 'shell-token' }],
+  ]) await otherFolder(args, env);
+  // The folder of the agents' service, written in another way, is not another one; and the
+  // folder in service.env counts before the variable of this shell.
+  fs.mkdirSync(path.join(home, 'store'));
+  fs.symlinkSync(path.join(home, 'store'), path.join(home, 'linked'));
+  for (const [args, env] of [[['forget', '--id', 'x', '--data-dir', path.join(home, 'linked')], {}], [['settings', '--data-dir=~/two/../store'], {}], [['settings'], { QUOTEMEM_DATA_DIR: two }]]) {
+    const same = await forwarded(args, env);
+    assert.equal(same.vars.QUOTEMEM_TOKEN, 'service-env-token', args.join(' '));
+    assert.equal(same.vars.QUOTEMEM_URL, 'http://127.0.0.1:28765');
+  }
+  const serviceEnv = fs.readFileSync(path.join(dir, 'service.env'), 'utf8');
+  write(path.join(dir, 'service.env'), serviceEnv.replace('QUOTEMEM_DATA_DIR=~/store\n', ''));
+  await otherFolder(['settings'], { QUOTEMEM_DATA_DIR: two });
+  const usual = await forwarded(['settings'], { QUOTEMEM_DATA_DIR: '~/.local/share/quotemem' });
+  assert.equal(usual.vars.QUOTEMEM_TOKEN, 'service-env-token', 'the folder the agents\' service has without a setting');
+  write(path.join(dir, 'service.env'), serviceEnv);
   // An empty --url= counts as none, as for the service's commands: QUOTEMEM_URL, else the default, decides.
   assert.equal((await forwarded(['memories', '--url='])).vars.QUOTEMEM_TOKEN, 'service-env-token', 'the default URL, on this computer');
   assert.equal((await forwarded(['memories', '--url', '  '])).vars.QUOTEMEM_TOKEN, 'service-env-token', 'a blank one too');
@@ -707,7 +1125,7 @@ test('start: listed in the help, has its own, takes no arguments, and asks for s
   assert.match(own.out, /^usage: quotemem start\n/);
   const extra = await quotemem(['start', 'now'], { env, cwd });
   assert.equal(extra.code, 2);
-  assert.match(extra.err, /^usage: quotemem start\n/);
+  assert.match(extra.err, /`quotemem start --help` shows how it is used/);
   const notSetUp = await quotemem(['start'], { env, cwd });
   assert.equal(notSetUp.code, 3);
   assert.equal(notSetUp.err, 'quotemem start: QuoteMem is not set up yet: run `quotemem setup` once\n');
@@ -725,6 +1143,7 @@ test('help lists the plugin commands and the service commands; doctor reports uv
   for (const command of ['setup', 'status', 'stop', 'serve', 'check', 'memories', 'export', 'rebuild', 'delete-user', 'repair', 'bench', 'cloud', 'install', 'mcp', 'hook', 'doctor']) {
     assert.match(help.out, new RegExp(`quotemem ${command}\\b|\\| ${command}\\b`), command);
   }
+  assert.match(help.out, /quotemem import FILE +bring in a chat file \(JSON, JSON Lines, CSV or ZIP\)/);
 
   const server = await serve({
     '/health': () => ({ body: {} }),
@@ -741,14 +1160,10 @@ test('help lists the plugin commands and the service commands; doctor reports uv
 
   const empty = path.join(home, 'empty-bin');
   fs.mkdirSync(empty, { recursive: true });
-  const down = await serve({});
-  const url = down.url;
-  await down.close();
-  const without = await quotemem(['doctor'], { env: { PATH: empty, HOME: home, USERPROFILE: home, QUOTEMEM_URL: url, QUOTEMEM_TOKEN: TOKEN }, cwd });
+  const without = await quotemem(['doctor'], { env: { PATH: empty, HOME: home, USERPROFILE: home, QUOTEMEM_URL: DOWN_URL, QUOTEMEM_TOKEN: TOKEN }, cwd });
   assert.equal(without.code, 1, 'an unreachable service fails the check');
   assert.match(without.out, /note {2}uvx not on PATH: `quotemem serve` and the other service commands need uv/);
-  const port = new URL(url).port;
-  assert.ok(without.out.includes(`; start it with \`quotemem serve --port ${port}\``), `a URL off the default port gets --port: ${without.out}`);
+  assert.ok(without.out.includes(`; start it with \`quotemem serve --port ${new URL(DOWN_URL).port}\``), `a URL off the default port gets --port: ${without.out}`);
   assert.match(help.out, /quotemem serve \[options\] +run the memory service on 127\.0\.0\.1:28765/);
   assert.match(help.out, /quotemem memories \[--user U\] \[--status S\] \[--json \| --html FILE\]\n +list what is remembered \(read-only\)/);
 });

@@ -24,6 +24,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date
 
+from quotemem.agent.cut_values import clip
 from quotemem.api.bench_temporal import comparison_pair, temporal_note
 from quotemem.core.delivery import DeliveryProjection, instant, said_on
 from quotemem.core.recall_corpora import keyword_forms, sparse_terms
@@ -113,10 +114,13 @@ def _calendar(match: re.Match[str], said: date | None) -> date | None:
 
 
 def _window(sentence: str, start: int, end: int, words: int) -> str:
-    """The text ``words`` words either side of a span, marked where it was cut."""
+    """The text ``words`` words either side of a span, marked where it was cut, which is
+    never inside a value (`clip`). ``sentence`` has single spaces."""
     before, rest = sentence[:start].split(), sentence[start:].split()
     keep = len(sentence[start:end].split()) + words
-    text = " ".join([*before[-words:], *rest[:keep]])
+    low = len(sentence) - len(clip(sentence, len(" ".join(before[:-words]))))
+    high = len(clip(sentence, end=start + len(" ".join(rest[:keep]))))
+    text = " ".join([*sentence[low:start].split(), *sentence[max(low, start):high].split()])
     return f"{'…' if len(before) > words else ''}{text}{'…' if len(rest) > keep else ''}"
 
 
@@ -125,9 +129,8 @@ def _days(item: Dated) -> list[_Day]:
         return []
     found: list[_Day] = []
     if item.event is not None:
-        words = item.text.split()
-        excerpt = " ".join(words[: 2 * EXCERPT]) + ("…" if len(words) > 2 * EXCERPT else "")
-        found.append(_Day(item.event, _terms(item.text), excerpt))
+        found.append(_Day(item.event, _terms(item.text), _window(
+            " ".join(item.text.split()), 0, 0, 2 * EXCERPT)))
     for sentence in (" ".join(part.split()) for part in _SENTENCE.split(item.text)):
         for match in _DAY.finditer(sentence):
             day = _calendar(match, item.said)

@@ -8,39 +8,42 @@ frozen input here and releases here after its completion
 and resumes an expired owner here; integrity failures quarantine the
 scope here. Admission after a released cycle proves its history (``released_history``); startup
 recovery classifies each owner with ``owner_recovery.classify_cold_owner``, settles a
-proved released or cancelled cycle, finishes a release that died before its last transaction
-and adopts an interrupted preparing or held one under the new Writer epoch. A cycle
-a forget cancelled is followed by the next one once ``cancelled_settled`` proves
-it. An explicit repair lifts a quarantine around its owner's explicit resume
-(``repair_quarantine``).
+proved released or cancelled cycle and adopts an interrupted preparing or held one under
+the new Writer epoch. A cycle a forget cancelled is followed by the next one once
+``cancelled_settled`` proves it. An explicit repair lifts a quarantine around its owner's
+explicit resume (``repair_quarantine``).
 """
 
 # pyright: reportPrivateUsage=false
 
 from __future__ import annotations
 
-import logging
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal, cast
 
+from quotemem.core import service_log
+from quotemem.core.clock import now_ms
 from quotemem.core.controls import (
     CancelledFinalizeLeaseV1,
     ControlRowV1,
     FinalizedValueV1,
     HeldFinalizeLeaseV1,
     PreparingFinalizeLeaseV1,
+    ReleasedFinalizeLeaseV1,
     RequestCompletionPolicyV2,
 )
 from quotemem.core.errors import FinalizeCovered, QuoteMemError
 from quotemem.core.failure_reason import FailureReason, failure_reason
 from quotemem.core.identity import canonical_json, new_ulid
 from quotemem.ingestion.owner_recovery import ColdOwner, classify_cold_owner
+from quotemem.store.add_outcome import waiting_add
 from quotemem.store.finalize_ticket import FinalizeLeaseTicket
 from quotemem.store.writer import RowWrite, Writer, WriteTicket
 
 if TYPE_CHECKING:
+    from quotemem.core.add_outcome import AddWaitingV1
     from quotemem.core.identity import ArtifactId
     from quotemem.core.query import ScopeV1
     from quotemem.ingestion.finalize_freeze import FinalizeInputProof
@@ -106,9 +109,9 @@ def adopted_cycle(writer: Writer, scope_id: str) -> CycleIdentity | None:
 def owner_stopped(owner: Mapping[str, Any]) -> bool:
     """Whether an owner Run is durably stopped for explicit recovery.
 
-    A provider pause (``owner_pause``) and a refused budget
-    (``request_completion.refuse_budget``) keep the owner, its lease and its
-    budget until an explicit resume; adoption keeps such an owner stopped.
+    A provider pause (``owner_pause``) and a refused budget (``FinalizeBudgetRefusalV4``)
+    keep the owner, its lease and its budget until a resume; adoption keeps such an owner
+    stopped.
     """
     from quotemem.store.owner_pause import PROVIDER_PAUSE_FAILURE_CODE
     from quotemem.store.request_completion import REFUSED_OWNER_FAILURE_CODE
@@ -120,7 +123,7 @@ def owner_stopped(owner: Mapping[str, Any]) -> bool:
 
 def finalize_ticket(
     writer: Writer, owner_run_id: str, *,
-    clock: Callable[[], int] = lambda: time.time_ns() // 1_000_000,
+    clock: Callable[[], int] = now_ms,
 ) -> FinalizeLeaseTicket:
     """Bind one existing current-epoch lease to a live process identity.
 
@@ -164,6 +167,7 @@ def admit_finalize(
     resources: ResourceObserver | None = None,
     admission_trigger: Literal["first_search", "idle", "add_completion"] | None = None,
     completion_policy: RequestCompletionPolicyV2 | None = None,
+    waiting: AddWaitingV1 | None = None,
 ) -> FinalizeLeaseTicket:
     """Admit or reuse one exact cycle and atomically acquire preparing.
 
@@ -182,6 +186,8 @@ def admit_finalize(
             standard policy). This admission installs it when no
             completion or earlier admission has, so every owner it
             admits or joins has its own allowance.
+        waiting: The request set aside that a new owner reads again (``store.set_aside``):
+            the transaction that admits the owner claims it for this owner.
 
     Returns:
         The same process-issued ticket for repeated calls in this cycle.
@@ -202,6 +208,7 @@ def admit_finalize(
     from quotemem.store.indexed import IndexedReader
     from quotemem.store.released_history import prove_released_history
     from quotemem.store.request_completion import budget_row, completion_policy_row
+    from quotemem.store.set_aside import waiting_row
 
     def observe(owner: str, cycle: int, *, new: bool, later: bool, dirty: bool) -> None:
         if resources is None:
@@ -360,6 +367,12 @@ def admit_finalize(
             completion_policy_row(writer, owner_row, now, policy),
             budget_row(writer, owner_row, now, policy=policy),
         ) if row is not None]
+        if waiting is not None:
+            if waiting_add(writer, scope, waiting.request_key) != waiting:
+                raise QuoteMemError("operation_conflict", "The waiting request changed")
+            rows.append(waiting_row(writer, scope, waiting.model_copy(update={
+                "owner_run_id": owner, "tried_at": now, "tries": waiting.tries + 1,
+            }), owner, now))
         _, plan = writer.plan_rows(rows, None)
         writer.write_plan(plan)
         observe(owner, cycle, new=new_owner, later=cycle > 1, dirty=dirty_predecessor)
@@ -375,7 +388,7 @@ def admit_finalize(
             scope.scope_id, cycle, owner, write_ticket.writer_epoch, "preparing",
         )
         writer._register_finalize_ticket(issued, clock)
-        writer.add_admission.owner_started(scope.scope_id)
+        writer.add_admission.owner_started(scope.scope_id, owner)
         return issued
 
 
@@ -402,12 +415,12 @@ def cancelled_settled(writer: Writer, scope: ScopeV1, lease: ControlRowV1) -> No
     controller and has finished: no erasure fence holds the scope and the
     controller succeeded. Or the owner cancelled its own cycle at a privacy rebase
     (`_privacy_cancelled`), which an erase or consent withdrawal reached before its
-    first review. Or an operator skipped the quarantined cycle
-    (``store.quarantine_skip``, ``repair_skip``): the owner failed
-    ``input_abandoned`` and its requests completed as skipped. The owner failed
+    first review. Or the stopped cycle was set aside
+    (``store.set_aside``, ``repair_skip``): the owner failed
+    ``input_abandoned`` and its requests have their results. The owner failed
     and every child of it ended, so nothing of the cycle can act again; its
     formal commits stand and the next owner reprocesses the requests it left
-    incomplete (a skip left none).
+    incomplete (a cycle set aside left none).
 
     Args:
         writer: The sole Writer.
@@ -433,7 +446,7 @@ def cancelled_settled(writer: Writer, scope: ScopeV1, lease: ControlRowV1) -> No
         (controller["run_kind"], controller["status"]) == ("erasure_controller", "succeeded")
         or controller["object_id"] == owner["object_id"] and (
             _privacy_cancelled(writer, owner) if value.cancel_reason == "hard_erase"
-            # An operator skipped the quarantined cycle (``store.quarantine_skip``).
+            # The stopped cycle was set aside (``store.set_aside``).
             else owner["failure_code"] == "input_abandoned"
         )
     ):
@@ -832,16 +845,14 @@ def release_finalize(
 ) -> None:
     """Release a completed owner: its finalized marker, released lease and settled Run.
 
-    The owner loop's last step, after ``store/add_outcome.record_add_completion``. Under one Writer
-    scope the ``finalized:{scope}`` marker records the frozen input heads and the
-    scope sequence the owner settled; the read model publishes it and lifts
-    the owner's barrier; the lease moves to ``released`` and the held baseline is
-    dropped; the owner Run succeeds together with the ``completed_prefix:{scope}``
-    projection, which makes its request results visible (``completed_result``).
-    Every child of the owner has ended and the published view holds every commit,
-    so the response that follows reads its own effects. A release that died after
-    its marker write left that marker under the held lease; the adopted owner's
-    release proves it is this cycle's own and reuses it unchanged.
+    The owner loop's last step, after ``store/add_outcome.record_add_completion``. One
+    transaction writes the ``finalized:{scope}`` marker, which records the frozen input
+    heads and the scope sequence the owner settled, moves the lease to ``released`` and
+    lets the owner Run succeed together with the ``completed_prefix:{scope}`` projection,
+    which makes its request results visible (``completed_result``). A cycle is therefore
+    either held as it was or released. The read model then publishes the marker in place
+    of the owner's barrier. Every child of the owner has ended and the published view
+    holds every commit, so the response that follows reads its own effects.
 
     Args:
         writer: The sole Writer.
@@ -862,6 +873,7 @@ def release_finalize(
     from quotemem.ingestion.authorization import check_add_grant
     from quotemem.service.request_measurement import resource_session_event
     from quotemem.store.read_model import StoreReadModel
+    from quotemem.store.request_completion import completed_row
 
     with writer.write_scope():
         run, lease, effect = writer.read_finalize_fences(ticket)
@@ -888,38 +900,25 @@ def release_finalize(
             input_heads_digest=selected.input_heads_digest,
             finalized_scope_seq=writer.get_counter(f"scope_seq:{scope.scope_id}"),
         )
-        marker = _cycle_marker(previous, value)
-        write_marker = marker is None
-        if marker is None:
-            marker = writer.materialize_control(marker_key, value.model_dump(mode="json"), (
-                0 if previous is None else ControlRowV1.model_validate(previous).version + 1
-            ), now, ticket.owner_run_id)
+        marker = writer.materialize_control(marker_key, value.model_dump(mode="json"), (
+            0 if previous is None else ControlRowV1.model_validate(previous).version + 1
+        ), now, ticket.owner_run_id)
         released = writer.materialize_control(lease.key, dict(
             lease.value.model_dump(mode="json"), state="released", released_at=now,
         ), lease.version + 1, now, ticket.owner_run_id)
-        # Validate the attached first result before any marker, hold or lease
-        # effect. A resume can finish release without rewriting that result.
         settled = dict(run, status="succeeded", updated_at=now, finished_at=now)
-        settled_rows = _settled_rows(writer, settled, released, marker)
-        if write_marker:
-            holds, released_holds = _released_holds(writer, scope, run, now)
-            _, plan = writer.plan_rows([RowWrite("control", marker), *holds], effect)
-            if released_holds:
-                writer.plan_deletes(plan, released_holds)
-            writer.write_plan(plan)
-        publisher.publish_finalize_marker(
-            writer, scope, ticket.owner_run_id, ticket.lease_generation, ticket.writer_epoch,
-        )
-        writer._compare_finalize_lease(ticket, lease, released)
-        publisher.release_finalize_baseline(
-            writer, scope, ticket.owner_run_id, ticket.lease_generation, ticket.writer_epoch,
-        )
-        if writer.get_control(lease.key) != released.model_dump(mode="json") or (
-            writer.get_control(marker_key) != marker.model_dump(mode="json")
-        ):
-            raise QuoteMemError("parity_mismatch", "Finalize release lost its released proof")
-        _, plan = writer.plan_rows(settled_rows, None)
+        holds, released_holds = _released_holds(writer, scope, run, now)
+        _, plan = writer.plan_rows([
+            RowWrite("control", marker), RowWrite("control", released), *holds,
+            RowWrite("run", writer.parse_row("run", settled)),
+            completed_row(writer, settled, released, marker),
+        ], effect)
+        if released_holds:
+            writer.plan_deletes(plan, released_holds)
         writer.write_plan(plan)
+        publisher.publish_finalize_release(
+            writer, scope, ticket.owner_run_id, ticket.lease_generation, ticket.writer_epoch,
+        )
         writer._finalize_tickets.pop(ticket.owner_run_id, None)
         resource_session_event(
             "settled", scope_id=scope.scope_id, run_id=ticket.owner_run_id,
@@ -935,8 +934,8 @@ def _released_holds(
 
     A forget that cancelled an earlier owner kept its deleted rows' holds in
     ``evidence_hold:{s}`` (``ForgetOwner._settle_cohort``). The releasing owner
-    completed some of those requests: their holds leave with its marker, which
-    publishes the scope's held Evidence (``publish_finalize_marker``).
+    completed some of those requests: their holds leave with its release, which
+    publishes the scope's held Evidence (``publish_finalize_release``).
 
     Returns:
         The Control's new post-image, or its deletion once no request is left.
@@ -964,41 +963,6 @@ def _released_holds(
         raw["key"], EvidenceHoldV1(requests=left).model_dump(mode="json"), raw["version"] + 1,
         now, run["object_id"],
     ))], []
-
-
-def _cycle_marker(
-    stored: Mapping[str, Any] | None, value: FinalizedValueV1,
-) -> ControlRowV1 | None:
-    """The stored marker when this release already wrote it, else None.
-
-    A process killed between release's marker write and its last transaction
-    leaves the marker durable under a held lease, and boot adopts the cycle.
-    The marker is this cycle's own when its owner wrote it for the same cycle,
-    selected input and scope sequence: only its time would differ, so the
-    owner's next release publishes it as it stands. Any other marker is
-    replaced by the next version, as an ordinary release does.
-    """
-    if stored is None:
-        return None
-    control = ControlRowV1.model_validate(stored)
-    found = control.value
-    if not isinstance(found, FinalizedValueV1) or control.updated_by_run_id != value.run_id or (
-        found.run_id, found.lease_generation, found.input_heads_digest,
-        found.finalized_scope_seq,
-    ) != (value.run_id, value.lease_generation, value.input_heads_digest,
-          value.finalized_scope_seq):
-        return None
-    return control
-
-
-def _settled_rows(
-    writer: Writer, owner: dict[str, Any], released: ControlRowV1, marker: ControlRowV1,
-) -> list[RowWrite]:
-    """Release's last transaction: the succeeded owner Run and its completed prefix."""
-    from quotemem.store.request_completion import completed_row
-
-    return [RowWrite("run", writer.parse_row("run", owner)),
-            completed_row(writer, owner, released, marker)]
 
 
 def bind_finalize_pool(writer: Writer, pool: BenchWorkPool) -> None:
@@ -1201,6 +1165,23 @@ def quarantine_scope(
         return receipt
 
 
+def adopted_adds(writer: Writer, scope: ScopeV1, epoch: int) -> list[RowWrite]:
+    """Adopt this user's waiting Adds that still have an earlier Writer epoch.
+
+    Startup adopts even quarantined Adds when it can prove them. The transaction
+    lifting the quarantine adopts any left behind before discovery queues them.
+    """
+    rows: list[RowWrite] = []
+    after: str | None = None
+    while page := writer.indexed_reader().inputless_adds(after=after):
+        after = page[-1]["object_id"]
+        rows += [RowWrite("run", writer.parse_row("run", dict(row, writer_epoch=epoch)))
+                 for row in page
+                 if (row["scope_kind"], row["scope_id"]) == (scope.scope_kind, scope.scope_id)
+                 and row["writer_epoch"] < epoch]
+    return rows
+
+
 def repair_quarantine(
     writer: Writer, scope: ScopeV1, owner_run_id: str, budget: RowWrite, *, now: int,
 ) -> None:
@@ -1214,9 +1195,10 @@ def repair_quarantine(
     ``budget`` writes. The receipt must name this owner and the cycle of the
     scope's active lease, and the owner must prove that cycle's admission.
 
-    In one Writer plan the owner takes its next attempt and, with its live
-    children and its lease, the current Writer epoch, as a cold adoption moves
-    them (``_adopt_finalize``); the lease's heartbeat renews, the budget is
+    In one Writer plan the owner takes its next attempt
+    (``request_completion.next_attempt``) and, with its live
+    children, its lease and the user's waiting Adds (``adopted_adds``), the current
+    Writer epoch, as a start moves them; the lease's heartbeat renews, the budget is
     written and the receipt is deleted. A held cycle is then recorded as adopted,
     since the quarantine discarded its baseline: its owner's next hold binds a
     fresh one (``hold_finalize``). The read model lifts the quarantine in the same
@@ -1239,6 +1221,7 @@ def repair_quarantine(
     from quotemem.core.admission import admission_identity, finalize_admission
     from quotemem.core.controls import ScopeQuarantineV1
     from quotemem.store.read_model import StoreReadModel
+    from quotemem.store.request_completion import next_attempt
 
     raw = writer.get_control(f"scope_quarantine:{scope.scope_id}")
     receipt = None if raw is None else ControlRowV1.model_validate(raw)
@@ -1285,7 +1268,7 @@ def repair_quarantine(
         raise QuoteMemError("clock_rollback", "Quarantine repair clock regressed")
     rows = [budget, RowWrite("run", writer.parse_row("run", dict(
         owner, writer_epoch=epoch, status="running", failure_code=None,
-        attempt=owner["attempt"] + 1, updated_at=now, finished_at=None,
+        attempt=next_attempt(owner), updated_at=now, finished_at=None,
     )))]
     after: str | None = None
     while page := reader.run_children(owner_run_id, after=after):
@@ -1302,6 +1285,7 @@ def repair_quarantine(
     rows.append(RowWrite("control", writer.materialize_control(lease.key, {
         **value.model_dump(mode="json"), "writer_epoch": epoch, "heartbeat_at": now,
     }, lease.version + 1, now, owner_run_id)))
+    rows += adopted_adds(writer, scope, epoch)
     _, plan = writer.plan_rows(rows, None)
     writer.plan_deletes(plan, [("control", raw)])
     writer.write_plan(plan)
@@ -1359,7 +1343,8 @@ def _adopt_finalize(
     heartbeat renews (a preparing cycle also closes its drain). Nothing
     re-freezes or re-extracts and no deadline extends. A paused or refused
     owner stays stopped for its explicit resume. A held cycle is recorded for
-    its owner's next hold, which binds a fresh baseline (``hold_finalize``).
+    its owner's next hold, which binds a fresh baseline (``hold_finalize``); a
+    released lease whose owner still runs is held again for that owner's release.
     The owner Run and its live children move first, in one transaction; a
     crash before the lease CAS leaves the lease at an earlier epoch than its
     owner, which the next boot adopts in the same way.
@@ -1383,8 +1368,10 @@ def _adopt_finalize(
         control = ControlRowV1.model_validate(raw)
         value = control.value
         epoch: int = current["value"]["writer_epoch"]
-        if not isinstance(value, PreparingFinalizeLeaseV1 | HeldFinalizeLeaseV1):
-            raise QuoteMemError("binding_mismatch", "Cold adoption requires an active cycle")
+        if not isinstance(
+            value, PreparingFinalizeLeaseV1 | HeldFinalizeLeaseV1 | ReleasedFinalizeLeaseV1,
+        ):
+            raise QuoteMemError("binding_mismatch", "Cold adoption requires an unfinished cycle")
         owner = writer.get_row("run", value.owner_run_id)
         if owner is None:
             raise QuoteMemError("binding_mismatch", "Cold adoption lost its owner")
@@ -1440,9 +1427,10 @@ def _adopt_finalize(
             raise QuoteMemError("clock_rollback", "Cold adoption clock regressed")
         _, plan = writer.plan_rows(rows, None)
         writer.write_plan(plan)
-        adopted = {**value.model_dump(mode="json"), "writer_epoch": epoch, "heartbeat_at": now}
-        if preparing:
-            adopted["drain_state"] = "closed"
+        adopted = {
+            **value.model_dump(mode="json", exclude={"released_at"}),
+            "writer_epoch": epoch, "heartbeat_at": now,
+        } | ({"drain_state": "closed"} if preparing else {"state": "held"})
         writer._write_finalize_lease_cas(control, writer.materialize_control(
             control.key, adopted, control.version + 1, now, owner["object_id"],
         ))
@@ -1450,46 +1438,6 @@ def _adopt_finalize(
             _adopted_cycles(writer)[scope.scope_id] = (
                 owner["object_id"], value.lease_generation, epoch,
             )
-
-
-def _finish_release(writer: Writer, scope: ScopeV1, lease: Mapping[str, Any]) -> None:
-    """Finish a release that died between its lease CAS and its last transaction.
-
-    ``release_finalize`` writes the finalized marker, moves the lease to
-    ``released`` and then, in a last transaction, lets the owner succeed with
-    its completed prefix. A process that dies before that transaction leaves a
-    released lease over an owner still running at stage ``release``. Boot
-    writes that transaction from the durable proofs: the released history of
-    the owner as it leaves it, at the lease's release time.
-
-    Raises:
-        QuoteMemError: ``binding_mismatch`` for a lease, owner, input, marker or
-            completion that cannot be proved; ``finalize_pending`` while a
-            child of the owner still runs.
-    """
-    from quotemem.core.controls import ReleasedFinalizeLeaseV1
-    from quotemem.store.read_model import StoreReadModel
-    from quotemem.store.released_history import prove_released_history
-
-    with writer.write_scope():
-        if not writer._finalize_boot_recovery_open or StoreReadModel.get(writer) is not None:
-            raise QuoteMemError("invalid_write_mode", "Release recovery requires unexposed startup")
-        raw = writer.get_control(f"lease:finalize:{scope.scope_id}")
-        if raw is None or raw != lease:
-            raise QuoteMemError("binding_mismatch", "Release recovery lost its observed lease")
-        released = ControlRowV1.model_validate(raw)
-        value = released.value
-        if not isinstance(value, ReleasedFinalizeLeaseV1):
-            raise QuoteMemError("binding_mismatch", "Release recovery requires a released lease")
-        owner = writer.get_row("run", value.owner_run_id)
-        if owner is None or (owner["status"], owner["stage"]) != ("running", "release"):
-            raise QuoteMemError("binding_mismatch", "Release recovery requires its releasing owner")
-        settled = dict(owner, status="succeeded", updated_at=value.released_at,
-                       finished_at=value.released_at)
-        prove_released_history(writer, scope, released, owner=settled)
-        marker = ControlRowV1.model_validate(writer.get_control(f"finalized:{scope.scope_id}"))
-        _, plan = writer.plan_rows(_settled_rows(writer, settled, released, marker), None)
-        writer.write_plan(plan)
 
 
 def recover_released_finalizes(writer: Writer, *, clock: Callable[[], int]) -> None:
@@ -1505,14 +1453,13 @@ def recover_released_finalizes(writer: Writer, *, clock: Callable[[], int]) -> N
 
     Each scope's owner is classified by ``classify_cold_owner`` over its
     lease, owner Run, children and released-history proof. A proved released
-    cycle settles and the read model rebuilds its marker; a release that died
-    before its last transaction is finished from its proofs (``_finish_release``)
-    and settles alike; an interrupted preparing or held cycle is adopted by the
-    same owner under the new Writer epoch (``_adopt_finalize``). A cancelled
-    cycle whose owner and children ended settles. A release or an adoption
-    that cannot be proved and every refused scope are quarantined here. Other
-    scopes start. Recovery keeps all ordinary readers closed and uses the same
-    Writer.
+    cycle settles and the read model rebuilds its marker; an interrupted
+    preparing or held cycle, or a released lease before an owner that still runs,
+    is adopted by the same owner under the new Writer epoch (``_adopt_finalize``).
+    A cancelled cycle whose owner and children
+    ended settles. An adoption that cannot be proved and every refused scope
+    are quarantined here. Other scopes start. Recovery keeps all ordinary
+    readers closed and uses the same Writer.
     """
     from quotemem.core.query import ScopeV1
     from quotemem.store.failures import is_runtime_failure
@@ -1544,22 +1491,17 @@ def recover_released_finalizes(writer: Writer, *, clock: Callable[[], int]) -> N
                 continue
             code = disposition.error_code or "service_unhealthy"
             reason = FailureReason("finalize_recovery", None, code, None)
-            if disposition.action in {"adopt", "release"}:
+            if disposition.action == "adopt":
                 try:
-                    if disposition.action == "adopt":
-                        _adopt_finalize(writer, scope, lease, clock=clock)
-                    else:
-                        _finish_release(writer, scope, lease)
+                    _adopt_finalize(writer, scope, lease, clock=clock)
                     continue
                 except Exception as error:
                     if is_runtime_failure(error):
                         raise
                     code = error.code if isinstance(error, QuoteMemError) else "internal_error"
                     reason = failure_reason("finalize_recovery", error)
-            # A release, an adoption or a cancelled cycle that cannot be proved.
+            # An adoption or a cycle that cannot be proved.
             quarantine_scope(writer, scope, value["owner_run_id"], code, clock=clock)
-            logging.getLogger("quotemem.store.writer").warning(
-                "Cold finalize recovery refused: %s", canonical_json(reason.to_dict()),
-            )
+            service_log.fault(service_log.Place.COLD_FINALIZE, reason)
     finally:
         writer._finalize_boot_recovery_open = False

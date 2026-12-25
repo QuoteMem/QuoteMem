@@ -1,4 +1,4 @@
-/* QuoteMem memory universe: the real skin's plant textures, drawn in code (imported by the real
+/* The real skin's plant textures, drawn in code (imported by the real
    skin's plant modules only). Plain JavaScript with no DOM, so Node runs and tests it.
 
    leafAtlas(seed): a 512 x 512 atlas of 4 x 4 cells. Each tree kind (plane, lime, maple, birch)
@@ -59,7 +59,7 @@ function normalMap(h, W, H, strength) {
   return out;
 }
 
-/* Leaves --------------------------------------------------------------------------------------- */
+/* Leaves ---- */
 // palm: lobes [angle from the tip's direction, length, half width (rad), roundness] round the
 // junction J; heart/ovate: a cardioid round J with a drawn-out tip; profile: a half width along
 // the midrib. Colours in sRGB: top, veins; teeth: [count over a half turn, depth].
@@ -85,7 +85,6 @@ const ATLAS = [
   ["maple", 0, true], ["maple", 1, true], ["maple", 2], ["sprig", 0],
   ["birch", 0, true], ["birch", 1, true], ["birch", 2], ["sprig2", 0],
 ];
-export const ATLAS_CELLS = Object.freeze(ATLAS.map(([kind, , spray]) => kind + (spray ? ":spray" : "")));
 const smax = (a, b, k) => { const h = Math.max(k - Math.abs(a - b), 0) / k; return Math.max(a, b) + h * h * k * 0.25; };
 const tooth = (x) => { const f = x - Math.floor(x); return f < 0.7 ? f / 0.7 : (1 - f) / 0.3; };
 
@@ -412,7 +411,7 @@ export function leafAtlas(seed = 1) {
   return { size: N, cells: C, levels, normal: nrm, coverage: Array.from(coverage) };
 }
 
-/* Bark ---------------------------------------------------------------------------------------- */
+/* Bark ---- */
 export const BARK_SIZE = 256;
 export function barkTexture(kind, seed = 1) {
   const N = BARK_SIZE;

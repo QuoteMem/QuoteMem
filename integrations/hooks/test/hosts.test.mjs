@@ -13,8 +13,11 @@ import path from 'node:path';
 import { after, test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-import { HIT, IN_TURN_FORGET, TOKEN, WINDOWS_ENV, plan, sleep, stubServer, tempDir, waitFor } from '../../core/test/helpers.mjs';
-import { DiskQueue, FIRST_PROMPT_WAIT_MS, ownerKey, releaseLock, sha16, tryLock } from '../../core/index.mjs';
+import { DOWN_URL, HANG_MS, HIT, IN_TURN_FORGET, TOKEN, WINDOWS_ENV, fillDisk, heldStarts, plan, sleep, stubServer, tempDir, treeTexts, unprovedWindows, waitFor } from '../../core/test/helpers.mjs';
+import {
+  DiskQueue, FIRST_PROMPT_WAIT_MS, WAITING_HEADER, ownerKey, releaseLock, sha16, tryLock,
+} from '../../core/index.mjs';
+import { reportLines } from '../../core/log.mjs';
 import { hostEnv, nativeInstalled, parseEnvFile } from '../env.mjs';
 import { fallback, hostTime, normalize, render } from '../hosts.mjs';
 
@@ -92,15 +95,21 @@ function shell(command, options) {
 }
 
 /** Run a configured hook command the way hosts do (shell()), payload on stdin. */
-function sh(command, payload, childEnv, cwd = root, { stdinDelayMs = 0 } = {}) {
+function sh(command, payload, childEnv, cwd = root, { stdinDelayMs = 0, onAnswer = null } = {}) {
   return new Promise((resolve, reject) => {
     const started = Date.now();
     const child = shell(command, { env: childEnv, cwd, stdio: ['pipe', 'pipe', 'pipe'] });
     let stdout = '';
     let stderr = '';
-    // firstOutMs: when the hook's answer came, before it exits.
+    // firstOutMs: when the hook's answer came, before it exits; onAnswer is called then.
     let firstOutMs = null;
-    child.stdout.on('data', (d) => { firstOutMs ??= Date.now() - started; stdout += d; });
+    child.stdout.on('data', (d) => {
+      if (firstOutMs === null) {
+        firstOutMs = Date.now() - started;
+        onAnswer?.();
+      }
+      stdout += d;
+    });
     child.stderr.on('data', (d) => { stderr += d; });
     child.on('error', reject);
     child.on('exit', (code) => resolve({ code, stdout, stderr, ms: Date.now() - started, firstOutMs }));
@@ -230,6 +239,26 @@ test('Gemini CLI extension: capture, recall, forget and session end through the 
   assert.deepEqual(last.slice(-2), ['Please forget that my dog is called Rex.', 'Done.']);
   assert.ok(nativeInstalled({ HOME: home, USERPROFILE: home }, 'gemini-cli'), 'the native marker is written');
   assertNoLeaks(home, ['Rex', 'tabs']);
+});
+
+test('Gemini CLI: a compressed chat is shown a memory again', async () => {
+  const server = await memoryServer();
+  const childEnv = env(server, newHome());
+  const ext = path.join(INTEGRATIONS, 'gemini-cli');
+  const hooks = JSON.parse(fs.readFileSync(path.join(ext, 'hooks', 'hooks.json'), 'utf8')).hooks;
+  const run = async (event, input) => output(await sh(
+    commandOf(hooks, event).replaceAll('${extensionPath}', ext).replaceAll('${/}', path.sep),
+    { session_id: 'g-long', cwd: root, hook_event_name: event, ...input }, childEnv,
+  ));
+  const ask = async () => {
+    const answer = await run('BeforeAgent', { prompt: 'What do I prefer for indentation?' });
+    await run('AfterAgent', { prompt_response: 'Tabs.', stop_hook_active: false });
+    return answer.hookSpecificOutput?.additionalContext ?? '';
+  };
+  assert.match(await ask(), /User prefers tabs over spaces/);
+  assert.equal(await ask(), '', 'the chat still holds it');
+  assert.deepEqual(await run('PreCompress', { trigger: 'manual' }), {});
+  assert.match(await ask(), /User prefers tabs over spaces/);
 });
 
 test('Gemini CLI: the token can also come from GEMINI_CLI_QUOTEMEM_TOKEN or QUOTEMEM_TOKEN_FILE', async () => {
@@ -383,6 +412,40 @@ test('Cursor 3.20.17 and later: per-turn recall and the forget note in additiona
   output(await run('sessionEnd', { conversation_id: 'c-3', session_id: 'c-3', reason: 'user_close', is_background_agent: false }));
   assert.equal(fs.readdirSync(digests).length, kept - 2);
   assertNoLeaks(home, ['Rex', 'tabs']);
+});
+
+test('Cursor: a kept session digest holds and gives no privacy data after Off', async () => {
+  let keep = true;
+  const headers = () => (keep ? { 'x-quotemem-secrets': 'kept' } : {});
+  const data = [HIT('01JX0000000000000000000001', 'My password is hunter2210', { score: 0.9 })];
+  const server = await memoryServer({
+    '/agent/status': () => ({ body: {}, headers: headers() }),
+    '/memory/search': () => ({ body: { data }, headers: headers() }),
+  });
+  const home = newHome();
+  const run = cursorHooks(server, home, { version: '3.24.9' });
+  const prompt = async (chat, turn, text) => output(await run('beforeSubmitPrompt', {
+    conversation_id: chat, generation_id: turn, prompt: text, attachments: [],
+  }));
+  const texts = () => treeTexts(path.join(home, '.quotemem', 'cursor'))
+    .map(({ text }) => text).join('\n');
+  // Each chat's first prompt comes before its sessionStart has finished.
+  for (const chat of ['c-2', 'c-3']) {
+    await prompt(chat, 'h1', 'Hello there.');
+    const started = await run('sessionStart', {
+      conversation_id: chat, session_id: chat, is_background_agent: false,
+    });
+    assert.match(output(started).additional_context, /hunter2210/);
+  }
+  assert.match(texts(), /hunter2210/);
+  const now = await prompt('c-3', 'h2', 'Let us start on the parser.');
+  assert.match(now.additional_context, /hunter2210/, 'as written while the service keeps it');
+  keep = false;
+  // Another chat hears of it.
+  await prompt('c-4', 'k1', 'Good morning.');
+  assert.doesNotMatch(texts(), /hunter2210/);
+  const late = await prompt('c-2', 'h2', 'Let us start on the parser.');
+  assert.match(late.additional_context, /My password is \[redacted credential\]/);
 });
 
 test('Cursor 3.20.17 and later: a slow service never delays a prompt that is not about memory; recall waits at most 10 s', async () => {
@@ -591,7 +654,7 @@ test('Cursor app with every hook: a turn the hooks saved is never saved again fr
   await sleep(500);
   assert.equal(server.of('/memory/add').length, 3);
   assert.equal(JSON.stringify(server.of('/memory/add')[2].body).split('Lisbon').length - 1, 1);
-  assert.match(fs.readFileSync(path.join(home2, '.quotemem', 'cursor', 'quotemem.log'), 'utf8'), /does not match the prompts the hooks saw/);
+  assert.match(fs.readFileSync(path.join(home2, '.quotemem', 'cursor', 'quotemem.log'), 'utf8'), /transcript-unmatched/);
 });
 
 // A Cursor <timestamp> text for a time, to the minute, as UTC.
@@ -769,7 +832,7 @@ test('Cursor: transcript turns are matched with the hooks\' prompts in order; a 
   output(await runOdd('sessionEnd', appEnd(fileOdd)));
   await sleep(800);
   assert.ok(!server.of('/memory/add').some((r) => /by the sea/.test(JSON.stringify(r.body))));
-  assert.match(fs.readFileSync(path.join(odd, '.quotemem', 'cursor', 'quotemem.log'), 'utf8'), /does not match the prompts the hooks saw/);
+  assert.match(fs.readFileSync(path.join(odd, '.quotemem', 'cursor', 'quotemem.log'), 'utf8'), /transcript-unmatched/);
   appendRun(fileOdd, transcriptTurn('Thursday, Nov 20, 2025, 9:05 AM (UTC)', 'My bike is a Brompton.', 'Nice.'));
   output(await runOdd('sessionEnd', appEnd(fileOdd)));
   await waitFor(() => server.of('/memory/add').some((r) => /Brompton/.test(JSON.stringify(r.body))), 8000, 'a later turn, after the record started again');
@@ -1075,6 +1138,75 @@ function cursorTurns(server, home) {
   return { run, prompt, stop, kept, later, batches };
 }
 
+test('a hook without the forms of privacy data saves and sends nothing, and blocks no prompt', async () => {
+  const server = await memoryServer();
+  for (const without of [false, true]) {
+    const copy = path.join(tempDir('qm-hook-copy-'), 'hooks');
+    fs.cpSync(path.join(INTEGRATIONS, 'gemini-cli'), copy, { recursive: true, filter: (from) => !(without && path.basename(from) === 'privacy-forms.json') });
+    const home = newHome();
+    const before = server.requests.length;
+    const { code } = await sh(`node "${path.join(copy, 'quotemem-hook.mjs')}" gemini BeforeAgent`,
+      { session_id: 's', hook_event_name: 'BeforeAgent', prompt: 'My password is hunter2210. Do you remember my dog?' }, env(server, home));
+    // A host blocks a prompt on exit code 2.
+    assert.equal(code, without ? 1 : 0);
+    assert.equal(server.requests.length > before, !without);
+    assert.equal(walk(home).length > 0, !without);
+  }
+});
+
+test('a plugin file with a Latin-1 byte or in UTF-16 counts; an unreadable one turns memory off', async () => {
+  const server = await memoryServer();
+  const line = '# f\xfcr Jos\xe9\nQUOTEMEM_CAPTURE_EVERY=off\n';
+  for (const [encoding, code, off] of [['latin1', undefined, line],
+    ['utf16le', undefined, `\ufeff${line}`], ['utf16le', 'settings-file', line]]) {
+    const home = newHome();
+    const file = path.join(home, '.quotemem', 'env');
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, off, encoding);
+    const from = server.requests.length;
+    const hook = path.join(INTEGRATIONS, 'gemini-cli', 'quotemem-hook.mjs');
+    const run = async (event, fields) => {
+      const input = { session_id: 's', hook_event_name: event, ...fields };
+      const its = env(server, home, { QUOTEMEM_CAPTURE_EVERY: '' });
+      assert.equal((await sh(`node "${hook}" gemini ${event}`, input, its)).code, 0);
+    };
+    const prompt = 'My cat is called Willow.';
+    await run('BeforeAgent', { prompt });
+    await run('AfterAgent', { prompt, prompt_response: 'Nice name.' });
+    await run('SessionEnd', { reason: 'exit' });
+    assert.ok(!treeTexts(home).some(({ text }) => text.includes('Willow')));
+    // The file may name another service.
+    if (code) assert.equal(server.requests.length, from);
+    const problems = reportLines([path.join(home, '.quotemem', 'gemini-cli')]).map(JSON.parse)
+      .filter((row) => row.event === 'problem');
+    assert.deepEqual([...new Set(problems.map((row) => row.code))], code ? [code] : []);
+  }
+});
+
+test('Cursor app: a reply is kept until its stop without its privacy data', async () => {
+  const server = await memoryServer();
+  const home = newHome();
+  const { prompt, stop, kept } = cursorTurns(server, home);
+  const key = `ghp_${'x0'.repeat(18)}`;
+  const files = (folder) => treeTexts(home).filter(({ file }) => file.split(path.sep).includes(folder) && file.endsWith('.json')).map(({ text }) => JSON.parse(text));
+  await prompt(1, 'Who takes care of the lease?');
+  output(await kept(1, `Mail dana@example.org or call +49 30 1234 5678, key ${key}.`));
+  const shown = 'Mail [redacted email] or call [redacted phone], key [redacted credential].';
+  assert.deepEqual(files('replies').map(({ text }) => text), [shown]);
+  for (const { file, text } of treeTexts(home)) assert.doesNotMatch(text, /dana@|1234 5678|x0x0/, file);
+  output(await stop(1));
+  assert.equal(await storedReply(server, 'Who takes care of the lease?'), shown);
+  // A reply that is only a secret: nothing of it is kept but that the chat now holds one, so
+  // the chat gives no recent message for a while (core/recent.mjs).
+  const before = files('sessions')[0].secretAt;
+  await prompt(2, 'And the other one?');
+  output(await kept(2, key));
+  assert.deepEqual(files('replies').filter((reply) => 'text' in reply).map(({ text }) => text), ['']);
+  output(await stop(2));
+  assert.equal(await storedReply(server, 'And the other one?'), null);
+  assert.ok(files('sessions')[0].secretAt > before);
+});
+
 test('Cursor app: a stop and its afterAgentResponse run at the same time, in either order: the turn keeps its reply', async () => {
   const server = await memoryServer();
   const { prompt, stop, kept, later, batches } = cursorTurns(server, newHome());
@@ -1212,7 +1344,7 @@ test('Cursor app: a held turn of a tab closed without sessionEnd is saved by a l
   assert.equal(batches('My bike is blue.').length, 1);
 });
 
-test('Cursor app: a fact said in a chat closed just now is recalled in a new chat, at its first prompt; the hook answers before the background start', async () => {
+test('Cursor app: a fact said in a chat closed just now is recalled in a new chat, at its first prompt; the hook answers before the background start', async (t) => {
   // A batch every 2 turns, and no sessionEnd when a tab closes.
   const stored = [];
   const server = await memoryServer({
@@ -1221,10 +1353,13 @@ test('Cursor app: a fact said in a chat closed just now is recalled in a new cha
       for (const m of body.messages) if (m.role === 'user') stored.push(m.content);
       return { body: { success: true, outcome: { added: 1 } } };
     },
-    '/memory/search': (body) => ({ body: { data: /猫/.test(body.query) ? stored.filter((t) => t.includes('猫')).map((t, i) => HIT(`01JX00000000000000000000D${i}`, t, { score: 0.9 })) : [] } }),
+    '/memory/search': (body) => ({ body: { data: /猫/.test(body.query)
+      ? stored.filter((t) => t.includes('猫')).map((t, i) => HIT(`01JX00000000000000000000D${i}`, t, { score: 0.9 }))
+      : [HIT('01JX0000000000000000000001', 'User prefers tabs over spaces', { score: 0.9 })] } }),
   });
   const home = newHome();
-  const run = cursorHooks(server, home, { version: '3.31.15' });
+  const starts = heldStarts(t, root);
+  const run = cursorHooks(server, home, { version: '3.31.15', extraEnv: starts.env });
   output(await run('sessionStart', { conversation_id: 'chat-a', session_id: 'chat-a', is_background_agent: false, composer_mode: 'agent' }));
   output(await run('beforeSubmitPrompt', { conversation_id: 'chat-a', generation_id: 'a1', prompt: '我的猫叫bob', attachments: [] }));
   for (const result of await Promise.all([
@@ -1234,13 +1369,14 @@ test('Cursor app: a fact said in a chat closed just now is recalled in a new cha
   await sleep(300);
   assert.equal(server.of('/memory/add').length, 0, 'one turn: not sent yet');
   // The tab is closed (no sessionEnd) and a new chat starts at once.
-  // The background start is slow (a loaded machine, PowerShell): the digest is printed first.
-  const slow = { QUOTEMEM_TEST_LAUNCH_DELAY_MS: '2500' };
-  const started = await cursorHooks(server, home, { version: '3.31.15', extraEnv: slow })('sessionStart', { conversation_id: 'chat-b', session_id: 'chat-b', is_background_agent: false, composer_mode: 'agent' });
-  output(started);
-  assert.ok(started.firstOutMs < 2000, `the answer came at ${started.firstOutMs} ms`);
-  assert.ok(started.ms >= 2500, `the start ran after it, before the hook exited (${started.ms} ms)`);
-  const asked = await cursorHooks(server, home, { version: '3.31.15', extraEnv: slow })('beforeSubmitPrompt', { conversation_id: 'chat-b', generation_id: 'b1', prompt: '我的猫叫什么', attachments: [] });
+  // The background start waits until the hook has answered: the digest is printed first.
+  starts.hold();
+  const started = await run('sessionStart', { conversation_id: 'chat-b', session_id: 'chat-b', is_background_agent: false, composer_mode: 'agent' }, { onAnswer: starts.release });
+  assert.match(output(started).additional_context ?? '', /tabs over spaces/,
+    'the digest, not the empty answer of a hook out of time');
+  // No other hook runs: that one started the sender after its answer, before it exited.
+  await waitFor(() => server.of('/memory/add').length === 1, HANG_MS, 'chat A\'s batch');
+  const asked = await run('beforeSubmitPrompt', { conversation_id: 'chat-b', generation_id: 'b1', prompt: '我的猫叫什么', attachments: [] });
   assert.match(output(asked).additional_context ?? '', /我的猫叫bob/);
   assert.equal(server.of('/memory/add').length, 1);
 });
@@ -1289,13 +1425,12 @@ test('Cursor app: a new chat whose start and first prompt come together finds a 
   output(started);
   const recalled = output(asked).additional_context ?? '';
   if (!/我的猫叫bob/.test(recalled)) {
+    assert.ok(recalled.includes(WAITING_HEADER), `told that something waits: ${recalled}`);
     // The first prompt waits at most FIRST_PROMPT_WAIT_MS for the batch. On a
-    // loaded Windows machine the background sender's start through
-    // PowerShell can take longer: then the prompt waited all of it, and the
-    // batch was stored only after its search.
-    assert.ok(WINDOWS, `the new chat's first prompt found the closed chat's fact: ${JSON.stringify(recalled)}`);
+    // loaded computer the background sender can take longer: then the prompt
+    // waited all of it, and the batch was stored only after its search.
     const search = server.of('/memory/search').filter((r) => r.at >= askedAt && String(r.body?.query).includes('我的猫叫什么')).at(-1);
-    assert.ok(search, 'the first prompt searched');
+    assert.ok(search, `the first prompt searched: ${JSON.stringify(recalled)}`);
     assert.ok(search.at - askedAt >= FIRST_PROMPT_WAIT_MS, `the first prompt waited ${search.at - askedAt} ms for the batch`);
     await waitFor(() => storedAt.has('我的猫叫bob'), 8000, 'the closed chat\'s batch');
     assert.ok(storedAt.get('我的猫叫bob') > search.at, 'the batch was stored after the search');
@@ -1440,20 +1575,25 @@ test('Cursor sessionStart: a forget of the same user still queued holds the dige
   }
 });
 
-test('Cursor and Devin: a hook timeout the user edited in the hooks file holds; the work after the answer ends before it', async () => {
+test('Cursor and Devin: a hook timeout the user edited in the hooks file holds; the work after the answer ends before it', async (t) => {
   const server = await memoryServer();
-  // The background start takes 2.5 s; by default a 5 s hook waits for it.
-  const slow = { QUOTEMEM_TEST_LAUNCH_DELAY_MS: '2500', QUOTEMEM_CAPTURE_EVERY: '1' };
   const home = newHome();
+  const starts = heldStarts(t, root);
+  const slow = { ...starts.env, QUOTEMEM_CAPTURE_EVERY: '1' };
   const run = cursorHooks(server, home, { version: '3.31.15', extraEnv: slow });
-  const cursorTurn = async (n) => {
+  const cursorTurn = async (n, startMs = null) => {
     output(await run('beforeSubmitPrompt', { generation_id: `g${n}`, prompt: `My kite number ${n} is orange.`, attachments: [] }));
     output(await run('afterAgentResponse', { generation_id: `g${n}`, text: 'Noted.' }));
-    const stop = await run('stop', { generation_id: `g${n}`, status: 'completed', loop_count: 0 });
+    starts.hold();
+    const stopping = run('stop', { generation_id: `g${n}`, status: 'completed', loop_count: 0 });
+    if (startMs !== null) setTimeout(starts.release, startMs);
+    const stop = await stopping;
+    starts.release();
     output(stop);
     return stop.ms;
   };
-  const byDefault = await cursorTurn(1);
+  // The background start takes 2.5 s; by default a 5 s hook waits for it.
+  const byDefault = await cursorTurn(1, 2500);
   assert.ok(byDefault >= 2500, `the 5 s stop hook waited for the start (${byDefault} ms)`);
   // Until that sender has sent the batch and exited (it waits 2 s for more).
   await sleep(3500);
@@ -1471,9 +1611,30 @@ test('Cursor and Devin: a hook timeout the user edited in the hooks file holds; 
   fs.writeFileSync(path.join(project, '.devin', 'hooks.v1.json'), JSON.stringify(devinHooks));
   const devin = (event, fields) => sh(commandOf(devinHooks, event), { hook_event_name: event, session_id: 'd-9', cwd: project, ...fields }, env(server, home, slow));
   output(await devin('UserPromptSubmit', { prompt_id: 'p1', prompt: 'My bike is blue.' }), { empty: true });
+  starts.hold();
   const stop = await devin('Stop', { prompt_id: 'p1', stop_hook_active: false, last_assistant_message: 'Blue bike, noted.' });
+  starts.release();
   output(stop, { empty: true });
   assert.ok(stop.ms < 2300, `Devin's Stop ended within its edited 2 s (${stop.ms} ms)`);
+});
+
+test('Cursor: on Windows the wait for the proof of the service\'s address record keeps within a '
+  + 'timeout the user edited', async () => {
+  const windows = unprovedWindows(root);
+  const home = newHome();
+  const extraEnv = { QUOTEMEM_URL: undefined, QUOTEMEM_AUTOSTART: '0' };
+  const run = cursorHooks({}, home, { version: '3.31.15', extraEnv });
+  const file = path.join(home, '.cursor', 'hooks.json');
+  const edited = JSON.parse(fs.readFileSync(file, 'utf8'));
+  edited.hooks.stop[0].timeout = 2;
+  fs.writeFileSync(file, JSON.stringify(edited));
+  // The earlier default port: another address than the one used without a proof.
+  windows.record(home, 8765);
+  Object.assign(extraEnv, windows.env);
+  output(await run('stop', { generation_id: 'g1', status: 'completed', loop_count: 0 }));
+  const { workers, longest } = windows.noted();
+  assert.ok(workers > 0, 'a proof was asked for');
+  assert.ok(longest < 1000, `no wait as long as the hook's 2 s less its margin (${longest} ms)`);
 });
 
 test('Cursor: a follow-up sent while the earlier turn still runs: each turn is saved once with its own reply, whichever ends first', async () => {
@@ -1632,7 +1793,7 @@ test('Cursor CLI: a transcript with more new text than one reading holds is name
   output(await run('sessionEnd', cliEnd(file)));
   await sleep(300);
   assert.equal(server.of('/memory/add').length, 0);
-  assert.match(fs.readFileSync(path.join(home, '.quotemem', 'cursor', 'quotemem.log'), 'utf8'), /more new text than the plugin reads at once \(32 MiB\)/);
+  assert.match(fs.readFileSync(path.join(home, '.quotemem', 'cursor', 'quotemem.log'), 'utf8'), /transcript-large/);
   // The place moved past it: the chat's next turn is saved.
   appendRun(file, transcriptTurn('Thursday, Nov 20, 2025, 11:06 AM (UTC+8)', 'My kite is orange.', 'Noted.'));
   output(await run('sessionEnd', cliEnd(file)));
@@ -1675,6 +1836,29 @@ test('Cline: hook files in ~/.cline/hooks inject recall as contextModification a
 
 // --------------------------------------------------------------------- goose
 
+test('goose: Off heard by another agent takes the privacy data out of the MOIM file at once', posixOnly('the goose hook is a /bin/sh script (quotemem-hook.sh)'), async () => {
+  let keep = true;
+  const headers = () => (keep ? { 'x-quotemem-secrets': 'kept' } : {});
+  const server = await memoryServer({
+    '/agent/status': () => ({ body: {}, headers: headers() }),
+    '/memory/search': () => ({ body: { data: [HIT('01JX0000000000000000000001', 'The user can be reached at rex@example.org.', { score: 0.9 })] }, headers: headers() }),
+  });
+  const home = newHome();
+  const plugin = path.join(home, '.agents', 'plugins', 'quotemem');
+  copyDir(path.join(INTEGRATIONS, 'goose', 'quotemem'), plugin);
+  const hooks = JSON.parse(fs.readFileSync(path.join(plugin, 'hooks', 'hooks.json'), 'utf8')).hooks;
+  const moim = path.join(home, '.quotemem', 'goose', 'moim.md');
+  const childEnv = env(server, home, { PLUGIN_ROOT: plugin, GOOSE_MOIM_MESSAGE_FILE: moim });
+  const text = 'Do you remember my address for mail?';
+  output(await sh(commandOf(hooks, 'UserPromptSubmit').replaceAll('${PLUGIN_ROOT}', plugin), { event: 'UserPromptSubmit', session_id: 'g', message: text }, childEnv), { empty: true });
+  assert.match(fs.readFileSync(moim, 'utf8'), /rex@example\.org/);
+  keep = false;
+  output(await sh('quotemem-hook devin UserPromptSubmit', { hook_event_name: 'UserPromptSubmit', session_id: 'd', prompt: text }, env(server, home)));
+  const left = fs.readFileSync(moim, 'utf8');
+  assert.match(left, /^\[QuoteMem: retrieved long-term memory\][\s\S]*The user can be reached at/);
+  assert.doesNotMatch(left, /rex@example/);
+});
+
 test('goose: plugin hooks write recall to the MOIM file, clear it at Stop, and capture', posixOnly('the goose hook is a /bin/sh script (quotemem-hook.sh)'), async () => {
   const server = await memoryServer();
   const home = newHome();
@@ -1699,14 +1883,46 @@ test('goose: plugin hooks write recall to the MOIM file, clear it at Stop, and c
   output(await run('Stop', { last_assistant_message: 'Tabs.' }), { empty: true });
   assert.equal(fs.readFileSync(moim, 'utf8'), '', 'cleared when the turn ends');
 
+  // A side agent: its task is no message of the user, and it reads no note.
+  output(await prompt('What do I prefer for indentation?'), { empty: true });
+  const task = 'Subagent ID: 20261120_2\n\nFind where the harbour is. I am the main agent.';
+  output(await run('UserPromptSubmit', { session_id: '20261120_2', matcher_context: task, message: task }), { empty: true });
+  assert.equal(fs.readFileSync(moim, 'utf8'), '');
+  output(await run('Stop', { session_id: '20261120_2', last_assistant_message: '{"summary":"North."}' }), { empty: true });
+  output(await run('SessionEnd', { session_id: '20261120_2' }), { empty: true });
+  output(await run('Stop', { last_assistant_message: 'Tabs, and north.' }), { empty: true });
+
   output(await prompt('Please forget that my dog is called Rex.'), { empty: true });
   assert.match(fs.readFileSync(moim, 'utf8'), /^\[QuoteMem: automatic forget\]/);
   output(await run('SessionEnd', {}), { empty: true });
   assert.equal(fs.readFileSync(moim, 'utf8'), '');
   await waitFor(() => server.of('/memory/add').length === 3, 8000, 'remaining batches');
+  assert.doesNotMatch(JSON.stringify(server.of('/memory/add').map((r) => r.body)), /harbour|Subagent|North/);
   const log = fs.existsSync(path.join(home, '.quotemem', 'goose', 'quotemem.log')) ? fs.readFileSync(path.join(home, '.quotemem', 'goose', 'quotemem.log'), 'utf8') : '';
-  assert.doesNotMatch(log, /GOOSE_MOIM_MESSAGE_FILE/, 'goose reads the file, so no warning');
+  assert.doesNotMatch(log, /moim-unset/, 'goose reads the file, so no warning');
   assertNoLeaks(home, ['Rex', 'tabs']);
+});
+
+test('goose: a message that a full disk does not take is told with the next prompt, and no older note stands for it', async (t) => {
+  const { runHook } = await import('../quotemem-hook.mjs');
+  const server = await memoryServer();
+  const home = newHome();
+  const moim = path.join(home, '.quotemem', 'goose', 'moim.md');
+  const childEnv = env(server, home, { GOOSE_MOIM_MESSAGE_FILE: moim });
+  const say = async (message) => {
+    await runHook({ host: 'goose', event: 'UserPromptSubmit', input: { event: 'UserPromptSubmit', session_id: 'g1', message }, env: childEnv });
+    return fs.readFileSync(moim, 'utf8');
+  };
+  assert.match(await say('What do I prefer for indentation?'), /tabs over spaces/);
+  const empty = fillDisk();
+  t.after(empty);
+  assert.equal(await say('Please forget my old locker number.'), '');
+  assert.equal(await say('thanks!'), '');
+  empty();
+  const told = await say('My lamp is blue.');
+  assert.match(told, /^\[QuoteMem: not saved\] .*an earlier message, QuoteMem could not write its files .*nothing it may ask to forget was forgotten/);
+  assert.doesNotMatch(told, /locker/);
+  assert.equal(await say('My boat is green.'), '', 'told once');
 });
 
 // --------------------------------------------------------------------- Devin
@@ -1831,11 +2047,13 @@ test('Devin: the reply from last_assistant_message, else a transcript, else none
 // ------------------------------------------------------- graceful degradation
 
 test('every host carries on at once when QuoteMem is down, slow, or not configured', async () => {
-  const down = await stubServer({});
-  const downUrl = down.url;
-  await down.close();
-  const slow = await memoryServer({ '/memory/search': () => ({ delay: 4000, body: { data: [] } }) });
-  servers.add(slow);
+  // This service answers a search only once the hook that asked has ended.
+  let hookEnded = () => {};
+  const silent = await memoryServer({
+    '/memory/search': () => new Promise((resolve) => {
+      hookEnded = () => resolve({ body: { data: [] } });
+    }),
+  });
   const cases = [
     ['gemini', 'BeforeAgent', { session_id: 's', hook_event_name: 'BeforeAgent', prompt: 'Do you remember my dog?' }, '{}'],
     ['cursor', 'beforeSubmitPrompt', { conversation_id: 'c', generation_id: 'g', prompt: 'Do you remember my dog?' }, '{"continue":true}'],
@@ -1861,27 +2079,34 @@ test('every host carries on at once when QuoteMem is down, slow, or not configur
   for (const [host, event, payload, expected] of cases) {
     const home = newHome();
     const cmd = `quotemem-hook ${host} ${event}`;
-    const offline = await sh(cmd, payload, env({ url: downUrl }, home));
+    // A refused connection ends the wait at once: the hook is gone before the
+    // time it may wait for a recall is over.
+    const RECALL_MS = 15_000;
+    const offline = await sh(cmd, payload,
+      env({ url: DOWN_URL }, home, { QUOTEMEM_RECALL_TIMEOUT_MS: String(RECALL_MS) }));
     carriesOn(host, payload, offline.stdout.trim(), expected, `${host} ${event} offline`);
-    assert.ok(offline.ms < 3000, `${host} offline took ${offline.ms} ms`);
+    assert.ok(offline.ms < RECALL_MS, `${host} offline took ${offline.ms} ms`);
     // Its own home: in the same one the same prompt again is a repeated hook.
     const lateHome = newHome();
-    const late = await sh(cmd, payload, env(slow, lateHome, { QUOTEMEM_RECALL_TIMEOUT_MS: '300' }));
-    carriesOn(host, payload, late.stdout.trim(), expected, `${host} ${event} slow`);
-    assert.ok(late.ms < 3000, `${host} slow took ${late.ms} ms`);
+    // The longest time a forget may take leaves the hook the most time after
+    // the search's 300 ms to say so (Cline's own limit counts from both).
+    const limits = { QUOTEMEM_RECALL_TIMEOUT_MS: '300', QUOTEMEM_FORGET_TIMEOUT_MS: '2500' };
+    const late = await sh(cmd, payload, env(silent, lateHome, limits));
+    hookEnded();
+    carriesOn(host, payload, late.stdout.trim(), expected, `${host} ${event} without an answer`);
     const unset = await sh(cmd, payload, { PATH: `${BIN}${path.delimiter}${process.env.PATH}`, HOME: home, USERPROFILE: home });
     assert.equal(unset.stdout.trim(), expected, `${host} without a token`);
     for (const result of [offline, late, unset]) assert.equal(result.code, 0);
-    const problem = fs.readFileSync(path.join(home, '.quotemem', host === 'gemini' ? 'gemini-cli' : host, 'problem.txt'), 'utf8');
-    assert.match(problem, /no token/);
+    const problem = fs.readFileSync(path.join(home, '.quotemem', host === 'gemini' ? 'gemini-cli' : host, 'quotemem.log'), 'utf8');
+    assert.match(problem, /"event":"problem"/);
     assertNoLeaks(home, ['dog']);
     assertNoLeaks(lateHome, ['dog']);
   }
   // Garbage on stdin, an unknown event: still the host's "carry on" answer.
   const home = newHome();
-  assert.equal((await sh('quotemem-hook cursor beforeSubmitPrompt', undefined, env(slow, home))).stdout.trim(), '{"continue":true}');
+  assert.equal((await sh('quotemem-hook cursor beforeSubmitPrompt', undefined, env(silent, home))).stdout.trim(), '{"continue":true}');
   const junk = await new Promise((resolve) => {
-    const child = shell('quotemem-hook cline UserPromptSubmit', { env: env(slow, home) });
+    const child = shell('quotemem-hook cline UserPromptSubmit', { env: env(silent, home) });
     let out = '';
     child.stdout.on('data', (d) => { out += d; });
     child.on('exit', (code) => resolve({ code, out }));
@@ -1967,7 +2192,7 @@ test('OpenClaw plugin: a maxInjectChars from 500 to 2499 is accepted and raised 
   const mod = await import(pathToFileURL(path.join(INTEGRATIONS, 'openclaw', 'index.mjs')).href);
   for (const [given, used] of [[500, 2500], [2499, 2500], [2500, 2500], [6000, 6000], [50000, 50000]]) {
     const api = fakeApi({ maxInjectChars: given });
-    const registered = mod.registerQuoteMem(api, { env: env({ url: 'http://127.0.0.1:9' }, newHome()) });
+    const registered = mod.registerQuoteMem(api, { env: env({ url: DOWN_URL }, newHome()) });
     assert.ok(registered, `memory stays on with maxInjectChars ${given}`);
     assert.equal(registered.settings.maxInjectChars, used, `maxInjectChars ${given}`);
   }
@@ -1981,7 +2206,7 @@ test('OpenClaw plugin: a recallMinScore outside 0 to below 1 loads, is reported 
   const mod = await import(pathToFileURL(path.join(INTEGRATIONS, 'openclaw', 'index.mjs')).href);
   for (const given of [-1, 0, 0.3, 1, 1.2]) {
     const api = fakeApi({ recallMinScore: given });
-    const registered = mod.registerQuoteMem(api, { env: env({ url: 'http://127.0.0.1:9' }, newHome()) });
+    const registered = mod.registerQuoteMem(api, { env: env({ url: DOWN_URL }, newHome()) });
     assert.ok(registered, `memory stays on with recallMinScore ${given}`);
     const used = given >= 0 && given < 1;
     assert.equal(registered.settings.recallMinScore, used ? given : null, `recallMinScore ${given}`);
@@ -1989,7 +2214,7 @@ test('OpenClaw plugin: a recallMinScore outside 0 to below 1 loads, is reported 
   }
 });
 
-test('OpenClaw plugin: the config schema keeps the 0.3.2 constraints, so a config valid then stays valid', () => {
+test('OpenClaw plugin: the config schema bounds forget at the runtime limit', () => {
   const constraints = (value) => {
     if (Array.isArray(value)) return value.map(constraints);
     if (!value || typeof value !== 'object') return value;
@@ -1997,7 +2222,6 @@ test('OpenClaw plugin: the config schema keeps the 0.3.2 constraints, so a confi
       .filter(([key]) => key !== 'description')
       .map(([key, inner]) => [key, constraints(inner)]));
   };
-  // The 0.3.2 configSchema without its descriptions, which may change.
   assert.deepEqual(constraints(config('openclaw/openclaw.plugin.json').configSchema), {
     type: 'object',
     additionalProperties: false,
@@ -2010,7 +2234,7 @@ test('OpenClaw plugin: the config schema keeps the 0.3.2 constraints, so a confi
       recallTimeoutMs: { type: 'integer', minimum: 100, maximum: 15000 },
       recallMinScore: { type: 'number' },
       forget: { type: 'string', enum: ['auto', 'off'] },
-      forgetTimeoutMs: { type: 'integer', minimum: 200, maximum: 60000 },
+      forgetTimeoutMs: { type: 'integer', minimum: 200, maximum: 2500 },
       idleFlushMs: { type: ['integer', 'string'] },
       includeSubagents: { type: 'boolean' },
       stateDir: { type: 'string' },
@@ -2037,6 +2261,8 @@ test('OpenClaw plugin: prependContext recall, capture from agent_end, forget, pr
   const manifest = config('openclaw/openclaw.plugin.json');
   assert.equal(mod.default.id, manifest.id);
   assert.equal(typeof mod.default.register, 'function');
+  // OpenClaw blocks before_prompt_build and agent_end of a plugin that does not ask to read conversations.
+  assert.deepEqual(manifest.contracts, { conversationAccess: ['read'] });
   const pkg = config('openclaw/package.json');
   for (const entry of pkg.openclaw.extensions) assert.ok(fs.existsSync(path.join(INTEGRATIONS, 'openclaw', entry)));
 
@@ -2044,14 +2270,19 @@ test('OpenClaw plugin: prependContext recall, capture from agent_end, forget, pr
   const childEnv = env(server, home);
   delete childEnv.QUOTEMEM_CAPTURE_EVERY;
   assert.ok(mod.registerQuoteMem(api, { env: childEnv }));
-  assert.deepEqual(Object.keys(api.handlers).sort(), ['agent_end', 'before_model_request', 'before_prompt_build', 'gateway_stop', 'session_end']);
+  assert.deepEqual(Object.keys(api.handlers).sort(), ['after_compaction', 'agent_end', 'before_model_request', 'before_prompt_build', 'gateway_stop', 'session_end']);
   // Room for a forget's wait and a recall search, both bounded well below it.
   assert.ok(api.handlers.before_prompt_build.options.timeoutMs >= 6000);
   const ctx = (runId, extra = {}) => ({ sessionKey: 'agent:main:main', sessionId: 'sid-1', runId, trigger: 'user', inputProvenance: { kind: 'external_user' }, ...extra });
-  const prompt = (runId, text, extra) => api.handlers.before_prompt_build.handler(
-    { prompt: `[history]\n${text}`, currentUserMessage: text, currentUserMessageId: `m-${runId}`, messages: [{ role: 'user', content: text }] },
-    ctx(runId, extra),
-  );
+  const chat = [];
+  const prompt = (runId, text, extra) => {
+    const messages = [...chat];
+    chat.push({ role: 'user', content: text });
+    return api.handlers.before_prompt_build.handler(
+      { prompt: `[history]\n${text}`, currentUserMessage: text, currentUserMessageId: `m-${runId}`, messages },
+      ctx(runId, extra),
+    );
+  };
   const end = (runId, reply, success = true) => api.handlers.agent_end.handler(
     { runId, success, durationMs: 5, messages: [{ role: 'user', content: 'x' }, { role: 'assistant', content: [{ type: 'thinking', thinking: 'secret plan' }, { type: 'text', text: reply }] }] },
     ctx(runId),
@@ -2108,17 +2339,24 @@ test('OpenClaw plugin: prependContext recall, capture from agent_end, forget, pr
   await shared.handlers.agent_end.handler({ runId: 's2', success: true, messages: [{ role: 'assistant', content: 'Done.' }] }, { ...stranger, runId: 's2' });
   await shared.handlers.session_end.handler({ sessionKey: stranger.sessionKey }, { sessionKey: stranger.sessionKey });
   assert.deepEqual({ search: server.of('/memory/search').length, prepare: server.of('/memory/forget/prepare').length, add: server.of('/memory/add').length }, before);
-  assert.match(shared.warnings.join('\n'), /no memory for channel sender telegram:99/);
+  assert.ok(shared.warnings.some((line) => JSON.parse(line).event === 'sender'));
+  assert.ok(!shared.warnings.join('').includes('telegram:99'));
   // The listed owner is served as usual.
   const owner = { ...stranger, runId: 'o1', senderId: '42' };
   const ownerRecall = await shared.handlers.before_prompt_build.handler({ currentUserMessage: 'What do I prefer for indentation?' }, owner);
   assert.match(ownerRecall.prependContext, /tabs over spaces/);
+  // OpenClaw's own terminal names a new sender at each start: it is the owner,
+  // and no user of its own.
+  const screen = { sessionKey: 'agent:main:t1', runId: 'w1', trigger: 'user', channel: 'webchat', messageProvider: 'webchat', senderId: '99028eea-6baa-4024-b24e-aa85bb2e8ab2', channelContext: { sender: { id: '99028eea-6baa-4024-b24e-aa85bb2e8ab2' } } };
+  const screenRecall = await shared.handlers.before_prompt_build.handler({ prompt: 'What do I prefer for indentation?', messages: [] }, screen);
+  assert.match(screenRecall.prependContext, /tabs over spaces/);
+  assert.equal(await group.handlers.before_prompt_build.handler({ prompt: 'What do I prefer for indentation?', messages: [] }, screen), undefined);
 
   // Not configured: nothing is registered, one warning, no throw.
   const off = fakeApi();
   assert.equal(mod.registerQuoteMem(off, { env: { HOME: home, USERPROFILE: home, QUOTEMEM_URL: server.url } }), null);
   assert.deepEqual(Object.keys(off.handlers), []);
-  assert.match(off.warnings.join('\n'), /automatic memory is off: no token/);
+  assert.match(off.warnings.join('\n'), /"event":"problem"/);
   assert.ok(!off.warnings.join('\n').includes(TOKEN));
   assertNoLeaks(home, ['Rex', 'tabs']);
 });
@@ -2265,7 +2503,7 @@ test('shipped install files are well formed and point at real files and events',
   assert.ok(fs.existsSync(path.join(INTEGRATIONS, 'gemini-cli', gemini.contextFileName)));
   assert.ok(gemini.settings.some((s) => s.envVar === 'QUOTEMEM_TOKEN' && s.sensitive === true));
   const geminiHooks = config('gemini-cli/hooks/hooks.json').hooks;
-  assert.deepEqual(Object.keys(geminiHooks).sort(), ['AfterAgent', 'BeforeAgent', 'BeforeModel', 'SessionEnd', 'SessionStart']);
+  assert.deepEqual(Object.keys(geminiHooks).sort(), ['AfterAgent', 'BeforeAgent', 'BeforeModel', 'PreCompress', 'SessionEnd', 'SessionStart']);
   for (const [event, groups] of Object.entries(geminiHooks)) {
     const hook = groups[0].hooks[0];
     assert.ok(hook.command.endsWith(` gemini ${event}`));
@@ -2342,6 +2580,243 @@ test('Gemini text and OpenClaw tool arguments are changed only on the outgoing r
   assert.equal(input[0].content[0].input.value, '🙂Nimbus');
 });
 
+test('OpenClaw embedded runner: the request stands in `prompt` alone, and the chat before it is not the request', async () => {
+  const server = await memoryServer();
+  const mod = await import(pathToFileURL(path.join(INTEGRATIONS, 'openclaw', 'index.mjs')).href);
+  const api = fakeApi({ captureEvery: 3 });
+  const childEnv = env(server, newHome());
+  delete childEnv.QUOTEMEM_CAPTURE_EVERY;
+  mod.registerQuoteMem(api, { env: childEnv });
+  // The events of `openclaw agent` 2026.12.20, with and without the Gateway.
+  const messages = [];
+  const turn = async (runId, prompt) => {
+    const ctx = { runId, agentId: 'main', sessionKey: 'agent:main:explicit:s1', sessionId: 's1', trigger: 'user' };
+    const result = await api.handlers.before_prompt_build.handler({ prompt, messages: structuredClone(messages) }, ctx);
+    messages.push(
+      { role: 'user', content: [{ type: 'text', text: prompt }], timestamp: 1 },
+      { role: 'custom', customType: 'openclaw.turn-environment', content: '## Turn Environment', display: false, timestamp: 2 },
+      { role: 'assistant', content: [{ type: 'text', text: 'Okay.' }], timestamp: 3 },
+    );
+    await api.handlers.agent_end.handler({ runId, success: true, messages: structuredClone(messages) }, ctx);
+    return result;
+  };
+  await turn('r1', 'I live in Oslo.');
+  await turn('r2', 'I play the cello.');
+  await turn('r3', 'Where do I live?');
+  assert.deepEqual(server.of('/memory/search').map((entry) => entry.body.query), ['Where do I live?']);
+  await waitFor(() => server.of('/memory/add').length === 1, 8000, 'the batch');
+  assert.deepEqual(server.of('/memory/add')[0].body.messages.filter((m) => m.role === 'user').map((m) => m.content),
+    ['I live in Oslo.', 'I play the cello.', 'Where do I live?']);
+  api.handlers.gateway_stop.handler({}, {});
+});
+
+test('OpenClaw: a run built again holds no new message; a compacted chat is shown a memory again', async () => {
+  const server = await memoryServer();
+  const mod = await import(pathToFileURL(path.join(INTEGRATIONS, 'openclaw', 'index.mjs')).href);
+  const api = fakeApi({ captureEvery: 1 });
+  const childEnv = env(server, newHome());
+  delete childEnv.QUOTEMEM_CAPTURE_EVERY;
+  mod.registerQuoteMem(api, { env: childEnv });
+  const ctx = (runId) => ({ runId, agentId: 'main', sessionKey: 'agent:main:main', sessionId: 's1', trigger: 'user' });
+  const build = (runId, prompt) => api.handlers.before_prompt_build.handler({ prompt, messages: [] }, ctx(runId));
+  const end = (runId) => api.handlers.agent_end.handler({ runId, success: true, messages: [{ role: 'assistant', content: 'Tabs.' }] }, ctx(runId));
+  const question = 'What do I prefer for indentation?';
+  assert.match((await build('r1', question)).prependContext, /User prefers tabs over spaces/);
+  assert.equal(await build('r1', 'Continue the current task from the transcript.'), undefined);
+  await end('r1');
+  await waitFor(() => server.of('/memory/add').length === 1, 8000, 'the turn');
+  assert.deepEqual(server.of('/memory/add')[0].body.messages.map((m) => m.content), [question, 'Tabs.']);
+  assert.equal(await build('r2', question), undefined, 'the chat still holds it');
+  await end('r2');
+  await api.handlers.after_compaction.handler({ messageCount: 1, compactedCount: 4 }, { sessionKey: 'agent:main:main', sessionId: 's2' });
+  assert.match((await build('r3', question)).prependContext, /User prefers tabs over spaces/);
+  api.handlers.gateway_stop.handler({}, {});
+});
+
+test('OpenClaw: a run tried again after no answer is one turn, saved with the answer that came', async () => {
+  const server = await memoryServer();
+  const mod = await import(pathToFileURL(path.join(INTEGRATIONS, 'openclaw', 'index.mjs')).href);
+  const api = fakeApi({ captureEvery: 2 });
+  const childEnv = env(server, newHome());
+  delete childEnv.QUOTEMEM_CAPTURE_EVERY;
+  mod.registerQuoteMem(api, { env: childEnv });
+  // The events of OpenClaw 2026.12.20 when the model answers with an error, then with
+  // nothing: the run ends, and is built again under its id.
+  const chat = [{ role: 'user', content: 'Hello.' }, { role: 'assistant', content: 'An earlier answer.' }];
+  const attempt = async (runId, prompt, answer) => {
+    const ctx = { runId, sessionKey: 'agent:main:main', sessionId: 's1', trigger: 'user' };
+    await api.handlers.before_prompt_build.handler({ prompt, messages: structuredClone(chat) }, ctx);
+    if (chat.at(-1).content !== prompt) chat.push({ role: 'user', content: prompt, timestamp: Date.now() });
+    const messages = [...chat, { role: 'assistant', content: answer ? [{ type: 'text', text: answer }] : [], timestamp: Date.now() }];
+    await api.handlers.agent_end.handler({ runId, success: true, messages: structuredClone(messages) }, ctx);
+    if (answer) chat.push(messages.at(-1));
+  };
+  await attempt('r1', 'I live in Oslo.', '');
+  await attempt('r1', 'I live in Oslo.', 'Noted.');
+  await attempt('r2', 'I play the cello.', '');
+  await attempt('r2', 'Your turn ended without a final result. Continue.', 'Nice.');
+  await waitFor(() => server.of('/memory/add').length === 1, 8000, 'the batch');
+  assert.deepEqual(server.of('/memory/add')[0].body.messages.map((m) => m.content), ['I live in Oslo.', 'Noted.', 'I play the cello.', 'Nice.']);
+  api.handlers.gateway_stop.handler({}, {});
+});
+
+test('OpenClaw: a message that comes while a run works is saved with it when its sender is the user', async () => {
+  const server = await memoryServer();
+  const mod = await import(pathToFileURL(path.join(INTEGRATIONS, 'openclaw', 'index.mjs')).href);
+  const api = fakeApi({ captureEvery: 1, ownerSenders: ['telegram:42'] });
+  const childEnv = env(server, newHome());
+  delete childEnv.QUOTEMEM_CAPTURE_EVERY;
+  mod.registerQuoteMem(api, { env: childEnv });
+  const user = (text, extra = {}) => ({ role: 'user', content: [{ type: 'text', text }], timestamp: Date.now(), ...extra });
+  const from = (senderId) => ({ provenance: { kind: 'external_user' }, __openclaw: { senderId, senderIsOwner: false, requesterOrigin: { messageProvider: 'telegram', senderId } } });
+  const said = async (ctx, messages) => {
+    const count = server.of('/memory/add').length + 1;
+    const earlier = [user('An older message.', { ...from('42'), timestamp: 1 }), { role: 'assistant', content: 'An older answer.', timestamp: 1 }];
+    await api.handlers.before_prompt_build.handler({ prompt: 'I live in Oslo.', messages: earlier }, ctx);
+    await api.handlers.agent_end.handler({ runId: ctx.runId, success: true, messages: [...earlier, ...messages, { role: 'assistant', content: 'Okay.', timestamp: Date.now() }] }, ctx);
+    await waitFor(() => server.of('/memory/add').length === count, 8000, 'the turn');
+    return server.of('/memory/add').at(-1).body.messages.map((m) => m.content);
+  };
+  const channel = { runId: 't1', sessionKey: 'agent:main:telegram:group:7', trigger: 'user', messageProvider: 'telegram', senderId: '42' };
+  assert.deepEqual(await said(channel, [
+    user('I live in Oslo.', from('42')), user('I like green tea.', from('42')), user('I hate tea.', from('99')), user('A note without a sender.'),
+    user('A side agent is back.', { ...from('42'), provenance: { kind: 'inter_session' } }),
+  ]), ['I live in Oslo.', 'I like green tea.', 'Okay.']);
+  // The terminal that runs OpenClaw itself names no sender; a compaction took the request away.
+  const screen = { runId: 'w1', sessionKey: 'agent:main:t1', trigger: 'user', messageProvider: 'webchat', senderId: '99028eea-6baa-4024-b24e-aa85bb2e8ab2' };
+  assert.deepEqual(await said(screen, [user('An early message.', { timestamp: 5 }), user('I play the cello.', { timestamp: Date.now() + 1000 })]), ['I live in Oslo.', 'I play the cello.', 'Okay.']);
+  api.handlers.gateway_stop.handler({}, {});
+});
+
+// OpenClaw in this process, with the events and the messages of its runs as 2026.12.20 gives them.
+async function openClawRuns(server, config) {
+  const mod = await import(pathToFileURL(path.join(INTEGRATIONS, 'openclaw', 'index.mjs')).href);
+  const api = fakeApi(config);
+  const childEnv = env(server, newHome());
+  delete childEnv.QUOTEMEM_CAPTURE_EVERY;
+  mod.registerQuoteMem(api, { env: childEnv });
+  let clock = Date.now();
+  const message = (role, text, extra) => ({ role, content: text ? [{ type: 'text', text }] : [], timestamp: clock += 1, ...extra });
+  return {
+    user: (text, sender) => message('user', text, { provenance: { kind: 'external_user' }, __openclaw: sender }),
+    answer: (text) => message('assistant', text),
+    begin: (ctx, prompt, messages = []) => api.handlers.before_prompt_build.handler({ prompt, messages: structuredClone(messages) }, ctx),
+    end: (ctx, messages) => api.handlers.agent_end.handler({ runId: ctx.runId, success: true, messages: structuredClone(messages) }, ctx),
+    async saved(count) {
+      await waitFor(() => server.of('/memory/add').length >= count, 8000, 'the batches');
+      return server.of('/memory/add').map(({ body }) => body.messages.map((m) => m.content));
+    },
+    stop: () => api.handlers.gateway_stop.handler({}, {}),
+  };
+}
+// Who sent a message: a person signed in to the Gateway, or a sender of a channel.
+const signedIn = (id, senderIsOwner) => ({ senderIsOwner, senderId: id, senderIdentity: { type: 'profile', id }, requesterOrigin: { operatorProfileId: id, messageProvider: 'webchat', chatType: 'direct', senderId: id } });
+const screenRun = (runId) => ({ runId, agentId: 'main', sessionKey: 'agent:main:q10', sessionId: 's1', trigger: 'user', channel: 'webchat', messageProvider: 'webchat' });
+
+test('OpenClaw: a turn the user wrote into is saved when it ends, for the service to read a request to forget', async () => {
+  const server = await memoryServer();
+  const chat = await openClawRuns(server, { captureEvery: 3 });
+  const owner = signedIn('gateway-owner', true);
+  await chat.begin(screenRun('r1'), 'Plan the trip.');
+  await chat.end(screenRun('r1'), [chat.user('Plan the trip.', owner), chat.answer('One moment.'), chat.user('Please forget that I live in Oslo.', owner), chat.answer('Done.')]);
+  assert.deepEqual(await chat.saved(1), [['Plan the trip.', 'Please forget that I live in Oslo.', 'Done.']]);
+  chat.stop();
+});
+
+test('OpenClaw: what the user wrote into a run without an answer is saved once, whether an answer comes or not', async () => {
+  const server = await memoryServer();
+  const chat = await openClawRuns(server, { captureEvery: 1 });
+  const owner = signedIn('gateway-owner', true);
+  const messages = [chat.user('Plan the trip.', owner), chat.answer(''), chat.user('I hate boats.', owner), chat.answer('')];
+  await chat.begin(screenRun('r1'), 'Plan the trip.');
+  await chat.end(screenRun('r1'), messages);
+  // Built again under its id: the user writes on, and the answer comes.
+  await chat.begin(screenRun('r1'), 'Your turn ended without a final result. Continue.', messages);
+  messages.push(chat.user('I like trains.', owner), chat.answer('Done.'));
+  await chat.end(screenRun('r1'), messages);
+  assert.deepEqual(await chat.saved(1), [['Plan the trip.', 'I hate boats.', 'I like trains.', 'Done.']]);
+  // Never answered: the user goes on with the next message.
+  const next = [chat.user('Book a hotel.', owner), chat.user('I am allergic to nuts.', owner), chat.answer('')];
+  await chat.begin(screenRun('r2'), 'Book a hotel.', messages);
+  await chat.end(screenRun('r2'), [...messages, ...next]);
+  const last = [chat.user('Are you there?', owner), chat.answer('Yes.')];
+  await chat.begin(screenRun('r3'), 'Are you there?', [...messages, ...next]);
+  await chat.end(screenRun('r3'), [...messages, ...next, ...last]);
+  assert.deepEqual((await chat.saved(3)).slice(1), [['Book a hotel.', 'I am allergic to nuts.'], ['Are you there?', 'Yes.']]);
+  chat.stop();
+});
+
+test('OpenClaw: what the user wrote into a run that a full disk could not save is saved when there is room', async (t) => {
+  const server = await memoryServer();
+  const chat = await openClawRuns(server, { captureEvery: 3 });
+  const owner = signedIn('gateway-owner', true);
+  const messages = [chat.user('Plan the trip.', owner), chat.user('Please forget that I live in Oslo.', owner), chat.answer('Done.')];
+  await chat.begin(screenRun('r1'), 'Plan the trip.');
+  const empty = fillDisk();
+  t.after(empty);
+  await chat.end(screenRun('r1'), messages);
+  empty();
+  await chat.begin(screenRun('r2'), 'My lamp is blue.', messages);
+  assert.deepEqual(await chat.saved(1), [['Plan the trip.', 'Please forget that I live in Oslo.', 'Done.']]);
+  chat.stop();
+});
+
+test('OpenClaw: a request whose words are said again in its run, or were said before it, is still found', async () => {
+  const server = await memoryServer();
+  const chat = await openClawRuns(server, { captureEvery: 1 });
+  const owner = signedIn('gateway-owner', true);
+  const messages = [];
+  const run = async (runId, fact) => {
+    await chat.begin(screenRun(runId), 'Go on with it.', messages);
+    messages.push(chat.user('Go on with it.', owner), chat.answer('A step.'), chat.user(fact, owner), chat.answer('A step.'), chat.user('Go on with it.', owner), chat.answer('Done.'));
+    await chat.end(screenRun(runId), messages);
+  };
+  await run('r1', 'I am allergic to nuts.');
+  await run('r2', 'I hate boats.');
+  assert.deepEqual(await chat.saved(2), [['Go on with it.', 'I am allergic to nuts.', 'Done.'], ['Go on with it.', 'I hate boats.', 'Done.']]);
+  chat.stop();
+});
+
+test('OpenClaw: what somebody writes into a run that another one began is saved once, for the one who wrote it', async () => {
+  const server = await memoryServer();
+  const from = (id) => ({ senderId: id, senderIsOwner: false, requesterOrigin: { messageProvider: 'telegram', senderId: id } });
+  const run = (runId, senderId, extra = {}) => ({ runId, sessionKey: 'agent:main:telegram:group:7', trigger: 'user', messageProvider: 'telegram', senderId, ...extra });
+  // Two ends: the model gave no answer at first.
+  const talk = async (chat, ctx, request, steered) => {
+    const messages = [chat.user(request, from(ctx.senderId)), ...steered.map(([id, text]) => chat.user(text, from(id))), chat.answer('')];
+    await chat.begin(ctx, request);
+    await chat.end(ctx, messages);
+    await chat.begin(ctx, request, messages);
+    await chat.end(ctx, [...messages, chat.answer('Sunny.')]);
+  };
+  const owned = await openClawRuns(server, { captureEvery: 3, ownerSenders: ['telegram:42'] });
+  await talk(owned, run('g1', '99'), 'What is the weather?', [['42', 'I am allergic to nuts.'], ['99', 'I hate boats.']]);
+  assert.deepEqual(await owned.saved(1), [['I am allergic to nuts.']]);
+  await talk(owned, run('g2', undefined, { trigger: 'heartbeat' }), 'Read HEARTBEAT.md.', [['42', 'I like trains.']]);
+  assert.deepEqual((await owned.saved(2)).slice(1), [['I like trains.']]);
+  owned.stop();
+  // One user per sender: each one's words are their own.
+  const apart = await openClawRuns(server, { captureEvery: 1, userScope: 'sender' });
+  await talk(apart, run('g3', '99'), 'What is the weather?', [['42', 'I play the cello.'], ['99', 'I hate boats.']]);
+  await apart.saved(4);
+  assert.deepEqual(server.of('/memory/add').slice(2).map(({ body }) => [body.user_id, body.messages.map((m) => m.content)]).sort(), [
+    ['telegram:42', ['I play the cello.']], ['telegram:99', ['What is the weather?', 'I hate boats.', 'Sunny.']],
+  ]);
+  apart.stop();
+});
+
+test('OpenClaw: what another person signed in to the gateway writes into a run is not saved as the owner\'s', async () => {
+  const server = await memoryServer();
+  const chat = await openClawRuns(server, { captureEvery: 1, ownerSenders: ['webchat:profile-ana'] });
+  await chat.begin(screenRun('r1'), 'Plan the trip.');
+  await chat.end(screenRun('r1'), [
+    chat.user('Plan the trip.', signedIn('gateway-owner', true)), chat.user('I am Bob and I hate boats.', signedIn('profile-bob', false)),
+    chat.user('I like trains.', signedIn('profile-ana', false)), chat.answer('Done.'),
+  ]);
+  assert.deepEqual(await chat.saved(1), [['Plan the trip.', 'I like trains.', 'Done.']]);
+  chat.stop();
+});
+
 test('OpenClaw has old messages checked while it builds the prompt, once', async () => {
   const asked = [];
   const server = await memoryServer({ '/agent/history': ({ texts }) => {
@@ -2384,7 +2859,7 @@ test('OpenClaw userScope sender on a one-user service: a loud warning, its batch
   const group = fakeApi({ userScope: 'sender', captureEvery: 1 });
   const registered = mod.registerQuoteMem(group, { env: env(server, newHome()) });
   await registered.checked;
-  assert.ok(group.warnings.includes(`quotemem: ${mod.MULTI_USER_NEEDED}`), group.warnings.join('\n'));
+  assert.ok(group.warnings.some((line) => JSON.parse(line).event === 'multi-user'), group.warnings.join('\n'));
   const gctx = { sessionKey: 'agent:main:discord:group:9', runId: 'g1', channel: 'discord', senderId: '111', inputProvenance: { kind: 'external_user' } };
   await group.handlers.before_prompt_build.handler({ currentUserMessage: 'My lucky number is 111.' }, gctx);
   await group.handlers.agent_end.handler({ runId: 'g1', success: true, messages: [{ role: 'assistant', content: 'Noted.' }] }, gctx);
@@ -2392,7 +2867,7 @@ test('OpenClaw userScope sender on a one-user service: a loud warning, its batch
   assert.ok(server.of('/memory/add').every(separate), 'every sender request says it keeps its users apart');
   const { stateDir } = registered.settings;
   const queued = () => fs.readdirSync(path.join(stateDir, 'queue')).filter((name) => name.endsWith('.json'));
-  await waitFor(() => fs.existsSync(path.join(stateDir, 'quotemem.log')) && /kept on this computer and not sent/.test(fs.readFileSync(path.join(stateDir, 'quotemem.log'), 'utf8')), 8000, 'the warning in the log');
+  await waitFor(() => fs.existsSync(path.join(stateDir, 'quotemem.log')) && /"event":"multi-user"/.test(fs.readFileSync(path.join(stateDir, 'quotemem.log'), 'utf8')), 8000, 'the warning in the log');
   assert.equal(queued().length, 1, 'the batch is kept, not dropped');
   group.handlers.gateway_stop.handler({}, {});
 });

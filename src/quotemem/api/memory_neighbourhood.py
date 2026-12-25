@@ -31,13 +31,13 @@ from __future__ import annotations
 
 from typing import Annotated, Final, Literal
 
-from pydantic import ConfigDict, Field, ValidationError, field_validator
+from pydantic import ConfigDict, Field, field_validator
 
 from quotemem.api.memory_list import ListedLinkKind
-from quotemem.core.errors import QuoteMemError
 from quotemem.core.identity import scope_id
 from quotemem.core.query import ScopeV1
 from quotemem.core.recall_agent import Status
+from quotemem.core.request_json import parsed
 from quotemem.core.technical_types import ExternalId
 from quotemem.store.metadata import StrictModel
 
@@ -137,8 +137,4 @@ class MemoryNeighbourhoodV1(StrictModel):
 def parse_neighbourhood_request(body: bytes) -> MemoryNeighbourhoodRequestV1:
     """Parse one ``/memory/neighbourhood`` body; ``invalid_request`` for any body it does not
     accept."""
-    try:
-        return MemoryNeighbourhoodRequestV1.model_validate_json(body)
-    except ValidationError:
-        raise QuoteMemError("invalid_request", "Memory neighbourhood request is invalid"
-                            ) from None
+    return parsed(MemoryNeighbourhoodRequestV1, body, "Memory neighbourhood")

@@ -10,7 +10,7 @@
    strength meter and the dates in place. A rebuild keeps the scroll position and the keyboard
    focus, so the card stays usable while time plays. */
 
-import { t, tn, formatDate, formatDateTime, number } from "./i18n.js";
+import { t, tn, formatDate, formatDateTime, memoryDate, number } from "./i18n.js";
 import { strength, statusAt, typeColor, entityHues, ownAt } from "./common.js";
 import { openAssistant } from "./assist.js";
 import { ISLES, REAL } from "./skin.js";
@@ -215,7 +215,7 @@ function setMeter(bar, value) {
 }
 
 function memoryEvents(m) {
-  const events = [{ at: m.created_at_ms, text: "card.hist.made" }];
+  const events = [{ at: m.told_at_ms, text: "card.hist.made" }];
   m.quotes.slice(1).forEach((q) => { if (q.said_at_ms !== null) { events.push({ at: q.said_at_ms, text: "card.hist.said" }); } });
   m.status_history.slice(1).forEach((h2) => events.push({ at: h2.from_ms, text: "card.hist." + h2.status }));
   return events.sort((a, b) => a.at - b.at);
@@ -244,7 +244,7 @@ function isleBucketList(panel, state, b, at) {
     row.dataset.state = status === "past" ? "past" : status === "possibly_outdated" ? "outdated"
       : ownAt(mm, at) ? "own" : "current"; // the planks' own-words rule (common.js), as of the time shown
     if (mm.id === state.selection.id) { row.setAttribute("aria-current", "true"); }
-    row.appendChild(el("span", "isl-bucket-date", formatDate(mm.created_at_ms)));
+    row.appendChild(el("span", "isl-bucket-date", memoryDate(mm)));
     row.appendChild(el("span", null, mm.statement));
     row.addEventListener("click", () => go(state, { kind: "memory", id: mm.id }));
     li.appendChild(row);
@@ -310,7 +310,8 @@ function memoryCard(panel, state, m, onClose) {
   said.forEach((q) => words.appendChild(quoteBlock(q, false)));
   if (m.source_removed && !m.quotes.length) { words.appendChild(el("p", "card-note", t("card.source_removed"))); }
   // "Said N times" counts the user's own messages only (not the assistant's, not another speaker's).
-  if (st && m.quotes.some(ownWords)) { words.appendChild(el("p", "card-note", tn("card.said", Math.max(1, said.filter(ownWords).length)))); }
+  const count = said.filter(ownWords).length;
+  if (st && count) { words.appendChild(el("p", "card-note", tn("card.said", count))); }
   if (after.length) {
     const box = later(words, after.length, "later-words");
     after.forEach((q) => box.appendChild(quoteBlock(q, true)));
@@ -344,7 +345,7 @@ function memoryCard(panel, state, m, onClose) {
   }, "btn ghost", "table"));
   // Ask the assistant about this memory, here: its panel opens beside the view (assist.js).
   actions.appendChild(linkButton(t("card.ask"), () => {
-    openAssistant({ memoryId: m.id, label: m.statement, saidMs: m.created_at_ms, title: t("card.ask") });
+    openAssistant({ memoryId: m.id, label: m.statement, saidMs: m.told_at_ms, title: t("card.ask") });
   }, "btn card-ask", "ask"));
   panel.appendChild(actions);
 
@@ -354,10 +355,13 @@ function memoryCard(panel, state, m, onClose) {
   const future = events.filter((ev) => ev.at > at);
   const dates = el("dl", "card-dates");
   const row = (k, v) => { dates.appendChild(el("dt", null, k)); const dd = el("dd", null, v); dates.appendChild(dd); return dd; };
-  row(t("card.made"), formatDateTime(m.created_at_ms));
-  if (st) {
+  if (m.event_granularity) {
+    row(t("card.when"), m.event_granularity === "hour" ? formatDateTime(m.event_at_ms) : formatDate(m.event_at_ms, m.event_granularity));
+  }
+  if (m.told_at_ms <= at) { row(t("card.made"), formatDateTime(m.told_at_ms)); }
+  if (st && m.told_at_ms <= at) {
     refs.confirmed = row(t("card.confirmed"), formatDate(st.lastConfirmedMs));
-    row(t("card.updated"), formatDate(past.length ? past[past.length - 1].at : m.created_at_ms));
+    row(t("card.updated"), formatDate(past[past.length - 1].at));
   }
   panel.appendChild(dates);
 
@@ -548,9 +552,9 @@ function entityCard(panel, state, e, onClose) {
 
   const dates = el("dl", "card-dates");
   dates.appendChild(el("dt", null, t("card.first")));
-  dates.appendChild(el("dd", null, formatDate(f.mine[0].created_at_ms)));
+  dates.appendChild(el("dd", null, memoryDate(f.mine[0])));
   dates.appendChild(el("dt", null, t("card.last")));
-  dates.appendChild(el("dd", null, formatDate(f.mine[f.mine.length - 1].created_at_ms)));
+  dates.appendChild(el("dd", null, memoryDate(f.mine[f.mine.length - 1])));
   panel.appendChild(dates);
   photoStrip(panel, state);
 

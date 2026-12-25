@@ -34,6 +34,11 @@ def correction_id(
     return identity + "." + bind(_BINDING_PURPOSE, [identity])
 
 
+def is_correction(request_id: str) -> bool:
+    """Whether an Add stores the new value of a correction its user confirmed."""
+    return request_id.startswith(_BINDING_PURPOSE)
+
+
 def _value(text: str) -> str | None:
     ranges = code_ranges(text)
     if len(ranges) != 1:

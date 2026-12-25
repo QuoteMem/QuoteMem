@@ -360,7 +360,7 @@ def settle(units: Sequence[UnitFacts], view: AddReadView, *, owner_run_id: str,
         if tombstone is not None and relearn and told_after(
                 (group_told(((view.evidence(span.evidence_id), span.byte_start, span.byte_end)
                              for span in group), asserts) for group in fact.groups),
-                tombstone.created_at):
+                tombstone.created_at, tombstone.ran):
             # The user's own words after the forget: review is issued the tombstone and the
             # judge decides whether they tell it again (the commit fence's tombstone guard).
             tombstone = None
@@ -1035,7 +1035,9 @@ class _NamePlan:
                 tie = value_kind(name.name) or ""
                 if not tie:
                     return self._refused(key, fact, hits)
-            reworded = reword(statement, name, tie, read_as_tie=read_as_tie)
+            reworded = reword(statement, name, tie, read_as_tie=read_as_tie, who=[
+                bare(choice.descriptor, name.name) for choice in fact.anchors
+                if isinstance(choice, NewEntityChoiceV1) and _carries(choice, name)])
             if reworded is None:
                 return self._refused(key, fact, hits)
             statement = reworded
@@ -1099,11 +1101,11 @@ class _NamePlan:
                              span.byte_end) for span in group), asserts)
                 for group in fact.groups]
         if name_request(tombstone.statement):
-            return any(group is not None and after(group, tombstone.created_at)
+            return any(group is not None and after(group, tombstone.created_at, tombstone.ran)
                        and gives_name(group.text, self.name.name) for group in told)
         return relearned(told, Forgotten(
             tombstone.statement, tombstone.created_at, tombstone.embedding,
-            tombstone.embedding_space), fact.statement) and any(
+            tombstone.embedding_space, tombstone.ran), fact.statement) and any(
             group is not None and gives_name(group.text, self.name.name) for group in told)
 
     def _refused(self, key: PositionKey, fact: AdmittedFact, hits: Sequence[QuoteSpanV1],

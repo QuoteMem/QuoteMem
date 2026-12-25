@@ -22,12 +22,18 @@
 // prints the host's "carry on" answer and the turn goes on without memory.
 // Warnings go to <state dir>/quotemem.log, never to stdout, and never carry
 // the token or message text.
+import { refreshPrivacy } from './core/http.mjs';
 import { requestHistory } from './core/history.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { HookMemory, RecallBreaker, SERVICE_RELEASE, cursorCliVersion, cursorPromptContext, fileSink, fitContext, flag, forgetWaitWithin, homeDir, lastAssistantReply, makeLog, processStartedAt, readJson, resolveSettings, searchRecall, settleLaunches, sha16, turnReply, withLock, writeFileAtomic } from './core/index.mjs';
+import {
+  HookMemory, SERVICE_RELEASE, cursorCliVersion, cursorPromptContext, endBy,
+  fileSink, fitContext, flag, forgetWaitWithin, homeDir, lastAssistantReply, makeLog, namesSecret,
+  processStartedAt, readJson, redactFor, resolveSettings, searchRecall, settleLaunches, sha16,
+  turnReply, unkeptEarlierNote, withLock, wordsLock, writeContext, writeFileAtomic, writeWords,
+} from './core/index.mjs';
 import { hostEnv, markNative } from './env.mjs';
 import { HOSTS, fallback, hostOf, normalize, render } from './hosts.mjs';
 
@@ -110,20 +116,6 @@ function expandHome(file, env) {
   return path.resolve(home, String(file).replace(/^~(?=$|[\\/])/, home));
 }
 
-// A problem that keeps memory off is logged once, not on every turn.
-function logProblem(settings, log, problem) {
-  try {
-    const file = path.join(settings.stateDir, 'problem.txt');
-    let last = '';
-    try { last = fs.readFileSync(file, 'utf8'); } catch { /* none yet */ }
-    if (last === problem) return;
-    writeFileAtomic(file, problem);
-    log.warn(`automatic memory is off: ${problem}`);
-  } catch {
-    // logging must never fail a turn
-  }
-}
-
 // --------------------------------------------- Cursor: the turn's last reply
 // Cursor reports each assistant message (afterAgentResponse) apart from the
 // end of the turn (stop), so the last one is kept until the turn ends. The
@@ -141,6 +133,8 @@ function logProblem(settings, log, problem) {
 //   it; with no reply anywhere, with the user's words. The turn is saved
 //   once, whichever comes first.
 // - A message that comes after its turn was saved is not kept.
+// The state folder's `replies` and `digests` hold the person's words: each file
+// is written under its lock by writeWords (core/secrets.mjs).
 
 // One chat's files are `<chat>.<turn>.json` (the kept message of that turn)
 // and `<chat>.<turn>.done.json` (its stop ran; `held`: waiting for its
@@ -153,7 +147,8 @@ const known = (turn) => turn !== null && turn !== undefined;
 const sameTurn = (a, b) => known(a) && known(b) && String(a) === String(b);
 
 function withReplies(settings, session, fn) {
-  return withLock(path.join(settings.stateDir, 'replies', `${chatKey(session)}.lock`), fn, { timeoutMs: 2000, staleMs: 10_000 });
+  const lock = wordsLock(replyFile(settings, session, null));
+  return withLock(lock, fn, { timeoutMs: 2000, staleMs: 10_000 });
 }
 
 // The turn whose stop ran: `held` while it waits for its reply.
@@ -162,12 +157,14 @@ function markDone(settings, session, turn, held) {
 }
 
 /**
- * Keep an assistant message until its turn's stop. For a turn held open by
- * its stop, return true: the message completes that turn now. For a turn
- * already saved, drop it.
+ * Keep an assistant message until its turn's stop, as the chat's own file
+ * keeps a message (HookMemory.stored), and whether it named a secret. For a
+ * turn held open by its stop, return true: the message completes that turn
+ * now. For a turn already saved, drop it.
  */
-async function bufferReply(settings, action) {
+async function bufferReply(settings, action, memory) {
   if (!action.text) return false;
+  await refreshPrivacy(settings);
   return withReplies(settings, action.session, () => {
     const done = known(action.turn) ? readJson(doneFile(settings, action.session, action.turn)) : null;
     if (done) {
@@ -175,7 +172,10 @@ async function bufferReply(settings, action) {
       markDone(settings, action.session, action.turn, false);
       return true;
     }
-    writeFileAtomic(replyFile(settings, action.session, action.turn), JSON.stringify({ turn: action.turn ?? null, text: action.text, time: action.time ?? Date.now(), at: Date.now() }));
+    writeWords(settings, replyFile(settings, action.session, action.turn), {
+      user: memory.user, turn: action.turn ?? null, text: memory.stored(action.text),
+      secret: namesSecret(action.text), time: action.time ?? Date.now(), at: Date.now(),
+    });
     return false;
   });
 }
@@ -293,10 +293,10 @@ async function cursorStop(settings, action, memory) {
       await memory.hold({ session, turn, transcript: action.transcript ?? null });
       return false;
     }
-    await memory.reply({ session, turn, text: late.text, time: late.time, completed: true, transcript: action.transcript ?? null });
+    await memory.reply({ session, turn, text: late.text, secret: late.secret, time: late.time, completed: true, transcript: action.transcript ?? null });
     return true;
   }
-  await memory.reply({ session, turn, text: kept?.text ?? null, time: Number.isFinite(kept?.time) ? kept.time : action.time, completed: action.completed, transcript: action.transcript ?? null });
+  await memory.reply({ session, turn, text: kept?.text ?? null, secret: kept?.secret, time: Number.isFinite(kept?.time) ? kept.time : action.time, completed: action.completed, transcript: action.transcript ?? null });
   await closeReplies(settings, session, turn);
   return true;
 }
@@ -310,7 +310,7 @@ async function completeHeld(settings, action, memory) {
     const open = memory.openTurn(action.session, turn);
     if (sameTurn(open?.turn, turn)) {
       const kept = await takeReply(settings, action.session, turn, { open }) ?? transcriptReply(action.transcript, open);
-      if (kept) await memory.reply({ session: action.session, turn, text: kept.text, time: kept.time, completed: true, exact: true });
+      if (kept) await memory.reply({ session: action.session, turn, text: kept.text, secret: kept.secret, time: kept.time, completed: true, exact: true });
     }
     await closeReplies(settings, action.session, turn);
   }
@@ -320,6 +320,8 @@ async function completeHeld(settings, action, memory) {
 // goose's hooks cannot add context, but its built-in `tom` extension adds the
 // file named by GOOSE_MOIM_MESSAGE_FILE to every model call. The hook writes
 // the recall block or forget note there and clears it when the turn ends.
+// A disk that takes no message takes no note either: the next prompt tells
+// then that a message was lost (LOST_MARK).
 // It only ever writes its own file (QUOTEMEM_GOOSE_MOIM_FILE, default
 // <state dir>/moim.md), never a file the user pointed goose at for
 // something else.
@@ -328,17 +330,40 @@ function moimFile(settings, env) {
   return env.QUOTEMEM_GOOSE_MOIM_FILE ? expandHome(env.QUOTEMEM_GOOSE_MOIM_FILE, env) : path.join(settings.stateDir, 'moim.md');
 }
 
+// An empty file of the state folder: a full disk still takes one.
+const LOST_MARK = 'moim-lost';
+
+// Returns whether the file has the note (null: is empty).
 function writeMoim(settings, env, log, context) {
-  const file = moimFile(settings, env);
+  const file = settings.contextFile;
+  const empty = () => { if (fs.existsSync(file)) fs.truncateSync(file); };
+  let written = true;
   try {
-    if (context) writeFileAtomic(file, `${context}\n`);
-    else if (fs.existsSync(file) && fs.statSync(file).size > 0) writeFileAtomic(file, '');
+    if (context) writeContext(settings, `${context}\n`);
+    else empty();
   } catch {
-    log.warnOnce('moim', 'could not write the goose context file');
+    log.warnOnce('moim');
+    written = false;
+    // The note of an earlier message does not stand for this one.
+    try { empty(); } catch { /* nothing can be changed there */ }
   }
   const configured = env.GOOSE_MOIM_MESSAGE_FILE;
   if (context && (!configured || expandHome(configured, env) !== file)) {
-    log.warnOnce('moim-unset', 'goose does not read the QuoteMem context file; set GOOSE_MOIM_MESSAGE_FILE to it (see the README)');
+    log.warnOnce('moim-unset');
+  }
+  return written;
+}
+
+// The note of a prompt (HookMemory.prompt), after that of a lost message before it.
+function tellMoim(settings, env, log, { context, kind }) {
+  const mark = path.join(settings.stateDir, LOST_MARK);
+  const owed = fs.existsSync(mark) ? unkeptEarlierNote() : null;
+  const written = writeMoim(settings, env, log, [owed, context].filter(Boolean).join('\n') || null);
+  try {
+    if (written) fs.rmSync(mark, { force: true });
+    else if (kind === 'unkept') fs.closeSync(fs.openSync(mark, 'w', 0o600));
+  } catch {
+    log.warnOnce('moim');
   }
 }
 
@@ -367,7 +392,7 @@ function cursorTranscript(env, chat) {
 // conversation, but does not wait for that hook: a first prompt sent before
 // it finishes may go without the digest. So, where the prompt hook adds
 // context (cursorPromptContext), sessionStart also keeps the digest in
-// <state>/digests/<id>.txt, and the first prompt notes whether it was there:
+// <state>/digests/<id>.json, and the first prompt notes whether it was there:
 //   - there: sessionStart finished first and gave it; nothing more is added;
 //   - not yet: the first later prompt that finds it adds it once, unless
 //     that turn already recalled (it then waits for the next turn).
@@ -376,18 +401,27 @@ function cursorTranscript(env, chat) {
 
 function digestFiles(settings, session) {
   const base = path.join(settings.stateDir, 'digests', sha16(session));
-  return { mark: base, text: `${base}.txt` };
+  return { mark: base, text: `${base}.json` };
 }
 
-function saveDigest(settings, session, text) {
+async function saveDigest(settings, session, user, text) {
+  const file = digestFiles(settings, session).text;
   try {
-    writeFileAtomic(digestFiles(settings, session).text, text);
+    const write = () => writeWords(settings, file, { user, text });
+    await withLock(wordsLock(file), write, { timeoutMs: 1000, staleMs: 10_000 });
   } catch {
     // without the file, a late digest is not added to a prompt
   }
 }
 
-// The digest a prompt should add, or null. The conversation's first prompt
+// The kept digest of this user's chat, as what the service last said has it, or null.
+function keptDigest(settings, session, user) {
+  const kept = readJson(digestFiles(settings, session).text);
+  if (kept?.user !== user || typeof kept.text !== 'string') return null;
+  return redactFor(settings, kept.text).text || null;
+}
+
+// Whether a prompt should add the digest. The conversation's first prompt
 // only records whether sessionStart had finished (`given`) or not (`late`).
 function lateDigest(settings, session) {
   const { mark, text } = digestFiles(settings, session);
@@ -397,12 +431,11 @@ function lateDigest(settings, session) {
     if (state === null) {
       fs.mkdirSync(path.dirname(mark), { recursive: true, mode: 0o700 });
       fs.writeFileSync(mark, fs.existsSync(text) ? 'given' : 'late', { flag: 'wx', mode: 0o600 });
-      return null;
+      return false;
     }
-    if (state !== 'late') return null;
-    return fs.readFileSync(text, 'utf8') || null;
+    return state === 'late' && fs.existsSync(text);
   } catch {
-    return null;
+    return false;
   }
 }
 
@@ -446,7 +479,7 @@ function cursorContext(result, digest) {
 
 async function sessionDigest(settings, log, memory) {
   const breakerFile = path.join(settings.stateDir, 'recall-breaker.json');
-  const breaker = RecallBreaker.from(readJson(breakerFile));
+  const breaker = memory.breaker();
   const before = JSON.stringify(breaker);
   const report = {};
   const block = await searchRecall(settings, DIGEST_QUERY, { breaker, log, report });
@@ -479,18 +512,23 @@ export async function runHook({ host, event = '', input, env }) {
     return JSON.stringify({ suppressOutput: true, hookSpecificOutput: { hookEventName: 'BeforeModel', llm_request: { messages } } });
   }
   const log = makeLog(settings, fileSink(path.join(settings.stateDir, 'quotemem.log')));
-  for (const note of notes) log.warnOnce(note, note);
+  if (notes.length || settings.warnings.length) log.warnOnce('settings');
   markNative(full, label);
+  if (host === 'goose') settings.contextFile = moimFile(settings, full);
   if (settings.problem) {
-    logProblem(settings, log, settings.problem);
+    log.warnOnce('problem', { code: settings.problemCode });
     if (host === 'goose' && action.action === 'prompt') writeMoim(settings, full, log, null);
     return render(host, action, null);
   }
   if (action.action === 'ignore') {
-    log.debug(`${label}: ignored (${action.reason})`);
+    log.debug('ignored');
     return render(host, action, null);
   }
-  if (action.subagent && !settings.includeSubagents) return render(host, action, null);
+  if (action.subagent && !settings.includeSubagents) {
+    // goose keeps the note of the turn that asked in that chat; a side agent reads the same file.
+    if (host === 'goose') writeMoim(settings, full, log, null);
+    return render(host, action, null);
+  }
 
   // Cursor's prompt hook adds context only on versions that read it there.
   // On the others it never searches (the session digest and the MCP tools
@@ -515,29 +553,32 @@ export async function runHook({ host, event = '', input, env }) {
     case 'prompt': {
       if (host === 'cursor') {
         // Read before the turn runs: whether sessionStart had finished.
-        const digest = promptContext && digestOn ? lateDigest(settings, action.session) : null;
+        const late = promptContext && digestOn && lateDigest(settings, action.session);
         try { await completeHeld(settings, action, memory); } catch { /* the prompt saves that turn as it is */ }
         const result = await memory.prompt({ session: action.session, turn: action.turn, text: action.text, time: action.time, notice: promptContext });
         if (!promptContext) return render(host, action, null);
-        if (result.kind) log.debug(`${label}: ${result.kind}`);
-        // A turn held back by a running forget gets no digest either.
-        const context = cursorContext(result, result.held ? null : digest);
+        if (result.kind) log.debug('prompt');
+        // A turn held back by a running forget gets no digest either. The digest is
+        // read now: the prompt may have heard that the service keeps no privacy data.
+        const digest = late && !result.held
+          ? keptDigest(settings, action.session, memory.user) : null;
+        const context = cursorContext(result, digest);
         if (context.digest) digestAdded(settings, action.session);
         return render(host, action, context.text);
       }
       const result = await memory.prompt({ session: action.session, turn: action.turn, text: action.text, time: action.time });
-      if (host === 'goose') writeMoim(settings, full, log, result.context);
-      if (result.kind) log.debug(`${label}: ${result.kind}`);
+      if (host === 'goose') tellMoim(settings, full, log, result);
+      if (result.kind) log.debug('prompt');
       return render(host, action, result.context);
     }
     case 'buffer':
       try {
         // A reply whose turn its stop held open completes that turn now.
-        if (await bufferReply(settings, action)) {
+        if (await bufferReply(settings, action, memory)) {
           await memory.reply({ session: action.session, turn: action.turn, text: action.text, time: action.time, completed: true, exact: true });
         }
       } catch {
-        log.warnOnce('reply-buffer', 'could not keep the assistant reply');
+        log.warnOnce('reply-buffer');
       }
       return render(host, action, null);
     case 'reply': {
@@ -547,7 +588,7 @@ export async function runHook({ host, event = '', input, env }) {
         try {
           if (!await cursorStop(settings, action, memory)) memory.flush();
         } catch {
-          log.warnOnce('reply-take', 'could not read the kept assistant reply');
+          log.warnOnce('reply-take');
           await memory.reply({ session: action.session, turn, text: null, time, completed: action.completed });
         }
         return render(host, action, null);
@@ -568,13 +609,22 @@ export async function runHook({ host, event = '', input, env }) {
       await memory.reply({ session: action.session, turn, text, time, completed: action.completed });
       return render(host, action, null, await nativeNote());
     }
+    case 'compact':
+      await memory.compacted({ session: action.session });
+      return render(host, action, null);
     case 'end':
       if (host === 'goose') writeMoim(settings, full, log, null);
       if (host === 'cursor') {
         // The turns no prompt hook saw (all of them in Cursor's CLI print mode), from
         // the chat's transcript; before end(), so an open turn that got no
         // stop hook takes its reply from there.
-        if (action.transcript) log.debug(`${label}: ${await memory.catchUp({ session: action.session, file: action.transcript, completed: action.completed === true })} turn(s) queued from the transcript`);
+        if (action.transcript) {
+          log.debug('queued', {
+            count: await memory.catchUp({
+              session: action.session, file: action.transcript, completed: action.completed === true
+            }),
+          });
+        }
         dropReplies(settings, action.session);
         dropDigests(settings, action.session);
       }
@@ -608,7 +658,7 @@ export async function runHook({ host, event = '', input, env }) {
         }
       }
       // Kept for a first prompt that went before this hook finished.
-      if (digest && promptContext) saveDigest(settings, action.session, digest);
+      if (digest && promptContext) await saveDigest(settings, action.session, memory.user, digest);
       const note = host === 'cursor' ? await memory.captureNotice(action.session) : null;
       return render(host, action, [note, digest].filter(Boolean).join('\n\n') || null, await nativeNote());
     }
@@ -752,17 +802,20 @@ async function main() {
   };
   let input = null;
   const carryOn = () => answer(fallback(host, event, input));
-  let watchdog = setTimeout(carryOn, Math.max(0, started + budgetMs(process.env, host) - Date.now()));
+  let watchdog = null;
   try {
+    // Given up by itself after STDIN_WAIT_MS.
     input = parse(await readStdin());
     // The timeout the hooks file gives this hook, when it names one: the
     // answer comes before it too.
     const configured = configuredTimeoutMs(host, event, process.env, input);
-    if (configured !== null) {
-      limitMs = configured;
-      clearTimeout(watchdog);
-      watchdog = setTimeout(carryOn, Math.max(0, started + Math.min(budgetMs(process.env, host), configured - AFTER_MARGIN_MS) - Date.now()));
-    }
+    if (configured !== null) limitMs = configured;
+    const end = limitMs - AFTER_MARGIN_MS;
+    // Before the settings are read: the lookup of the service's address may wait (Windows).
+    endBy(started + end);
+    const budget = budgetMs(process.env, host);
+    const most = configured === null ? budget : Math.min(budget, end);
+    watchdog = setTimeout(carryOn, Math.max(0, started + most - Date.now()));
     answer(await runHook({ host, event, input, env: process.env }));
   } catch {
     answer(fallback(host, event, input));

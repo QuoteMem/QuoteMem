@@ -1,4 +1,4 @@
-/* QuoteMem memory universe: Parallel City's place models (imported by real.js only).
+/* Parallel City's place models (imported by real.js only).
 
    A place model is a textured 3D model of something real (a facade, a statue, a fountain) that
    the user's own computer reconstructed from 20 to 200 of the user's photos (the service's
@@ -37,8 +37,7 @@
    it was built from, how it was built and when; "Adjust placement" sends the window event
    "quotemem:place-model-adjust" with {model_id, place} (the place menu opens its own editor).
 
-   Pure helpers (exported for the tests): geoMetres, placeFrame, placementOf, chooseShown, gpuBytes,
-   disposeObject. createPlaceModels(ctx) → models: frame(), click(x, y), close(), refresh(),
+   createPlaceModels(ctx) → models: frame(), click(x, y), close(), refresh(),
    dropAll(), probe(), stats(), dispose(). */
 
 import * as THREE from "./three.js";

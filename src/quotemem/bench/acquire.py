@@ -4,14 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import os
-import re
 import shutil
 import stat
 from pathlib import Path
 from urllib.parse import urlsplit
 
-import httpx
-
+from quotemem.agent import downloads
+from quotemem.agent.downloads import Download, DownloadError, Problem, Source
 from quotemem.bench.bundle import DatasetBundleSource, DatasetPart, bundle_part_path
 from quotemem.bench.datasets import BenchmarkSource, DatasetSource
 from quotemem.core.errors import QuoteMemError
@@ -42,8 +41,10 @@ def _verified(path: Path, source: DatasetSource | DatasetPart) -> bool:
         return hashlib.file_digest(stream, "sha256").hexdigest() == source.sha256
 
 
-def download_dataset(source: BenchmarkSource, path: Path, client: httpx.Client) -> None:
+def download_dataset(source: BenchmarkSource, path: Path) -> None:
     """Acquire one exact public file, preserving partial bytes and rejecting changed artifacts.
+
+    The transfer is the shared one (``agent/downloads.py``): it resumes, retries and checks.
 
     Args:
         source (DatasetSource): Explicit HTTPS publisher URL with its immutable revision,
@@ -51,30 +52,26 @@ def download_dataset(source: BenchmarkSource, path: Path, client: httpx.Client) 
         path (Path): Task-owned regular output file. Partial state uses the adjacent
             `.part` file; an existing verified regular final file is reused without
             network access. Symlinks and special files are rejected.
-        client (httpx.Client): Caller-owned downloader with bounded connection/read timeouts.
-            No provider or registry authentication is required by these public sources.
 
     Returns:
         None: Verified bytes are atomically published without replacing a destination.
 
     Raises:
         QuoteMemError: If the destination is occupied by different bytes, another downloader
-            owns it, disk space is insufficient, range semantics fail, or transfer/checksum
-            verification fails. A destination created during transfer and the verified
-            partial are both preserved on conflict, including when their bytes match.
-            Partial bytes remain available for a later explicit resume.
+            owns it, disk space is insufficient, or transfer or checksum verification fails.
+            A destination created during transfer and the verified partial are both preserved
+            on conflict, including when their bytes match. Partial bytes remain available for
+            a later explicit resume, unless they are not the publisher's.
     """
     if isinstance(source, DatasetBundleSource):
         source = DatasetBundleSource.model_validate(source.model_dump())
         for part in source.parts:
-            _download_file(part, bundle_part_path(path, part), client, revision=source.revision)
+            _download_file(part, bundle_part_path(path, part), revision=source.revision)
     else:
-        _download_file(source, path, client, revision=source.revision)
+        _download_file(source, path, revision=source.revision)
 
 
-def _download_file(
-    source: DatasetSource | DatasetPart, path: Path, client: httpx.Client, *, revision: str
-) -> None:
+def _download_file(source: DatasetSource | DatasetPart, path: Path, *, revision: str) -> None:
     parts = urlsplit(source.url)
     if (
         parts.scheme != "https"
@@ -86,7 +83,9 @@ def _download_file(
         raise QuoteMemError("dataset_source_invalid",
                             "Dataset acquisition requires a pinned HTTPS URL")
     path.parent.mkdir(parents=True, exist_ok=True)
-    partial = path.with_name(path.name + ".part")
+    partial = downloads.partial(path)
+    item = Download(path.name, source.size_bytes, source.sha256,
+                    (Source(parts.hostname, source.url, None),))
     lock_path = path.with_name(path.name + ".download.lock")
     try:
         descriptor = open_regular_file(lock_path, os.O_RDWR | os.O_CREAT)
@@ -106,60 +105,16 @@ def _download_file(
                 raise QuoteMemError(
                     "dataset_hash_mismatch", "Existing dataset differs from its manifest"
                 )
-            offset = _regular_size(partial) or 0
-            if offset > source.size_bytes:
-                raise QuoteMemError("dataset_hash_mismatch",
-                                    "Partial dataset exceeds its expected size")
-            if shutil.disk_usage(path.parent).free < source.size_bytes - offset + 64 * 1024 * 1024:
+            _regular_size(partial)
+            if shutil.disk_usage(path.parent).free < (
+                    downloads.missing(path, item) + 64 * 1024 * 1024):
                 raise QuoteMemError(
                     "dataset_disk_insufficient", "Dataset download lacks a safety reserve"
                 )
-            if offset != source.size_bytes:
-                headers = {"Accept-Encoding": "identity"}
-                if offset:
-                    headers["Range"] = f"bytes={offset}-"
-                with client.stream("GET", source.url, headers=headers) as response:
-                    expected_status = 206 if offset else 200
-                    if response.status_code != expected_status:
-                        raise QuoteMemError(
-                            "dataset_download_failed", "Dataset response status is invalid"
-                        )
-                    if offset:
-                        match = re.fullmatch(
-                            r"bytes (\d+)-(\d+)/(\d+)", response.headers.get("content-range", "")
-                        )
-                        if match is None or tuple(map(int, match.groups())) != (
-                            offset,
-                            source.size_bytes - 1,
-                            source.size_bytes,
-                        ):
-                            raise QuoteMemError(
-                                "dataset_download_failed", "Dataset resume range is invalid"
-                            )
-                    if response.headers.get("content-encoding", "identity") != "identity":
-                        raise QuoteMemError("dataset_download_failed",
-                                            "Dataset byte encoding changed")
-                    descriptor = open_regular_file(
-                        partial,
-                        os.O_WRONLY | os.O_APPEND | os.O_CREAT,
-                    )
-                    with os.fdopen(descriptor, "ab") as output:
-                        if not stat.S_ISREG(os.fstat(output.fileno()).st_mode):
-                            raise QuoteMemError(
-                                "dataset_hash_mismatch", "Partial dataset must be a regular file"
-                            )
-                        for chunk in response.iter_raw():
-                            if output.tell() + len(chunk) > source.size_bytes:
-                                raise QuoteMemError(
-                                    "dataset_hash_mismatch", "Dataset exceeds its manifest"
-                                )
-                            output.write(chunk)
-                        output.flush()
-                        os.fsync(output.fileno())
-            if not _verified(partial, source):
-                raise QuoteMemError(
-                    "dataset_hash_mismatch", "Downloaded dataset differs from its manifest"
-                )
+            descriptor = open_regular_file(partial, os.O_RDWR | os.O_CREAT)
+            with os.fdopen(descriptor, "r+b") as output:
+                downloads.fill(item, output)
+                os.fsync(output.fileno())
             try:
                 os.link(partial, path, follow_symlinks=False)
             except FileExistsError:
@@ -169,27 +124,15 @@ def _download_file(
             partial.unlink()
     except QuoteMemError:
         raise
-    except (OSError, httpx.HTTPError):
+    except DownloadError as error:
+        if error.problem is Problem.CHECKSUM:
+            raise QuoteMemError(
+                "dataset_hash_mismatch", "Downloaded dataset differs from its manifest"
+            ) from None
         raise QuoteMemError(
             "dataset_download_failed", "Dataset transfer failed; partial bytes retained"
         ) from None
-
-
-def download_source_file(
-    source: DatasetPart, path: Path, client: httpx.Client, *, revision: str
-) -> None:
-    """Acquire raw source bytes before decoding establishes a dataset's actual case count.
-
-    Args:
-        source (DatasetPart): Exact publisher file URL, byte size and raw SHA256.
-        path (Path): Task-owned destination, with adjacent resumable partial state.
-        client (httpx.Client): Explicit bounded downloader, without provider credentials.
-        revision (str): Immutable publisher revision required in the source URL.
-
-    Returns:
-        None: Verified bytes are available at the destination.
-
-    Raises:
-        QuoteMemError: For invalid source identity, transfer failure or mismatched bytes.
-    """
-    _download_file(source, path, client, revision=revision)
+    except OSError:
+        raise QuoteMemError(
+            "dataset_download_failed", "Dataset transfer failed; partial bytes retained"
+        ) from None

@@ -15,12 +15,12 @@ log when the store closes.
 
 from __future__ import annotations
 
-import logging
 import sqlite3
 import threading
 from dataclasses import dataclass
 from pathlib import Path
 
+from quotemem.core import service_log
 from quotemem.core.platform_files import sqlite_uri
 
 BUSY_SECONDS = 0.05
@@ -113,7 +113,7 @@ class LogCheckpoint:
                     isolation_level=None, check_same_thread=False)
             row = self._connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
         except sqlite3.Error as error:
-            logging.getLogger(__name__).debug("Log checkpoint did not run: %s", error)
+            service_log.fault(service_log.Place.SERVICE, error, file=LogCheckpoint, told=True)
             return False
         if row is None or row[0] != 0:
             return False

@@ -15,14 +15,10 @@ pool fences come from the scheduler's ``OwnerScheduling``.
 - **Provider pause.** The only recoverable failure is a provider
   pause of ``source_labels``, ``extract``, ``embedding`` or ``judge``; the
   owner's ``result_index:provider_failure`` is its original stored proof.
-- **Cold classification.** A legal state change settles (a release that
-  died before its last transaction is finished first), a recoverable
+- **Cold classification.** A legal state change settles, a recoverable
   interruption is adopted by the same owner under the new Writer epoch with its
   prefix and deadline unchanged, and only an integrity break quarantines its own
   scope.
-- **Zero-effect proof.** An interrupted child is retried or abandoned
-  only after proving it wrote nothing; a witness is ``parity_mismatch``, and a
-  witnessed main commit whose catalog step failed is ``catalog_repair_required``.
 """
 
 from __future__ import annotations
@@ -132,19 +128,6 @@ def explicit_resume_allowance(
     return ResumeAllowance(now, now + allowance_ms, recovery_count + 1)
 
 
-def reply_admissible(
-    *, sent_attempt: int, current_attempt: int, deadline_at: int, arrived_at: int,
-) -> bool:
-    """Whether a provider reply may be stored and settled.
-
-    A reply belongs to the owner attempt that reserved its send and to that
-    attempt's deadline. A late reply, after its allowance or after an explicit
-    resume moved the owner to a new attempt, is neither stored nor settled; its
-    reserved send stays spent.
-    """
-    return sent_attempt == current_attempt and arrived_at <= deadline_at
-
-
 # ---------------------------------------------------------------- provider pause
 
 
@@ -212,83 +195,12 @@ def require_selected(
     return selection
 
 
-# ---------------------------------------------------------------- per position
-
-
-type PositionAction = Literal[
-    "settled", "rebuild_and_commit", "evidence_invalidated", "round_2", "target_changed",
-    "reuse_output", "resend", "await_allowance", "action_rules",
-]
-"""What cold replay does with one judge position."""
-
-type ChildStatus = Literal["none", "queued", "running", "succeeded", "failed"]
-
-
-@dataclass(frozen=True, slots=True)
-class PositionState:
-    """The content-free durable state of one judge position at cold replay.
-
-    Attributes:
-        candidate_status: The position's Candidate status (``pending`` or terminal).
-        committed: Whether the position's create-once commit journal exists.
-        child_status: The latest judge child's status for this round, ``none``
-            when no child was created.
-        usable_support_groups: Own-support groups still usable after the
-            rebuild dropped erased or invalidated ones.
-        review_dependency_erased: Whether an erased dependency invalidated the
-            recorded review (the round-2 route).
-        round_2_available: Whether the position may still take round 2.
-        reusable_accepted_output: Whether an unscrubbed stored accepted output
-            matches the child's ``OutputIdentity`` (never an unavailable one).
-        allowance_left: Whether the owner's original allowance admits a send.
-    """
-
-    candidate_status: Literal["pending", "published", "unchanged", "rejected", "expired"]
-    committed: bool
-    child_status: ChildStatus
-    usable_support_groups: int
-    review_dependency_erased: bool = False
-    round_2_available: bool = False
-    reusable_accepted_output: bool = False
-    allowance_left: bool = True
-
-
-def classify_position(state: PositionState) -> PositionAction:
-    """Classify one judge position for cold replay (per position).
-
-    A terminal or committed position is settled. A succeeded child is rebuilt
-    from its recorded snapshot, digest-verified, resolved and committed behind
-    the fence; the rebuild first drops unusable own-support groups, and none
-    left is ``evidence_invalidated``, which the erased-review route never
-    overrides. That route takes round 2 while available, else
-    ``target_changed``. A running or failed child first reuses an unscrubbed
-    stored accepted output; only otherwise does it resend within the original
-    allowance (the unknown earlier attempt stays charged), and with no
-    allowance left it waits for the owner's budget stop. A position with no
-    child is not a recovery dispatch: an absent verdict is no permission to
-    send, so the v1.2 action and snapshot rules decide it.
-    """
-    if state.committed or state.candidate_status != "pending":
-        return "settled"
-    if state.child_status == "succeeded":
-        if state.usable_support_groups == 0:
-            return "evidence_invalidated"
-        if state.review_dependency_erased:
-            return "round_2" if state.round_2_available else "target_changed"
-        return "rebuild_and_commit"
-    if state.child_status == "none":
-        return "action_rules"
-    if state.reusable_accepted_output:
-        return "reuse_output"
-    return "resend" if state.allowance_left else "await_allowance"
-
-
 # ---------------------------------------------------------------- cold classification
 
 
 type LeaseState = Literal["preparing", "held", "released", "cancelled"]
 type RunStatus = Literal["queued", "running", "succeeded", "failed", "manual_attention"]
-type ColdAction = Literal["settle", "release", "adopt", "quarantine"]
+type ColdAction = Literal["settle", "adopt", "quarantine"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -339,17 +251,16 @@ def classify_cold_owner(state: ColdOwner) -> ColdDisposition:
     """Classify one scope's owner after a restart.
 
     A released cycle with its succeeded owner, ended children and proved history
-    is a legal state change: settle. A released cycle whose owner still runs is
-    a release that died between its lease CAS and its last transaction, the
-    owner's success (``owner_lease.release_finalize``): boot finishes it
-    from its proofs (``release``). A cancelled cycle settles once its
+    is a legal state change: settle. A cancelled cycle settles once its
     children ended; its owner did not succeed. A preparing or held cycle is a
     recoverable interruption: the same owner is adopted under the new Writer
     epoch, whether it still ran, was paused or reached its bookkeeping before
-    release. Anything that cannot be proven quarantines this scope only.
+    release. So is a released lease before an owner that still runs: the owner's
+    end is the release, so the owner holds its cycle again and releases it.
+    Anything that cannot be proven quarantines this scope only.
 
-    The epochs follow ``publication.finalize_authority``: every child's epoch
-    is at most the owner's, which is at most the current Writer's.
+    The epochs are ordered: every child's epoch is at most the owner's, which
+    is at most the current Writer's.
     """
     if state.owner_run_id is None or state.owner_status is None or (
         state.owner_writer_epoch is None
@@ -366,7 +277,7 @@ def classify_cold_owner(state: ColdOwner) -> ColdDisposition:
         if state.owner_status == "succeeded" and ended and state.history_proved:
             return ColdDisposition("settle")
         if state.owner_status == "running" and ended:
-            return ColdDisposition("release")
+            return ColdDisposition("adopt")
         return _quarantine()
     if state.lease_state == "cancelled":
         if state.owner_status != "succeeded" and ended:
@@ -379,95 +290,6 @@ def classify_cold_owner(state: ColdOwner) -> ColdDisposition:
 
 def _quarantine() -> ColdDisposition:
     return ColdDisposition("quarantine", "binding_mismatch")
-
-
-@dataclass(frozen=True, slots=True)
-class OwnerBudgetImage:
-    """The owner budget fields cold adoption must keep (``finalize_adoption``)."""
-
-    owner_run_id: str
-    accepted_prefix_commit_seq: int
-    deadline_at: int
-    recovery_count: int
-    erase_epoch: int
-    consent_epoch: int
-
-
-def require_adoption_preserves(before: OwnerBudgetImage, after: OwnerBudgetImage) -> None:
-    """Refuse an adoption that changed the owner, prefix, deadline or resume count.
-
-    Adoption keeps the same owner identity, frozen prefix, original deadline and
-    recorded outputs; it never extends the deadline or counts as a resume.
-
-    Raises:
-        QuoteMemError: ``binding_mismatch`` for any change.
-    """
-    if before != after:
-        raise QuoteMemError("binding_mismatch", "Cold adoption changed its owner's frozen budget")
-
-
-# ---------------------------------------------------------------- zero-effect proof
-
-
-class EffectProbe(Protocol):
-    """The bounded reads of the zero-effect proof.
-
-    ``Writer.commit_journal`` and ``IndexedReader.run_effects`` provide the
-    first two; ``commit_seq_effects`` reads the main rows stamped with one
-    ``commit_seq`` in the scope (``ix_*_commit`` indexes).
-    """
-
-    def commit_journal(self, run_id: str, journal_key: str) -> object | None:
-        """The ``write_set`` journal the Run committed under this key, or None."""
-        ...
-
-    def run_effects(self, run_id: str, *, include_children: bool = True) -> bool:
-        """Whether a main-backend row names this Run as its producer."""
-        ...
-
-    def commit_seq_effects(self, scope: ScopeV1, commit_seq: int) -> bool:
-        """Whether a main-backend row in the scope carries this ``commit_seq``."""
-        ...
-
-
-def prove_zero_effect(
-    probe: EffectProbe, *, scope: ScopeV1, run_id: str, journal_key: str,
-    commit_seq: int | None, catalog_pending: bool,
-) -> None:
-    """Prove an interrupted publish, forget-plan or erase child wrote nothing.
-
-    Only after this returns may the child be retried or abandoned.
-
-    Args:
-        probe: The bounded reads.
-        scope: The child's scope.
-        run_id: The child Run.
-        journal_key: Its create-once journal (or plan block) key.
-        commit_seq: The ``commit_seq`` its transaction reserved, when recorded.
-        catalog_pending: Whether the catalog step of its transaction is recorded
-            as failed and awaiting repair.
-
-    Raises:
-        QuoteMemError: ``catalog_repair_required`` when the catalog step is recorded
-            as failed and a durable witness (its journal, a row naming the
-            child as producer, or a row with its ``commit_seq``) shows the main
-            transaction committed, including a journal-less one such as an
-            erase batch: repair the catalog, never re-run the transaction.
-            ``parity_mismatch`` for a witness without that record, and for a
-            recorded catalog failure that no witness proves.
-    """
-    witnessed = probe.commit_journal(run_id, journal_key) is not None or probe.run_effects(
-        run_id, include_children=True,
-    ) or (commit_seq is not None and probe.commit_seq_effects(scope, commit_seq))
-    if catalog_pending:
-        if witnessed:
-            raise QuoteMemError(
-                "catalog_repair_required", "The transaction committed; only its catalog failed",
-            )
-        raise QuoteMemError("parity_mismatch",
-                            "A recorded catalog failure has no committed main rows")
-    if witnessed:
-        raise QuoteMemError("parity_mismatch", "An interrupted child left a durable effect")
 
 
 # ---------------------------------------------------------------- explicit recovery

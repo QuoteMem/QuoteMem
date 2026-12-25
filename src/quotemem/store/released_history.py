@@ -13,9 +13,6 @@ Nothing here writes; admission (``owner_lease.admit_finalize``), the cold root
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from typing import Any
-
 from quotemem.core.admission import admission_identity, finalize_admission
 from quotemem.core.controls import (
     CompletedPrefixV2,
@@ -35,8 +32,7 @@ _TERMINAL = frozenset({"succeeded", "failed"})
 
 
 def prove_released_history(
-    writer: Writer, scope: ScopeV1, lease: ControlRowV1, *,
-    owner: Mapping[str, Any] | None = None,
+    writer: Writer, scope: ScopeV1, lease: ControlRowV1,
 ) -> FinalizedValueV1:
     """Prove one released cycle from its own records; return its finalized marker.
 
@@ -44,11 +40,6 @@ def prove_released_history(
         writer: The sole Writer (the caller holds its mutex or write scope).
         scope: The exact registered scope.
         lease: The scope's current ``lease:finalize:{s}`` Control.
-        owner: The owner Run row to prove instead of the stored one: the row
-            release's last transaction writes, for a release that died before
-            it (``owner_lease``, boot step 14). That transaction also writes the
-            ``completed_prefix:{s}`` projection, so only the stored owner's
-            history is compared with it.
 
     Returns:
         The cycle's ``finalized:{s}`` value. Its ``finalized_scope_seq`` may lag
@@ -63,9 +54,7 @@ def prove_released_history(
         value.owner_run_id
     ):
         raise QuoteMemError("binding_mismatch", "Released history requires its released lease")
-    settled = owner is None
-    if owner is None:
-        owner = writer.get_row("run", value.owner_run_id)
+    owner = writer.get_row("run", value.owner_run_id)
     current = writer.get_control("lease:writer")
     if current is None:
         raise QuoteMemError("service_unhealthy", "Released history requires the Writer lease")
@@ -103,17 +92,16 @@ def prove_released_history(
         or finalized.finalized_scope_seq > writer.get_counter(f"scope_seq:{scope.scope_id}")
     ):
         raise QuoteMemError("binding_mismatch", "Released marker differs from its owner's input")
-    if settled:
-        # Release's last transaction projected the marker it wrote, with the
-        # released lease, into the completed prefix: a marker changed
-        # after it, e.g. a sequence promoted after a later Add, is not its own.
-        raw = writer.get_control(f"completed_prefix:{scope.scope_id}")
-        prefix = None if raw is None else ControlRowV1.model_validate(raw)
-        if prefix is None or not isinstance(prefix.value, CompletedPrefixV2) or (
-            prefix.updated_by_run_id != owner["object_id"]
-            or prefix.value.marker != finalized or prefix.value.lease != value
-        ):
-            raise QuoteMemError("binding_mismatch", "Released marker is not its release's own")
+    # The release projected the marker it wrote, with the released lease, into the
+    # completed prefix: a marker changed after it, e.g. a sequence promoted after a
+    # later Add, is not its own.
+    raw = writer.get_control(f"completed_prefix:{scope.scope_id}")
+    prefix = None if raw is None else ControlRowV1.model_validate(raw)
+    if prefix is None or not isinstance(prefix.value, CompletedPrefixV2) or (
+        prefix.updated_by_run_id != owner["object_id"]
+        or prefix.value.marker != finalized or prefix.value.lease != value
+    ):
+        raise QuoteMemError("binding_mismatch", "Released marker is not its release's own")
     after: str | None = None
     reader = writer.indexed_reader()
     while True:

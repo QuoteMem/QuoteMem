@@ -1,4 +1,4 @@
-/* QuoteMem memory universe: Parallel City on a real place.
+/* Parallel City on a real place.
 
    Fetched by real.js only for a chosen place or an explicit address: `?twin=lyon-bellecour`
    (with the real look on). The place's files come from the installed pack under
@@ -60,80 +60,7 @@
      meterAnchor): a front in shade can be read and a sunlit stone keeps its drawing, the hour's own
      view stays as it is; and the evening sky past 80 degrees from the sunset is the twin's own gradient.
 
-   Pack, version 1 or 2: the build's manifest (`pack.json`, written by the build, never by hand).
-   Only formats the console's content security policy already allows: glTF binaries (quantized
-   meshes allowed, images inside as WebP), WebP images, JSON and the attribution's Markdown. What
-   the console reads:
-   {
-     "name": "lyon-bellecour", "version": "1-..." | "2-...",  the site; a version 1 or 2 pack
-     "frame": { "lon0": 4.832, "lat0": 45.7578,            the frame's origin (WGS84 degrees)
-                "north_deg": 0,                            the true bearing of the frame's north
-                                                           axis (0, the default: east-north-up)
-                "web_anchor": { "e": 55, "n": 0 } },       where the web stands (frame metres;
-                                                           default: the site's own lon/lat)
-     "rings": { "hero": [e0, e1, n0, n1] },                the rebuilt core: trees grow inside it
-     "keyframes": [ {                                      baked light, one set per sun direction
-         "id": "sun295-el12", "sun_azimuth_deg": 295, "sun_elevation_deg": 12,
-         "lightmap": "light/lm.rgbm.webp", "rgbm_range": 0.5,   RGBM: rgb * a * range, linear
-         "shadow_mask": "light/shadow.webp",               1 sunlit, 0 in shadow, red channel (version
-                                                           2: red every occluder, green the trees)
-         "tree_shadow_mask": "light/trees.webp",           optional: the trees' own, multiplied in
-         "sky_horizontal_over_sun_normal": 0.079,          the sky ratio at this sun
-         "covers": ["mesh/ground.glb"],                    the chunks these maps belong to (default,
-                                                           and for prose with no file name: the
-                                                           ground and ortho chunks)
-         "maps": { "mesh/facade-00.glb": { "lightmap": "...", "shadow_mask": "...",
-                   "tree_shadow_mask": "...", "rgbm_range": 0.5 } } } ],   other chunks' own maps
-     "exposure": {                                         version 2, all optional:
-         "sky_horizontal_over_sun_normal": 0.079,          the sky ratio when the keyframes give none
-         "grey_card": 0.18, "key": 0.18,                   the card and its display level (numbers;
-                                                           measured cards are read as notes only)
-         "ev_bias": [[-6, -2.6], [0, -1.7], ...],          ev by sun height (degrees, stops)
-         "sky_haze": [[12, 1], [35, 1.6]],                 the open sky over the bake's, by sun height
-         "lightmap_sun_bounce": 0.15,                      the sun bounce in a lightmap, per sin h
-         "ground": { "albedo_scale_k": 0.813 },            photograph value to albedo (sunlit, flat)
-         "photomesh": { "capture_sun": { "azimuth_deg": 155, "elevation_deg": 56.5 },
-                        "E_horizontal_at_capture": 0.913 },  the capture's sun, and sun plus sky flat
-         "photo": { "albedo_scale", "capture_sun_azimuth_deg", "capture_sun_elevation_deg",
-                    "capture_sky_ratio", "bounce_albedo": 0.29, "sun_share": 0.6, "max_lift": 6 } },
-                                                           the same, overriding, plus the relighting's
-                                                           own settings
-     "detail": { "gravel_texture": "tex/gravel.webp", "gravel_texture_tile_m": 2,
-                 "gravel_layers_m": [3, 2, 0.8],              the ortho ground's near detail: three square
-                 "gravel_weight": "tex/gravel-weight.webp",   tiles one under the other (loose sand, hard
-                 "weight_box": [e0, e1, n0, n1] },          ground, grit) and their sizes; the
-                                                           weight map (red: sand, green: hard ground,
-                                                           blue: the open square, held to their colours)
-                                                           spans this box, north up
-                                                           (default: rings.hero)
-     "chunks": [ { "file": "mesh/ground.glb", "kind": <kind>, "bytes": 123 } ],
-     "files": [ { "path": "mesh/ground.glb", "sha256": "<hex>" } ],
-     "trees": { "file": "trees.json", "box": [e0, e1, n0, n1] },  the box they grow in (default: rings.hero)
-                                                           (the file: { "trees": [ { "e", "n", "ground_y", "height", "genus" } ] })
-     "attribution": "ATTRIBUTION.md"     its first section: the French paragraph, then the English
-   }
-   Chunks are glTF in the frame's metres: x east, y up, z south (minus north). A chunk's images are
-   decoded from its binary without a blob: request. Kinds:
-   - "ground" (its albedo with the gravel already in it; one chunk or several tiles) and "ortho" (the
-     bare orthophotograph with the gravel detail laid over it by the detail weight): lit, receive
-     shadows, take their keyframes' lightmaps and masks on the second UV set (TEXCOORD_1);
-   - "facade" (version 2: textured rebuilt buildings): lit, cast and receive shadows; lightmapped
-     when it has TEXCOORD_1 and a keyframe names maps for it, else lit by the sky and the probe grid;
-     A wall with _AO (its openings cut out), the parts named by their materials ("facade-panes",
-     "facade-iron": _AT, _LOOK, _KIND) and the statue's "statue-stone" and "statue-bronze" are drawn
-     by real-twin-parts.js;
-   - "statue": lit, its own texture or the place's stone; "column": lit stone;
-   - "ring": rebuilt houses (material "ring-house") and ground farther out, with their own colour and
-     _AO (the share of the sky a point sees): lit plainly, the sun past the still shadow maps;
-   - "hero", "backdrop", "skyline" and "far": photographed, unlit (delit and relit as above); the
-     hero casts shadows; the rest cast nothing and stay out of the probe bake;
-   - "rise" (whole coarse tiles for the egg's climb) is not drawn yet.
-   A file's sha256 from "files" is checked; a wrong one skips the file.
-
-   Pure parts for tests: SITES, twinOf, solarPosition, sunColour, readExposure, skyRatioAt,
-   exposureAt, keyframeWeights, lightmapBlend, capScale, siteFrame, readPack, mapsFor,
-   readAttribution, treesIn, makeGrid, gridAdd, gridAt, clampOrbit, equirectIrradiance,
-   removeSun, dayWeight, daySky, skyPanorama, eveningShare, meterAnchor. */
+   What a pack holds and how the kinds of its chunks are drawn: agent/places/archive.py. */
 
 import * as THREE from "./three.js";
 import { GLTFLoader } from "./three-gltf-loader.js";
@@ -142,13 +69,13 @@ import { hashString } from "./real-veg-grow.js";
 import { CROWNS, crownFor } from "./real-twin-crown.js";
 import { createTwinTrees } from "./real-twin-trees.js";
 import { t as say, getLang, onLang } from "./i18n.js";
+import { CELL } from "./real-map.js";
 import { PARTS, partOf, grainTexture } from "./real-twin-parts.js";
 import { createStillShade, QM_STILL_GLSL } from "./real-twin-shade.js";
 import { createGrower } from "./real-grow.js";
 import { createMeter } from "./real-twin-meter.js";
 
 const RAD = Math.PI / 180;
-const EARTH_R = 6378137; // m (WGS84 equatorial radius: the local tangent plane's scale)
 
 /* Sites: where the web stands, what the default view looks at, how far the web may spread */
 export const SITES = Object.freeze({
@@ -159,6 +86,9 @@ export const SITES = Object.freeze({
     bearing: 300,               // the default view's bearing (deg from true north): toward Fourviere
     zone: "Europe/Paris",
     maxPlaza: 85,               // m: the layout radius cap (the open gravel is about 300 by 200 m)
+    // m over the square, for the area map: the rivers lie lower than `water`; lower than `sunk` the
+    // ring's ground is let down out of sight, where the photographed blocks bring their own
+    levels: Object.freeze({ water: -4.4, sunk: -12 }),
     source: { en: "Métropole de Lyon and IGN, 2018 to 2026", zh: "大里昂都会区和 IGN，2018 至 2026 年" },
   }),
 });
@@ -215,7 +145,7 @@ export function capScale(M, reach, maxPlaza) {
   return { M: m, plazaR: Math.min(maxPlaza, Math.max(16, reach / m + 6)) };
 }
 
-/* The sun --------------------------------------------------------------------------------------- */
+/* The sun ---- */
 const mod = (a, n) => ((a % n) + n) % n;
 /* solarPosition(ms, lat, lon) → { azimuth, elevation, trueElevation, declination, eqTime }: the
    NOAA solar position formulae (the Global Monitoring Laboratory's solar calculator; after Meeus),
@@ -276,10 +206,10 @@ export function sunColour(elevation) {
   return { color, intensity, sky };
 }
 
-/* The exposure ---------------------------------------------------------------------------------- */
+/* The exposure ---- */
 const finite = Number.isFinite;
 const num = (x, lo = -Infinity, hi = Infinity) => (finite(x) && x > lo && x < hi ? x : null);
-/* readExposure(doc, keys) → the exposure settings: the pack's `exposure` (module comment; version 2
+/* readExposure(doc, keys) → the exposure settings: the pack's `exposure` (places/archive.py; version 2
    writes the capture sun under `photomesh.capture_sun`, the capture's horizontal irradiance as
    `photomesh.E_horizontal_at_capture` and the photograph's albedo scale as `ground.albedo_scale_k`),
    the keyframes' own sky ratios, and these defaults: the sky ratio measured in the first bake (0.079
@@ -361,7 +291,7 @@ export function exposureAt(elevation, ex, toneExposure = 1) {
   };
 }
 
-/* Keyframes ------------------------------------------------------------------------------------- */
+/* Keyframes ---- */
 const unit = (az, el) => { const a = az * RAD; const h = el * RAD; return [Math.sin(a) * Math.cos(h), Math.sin(h), Math.cos(a) * Math.cos(h)]; };
 const angle = (u, v) => Math.acos(Math.max(-1, Math.min(1, u[0] * v[0] + u[1] * v[1] + u[2] * v[2]))) / RAD;
 /* keyframeWeights(keys, azimuth, elevation, n = 3) → { weights: [{ i, w }], nearest }: the blend of
@@ -413,14 +343,14 @@ export function lightLeft(maps, keyframes, gone, azimuth, elevation, light, ex) 
   return { slots, fade: slots.some(({ i }) => gone.has(maskKey(maps[i]))) ? 0 : b.fade };
 }
 
-/* Frames -------------------------------------------------------------------------------------- */
+/* Frames ---- */
 // siteFrame(site, pack): the pack's frame placed in the plaza's own frame (place-frame.js, shared with
 // the place models and the place menu, which need it without the scene)
 export { siteFrame };
 
-/* The pack -------------------------------------------------------------------------------------- */
+/* The pack ---- */
 /* readPack(doc, siteName) → the pack (checked, with its defaults) or throws: what the console reads
-   of the build's pack.json, version 1 or 2 (module comment). */
+   of the build's pack.json, version 1 or 2 (places/archive.py). */
 const KINDS = new Set(["ground", "ortho", "hero", "facade", "statue", "ring", "backdrop", "skyline", "far", "rise", "column"]);
 const SAFE_FILE = /^(?!\/)(?!.*\.\.)[A-Za-z0-9._/-]+$/;
 export function readPack(doc, siteName) {
@@ -513,7 +443,7 @@ export function treesIn(list, box) {
 }
 
 
-/* The camera's room ------------------------------------------------------------------------------- */
+/* The camera's room ---- */
 /* makeGrid(x0, x1, z0, z1, cell) → an occupancy grid over the frame's x (east) and z (south),
    metres: per cell the highest point of anything standing there (`top`) and of the walkable ground
    (`floor`); -Infinity where nothing is. */
@@ -538,7 +468,7 @@ export function gridAt(g, layer, x, z) {
 }
 // A rotated façade can have a bounding box as wide as the whole street.
 // Keep cells intersecting the triangle in plan, including thin vertical walls.
-function markSolid(g, a, b, c) {
+export function markSolid(g, a, b, c) {
   const lo = (v, origin) => Math.max(0, Math.floor((v - origin) / g.cell));
   const i0 = lo(Math.min(a.x, b.x, c.x), g.x0), j0 = lo(Math.min(a.z, b.z, c.z), g.z0);
   const i1 = Math.min(g.nx - 1, lo(Math.max(a.x, b.x, c.x), g.x0));
@@ -560,6 +490,41 @@ function markSolid(g, a, b, c) {
       if (!outside(a, b, c, x, z) && !outside(b, c, a, x, z) && !outside(c, a, b, x, z)) { g.top[k] = y; }
     }
   }
+}
+
+/* gridDrape(grid, layer, a, b, c): a triangle lies over the cells whose middle it covers, at its own
+   height there (a plan of roofs and streets, where a wall seen from above is nothing) */
+export function gridDrape(g, layer, a, b, c) {
+  const d = (b.x - a.x) * (c.z - a.z) - (b.z - a.z) * (c.x - a.x);
+  if (Math.abs(d) < 1e-9) { return; }
+  const arr = g[layer], first = (v, origin) => Math.max(0, Math.ceil((v - origin) / g.cell - 0.5));
+  const last = (v, origin, n) => Math.min(n - 1, Math.floor((v - origin) / g.cell - 0.5));
+  const i0 = first(Math.min(a.x, b.x, c.x), g.x0), i1 = last(Math.max(a.x, b.x, c.x), g.x0, g.nx);
+  const j0 = first(Math.min(a.z, b.z, c.z), g.z0), j1 = last(Math.max(a.z, b.z, c.z), g.z0, g.nz);
+  for (let j = j0; j <= j1; j++) {
+    const dz = g.z0 + (j + 0.5) * g.cell - a.z;
+    for (let i = i0; i <= i1; i++) {
+      const dx = g.x0 + (i + 0.5) * g.cell - a.x;
+      const u = (dx * (c.z - a.z) - dz * (c.x - a.x)) / d, v = (dz * (b.x - a.x) - dx * (b.z - a.z)) / d;
+      if (u < -1e-6 || v < -1e-6 || u + v > 1 + 1e-6) { continue; }
+      const y = a.y + u * (b.y - a.y) + v * (c.y - a.y), k = j * g.nx + i;
+      if (y > arr[k]) { arr[k] = y; }
+    }
+  }
+}
+/* cityCells(grid, levels, [x0, z0, x1, z1]) → the kind of each cell of a draped city (CELL): a house or
+   a tall thing, a river, a street; on the square, inside the box, also what stands low */
+export function cityCells(g, { water, sunk }, [x0, z0, x1, z1]) {
+  const cells = new Uint8Array(g.nx * g.nz);
+  for (let k = 0; k < cells.length; k++) {
+    const own = g.floor[k] > sunk, level = own ? g.floor[k] : 0;
+    const y = own ? Math.max(g.top[k], level) : g.top[k];
+    const x = g.x0 + (k % g.nx + 0.5) * g.cell, z = g.z0 + (Math.floor(k / g.nx) + 0.5) * g.cell;
+    cells[k] = y === -Infinity ? (g.floor[k] === -Infinity ? CELL.NOTHING : CELL.ASPHALT) // no ground, a gap between two models
+      : y < water ? CELL.WET : y - level > 2.5 ? CELL.BUILT
+        : y - level > 0.04 && x > x0 && x < x1 && z > z0 && z < z1 ? CELL.LOW : CELL.ASPHALT;
+  }
+  return cells;
 }
 
 // The paving has continuous UV0 across each square ring. The grass and
@@ -599,6 +564,7 @@ export function markPaving(g, pixels, n) {
       const k = j * n + i;
       const edge = surface[k] === 3 || border(k - 1, k + 1) || border(k - n, k + n);
       g.edge[(j + offset) * g.nx + i + offset] = Number(edge);
+      if (g.surface) { g.surface[(j + offset) * g.nx + i + offset] = surface[k]; }
     }
   }
 }
@@ -660,7 +626,7 @@ export function clampOrbit(g, target, cam, { margin = 2, near = 4, floorMargin =
   return { cam: out, pulled, lifted };
 }
 
-/* The sky's own light --------------------------------------------------------------------------- */
+/* The sky's own light ---- */
 const LUMA = [0.2126, 0.7152, 0.0722];
 /* equirectIrradiance(rgb, w, h, ch) → the irradiance on a horizontal surface facing up from an
    equirectangular panorama of linear radiance (rows from the zenith down; ch channels per pixel,
@@ -707,7 +673,7 @@ export function removeSun(rgb, w, h, ch, u, v, radius = 8) {
   return changed;
 }
 
-/* The day's sky --------------------------------------------------------------------------------- */
+/* The day's sky ---- */
 /* The look's own sky is one photographed sunset: right for a low sun, wrong at noon. By day the
    twin draws a computed clear sky instead (Preetham, Shirley and Smits, "A practical analytic model
    for daylight", 1999), faded in over the photograph while the sun climbs from `from` to `to` degrees. */
@@ -900,7 +866,7 @@ export function heightOn(geometry, x, z) {
   return best;
 }
 
-/* The place ------------------------------------------------------------------------------------- */
+/* The place ---- */
 // glTF images inside a binary are decoded straight from their bytes: the loader's own way goes
 // through a blob: address the content security policy does not allow
 // (small: a picture's bytes → its texture in blocks, or null where the card reads none)
@@ -969,7 +935,7 @@ const MAP_SHARPER = "#ifdef USE_MAP\n\tdiffuseColor *= texture2D( map, vMapUv, -
    the statue drawn) and ready (every chunk drawn), both also when they could not be, failed (why not, or null), trees (Promise of the trees to plant), grow(ctx) (what plants them: real-twin-trees.js), shadowCasters,
    step() → 0, 1 or 2 (once a frame: see there), baked() (the probe grid has the sun now),
    aloft(height, air) (the view from high above: see there), planted(list) (the trees' shapes, for the still shadows),
-   look(post, k) (the light meter, once a frame), hides(point, key) (behind the monument), bakedLight(on) (the ground with or without its baked light), guard(stage) (keeps the camera out
+   look(post, k) (the light meter, once a frame), hides(point, key) (behind the monument), guard(stage) (keeps the camera out
    of the place; → off), credits(container), removeSun and equirectIrradiance (as exported),
    stats(), dispose() }. */
 export function createTwinPlace({ twin, site, renderer = null, keep, bakeHidden = [], arrivals, air = (m) => m, stone = null, toneExposure = 1 }) {
@@ -988,7 +954,8 @@ export function createTwinPlace({ twin, site, renderer = null, keep, bakeHidden 
   const base = new URL(`../__twin/${S.name}/`, window.location.href); // the pack lives beside the page, outside the versioned modules
   const loaded = { chunks: 0, failed: 0, bytes: 0, triangles: 0, trees: 0, columns: 0, statues: 0, facades: 0, lightmapped: 0, masked: 0, detailed: 0, blocks: 0, keyframes: 0 };
   const shadowCasters = [];
-  const solids = []; // { root, layer }: what the camera's occupancy grid is made from
+  const solids = []; // { root, layer }: what the camera's occupancy grid is made from (and the area map's plan)
+  const lanes = new Set(); // the meshes of the ground farther out
   let pack = null;
   let attribution = null;
   let frame = siteFrame(S, null); // the site's own anchor until the pack names its origin
@@ -1067,9 +1034,8 @@ uniform vec3 uQmMist; uniform float uQmMistK; uniform vec3 ${mistAt}; varying ve
 
   /* the lit chunks: the realtime sun and its shadows, the keyframes' lightmaps (RGBM, up to three
      blended) for everything else, their masks on the sun beyond the cascades, the ortho ground's
-     gravel detail. With the baked light off (bakedLight(false), for comparing) they take the sky's
-     and the probe grid's diffuse light, as any lit surface of the look does. */
-  const LM_ON = { value: 1 };
+     gravel detail. With no keyframe to blend they take the sky's and the probe grid's diffuse
+     light, as any lit surface of the look does. */
   const LM_TINT = { value: new THREE.Color(1, 1, 1) };
   const LAMP = { value: 0 }; // how bright a lit room looks through its window (none by day)
   // what a front in the shade gets besides the baked light, which is made for one clean sky: the light, most under a low sun, that a
@@ -1213,7 +1179,7 @@ uniform vec3 uQmMist; uniform float uQmMistK; uniform vec3 ${mistAt}; varying ve
     if (!mat) { src.dispose(); return litStone(); } // the place's own stone
     if (mat.map) { mat.map.colorSpace = THREE.SRGBColorSpace; mat.map.anisotropy = 8; keep(mat.map); }
     const u = {
-      uQmLmOn: LM_ON, uQmLmTint: LM_TINT, uQmFill: role === "facade" ? FILL : PLAIN, uQmLm1: { value: null }, uQmLm2: { value: null },
+      uQmLmTint: LM_TINT, uQmFill: role === "facade" ? FILL : PLAIN, uQmLm1: { value: null }, uQmLm2: { value: null },
       uQmLmK: { value: new THREE.Vector3() }, uQmLmR: { value: new THREE.Vector3(1, 1, 1) },
       uQmM0: { value: null }, uQmM1: { value: null }, uQmM2: { value: null }, uQmMK: { value: new THREE.Vector3() }, uQmMFade: { value: 0 },
       uQmDetail: { value: detail ? detail[0] : null }, uQmDetailW: { value: detail ? detail[1] : null }, uQmFrame: FRAME,
@@ -1238,7 +1204,7 @@ uniform vec3 uQmMist; uniform float uQmMistK; uniform vec3 ${mistAt}; varying ve
       sh.vertexShader = sh.vertexShader.replace("#include <common>", `#include <common>\n${defs}#ifdef QM_DETAIL\nuniform mat4 uQmFrame; varying vec2 vQmFrame;\n#endif\n${still ? "varying vec3 vQmStillP; varying vec3 vQmStillN;" + (detail || (P && P.vertexPars.includes("uQmFrame;")) ? "" : " uniform mat4 uQmFrame;") : ""}\n${worn ? "attribute float _ao; varying float vQmAo;" : ""}\n${P ? P.vertexPars : ""}`)
         .replace("#include <worldpos_vertex>", `#include <worldpos_vertex>\n${still ? "\tvQmStillP = ( uQmFrame * modelMatrix * vec4( transformed, 1.0 ) ).xyz; vQmStillN = normalize( ( uQmFrame * vec4( inverseTransformDirection( normalize( normalMatrix * normal ), viewMatrix ), 0.0 ) ).xyz );\n" : ""}${worn ? "\tvQmAo = _ao;\n" : ""}${P ? "\t" + P.vertexMain : ""}\n` + "#ifdef QM_DETAIL\n\tvQmFrame = ( uQmFrame * modelMatrix * vec4( transformed, 1.0 ) ).xz; // the frame's metres: x east, z south\n#endif");
       sh.fragmentShader = sh.fragmentShader.replace("#include <common>", `#include <common>
-${defs}uniform float uQmLmOn; uniform vec3 uQmLmTint; uniform vec3 uQmFill; uniform float uQmDusk;
+${defs}uniform vec3 uQmLmTint; uniform vec3 uQmFill; uniform float uQmDusk;
 #ifdef QM_LM
 uniform sampler2D uQmLm1; uniform sampler2D uQmLm2; uniform vec3 uQmLmK; uniform vec3 uQmLmR;
 #endif
@@ -1305,7 +1271,7 @@ ${maskChunk || "#include <lights_fragment_begin>"}`)
         .replace("#include <lights_fragment_maps>", `
             #if defined( RE_IndirectDiffuse )
               #ifdef QM_LM
-              if ( uQmLmOn > 0.5 && uQmLmK.x + uQmLmK.y + uQmLmK.z > 0.0 ) {
+              if ( uQmLmK.x + uQmLmK.y + uQmLmK.z > 0.0 ) {
                 // the keyframes' baked bounce and sky: nothing else adds diffuse light here
                 vec4 qmA = texture2D( lightMap, vLightMapUv ); vec4 qmB = texture2D( uQmLm1, vLightMapUv ); vec4 qmC = texture2D( uQmLm2, vLightMapUv );
                 irradiance = ( qmA.rgb * qmA.a * uQmLmR.x * uQmLmK.x + qmB.rgb * qmB.a * uQmLmR.y * uQmLmK.y + qmC.rgb * qmC.a * uQmLmR.z * uQmLmK.z ) * uQmLmTint * uQmFill;
@@ -1377,6 +1343,7 @@ ${maskChunk || "#include <lights_fragment_begin>"}`)
       o.receiveShadow = TREADS.has(role);
       if (srcs[0].name === "statue-stone") { screens.push(o); }
       if (TREADS.has(role)) { floors.push(o); }
+      if (role === "ring" && srcs[0].name !== "ring-house") { lanes.add(o); }
       o.castShadow = (role === "hero" || role === "facade" || role === "statue" || role === "column") && !/^facade-/.test(srcs[0].name); // (not the panes, set back in their walls, nor the railings, too fine)
       o.updateMatrix(); o.matrixAutoUpdate = false; // static: its own transform fixed once
       if (o.castShadow && role === "facade" && o.geometry.index) { // (its large triangles alone in the shadow pass)
@@ -1390,7 +1357,7 @@ ${maskChunk || "#include <lights_fragment_begin>"}`)
     }
     root.updateMatrixWorld(true);
     if (role === "ring" || role === "backdrop" || role === "skyline" || role === "far") { bakeHidden.push(root); }
-    if (role !== "far") { solids.push({ root, layer: role === "ground" || role === "ortho" ? "floor" : "top" }); }
+    solids.push({ root, layer: role === "far" ? null : role === "ground" || role === "ortho" ? "floor" : "top" });
     root.visible = false; // until its pictures and shaders are ready (arrivals.bring)
     group.add(root);
     loaded.chunks += 1;
@@ -1547,7 +1514,7 @@ ${maskChunk || "#include <lights_fragment_begin>"}`)
   const ready = near.then(async () => {
     if (failed) { return; }
     const credits = local ? null : loadAttribution().catch((e) => { warn("twin: attribution", e.message); });
-    // the rise's coarse tiles are not drawn yet (module comment)
+    // the rise's coarse tiles are not drawn yet
     await Promise.all((await chunksOf(pack.chunks.filter((c) => !LIT.has(c.role) && c.role !== "rise"))).map((x) => arrivals.bring(x.root, 0)));
     await arrivals.work(() => castStill(plants), 0);
     if (local) { await furnish(); }
@@ -1561,7 +1528,8 @@ ${maskChunk || "#include <lights_fragment_begin>"}`)
   /* the light now: the exposure, the photographs' relighting, the lightmaps' blend */
   const q = new THREE.Quaternion();
   const worldDir = (v, az, el) => { const d = frame.sunSite(az, el); site.getWorldQuaternion(q); return v.set(d[0], d[1], d[2]).applyQuaternion(q).normalize(); };
-  const hour = () => ({ elevation: sun.elevation, night: 1 - smooth(-5, 1.5, sun.elevation), lamp: LAMP.value });
+  const night = () => 1 - smooth(-5, 1.5, sun.elevation); // how far the lamps are lit
+  const hour = () => ({ elevation: sun.elevation, night: night(), lamp: LAMP.value });
   let blendNote = null;
   let relit = null; // light maps on their way, then lit again
   let plants = null; // the grown trees' shapes for the still maps
@@ -1597,7 +1565,7 @@ ${maskChunk || "#include <lights_fragment_begin>"}`)
     const l = LUMA[0] * tint[0] + LUMA[1] * tint[1] + LUMA[2] * tint[2];
     LM_TINT.value.setRGB(tint[0] / l, tint[1] / l, tint[2] / l);
     PHOTO.uQmBounce.value.copy(LM_TINT.value).multiplyScalar(p.groundAlbedo * lit.card); // the plaza's bounce now
-    LAMP.value = (1 - smooth(-5, 1.5, sun.elevation)) * ((0.18 * lit.card) / Math.PI) * 24;
+    LAMP.value = night() * ((0.18 * lit.card) / Math.PI) * 24;
     STONE.value = 0.36 + 0.64 * smooth(-4, 7, sun.elevation);
     if (things) { things.setHour(hour()); }
     { const low = 1 - smooth(14, 34, sun.elevation); const k = eveningShare(sun.elevation); FILL.value.setRGB(1 + k * (0.50 + 0.45 * low), 1 + k * (0.46 + 0.26 * low), 1 + k * (0.40 + 0.02 * low)); }
@@ -1632,7 +1600,7 @@ ${maskChunk || "#include <lights_fragment_begin>"}`)
   }
   // once a frame
   function live(dt, reduced) { if (things) { things.update(dt, reduced); } }
-  function light() { return { azimuth: sun.azimuth, elevation: sun.elevation, ...lit }; }
+  function light() { return { azimuth: sun.azimuth, elevation: sun.elevation, night: night(), ...lit }; }
   relight();
   function sunSite(out) { const v = frame.sunSite(sun.azimuth, sun.elevation); return out.set(v[0], v[1], v[2]).normalize(); }
   // Reuse the clock's lighting update for a new preset, without rebuilding the scene.
@@ -1672,16 +1640,43 @@ ${maskChunk || "#include <lights_fragment_begin>"}`)
   }
 
   /* the camera's room: an occupancy grid of the loaded place (frame metres, 4 m cells over 900 m
-     round the anchor), then every camera move is checked against it (clampOrbit) */
+     round the anchor), then every camera move is checked against it (clampOrbit). Those cells are too
+     wide for people: `street` is where they walk, on the rebuilt ground, as fine as the one grid of a
+     square built here, and `city` the plan of the 900 m, for the area map. */
   let grid = null; const GRID_SLICE = 6000;
+  let street = null, city = null;
   let stopGuard = null;
   const guardStats = { pulled: 0, lifted: 0, cells: 0 };
+  // the rebuilt ground's reach, in the frame: [x0, z0, x1, z1]
+  function floorBox() {
+    const all = new THREE.Box3(), one = new THREE.Box3(), m = new THREE.Matrix4(), inv = new THREE.Matrix4().copy(group.matrixWorld).invert();
+    for (const o of floors) { o.geometry.computeBoundingBox(); all.union(one.copy(o.geometry.boundingBox).applyMatrix4(m.multiplyMatrices(inv, o.matrixWorld))); }
+    return [all.min.x, all.min.z, all.max.x, all.max.z];
+  }
+  // The ground's detail weight knows the square from the streets round it: sand (red) or its own hard ground (blue).
+  function markSquare(g, cells, image, [e0, e1, n0, n1]) {
+    const w = Math.round((e1 - e0) / g.cell), h = Math.round((n1 - n0) / g.cell);
+    const i0 = Math.round((e0 - g.x0) / g.cell), j0 = Math.round((-n1 - g.z0) / g.cell);
+    const ctx = Object.assign(document.createElement("canvas"), { width: w, height: h }).getContext("2d", { willReadFrequently: true });
+    ctx.drawImage(image, 0, 0, w, h);
+    const px = ctx.getImageData(0, 0, w, h).data;
+    for (let j = 0; j < h; j++) {
+      for (let i = 0; i < w; i++) {
+        const k = (j + j0) * g.nx + i + i0, p = 4 * (j * w + i);
+        if (cells[k] === CELL.ASPHALT && Math.max(px[p], px[p + 2]) > 110) { cells[k] = CELL.PAVED; }
+      }
+    }
+  }
   async function buildGrid() {
     const [ax, az] = pack && pack.anchor ? [pack.anchor.e, -pack.anchor.n] : [0, 0];
     // Style 2 has small street furniture. Resolve a bench, not a four-metre block.
     const g = local ? makeGrid(-S.radius, S.radius, -S.radius, S.radius, 0.25)
       : makeGrid(ax - 450, ax + 450, az - 450, az + 450, 4);
     group.updateMatrixWorld(true);
+    const box = local ? null : floorBox();
+    const walk = local ? g : makeGrid(box[0], box[2], box[1], box[3], 0.25);
+    const plan = local ? null : makeGrid(ax - 450, ax + 450, az - 450, az + 450, 0.5);
+    const both = local ? [g] : [g, walk], wide = local ? [] : [g];
     const inv = new THREE.Matrix4().copy(group.matrixWorld).invert();
     const m = new THREE.Matrix4();
     const a = new THREE.Vector3(); const b = new THREE.Vector3(); const c = new THREE.Vector3();
@@ -1696,23 +1691,32 @@ ${maskChunk || "#include <lights_fragment_begin>"}`)
           for (let i = from; i + 2 < Math.min(n, from + GRID_SLICE * 3); i += 3) {
             const i0 = idx ? idx.getX(i) : i; const i1 = idx ? idx.getX(i + 1) : i + 1; const i2 = idx ? idx.getX(i + 2) : i + 2;
             a.fromBufferAttribute(pos, i0).applyMatrix4(m); b.fromBufferAttribute(pos, i1).applyMatrix4(m); c.fromBufferAttribute(pos, i2).applyMatrix4(m);
-            if (local && layer === "top") { markSolid(g, a, b, c); }
-            else { gridAdd(g, layer, a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z); }
+            if (plan) { gridDrape(plan, layer === "floor" || lanes.has(o) ? "floor" : "top", a, b, c); }
+            if (!layer) { continue; }
+            if (layer === "top") { markSolid(walk, a, b, c); }
+            for (const to of layer === "floor" ? both : wide) { gridAdd(to, layer, a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z); }
           }
         }, 0);
       }
     }
     for (const t of grown) { // the grown trees: a crown box each
       const r = t.radius; const x = t.e; const z = -t.n; const y = t.y + t.height;
-      gridAdd(g, "top", x - r, y, z - r, x + r, y, z + r, x - r, y, z + r);
-      gridAdd(g, "top", x + r, y, z - r, x + r, y, z + r, x - r, y, z - r);
+      for (const to of both) { gridAdd(to, "top", x - r, y, z - r, x + r, y, z + r, x - r, y, z + r); }
     }
     if (local) {
       // Kerbs are painted into the paving, with no height. Sample the paving
       // rings from outside in so the sharpest one owns each cell.
       g.edge = new Uint8Array(g.floor.length);
+      g.surface = new Uint8Array(g.floor.length);
       for (const o of floors) { await arrivals.work(() => markEdges(g, o), 1); }
     }
+    if (plan) {
+      const cells = await arrivals.work(() => cityCells(plan, S.levels, box), 0);
+      const square = pack.detail && await textures.get(pack.detail.weight.file);
+      if (square) { await arrivals.work(() => markSquare(plan, cells, square.image, pack.detail.box), 0); }
+      city = { x0: plan.x0, z0: plan.z0, cell: plan.cell, nx: plan.nx, nz: plan.nz, kinds: cells, limits: box };
+    }
+    street = walk;
     guardStats.cells = g.top.reduce((k, v) => k + (v > -Infinity ? 1 : 0), 0);
     return g;
   }
@@ -1732,7 +1736,7 @@ ${maskChunk || "#include <lights_fragment_begin>"}`)
     // The walkers use the world's axes in metres, before the site's yaw.
     // Use the same world-to-pack transform as the ground lightmap.
     point.set(x, 0, z).applyMatrix4(site.parent.matrixWorld).applyMatrix4(FRAME.value);
-    return clearGround(grid, point.x, point.z, radius);
+    return clearGround(street, point.x, point.z, radius);
   }
   const walkable = local ? Promise.all([ready, trees]).then(async () => {
     if (!failed) { grid = await buildGrid(); }
@@ -1847,10 +1851,11 @@ ${maskChunk || "#include <lights_fragment_begin>"}`)
   }
 
   return {
+    get gridReady() { return Boolean(grid); },
+    // what the area map draws: the cells and the grown trees, and where their frame lies in the site
+    get ground() { return grid && { grid: city || grid, limits: city?.limits, grown, x: group.position.x, z: group.position.z, turn: group.rotation.y }; },
     group, streetFog, walkable, clear, get yaw() { return frame.yaw; }, sunSite, light, near, ready, trees, shadowCasters, setTime,
     step, baked, aloft, grow, planted, look, live, hides, under, credits, clock, guard, removeSun, equirectIrradiance, createDaySky, DAY_SKY, // the sky's measure and the day's own, for real-env.js
-    metered() { return meter ? meter.read() : Promise.resolve(null); }, // for a check: the level and the stops now
-    bakedLight(on) { LM_ON.value = on ? 1 : 0; }, // for comparing: the ground with and without its baked light
     get pack() { return pack; }, get failed() { return failed; },
     onOpeningProgress(fn) {
       report = fn;

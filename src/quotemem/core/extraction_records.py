@@ -178,7 +178,7 @@ class ReadRequestSentenceV1(StrictModel):
     hidden: bool
     asked: list[Annotated[list[int], Field(min_length=2, max_length=2)]] = Field(
         default_factory=list[list[int]], exclude_if=lambda value: not value)
-    """What the request asks about, where another sentence of the source gives it."""
+    """The targets and limits marked in this source."""
 
     @model_validator(mode="after")
     def range_holds(self) -> Self:
@@ -326,7 +326,8 @@ class ErasedProposalV1(StrictModel):
     """An erased proposal's position and original source coordinates, without its text.
 
     Artifact ids are opaque locators: the erasure deliberately deletes their bodies.
-    The retained coordinates attribute completion to the original request.
+    The retained coordinates attribute completion to the original request. The statement
+    digest is keyed (``WithheldSeal.forgotten_key``).
     """
 
     position_key: PositionKey

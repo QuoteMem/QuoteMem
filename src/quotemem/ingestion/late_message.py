@@ -1,52 +1,70 @@
-"""Locate forgotten bytes in a late message before splitting it for providers."""
+"""Locate forgotten words in a late message before it is split for providers.
+
+Only what shows a forgotten fact by itself is hidden here: the words a forget withheld, said
+again as they were; a name or a code it took; what a request named in one word, with the clause
+that tells of it; and a value the forget sealed, beside its own subject and relation. Whether
+other words tell the fact again takes a reader. The review asks one before the Add is stored
+(``ingestion.repeat_check``).
+"""
 
 from __future__ import annotations
 
+import re
 import time
-from bisect import bisect_left
-from collections.abc import Iterator, Sequence
+from bisect import bisect_left, bisect_right
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from difflib import SequenceMatcher
-from typing import TYPE_CHECKING
+from operator import itemgetter
+from typing import TYPE_CHECKING, Any, Final
 
 from anyascii import anyascii
 
 from quotemem.core.early_check import letter_scripts
 from quotemem.core.entities import USER
 from quotemem.core.extraction_policy import learns_again
+from quotemem.core.forget_detail import _FIRST_PERSON  # pyright: ignore[reportPrivateUsage]
 from quotemem.core.forget_forms import form_digest
-from quotemem.core.forget_left import user_verb, value_candidates
-from quotemem.core.forget_match import clauses, negated, ties
-from quotemem.core.forget_reword import is_code, year_at
-from quotemem.core.forgotten_names import (
-    gives_name,
-    kind_of,
-    names_of,
-    occurrences,
-    tie_of,
-    written_form,
+from quotemem.core.forget_left import sum_ranges, user_verb
+from quotemem.core.forget_match import (
+    clauses,
+    name_request,
+    negated,
+    only_joins,
+    probe,
+    said_parts,
+    ties,
 )
-from quotemem.core.judge_structure import distinctive_words
-from quotemem.core.privacy import clause_words, fact_terms, shown_terms
+from quotemem.core.forget_reword import code_ranges, code_spans, is_code, year_at
+from quotemem.core.forgotten_names import occurrences, tie_of
+from quotemem.core.privacy import clause_words, fact_terms, leads, naming_value
+from quotemem.core.readability import WITHHELD_MARKER
 from quotemem.core.readmission import is_readmission
-from quotemem.core.recall_agent import content_terms, request_sentences, sentences
-from quotemem.core.relearn import RESTATE_TERMS, other_person
+from quotemem.core.recall_agent import request_sentences, sentences
+from quotemem.core.relearn import RESTATE_TERMS, by_user, later, other_person, pronoun
 from quotemem.core.retained_policy import read_released_extraction_config
 from quotemem.core.run_inputs import MESSAGE_ROLE_USER
-from quotemem.core.session_rollup import RESTATED_SHARE
 from quotemem.core.statement import folded, own_token, statement_digest, token_seq, token_spans
-from quotemem.core.written_names import name_words, near_spelling, unaccented
-from quotemem.forget_kernel.api import Surface
+from quotemem.core.written_names import name_words
+from quotemem.forget_kernel.api import NeedleKind, Surface
 from quotemem.forget_kernel.matcher import Matcher
 from quotemem.forget_kernel.needles import NeedleBuilder, text_values
 from quotemem.forget_kernel.surfaces import Row
-from quotemem.forget_kernel.views import SEPARATOR, View, apply, numeric_written
-from quotemem.ingestion.forget_requests import points_back
-from quotemem.ingestion.part_gate import different_action, gate_ranges, mapped_tokens, uncovered
-from quotemem.ingestion.relearn import asserts
+from quotemem.ingestion.forget_requests import (
+    after_tie,
+    whole_object,
+    whole_referent,
+)
+from quotemem.ingestion.part_gate import (
+    different_action,
+    gate_ranges,
+    mapped_tokens,
+    uncovered,
+)
+from quotemem.ingestion.relearn import asserts, only_names
 from quotemem.ingestion.resend_lexicon import asserts_personal_fact
 from quotemem.store.entity_ops import TxnRows
-from quotemem.store.forget_admission import after_action, value_phrases
+from quotemem.store.forget_admission import value_phrases
 from quotemem.store.forget_values import stored_forms
 from quotemem.store.indexed import TombstoneRows
 from quotemem.store.withheld_bytes import opened_tombstone, original_text
@@ -57,24 +75,10 @@ if TYPE_CHECKING:
     from quotemem.store.writer import Writer
 
 type Ranges = dict[int, list[tuple[int, int]]]
+type Words = tuple[str, ...]
 
-
-def _value_ranges(source: str, value: str, text: str) -> Iterator[tuple[int, int]]:
-    """A pet's Han name can also be the object of an unrelated action.
-
-    Require an overt subject and predicate before the object. A bare
-    mention, a naming or a reference to the animal remains protected.
-    """
-    named = tie_of(source)
-    bearer = kind_of(named[1] if named else source)
-    for start, end in occurrences(value, text):
-        if (bearer.animal and own_token(value[0]) and not bearer.shown(text)
-                and gives_name(source, value) and not gives_name(text, value)
-                and after_action(text[:start]) and len(token_seq(text[:start])) >= 2
-                and (asserts_personal_fact(text) or (
-                    end < len(text) and own_token(text[end]) and len(token_seq(text[end:])) == 1))):
-            continue
-        yield start, end
+_MARK: Final = re.compile(r"[,;，；](?!\d)\s*")
+"""What ends a clause inside a sentence, never the comma of a number ("1,200")."""
 
 
 def _translated_subject(names: tuple[str, ...], text: str) -> bool:
@@ -93,148 +97,6 @@ def _translated_subject(names: tuple[str, ...], text: str) -> bool:
     letters = "".join(token_seq(anyascii(opening)))
     return (letters.startswith(subject[0])
             and SequenceMatcher(None, subject, letters[:len(subject)]).ratio() >= 2 / 3)
-
-
-def _translated_place(names: tuple[str, ...], text: str) -> bool:
-    """Require the name at the end of the fact as well as its subject.
-
-    In a different script compare the transliteration at word boundaries.
-    Particles may follow a place. A change of the first consonant is
-    common between scripts. Never use a shared person's name on its own.
-    """
-    if text.isascii() or not _translated_subject(names, text):
-        return False
-    place = folded(names[-1])
-    if not 5 <= len(place) <= 64:
-        return False
-    # A likely rendering must be separate from the subject itself.
-    for word in token_seq(anyascii(text))[1:]:
-        form = word[:len(place)]
-        if len(form) == len(place) and sum(a != b for a, b in zip(
-                form, place, strict=True)) <= 1:
-            return True
-    return False
-
-
-def _matches(source: str, text: str) -> Iterator[tuple[int, int]]:
-    """Character ranges of known forms in one sentence, with its own subject."""
-    # A relation later in the sentence may be the listener or the object.
-    # Only a different leading subject in a single clause can clear the match.
-    names = name_words(source)
-    if len(names) >= 3 and source.startswith(" ".join(names[:2])) and source.rstrip(
-            ".!?").endswith(names[-1]):
-        if _translated_place(names, text):
-            yield 0, len(text)
-            return
-        if text.startswith(" ".join(names[:2])):
-            for word in name_words(text)[2:]:
-                if near_spelling(word, names[-1]):
-                    yield from occurrences(word, text)
-    words = token_seq(text)
-    lead = "".join(words[:3]) if words and own_token(words[0]) else " ".join(words[:2])
-    subjects = ties(lead)
-    if subjects and subjects.isdisjoint(ties(source)) and len(clauses(text)) <= 1:
-        return
-    named = tie_of(source)
-    if named:
-        yield from _value_ranges(source, named[0], text)
-        return
-    # Use the forget kernel's mapped views for whole identifiers, including
-    # numbers with separators different from those in the original quote.
-    builder = NeedleBuilder(USER, USER, 0)
-    for kind, value in text_values(source):
-        builder.add(value, kind, USER)
-    if builder.needles:
-        for hit in Matcher(builder.needles).scan(Row(Surface.EVIDENCE, USER, 0, text)):
-            if hit.whole_run:
-                yield hit.start, hit.end
-    # A short number followed by a different unit is a count in its own right.
-    figures = dict(numeric_written(source))
-    if figures:
-        # Short codes are below the kernel's long identifier threshold.
-        # Match the whole run, retaining offsets across digit separators.
-        digits, = apply(text, only=(View.DIGITS,))
-        offset = 0
-        for run in digits.text.split(SEPARATOR):
-            if len(run) >= 4 and run in figures:
-                yield digits.raw_span(offset, offset + len(run))
-            offset += len(run) + 1
-    for number, form in numeric_written(text):
-        if number in figures:
-            for start, end in occurrences(form, text):
-                suffix = token_seq(text[end:])
-                if len(number) < 4 and suffix and suffix[0] not in token_seq(source) and not (
-                        fact_terms(source) & fact_terms(text) - {number}):
-                    continue
-                yield start, end
-    values = set(value_candidates(source))
-    # In a reported "My dog Rex likes the park", both My and Rex can
-    # look like names. They identify the subject of the preference.
-    # Direct namings are handled above, even in a bare mention.
-    for value in tuple(values):
-        if not value or own_token(value[0]):
-            continue
-        before, _, after = source.partition(value)
-        prefix, suffix = token_seq(before), token_seq(after)
-        if (suffix and ties(suffix[0]) and not distinctive_words(value)) or (
-                prefix and ties(prefix[-1]) and len(suffix) >= 2
-                and not gives_name(source, value)):
-            values.remove(value)
-    # An identified value does not make its label a second value.
-    for phrase in (() if figures or builder.needles else value_phrases(source)):
-        terms = token_seq(phrase)
-        # A phrase can include the subject and predicate ("Rex likes the
-        # park"). Keep the final group of content words together, unless
-        # the reply names only part of the fact ("the oolong one").
-        start = len(terms)
-        while start and distinctive_words(terms[start - 1]):
-            start -= 1
-        obj = terms[start:]
-        if (len(obj) == 1 or distinctive_words(" ".join(obj)) <= distinctive_words(text)
-                or distinctive_words(text) <= distinctive_words(source)):
-            values.update(obj)
-        # An old one-object assertion may spell its object another way.
-        # Require the whole subject and predicate, including a multiword
-        # relation, and never extend the match into another clause.
-        original = token_seq(source)
-        if (len(terms) >= 3 and len(original) > len(terms) and words
-                and words[:-1] == original[:-1] and original[-len(terms):] == terms
-                and not own_token(words[-1][0]) and not words[-1].isdecimal()):
-            values.add(words[-1])
-    # In an unsegmented script match overlapping pairs, so a changed verb
-    # does not make the object invisible. Never use an isolated shared character.
-    if not figures:
-        values.update(term for term in fact_terms(source)
-                      if len(term) > 1 and own_token(term[0]))
-    # Singular and plural spellings of the same noun keep the same
-    # subject test. Restrict this to whole words, never a substring.
-    values.update(word for word in words if len(word) >= 4 and word + "s" in values)
-    # Compare accents on whole tokens, then locate the spelling actually
-    # present so combining marks never shift the original byte coordinates.
-    if not text.isascii() or not source.isascii():
-        plain = {unaccented(value) for value in values if not value.isdecimal()}
-        values.update(word for word in words if unaccented(word) in plain)
-    for value in values:
-        if value and not value.isdecimal():
-            yield from _value_ranges(source, folded(value), text)
-
-
-def sentence_ranges(source: str, text: str) -> Iterator[tuple[int, int]]:
-    """Locate a forgotten quote and its values in original character coordinates."""
-    yield from occurrences(folded(source), text)
-    for low, high in sentences(text):
-        for start, end in _matches(source, text[low:high]):
-            yield low + start, low + end
-
-
-def related_quote(statement: str, quote: str) -> tuple[str, ...]:
-    """Keep only clauses with evidence of the requested fact, when separable.
-
-    A dropped memory can quote two facts. If the quote is a translation
-    without shared terms, keep it as a source of known forms.
-    """
-    terms = fact_terms(statement)
-    return tuple(piece for piece in clauses(quote) if terms & fact_terms(piece)) or (quote,)
 
 
 def history_gate_ranges(indexes: Sequence[tuple[FormIndexV1, str]], text: str,
@@ -355,330 +217,312 @@ class LateProjection:
     reviews: dict[tuple[int, int, int], str]
 
 
-def _claims(statement: str) -> tuple[str, ...]:
-    """Keep coordinated objects with their predicate and its date.
+@dataclass(frozen=True, slots=True)
+class _Cut:
+    """What a forget withheld of one message: character offsets in its original text."""
 
-    The clause splitter also splits a list of places at a conjunction.
-    An object starting with a name and no separate subject can carry
-    the date of the entire list.
-    """
-    parts = tuple(p for p in clauses(statement, min_terms=0) if p)
-    if len(parts) < 2:
-        return (statement,)
-    result = [parts[0]]
-    offset = statement.index(parts[0]) + len(parts[0])
-    for number, part in enumerate(parts[1:], 1):
-        start = statement.index(part, offset)
-        # A denied alternative after a comma shares the preceding
-        # subject. Both values of that correction are forgotten.
-        separator = statement[offset:start].strip()
-        offset = start + len(part)
-        tokens = token_seq(part)
-        if separator in (",", "，") and tokens and negated(tokens[0]):
-            result[-1] += separator + part
-            continue
-        terms = fact_terms(part)
-        # A name followed by another action introduces a new subject.
-        labels = " ".join(word for word in part.split() if word[0].isupper() or word[0].isdigit())
-        # An unfinished subject can precede the conjunction.
-        # Two numbers on either side may also delimit a single interval.
-        linked = separator.isalpha() and not ties(part) and not user_verb(part) and (
-            (number == 1 and not fact_terms(parts[0]))
-            or (parts[number - 1][-1].isdecimal() and part[0].isdecimal()))
-        if linked or len(terms) < RESTATE_TERMS or (
-                terms <= fact_terms(labels) and not ties(part) and not user_verb(part)):
-            result[-1] += " " + part
-        else:
-            result.append(part)
-    return tuple(result)
+    source: str
+    start: int
+    end: int
+    user: bool
+
+    @property
+    def words(self) -> str:
+        return self.source[self.start:self.end]
+
+    @property
+    def asserted(self) -> bool:
+        return _asserted(self.source, request_sentences(self.source), self.start, self.end)
 
 
-def _same_claims(claims: tuple[str, ...], sentence: str) -> bool:
-    """Compare bindings after the caller has verified equal content."""
-    if len(claims) == 1:
-        return True
-    later = _claims(sentence)
-    # Two actions can share an object which moves next to the first
-    # action in the repeat. Do not pool them for a partial match.
-    if (len(claims) == 2 and len(later) == 1 and len(fact_terms(claims[0])) < RESTATE_TERMS
-            and not ties(claims[1]) and not user_verb(claims[1])):
-        return True
-    return {fact_terms(p) for p in claims} == {fact_terms(p) for p in later}
+@dataclass(frozen=True, slots=True)
+class _Taken:
+    """The words that show one forgotten fact by themselves."""
+
+    facts: frozenset[Words]
+    """Words that say all of it. They tell it wherever they stand."""
+    clauses: frozenset[Words]
+    """Words that were withheld with it. They tell it where they are whole clauses again."""
+    things: frozenset[str]
+    """What a request names in one word or by a name. It goes with the clause that tells of it
+    (`_told_of`)."""
+    names: frozenset[str]
+    """Other names, and a detail of one word that the forget cut out. They go wherever they
+    stand, and nothing else with them."""
+    codes: tuple[str, ...]
+    values: tuple[tuple[NeedleKind, str], ...]
 
 
-def _aligned_claims(claims: tuple[str, ...], parts: tuple[str, ...],
-                    terms: frozenset[str], years: set[str]) -> bool:
-    """Require independent support for each clause of a paraphrase.
+def _tokens(text: str) -> list[tuple[str, int, int]]:
+    """The words of a text and their places, one Chinese script for both."""
+    tokens = token_spans(text, original=True)
+    return tokens if text.isascii() else mapped_tokens(tokens)
 
-    Added words need not appear in the original. A clause that borrows
-    another claim's terms must still carry all its own, so exchanging
-    two objects cannot make either match.
-    """
-    if len(claims) < 2 or len(parts) != len(claims):
+
+def _words(text: str) -> Words:
+    return tuple(word for word, _, _ in _tokens(text))
+
+
+def _clause_spans(text: str, sentence: Iterable[tuple[int, int]]) -> list[tuple[int, int]]:
+    """The ranges of a text's sentences, and of the parts between the marks of one that has
+    several. A conjunction is no mark: "and" joins two places as well as two clauses."""
+    spans: list[tuple[int, int]] = []
+    for low, high in sentence:
+        spans.append((low, high))
+        marks = [mark.span() for mark in _MARK.finditer(text, low, high)]
+        if marks:
+            starts, ends = [low, *(end for _, end in marks)], [*(at for at, _ in marks), high]
+            spans += zip(starts, ends, strict=True)
+    return spans
+
+
+def _told_of(thing: str, text: str, sentence: Sequence[tuple[int, int]], start: int, end: int,
+             *, user: bool) -> tuple[int, int, bool]:
+    """What goes where a text names a ``thing`` at this place, and whether it tells of it there.
+
+    What is the person's own ("my job", never "my sister") is told by every clause that names it,
+    whoever is its subject. Anything else ("Dana", "sertraline", "my dog") exists without the
+    person. The clause that opens on it tells of it. Of any other clause only the name goes
+    ("I live in Leeds with Dana."), as in a question or a request, which tell nothing. A reply
+    loses no more than the name either: nobody could take the rest of it back."""
+    span = next((span for span in sentence if span[0] <= start < span[1]), None)
+    if span is None:
+        return start, end, False
+    parts = _clause_parts(text, *span)
+    at = next((i for i, (_, high) in enumerate(parts) if start < high), None)
+    if at is None:
+        return start, end, False
+    low, high = parts[at]
+    before = text[low:start]
+    opens = user and not pronoun(before, words := token_seq(before)) and all(
+        leads(word) or only_joins(word) for word in words)
+    own = _FIRST_PERSON.search(thing) is not None and not ties(thing)
+    if not (own or opens) or not asserts(text[low:high]) or (
+            clause_words(text[low:high]) <= clause_words(thing)):
+        return start, end, False
+    last = at
+    while opens and last + 1 < len(parts) and _goes_on(
+            text, parts[last][1], *parts[last + 1], thing):
+        last += 1
+    if at == 0 and last == len(parts) - 1:
+        return *span, True
+    return low, max(parts[last][1], end), True
+
+
+def _clause_parts(text: str, low: int, high: int) -> list[tuple[int, int]]:
+    """The clauses of a sentence, cut at its marks and conjunctions (`forget_match.clauses`) but
+    never inside a number ("1,200")."""
+    parts: list[tuple[int, int]] = []
+    for clause in filter(None, clauses(text[low:high], min_terms=0)):
+        start = text.index(clause, low)
+        low = start + len(clause)
+        if parts and start - parts[-1][1] == 1 and (
+                text[start - 2].isdigit() and text[start].isdigit()):
+            start = parts.pop()[0]
+        parts.append((start, low))
+    return parts
+
+
+def _goes_on(text: str, stop: int, start: int, end: int, thing: str) -> bool:
+    """Whether a clause goes on with what the one before it, up to ``stop``, says of the ``thing``
+    it opens on: no mark stands between them ("My dog is nine and nearly blind."), and it has no
+    subject of its own ("and we moved", "and Tomas starts school")."""
+    if any(mark in text[stop:start] for mark in ",，、;；。"):
         return False
-    for claim, part in zip(claims, parts, strict=True):
-        wanted = fact_terms(claim)
-        shown = terms & shown_terms(part)
-        shared = wanted & shown
-        if (len(shared) < max(RESTATE_TERMS, RESTATED_SHARE * len(wanted))
-                or not years & wanted <= shared or ties(part) != ties(claim)
-                or not (shown <= wanted or wanted <= shown)):
-            return False
-    return True
-
-
-def _assertions(statement: str, text: str, hits: list[tuple[int, int]],
-                translated: list[tuple[int, int]]) -> Iterator[tuple[int, int]]:
-    """Widen a value hit only where its own sentence also states the fact.
-
-    The words of a date or place can move to the front. Compare stems before
-    blanking, while the value is still present. In an unsegmented script the
-    move breaks pairs at the join, so require the characters and shared pairs.
-    A dictionary hit already requires both the value and a separate relation.
-    """
-    terms = fact_terms(statement)
-    words = clause_words(statement)
-    subjects = ties(statement)
-    claims = _claims(statement)
-    separate = {fact_terms(claim) for claim in claims if len(claims) > 1}
-    ordered = sorted(hits)
-    translations = sorted(translated)
-
-    def matches(piece: str, start: int) -> bool:
-        # A long import can contain many hits. Look only at the first one
-        # starting in this piece, never rescan the whole message per clause.
-        end = start + len(piece)
-        index = bisect_left(translations, (start, 0))
-        if index < len(translations) and translations[index][1] <= end:
-            return True
-        index = bisect_left(ordered, (start, 0))
-        if len(terms) < 2 or index == len(ordered) or ordered[index][1] > end:
-            return False
-        named = ties(piece)
-        if named and named.isdisjoint(subjects):
-            return False
-        shown = shown_terms(piece)
-        if separate:
-            return shown in separate or (terms == shown and _same_claims(claims, piece))
-        return terms <= shown or (len(terms & shown) >= 2 and words <= shown)
-
-    for low, high in request_sentences(text):
-        sentence = text[low:high]
-        pieces = clauses(sentence)
-        if len(pieces) < 2 or (words == clause_words(sentence) and _same_claims(claims, sentence)):
-            if matches(sentence, low):
-                yield low, high
-            continue
-        # A second independent clause must not come back on confirmation.
-        offset = 0
-        for piece in pieces:
-            start = sentence.index(piece, offset)
-            offset = start + len(piece)
-            if matches(piece, low + start):
-                yield low + start, low + offset
-
-
-def _ordinary(text: str) -> bool:
-    """Whether Latin words have no content term and write no number."""
-    return (letter_scripts(text).keys() <= {"LATIN"} and not content_terms(text)
-            and not any(character.isdigit() for character in text))
-
-
-def _inside_sentence(prefix: str) -> bool:
-    """Whether a capital after the prefix is internal to a sentence."""
-    before = prefix.rstrip()
-    return bool(before) and (before[-1].isalnum() or before[-1] in ",，、")
-
-
-def _opens(piece: str, hit: str, statement: str) -> bool:
-    """Whether ``hit`` is written in capitals in ``piece`` only because a sentence opens with
-    it: it names nothing, and the forgotten statement says none of its words ("Since I" of
-    "Since I like tea", "Would" of "Would you forget my rent"). Such words tell nothing of the
-    fact wherever they recur."""
-    places = [(piece[:start], piece[start:end])
-              for start, end in occurrences(folded(hit), piece) if piece[start].isupper()]
-    return bool(places) and not any(
-        name_words(run) or any(map(str.isdigit, run)) or _inside_sentence(before)
-        for before, run in places) and not clause_words(hit) & clause_words(statement)
-
-
-def _scope_hit(source: str, text: str, start: int, end: int, *, complete: bool) -> bool:
-    """Match a request without a supporting assertion, or its precise name or number."""
-    hit = text[start:end]
-    # The kernel can already have matched an identifier across a
-    # change of separators, without a literal occurrence in the source.
-    if next(text_values(hit), None) is not None:
+    clause = text[start:end]
+    first = next(iter(token_spans(clause, original=True)), None)
+    if first is None:
         return True
-    words = clause_words(source)
-    if complete and (token_seq(hit) == token_seq(source) or words and words <= clause_words(hit)):
-        return True
-    for left, right in occurrences(folded(hit), source):
-        before, after = source[:left], source[right:]
-        if any(map(str.isdigit, hit)):
-            # A fractional part of a price or time is not a separate number.
-            if not (before.endswith((".", ",", ":")) and before[-2:-1].isdigit()
-                    or after.startswith((".", ",", ":")) and after[1:2].isdigit()):
-                return True
-        elif name_words(source[left:right]) and (
-                _inside_sentence(before) or name_words(hit) and _inside_sentence(text[:start])):
-            return True
-    return False
+    if own_token(first[0]):
+        return by_user(clause, len(clause), thing) is None
+    return not leads(first[0]) and by_user(clause, first[2], thing) is None
 
 
-def _quoted_repeats(statement: str, quote: str, text: str,
-                    hits: list[tuple[int, int]]) -> Iterator[tuple[int, int]]:
-    """Check the original words when extraction used another language.
-
-    A withheld quote can supply the terms of a claim that the normalized
-    statement cannot. Keep only that quote's own candidate spans, and only
-    in a clause that also carries the rest of the claim. An insertion in
-    an unsegmented script may split an adjacent pair without losing either
-    character.
-    """
-    terms = fact_terms(quote)
-    if len(terms) < RESTATE_TERMS:
-        return
-    other_scripts = letter_scripts(quote).keys() - letter_scripts(statement).keys()
-    if not other_scripts and (terms & fact_terms(statement) or not asserts_personal_fact(quote)):
-        return
-    words = clause_words(quote)
-    ordered = sorted(set(hits))
-    # A translated cut can span several clauses. Only the complete
-    # quotation establishes their original bindings across the break.
-    if sum(bool(part) for part in clauses(quote, min_terms=0)) > 1:
-        for start, end in written_form(quote, text, folded=True):
-            index = bisect_left(ordered, (start, 0))
-            while index < len(ordered) and ordered[index][0] < end:
-                if ordered[index][1] <= end:
-                    yield ordered[index]
-                index += 1
-        return
-    for low, high in request_sentences(text):
-        offset = low
-        for part in clauses(text[low:high], min_terms=0):
-            start = text.index(part, offset)
-            offset = start + len(part)
-            index = bisect_left(ordered, (start, 0))
-            if index == len(ordered) or ordered[index][0] >= offset:
-                continue
-            shown = shown_terms(part)
-            if (not words <= shown or len(terms & shown) < RESTATE_TERMS
-                    or ties(part) != ties(quote)):
-                continue
-            while index < len(ordered) and ordered[index][0] < offset:
-                if ordered[index][1] <= offset:
-                    yield ordered[index]
-                index += 1
+def _asserted(text: str, sentence: Iterable[tuple[int, int]], start: int, end: int) -> bool:
+    """Whether every sentence these places lie in states something. A request to forget it
+    and a question state nothing."""
+    return all(asserts(text[low:high]) for low, high in sentence if low < end and start < high)
 
 
-def _bound_hits(statement: str, text: str, hits: list[tuple[int, int]],
-                *, loose: bool, sources: set[str], told: set[str]) -> Iterator[tuple[int, int]]:
-    """Require evidence from the hit's own clause for a detail of a larger fact.
+def _tells(text: str) -> bool:
+    """Whether a clause says enough to tell a fact by itself."""
+    terms = fact_terms(text)
+    return len(terms) >= RESTATE_TERMS or bool(terms) and (
+        user_verb(text) is not None or asserts_personal_fact(text))
 
-    The old quote can provide a spelling, but a fragment of that quote
-    cannot define a new fact. Count the forgotten statement's terms, even
-    when the candidate came from a much shorter piece of evidence.
-    """
-    terms = fact_terms(statement)
-    # A clipped answer replaces its question in sources. The whole
-    # answer can recur verbatim without any words of that question.
-    exact = {tuple(token_seq(source)) for source in sources}
-    values = value_phrases(statement)
-    names = names_of(statement)
-    years = {word for word, a, b in token_spans(statement) if word.isdecimal()
-             and year_at(statement, a, b)}
-    threshold = max(RESTATE_TERMS, RESTATED_SHARE * len(terms))
-    single = fact_terms(values[0]) if len(values) == 1 else frozenset[str]()
-    listed = clauses(statement, min_terms=0) if loose else ()
-    spelling = name_words(statement)
-    # Only a quote that states the fact can supply an alternative name
-    # for its value. A category may link many unrelated quote fragments.
-    alternatives = {folded(word) for piece in told for word in name_words(piece)}
-    claims = _claims(statement)
-    pending: list[tuple[int, int]] = []
-    for start, end in sorted(set(hits)):
-        hit = text[start:end]
-        shown = shown_terms(hit)
-        # An explicit name (including a nickname), an identifier and the
-        # sole value of a simple assertion are targets in their own right.
-        if (tuple(token_seq(hit)) in exact or folded(hit) in names
-                or next(text_values(hit), None) is not None
-                or (is_code(hit) and not years & shown)):
-            yield start, end
-        elif len(spelling) >= 3 and _translated_place(spelling, hit):
-            # The subject and object have already matched across scripts.
-            # Their transliterations need not share any literal stems.
-            yield start, end
-        elif not years and (
-                (len(single) == 1 and (single <= shown or not terms & shown
-                 and any(folded(word) in alternatives for word in name_words(hit))))
-                or (len(terms) <= 2 and (not terms & shown or loose or terms <= shown))
-                or (hit in listed and name_words(hit))
-                or any(near_spelling(hit, word) for word in spelling)):
-            yield start, end
-        elif len(claims) == 1 and len(terms & shown) >= threshold and years <= shown:
-            yield start, end
-        else:
-            pending.append((start, end))
-    if not pending:
-        return
-    bindings = [(fact_terms(claim), ties(claim)) for claim in claims]
-    for low, high in request_sentences(text):
-        offset = low
-        sentence = text[low:high]
-        # A pointing answer can identify one word of a multiword value.
-        # Require the matcher to have found it as the sole topic of the
-        # reply, with no new action or other named subject.
-        index = bisect_left(pending, (low, 0))
-        if index == len(pending) or pending[index][0] >= high:
+
+def _cuts(writer: Writer, scope: str, stone: Mapping[str, Any]) -> list[_Cut]:
+    """What the forget of a tombstone withheld. A rebuild keeps none of these words."""
+    found: list[_Cut] = []
+    for row in writer.get_rows("evidence", stone["source_evidence_ids"]):
+        if row is None or row["scope_id"] != scope:
             continue
-        if not user_verb(sentence) and not name_words(sentence) and any(
-                points_back(word) for word in token_seq(sentence)):
-            topic = distinctive_words(sentence)
-            if topic and any(topic <= distinctive_words(value) and not years & fact_terms(value)
-                             for value in values):
-                while index < len(pending) and pending[index][0] < high:
-                    left, right = pending[index]
-                    if right <= high and topic == distinctive_words(text[left:right]):
-                        yield left, right
-                    index += 1
-        sentence_terms = shown_terms(sentence)
-        complete = terms == sentence_terms and _same_claims(claims, sentence)
-        parts = (sentence,) if complete else clauses(sentence, min_terms=0)
-        aligned = _aligned_claims(claims, parts, terms, years)
-        for part in parts:
-            start = text.index(part, offset)
-            offset = start + len(part)
-            index = bisect_left(pending, (start, 0))
-            if index == len(pending) or pending[index][0] >= offset:
-                # A modifier can move past a conjunction, leaving the
-                # matcher with a hit only in the other clause. Withhold
-                # the repeated assertion, not the independent addition.
-                if len(claims) == 1 and terms <= sentence_terms and not loose:
-                    local = shown_terms(part)
-                    if (years <= local <= terms and len(local) > threshold
-                            and ties(part) == ties(statement)):
-                        yield start, offset
+        spans = [span for span in row["withheld_spans"] if span["run_id"] == stone["forget_run_id"]]
+        if not spans:
+            continue
+        source = original_text(writer, row)
+        raw, base = source.encode(), row["byte_start"]
+        for span in spans:
+            start = len(raw[:span["byte_start"] - base].decode())
+            words = raw[span["byte_start"] - base:span["byte_end"] - base].decode()
+            if words != WITHHELD_MARKER:
+                found.append(_Cut(source, start, start + len(words),
+                                  row.get("role") == MESSAGE_ROLE_USER))
+    return found
+
+
+def withheld_words(writer: Writer, scope: str, stone: Mapping[str, Any], *, topic: bool,
+                   ) -> tuple[str, ...]:
+    """What the forget of a tombstone took of what the person had stated, as they said it, where
+    the statement does not say it: it only names the ``topic`` of a request ("the old
+    address"), or has other words for it, those of another language for example."""
+    terms = fact_terms(stone["statement"])
+    return tuple(dict.fromkeys(
+        cut.words for cut in _cuts(writer, scope, stone)
+        if cut.user and _tells(cut.words) and cut.asserted
+        and (topic or len(terms & (said := fact_terms(cut.words))) < min(
+            RESTATE_TERMS, len(said)))))
+
+
+def _withheld_clauses(cut: _Cut, statement: str) -> Iterator[str]:
+    """The whole clauses of a cut that tell of the fact.
+
+    A cut can hold other facts too. Where no clause shares a word with the statement, it was
+    told in another language, and each may be the one.
+    """
+    if not cut.asserted:
+        return
+    whole = [text for low, high in _clause_spans(cut.source, request_sentences(cut.source))
+             if low < cut.end and cut.start < high
+             and _words(text := cut.source[low:high])
+             == _words(cut.source[max(low, cut.start):min(high, cut.end)])]
+    terms = fact_terms(statement)
+    yield from filter(_tells, [text for text in whole if terms & fact_terms(text)] or whole)
+
+
+def _thing(text: str) -> str | None:
+    """The one word in which a text names its thing, with what leads up to it ("the abortion",
+    "sertraline" of "the thing about sertraline"), or None. Someone of the person's ("the thing
+    about my sister") only tells whose thing it is."""
+    named = text
+    if len(fact_terms(text)) >= RESTATE_TERMS:
+        named = whole_object(probe(text))
+        if named == text or ties(text) or not value_phrases(text):
+            return None
+    return folded(named) if len(fact_terms(named)) == 1 else None
+
+
+def _codes(text: str) -> Iterator[str]:
+    """The codes and long numbers a text gives. A year, a date and a price name no thing."""
+    for start, end in code_ranges(text):
+        if is_code(text[start:end]) and _names_a_thing(text, start, end):
+            yield text[start:end]
+
+
+def _names_a_thing(text: str, start: int, end: int) -> bool:
+    """Whether a number of a text is neither a year nor an amount of money there."""
+    return not year_at(text, start, end) and not any(
+        low < end and start < high for low, high in sum_ranges(text))
+
+
+def _taken(statement: str, run: Mapping[str, Any] | None, cuts: Sequence[_Cut]) -> _Taken:
+    """What a forgotten statement, and what its forget (``run``) withheld, show by themselves.
+
+    A statement can only name what to forget ("the old address"). A sentence with these words
+    tells nothing yet, and only what the person themself told counts. Where the run took the
+    answer and none of the question's words, the question tells nothing but the names in it.
+    """
+    asked, _, answered = statement.partition(" — ")
+    topic = run is not None and only_names(run, asked)
+    question, stated, answer = asked, clause_words(asked), _words(answered)
+    others = [cut.words for cut in cuts if _words(cut.words) != answer]
+    if answer and len(others) < len(cuts) and not any(
+            stated & clause_words(words) for words in others):
+        asked, stated = "", frozenset[str]()
+    named = [thing for source in (asked, *(cut.words for cut in cuts if cut.user))
+             if topic and (thing := _thing(source))]
+    # The request's own words for its thing. Another word that was cut out is a detail of it.
+    things = {thing for thing in named if topic and fact_terms(thing) == fact_terms(
+        whole_object(probe(asked)))}
+    facts, told = set[Words](), set[Words]()
+    if stated and not topic:
+        facts.add(_words(asked))
+    elif stated and folded(asked) not in named:
+        told.add(_words(asked))
+    if answered:
+        told.add(_words(answered))
+    for cut in cuts:
+        if _tells(cut.words):
+            told.add(_words(cut.words))
+        if topic and not cut.user:
+            continue
+        if not topic and stated and stated <= clause_words(cut.words):
+            facts.add(_words(cut.words))
+        for clause in _withheld_clauses(cut, statement):
+            whole = topic and len(fact_terms(clause)) >= RESTATE_TERMS
+            (facts if whole else told).add(_words(clause))
+    given = tie_of(question)
+    names = {given[0] if given is not None else naming_value(question.strip()),
+             *(request.given for request in name_request(question))}
+    sources = [asked, answered, *(cut.words for cut in cuts if topic and cut.user)]
+    # One Han character is part of too many words to be anybody's name by itself.
+    names = {name for name in names if name and (
+        len(tokens := token_seq(name)) > 1 or tokens and not own_token(tokens[0]))}
+    if topic:
+        # A request lists names ("Tamsin and Theo") or says whose they are ("my friend Tamsin").
+        listed = whole_object(probe(asked))
+        things.update(part for part in said_parts(listed)
+                      if part and part == " ".join(name_words(part)))
+        if (who := after_tie(listed)) and whole_referent(who):
+            things.add(who)
+    return _Taken(
+        frozenset(facts), frozenset(told), frozenset(things),
+        frozenset(names.union(named) - things),
+        tuple(dict.fromkeys(code for source in sources for code in _codes(source))),
+        tuple(dict.fromkeys(
+            (kind, value) for source in sources for kind, value in text_values(source)
+            if kind is NeedleKind.SECRET or "@" in value)))
+
+
+def _said_again(taken: _Taken, text: str, *, user: bool) -> Iterator[tuple[int, int, bool]]:
+    """Where a text of the ``user`` or of a reply shows a forgotten fact by itself, and whether
+    it tells the fact there."""
+    tokens = _tokens(text)
+    words = [word for word, _, _ in tokens]
+    sentence = request_sentences(text)
+    whole: dict[tuple[int, int], tuple[int, int]] = {}
+    for low, high in _clause_spans(text, sentence):
+        first = bisect_left(tokens, low, key=itemgetter(1))
+        last = bisect_right(tokens, high, key=itemgetter(2)) - 1
+        if first <= last:
+            whole[first, last] = low, high
+    opens, closes = {first for first, _ in whole}, {last for _, last in whole}
+    for said in taken.facts | taken.clauses:
+        for at in range(len(words) - len(said) + 1 if said else 0):
+            last = at + len(said) - 1
+            if words[at] != said[0] or tuple(words[at:last + 1]) != said or (
+                    said not in taken.facts and not (at in opens and last in closes)):
                 continue
-            shown = shown_terms(part)
-            shared = terms & shown
-            if len(shared) < RESTATE_TERMS:
-                continue
-            # A terse reply can repeat just one of several claims, with
-            # its verb left implicit. All its terms must occur together
-            # in that claim, never gathered across separate clauses.
-            if len(claims) == 1:
-                if len(shared) < threshold or not years <= shared:
-                    continue
-            elif not (complete or aligned) and not any(
-                    shown <= claim and years & claim <= shown and ties(part) == subjects
-                    and len(shared) >= RESTATED_SHARE * len(claim)
-                    for claim, subjects in bindings):
-                continue
-            while index < len(pending) and pending[index][0] < offset:
-                if pending[index][1] <= offset:
-                    yield pending[index]
-                index += 1
+            # A clause that says nothing else goes with its closing mark.
+            start, end = whole.get((at, last), (tokens[at][1], tokens[last][2]))
+            yield start, end, _asserted(text, sentence, start, end)
+    for thing in taken.things:
+        for start, end in occurrences(thing, text):
+            yield _told_of(thing, text, sentence, start, end, user=user)
+    for name in taken.names:
+        for start, end in occurrences(name, text):
+            yield start, end, False
+    for code in taken.codes:
+        for start, end in code_spans(code, text):
+            if _names_a_thing(text, start, end):
+                yield start, end, False
+    if taken.values:
+        builder = NeedleBuilder(USER, USER, 0)
+        for kind, value in taken.values:
+            builder.add(value, kind, USER)
+        for hit in Matcher(builder.needles).scan(Row(Surface.EVIDENCE, USER, 0, text)):
+            if hit.whole_run:
+                yield hit.start, hit.end, False
 
 
 def forgotten_ranges(writer: Writer, scope: str, request: AddRequestV1,
@@ -689,7 +533,7 @@ def forgotten_ranges(writer: Writer, scope: str, request: AddRequestV1,
         writer: The store receiving the Add.
         scope: The authenticated user's scope.
         request: Original request, unchanged for replay.
-        received: Receipt time in milliseconds.
+        received: Receipt time in milliseconds, on this server's clock.
 
     Returns:
         LateProjection: Byte coordinates by ordinal and review digests by exact span.
@@ -697,6 +541,7 @@ def forgotten_ranges(writer: Writer, scope: str, request: AddRequestV1,
     result = LateProjection({}, {})
     if not writer.get_counter(f"tombstone_seq:{scope}"):
         return result
+    received = writer.received_at(scope, request, received)
     query = TombstoneRows(scope_kind="user", scope_id=scope)
     txn = TxnRows(writer, query.scope_kind, scope, 0, 0, "")
     found: Ranges = {}
@@ -712,11 +557,20 @@ def forgotten_ranges(writer: Writer, scope: str, request: AddRequestV1,
         # again from then on. A reply about it can come until the forget ran, and an
         # Add it overtook was received before it, whatever date its messages carry.
         run = writer.get_row("run", stone["forget_run_id"])
-        ran = at if run is None else max(at, run["created_at"])
-        old = [(i, msg.content) for i, msg in enumerate(request.messages)
+        ran = None if run is None else run["created_at"]
+        old = {i: msg.content for i, msg in enumerate(request.messages)
                if received <= at or msg.undated_import or queued
-               or (msg.timestamp is not None and msg.timestamp - ahead <= (
-                   at if msg.role == MESSAGE_ROLE_USER else ran))]
+               or (msg.timestamp is not None and (
+                   not later(received, msg.timestamp - ahead, at, ran)
+                   if msg.role == MESSAGE_ROLE_USER
+                   else msg.timestamp - ahead <= max(at, ran or at)))}
+        cuts = _cuts(writer, scope, stone) if old else []
+        # On the identical source the recorded cut is exact. Matching the statement
+        # again can hide values the person explicitly kept.
+        copies = [(i, cut) for i, text in old.items() for cut in cuts if cut.source == text]
+        for i, cut in copies:
+            old.pop(i, None)
+            found.setdefault(i, []).append((cut.start, cut.end))
         forms = stored_forms(writer, scope, stone["object_id"])
         if forms is not None and forms.gate is not None:
             if teaching is None:
@@ -724,158 +578,63 @@ def forgotten_ranges(writer: Writer, scope: str, request: AddRequestV1,
                 policy = None if pointer is None else read_released_extraction_config(
                     writer, pointer["value"]["current_release_ref"])
                 teaching = bool(policy and learns_again(policy.parameters.chat_forget))
-            earlier = {ordinal for ordinal, _ in old}
-            unresolved: list[tuple[int, str]] = []
             for i, message in enumerate(request.messages):
                 text = message.content
-                fresh = i not in earlier and message.role == MESSAGE_ROLE_USER
+                if any(i == copy for copy, _ in copies):
+                    continue
+                fresh = i not in old and message.role == MESSAGE_ROLE_USER
                 decisions = list(gate_ranges(
                     forms.gate, forms, text, entity=stone["entity_id"],
                     bindings=message.entity_bindings or ()))
                 for hit in decisions:
-                    if hit.independent or (fresh and teaching and asserts(text[hit.start:hit.end])):
+                    tells = not hit.independent and asserts(text[slice(*hit.assertion)])
+                    if hit.independent or (fresh and teaching and tells):
                         continue
                     found.setdefault(i, []).append((hit.start, hit.end))
-                    if hit.review and asserts(text[hit.start:hit.end]):
+                    if hit.review and tells:
                         reviews[i, hit.start, hit.end] = stone["statement_digest"]
-                if i in earlier:
+                if i in old:
                     # No role reading can clear an uncertain spelling. Run
                     # the import guard on the still unread portions only.
-                    rest = uncovered(text, decisions)
-                    if rest.strip():
-                        unresolved.append((i, rest))
-            old = unresolved
-        if not old:
+                    old[i] = uncovered(text, decisions)
+        if not copies and not any(text.strip() for text in old.values()):
             continue
         opened = opened_tombstone(writer, stone)
         assert opened is not None
         statement = opened["statement"]
-        sources = {statement}
-        # A scope-only seed can consist solely of the request and
-        # acknowledgements. A user's own withheld assertion is stronger
-        # evidence even when extraction made no memory of it.
-        loose = run is not None and run.get("target_kind") == "scope"
-        asked = statement.partition(" — ")[0]
-        own: set[tuple[int, int]] = set()
-        named = tie_of(statement)
-        pieces: set[str] = set()
-        # Pieces of a quote that says every word of the statement, or of what was asked where the
-        # statement is the request with its answer. They hold no other spelling of the value.
-        told: set[str] = set()
-        # A scoped forget may have cut only the requested detail out of
-        # a longer assertion. Only an actual cut covering the statement
-        # warrants withholding the rest of that assertion on a later Add.
-        words = clause_words(statement)
-        answer = token_seq(statement.partition(" — ")[2])
-        stated = clause_words(statement.partition(" — ")[0]) if answer else words
-        whole = False
-        copies: dict[str, list[tuple[int, int]]] = {}
-        for row in writer.get_rows("evidence", stone["source_evidence_ids"]):
-            if row is None or row["scope_id"] != scope:
-                continue
-            for span in row["withheld_spans"]:
-                if span["run_id"] == stone["forget_run_id"]:
-                    raw = original_text(writer, row).encode()
-                    base = row["byte_start"]
-                    quote = raw[span["byte_start"] - base:span["byte_end"] - base].decode()
-                    if loose and row.get("role") == MESSAGE_ROLE_USER and asserts(quote):
-                        # The parser can leave an indirect instruction in
-                        # the cut. Only one message containing the request
-                        # as a complement can be the instruction itself.
-                        own.add((row["ingested_commit_seq"], row["ordinal"]))
-                        loose = len(own) == 1 and not (
-                            user_verb(quote) or asserts_personal_fact(quote)) and any(
-                            token_seq(quote[:start])
-                            for start, _ in occurrences(folded(asked), quote))
-                    if len(quote.encode()) < len(raw):
-                        start = len(raw[:span["byte_start"] - base].decode())
-                        copies.setdefault(raw.decode(), []).append((start, start + len(quote)))
-                    if answer and token_seq(quote) == answer:
-                        # Projection.claim includes the question for matching
-                        # at forget time. Its topic is still a readable fact.
-                        sources.discard(statement)
-                        sources.add(quote)
-                        continue
-                    quoted = clause_words(quote)
-                    whole |= bool(words) and words <= quoted
-                    complete = bool(stated) and stated <= quoted
-                    if complete and words <= quoted and len(clauses(quote, min_terms=0)) > 1:
-                        # A conjunction may join two objects of one verb.
-                        # Keep the original cut on a literal repeat, but
-                        # never carry a separate assertion along with it.
-                        for i, text in old:
-                            for a, b in occurrences(folded(quote), text):
-                                if words == quoted:
-                                    found.setdefault(i, []).append((a, b))
-                                else:
-                                    found.setdefault(i, []).extend(
-                                        (a + left, a + right)
-                                        for left, right in sentence_ranges(statement, text[a:b]))
-                    for piece in related_quote(statement, quote):
-                        if named and occurrences(named[0], piece):
-                            for i, text in old:
-                                found.setdefault(i, []).extend(occurrences(folded(piece), text))
-                        else:
-                            pieces.add(piece)
-                            if complete:
-                                told.add(piece)
-        for i, text in old:
-            # On the identical source the recorded cut is exact. Matching the whole
-            # former statement again can hide values the person explicitly kept.
-            if not whole and text in copies:
-                found.setdefault(i, []).extend(copies[text])
-                continue
-            if forms and different_action(forms, statement, text):
-                continue
-            translated = list(translated_ranges([(forms, statement)], text)) if forms else []
-            hits = [(start, end) for source in sources
-                    for start, end in sentence_ranges(source, text)
-                    if not loose or _scope_hit(source, text, start, end, complete=True)]
-            # A cut can also hold an ordinary word of its sentence ("Please"), which
-            # tells nothing of the fact wherever it recurs.
-            repeated: list[tuple[int, int]] = []
-            for piece in pieces:
-                candidates = [(start, end) for start, end in sentence_ranges(piece, text)
-                              if not _ordinary(text[start:end]) and not (
-                                  piece in told and _opens(piece, text[start:end], statement))
-                              and (not loose or _scope_hit(piece, text, start, end, complete=(
-                                  piece in told or not clause_words(piece) <= words)))]
-                hits.extend(candidates)
-                if candidates and not loose:
-                    repeated.extend(_quoted_repeats(statement, piece, text, candidates))
-            if hits:
-                hits = list(_bound_hits(statement, text, hits, loose=loose, sources=sources,
-                                        told=told))
-                hits.extend(repeated)
-            if not hits and not translated:
-                continue
-            ranges = found.setdefault(i, [])
-            ranges.extend(hits)
-            ranges.extend(translated)
-            if whole:
-                for start, end in _assertions(statement, text, hits, translated):
-                    ranges.append((start, end))
-                    if asserts(text[start:end]):
-                        reviews[i, start, end] = statement_digest(statement)
+        taken = _taken(statement, run, cuts)
+        for i, cut in copies:
+            # A detail cut out of what the person still tells is nothing to decide on.
+            if cut.asserted and _words(cut.words) in taken.facts or any(
+                    _withheld_clauses(cut, statement)):
+                reviews[i, cut.start, cut.end] = statement_digest(statement)
+        for i, text in old.items():
+            again = list(_said_again(
+                taken, text, user=request.messages[i].role == MESSAGE_ROLE_USER))
+            if forms is not None and not different_action(forms, statement, text):
+                again += ((start, end, False)
+                          for start, end in translated_ranges([(forms, statement)], text))
+            for start, end, tells in again:
+                found.setdefault(i, []).append((start, end))
+                if tells:
+                    reviews[i, start, end] = statement_digest(statement)
     for i, ranges in found.items():
-        if not ranges:
-            continue
         text = request.messages[i].content
         offsets = [0]
         for char in text:
             offsets.append(offsets[-1] + len(char.encode()))
-        merged: list[tuple[int, int]] = []
+        merged: list[tuple[int, int, str | None]] = []
         for start, end in sorted(ranges):
+            digest = reviews.get((i, start, end))
             if merged:
-                low, high = merged[-1]
+                low, high, before = merged[-1]
                 # Keep adjacent decisions separate in unspaced scripts.
-                if start < high or (start == high and (i, low, high) not in reviews
-                                    and (i, start, end) not in reviews):
+                if start < high or (start == high and before is None and digest is None):
                     merged.pop()
-                    start, end = low, max(end, high)
-            merged.append((start, end))
-        result.ranges[i] = [(offsets[start], offsets[end]) for start, end in merged]
-        for start, end in merged:
-            if (digest := reviews.get((i, start, end))) is not None:
+                    start, end, digest = low, max(end, high), before or digest
+            merged.append((start, end, digest))
+        result.ranges[i] = [(offsets[start], offsets[end]) for start, end, _ in merged]
+        for start, end, digest in merged:
+            if digest is not None:
                 result.reviews[i, offsets[start], offsets[end]] = digest
     return result

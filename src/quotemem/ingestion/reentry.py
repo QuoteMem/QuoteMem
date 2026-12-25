@@ -47,7 +47,6 @@ touch writes remain with the judge and the Writer.
 
 from __future__ import annotations
 
-from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Final, Literal
@@ -470,22 +469,6 @@ def touch(
                           reviewed_input)
 
 
-def fence_failure_code(candidate: PendingCandidateV1, *, borrowed: bool) -> ReasonCode:
-    """Return the code of a re-entered member whose component failed the fence.
-
-    Args:
-        candidate (PendingCandidateV1): The selected row.
-        borrowed (bool): Whether this round borrowed its recorded verdict.
-
-    Returns:
-        ReasonCode: ``target_changed_repeated`` (explicit) when a borrowed
-            ``target_changed`` member fails again, else ``target_changed``.
-    """
-    if borrowed and candidate.reason_code == "target_changed":
-        return "target_changed_repeated"
-    return "target_changed"
-
-
 # Round 2 -----------------------------------------------------------------------------
 
 
@@ -525,30 +508,6 @@ def round2_review(*, round1_wake: str, round2_wake: str) -> bool:
         bool: True when the wake key changed; otherwise it stays pending.
     """
     return round2_wake != round1_wake
-
-
-@dataclass(frozen=True, slots=True)
-class ReentryCensusV1:
-    """Content-free re-entry action counts for the completion census.
-
-    ``pending_selectable`` counts the pre-cap population; the four actions
-    count selected, rebuilt members. Expiries are separate dispositions.
-    """
-
-    pending_selectable: int
-    unreviewed: int = 0
-    review: int = 0
-    borrow: int = 0
-    quiet: int = 0
-
-    @classmethod
-    def of(cls, pending_selectable: int, actions: Iterable[ReentryAction]) -> ReentryCensusV1:
-        """Count the actions once; refuse an impossible pre-cap population."""
-        counts = Counter(actions)
-        if pending_selectable < sum(counts.values()):
-            raise ValueError("Re-entry actions exceed the selectable population")
-        return cls(pending_selectable, counts["unreviewed"], counts["review"],
-                   counts["borrow"], counts["quiet"])
 
 
 @dataclass(frozen=True, slots=True)
@@ -624,11 +583,8 @@ class ReentryStage:
                 ) or row.status != "pending":
                     raise QuoteMemError("parity_mismatch", "Candidate page differs from its scope")
                 candidate = pending_candidate(row)
-                if candidate.position_key in rows or (
-                    after is not None and row.object_id <= after
-                ):
-                    raise QuoteMemError("parity_mismatch",
-                                        "Candidate page repeats or reorders a row")
+                if candidate.position_key in rows:
+                    raise QuoteMemError("parity_mismatch", "Candidate pages repeat a position")
                 after = row.object_id
                 rows[candidate.position_key] = row
             if len(page) < MAX_PAGE_SIZE:

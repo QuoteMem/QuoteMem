@@ -1,4 +1,4 @@
-/* QuoteMem memory universe: the worker that makes a real place's pictures small (real-twin.js starts it
+/* The worker that makes a real place's pictures small (real-twin.js starts it
    through real-grow.js's createGrower; the jobs are real-twin-blocks.js). A message {id, job, args} is
    answered by {id, out} with its arrays handed over, not copied, or by {id, error}. */
 

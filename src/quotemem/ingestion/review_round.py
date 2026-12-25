@@ -34,6 +34,7 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence, Set
 from dataclasses import dataclass, field, replace
+from types import MappingProxyType
 from typing import Any, Final, Protocol, get_args, runtime_checkable
 
 from quotemem.core.add_read_view import (
@@ -126,7 +127,6 @@ from quotemem.core.written_names import (
     name_words,
     position_spellings,
     spelled_apart,
-    store_as_written,
 )
 from quotemem.identity.records import AMBIGUOUS
 from quotemem.ingestion.confirmed_code import same_capture
@@ -577,11 +577,11 @@ def unit_spellings(proposals: Sequence[ProposalV2], view: AddReadView, reader: L
 
 def _may_hold_apart(proposal: ProposalV2, view: AddReadView) -> bool:
     """Whether a position may store a fact apart from a stored one: a referent kept as written,
-    or, under ``written_names.store_as_written``, a primary anchor of a stored entity another
-    spelling of whose names the statement or quotes write (`_apart_spellings`)."""
+    or a primary anchor of a stored entity another spelling of whose names the statement or
+    quotes write (`_apart_spellings`)."""
     if any(kept_as_written(choice) for choice in proposal.anchors):
         return True
-    if not store_as_written() or not proposal.anchors:
+    if not proposal.anchors:
         return False
     primary = proposal.anchors[0]
     entity = view.entity(primary.entity_id) if isinstance(primary, ExistingChoiceV1) else (
@@ -666,17 +666,6 @@ class RoundPreparationV1:
     def review(self) -> tuple[ReviewMemberV1, ...]:
         """The members for ``JudgeStage.review(members, round)``, in canonical order."""
         return tuple(item for member in self.members if (item := member.review) is not None)
-
-    @property
-    def actions(self) -> dict[PositionKey, ReentryAction]:
-        """Each re-entered, not expired member's action, for `ReentryCensusV1.of`."""
-        return {member.position_key: member.action for member in self.members
-                if member.action is not None}
-
-    @property
-    def expired(self) -> tuple[PositionKey, ...]:
-        """The re-entered members whose rows expire at this rebuild."""
-        return tuple(member.position_key for member in self.members if member.expire)
 
     def member(self, key: PositionKey) -> PreparedMemberV1:
         """Return one member by position."""
@@ -1146,7 +1135,7 @@ def _target(target: NominatedTargetV1, handles: Mapping[HandleKey, str],
 
 def resolution_member(
     prepared: PreparedMemberV1, judged: JudgedMemberV1 | None, view: AddReadView, *,
-    bind: ContentBinder,
+    bind: ContentBinder, denied: bool = False,
 ) -> ResolutionMemberV1:
     """Build one member's resolution input from its nomination and judge outcome.
 
@@ -1164,6 +1153,8 @@ def resolution_member(
             None when the judge did not see it.
         view (AddReadView): The round's pin.
         bind (ContentBinder): The workspace's keyed binder (handles).
+        denied (bool): A vote found that it states a forgotten fact, whatever the judge
+            says of it (``repeat_check``).
 
     Returns:
         ResolutionMemberV1: The member as ``resolve`` reads it.
@@ -1181,6 +1172,8 @@ def resolution_member(
     verdict = None
     if prepared.invalidated:
         settled = "evidence_invalidated"
+    elif denied:
+        settled = "denied_by_forget"
     elif prepared.action == "quiet" and prepared.pending is not None:
         settled = prepared.pending.reason_code
     elif prepared.review is None or judged is None:
@@ -1420,9 +1413,9 @@ def _written(members: Iterable[PreparedMemberV1], view: AddReadView,
              ) -> dict[tuple[PositionKey, int], tuple[str, str, frozenset[str]]]:
     """By position and slot, the entity key and type a slot is stored under as written when the
     judge finds its identity ``ambiguous`` (``resolve``'s ``written``), with the type a commit
-    mints it with and the stored entities it is held apart from (``resolve``'s ``held``), under
-    ``written_names.store_as_written``: a referent kept as written (`is_as_written`), under its
-    own key, held apart from its candidates; and the primary slot of a member whose statement
+    mints it with and the stored entities it is held apart from (``resolve``'s ``held``): a
+    referent kept as written (`is_as_written`), under its own key, held apart from its
+    candidates; and the primary slot of a member whose statement
     or quotes write another spelling of the name of the stored entity it nominates
     (`_apart_spellings`: "Cristina moved to Lisbon." beside a stored Christina), of the stored
     entity's type, held apart from it, under the ``as_written_key`` of the position's unit,
@@ -1436,8 +1429,6 @@ def _written(members: Iterable[PreparedMemberV1], view: AddReadView,
     everything about that stored entity reaches the fact (``service/forget_statement``'s
     ``_held_due`` and ``_held_with``)."""
     found: dict[tuple[PositionKey, int], tuple[str, str, frozenset[str]]] = {}
-    if not store_as_written():
-        return found
     for prepared in members:
         member = prepared.loaded.member
         key = member.position_key
@@ -1551,8 +1542,6 @@ def _spellings(members: Iterable[PreparedMemberV1], view: AddReadView,
     for the cat Max); for a referent kept as written, the names its statement writes ("Jhon").
     A judge whose reason names one may doubt only whom it means (`_spelled`)."""
     found: dict[tuple[PositionKey, int], frozenset[str]] = {}
-    if not store_as_written():
-        return found
     for prepared in members:
         member = prepared.loaded.member
         written = name_words(member.statement)
@@ -2212,6 +2201,23 @@ class RoundCommitInputsV1:
     mints: dict[str, MintV1]
 
 
+def _resting(
+    resolution: MemberResolutionV1, kept: Mapping[QuoteSpanV1, tuple[QuoteSpanV1, ...]],
+) -> MemberResolutionV1:
+    """The resolution, its write resting on what ``kept`` leaves of each quote it names."""
+    if resolution.write is None or not kept:
+        return resolution
+
+    def left(group: tuple[QuoteSpanV1, ...]) -> tuple[QuoteSpanV1, ...]:
+        return tuple(dict.fromkeys(part for quote in group for part in kept.get(quote, (quote,))))
+
+    return resolution.model_copy(update={"write": resolution.write.model_copy(update={
+        "groups": tuple(map(left, resolution.write.groups)),
+        "ended": tuple(ended if ended.required_group is None else ended.model_copy(
+            update={"required_group": left(ended.required_group)})
+            for ended in resolution.write.ended)})})
+
+
 def round_commit_inputs(
     prepared: RoundPreparationV1, judged: Iterable[JudgedMemberV1], view: AddReadView, *,
     bind: ContentBinder, weights: Mapping[str, float],
@@ -2219,6 +2225,9 @@ def round_commit_inputs(
     context: Sequence[PreparedMemberV1] = (),
     kind_bound: bool = False,
     request_ranges: Mapping[tuple[str, int], RequestRanges] | None = None,
+    denied: Mapping[PositionKey, tuple[QuoteSpanV1, ...]] = MappingProxyType({}),
+    rests: Mapping[PositionKey, Mapping[QuoteSpanV1, tuple[QuoteSpanV1, ...]]] = (
+        MappingProxyType({})),
 ) -> RoundCommitInputsV1:
     """Turn one prepared, judged round into `commit_round`'s inputs.
 
@@ -2251,6 +2260,9 @@ def round_commit_inputs(
             (``resolve``'s ``carried``), a write that ends or revises a naming memory keeps
             the names it gave, as former names of one it renames (`carried_names`), and a
             near spelling is stored as written (`_written`, ``resolve``'s ``spelled``).
+        denied: The members a vote found stating a forgotten fact, each with the spans its
+            rejection withholds (``repeat_check``).
+        rests: What each other member keeps of a quote that holds some of those spans.
 
     Returns:
         RoundCommitInputsV1: The plan, rejection entries, component members and mints.
@@ -2282,7 +2294,8 @@ def round_commit_inputs(
     ) for item in context]
     members = [
         *context_members,
-        *(resolution_member(item, outcomes.get(item.position_key), view, bind=bind)
+        *(resolution_member(item, outcomes.get(item.position_key), view, bind=bind,
+                            denied=item.position_key in denied)
           for item in prepared.members if not item.expire),
     ]
     directed: dict[PositionKey, PreparedMemberV1] = {}
@@ -2321,7 +2334,8 @@ def round_commit_inputs(
     ):
         raise QuoteMemError("binding_mismatch", "A pending sibling context cannot acquire a write")
     plan = plan.model_copy(update={
-        "members": tuple(item for item in plan.members if item.position_key not in context_keys),
+        "members": tuple(_resting(item, rests.get(item.position_key, {})) for item in plan.members
+                         if item.position_key not in context_keys),
     })
     keys = mints((*context, *prepared.members), descriptive=kind_bound, writing=frozenset(
         item.position_key for item in plan.members if item.write is not None),
@@ -2353,7 +2367,8 @@ def round_commit_inputs(
             # A restatement of a forgotten statement withholds its spans.
             rejection.append(rejection_entry(item, disposition=disposition,
                                              candidate_id=rows.get(key),
-                                             withheld=resolutions[key].withheld))
+                                             withheld=denied.get(
+                                                 key, resolutions[key].withheld)))
     return RoundCommitInputsV1(plan, tuple(sorted(rejection, key=lambda entry: entry.order)),
                                members, keys)
 

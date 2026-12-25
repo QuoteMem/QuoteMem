@@ -102,7 +102,7 @@
     var ms = toMs(value);
     if (ms === null) { return ""; }
     var d = new Date(ms);
-    var sameYear = d.getFullYear() === new Date(QM.now()).getFullYear();
+    var sameYear = d.getFullYear() === new Date(QM.dateNow()).getFullYear();
     try {
       return new Intl.DateTimeFormat(locale(), sameYear
         ? { month: "short", day: "numeric" }
@@ -119,10 +119,11 @@
     } catch (e) { return new Date(ms).toISOString().slice(11, 19); }
   }
 
-  function relTime(value) {
+  function relTime(value, mode) {
     var ms = toMs(value);
     if (ms === null) { return QM.t("time.never"); }
-    var diff = (ms - QM.now()) / 1000;
+    var now = mode === "computer" ? QM.dateNow() : QM.now();
+    var diff = (ms - now) / 1000;
     var abs = Math.abs(diff);
     if (abs < 45) { return QM.t("time.just_now"); }
     var units = [["minute", 60], ["hour", 3600], ["day", 86400], ["month", 2592000], ["year", 31536000]];
@@ -153,13 +154,15 @@
     node.setAttribute("title", absTime(ms));
     node.dataset.ms = String(ms);
     node.dataset.mode = mode || "rel";
-    node.textContent = mode === "date" ? shortDate(ms) : relTime(ms);
+    node.textContent = mode === "date" ? shortDate(ms) : relTime(ms, mode);
     return node;
   }
 
   function refreshTimes(root) {
-    Array.prototype.forEach.call((root || document).querySelectorAll("time.rel[data-mode='rel']"),
-      function (node) { node.textContent = relTime(Number(node.dataset.ms)); });
+    var times = (root || document).querySelectorAll("time.rel:not([data-mode='date'])");
+    Array.prototype.forEach.call(times, function (node) {
+      node.textContent = relTime(Number(node.dataset.ms), node.dataset.mode);
+    });
   }
 
   function number(n) {
@@ -179,17 +182,20 @@
   }
 
   /* Toasts --------------------------------------------------------------- */
-  function toast(kind, title, detail) {
+  /* action (optional): {text, run}, a button in it; the toast then stays until it is used or closed. */
+  function toast(kind, title, detail, action) {
     var region = document.getElementById("toasts");
     var node = el("div.toast.toast-" + kind, { role: kind === "error" ? "alert" : "status" },
       icon(kind === "error" ? "alert" : kind === "ok" ? "check" : "info", "toast-icon"),
       el("div.toast-body", el("div.toast-title", { text: title }),
-        detail ? el("div.toast-detail", { text: detail }) : null),
+        detail ? el("div.toast-detail", { text: detail }) : null,
+        action ? el("button.btn.btn-ghost.btn-sm", { type: "button", text: action.text,
+          on: { click: function () { dismiss(); action.run(); } } }) : null),
       el("button.icon-btn.toast-close", { type: "button", "aria-label": QM.t("common.close"),
         on: { click: function () { dismiss(); } } }, icon("close")));
     region.appendChild(node);
     requestAnimationFrame(function () { node.classList.add("in"); });
-    var timer = setTimeout(dismiss, kind === "error" ? 9000 : 4500);
+    var timer = action ? null : setTimeout(dismiss, kind === "error" ? 9000 : 4500);
     function dismiss() {
       clearTimeout(timer);
       node.classList.remove("in");
@@ -211,12 +217,14 @@
       navigator.clipboard.writeText(text).then(done, fallback);
     } else { fallback(); }
     function fallback() {
+      var at = document.activeElement;
       var area = el("textarea.offscreen", { readonly: true, "aria-hidden": "true" });
       area.value = text;
       document.body.appendChild(area);
       area.select();
       try { document.execCommand("copy"); done(); } catch (e) { toast("error", QM.t("common.copy_failed")); }
       document.body.removeChild(area);
+      if (at && at.focus) { at.focus({ preventScroll: true }); }
     }
   }
 
@@ -226,8 +234,8 @@
       on: { click: function (e) { e.stopPropagation(); copyText(text); } } }, icon("copy"));
   }
 
-  function download(name, text) {
-    var blob = new Blob([text], { type: "application/json" });
+  function download(name, text, type) {
+    var blob = new Blob([text], { type: type || "application/json" });
     var url = URL.createObjectURL(blob);
     var a = el("a.offscreen", { href: url, download: name });
     document.body.appendChild(a);
@@ -265,8 +273,11 @@
     }
   });
 
+  /* The second press of a double click falls on the backdrop of what the first one opened. */
+  var DOUBLE_CLICK_MS = 500;
+
   function openOverlay(kind, options) {
-    var opener = document.activeElement;
+    var opener = document.activeElement, opened = performance.now();
     var backdrop = el("div.backdrop.backdrop-" + kind);
     var panel = el("div." + kind, { role: "dialog", "aria-modal": "true", tabindex: "-1",
       "aria-labelledby": options.labelId || null });
@@ -281,19 +292,23 @@
       close: function () {
         var index = overlays.indexOf(entry);
         if (index < 0) { return; }
+        var top = index === overlays.length - 1;
         overlays.splice(index, 1);
         backdrop.classList.remove("in");
         backdrop.classList.add("out");
         setTimeout(function () { if (backdrop.parentNode) { backdrop.parentNode.removeChild(backdrop); } }, 200);
         if (!overlays.length) { document.body.classList.remove("has-overlay"); }
         if (options.onClose) { options.onClose(); }
-        if (opener && opener.focus && document.contains(opener)) { opener.focus(); }
+        /* Closed beneath another one, it leaves the focus there. */
+        if (top && opener && opener.focus && document.contains(opener)) { opener.focus(); }
         /* A view can put focus back itself when the element that opened the overlay is gone. */
         if (!overlays.length && QM.emit) { QM.emit("overlays-closed"); }
       },
     };
     backdrop.addEventListener("mousedown", function (event) {
-      if (event.target === backdrop && entry.canClose()) { entry.close(); }
+      if (event.target !== backdrop) { return; }
+      if (entry.canClose() && event.timeStamp - opened > DOUBLE_CLICK_MS) { entry.close(); }
+      else { event.preventDefault(); } // the focus stays in the panel
     });
     overlays.push(entry);
     requestAnimationFrame(function () {
@@ -306,8 +321,20 @@
     return entry;
   }
 
+  /* The control that had the focus is gone, or stands in the layer that closes. */
+  function focusLost() {
+    var active = document.activeElement, layer = document.getElementById("overlays");
+    return !active || active === document.body || !document.contains(active) || !!(layer && layer.contains(active));
+  }
+
   function closeAllOverlays() {
     while (overlays.length) { overlays[overlays.length - 1].close(); }
+  }
+  /* All but a dialog at work: the answer it waits for is shown in it. */
+  function closeIdleOverlays() {
+    overlays.slice().reverse().forEach(function (entry) {
+      if (entry.canClose()) { entry.close(); }
+    });
   }
 
   /* A dialog: header (title, close), body, footer. */
@@ -327,9 +354,15 @@
     entry.body = body;
     entry.footer = footer;
     entry.title = title;
+    /* Where drawing the dialog again took away what had the focus, the keyboard waits in it. */
+    entry.hold = function () {
+      if (!entry.panel.contains(document.activeElement)) { entry.panel.focus({ preventScroll: true }); }
+    };
+    /* The control that began the work is disabled or gone. */
     entry.setBusy = function (busy) {
       entry.busy = busy;
       closeBtn.disabled = busy;
+      if (busy) { entry.panel.focus({ preventScroll: true }); }
     };
     return entry;
   }
@@ -402,45 +435,82 @@
   };
   /* A known tool's entry; ids such as "constructor" are not looked up on Object.prototype. */
   function knownTool(id) { return Object.prototype.hasOwnProperty.call(TOOLS, id) ? TOOLS[id] : null; }
+  /* The programs whose chat files are imported by name. They save nothing by themselves. */
+  var PROGRAMS = { chatgpt: "ChatGPT", claude: "Claude", telegram: "Telegram" };
+  function titleOf(id) {
+    if (knownTool(id)) { return knownTool(id)[0]; }
+    if (id === "chat-file") { return QM.t("agent.chat_file"); }
+    return Object.prototype.hasOwnProperty.call(PROGRAMS, id) ? PROGRAMS[id] : id;
+  }
+  /* A tool reached another way: ["mcp", "dsh"] of mcp:dsh, ["import", "codex"] of import:codex. */
+  function reached(id) { var m = /^(mcp|import):(.+)$/.exec(id); return m ? [m[1], m[2]] : null; }
+
+  /* How the console names a user to a person, everywhere: by the label the service gives him, a
+     dataset by its name. One that is not listed (a dataset an import will make, a user who was
+     erased) is named by his id. */
+  function userRow(id) {
+    return ((QM.state && QM.state.users) || []).filter(function (u) { return u.user_id === id; })[0] || null;
+  }
+  QM.datasetOf = function (id) {
+    var row = userRow(id);
+    if (row) { return typeof row.dataset === "string" ? row.dataset : null; }
+    return typeof id === "string" && id.indexOf("dataset:") === 0 ? id.slice(8) : null;
+  };
+  QM.userName = function (id) {
+    var row = userRow(id);
+    return (row && row.label) || QM.datasetOf(id) || id || "";
+  };
+  /* A sentence about {user}; a dataset has its own wording where the dictionary has `key.dataset`. */
+  QM.tUser = function (key, id) {
+    var own = key + ".dataset";
+    return QM.t(QM.datasetOf(id) !== null && QM.i18n.has(own) ? own : key, { user: QM.userName(id) });
+  };
   function hashIndex(text) {
     var h = 0;
     for (var i = 0; i < text.length; i++) { h = (h * 31 + text.charCodeAt(i)) >>> 0; }
     return h % 8;
   }
 
+  /* Why something failed, in the page's words for the first reason that has some. */
+  function faultText(words) {
+    var keys = [];
+    (words || []).forEach(function (word) { keys.push("fault.why." + word, "code." + word, "refused." + word); });
+    return QM.t(keys.filter(QM.i18n.has)[0] || "fault.why.unknown");
+  }
+
   /* The name a client id reads as: "Claude Code", "DSH · MCP" for mcp:dsh, "QuoteMem CLI". An id
-     the console does not know reads as itself. */
+     the console has no title for reads as itself: the service sends only names it may show. */
   function agentName(id) {
     id = String(id || "unknown");
     if (knownTool(id)) { return knownTool(id)[0]; }
-    if (id === "mcp") { return QM.t("agent.mcp"); }
-    if (id.indexOf("mcp:") === 0) {
-      var rest = id.slice(4);
-      if (!rest) { return QM.t("agent.mcp"); }
-      return QM.t("agent.mcp_named", { name: knownTool(rest) ? knownTool(rest)[0] : rest });
+    var way = reached(id);
+    if (way) {
+      return QM.t(way[0] === "mcp" ? "agent.mcp_named" : "agent.import_named",
+        { name: titleOf(way[1]) });
     }
+    if (id === "mcp") { return QM.t("agent.mcp"); }
     if (id === "quotemem-cli") { return QM.t("agent.cli"); }
     if (id === "quotemem-diary") { return QM.t("agent.diary"); }
     if (id === "console") { return QM.t("agent.console"); }
     if (id === "unknown") { return QM.t("agent.unknown"); }
-    if (id === "other") { return QM.t("agent.other"); }  /* a label the service does not show */
+    if (id === "other") { return QM.t("agent.other"); }  /* a name the service does not show */
     return id;
   }
 
   /* A tool's monogram; size is "sm" (28 px) or "xs" (18 px, beside a name in a line of text). */
   function avatar(id, size) {
     id = String(id || "unknown");
-    var letters, color;
-    if (knownTool(id)) { letters = knownTool(id)[1]; color = knownTool(id)[2]; }
+    var letters, color, way = reached(id), known = knownTool(way ? way[1] : id);
+    if (known) { letters = known[1]; color = known[2]; }
     else if (id === "console" || id === "quotemem-cli" || id === "quotemem-diary") { letters = "QM"; color = 0; }
     else if (id === "unknown") { letters = "?"; color = 7; }
-    else if (id === "other") { letters = "\u2026"; color = 7; }  /* a label the service does not show */
-    else if (id.indexOf("mcp:") === 0 && knownTool(id.slice(4))) { letters = knownTool(id.slice(4))[1]; color = knownTool(id.slice(4))[2]; }
-    else if (id.indexOf("mcp") === 0) {
-      var name = id.slice(4).replace(/[^0-9a-z]/gi, "");
-      letters = "M" + (name ? name.charAt(0).toUpperCase() : "");
+    else if (id === "other") { letters = "\u2026"; color = 7; }  /* a name the service does not show */
+    else if (id === "mcp") { letters = "M"; color = hashIndex(id); }
+    else {
+      var signs = Array.from((way ? way[1] : id).replace(/[^\p{L}\p{N}]/gu, "").toUpperCase());
+      letters = way && way[0] === "mcp" ? "M" + (signs[0] || "?") : signs.slice(0, 2).join("") || "?";
       color = hashIndex(id);
-    } else { letters = id.replace(/[^0-9a-z]/gi, "").slice(0, 2).toUpperCase() || "?"; color = hashIndex(id); }
+    }
     var cls = size === true || size === "sm" ? ".avatar-sm" : size === "xs" ? ".avatar-xs" : "";
     return el("span.avatar.avatar-" + color + cls, { "aria-hidden": "true", text: letters });
   }
@@ -528,6 +598,7 @@
 
   QM.TOOLS = TOOLS;
   QM.agentName = agentName;
+  QM.faultText = faultText;
   QM.avatar = avatar;
   QM.sourceName = sourceName;
   QM.sourceTool = sourceTool;
@@ -542,10 +613,14 @@
   QM.el = el;
 
   /* What a numbered answer to a forget takes (`takes` of its row): the words that label the row,
-     and whether the rows are the ways to answer for one memory, so that one is picked. */
+     and whether the rows are the ways to answer for one memory, so that one is picked. A row of
+     no memory (`memory_id` null) takes only words of a message. */
   var TAKES = { part: "forget.takes_part", whole: "forget.takes_whole", nothing: "forget.takes_nothing" };
   QM.forgetTakes = {
-    key: function (row) { return Object.prototype.hasOwnProperty.call(TAKES, row.takes) ? TAKES[row.takes] : null; },
+    key: function (row) {
+      if (row.takes === "whole" && row.memory_id === null) { return "forget.takes_words"; }
+      return Object.prototype.hasOwnProperty.call(TAKES, row.takes) ? TAKES[row.takes] : null;
+    },
     one: function (rows) {
       return rows.some(function (row) { return row.takes === "part" || row.takes === "nothing"; });
     },
@@ -556,6 +631,19 @@
         return other !== row && other.memory_id === row.memory_id && other.statement === row.statement;
       }) ? "forget.takes_earlier" : null;
     }
+  };
+
+  /* What may be meant too and no line of a question takes (`account.left`): the memories by
+     why, each with the words the answer gives for it (`still_mentions`). */
+  QM.notOffered = function (question) {
+    var account = question.account && question.account.state === "asks" ? question.account : {};
+    var said = {};
+    (question.still_mentions || []).forEach(function (m) { said[m.memory_id] = m.statement; });
+    return [["forget.no_line", false], ["forget.no_line_held", true]].map(function (why) {
+      return { key: why[0], statements: (account.left || []).filter(function (r) {
+        return r.surface === "memory_head" && (r.kind === "protected") === why[1] && said[r.row_ref];
+      }).map(function (r) { return said[r.row_ref]; }) };
+    }).filter(function (group) { return group.statements.length; });
   };
 
   /* A choice can follow a write. "Keep this" is an answer, not a receipt. */
@@ -576,7 +664,38 @@
     return left.some(function (r) { return r.surface === "evidence"; }) ? "messages" : "memories";
   };
 
+  /* Why a request changed nothing, or was not finished, by the reason in its account. Null
+     where the status says it all. */
+  var REASONS = { refused: "forget.r_refused", held: "forget.r_held", undecided: "forget.r_undecided",
+    unfinished: "forget.r_unfinished", unclear: "forget.r_unclear", expired: "forget.r_expired", declined: "forget.r_declined" };
+  var REST = { unfinished: "forget.r_unfinished", nothing_matched: "forget.r_part_absent", expired: "forget.r_expired", declined: "forget.r_declined" };
+  QM.forgetReason = function (f) {
+    var account = f && f.account, search = account && account.search, nothing = account && account.state === "nothing";
+    if (search && nothing && account.reason === "nothing_matched") { return "forget.r_none_yet"; }
+    if (search && search.near && account.state === "partly" && !account.reason && !account.unread &&
+        !(account.left || []).length) { return "forget.r_so_far"; }
+    var reasons = nothing ? REASONS : REST;
+    return account && Object.prototype.hasOwnProperty.call(reasons, account.reason) ? reasons[account.reason] : null;
+  };
+
+  /* How far a search got that did not reach every memory (`account.search`), or "". Only one that
+     may still find something asks to go on. */
+  QM.forgetSearch = function (f) {
+    var search = f && f.account && f.account.search;
+    return search ? QM.t(search.near ? "forget.search_near" : "forget.search_far",
+      { checked: QM.number(search.checked), remaining: QM.number(search.remaining) }) : "";
+  };
+
+  /* Beside a request that changed nothing: that a message may still tell it, or null. */
+  QM.forgetStays = function (f) {
+    var account = f && f.account;
+    return account && account.state === "nothing" && (account.left || []).some(function (r) {
+      return r.surface === "evidence" && r.kind === "readable";
+    }) ? "add.r_forget_rest" : null;
+  };
+
   QM.forgetLine = function (f) {
+    if (f.status !== "choose" && f.status !== "which_one" && QM.forgetReason(f)) { return QM.forgetReason(f); }
     if (changed(f) && QM.forgetRest(f)) { return "add.r_forget_rest"; }
     if (f.status === "left" && changed(f)) { return "add.r_forget_left_part"; }
     if (f.status === "nothing_matched" && f.withheld_spans > 0) { return "forget.words_withheld"; }
@@ -602,31 +721,30 @@
   /* The service's standard notices (api/memory_forget.py) and the console's own words for them. */
   var NOTICES = {
     "What was clear is already forgotten. The lines are what is left to decide.": "forget.part_done",
-    "Nothing has changed yet. One line takes only what is clear. Every other line that takes something takes that too.": "forget.part_waits",
-    "No memory matched. The words that tell it in your messages are withheld.": "forget.words_withheld"
+    "No memory was read as telling this. The words that tell it in your messages are withheld.": "forget.words_withheld"
   };
 
-  /* Translate the standard notices. Keep a specific explanation as plain text. `alone`: the lines
-     of the question aren't shown beside it. */
-  QM.forgetNotice = function (f, alone) {
+  /* Translate the standard notices. Keep a specific explanation as plain text. */
+  QM.forgetNotice = function (f) {
     var message = typeof f.message === "string" ? f.message.trim() : "";
     var key = Object.prototype.hasOwnProperty.call(NOTICES, message) ? NOTICES[message] : null;
-    if (alone && key === "forget.part_waits") { key = "forget.part_waits_alone"; }
     return [QM.forgetCounts(f), key ? QM.t(key) : message].filter(Boolean).join(" · ");
   };
 
-  QM.forgetReport = function (f) {
-    var notice = QM.forgetNotice(f, true);
+  QM.forgetReport = function (f) { return [reported(f), QM.forgetSearch(f)].filter(Boolean).join(" · "); };
+  function reported(f) {
+    var notice = QM.forgetNotice(f), stays = QM.forgetStays(f) && QM.t(QM.forgetStays(f));
     if (f.status === "choose" || f.status === "which_one") {
       return notice ? notice + " " + QM.t("add.r_forget_choose") : QM.t(QM.forgetLine(f));
     }
     if (f.status === "nothing_matched") {
       if (f.withheld_spans > 0 && !f.forgotten && !f.message) { return notice + " · " + QM.t("forget.words_withheld"); }
       if (notice) { return notice; }
+      if (QM.forgetReason(f)) { return [QM.t("forget.nothing_done"), QM.t(QM.forgetReason(f)), stays].filter(Boolean).join(" · "); }
       if (f.earlier && f.earlier.in_chat === "forgotten") { return QM.t("forget.earlier_in_chat"); }
     }
-    return [notice, QM.t(QM.forgetLine(f))].filter(Boolean).join(" · ");
-  };
+    return [notice, QM.t(QM.forgetLine(f)), stays].filter(Boolean).join(" · ");
+  }
 
   /* Rows of one question that say the same words of different memories: `put(index, line)` gets
      what tells each apart, when it was said and, where that is the same too, its id's end. The
@@ -677,15 +795,19 @@
   QM.hostOf = hostOf;
   QM.toast = toast;
   QM.errorToast = errorToast;
+  QM.focusLost = focusLost;
   QM.copyText = copyText;
   QM.copyButton = copyButton;
   QM.download = download;
   QM.dialog = dialog;
   QM.drawer = drawer;
   QM.closeAllOverlays = closeAllOverlays;
+  QM.closeIdleOverlays = closeIdleOverlays;
   QM.skeletonLines = skeletonLines;
   QM.emptyState = emptyState;
   QM.chip = chip;
   QM.tip = tip;
+  /* The time by the service's clock, to compare with its times, and by the computer's, for a date. */
   QM.now = function () { return Date.now() + (QM.clockSkew || 0); };
+  QM.dateNow = function () { return Date.now() + (QM.dateSkew || 0); };
 })();

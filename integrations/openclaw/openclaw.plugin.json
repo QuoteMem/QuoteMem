@@ -6,6 +6,9 @@
   "activation": {
     "onStartup": true
   },
+  "contracts": {
+    "conversationAccess": ["read"]
+  },
   "mcpServers": {
     "quotemem": {
       "transport": "stdio",
@@ -25,7 +28,7 @@
       "recallTimeoutMs": { "type": "integer", "minimum": 100, "maximum": 15000 },
       "recallMinScore": { "type": "number", "description": "Relevance a recalled hit needs, from 0 to below 1; default none (the service's own floor), 0.3 with always. Another value is reported as a warning and not used." },
       "forget": { "type": "string", "enum": ["auto", "off"], "description": "auto (default): forget requests in chat are carried out silently." },
-      "forgetTimeoutMs": { "type": "integer", "minimum": 200, "maximum": 60000 },
+      "forgetTimeoutMs": { "type": "integer", "minimum": 200, "maximum": 2500 },
       "idleFlushMs": { "type": ["integer", "string"] },
       "includeSubagents": { "type": "boolean" },
       "stateDir": { "type": "string" },

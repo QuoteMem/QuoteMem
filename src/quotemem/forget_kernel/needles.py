@@ -39,7 +39,6 @@ from quotemem.forget_kernel.api import (
     NeedleClass,
     NeedleKind,
     NeedleSetV1,
-    NeedleSpec,
     SealedNeedleV1,
     ValueType,
 )
@@ -297,6 +296,8 @@ class NeedleBuilder:
         self._needles: dict[str, Needle] = {}
         self.kept: tuple[str, ...] = ()
         """The memories the prepare's judge kept (`surfaces.Row.kept`)."""
+        self.offered: tuple[str, ...] = ()
+        """The memories the request offered a change of (`surfaces.StoreSurfaces.offered`)."""
         self.referents: tuple[str, ...] = ()
         """The forget's referent entities."""
 
@@ -315,8 +316,9 @@ class NeedleBuilder:
         needle_id = self._id(kind, cleaned)
         known = self._needles.get(needle_id)
         if known is not None:
-            if strict and known.needle_class is not NeedleClass.S:
-                known = self._needles[needle_id] = replace(known, needle_class=NeedleClass.S)
+            if strict:
+                known = self._needles[needle_id] = replace(
+                    known, needle_class=NeedleClass.S, source_ref=source_ref)
             return known
         needle = Needle(id=needle_id, needle_class=NeedleClass.S if strict
                         else needle_class(cleaned, kind), kind=kind,
@@ -376,11 +378,6 @@ class NeedleBuilder:
                 if len(digits) >= MIN_S_DIGITS and any(digits in whole for whole in taken):
                     self.add(run, NeedleKind.VALUE, self.plan_ref, strict=True)
 
-    def widen(self, specs: Iterable[NeedleSpec]) -> None:
-        """Add a rule's needles; the class still follows from the bytes."""
-        for spec in specs:
-            self.add(spec.text, spec.kind, spec.source_ref)
-
     @property
     def needles(self) -> list[Needle]:
         """The needles so far, in insertion order."""
@@ -400,7 +397,7 @@ class NeedleBuilder:
                 parent_id=needle.parent_id, nonce=nonce.hex(), ciphertext=ciphertext.hex()))
         return NeedleSetV1(plan_ref=self.plan_ref, scope=self.scope, read_seq=self.read_seq,
                            salt=self.salt, needles=sealed, kept=sorted(self.kept),
-                           referents=sorted(self.referents))
+                           offered=sorted(self.offered), referents=sorted(self.referents))
 
 
 def open_needles(record: NeedleSetV1, bind_content: BindContent) -> list[Needle]:
@@ -423,11 +420,6 @@ def open_needles(record: NeedleSetV1, bind_content: BindContent) -> list[Needle]
 
 def _digit_text(text: str) -> str:
     return "".join(str(value) for char in text if (value := digit_value(char)) is not None)
-
-
-def by_id(needles: Sequence[Needle]) -> dict[str, Needle]:
-    """The needles keyed by id."""
-    return {needle.id: needle for needle in needles}
 
 
 SpanRef = tuple[str, int, int]

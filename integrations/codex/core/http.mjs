@@ -2,17 +2,19 @@
 //
 // node:http rather than fetch: /memory/add answers only when the memories are
 // searchable, which can outlast fetch's default header timeout.
+import { AsyncLocalStorage } from 'node:async_hooks';
+
 import { ensureService, refused, replaceOlder } from './autostart.mjs';
 import { CLIENT_HEADER } from './config.mjs';
 import { checkListener, listenerConnection, onThisComputer, requestOn } from './listener.mjs';
 import { GENERATION_HEADER, noteGeneration } from './history-kept.mjs';
-import { declaredHeaders, noteSecrets, SECRETS_HEADER } from './secrets.mjs';
+import { declaredHeaders, leaving, noteLeftOut, noteSecrets, SECRETS_HEADER } from './secrets.mjs';
 import { serviceToken } from './token.mjs';
 
 export { checkListener, listenerConnection, listenerProof, onThisComputer, pinnedUrl, requestOn } from './listener.mjs';
 
 const MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
-export const MAX_RETRY_AFTER_MS = 600_000;
+const MAX_RETRY_AFTER_MS = 600_000;
 
 /** The request header of a tool that keeps its users apart (the service's USER_SCOPE_HEADER). */
 export const USER_SCOPE_HEADER = 'x-quotemem-user-scope';
@@ -27,6 +29,24 @@ export function clientHeaders(settings) {
   // A tool that keeps its users apart (OpenClaw's per-sender mode): a one-user
   // service refuses its requests (403 multi_user_required) instead of merging them.
   return settings?.userScope === 'separate' ? { ...client, [USER_SCOPE_HEADER]: 'separate' } : client;
+}
+
+// The id the service gave a request: the name of its line in the service's log.
+const REQUEST_HEADER = 'x-quotemem-request';
+const REQUEST_ID = /^[a-z]{10}$/;
+const lastAnswer = new AsyncLocalStorage();
+
+/**
+ * Run `work`, which asks the service once or more, and add to its result `request`: the id of
+ * the last request the service answered, when it gave one.
+ * @template T
+ * @param {() => Promise<T>} work
+ * @returns {Promise<T & {request?: string}>}
+ */
+export async function withRequest(work) {
+  const last = {};
+  const result = await lastAnswer.run(last, work);
+  return last.request ? { ...result, request: last.request } : result;
 }
 
 /** The auth header for the configured mode; the token is never logged. */
@@ -50,20 +70,23 @@ export function authHeaders(settings) {
 function listenerRefusal(settings, verdict) {
   const replaced = verdict.kind === 'older' ? replaceOlder(settings, { log: settings.autostartLog }).state : null;
   const message = `no token and no memory data were sent to ${settings.url}: the program on its port is not shown to be this user's QuoteMem service: ${verdict.why}${replaced === 'restarting' ? '; it is the service the plugins started, so it is replaced by the current release' : ''} (run \`quotemem doctor\`)`;
-  settings.autostartLog?.warnOnce?.(`listener:${verdict.kind}`, message);
+  settings.autostartLog?.warnOnce?.('listener', { code: verdict.kind });
   const autostart = replaced ?? (verdict.kind === 'foreign' ? 'listener' : undefined);
   return Object.assign(new Error(message), { code: 'ELISTENER', kind: verdict.kind, ...(autostart ? { autostart } : {}) });
 }
 
 /**
  * Nothing listens at a loopback URL: start the local service if it may be
- * started (`error.autostart` says how it went). This call still fails;
+ * started (`error.autostart` says how it went, `error.reason` why the last
+ * start failed). This call still fails;
  * later calls find it. Returns `error`.
  */
 function startOnRefusal(settings, error) {
   if (refused(error) && settings.localService) {
     try {
-      error.autostart = ensureService(settings, { log: settings.autostartLog }).state;
+      const started = ensureService(settings, { log: settings.autostartLog });
+      error.autostart = started.state;
+      if (started.reason) error.reason = started.reason;
     } catch {
       // starting it is best effort
     }
@@ -75,9 +98,11 @@ function startOnRefusal(settings, error) {
  * POST a JSON body to `settings.url + route`.
  * @param {object} [headers] - extra request headers (e.g. `prefer`).
  * @returns {Promise<{status: number, data: any, retryAfter: string|undefined,
- *   forgets: string|undefined}>} `forgets`: the answer's x-quotemem-forgets header (a
- *   Search answer's: whether its user has a forget on record). Rejects on a transport
- *   error or when `signal` aborts.
+ *   forgets: string|undefined, request: string|undefined}>} `forgets`: the answer's
+ *   x-quotemem-forgets header (a Search answer's: whether its user has a forget on record);
+ *   `request`: the id of the request in the service's log. Rejects on a transport error or
+ *   when `signal` aborts. The error's `sent`: the request may have reached the service, which
+ *   may still be answering it (requestOn).
  */
 export async function postJson(settings, route, body, signal, headers = {}) {
   // A service on this computer that was started on demand creates its
@@ -103,16 +128,20 @@ export async function postJson(settings, route, body, signal, headers = {}) {
  *   failure) and the answer's `body` only when it passed; `data`, a 200
  *   answer's JSON.
  */
-export async function checkedGet(settings, route, { timeoutMs = 3000 } = {}) {
+export async function checkedGet(settings, route, { timeoutMs = 3000, headersOnly = false } = {}) {
   const connection = onThisComputer(settings.url) ? listenerConnection(settings.url) : null;
   try {
-    const verdict = await checkListener(settings, { connection });
+    const signal = AbortSignal.timeout(timeoutMs);
+    const verdict = await checkListener(settings, { connection, signal });
     if (!verdict.ok) return { verdict };
     try {
       const answer = await requestOn(connection, verdict.url + route, {
         method: 'GET',
-        headers: { accept: 'application/json', ...clientHeaders(settings), ...authHeaders(settings) },
-        signal: AbortSignal.timeout(timeoutMs),
+        headers: {
+          accept: 'application/json', ...clientHeaders(settings), ...authHeaders(settings),
+          ...(headersOnly ? { 'x-quotemem-status': 'headers' } : {}),
+        },
+        signal,
       });
       if (route === '/agent/status' && answer.status === 200) noteSecrets(settings, answer.headers[SECRETS_HEADER]);
       let data;
@@ -127,6 +156,22 @@ export async function checkedGet(settings, route, { timeoutMs = 3000 } = {}) {
     }
   } finally {
     connection?.close();
+  }
+}
+
+/** Ask the checked local service before keeping words. Silence leaves its last answer in force. */
+export async function refreshPrivacy(settings) {
+  if (!onThisComputer(settings.url)) return;
+  try {
+    if (!settings.token && settings.localService) {
+      settings.token = serviceToken(process.env, settings.localService);
+    }
+    if (settings.token) {
+      const timeoutMs = Math.min(settings.recallTimeoutMs ?? 1000, 1000);
+      await checkedGet(settings, '/agent/status', { headersOnly: true, timeoutMs });
+    }
+  } catch {
+    // The listener may be starting or stopped.
   }
 }
 
@@ -192,21 +237,27 @@ async function postOnce(settings, route, body, signal, headers, prepared = null)
       if (!verdict.ok) throw listenerRefusal(settings, verdict);
       base = verdict.url;
     }
+    // To another computer a request leaves without its privacy data, so none
+    // of its headers says that it was kept (send.mjs).
+    const said = { ...(connection ? declaredHeaders(settings) : {}), ...headers };
+    let sent = body;
+    if (!connection) {
+      delete said[SECRETS_HEADER];
+      const words = leaving(body);
+      sent = words.body;
+      if (words.kinds.length > 0) noteLeftOut(settings);
+    }
     let answer;
     try {
       answer = await requestOn(connection, base + route, {
         method: 'POST',
         signal,
-        body: JSON.stringify(body),
-        headers: { accept: 'application/json', 'content-type': 'application/json', ...clientHeaders(settings), ...declaredHeaders(settings), ...headers, ...authHeaders(settings) },
+        body: JSON.stringify(sent),
+        headers: { accept: 'application/json', 'content-type': 'application/json', ...clientHeaders(settings), ...said, ...authHeaders(settings) },
         maxBytes: MAX_RESPONSE_BYTES,
       });
     } catch (error) {
-      // `sent`: the request went to a service that proved itself (a read
-      // that then took too long is still being answered there).
-      const failure = startOnRefusal(settings, error);
-      if (failure && typeof failure === 'object') failure.sent = true;
-      throw failure;
+      throw startOnRefusal(settings, error);
     }
     let data = null;
     try {
@@ -223,9 +274,13 @@ async function postOnce(settings, route, body, signal, headers, prepared = null)
     if (connection && answer.status === 200 && answer.headers[GENERATION_HEADER]) {
       await noteGeneration(settings, answer.headers[GENERATION_HEADER]);
     }
+    const named = answer.headers[REQUEST_HEADER];
+    const request = REQUEST_ID.test(named ?? '') ? named : undefined;
+    const last = lastAnswer.getStore();
+    if (last) last.request = request;
     return {
       status: answer.status, data, retryAfter: answer.headers['retry-after'],
-      forgets: answer.headers['x-quotemem-forgets'],
+      forgets: answer.headers['x-quotemem-forgets'], request,
     };
   } finally {
     connection?.close();

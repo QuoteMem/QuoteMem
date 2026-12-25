@@ -23,9 +23,9 @@ driver, or calls a raw row read). Content comes from two places only:
 - **Counts-only stores** come from content-free aggregates (`IndexedReader`'s ``system_*``
   methods): COUNT and GROUP BY over closed code columns, creation-time ranges and quantiles
   of durations and sizes, each run under the pin's ``check_operation``. The group counts,
-  which the indexes answer, are read before and after the rest, and a change between the
-  two fails the read (``reception_stale``) instead of mixing two states. Tombstones give one
-  number.
+  which the indexes answer, are read before and after the rest. A change between the two
+  would mix two states, so the rest is read again, and refused (``reception_stale``) when each
+  read met a change. Tombstones give one number.
 
 Every answer is encoded inside the guarded callback, so a privacy commit that revokes the
 pin fails the read. What the service hides at read (kept secrets while hidden, a forgotten
@@ -53,7 +53,7 @@ from functools import cached_property
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Final, Literal
 
-from pydantic import ConfigDict, Field, ValidationError, field_validator
+from pydantic import ConfigDict, Field, field_validator
 
 from quotemem.api.bench_search import Hiding, ShadowKey, quote_speakers, scope_hiding
 from quotemem.api.memory_graph import Naming, entity_names, graph_type
@@ -64,6 +64,7 @@ from quotemem.core.query import ReturnedMemoryV1, ScopeV1
 from quotemem.core.readability import Readability
 from quotemem.core.recall import ListedMemory
 from quotemem.core.recall_snapshot import RecallSnapshot
+from quotemem.core.request_json import parsed
 from quotemem.core.technical_types import ExternalId
 from quotemem.providers.auth import AuthProvider, AuthRequest
 from quotemem.store.erasure_gate import hold_generation
@@ -89,9 +90,6 @@ LENGTH_BUCKETS: Final = (0, 50, 100, 200, 400, 800, 1600)
 QUANTILES: Final = (0.0, 0.25, 0.5, 0.75, 1.0)
 
 type BrowsableStore = Literal["memories", "quotes", "links", "subjects", "names", "versions"]
-type Store = Literal["memories", "original_text", "quotes", "links", "subjects", "names",
-                     "versions", "candidates", "runs", "records", "controls", "searches",
-                     "tombstones"]
 STORES: Final[tuple[str, ...]] = (
     "memories", "original_text", "quotes", "links", "subjects", "names", "versions",
     "candidates", "runs", "records", "controls", "searches", "tombstones")
@@ -202,32 +200,15 @@ class SystemStatsRequestV1(SystemTablesRequestV1):
     q: Annotated[str, Field(max_length=MAX_QUERY_CHARS)] | None = None
 
 
-def _unique_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    found: dict[str, object] = {}
-    for key, value in pairs:
-        if key in found:
-            raise ValueError("A request key appears twice")
-        found[key] = value
-    return found
-
-
-def _refuse_constant(name: str) -> object:
-    raise ValueError(f"{name} is not JSON")
-
-
 def parse_request[T: StrictModel](model: type[T], body: bytes) -> T:
     """Parse one system data request; ``invalid_request`` for any body it does not accept
     (a duplicate key, an unknown store or a field the store does not allow included)."""
-    try:
-        json.loads(body, object_pairs_hook=_unique_keys, parse_constant=_refuse_constant)
-        parsed = model.model_validate_json(body)
-    except (ValueError, RecursionError, ValidationError):
-        raise QuoteMemError("invalid_request", "System data request is invalid") from None
-    if isinstance(parsed, SystemRowsRequestV1):
-        check_rows(parsed)
-    elif isinstance(parsed, SystemStatsRequestV1):
-        check_stats(parsed)
-    return parsed
+    request = parsed(model, body, "System data")
+    if isinstance(request, SystemRowsRequestV1):
+        check_rows(request)
+    elif isinstance(request, SystemStatsRequestV1):
+        check_stats(request)
+    return request
 
 
 def check_rows(request: SystemRowsRequestV1) -> None:
@@ -650,18 +631,20 @@ class Aggregates:
 
         The group counts, which the indexes answer, are read before and after the rest
         (time ranges, quantiles and stored sizes, which read rows once) and must agree: a row
-        added, removed or moved to another group meanwhile fails the read instead of mixing
-        two states.
+        added, removed or moved to another group meanwhile would mix two states, so the rest is
+        read again. The checks that follow a forget write such rows.
 
         Raises:
-            QuoteMemError: ``reception_stale`` when the store changed while it was read; the
+            QuoteMemError: ``reception_stale`` when the store changed during every read; the
                 guard's refusal.
         """
-        before = self._counted()
-        found = self._cards(before)
-        if self._counted() != before:
-            raise QuoteMemError("reception_stale", "System data changed while it was read")
-        return found
+        counted = self._counted()
+        for _ in range(_PAGE_ATTEMPTS):
+            before, found = counted, self._cards(counted)
+            counted = self._counted()
+            if counted == before:
+                return found
+        raise QuoteMemError("reception_stale", "System data changed while it was read")
 
     def _counted(self) -> _Counted:
         reader, scope = self._reader, self._scope
@@ -889,7 +872,7 @@ class SystemData:
             QuoteMemError: The authorization, pin and projection refusals of a Search
                 (``index_rebuilding`` while a forget or erasure is unfinished);
                 ``delivery_busy`` when forgets kept changing the store; ``reception_stale``
-                when a counts-only store changed while it was read.
+                when a counts-only store changed during every read of it.
         """
         if self._writer.get_control(f"scope:{scope.scope_id}") is None:
             return empty()  # Never registered: nothing to show, and a read registers nothing.

@@ -1127,7 +1127,7 @@ class _ScoredTombstone:
 
 
 @privacy_epoch.memo(maxsize=4096)
-def _letter_scripts(text: str) -> frozenset[str]:
+def letter_scripts(text: str) -> frozenset[str]:
     """The writing systems of a text's letters other than Latin.
 
     A letter's system is the first word of its Unicode name after NFKC: ``CYRILLIC``,
@@ -2125,11 +2125,11 @@ class _NominationPass:
         member, policy = self.member, self.policy
         digest, primary = member.statement_digest, member.slots[0].entity_id
         anchors = {slot.entity_id for slot in member.slots if slot.entity_id is not None}
-        scripts, bare = _letter_scripts(member.statement), _bare_member(member)
+        scripts, bare = letter_scripts(member.statement), _bare_member(member)
         told = self.told_again() if self.index.relearn and self.index.tombstones else []
         scored = [
             _ScoredTombstone(record, cosine(self.query, unit),
-                             _letter_scripts(record.statement) != scripts)
+                             letter_scripts(record.statement) != scripts)
             for record, unit in self.index.tombstones
             if (not bare or record.entity_id in anchors
                 or bare_naming(record.statement) is not None)
@@ -2173,7 +2173,8 @@ class _NominationPass:
             (row for row in open_rows()
              if told and relearned(told, Forgotten(row.record.statement, row.record.created_at,
                                                    row.record.embedding,
-                                                   row.record.embedding_space),
+                                                   row.record.embedding_space,
+                                                   row.record.ran),
                                    member.statement)),
             key=ranked,
         ), policy.tombstone_total)
@@ -2189,7 +2190,7 @@ class _NominationPass:
             ),
         ))
         self.relearned = tuple(item.record.object_id for item in issued
-                               if told_after(told, item.record.created_at))
+                               if told_after(told, item.record.created_at, item.record.ran))
         return tuple(issued)
 
     def told_again(self) -> list[Told | None]:

@@ -17,12 +17,10 @@
     "candidates", "runs", "records", "controls", "searches", "tombstones"];
   var COUNTS_ONLY = { candidates: true, runs: true, records: true, controls: true, searches: true, tombstones: true };
   var SIZES = [25, 50, 100];
-  var MARK_POLL_MS = 15000;
 
   var s = { on: false, store: "memories", tables: null, loading: false, error: null, gen: 0, mark: null,
     stores: {}, user: null };
   var dom = { root: null };
-  var pollTimer = null;
   var wired = false;
 
   function storeState(name) {
@@ -78,8 +76,10 @@
       if (s.on) { load(); if (browsable(s.store)) { loadRows(s.store); } }
     });
     QM.on("memories-changed", function () { if (s.on) { reloadAll(); } });
+    QM.on("mark", function (mark) {
+      if (s.on && s.tables && !dom.root.hidden && mark !== s.mark) { reloadAll(); }
+    });
     QM.on("page-restored", function () { if (s.on) { reloadAll(); } });
-    document.addEventListener("visibilitychange", function () { if (s.on && !document.hidden) { checkMark(); } });
   }
 
   function reset() {
@@ -122,18 +122,14 @@
       title: t("system.toggle_hint"), on: { click: toggle } },
       el("span.sys-switch", { "aria-hidden": "true" }, el("span.sys-knob")),
       el("span.sys-toggle-label", { text: t("system.toggle") }),
-      el("span.sys-toggle-count", { text: visible + " / " + STORES.length }));
+      el("span.sys-toggle-count", { text: t("system.shown", { n: visible, all: STORES.length }) }));
   }
 
   function toggle() {
     s.on = !s.on;
     if (!s.on) {
       s.store = "memories";
-      stopPolling();
-    } else {
-      if (!s.tables) { load(); }
-      startPolling();
-    }
+    } else if (!s.tables) { load(); }
     render();
     var again = dom.root && dom.root.querySelector(".sys-toggle");
     if (again) { again.focus(); }
@@ -195,6 +191,7 @@
   }
 
   function reloadAll() {
+    if (inspected) { inspected.close(); inspected = null; }
     /* A forget or another change of the memories: the photos kept in the page go too. */
     if (QM.subjectPhotos) { QM.subjectPhotos.forgetChanged(); }
     if (QM.memoryPhotos) { QM.memoryPhotos.forgetChanged(); }
@@ -254,22 +251,6 @@
       renderPane();
     });
   }
-
-  /* A forget made elsewhere (an agent's tool) changes the mark: read the stores again. */
-  function checkMark() {
-    var user = QM.state.user;
-    if (!user || !s.on || !QM.api.graphMark) { return; }
-    QM.api.graphMark(user).then(function (data) {
-      if (!s.on || user !== QM.state.user) { return; }
-      var mark = data && data.mark !== undefined ? data.mark : null;
-      if (s.tables && mark !== s.mark) { reloadAll(); }
-    }, function () { /* the next check tries again */ });
-  }
-  function startPolling() {
-    stopPolling();
-    pollTimer = setInterval(function () { if (!document.hidden && dom.root && !dom.root.hidden) { checkMark(); } }, MARK_POLL_MS);
-  }
-  function stopPolling() { if (pollTimer) { clearInterval(pollTimer); pollTimer = null; } }
 
   /* The selected store --------------------------------------------------------------------- */
   function pane() {
@@ -494,8 +475,7 @@
   }
 
   function openMemory(id) {
-    var cached = QM.state.memoryCache && QM.state.memoryCache[id];
-    if (QM.openMemory) { QM.openMemory(id, cached || {}); }
+    if (QM.openMemory) { QM.openMemory(id); }
   }
 
   function filterBy(name, field, value) {
@@ -565,9 +545,11 @@
     return panel;
   }
 
-  /* A row's inspector: the same projected fields, never raw JSON. */
+  /* A row's inspector: the same projected fields, never raw JSON. A change may forget the row,
+     so the inspector closes with the rows it was opened from (reloadAll). */
+  var inspected = null;
   function inspect(name, row, fields) {
-    var dlg = QM.dialog({ title: storeLabel(name), icon: "database" });
+    var dlg = inspected = QM.dialog({ title: storeLabel(name), icon: "database" });
     var list = el("dl.sys-inspect");
     fields.forEach(function (field) {
       if ((field === "photo" || field === "attachments") && name === "subjects") { return; }

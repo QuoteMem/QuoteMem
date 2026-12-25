@@ -12,12 +12,19 @@ from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
 from quotemem.core.controls import AddReviewV1
-from quotemem.core.entities import EvidenceState, QuoteSpanV1, RouteState, WithheldReason
+from quotemem.core.entities import (
+    SEALED_STATEMENT_PREFIX,
+    EvidenceState,
+    QuoteSpanV1,
+    RouteState,
+    WithheldReason,
+)
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.identity import ContentBindingDigest
 from quotemem.core.run_inputs import MESSAGE_ROLE_USER
 from quotemem.core.statement import MAX_MESSAGE_BYTES, statement_digest
-from quotemem.core.tool_names import shown_tool
+from quotemem.core.tool_names import own_name
+from quotemem.store.indexed import TombstoneRows
 from quotemem.store.metadata import StrictModel
 from quotemem.store.withheld_bytes import WithheldSeal, original_row, restore
 
@@ -42,17 +49,44 @@ def decisions(writer: Writer, scope: str, evidence: str) -> AddReviewV1:
     return AddReviewV1() if row is None else AddReviewV1.model_validate(row["value"])
 
 
+def kept_tool(seal: WithheldSeal, scope: str, evidence: str, tool: str) -> str:
+    """The tool of a review as the store keeps it. Its name may hold the very words the review
+    withholds, so any name but the service's own words is sealed as they are."""
+    return tool if own_name(tool) else seal.seal_words(scope, f"tool:{evidence}", tool)
+
+
+def tool_of(seal: WithheldSeal, row: Mapping[str, Any], state: AddReviewV1) -> str:
+    """The tool of a part's review as it named itself: the one a rebuild carried, else the one
+    of its Add. Only `quotemem.core.tool_names.shown_tool` says how it is shown."""
+    details: Mapping[str, Any] = row.get("source_descriptor") or {}
+    kept = (details.get("tool_name") if details.get("reviews") else None) or state.tool
+    return kept if not kept.startswith(SEALED_STATEMENT_PREFIX) else seal.open_words(
+        row["scope_id"], f'tool:{row["object_id"]}', kept)
+
+
 def _carried(row: Mapping[str, Any]) -> list[str]:
     descriptor: Mapping[str, Any] = row.get("source_descriptor") or {}
     return descriptor.get("reviews") or []
 
 
+def confirmation(reference: str) -> tuple[str, str]:
+    """The session and the request id of the Add that takes back the words of one item."""
+    return "held-" + reference, "confirm-" + reference
+
+
+def is_settled(txn: TxnRows, row: Mapping[str, Any]) -> bool:
+    """Whether an Evidence part holds words the person decided to keep, and they forgot nothing
+    since (`offered_at`). A review that refuses these again would ask without end."""
+    session = str(row["session_id"])
+    return (session, row["request_id"]) == confirmation(session.removeprefix("held-")) and not any(
+        stone["created_at"] >= row["source_observed_at"] for stone in txn.pages(TombstoneRows(
+            scope_kind=txn.scope_kind, scope_id=txn.scope_id, after_tombstone_seq=0)))
+
+
 def offer_review(writer: Writer, row: Mapping[str, Any], held: dict[str, Any],
                  digest: str) -> None:
-    """Seal a refused assertion for one decision. Never re-offer a confirmation."""
-    if row["role"] != MESSAGE_ROLE_USER or (
-            row["session_id"].startswith("held-")
-            and row["request_id"] == "confirm-" + row["session_id"][5:]):
+    """Seal a refused assertion for one decision."""
+    if row["role"] != MESSAGE_ROLE_USER:
         return
     held["review"] = writer.withheld_seal().seal_words(
         row["scope_id"], f'refused:{row["object_id"]}:{held["byte_start"]}', digest)
@@ -177,9 +211,10 @@ def review_of(seal: WithheldSeal, row: Mapping[str, Any], position: int,
 
 def decide(writer: Writer, scope: str, evidence: str, position: int, now: int, *,
            client: str | None = None, confirm: bool = False) -> str:
-    """Stamp the first tool label or atomically spend a visible position before reception."""
+    """Stamp the first tool or atomically spend a visible position before reception."""
     from quotemem.store.writer import RowWrite
 
+    seal = writer.withheld_seal()
     with writer.write_scope():
         row = writer.get_row("evidence", evidence)
         key = review_key(scope, evidence)
@@ -192,16 +227,27 @@ def decide(writer: Writer, scope: str, evidence: str, position: int, now: int, *
         if client is None:
             state.closed.append(position)
         elif current is None:
-            state.tool = shown_tool(client).removeprefix("import:")
+            state.tool = kept_tool(seal, scope, evidence, client.removeprefix("import:"))
         else:
-            return state.tool
-        result = (review_of(writer.withheld_seal(), row, position, state.tool).words
-                  if confirm else state.tool)
+            return tool_of(seal, row, state)
+        result = (review_of(seal, row, position, state.tool).words
+                  if confirm else tool_of(seal, row, state))
         control = writer.materialize_control(
             key, state.model_dump(mode="json"), 0 if current is None else current["version"]+1, now)
         _, plan = writer.plan_rows([RowWrite("control", control)], None)
         writer.write_plan(plan)
         return result
+
+
+def offered_at(writer: Writer, evidence: str, position: int) -> int:
+    """When words were put to the person. Their decision covers what was forgotten until then:
+    a later forget still takes its own words out of them."""
+    row = writer.get_row("evidence", evidence)
+    assert row is not None
+    cut = next((span for span in row["withheld_spans"]
+                if span["byte_start"] == position and span.get("review")), None)
+    run = None if cut is None else writer.get_row("run", cut["run_id"])
+    return max(row["ingested_at"], 0 if run is None else run["created_at"])
 
 
 def requested_ranges(writer: Writer, scope: str, statement: str,

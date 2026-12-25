@@ -13,6 +13,9 @@ Per owner and round the transactions run in this order:
 3. **components**: one transaction per formal component (`commit_component`,
    behind the commit fence).
 
+After its last round one transaction withholds the sentences that a vote found telling a
+forgotten fact and that no position quotes (`commit_told_sentences`).
+
 Withholding, settlement and rejection are chunked in canonical order within
 ``MAX_TX_ROWS``; positions are not atomic with each other. Each chunk writes a
 create-once `CommitJournalV1` keyed by its first and last positions, and a
@@ -28,6 +31,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping, Sequence, Set
 from dataclasses import dataclass, field
+from itertools import groupby
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
 from quotemem.core.add_read_view import EvidenceRecord, Sigma
@@ -46,6 +50,7 @@ from quotemem.core.entities import (
     PositionKey,
     QuoteSpanV1,
     ReasonCode,
+    WholeCut,
     WithheldReason,
 )
 from quotemem.core.errors import QuoteMemError
@@ -55,14 +60,14 @@ from quotemem.core.identity import ArtifactId, IntegrityDigest, integrity_digest
 from quotemem.core.outcome_table import outcome_rule
 from quotemem.core.privacy import support_words
 from quotemem.core.query import ScopeV1
-from quotemem.core.readability import Readability
+from quotemem.core.readability import EvidenceHeader, Readability
 from quotemem.core.review_rounds import RoundNo
 from quotemem.core.run_inputs import MESSAGE_ROLE_ASSISTANT, MESSAGE_ROLE_TOOL
 from quotemem.core.semantic import ScopeKind
 from quotemem.core.statement import MAX_MEMORY_SPANS, MAX_WITHHELD_SPANS
 from quotemem.ingestion.reentry import ReentryTouchV1
-from quotemem.store.add_outcome import completed_result, request_key
-from quotemem.store.add_review import offer_review
+from quotemem.store.add_outcome import completes, request_key
+from quotemem.store.add_review import is_settled, offer_review
 from quotemem.store.entity_ops import TxnRows, restore_support
 from quotemem.store.guard_add import valid_ranges, within_mask
 from quotemem.store.indexed import CandidateRows
@@ -70,6 +75,7 @@ from quotemem.store.request_completion import require_owner_budget
 from quotemem.store.withheld_bytes import filled_row, place_seal, sealed_of
 
 if TYPE_CHECKING:
+    from quotemem.ingestion.repeat_check import ToldSentenceV1
     from quotemem.store.withheld_bytes import WithheldSeal
     from quotemem.store.writer import CommittedRows, ExpectedHead, Writer, WriteTicket
 
@@ -184,7 +190,7 @@ def fresh_part(txn: TxnRows, evidence_id: str) -> bool:
         raise QuoteMemError("reference_missing", "An Add cites missing Evidence")
     scope = ScopeV1(scope_kind=txn.scope_kind, scope_id=txn.scope_id)
     key = request_key(txn.writer, scope, row["session_id"], row["request_id"])
-    return completed_result(txn.writer, scope, key) is None
+    return completes(txn.writer, scope, key, txn.run_id)
 
 
 def candidate_row(
@@ -310,18 +316,32 @@ class _Header:
                          for span in row["withheld_spans"]))
 
 
-def readability(
-    txn: TxnRows, *, headers: Mapping[str, Row | None] | None = None,
-) -> Readability:
-    """The predicates over the Evidence rows as this transaction leaves them."""
+def read_headers(writer: Writer, evidence_ids: Sequence[str]) -> dict[str, EvidenceHeader | None]:
+    """The headers `readability` reads of several Evidence rows, None for an absent one."""
+    rows = writer.indexed_reader().evidence_read_headers(evidence_ids)
+    return {identity: None if row is None else _Header.of(row) for identity, row in rows.items()}
 
-    def evidence(evidence_id: str) -> _Header | None:
+
+def readability(
+    txn: TxnRows, *, headers: Mapping[str, EvidenceHeader | None] | None = None,
+    whole: bool = False,
+) -> Readability:
+    """The predicates over the Evidence rows as this transaction leaves them; ``headers`` are
+    those of stored rows the caller read (`read_headers`). A caller that asks about a ``whole``
+    scope has its rows read together (``ScopeMessages.hold``)."""
+    writer = txn.writer
+    messages = writer.scope_messages()
+    if whole:
+        messages.hold(writer, (txn.scope_kind, txn.scope_id))
+
+    def evidence(evidence_id: str) -> EvidenceHeader | None:
         key = ("evidence", evidence_id)
-        if (headers is not None and evidence_id in headers and key not in txn.written
-                and key not in txn.deleted):
-            row = headers[evidence_id]
-        else:
+        if key in txn.written or key in txn.deleted:
             row = txn.get("evidence", evidence_id)
+        elif headers is not None and evidence_id in headers:
+            return headers[evidence_id]
+        else:
+            row, = messages.rows(writer, (evidence_id,))
         return None if row is None else _Header.of(row)
 
     return Readability(txn.scope_kind, txn.scope_id, txn.now, evidence)
@@ -368,7 +388,7 @@ def _bounded(current: list[Row], added: list[Row]) -> list[Row]:
 def withhold_spans(
     txn: TxnRows, spans: Iterable[QuoteSpanV1], *, reason: WithheldReason, run_id: str,
     echoes: Sequence[ReplyEchoV1] = (), review: str | None = None,
-    whole_conversation: bool = False,
+    whole: WholeCut | None = None,
 ) -> set[str]:
     """Withhold located spans in their Evidence rows.
 
@@ -389,6 +409,7 @@ def withhold_spans(
         review: The digest of the refused statement. Sealed separately from the
             user's words so a repeat forget can match either wording.
         echoes: Reply sentences matched by this review, each with its tombstone.
+        whole: What a person's cut of whole message parts takes them with, marked on each part.
 
     Returns:
         The Evidence ids whose withheld ranges grew.
@@ -409,7 +430,7 @@ def withhold_spans(
             raise QuoteMemError("reference_missing", "A withheld span lies in no Evidence")
         if row["state"] != "active":
             continue
-        if whole_conversation:
+        if whole is not None:
             # Replace partial cuts and outstanding review offers, including a prior
             # full cut. Keep the seal until the forget scrubs the remaining bytes.
             start, end = row["byte_start"], row["byte_end"]
@@ -417,12 +438,12 @@ def withhold_spans(
                 raise QuoteMemError("operation_conflict", "Expected a whole message part")
             written = {**row, "withheld_spans": place_seal([{
                 "byte_start": start, "byte_end": end, "reason": "forgotten",
-                "run_id": run_id, "whole_conversation": True}], sealed_of(row))}
+                "run_id": run_id, f"whole_{whole}": True}], sealed_of(row))}
         else:
             written = withheld_row(row, ranges, reason=reason, run_id=run_id,
                                    seal=txn.writer.withheld_seal)
         if written is not None:
-            if review:
+            if review and not is_settled(txn, row):
                 for held in written["withheld_spans"]:
                     if (held["run_id"] == run_id and held["reason"] == reason
                             and (held["byte_start"], held["byte_end"]) in ranges):
@@ -650,7 +671,8 @@ def journaled_unquoted(writer: Writer, run_id: str, *,
     any (`_commit_unquoted`)."""
     return {(span.evidence_id, span.byte_start, span.byte_end)
             for _reference, body in writer.find_logical_candidates(run_id, "write_set")
-            if isinstance(body, CommitJournalV1) and body.owner_run_id == owner_run_id
+            if isinstance(body, CommitJournalV1) and body.txn == "withholding"
+            and body.owner_run_id == owner_run_id
             for span in body.unquoted}
 
 
@@ -966,6 +988,45 @@ def _commit_unquoted(
             updated_at=updated_at, publish=publish,
             before_write=lambda: owner_budget(writer, owner_run_id, clock), limit=None)
     return [] if result is None or isinstance(result, int) else [result]
+
+
+def commit_told_sentences(
+    writer: Writer, ticket: WriteTicket, *, owner_run_id: str, told: Sequence[ToldSentenceV1],
+    updated_at: int, publish: Publish, clock: Clock,
+) -> None:
+    """Withhold the sentences of an owner's Adds that tell a forgotten fact and that no refused
+    position quotes, each offered to the person as it says. A vote found them, and what is
+    withheld already is found no more. The journal says that the owner committed: once the
+    text its contexts were rendered from is withheld, a later start reads its stored records
+    instead (``ingestion.extraction_stage.rebased_outcome``). The first one is enough for that.
+
+    Raises:
+        QuoteMemError: As `owner_budget`.
+    """
+    if ticket.scope_kind is None or ticket.scope_id is None or ticket.run_id is None:
+        raise QuoteMemError("scope_denied", "An owner's chunks need a scoped owner Run")
+    owner_budget(writer, owner_run_id, clock)
+    with writer.write_scope():
+        txn = TxnRows(writer, cast(ScopeKind, ticket.scope_kind), ticket.scope_id,
+                      writer.get_counter("commit_seq") + 1, updated_at, ticket.run_id)
+        changed: set[str] = set()
+        for offer, group in groupby(sorted(told, key=lambda item: item.offer or ""),
+                                    key=lambda item: item.offer):
+            offered = list(group)
+            changed |= withhold_spans(
+                txn, [item.span for item in offered], reason="restated_forgotten",
+                run_id=owner_run_id, review=offer, echoes=[
+                    ReplyEchoV1(span=item.span, tombstone=item.echoes)
+                    for item in offered if item.echoes is not None])
+        expire_unusable(txn, changed, groups_of=proposal_groups(writer))
+        if changed:
+            spans = {(item.span.evidence_id, item.span.byte_start, item.span.byte_end): item.span
+                     for item in told}
+            journal = _journal(writer, txn, owner_run_id=owner_run_id, round_no=1, kind="told",
+                               entries=(), unquoted=[spans[place] for place in sorted(spans)])
+            first = writer.commit_journal(ticket.run_id, journal.journal_key) is None
+            writer.commit_rows(ticket, txn.row_writes(), journal=journal if first else None,
+                               updated_at=updated_at, publish=publish)
 
 
 def commit_settlement(

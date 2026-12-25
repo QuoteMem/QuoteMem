@@ -54,11 +54,12 @@ FORGOTTEN_PURPOSE: Final = "forgotten-statement"
 """The purpose a forgotten statement's digest is keyed under (`WithheldSeal.forgotten_key`)."""
 _NONCE_BYTES: Final = 12
 _DECODE: Final = {char: value for value, char in enumerate(SEALED_ALPHABET)}
+_LETTERS: Final = str.maketrans("0123456789abcdef", SEALED_ALPHABET)
 
 
 def encode(data: bytes) -> str:
     """``data`` written in `SEALED_ALPHABET`, two letters a byte."""
-    return "".join(SEALED_ALPHABET[byte >> 4] + SEALED_ALPHABET[byte & 15] for byte in data)
+    return data.hex().translate(_LETTERS)
 
 
 def decode(text: str) -> bytes:

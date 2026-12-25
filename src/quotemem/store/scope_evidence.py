@@ -24,7 +24,7 @@ from bisect import bisect_left
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from quotemem.core.query import ScopeV1
 from quotemem.core.work import FinalizeSourceHeaderV1
@@ -65,22 +65,24 @@ type EvidenceBinding = tuple[str | None, ContentBindingDigest, int, int]
 
 
 def memoize_evidence_binding(
-    writer: Writer, memo: ScanMemo, token: int, row: EvidenceRowV1,
+    writer: Writer, memo: ScanMemo, token: int, object_id: str,
+    image: Callable[[], Mapping[str, Any]],
 ) -> EvidenceBinding:
     """Bind the full row once. Rendering can serialize its body on demand.
 
     A row mutation retires both the digest and any serialized body under this key.
-    ``token`` is the admission token the caller read before the row.
+    ``token`` is the admission token the caller read before the row, and ``image`` gives the
+    row's strict JSON image, asked for only when no binding is kept.
     """
-    key = ("row-binding", row.object_id)
+    key = ("row-binding", object_id)
     memoized = memo.lookup(key)
     if memoized is not MISSING:
         return cast(EvidenceBinding, memoized)
+    row = image()
     value: EvidenceBinding = (
-        None, writer.bind_content("row-state", row.model_dump(mode="json")),
-        row.byte_start, row.byte_end,
+        None, writer.bind_content("row-state", row), row["byte_start"], row["byte_end"],
     )
-    memo.store(key, token, (("evidence", row.object_id),), value)
+    memo.store(key, token, (("evidence", object_id),), value)
     return value
 
 

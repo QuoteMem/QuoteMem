@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hmac
 import secrets
-import sys
 import threading
 import time
 from collections.abc import Callable
@@ -12,6 +11,7 @@ from dataclasses import dataclass
 from typing import Final
 
 from quotemem.cloud.formats import CloudError
+from quotemem.core.terminal import say, stream
 
 APPROVAL_SECONDS: Final = 120
 MAX_APPROVALS: Final = 8
@@ -36,13 +36,8 @@ class PendingApproval:
 
 def terminal_approval(message: str) -> bool:
     """Display on the service's own live terminal, without writing to redirected logs."""
-    if sys.stderr is None or not sys.stderr.isatty():
-        return False
-    try:
-        print(message, file=sys.stderr, flush=True)
-    except OSError:
-        return False
-    return True
+    shown = stream(error=True)
+    return shown is not None and shown.isatty() and say(message, error=True)
 
 
 class CloudApprovals:

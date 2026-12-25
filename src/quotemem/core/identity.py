@@ -15,11 +15,11 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import cache
 from json.encoder import encode_basestring
-from operator import countOf
+from operator import countOf, is_
 from typing import Annotated, Any, ClassVar, Final, Self, cast
 
 from pydantic import BaseModel, GetCoreSchemaHandler, StringConstraints
-from pydantic_core import CoreSchema, core_schema
+from pydantic_core import CoreSchema, core_schema, to_json
 
 from quotemem.core.errors import QuoteMemError
 
@@ -113,10 +113,6 @@ class ContentBindingDigest(_Digest):
     """Tenant-keyed HMAC identity, encoded as unpadded base64url."""
 
     pattern = r"^[A-Za-z0-9_-]{43}$"
-
-
-class PublishPlanDigest(_Digest):
-    """SHA-256 of the complete strict PublishPlan body."""
 
 
 class IntegrityDigest(_Digest):
@@ -268,11 +264,13 @@ def _plain_equal(left: object, right: object, depth: int) -> bool:
         if len(items) != len(against_items):
             return False
         if items and countOf(map(type, items), float) == len(items):
-            # A vector: equal IEEE-754 bytes of finite floats are equal reprs.
-            if countOf(map(type, against_items), float) != len(items):
-                return False
+            # A vector: the same finite floats, or equal IEEE-754 bytes of them, are equal reprs.
             floats = cast(Sequence[float], items)
             if not math.isfinite(sum(floats)):
+                return False
+            if all(map(is_, items, against_items)):
+                return True
+            if countOf(map(type, against_items), float) != len(items):
                 return False
             return array("d", floats).tobytes() == array(
                 "d", cast(Sequence[float], against_items),
@@ -324,6 +322,28 @@ def _text_key(kind: type[object]) -> bool:
     return kind is str or (_str_key_type(kind) and kind.__hash__ is str.__hash__)
 
 
+def _vector_text(vector: Sequence[float]) -> str:
+    """Return ``_CANONICAL.encode`` of a vector of finite floats.
+
+    The fast encoder writes the same shortest digits, but spells a number below 1e-4 or with
+    an exponent its own way. Python spells every number whose text holds either mark; one
+    that need not have been (10.00001) comes out the same.
+    """
+    text = to_json(vector).decode("ascii")
+    for mark in ("0.0000", "e"):
+        chunks: list[str] = []
+        offset, at = 0, text.find(mark)
+        while at >= 0:
+            start = max(text.rfind(",", offset, at) + 1, offset, 1)
+            end = text.find(",", at)
+            if end < 0:
+                end = len(text) - 1
+            chunks += text[offset:start], float.__repr__(float(text[start:end]))
+            offset, at = end, text.find(mark, end)
+        text = "".join(chunks) + text[offset:]
+    return text
+
+
 def _holds_vector(value: object, depth: int, path: set[int], found: dict[int, bytes]) -> bool:
     """Tell whether a vector lies in ``value`` through lists, tuples and dicts keyed by text.
 
@@ -372,7 +392,7 @@ def _write_holding(
     if packed is not None:
         encoded = vectors.get(packed)
         if encoded is None:
-            encoded = vectors[packed] = _CANONICAL.encode(value)
+            encoded = vectors[packed] = _vector_text(cast(Sequence[float], value))
         chunks.append(encoded)
         return
     container = id(value)

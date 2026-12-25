@@ -1,4 +1,4 @@
-"""What a text holds of a kept value that was cut (``QUOTEMEM_PRIVACY_DATA``).
+"""Where a text may be cut, and what it holds of a kept value that was (``QUOTEMEM_PRIVACY_DATA``).
 
 A value is recognized in its whole message (``agent.secrets``), but a text shown or sent may
 hold only a piece of it. Two kinds of cut are read:
@@ -10,7 +10,10 @@ hold only a piece of it. Two kinds of cut are read:
   anywhere. `CutValues` finds what such a text holds of a registered value from where the
   text begins and ends, also where words were masked or taken out of it.
 
-Both are ``agent.secrets.Pieces`` of a ``SecretMatcher``. Nothing here logs.
+Both are ``agent.secrets.Pieces`` of a ``SecretMatcher``. An email address or a phone number is
+registered nowhere, so outside a stored part half of one is recognized by nothing: whatever
+shortens a text a model reads cuts it with `clip`, never inside a value nor between a value
+and the words that tell it. Nothing here logs.
 """
 
 from __future__ import annotations
@@ -24,25 +27,71 @@ from typing import Final
 from quotemem.agent.pii import pii_spans
 from quotemem.agent.secrets import (
     MIN_VALUE_CHARS,
-    REDACTION,
     is_plain,
     merge,
     normalize_value,
+    secret_spans,
     span_values,
 )
 from quotemem.core.early_check import marked_terms
 from quotemem.core.privacy import clause_pieces
-from quotemem.core.readability import WITHHELD_MARKER
+from quotemem.core.privacy_words import MASK, TAKEN_OUT
 from quotemem.core.statement import token_seq, token_spans
 from quotemem.ingestion.boundary import part_ends
-from quotemem.providers.egress_guard import MASK
-from quotemem.store.forget_admission import FORGOTTEN_VALUE
 
 SHOWN_RUN: Final = 8
 """How many characters of a value, in a row, are as telling as the value: a derived word may
 share no longer run with a hidden one (``privacy_projection``)."""
 BESIDE: Final = 8
 """How many characters beside a plain piece tell its place (`CutPiece`)."""
+REACH: Final = 8_192
+"""How many characters around a cut are read for a value that stands across it (`clips`): more
+than a private key block takes, the longest value there is."""
+TELLS: Final = 512
+"""How far from a value the words that tell it can stand (`clips`): a label, the words between
+them, a closing quote."""
+
+
+def clip(text: str, start: int = 0, end: int | None = None) -> str:
+    """``text[start:end]``, never with a part of a value at an edge (`clips`)."""
+    return clips(text, [(max(start, 0), len(text) if end is None else end)])[0]
+
+
+def clips(text: str, pieces: Sequence[tuple[int, int]]) -> list[str]:
+    """The pieces ``(start, end)`` of a text, each edge moved inward past the secret, email
+    address or phone number that would be recognized in the text and not in the piece: one the
+    edge stands inside, and one whose label or closing mark it cuts away. An edge anywhere
+    else stays, and a piece that lies inside one value is empty."""
+    cuts = [at for piece in pieces for at in piece if 0 < at < len(text)]
+    values = _values(text, min(cuts) - REACH, max(cuts) + REACH) if cuts else []
+    return [text[slice(*_edges(text, values, start, end))] for start, end in pieces]
+
+
+def _values(text: str, low: int, high: int) -> list[tuple[int, int]]:
+    """Where the values stand that ``text[low:high]`` tells by itself."""
+    low = max(low, 0)
+    read = text[low:high]
+    return [(low + start, low + end) for _, start, end in merge([
+        *secret_spans(read), *(("contact", start, end) for start, end in pii_spans(read))])]
+
+
+def _edges(
+    text: str, values: Sequence[tuple[int, int]], start: int, end: int,
+) -> tuple[int, int]:
+    """The edges of one piece of a text that holds ``values`` (`clips`)."""
+    start = next((high for low, high in values if low < start < high), start)
+    end = next((low for low, high in values if low < end < high), end)
+    whole = [(low, high) for low, high in values if start <= low and high <= end]
+
+    def told(low: int, high: int) -> bool:
+        return any(first <= low and high <= last for first, last in _values(
+            text, max(start, low - TELLS), min(end, high + TELLS)))
+
+    while start > 0 and whole and whole[0][0] - start < TELLS and not told(*whole[0]):
+        start = whole.pop(0)[1]
+    while end < len(text) and whole and end - whole[-1][1] < TELLS and not told(*whole[-1]):
+        end = whole.pop()[0]
+    return start, end
 
 
 def _words(text: str) -> list[tuple[int, int]]:
@@ -58,9 +107,6 @@ def _unbroken(text: str) -> bool:
     return "".join(text.split()) == text
 
 
-_TAKEN_OUT: Final = (REDACTION, WITHHELD_MARKER, FORGOTTEN_VALUE, "[...]")
-"""What stands where words were taken out of a text, or where it was shortened: each ends the
-text there, as `MASK` does."""
 _BLANKS: Final = "    "
 """A forget's withheld bytes may read as blanks (``core.scrub``): a run of them ends a text
 too, and as blanks keep nothing beside them (`CutValues`)."""
@@ -74,7 +120,7 @@ class CutValues:
     word or a short number counts for nothing: a name or a year in a password is also what
     ordinary text begins with; but a number that is the whole text counts.
 
-    What was masked or taken out of a text ends it too (`_TAKEN_OUT`), and right beside it
+    What was masked or taken out of a text ends it too (`TAKEN_OUT`), and right beside it
     any word counts: the mask covers the rest of the value.
 
     Attributes:
@@ -106,7 +152,7 @@ class CutValues:
         if not self._heads or len(text) < self.least:
             return []
         marked = text
-        for mark in _TAKEN_OUT:
+        for mark in TAKEN_OUT:
             marked = marked.replace(mark, MASK * len(mark))
         marked = marked.replace(_BLANKS, f" {MASK}{MASK} ")
         found: list[tuple[int, int]] = []

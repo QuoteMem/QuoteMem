@@ -9,8 +9,10 @@ keyed states, and closed transforms; current incoming boundary bytes stay out.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Sequence
+from contextlib import AbstractContextManager
 from typing import cast
 
+from quotemem.core import service_log
 from quotemem.core.admission import admission_identity, privacy_erase_admission
 from quotemem.core.controls import maintenance_fence_key
 from quotemem.core.errors import QuoteMemError
@@ -31,6 +33,13 @@ from quotemem.ingestion.authorization import check_add_grant
 from quotemem.ingestion.tombstone_index import TombstoneIndex
 from quotemem.providers.auth import PrincipalGrant
 from quotemem.store.domain import DOMAIN_ADAPTERS
+from quotemem.store.erasure_gate import (
+    QUEUE_WAIT_SECONDS,
+    background,
+    gate_for,
+    user_request,
+    wait_deadline,
+)
 from quotemem.store.forget_final_scan import privacy_quiescence
 from quotemem.store.privacy_compensation import seal_earlier_versions
 from quotemem.store.privacy_plan import (
@@ -52,6 +61,10 @@ from quotemem.store.writer import (
 
 class PrivacyCleanup:
     """Own the privacy-erase use case: admit, plan, apply, verify and receipt one erase.
+
+    An erase holds its scope's erasure turn (``store.erasure_gate``) from its admission to
+    its receipt. Whoever takes the turn and finds an unfinished erase therefore knows that
+    nobody runs it, and finishes it (`finish_left`).
 
     Args:
         writer: The process's sole durable mutation authority.
@@ -75,15 +88,60 @@ class PrivacyCleanup:
         self.clock, self.checkpoint = clock, checkpoint
         self.tombstone_indexes = tuple(tombstone_indexes)
 
-    def _ensure_publisher(self) -> None:
-        """Repair uncertain Catalog/root acknowledgement before any success response."""
-        try:
-            _ = self.publisher.current
-        except QuoteMemError as error:
-            if error.code != "service_unhealthy":
-                raise
-            self.writer.recover_catalog()
-            self.publisher.recover_privacy(self.writer)
+    def _turn(self, scope_id: str) -> AbstractContextManager[None]:
+        """The scope's erasure turn; it is never waited for under the Writer mutex."""
+        return gate_for(self.writer).turn(
+            scope_id, user=user_request(), deadline=wait_deadline(QUEUE_WAIT_SECONDS))
+
+    def finish_left(self, scope_id: str | None = None) -> int:
+        """Finish or end every erase that nobody runs any more: one that a failure stopped.
+
+        One with its frozen plan goes on to its receipt, as at a start (`resume`). One that
+        was only admitted names no plan and changed nothing, so it is ended and its scope
+        opens again; the same selection can be admitted again. An Add's own child is left to
+        that Add, whose resend alone brings what the plan is made from.
+
+        Args:
+            scope_id: The one scope to look at; None for all.
+
+        Returns:
+            How many erases it finished or ended.
+
+        Raises:
+            Exception: The erase of the one scope failed. It stays as it is and is found again
+                by the next call. For all scopes a failure is logged and the others go on.
+        """
+        reader = self.writer.indexed_reader()
+        done, after = 0, None
+        while page := reader.pending_privacy(scope_id, after=after):
+            after = cast(str, page[-1]["object_id"])
+            for found in page:
+                scope = ScopeV1.model_validate(
+                    {"scope_kind": found["scope_kind"], "scope_id": found["scope_id"]})
+                try:
+                    with background(scope_id is None):  # The sweep goes after every request.
+                        done += self._finish_one(cast(str, found["object_id"]), scope)
+                except Exception as error:
+                    if scope_id is not None:
+                        raise
+                    service_log.not_done(service_log.Place.FORGET, error)
+        return done
+
+    def _finish_one(self, run_id: str, scope: ScopeV1) -> bool:
+        """Finish or end one erase if it is still unfinished in its scope's turn."""
+        with self._turn(scope.scope_id):
+            run = self.writer.get_row("run", run_id)
+            if run is None or run["status"] not in {"queued", "running"}:
+                return False
+            if run["input_ref"] is not None:
+                self.resume(run_id)
+                return True
+            if run["parent_run_id"] is not None:
+                return False
+            self.publisher.recover_if_needed()
+            self.publisher.quiesce_privacy(scope)
+            self.writer.end_unstarted_erase(run_id, now=self.clock())
+            return True
 
     def _receipt(self, run: dict[str, object]) -> ArtifactId:
         """Read only the actual terminal owner's selected immutable receipt."""
@@ -147,28 +205,24 @@ class PrivacyCleanup:
 
         Raises:
             QuoteMemError: If authority, source state, capacity, or cleanup verification fails.
-                A durable fence remains effective until explicit recovery succeeds.
+                A durable fence remains effective until the erase is finished
+                (`finish_left`, or the next start).
         """
-        self._ensure_publisher()
-        completed = self._completed(scope, supplied, grant, parent_run_id)
-        if completed is not None:
-            return self._receipt(completed)
-        ticket = self.writer.admit_privacy_erase(
-            scope, supplied, grant, now=self.clock(), parent_run_id=parent_run_id
-        )
-        run_id = cast(str, ticket.run_id)
-        try:
+        with self._turn(scope.scope_id):
+            self.publisher.recover_if_needed()
+            completed = self._completed(scope, supplied, grant, parent_run_id)
+            if completed is not None:
+                return self._receipt(completed)
+            ticket = self.writer.admit_privacy_erase(
+                scope, supplied, grant, now=self.clock(), parent_run_id=parent_run_id
+            )
+            run_id = cast(str, ticket.run_id)
             run = self.writer.get_row("run", run_id)
             if run is None:
                 raise QuoteMemError("service_unhealthy", "Cleanup admission lost its owner")
             if run["input_ref"] is None:
                 self._prepare(ticket, supplied, scope, run)
             return self.resume(run_id)
-        except BaseException:
-            # Includes an uncertain main commit or Catalog acknowledgement. No
-            # lock-free reader may keep using an unpublished prior generation.
-            self.publisher.fail_closed(discard_finalize_baselines=True)
-            raise
 
     def _completed(
         self,
@@ -327,61 +381,57 @@ class PrivacyCleanup:
             QuoteMemError: On missing input, changed ownership, inconsistent progress, or residuals.
         """
         writer = self.writer
-        try:
-            self._ensure_publisher()
-            run = writer.get_row("run", run_id)
-            if run is None or run["input_ref"] is None:
-                raise QuoteMemError("input_required",
-                                    "Cleanup resume requires its durable selection")
-            if run["status"] == "succeeded":
-                return self._receipt(run)
-            ticket = writer.issue_ticket(run_id)
-            body = validate_cleanup_run_input(writer.read_logical(run["input_ref"], "run_input"))
-            scope = ScopeV1.model_validate(
-                {"scope_kind": run["scope_kind"], "scope_id": run["scope_id"]}
+        self.publisher.recover_if_needed()
+        run = writer.get_row("run", run_id)
+        if run is None or run["input_ref"] is None:
+            raise QuoteMemError("input_required",
+                                "Cleanup resume requires its durable selection")
+        if run["status"] == "succeeded":
+            return self._receipt(run)
+        ticket = writer.issue_ticket(run_id)
+        body = validate_cleanup_run_input(writer.read_logical(run["input_ref"], "run_input"))
+        scope = ScopeV1.model_validate(
+            {"scope_kind": run["scope_kind"], "scope_id": run["scope_id"]}
+        )
+        key = maintenance_fence_key(
+            scope.scope_id, body.business_key.affected[0].evidence_id, writer.bind_content,
+        )
+
+        def publish(committed: CommittedRows) -> None:
+            self.publisher.publish_privacy(
+                writer, scope, committed, committed.commit_seq, maintenance=True,
             )
-            key = maintenance_fence_key(
-                scope.scope_id, body.business_key.affected[0].evidence_id, writer.bind_content,
+
+        def barrier() -> None:
+            fence = writer.get_control(key)
+            if fence is None or fence["value"].get("owner_run_id") != run_id:
+                raise QuoteMemError("reception_stale",
+                                    "Privacy quiescence lost its erase fence")
+
+        # Every erase commit is followed by the shared quiescence,
+        # so no reader or cache keeps a batch's erased content past it. A
+        # resume whose batches all committed before the interruption still
+        # quiesces once, since the crash may have preceded that quiescence.
+        applied = False
+        while writer.apply_privacy_erase(
+            ticket, key, now=self.clock(), publish=publish, checkpoint=self.checkpoint
+        ):
+            applied = True
+            privacy_quiescence(
+                writer, self.publisher, scope, barrier=barrier,
+                tombstone_indexes=self.tombstone_indexes,
             )
-
-            def publish(committed: CommittedRows) -> None:
-                self.publisher.publish_privacy(
-                    writer, scope, committed, committed.commit_seq, maintenance=True,
-                )
-
-            def barrier() -> None:
-                fence = writer.get_control(key)
-                if fence is None or fence["value"].get("owner_run_id") != run_id:
-                    raise QuoteMemError("reception_stale",
-                                        "Privacy quiescence lost its erase fence")
-
-            # Every erase commit is followed by the shared quiescence,
-            # so no reader or cache keeps a batch's erased content past it. A
-            # resume whose batches all committed before the interruption still
-            # quiesces once, since the crash may have preceded that quiescence.
-            applied = False
-            while writer.apply_privacy_erase(
-                ticket, key, now=self.clock(), publish=publish, checkpoint=self.checkpoint
-            ):
-                applied = True
-                privacy_quiescence(
-                    writer, self.publisher, scope, barrier=barrier,
-                    tombstone_indexes=self.tombstone_indexes,
-                )
-            if not applied:
-                privacy_quiescence(
-                    writer, self.publisher, scope, barrier=barrier,
-                    tombstone_indexes=self.tombstone_indexes,
-                )
-            seal_earlier_versions(writer, ticket, batch=MAX_TX_ROWS)
-
-            return writer.finish_privacy_erase(
-                ticket,
-                key,
-                now=self.clock(),
-                publisher=self.publisher,
-                checkpoint=self.checkpoint,
+        if not applied:
+            privacy_quiescence(
+                writer, self.publisher, scope, barrier=barrier,
+                tombstone_indexes=self.tombstone_indexes,
             )
-        except BaseException:
-            self.publisher.fail_closed(discard_finalize_baselines=True)
-            raise
+        seal_earlier_versions(writer, ticket, batch=MAX_TX_ROWS)
+
+        return writer.finish_privacy_erase(
+            ticket,
+            key,
+            now=self.clock(),
+            publisher=self.publisher,
+            checkpoint=self.checkpoint,
+        )

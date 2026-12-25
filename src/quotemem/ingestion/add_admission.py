@@ -12,10 +12,12 @@ import asyncio
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Literal, NamedTuple
 
+from quotemem.core import service_log
 from quotemem.core.errors import QuoteMemError
 from quotemem.ingestion.segment import message_chunk_index
 
@@ -44,6 +46,18 @@ class AddReceptionTicket:
     received_at: int
 
 
+class RefusedReception(NamedTuple):
+    """Why a saved input could not be ordered when it was last tried: the class and the
+    status of the provider's failure, None for another one. ``passed``: the others of its
+    scope go first (`AddAdmissionQueue.defer`)."""
+
+    scope_id: str
+    received_at: int
+    error_class: str | None
+    status: int | None
+    passed: bool
+
+
 @dataclass(slots=True)
 class _Reception:
     run_id: str
@@ -55,10 +69,17 @@ class _Reception:
     attempts: set[object] = field(default_factory=set[object])
     saved: bool = True
     active: bool = True
+    asked: dict[str, service_log.Asked] = field(default_factory=dict[str, service_log.Asked])
+    """By Run, this input's and its owner's: the request it works for, known to the log for as
+    long as the queue has the input."""
     retained: bool = False
     completion_required: bool = False
     bound: bool = True
     received_monotonic: float = 0.0
+    deferred: int = 0
+    """How often this input let the others of its scope go first (`defer`)."""
+    refused: tuple[str | None, int | None] | None = None
+    """The provider's failure that stopped its last try (`refused`)."""
 
     @property
     def chunk_index(self) -> int | None:
@@ -97,11 +118,17 @@ class AddAdmissionQueue:
         self._condition = threading.Condition(self._lock)
         self._turn_waiters: dict[str, set[_TurnWaiter]] = {}
         self._scopes: dict[str, _Scope] = {}
+        self._closed: set[str] = set()
+        """Scopes no owner may start in (`closed`)."""
         self._sequence = 0
         self._generation = 0
         self._notifications: dict[Callable[[], None], tuple[str, str] | None] = {}
         self._on_change: Callable[[], None] | None = None
         self._refused: OrderedDict[tuple[str, str], EpochRefusal] = OrderedDict()
+        self._askers = service_log.Askers(most=1000)
+        """The request each Run works for: known when an Add gets its Run (`bind`), and when
+        an owner takes an Add over (`owner_started`). The Runs of the Adds in the queue are
+        held (`_Reception.asked`), so only the ones that ended are ever forgotten."""
 
     def _lost(self, scope_id: str, run_id: str, message: str) -> QuoteMemError:
         """The refusal of a reception that is gone: its Writer epoch refusal when the
@@ -218,12 +245,12 @@ class AddAdmissionQueue:
         check()
 
     @staticmethod
-    def _order(reception: _Reception) -> tuple[int, int, int, int, int]:
+    def _order(reception: _Reception) -> tuple[int, int, int, int, int, int]:
         chunk = reception.chunk_index
         if chunk is not None:
-            return 0, chunk, 0, reception.received_at, reception.sequence
-        return (1, int(reception.source_time is None), reception.source_time or 0,
-                reception.received_at, reception.sequence)
+            return reception.deferred, 0, chunk, 0, reception.received_at, reception.sequence
+        return (reception.deferred, 1, int(reception.source_time is None),
+                reception.source_time or 0, reception.received_at, reception.sequence)
 
     @classmethod
     def _head(cls, scope: _Scope) -> _Reception | None:
@@ -248,6 +275,48 @@ class AddAdmissionQueue:
             scope = self._scopes.get(scope_id)
             head = None if scope is None else self._ready_head(scope)
             return None if head is None else head.run_id
+
+    def defer(self, scope_id: str, run_id: str) -> None:
+        """Let the other inputs of the scope go first: this one cannot be ordered now. It
+        stays saved and is tried again when nothing else waits."""
+        with self._condition:
+            scope = self._scopes.get(scope_id)
+            reception = None if scope is None else scope.receptions.get(run_id)
+            if scope is None or reception is None or scope.selected == run_id:
+                return
+            reception.deferred = 1 + max(item.deferred for item in scope.receptions.values())
+            self._wake()
+
+    def refused(
+        self, scope_id: str, run_id: str, error_class: str | None, status: int | None,
+    ) -> None:
+        """Note why a saved input could not be ordered, until it is."""
+        with self._condition:
+            scope = self._scopes.get(scope_id)
+            reception = None if scope is None else scope.receptions.get(run_id)
+            if reception is not None:
+                reception.refused = error_class, status
+
+    def refusals(self) -> list[RefusedReception]:
+        """Every saved input that could not be ordered when it was last tried."""
+        with self._condition:
+            return [
+                RefusedReception(key, item.received_at, *item.refused, item.deferred > 0)
+                for key, scope in self._scopes.items() for item in scope.receptions.values()
+                if item.refused is not None]
+
+    def idle(self, scope_id: str) -> bool:
+        """Whether no input of the scope waits, commits or runs."""
+        with self._condition:
+            scope = self._scopes.get(scope_id)
+            return scope is None or not scope.receptions and (
+                scope.selected is None and scope.committed is None and scope.running is None)
+
+    def asked_by(self, run_id: str) -> service_log.LogId:
+        """The id in the log of the work of one Run: for an Add that of the request that
+        brought it, for an owner that of the Add it completes. A Run no request of this start
+        brought has one of its own."""
+        return self._askers.of(run_id)
 
     def pending_scopes(self) -> tuple[str, ...]:
         """Snapshot scopes with queued/committed input, including absent clients."""
@@ -302,6 +371,8 @@ class AddAdmissionQueue:
             if reception.saved and reception.received_at != received_at:
                 raise QuoteMemError("binding_mismatch", "Saved reception changed its original time")
             reception.received_at, reception.bound = received_at, True
+            self._askers.of(run_id, service_log.asking())
+            reception.asked[run_id] = self._askers.held(run_id)
             self._wake()
 
     def _prune(self, scope_id: str, scope: _Scope) -> None:
@@ -373,6 +444,7 @@ class AddAdmissionQueue:
                 self._sequence += 1
                 reception = _Reception(run_id, received_at, self._sequence, source_time,
                                        work_deadline_at, received_monotonic=self._clock())
+                reception.asked[run_id] = self._askers.held(run_id)
                 scope.receptions[run_id] = reception
             elif not reception.saved:
                 if reception.received_at != received_at:
@@ -580,6 +652,7 @@ class AddAdmissionQueue:
                     run_id, received_at, self._sequence, None, None, identity=identity,
                     active=False, received_monotonic=self._clock(),
                 )
+                reception.asked[run_id] = self._askers.held(run_id)
             reception.completion_required = True
             scope.committed = reception
             self._wake()
@@ -694,9 +767,25 @@ class AddAdmissionQueue:
         if scope.selected == run_id:
             scope.selected, scope.selected_serving = None, False
 
-    def require_finalize_allowed(self, scope_id: str) -> None:
-        """Prevent a new owner from passing queued input or a running owner."""
+    @contextmanager
+    def closed(self, scope_id: str) -> Iterator[None]:
+        """Start no owner in the scope while the body runs (a user's deletion); an Add
+        waiting for one waits on."""
         with self._condition:
+            self._closed.add(scope_id)
+        try:
+            yield
+        finally:
+            with self._condition:
+                self._closed.discard(scope_id)
+                self._wake()
+
+    def require_finalize_allowed(self, scope_id: str) -> None:
+        """Prevent a new owner from passing queued input or a running owner, and from starting
+        in a `closed` scope."""
+        with self._condition:
+            if scope_id in self._closed:
+                raise QuoteMemError("finalize_pending", "The user is being deleted")
             scope = self._scopes.get(scope_id)
             if scope is not None and (
                 scope.selected is not None or scope.running is not None
@@ -704,12 +793,14 @@ class AddAdmissionQueue:
             ):
                 raise QuoteMemError("finalize_pending", "The next Add must order before its owner")
 
-    def owner_started(self, scope_id: str) -> None:
-        """Consume one input only after its actual preparing lease was written."""
+    def owner_started(self, scope_id: str, owner_run_id: str) -> None:
+        """Consume one input only after its owner's actual preparing lease was written."""
         with self._condition:
             scope = self._scopes.get(scope_id)
             if scope is not None and scope.committed is not None:
                 scope.running, scope.committed = scope.committed, None
+                self._askers.of(owner_run_id, self.asked_by(scope.running.run_id))
+                scope.running.asked[owner_run_id] = self._askers.held(owner_run_id)
                 self._wake()
 
     def reception_only(self, scope_id: str) -> None:

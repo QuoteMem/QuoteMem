@@ -4,8 +4,9 @@ The clean-close proof (``quotemem.store.catalog_proof``) covers a lifetime that 
 lifetime that stops without closing (a kill or crash of the process) leaves its
 databases exactly as its last completed storage calls left them: every completed write
 is in the kernel's page cache, which the next process on the same kernel boot reads.
-The only Catalog rows that can then lag their source rows are those of a Writer
-mutation that had not finished its Catalog step, or of a failed one.
+A prepared plan is one transaction, its Catalog rows included. The only Catalog rows
+that can then lag their source rows are those of a mutation of several transactions
+that had not finished, or of a failed one.
 
 The ledger records exactly that, cheaply. Its file holds this lifetime's header (the
 workspace, its Writer lease, the kernel boot and the database files' device and inode)
@@ -17,8 +18,9 @@ which never clears, when a mutation failed or stopped, or ran outside the Writer
 No state is flushed to disk: a kernel crash or power loss changes the boot id, which
 voids the ledger.
 
-The next boot takes the ledger before any storage is opened (``take_catalog_ledger``):
-it deletes the file whatever it holds and keeps the header only when the state is
+The next boot takes the ledger right before it opens the storage to write
+(``take_catalog_ledger``), so a start refused before that leaves it to the next one. It
+deletes the file whatever it holds and keeps the header only when the state is
 ``clean``, the header names this workspace and this kernel boot, the database files are
 the same files, and none of them changed after the ledger's last state. The Writer then
 skips the audit only when the lease its own epoch CAS replaced is the header's lease
@@ -52,6 +54,11 @@ LEDGER_NAME = "catalog-ledger.bin"
 
 BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
 """The kernel's identity of its current boot (Linux); absent elsewhere."""
+
+BOOT_COUNTER = 0x7FFE02C4
+"""Where Windows shows each process its boot counter: ``KUSER_SHARED_DATA.BootId``, 32 bits
+at offset 0x2C4 of the page the kernel maps at 0x7FFE0000. It counts every kernel start and
+is not set from the clock. Windows before 10.0.14393 leaves it 0."""
 
 CLEAN, DIRTY, UNPROVEN = 1, 2, 3
 """Ledger states: no mutation in flight; a mutation in flight; never provable again."""
@@ -89,26 +96,38 @@ class CatalogLedgerV1(StrictModel):
 def current_boot_id() -> str | None:
     """Return the kernel's current boot id, or None where the system has none."""
     if _WINDOWS:
-        import ctypes
-
-        # SystemBootEnvironmentInformation starts with the boot GUID. Refuse an
-        # unavailable query or an empty GUID rather than guessing from uptime.
-        data = ctypes.create_string_buffer(32)
-        try:
-            load = getattr(ctypes, "WinDLL", None)
-            if load is None:
-                return None
-            native = load("ntdll")
-            status = native.NtQuerySystemInformation(90, data, len(data), None)
-        except (AttributeError, OSError):
-            return None
-        guid = data.raw[:16]
-        return "win-" + guid.hex() if status == 0 and any(guid) else None
+        return _windows_boot_id()
     try:
         value = BOOT_ID.read_text(encoding="ascii").strip()
     except (OSError, UnicodeDecodeError):
         return None
     return value or None
+
+
+def _windows_boot_id() -> str | None:
+    """The boot entry's GUID with the kernel's boot counter; None when either cannot be read.
+
+    The GUID names the installed system in the boot menu and stays the same over its
+    restarts. The counter tells one start of that system from the next.
+    """
+    import ctypes
+
+    # SystemBootEnvironmentInformation starts with the boot GUID. Refuse an
+    # unavailable query, an empty GUID or an unset counter rather than guess from uptime.
+    data = ctypes.create_string_buffer(32)
+    try:
+        load = getattr(ctypes, "WinDLL", None)
+        if load is None:
+            return None
+        native = load("ntdll")
+        status = native.NtQuerySystemInformation(90, data, len(data), None)
+        counter = ctypes.c_uint32.from_address(BOOT_COUNTER).value
+    except (AttributeError, OSError):
+        return None
+    guid = data.raw[:16]
+    if status != 0 or not any(guid) or not counter:
+        return None
+    return f"win-{guid.hex()}-{counter}"
 
 
 def _write_at(fd: int, data: bytes, offset: int) -> None:
@@ -254,7 +273,7 @@ def start_catalog_ledger(
 
 
 def take_catalog_ledger(root: Path, workspace_id: str) -> CatalogLedgerV1 | None:
-    """Take and delete the previous lifetime's ledger before any storage is opened.
+    """Take and delete the previous lifetime's ledger before the storage is opened to write.
 
     Args:
         root: The workspace directory, owned by this process.

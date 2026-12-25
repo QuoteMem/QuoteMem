@@ -4,12 +4,19 @@ A shard holds many user scopes behind one Writer, so a failure is fatal only
 when it can compromise every scope: the workspace itself, its storage owner or
 the shared read model. Everything else is isolated to the scope that raised it.
 
-Fatal (``is_runtime_failure``): resource exhaustion and process termination
-(``MemoryError``, a non-``Exception``), the filesystem (``OSError``: disk full,
-I/O), every raw HeavenBase or SQLAlchemy storage failure (a locked, read-only,
-corrupt or unreachable database, a failed commit whose outcome is unknown), a
-lost Writer lease or binding and an unavailable shared read model (the
-``QuoteMemError`` codes below).
+Every scope's (``is_runtime_failure``): resource exhaustion and process
+termination (``MemoryError``, a non-``Exception``), the filesystem (``OSError``),
+every raw HeavenBase or SQLAlchemy storage failure, a lost Writer lease or
+binding and an unavailable shared read model (the ``QuoteMemError`` codes below).
+No scope is ever quarantined for one of them.
+
+A disk that fails (``core.storage_faults``) is every scope's and still not fatal: a full,
+read-only, busy or failing disk harms no stored row, because each transaction of
+the store is whole. The request that met it is refused with the fault's own code,
+the read model asks the store what is there (``StoreReadModel.settle``) and the
+work is tried again at its own pace. Data that is damaged, a database file that
+was moved and a changed owner are not such a fault: they stay fatal, because
+nothing the store then says can be trusted.
 
 Scope-local: every other ``QuoteMemError`` (its scope is quarantined, or the owner
 retries within its own deadline), any other exception (``internal_error``, a
@@ -37,11 +44,10 @@ _DUPLICATE_KEY_CODES = frozenset({2067, 1555})
 def is_runtime_failure(error: BaseException) -> bool:
     """Classify failures that cannot be isolated by a scoped durable receipt.
 
-    Storage ownership, uncertain persistence, an unavailable shared read model,
-    resource exhaustion and process termination affect the runtime itself.
-    HeavenBase execution and SQLAlchemy transaction failures remain fatal even
-    when a later write could succeed. Other errors require the caller to
-    quarantine its proved scope; this predicate grants no write authority.
+    Storage ownership, a failed disk, an unavailable shared read model, resource
+    exhaustion and process termination affect the runtime itself; which of them end
+    it is ``core.storage_faults``'s answer. Other errors require the caller to quarantine
+    its proved scope; this predicate grants no write authority.
     """
     return not isinstance(error, Exception) or isinstance(
         error, MemoryError | OSError | DatabaseError | SQLAlchemyError,
@@ -49,6 +55,7 @@ def is_runtime_failure(error: BaseException) -> bool:
         isinstance(error, QuoteMemError) and error.code in {
             "workspace_unsafe", "workspace_locked", "workspace_binding_mismatch",
             "cas_outcome_ambiguous", "service_unhealthy", "recovery_required",
+            "storage_full", "storage_failed",
         }
     )
 

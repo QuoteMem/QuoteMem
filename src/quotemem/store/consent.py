@@ -1,7 +1,7 @@
 """The guard of a forget's commits: they change what its list names, and nothing else.
 
 Before a transaction is written, the Writer computes the readable entries it would change
-(`quotemem.store.readable_effect.footprint`). `check` holds a forget's against its list
+(`quotemem.store.readable_effect.footprint`). `breaches` compares those entries with the list
 (`quotemem.core.forget_consent.ConsentV1`):
 
 - a memory disappears only as a whole item; every other memory stays, current,
@@ -27,16 +27,17 @@ An Add withholds only the projected bytes of messages delivered since the scope'
 from __future__ import annotations
 
 import json
-import logging
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Final, cast
 
+from quotemem.core import service_log
 from quotemem.core.entities import QuoteSpanV1
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.forget_consent import ConsentV1
-from quotemem.core.forget_receipts import ForgetChangedV1
+from quotemem.core.forget_receipts import ForgetChangedV1, StayV1
 from quotemem.core.forget_state import ErasureFenceV1
+from quotemem.core.query import ScopeV1
 from quotemem.core.statement import statement_digest
 from quotemem.store.forget_guard import active_bounds, within_image
 from quotemem.store.guard_add import within_mask
@@ -66,18 +67,12 @@ REFUSALS: Final = frozenset({"consent_exceeded", "consent_refused"})
 """The codes of a forget its own list refuses. Before its fence nothing of it was written, so a
 caller with several memories reports this one as changed and goes on with the others."""
 
-COMMITS_REFUSED: Final = True
-"""Whether a commit of a running forget that leaves its list is refused, or only reported.
-A refused forget ends and releases its scope in the same step (``ForgetOwner``)."""
-
 _INGESTION: Final = "session_ingestion"
 _FINALIZE: Final = "finalize"
 _PUBLISH: Final = "publish"
 _ADD_RUNS: Final = frozenset({_INGESTION, _FINALIZE, _PUBLISH})
 """The Runs an Add writes under."""
 _FORGET_RUN: Final = "forget"
-_log = logging.getLogger("quotemem.consent")
-
 
 def breaches(
     diffs: Sequence[EntryDiff], consent: ConsentV1, cited: Iterable[QuoteSpanV1] = (), *,
@@ -145,15 +140,12 @@ class PlanExceeds(QuoteMemError):
     this member as incomplete instead of waiting for it."""
 
 
-def check(
-    diffs: Sequence[EntryDiff], consent: ConsentV1, cited: Iterable[QuoteSpanV1] = (),
-) -> None:
-    """Refuse a forget that would change a readable entry its list does not name.
+class WordsNeeded(PlanExceeds):
+    """A forget refused because memories that stay need every word it could hide."""
 
-    Raises:
-        PlanExceeds: ``consent_exceeded``, with the entries' ids and no text.
-    """
-    _refuse(breaches(diffs, consent, cited))
+    def __init__(self, stays: tuple[StayV1, ...]) -> None:
+        super().__init__("consent_exceeded", "No selected source interval can be withheld")
+        self.stays = stays
 
 
 def _refuse(found: Sequence[EntryDiff]) -> None:
@@ -240,8 +232,7 @@ def _ids(found: Iterable[EntryDiff]) -> list[list[str]]:
 class ReadableGuard:
     """One Writer's comparison of what its transactions change."""
 
-    def __init__(self, refuses_commits: bool = COMMITS_REFUSED) -> None:
-        self.refuses_commits = refuses_commits
+    def __init__(self) -> None:
         self.reported: Counter[EntryKind] = Counter()
         """How many entries outside a list, or withheld by an Add that did not deliver them,
         this Writer has reported, by kind."""
@@ -285,7 +276,7 @@ class ReadableGuard:
         """
         gone = frozenset(deleted)
         diffs, before = self.footprint(writer, scope, written, gone, now=now)
-        self._hold(fence.worker_run_id, diffs, fence, before, planned=True)
+        self._hold(diffs, fence, before, planned=True)
         if fence.consent is None and any(
                 key[0] in READABLE_KINDS for key in (*written, *gone)):
             raise PlanExceeds("consent_exceeded", "A physical change needs a selection")
@@ -294,11 +285,11 @@ class ReadableGuard:
         return diffs
 
     def _hold(
-        self, run_id: str, diffs: Sequence[EntryDiff], fence: ErasureFenceV1 | None,
+        self, diffs: Sequence[EntryDiff], fence: ErasureFenceV1 | None,
         before: ReadableRows, *, planned: bool,
     ) -> None:
         if fence is None:
-            self._report("forget", run_id, diffs)
+            self._report("forget", diffs)
             return
         if fence.consent is None:
             # Nothing a person reads changes without a list. One admitted by an older version
@@ -308,9 +299,8 @@ class ReadableGuard:
             bounds = active_bounds(fence, fence.consent)
             # Even a history whose head is no longer listed needs an active item.
             found = breaches(diffs, bounds, underway=not planned)
-        self._report("forget", run_id, found)
-        if planned or self.refuses_commits:
-            _refuse(found)
+        self._report("forget", found)
+        _refuse(found)
 
     def prepared(
         self, writer: Writer, ticket: WriteTicket, written: Mapping[RowKey, Row],
@@ -320,8 +310,8 @@ class ReadableGuard:
         """Compare one prepared transaction of a scoped owner with what it may change.
 
         Raises:
-            PlanExceeds: ``consent_exceeded`` for a forget outside its list, when commits
-                are refused; nothing was written.
+            PlanExceeds: ``consent_exceeded`` for a forget outside its list; nothing was
+                written.
         """
         run = writer.get_row("run", cast(str, ticket.run_id))
         if run is None or run["run_kind"] not in {*_ADD_RUNS, _FORGET_RUN}:
@@ -339,21 +329,21 @@ class ReadableGuard:
             return
         if adds:
             found = add_breaches(diffs, {
-                diff.key[0]: _fresh(writer, before, diff.key[0], cast(str, ticket.scope_id))
+                diff.key[0]: _unread(writer, before, diff.key[0], cast(str, ticket.scope_id), run)
                 for diff in diffs if diff.kind is EntryKind.EVIDENCE})
-            self._report("add", run["object_id"], found)
+            self._report("add", found)
             for (_, part), after in written.items():
                 prior = before.rows.get(EVIDENCE, part)
                 if prior is None or (prior["withheld_spans"] == after["withheld_spans"]
                                      and prior["text"] == after["text"]):
                     continue
                 bounds = () if add_masks is None else add_masks.get(part, ())
-                if (not _fresh(writer, before, part, cast(str, ticket.scope_id))
+                if (not _unread(writer, before, part, cast(str, ticket.scope_id), run)
                         or not within_mask(prior, after, bounds)):
                     raise PlanExceeds("consent_exceeded", "Add withholding exceeds its bounds")
             return
         fence = _fence(writer, cast(str, ticket.scope_id), run["object_id"])
-        self._hold(run["object_id"], diffs, fence, before, planned=False)
+        self._hold(diffs, fence, before, planned=False)
         if fence is None and any(key[0] in READABLE_KINDS for key in (*written, *gone)):
             raise PlanExceeds("consent_exceeded", "The forget has no admitted selection")
         if fence is not None and not within_image(writer, before, written, gone, fence):
@@ -381,22 +371,32 @@ class ReadableGuard:
             raise QuoteMemError("invalid_write_mode",
                                 "A readable row changes only in a checked transaction")
 
-    def _report(self, producer: str, run_id: str, found: Sequence[EntryDiff]) -> None:
+    def _report(self, producer: str, found: Sequence[EntryDiff]) -> None:
         if found:
-            self.reported.update(diff.kind for diff in found)
-            _log.warning("%s", json.dumps({
-                "event": "readable_effect", "producer": producer, "run_id": run_id,
-                "entries": _ids(found)}))
+            kinds = {diff.kind for diff in found}
+            self.reported.update(kinds)
+            place = service_log.Place.SCOPE if producer == "add" else service_log.Place.FORGET
+            service_log.changed_beyond(place, kinds)
 
 
-def _fresh(writer: Writer, before: ReadableRows, part: str, scope_id: str) -> bool:
-    """Whether a message part arrived after the last one the scope's last settled Add read."""
+def _unread(writer: Writer, before: ReadableRows, part: str, scope_id: str,
+            run: Mapping[str, Any]) -> bool:
+    """Whether no settled Add has read a message part: it arrived after the last one the
+    scope's last settled Add read, or ``run``'s owner reads its Add again."""
+    from quotemem.store.add_outcome import retried_add
+
     row = before.rows.get("evidence", part)
     control = writer.get_control(f"finalized:{scope_id}")
     last = None if control is None else writer.get_row("run", control["value"]["run_id"])
-    return row is None or last is None or last["input_ref"] is None or (
+    if row is None or last is None or last["input_ref"] is None or (
         row["ingested_commit_seq"] > cast(int, writer.read_bound_input(last)[
-            "receipt_high_watermark"]))
+            "receipt_high_watermark"])
+    ):
+        return True
+    waiting = retried_add(
+        writer, ScopeV1(scope_kind=run["scope_kind"], scope_id=scope_id),
+        run["parent_run_id"] or run["object_id"])
+    return waiting is not None and part in waiting.evidence_ids
 
 
 def _fence(writer: Writer, scope_id: str, run_id: str) -> ErasureFenceV1 | None:

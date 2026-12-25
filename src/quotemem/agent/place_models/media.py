@@ -9,7 +9,7 @@ glTF 2.0 binary whose POSITION accessors give its bounds.
 from __future__ import annotations
 
 import io
-import json
+import math
 import struct
 from dataclasses import dataclass
 from typing import Final, cast
@@ -17,6 +17,7 @@ from typing import Final, cast
 from PIL import Image, ImageOps, UnidentifiedImageError
 
 from quotemem.agent.place_models.vault import VaultError
+from quotemem.core.request_json import request_json
 
 __all__ = ["MAX_GLB_BYTES", "MAX_UPLOAD_BYTES", "Cleaned", "bounds", "clean_photo", "sniff",
            "to_jpeg"]
@@ -125,52 +126,85 @@ def _document(data: bytes) -> dict[str, object]:
     version, length, size, kind = struct.unpack("<IIII", data[4:20])
     if version != 2 or length != len(data) or kind != _JSON_CHUNK or 20 + size > len(data):
         raise VaultError("model_invalid", "The model is not a glTF 2.0 binary")
-    try:
-        document = cast(object, json.loads(data[20:20 + size]))
-    except ValueError as error:
-        raise VaultError("model_invalid", "The model's description is unreadable") from error
+    document = request_json(data[20:20 + size])
     if not isinstance(document, dict):
         raise VaultError("model_invalid", "The model's description is unreadable")
     return cast(dict[str, object], document)
 
 
+def _entries(owner: dict[str, object], name: str) -> list[dict[str, object]]:
+    """The objects of one list of the description; none when it has no such list.
+
+    Raises:
+        TypeError: For anything else in its place, in which another reader could still find
+            what is not noticed here.
+    """
+    held = owner.get(name)
+    if held is None:
+        return []
+    if not isinstance(held, list) or not all(
+            isinstance(entry, dict) for entry in cast(list[object], held)):
+        raise TypeError(f"{name} is no list of objects")
+    return cast(list[dict[str, object]], held)
+
+
 def _no_uri(document: dict[str, object]) -> None:
     for name in (_BUFFERS, _IMAGES):
-        for entry in cast(list[object], document.get(name) or []):
-            if isinstance(entry, dict) and _URI in cast(dict[str, object], entry):
-                raise VaultError("model_invalid", "A model keeps all its data inside")
+        if any(_URI in entry for entry in _entries(document, name)):
+            raise VaultError("model_invalid", "A model keeps all its data inside")
 
 
 def _positions(document: dict[str, object]) -> list[dict[str, object]]:
-    accessors = cast(list[dict[str, object]], document.get("accessors") or [])
+    accessors = _entries(document, "accessors")
     found: list[dict[str, object]] = []
-    for mesh in cast(list[dict[str, object]], document.get("meshes") or []):
-        for primitive in cast(list[dict[str, object]], mesh.get("primitives") or []):
+    for mesh in _entries(document, "meshes"):
+        for primitive in _entries(mesh, "primitives"):
             index = cast(dict[str, object], primitive.get("attributes") or {}).get("POSITION")
             if isinstance(index, int) and 0 <= index < len(accessors):
                 found.append(accessors[index])
     return found
 
 
+def _corner(accessor: dict[str, object], name: str) -> list[float]:
+    """The numbers of one corner of an accessor's box.
+
+    Raises:
+        TypeError: For anything in it that is no number.
+    """
+    corner = accessor[name]
+    if not isinstance(corner, list) or not all(
+            type(value) in (int, float) for value in cast(list[object], corner)):
+        raise TypeError(f"{name} is no list of numbers")
+    return [float(value) for value in cast(list[float], corner)]
+
+
 def bounds(data: bytes) -> dict[str, list[float]]:
     """Check a GLB and return its bounds from its POSITION accessors (model units).
 
     Raises:
-        VaultError: ``model_invalid`` or ``model_too_large``.
+        VaultError: ``model_invalid``, also for a description that is no glTF 2.0 document in
+            any part read here, or ``model_too_large``.
     """
     if len(data) > MAX_GLB_BYTES:
         raise VaultError("model_too_large", "The model is larger than 40 MiB")
-    document = _document(data)
+    try:
+        return _described_bounds(_document(data))
+    except VaultError:
+        raise
+    except (TypeError, ValueError, AttributeError, LookupError, ArithmeticError,
+            RecursionError) as error:
+        raise VaultError("model_invalid", "The model's description is unreadable") from error
+
+
+def _described_bounds(document: dict[str, object]) -> dict[str, list[float]]:
     _no_uri(document)
     low, high = [float("inf")] * 3, [float("-inf")] * 3
     for accessor in _positions(document):
-        least, most = accessor.get("min"), accessor.get("max")
-        if not (isinstance(least, list) and isinstance(most, list)):
+        if accessor.get("min") is None or accessor.get("max") is None:
             raise VaultError("model_invalid", "The model has no bounds")
-        for axis in range(3):
-            low[axis] = min(low[axis], float(cast(list[float], least)[axis]))
-            high[axis] = max(high[axis], float(cast(list[float], most)[axis]))
-    if low[0] == float("inf"):
+        low = [min(pair) for pair in zip(low, _corner(accessor, "min"), strict=True)]
+        high = [max(pair) for pair in zip(high, _corner(accessor, "max"), strict=True)]
+    if not all(map(math.isfinite, (*low, *high))):
         raise VaultError("model_invalid", "The model has no geometry")
     return {"min": low, "max": high}
 

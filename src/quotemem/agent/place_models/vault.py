@@ -43,7 +43,9 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from quotemem.agent.place_models.kinds import ACTIVE_STATES
+from quotemem.core.clock import now_ms
 from quotemem.core.platform_files import ensure_private_directory, open_private_file, sqlite_uri
+from quotemem.core.sqlite_transaction import transaction
 
 __all__ = ["MODELS_FILE", "SEAL_LABEL", "CaptureInput", "FileInfo", "ModelVault", "VaultError"]
 
@@ -53,7 +55,6 @@ FORMAT_VERSION: Final = 1
 MAX_CAPTURE_PHOTOS: Final = 200
 MAX_MODELS_BYTES: Final = 2 * 1_073_741_824
 MAX_VIDEOS: Final = 3
-UPLOAD: Final = "upload"
 MEMORY: Final = "memory"
 JPEG: Final = "jpeg"
 HEIC: Final = "heic"
@@ -203,18 +204,12 @@ def _purge(db: sqlite3.Connection) -> None:
     """Delete queued sealed parts, a few per transaction, after their keys are gone."""
     while rows := db.execute("SELECT name FROM meta WHERE name GLOB 'purge:*' LIMIT 8"
                              ).fetchall():
-        db.execute("BEGIN IMMEDIATE")
-        try:
+        with transaction(db):
             for name, in rows:
                 owner = cast(str, name)[6:]
                 db.execute("DELETE FROM part WHERE owner_id = ? OR owner_id GLOB ?",
                            (owner, owner + "#*"))
                 db.execute("DELETE FROM meta WHERE name = ?", (name,))
-            db.execute("COMMIT")
-        except BaseException:
-            if db.in_transaction:
-                db.execute("ROLLBACK")
-            raise
 
 
 def _gps_mean(points: list[tuple[float, float]]) -> tuple[float, float] | None:
@@ -234,7 +229,7 @@ class ModelVault:
     """
 
     def __init__(self, path: Path | None, store_key: Callable[[], bytes], *,
-                 clock_ms: Callable[[], int] = lambda: time.time_ns() // 1_000_000) -> None:
+                 clock_ms: Callable[[], int] = now_ms) -> None:
         self._path = path
         self._store_key = store_key
         self.clock_ms = clock_ms
@@ -304,11 +299,10 @@ class ModelVault:
         known = {row[0] for row in db.execute(
             "SELECT name FROM sqlite_master WHERE type = 'table'")}
         if not known:
-            db.execute("BEGIN IMMEDIATE")
-            for statement in _SCHEMA:
-                db.execute(statement)
-            db.execute(f"PRAGMA user_version = {FORMAT_VERSION}")
-            db.execute("COMMIT")
+            with transaction(db):
+                for statement in _SCHEMA:
+                    db.execute(statement)
+                db.execute(f"PRAGMA user_version = {FORMAT_VERSION}")
         elif db.execute("PRAGMA user_version").fetchone()[0] != FORMAT_VERSION \
                 or not _TABLES <= known:
             raise VaultError("store_unavailable", "Not a place models file of this format")
@@ -324,14 +318,8 @@ class ModelVault:
         """Run ``operation`` in one transaction, then purge queued parts."""
         with self._lock:
             db = self._connect()
-            db.execute("BEGIN IMMEDIATE")
-            try:
+            with transaction(db):
                 result = operation(db)
-                db.execute("COMMIT")
-            except BaseException:
-                if db.in_transaction:
-                    db.execute("ROLLBACK")
-                raise
             _purge(db)
             return result
 
@@ -729,6 +717,41 @@ class ModelVault:
                 raise VaultError("model_not_found", "No such model")
 
         self.write(write)
+
+    def rename(self, user: str, named: Callable[[str], str]) -> int:
+        """Give every model of the user, and every job, the name ``named`` makes of its own;
+        how many changed."""
+        def write(db: sqlite3.Connection) -> int:
+            changed = 0
+            for model, name in db.execute("SELECT model_id, name FROM model WHERE user_id = ?",
+                                          (user,)).fetchall():
+                if (after := named(name)) != name:
+                    db.execute("UPDATE model SET name = ?, rev = rev + 1 WHERE model_id = ?",
+                               (after, model))
+                    changed += 1
+            for job, text in db.execute("SELECT job_id, body FROM job WHERE user_id = ?",
+                                        (user,)).fetchall():
+                body = cast(dict[str, object], json.loads(text))
+                name = body.get("name")
+                if isinstance(name, str) and (after := named(name)) != name:
+                    db.execute("UPDATE job SET body = ? WHERE job_id = ?", (
+                        json.dumps({**body, "name": after}, sort_keys=True), job))
+                    changed += 1
+            return changed
+
+        return self.write(write) if self.exists() else 0
+
+    def names(self) -> dict[str, set[str]]:
+        """Each user's names of models and of jobs."""
+        found: dict[str, set[str]] = {}
+        if self.exists():
+            for user, name in self.read(lambda db: db.execute(
+                    "SELECT user_id, name FROM model").fetchall()):
+                found.setdefault(user, set()).add(name)
+            for user, body in self.jobs():
+                if isinstance(name := body.get("name"), str):
+                    found.setdefault(user, set()).add(name)
+        return found
 
     # Removal ----------------------------------------------------------------------------
     @staticmethod

@@ -32,9 +32,7 @@ type ResourceChannel = Literal["provider", "session", "cycle", "drain"]
 type ProviderOutcome = Literal["succeeded", "failed", "cancelled"]
 type CycleTrigger = Literal["first_search", "idle", "late_add", "add_completion"]
 type PendingStage = Literal["queued"]
-type SessionEvent = Literal[
-    "observed", "reception", "settled", "execution_started", "execution_finished",
-]
+type SessionEvent = Literal["reception", "settled", "execution_started", "execution_finished"]
 
 _CHANNELS: tuple[ResourceChannel, ...] = ("provider", "session", "cycle", "drain")
 _SCOPE: TypeAdapter[str] = TypeAdapter(ScopeId)
@@ -121,7 +119,7 @@ class SessionObservation:
     pending: PendingStage | None
     executing: bool
     at_ns: int
-    event: SessionEvent = "observed"
+    event: SessionEvent
     run_id: ULID | None = None
     reception_commit_seq: int | None = None
     execution_number: int | None = None
@@ -401,46 +399,6 @@ class ResourceObserver:
                     None if transport_attempt is None else transport_attempt.timeout_phase
                 ),
             )
-
-    def session_changed(
-        self, *, scope_id: ScopeId, session_hash: str, pending: PendingStage | None,
-        executing: bool, at_ns: int,
-    ) -> None:
-        """Observe an atomic post-transition session state from its real owner.
-
-        Repeated Adds to one session do not create additional pending sessions.
-        Producers preserve executing until the callback actually returns, even
-        after cancellation, and preserve pending until durable work is settled.
-
-        Args:
-            scope_id: Registered exact user scope.
-            session_hash: Existing opaque hash, never the raw session text.
-            pending: queued or None as documented on SessionObservation; never
-                inferred from pool descriptor eviction.
-            executing: Actual extraction invocation is still owned by a worker.
-            at_ns: Monotonic transition time, sampled in the owner's transition.
-
-        Returns:
-            None: Only bounded evidence and simultaneous peaks are updated.
-        """
-        with self._lock:
-            if not self._event("session", at_ns):
-                return
-            if (not self._session_valid(scope_id, session_hash)
-                or pending is not None and (
-                    type(pending) is not str or pending != "queued"
-                )
-                or type(executing) is not bool
-            ):
-                self._invalid.add("session_binding_invalid")
-                return
-            key = (scope_id, session_hash)
-            if self._execution_counts.get(key, 0) and not executing:
-                self._invalid.add("session_execution_conflict")
-                return
-            self._record_session(SessionObservation(
-                scope_id, session_hash, pending, executing, at_ns,
-            ))
 
     def _session_valid(self, scope_id: ScopeId, session_hash: str) -> bool:
         return (

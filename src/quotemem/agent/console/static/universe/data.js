@@ -1,3 +1,4 @@
+import "./prefs.js";
 /* QuoteMem memory universe: the data loader and adapter.
 
    loadGraph() reads the memory graph of the user the console tab shows, through the console's
@@ -14,8 +15,6 @@ const VIEW_USER = "quotemem.console.view_user"; // the user the console tab show
 const SAVED_USER = "quotemem.console.user"; // the viewer's saved choice of user (localStorage)
 
 export const DAY_MS = 86400000;
-const YEAR_MS = 365 * DAY_MS;
-const RANGE_BACK_MS = 30 * YEAR_MS; // the time bar reaches at most 30 years back
 const RANGE_MIN_MS = 180 * DAY_MS; // and always shows at least about half a year
 const DATE_LIMIT = 8.64e15; // the largest time a JS Date can hold
 const JOIN = " … "; // the parts of one message, quoted by one memory
@@ -50,14 +49,24 @@ export function calendar(offset) {
   };
 }
 
-/* The time bar: from local midnight on the 1st of the first told month (at most 30 years
-   before now, and at least 180 days before it) to the last second of now's month (…:59.000). */
-export function viewRange(nowMs, toldTimes, offset = null) {
-  const told = toldTimes.filter(isTime);
-  if (!isTime(nowMs) || !told.length) { return null; }
+/* Calendar bounds are dates encoded at UTC midnight, not instants. Put the same date
+   on the viewer's calendar so a January 1 start never moves into the preceding year. */
+function factStart(time, offset) {
+  if (!time || !isTime(time.valid_from_ms)) { return null; }
+  const ms = time.valid_from_ms;
+  if (time.granularity === "HOUR") { return ms; }
+  if (!["YEAR", "MONTH", "DAY"].includes(time.granularity)) { return null; }
+  if (offset !== null) { return ms - offset; }
+  const date = new Date(ms);
+  return new Date(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()).getTime();
+}
+
+/* Include the earliest event, even a childhood memory recorded decades later. */
+export function viewRange(nowMs, times, offset = null) {
+  const starts = times.filter(isTime);
+  if (!isTime(nowMs) || !starts.length) { return null; }
   const cal = calendar(offset);
-  let from = Math.max(cal.monthStart(Math.min(...told)), cal.monthStart(nowMs - RANGE_BACK_MS));
-  if (from > nowMs - RANGE_MIN_MS) { from = cal.monthStart(nowMs - RANGE_MIN_MS); }
+  const from = cal.monthStart(Math.min(nowMs - RANGE_MIN_MS, ...starts));
   const to = cal.monthEnd(nowMs);
   return Number.isFinite(from) && Number.isFinite(to) && from < to ? { from_ms: from, to_ms: to } : null;
 }
@@ -94,10 +103,13 @@ function names(list) {
 const ids = (list) => (Array.isArray(list) ? list.filter(isText) : []);
 
 /* A MemoryGraphV1 answer → the views' data (now_ms, range, entities, memories), plus the
-   answer's truncated flag, forget mark and forgotten count. The views draw a memory at the
-   time it was told (told_at_ms): the store's row time moves when the store is rebuilt. Kept
-   as given: the entity order, and ids the graph left out (a truncated graph can name a
-   predecessor it does not list); the shell's index tolerates both. */
+   answer's truncated flag, forget mark and forgotten count. In the view model created_at_ms
+   is the timeline position and granularity its precision: a fact stands at its own date
+   (event_at_ms, event_granularity) once that date has begun, and where it was told until
+   then, since the time bar ends with the present month. Telling and recording times stay
+   separate for provenance. Kept as given: the entity order, and ids the graph left out (a
+   truncated graph can name a predecessor it does not list); the shell's index tolerates
+   both. */
 export function adaptGraph(graph, options = {}) {
   const offset = Number.isFinite(options.tzOffsetMs) ? options.tzOffsetMs : null;
   const nowMs = graph && isTime(graph.now_ms) ? graph.now_ms : null;
@@ -119,18 +131,26 @@ export function adaptGraph(graph, options = {}) {
     if (!m || !isText(m.memory_id) || kept.has(m.memory_id)) { return; }
     kept.add(m.memory_id);
     const told = isTime(m.told_at_ms) ? m.told_at_ms : isTime(m.created_at_ms) ? m.created_at_ms : nowMs;
+    const start = factStart(m.time, offset);
+    const begun = start !== null && start <= nowMs;
+    const at = begun ? start : told;
+    const precision = start === null ? null : m.time.granularity.toLowerCase();
     const status = STATUSES.has(m.status) ? m.status : "current";
-    const history = [{ status: "current", from_ms: told }];
+    const history = [{ status: "current", from_ms: at }];
     if (status !== "current") {
       const since = isTime(m.status_since_ms) ? m.status_since_ms : nowMs; // unknown: shown only at the present
-      history.push({ status, from_ms: Math.max(told, since) });
+      history.push({ status, from_ms: Math.max(at, since) });
     }
     memories.push({
       id: m.memory_id,
       statement: typeof m.statement === "string" ? m.statement : "",
       status,
       kind: KINDS.has(m.kind) ? m.kind : "state",
-      created_at_ms: told,
+      created_at_ms: at,
+      granularity: begun ? precision : null, // null: the time it was told, shown as a day
+      event_at_ms: start,
+      event_granularity: precision,
+      told_at_ms: told,
       recorded_at_ms: isTime(m.created_at_ms) ? m.created_at_ms : null,
       updated_at_ms: isTime(m.updated_at_ms) ? m.updated_at_ms : null,
       quotes: messages(m.quotes),
@@ -151,6 +171,7 @@ export function adaptGraph(graph, options = {}) {
     memories,
     truncated: graph.truncated === true,
     forget_mark: typeof graph.forget_mark === "string" ? graph.forget_mark : null,
+    pending_forget: graph.pending_forget === true, // it leaves out what a running forget takes
     // How many memories forgets removed: a bare number, the same at every time and subject.
     // Absent (an older service) or not a positive whole number reads as none.
     forgotten: Number.isSafeInteger(graph.forgotten) && graph.forgotten > 0 ? graph.forgotten : 0,
@@ -208,13 +229,9 @@ export class LoadError extends Error {
 let sessionOver = null;
 export function onSessionOver(fn) { sessionOver = fn; }
 
-function readStore(area, key) {
-  try { return window[area].getItem(key); } catch (e) { return null; }
-}
-
 async function call(method, route, body, signal) {
   const headers = { Accept: "application/json" };
-  const key = readStore("sessionStorage", KEY_STORE);
+  const key = QMPrefs.tab.getItem(KEY_STORE);
   if (key) { headers["x-quotemem-console"] = key; }
   const init = { method, credentials: "same-origin", cache: "no-store", headers, signal };
   if (route === "places") { init.redirect = "error"; }
@@ -230,7 +247,9 @@ async function call(method, route, body, signal) {
     const detail = await res.json().catch(() => null);
     if (res.status === 401) {
       if (sessionOver) { sessionOver(); }
-      throw new LoadError("session", 401);
+      const error = new LoadError("session", 401);
+      error.missingKey = !key;
+      throw error;
     }
     const error = new LoadError("data", res.status);
     if (route === "places" && method === "POST") {
@@ -300,33 +319,29 @@ export async function digest(text) {
   return `fnv-${bytes.length}-${h.toString(16)}`;
 }
 
-/* A graph the service could not deliver because forgets kept changing it while it was built
-   (429 delivery_busy) is asked for again, calmly: GRAPH_RETRIES more times, a moment apart. */
-const GRAPH_RETRIES = 3;
-const GRAPH_RETRY_MS = 800;
-
 async function readGraph(user) {
-  for (let attempt = 0; ; attempt += 1) {
-    let res;
-    try {
-      res = await call("POST", "graph", { schema_version: 1, user_id: user });
-    } catch (err) {
-      if (!(err instanceof LoadError) || err.status !== 429 || attempt >= GRAPH_RETRIES) { throw err; }
-      await new Promise((resolve) => { setTimeout(resolve, GRAPH_RETRY_MS * (attempt + 1)); });
-      continue;
-    }
-    const text = await res.text();
-    let graph;
-    try { graph = JSON.parse(text); } catch (err) { throw new LoadError("data", res.status); }
-    return { graph, text };
-  }
+  const res = await call("POST", "graph", { schema_version: 1, user_id: user });
+  const text = await res.text();
+  try {
+    return { graph: JSON.parse(text), text };
+  } catch (err) { throw new LoadError("data", res.status); }
+}
+
+/* The page is told, while a forget keeps the service from delivering the graph (preload.js),
+   whether one runs. */
+let graphBusy = null;
+export function onGraphBusy(fn) { graphBusy = fn; }
+
+function deliveredGraph(user) {
+  return window.QMUniverse.delivered(() => readGraph(user), () => readForgets(user),
+    (running) => { if (graphBusy) { graphBusy(running); } });
 }
 
 /* Keep the graph independent of the optional figure request, including its retries. */
 export const figureSyncKey = (user) => "quotemem.universe.figure-sync." + user;
 
 export function figureVersion(user) {
-  try { return JSON.parse(readStore("localStorage", figureSyncKey(user)))?.version || 0; }
+  try { return JSON.parse(QMPrefs.getItem(figureSyncKey(user)))?.version || 0; }
   catch (err) { return 0; }
 }
 
@@ -349,15 +364,16 @@ export async function writeFigure(user, subject, look, n) {
 /* The shown user's graph, adapted, and the still independent promise for the choices. */
 export async function loadGraph() {
   const answer = await (await call("GET", "users")).json().catch(() => { throw new LoadError("data", 200); });
-  const { user, count } = pickUser(answer, readStore("sessionStorage", VIEW_USER), readStore("localStorage", SAVED_USER));
+  const { user, count } = pickUser(answer, QMPrefs.tab.getItem(VIEW_USER), QMPrefs.getItem(SAVED_USER));
   if (!user) { throw new LoadError("data", 200); }
-  const listing = readGraph(user);
+  const listing = deliveredGraph(user);
   const figures = readFigures(user);
   const { graph, text } = await listing;
   let data;
   try { data = adaptGraph(graph); } catch (err) { throw new LoadError("data", 200); }
   shown = { user, mark: data.forget_mark, memoryIds: data.memories.map((m) => m.id) };
-  return { user, users: count, data, digest: await digest(text), figures };
+  const name = answer.users?.find((one) => one && one.user_id === user)?.label || user;
+  return { user, name, users: count, data, digest: await digest(text), figures };
 }
 
 /* The user, forget mark and memory ids of the graph this page loaded (null before it loads). */
@@ -370,20 +386,17 @@ export async function graphDigest(user) {
   return digest(text);
 }
 
-/* The graph has no pending flag. Read the smallest list page, even for an empty graph. */
-export async function readPending(user) {
-  const res = await call("POST", "memories", { user_id: user, status: "all", limit: 1 });
-  return window.QMUniverse.pendingForget(await res.json());
-}
-
-/* The forget mark now (changed by every committed forget or erasure); undefined on failure. */
-export async function readMark(user) {
+/* The forget mark now (moved by every forget accepted, ended or committed, and every erasure) and
+   whether a forget runs (pending_forget); null on failure. */
+export async function readForgets(user) {
   try {
     const res = await call("POST", "graph_mark", { schema_version: 1, user_id: user });
     const body = await res.json();
-    return body && (typeof body.mark === "string" || body.mark === null) ? body.mark : undefined;
-  } catch (err) { return undefined; }
+    return body && (typeof body.mark === "string" || body.mark === null) ? body : null;
+  } catch (err) { return null; }
 }
+/* The mark alone; undefined on failure. */
+export async function readMark(user) { return (await readForgets(user))?.mark; }
 
 /* What lies around one memory (the console's neighbourhood read): the other memories its message
    formed, those about the same subjects, and its changes. One call per selection (together.js),

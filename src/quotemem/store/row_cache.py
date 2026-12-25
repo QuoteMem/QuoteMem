@@ -30,10 +30,11 @@ import weakref
 from array import array
 from bisect import bisect_right
 from collections import OrderedDict
-from collections.abc import Hashable, Iterable, Iterator
+from collections.abc import Hashable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
+from operator import countOf
 from typing import Any, cast
 
 from quotemem.service.cost_attribution import attribute_cost, cost_count
@@ -138,7 +139,8 @@ at 3,000 facts the two bench tables filled to 640 MB, 41% of the process.
 """
 
 INTERACTIVE_ROW_BINDING_BYTES = 128 * 1024 * 1024
-"""``ROW_BINDING_BYTES`` of an interactive (plugin) service (see above)."""
+"""``ROW_BINDING_BYTES`` of an interactive (plugin) service (see above). An Add that uses
+more raises it (``ScanMemo.fitted``)."""
 
 _BUDGETS: ContextVar[tuple[int, int] | None] = ContextVar("aml_cache_budgets", default=None)
 
@@ -174,28 +176,6 @@ def row_binding_bytes() -> int:
     """The per-row value memo budget of the current context (``cache_budgets``)."""
     budgets = _BUDGETS.get()
     return ROW_BINDING_BYTES if budgets is None else budgets[1]
-
-
-FINALIZE_METADATA_MEMO_CAPACITY = 16
-"""Verified source-TTL metadata views memoized before the least recently used go.
-
-One entry is one finalize owner's complete source and unit inventories, its
-selected disposition ancestry and the live header fence over every member,
-under one input, one selected result and one history mode. A few owners whose
-dispatch rounds interleave in one process each keep theirs; a forgotten entry
-only makes the next call verify the immutable chains and read every current
-header again.
-"""
-
-FINALIZE_METADATA_MEMO_BYTES = 64 * 1024 * 1024
-"""Resident bytes of memoized source-TTL views before the least recently used go.
-
-A view retains about one to three kilobytes of content-free metadata per
-original member: its frozen header, its key and row binding, its unit and its
-disposition records. That is about three megabytes per thousand frozen sources.
-The producer measures each view and passes ``value_bytes``; a view larger than
-this budget is not retained, and its caller keeps the uncached verification.
-"""
 
 
 EVIDENCE_JOURNAL_CAPACITY = 1 << 16
@@ -309,20 +289,6 @@ own length.
 """
 
 
-_VECTOR_DOC = """A stored list of immutable scalars is held as a plain tuple.
-
-An Evidence row carries a 2,048-value embedding, so copying its list one
-element at a time cost 0.39 ms every time the row was memoized or handed out;
-under normal load the Writer serves about 35,000 row reads a minute. A tuple
-cannot be edited in place, so one instance is shared by every stored copy and
-rebuilt as a fresh list for each caller (0.006 ms). A decoded storage row
-holds only JSON containers, so a tuple in a stored row is one this module made;
-``copy_row`` turns every tuple it finds back into a list. An earlier version
-used a tuple subclass, which fails CPython's exact-tuple check inside its own
-tuple routines and raised ``SystemError`` from a snapshot callback under load.
-"""
-
-
 @attribute_cost("storage.row_copy")
 def copy_row(row: dict[str, Any]) -> dict[str, Any]:
     """Return a private plain copy of a stored or freshly decoded row.
@@ -389,7 +355,7 @@ def _copy(value: Any, size: list[int]) -> Any:
         return {key: _copy(item, size) for key, item in mapping.items()}
     if isinstance(value, list):
         items = cast(list[Any], value)
-        if items and all(type(item) is float for item in items):
+        if items and countOf(map(type, items), float) == len(items):
             # An embedding vector. Held as Python floats it costs a pointer
             # and a boxed object per value, 65 KB for the 2,048 of one
             # Evidence row and 615 MB for one normal-load
@@ -514,12 +480,21 @@ class BorrowWatch:
 
 
 class _RevisionReads:
-    """Packed physical rows for one synchronous forget, under the RowCache lock."""
+    """Packed physical rows for one synchronous forget, under the RowCache lock, and the pages
+    it read, by the kind of their rows."""
 
     def __init__(self) -> None:
         self.rows: dict[str, dict[str, Any]] = {}
+        self.pages: dict[str, dict[Hashable, tuple[dict[str, Any], ...]]] = {}
+        self.page_bytes: dict[str, int] = {}
         self.remaining = ROW_BINDING_BYTES
         self.heads = object()
+
+    def end_pages(self, kinds: Iterable[str]) -> None:
+        """Let go of the pages of these kinds."""
+        for kind in kinds:
+            if self.pages.pop(kind, None) is not None:
+                self.remaining += self.page_bytes.pop(kind)
 
 
 class RowCache:
@@ -600,6 +575,31 @@ class RowCache:
         with self._lock:
             reads = self._revision_reads.get(threading.get_ident())
             return None if reads is None else reads.heads
+
+    def forget_page(
+        self, kind: str, key: Hashable,
+    ) -> tuple[int, tuple[dict[str, Any], ...] | None]:
+        """The admission token, and the page of ``kind`` this thread's forget kept (`keep_page`)."""
+        with self._lock:
+            reads = self._revision_reads.get(threading.get_ident())
+            return self._token, None if reads is None else reads.pages.get(kind, {}).get(key)
+
+    def keep_page(
+        self, token: int, kind: str, key: Hashable, rows: Sequence[dict[str, Any]],
+    ) -> None:
+        """Keep a page for this thread's forget until any row of ``kind`` is written.
+
+        A page names no row that would join it, so the whole kind retires it. A page read
+        while anything was written is not kept.
+        """
+        packed = [sized_copy(row) for row in rows]
+        size = 128 + sum(row_size for _, row_size in packed)
+        with self._lock:
+            reads = self._revision_reads.get(threading.get_ident())
+            if reads is not None and token == self._token and size <= reads.remaining:
+                reads.pages.setdefault(kind, {})[key] = tuple(row for row, _ in packed)
+                reads.page_bytes[kind] = reads.page_bytes.get(kind, 0) + size
+                reads.remaining -= size
 
     def evidence_retired_since(self, token: int) -> tuple[str, ...] | None:
         """Name every Evidence row retired after ``token``, or None when that is unknowable.
@@ -807,6 +807,7 @@ class RowCache:
             self._rows.clear()
             for reads in self._revision_reads.values():
                 reads.rows.clear()
+                reads.end_pages(tuple(reads.pages))
                 reads.heads = object()
             # Published in place: the entry carries the newest full-retirement
             # token at every instant; the bracketing _seq refuses a prober
@@ -834,8 +835,9 @@ class RowCache:
                     if key[0] in ("evidence", "run", "control", _ITEM_KIND):
                         self._journal_tokens.append(self._token)
                         self._journal_ids.append(key)
-                    if self._revision_reads and key[0] in (_ITEM_KIND, _REVISION_KIND):
-                        for reads in self._revision_reads.values():
+                    for reads in self._revision_reads.values():
+                        reads.end_pages((key[0],))
+                        if key[0] in (_ITEM_KIND, _REVISION_KIND):
                             reads.heads = object()
                             if key[0] == _REVISION_KIND:
                                 reads.rows.pop(key[1], None)
@@ -961,6 +963,20 @@ def _value_bytes(value: Any) -> int:
     return 512
 
 
+class _Used:
+    """The values of one memo that one piece of work looked up or stored, each once."""
+
+    __slots__ = ("keys", "memo", "size")
+
+    def __init__(self, memo: ScanMemo) -> None:
+        self.memo = memo
+        self.keys: set[Hashable] = set()
+        self.size = 0
+
+
+_USED: ContextVar[_Used | None] = ContextVar("quotemem_memo_use", default=None)
+
+
 class ScanMemo:
     """Memoize complete scans proven current by a ``RowCache`` retirement ledger.
 
@@ -997,6 +1013,34 @@ class ScanMemo:
         self._bytes = 0
         self.capacity = capacity
         self.budget = budget
+
+    @contextmanager
+    def fitted(self) -> Iterator[None]:
+        """Let this memo hold whatever the enclosed work uses of it, and half as much again.
+
+        An Add reads every source of its user, and the next Add reads them in the same
+        order. A table smaller than that forgets each value just before it is asked for
+        again, so nothing it holds is ever served: at 15,000 memories an Add used 290 MB,
+        the interactive bound of 128 MB kept none of it, and the Add took 21 s where it
+        takes 8 s, in a process that is 3% larger. The half is what the last Add left and
+        this one replaces. The bounds only rise, and only with the largest single piece of
+        work, so a small store keeps the bounds it was given.
+        """
+        token = _USED.set(_Used(self))
+        try:
+            yield
+        finally:
+            _USED.reset(token)
+
+    def _count_use(self, key: Hashable, size: int) -> None:
+        """Raise the bounds to what the enclosing ``fitted`` work used so far, under the lock."""
+        used = _USED.get()
+        if used is None or used.memo is not self or key in used.keys:
+            return
+        used.keys.add(key)
+        used.size += size
+        self.capacity = max(self.capacity, len(used.keys) * 3 // 2)
+        self.budget = max(self.budget, used.size * 3 // 2)
 
     @property
     def resident_bytes(self) -> int:
@@ -1051,7 +1095,7 @@ class ScanMemo:
         if entry is None:
             cost_count("cache.scan_absent")
             return MISSING
-        token, keys, value, _size = entry
+        token, keys, value, size = entry
         if self._cache.token == token or not self._cache.changed_since(keys, token):
             cost_count("cache.scan_hit")
             # A served scan read its rows earlier; active records still need them.
@@ -1060,6 +1104,7 @@ class ScanMemo:
                 if key in self._entries:
                     # Most recently used; the eviction below forgets the other end.
                     self._entries[key] = self._entries.pop(key)
+                    self._count_use(key, size)
             return value
         cost_count("cache.scan_invalidated")
         with self._lock:
@@ -1095,13 +1140,14 @@ class ScanMemo:
             return False
         measured = _value_bytes(value) if value_bytes is None else value_bytes
         size = measured + 64 * len(proof)
-        if size > self.budget:
-            return False
         with self._lock:
             # A privacy retirement may happen after the optimistic check and
             # before this lock. Never repopulate a freshly scrubbed table from
             # a pre-retirement scan.
             if self._cache.changed_since(proof, token):
+                return False
+            self._count_use(key, size)
+            if size > self.budget:
                 return False
             previous = self._entries.pop(key, None)
             if previous is not None:

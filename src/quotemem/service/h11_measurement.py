@@ -201,7 +201,7 @@ def _select_cycle(
             return None
         protocol = transport.get_protocol()
         if (
-            type(protocol) is H11Protocol and protocol.transport is transport
+            isinstance(protocol, H11Protocol) and protocol.transport is transport
             and protocol.cycle is cycle and cycle.scope["method"] == "POST"
             and cycle.scope["path"] == "/add"
             and not cycle.response_started and not cycle.response_complete

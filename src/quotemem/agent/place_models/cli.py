@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import argparse
 import base64
-import json
 import os
 import secrets
 import sys
@@ -36,6 +35,7 @@ from typing import Any, Final, cast
 
 import httpx
 
+from quotemem.agent.memories import write_private
 from quotemem.agent.place_models.engines import Detail
 from quotemem.agent.place_models.kinds import (
     DOWNLOAD_STATES,
@@ -44,7 +44,9 @@ from quotemem.agent.place_models.kinds import (
     EngineStatus,
     JobState,
 )
-from quotemem.core.errors import QuoteMemError
+from quotemem.core.arguments import path_word, wait_seconds
+from quotemem.core.errors import QuoteMemError, in_words
+from quotemem.core.terminal import notice
 
 __all__ = ["add_model_commands", "run_model"]
 
@@ -90,14 +92,14 @@ def add_model_commands(parser: argparse.ArgumentParser, url_help: str) -> None:
                         help="Print progress until the build ends")
     parser.add_argument("--install", action="store_true",
                         help="Download the reconstruction engine (Windows and Linux)")
-    parser.add_argument("--file", type=Path, default=None, metavar="PATH",
+    parser.add_argument("--file", type=path_word, default=None, metavar="PATH",
                         help="An engine file you downloaded yourself (engine)")
     parser.add_argument("--yes", action="store_true", help="Do not ask")
     parser.add_argument("--json", action="store_true",
                         help="JSON output (every command prints JSON lines with or without it)")
-    parser.add_argument("--data-dir", type=Path, default=None)
+    parser.add_argument("--data-dir", type=path_word, default=None)
     parser.add_argument("--url", default=None, help=url_help)
-    parser.add_argument("--timeout-seconds", type=float, default=120.0)
+    parser.add_argument("--timeout-seconds", type=wait_seconds, default=120.0)
 
 
 class _Service:
@@ -105,10 +107,10 @@ class _Service:
         from quotemem.agent.client import service_token, service_url
         from quotemem.agent.settings import default_data_dir
 
-        data_dir = (cast(Path | None, options.data_dir)
-                    or default_data_dir(os.environ)).expanduser()
-        self.url = service_url(cast(str | None, options.url), os.environ, data_dir)
-        self.token = service_token(self.url, data_dir, os.environ)
+        self.data_dir = (cast(Path | None, options.data_dir)
+                         or default_data_dir(os.environ)).expanduser()
+        self.url = service_url(cast(str | None, options.url), os.environ, self.data_dir)
+        self.token = service_token(self.url, self.data_dir, os.environ)
         self.seconds = cast(float, options.timeout_seconds)
 
     def call(self, route: str, body: Mapping[str, object]) -> tuple[int, httpx.Response]:
@@ -116,12 +118,12 @@ class _Service:
 
         try:
             with ListenerClient(timeout_seconds=self.seconds) as client:
-                target = verify_listener(self.url, self.token, timeout_seconds=self.seconds,
-                                         client=client)
+                target = verify_listener(self.url, self.token, folder=self.data_dir,
+                                         timeout_seconds=self.seconds, client=client)
                 response = client.post(target + PREFIX + route, json=dict(body), headers={
                     "Authorization": f"Bearer {self.token}"})
         except (httpx.ConnectError, httpx.ConnectTimeout):
-            raise unreachable(self.url) from None
+            raise unreachable(self.url, self.data_dir) from None
         except httpx.HTTPError:
             raise QuoteMemError("service_unhealthy",
                                 "The service did not finish answering") from None
@@ -136,11 +138,6 @@ class _Service:
         return status, cast(dict[str, Any], document) if isinstance(document, dict) else {}
 
 
-def _print(document: Mapping[str, object]) -> None:
-    sys.stdout.write(json.dumps(document, ensure_ascii=False, sort_keys=True) + "\n")
-    sys.stdout.flush()
-
-
 def _photos(items: list[str]) -> Iterator[Path]:
     for item in items:
         path = Path(item).expanduser()
@@ -151,9 +148,10 @@ def _photos(items: list[str]) -> Iterator[Path]:
 
 
 def _need(status: int, document: dict[str, Any], expected: int = 200) -> dict[str, Any]:
+    from quotemem.agent.client import service_refusal
+
     if status != expected:
-        raise QuoteMemError(str(document.get("code", "refused")),
-                            str(document.get("message", f"The service answered {status}")))
+        raise service_refusal(document, status)
     return document
 
 
@@ -163,7 +161,7 @@ def _upload(service: _Service, capture: str, photos: list[Path]) -> None:
         _need(*service.json("place-model/photo/put", {
             "capture_id": capture, "request_key": secrets.token_hex(8), "picture": picture,
             "gps": None}))
-        _print({"event": "uploaded", "photo": index, "of": len(photos)})
+        notice({"event": "uploaded", "photo": index, "of": len(photos)})
 
 
 def _placement(options: argparse.Namespace) -> dict[str, object] | None:
@@ -180,7 +178,7 @@ def _follow(service: _Service, job: str) -> int:
         document = _need(*service.json("place-model/job", {"job_id": job}))["job"]
         now = (document.get("state"), document.get("percent"))
         if now != last:
-            _print({"event": "job", **document})
+            notice({"event": "job", **document})
             last = now
         if document.get("state") in FINISHED_STATES:
             return 0 if document.get("state") == JobState.DONE else 1
@@ -196,27 +194,35 @@ def _build(service: _Service, options: argparse.Namespace) -> int:
     job = _need(*service.json("place-model/start", {
         "capture_id": capture, "place": options.place, "name": options.name,
         "detail": options.detail, "placement": _placement(options)}), 202)["job"]
-    _print({"event": "started", "job_id": job["job_id"], "photos": job["photos"]})
+    notice({"event": "started", "job_id": job["job_id"], "photos": job["photos"]})
     return _follow(service, job["job_id"]) if options.wait else 0
 
 
+def _refuse_items(action: str, count: int) -> None:
+    """Refuse a command that names fewer or more things than it works on."""
+    if action == Command.BUILD:
+        return
+    if action == Command.EXPORT:
+        if count != 2:
+            raise QuoteMemError("invalid_request", "export MODEL_ID OUT.glb")
+    elif action in (Command.PROGRESS, Command.CANCEL, Command.DELETE, Command.PLACE):
+        if count != 1:
+            raise QuoteMemError("invalid_request", "Name one job or model")
+    elif count:
+        raise QuoteMemError("invalid_request", f"{action} takes no further words")
+
+
 def _one(options: argparse.Namespace) -> str:
-    items = cast(list[str], options.items)
-    if not items:
-        raise QuoteMemError("invalid_request", "Name the job or model")
-    return items[0]
+    return cast(list[str], options.items)[0]
 
 
 def _export(service: _Service, options: argparse.Namespace) -> int:
     items = cast(list[str], options.items)
-    if len(items) != 2:
-        raise QuoteMemError("invalid_request", "export MODEL_ID OUT.glb")
     status, response = service.call("place-model/glb", {"model_id": items[0]})
     if status != 200:
         _need(status, cast(dict[str, Any], response.json()))
-    out = Path(items[1]).expanduser()
-    out.write_bytes(response.content)
-    _print({"event": "exported", "bytes": len(response.content)})
+    write_private(Path(items[1]).expanduser(), response.content)
+    notice({"event": "exported", "bytes": len(response.content)})
     return 0
 
 
@@ -225,10 +231,10 @@ def _engine(service: _Service, options: argparse.Namespace) -> int:
     if given is not None:
         added = _need(*service.json("place-model/engine/file", {
             "path": str(given.expanduser().resolve())}))
-        _print({"event": "engine_file", "added": added["added"], **added["engine"]})
+        notice({"event": "engine_file", "added": added["added"], **added["engine"]})
         return 0
     engine = _need(*service.json("place-model/engine", {}))["engine"]
-    _print({"event": "engine", **engine})
+    notice({"event": "engine", **engine})
     if not options.install or engine.get("state") not in OFFER_STATES:
         return 0 if engine.get("state") == EngineStatus.READY else 1
     size = cast(int, engine["download"]["bytes"])
@@ -240,9 +246,9 @@ def _engine(service: _Service, options: argparse.Namespace) -> int:
     _need(*service.json("place-model/engine/install", {"confirm_bytes": size}), 202)
     while (engine := _need(*service.json("place-model/engine", {}))["engine"])[
             "state"] in DOWNLOAD_STATES:
-        _print({"event": "engine", "state": engine["state"], "percent": engine["percent"]})
+        notice({"event": "engine", "state": engine["state"], "percent": engine["percent"]})
         time.sleep(1.0)
-    _print({"event": "engine", **engine})
+    notice({"event": "engine", **engine})
     return 0 if engine["state"] == EngineStatus.READY else 1
 
 
@@ -260,7 +266,7 @@ def _simple(service: _Service, options: argparse.Namespace) -> int:
     }
     route, body = routes[action]()
     document = _need(*service.json(route, body))
-    _print({"jobs": document["jobs"]} if action == Command.JOBS else document)
+    notice({"jobs": document["jobs"]} if action == Command.JOBS else document)
     return 0
 
 
@@ -269,6 +275,7 @@ def run_model(options: argparse.Namespace) -> int:
     service = _Service(options)
     action = cast(str, options.model_action)
     try:
+        _refuse_items(action, len(cast(list[str], options.items)))
         if action == Command.BUILD:
             return _build(service, options)
         if action == Command.PROGRESS:
@@ -280,10 +287,10 @@ def run_model(options: argparse.Namespace) -> int:
             return _engine(service, options)
         return _simple(service, options)
     except (QuoteMemError, OSError) as error:
-        _print({"error": getattr(error, "code", type(error).__name__), "message": str(error)})
+        notice({"error": getattr(error, "code", type(error).__name__), "message": in_words(error)})
         return 1
 
 
 def _simple_job(service: _Service, job: str) -> int:
-    _print(_need(*service.json("place-model/job", {"job_id": job})))
+    notice(_need(*service.json("place-model/job", {"job_id": job})))
     return 0

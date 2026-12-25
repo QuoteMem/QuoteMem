@@ -10,12 +10,19 @@ privacy commit that revokes the pin fails the read instead of releasing withdraw
 
 Each memory carries what the views draw and nothing more (no ``source``):
 
+- ``time``: the fact's own start and precision. A fact recorded without a date whose time
+  words only point back at one ("at that time") shows the date admission gives such a fact
+  (`quotemem.core.back_reference.referred_time`); the stored fact is unchanged. A date so
+  given goes with a forget of the memory that says it (``shown_version``). Calendar
+  dates are encoded as UTC, hours are instants. Absent without a resolved start. The views
+  use this for placement, independently of the quote window and paging order.
 - ``told_at_ms``: when the user said it, the earliest said time of the quotes the answer
   actually delivers (a withheld quote's time is never read). Said times are client
   supplied, so one outside ``[created_at_ms - 20 years, now_ms]`` counts as absent and is
-  sent as null; with no usable said time the row's ``created_at_ms`` stands in
-  (``told_basis`` ``said_clamped`` when said times were all out of the window,
-  ``recorded`` when there was none).
+  sent as null; with no usable said time the earliest receipt of those quotes stands in,
+  which a rebuild of the store keeps (``told_basis`` ``said_clamped`` when said times were
+  all out of the window, ``recorded`` when there was none), and without a quote the row's
+  ``created_at_ms``.
 - ``quotes``: the delivered quotes, each with ``message``, the index of the message it
   quotes (session, request and ordinal of its source part) within the memory, by first
   appearance; one message split into several parts is one message. No source id is sent.
@@ -25,6 +32,9 @@ Each memory carries what the views draw and nothing more (no ``source``):
   replacers (``replaced``), else null (``unknown``). A ``possibly_outdated`` memory gets
   the earliest ``told_at_ms`` of its listed replacers, else null. Never a row time.
 - ``relation``: the relation of its own ``supersedes`` link to its first listed target.
+- ``entity_id`` and ``about_entity_ids``: its subjects in the order the listing shows them
+  (`shown_subjects`): whom the statement is about, then the others as it names them. A memory
+  without a subject is the user's own.
 
 ``entities`` are the anchors of the returned memories plus ``user``. A type is read at the
 same pin (``RecallSnapshot.get_entity``): an active entity of the request's scope, its
@@ -52,7 +62,9 @@ counts once it has completed. A deletion of the user starts the count at 0 again
 ``/memory/graph/mark`` answers a short digest of the user's view mark
 (`view_mark`), which every committed forget or erasure changes, and every forget accepted,
 released or expired (the scope's hold epoch); the graph carries the same mark, read before it
-is built, so a page holding a graph sees a forget that landed meanwhile, or ended.
+is built, so a page holding a graph sees a forget that landed meanwhile, or ended. Both say
+with ``pending_forget``, as the listing does, whether an accepted forget withholds something
+now: a graph built meanwhile already leaves out all that forget takes.
 
 `GraphCache` keeps the last graph built, so a page that reloads, or a second tab, does not
 build it again while nothing changed. Its key is read inside the pinned read, before the
@@ -68,7 +80,6 @@ in the process.
 from __future__ import annotations
 
 import hashlib
-import json
 import threading
 import unicodedata
 from collections.abc import Callable, Mapping, Sequence
@@ -76,7 +87,7 @@ from dataclasses import dataclass
 from functools import cached_property
 from typing import Annotated, Final, Literal, cast
 
-from pydantic import ConfigDict, Field, ValidationError, field_validator
+from pydantic import ConfigDict, Field, field_validator
 
 from quotemem.api.bench_search import (
     Hiding,
@@ -87,9 +98,15 @@ from quotemem.api.bench_search import (
 )
 from quotemem.api.memory_list import STATUSES, StatusCountsV1
 from quotemem.core import privacy_epoch
+from quotemem.core.back_reference import (
+    QuotedTime,
+    readable_ranges,
+    referred_time,
+    refers_back,
+)
 from quotemem.core.controls import ForgottenBaseV1
 from quotemem.core.delivery import delivery_projections
-from quotemem.core.entities import DESCRIPTIVE
+from quotemem.core.entities import DESCRIPTIVE, MemorySnapshotV2
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.identity import scope_id
 from quotemem.core.query import ReturnedMemoryV1, ScopeV1
@@ -97,6 +114,13 @@ from quotemem.core.readability import Readability, WorldIndex
 from quotemem.core.recall import ListedMemory
 from quotemem.core.recall_agent import Status
 from quotemem.core.recall_snapshot import RecallSnapshot
+from quotemem.core.request_json import parsed
+from quotemem.core.semantic import (
+    PRODUCT_PIPELINE_V50,
+    SourceTimeExpressionV1,
+    TimeGranularity,
+)
+from quotemem.core.subject_order import shown_order
 from quotemem.core.technical_types import ExternalId
 from quotemem.core.time_zone import window_instant
 from quotemem.providers.auth import AuthProvider, AuthRequest
@@ -185,6 +209,7 @@ class MemoryGraphMarkV1(StrictModel):
     model_config = ConfigDict(frozen=True)
     schema_version: Literal[1] = 1
     mark: str | None
+    pending_forget: bool = False
 
 
 class GraphQuoteV1(StrictModel):
@@ -199,6 +224,14 @@ class GraphQuoteV1(StrictModel):
     message: int
 
 
+class GraphTimeV1(StrictModel):
+    """The start of a memory on the timeline, without source words or message metadata."""
+
+    model_config = ConfigDict(frozen=True)
+    valid_from_ms: int
+    granularity: TimeGranularity
+
+
 class GraphMemoryV1(StrictModel):
     """One memory of the graph (see the module docstring)."""
 
@@ -211,6 +244,7 @@ class GraphMemoryV1(StrictModel):
     updated_at_ms: int
     told_at_ms: int
     told_basis: ToldBasis
+    time: GraphTimeV1 | None = Field(default=None, exclude_if=lambda value: value is None)
     quotes: list[GraphQuoteV1]
     entity_id: str
     about_entity_ids: list[str]
@@ -249,6 +283,7 @@ class MemoryGraphV1(StrictModel):
     schema_version: Literal[1] = 1
     now_ms: int
     forget_mark: str | None
+    pending_forget: bool = False
     truncated: bool
     counts: StatusCountsV1
     forgotten: Annotated[int, Field(ge=0)] = 0
@@ -257,37 +292,16 @@ class MemoryGraphV1(StrictModel):
     entities: list[GraphEntityV1]
 
 
-def _unique_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    found: dict[str, object] = {}
-    for key, value in pairs:
-        if key in found:
-            raise ValueError("A request key appears twice")
-        found[key] = value
-    return found
-
-
-def _refuse_constant(name: str) -> object:
-    raise ValueError(f"{name} is not JSON")
-
-
-def _parsed[T: StrictModel](model: type[T], body: bytes, what: str) -> T:
-    try:
-        json.loads(body, object_pairs_hook=_unique_keys, parse_constant=_refuse_constant)
-        return model.model_validate_json(body)
-    except (ValueError, RecursionError, ValidationError):
-        raise QuoteMemError("invalid_request", f"{what} request is invalid") from None
-
-
 def parse_graph_request(body: bytes) -> MemoryGraphRequestV1:
     """Parse one ``/memory/graph`` body; ``invalid_request`` for any body it does not accept
     (a duplicate key included)."""
-    return _parsed(MemoryGraphRequestV1, body, "Memory graph")
+    return parsed(MemoryGraphRequestV1, body, "Memory graph")
 
 
 def parse_graph_mark_request(body: bytes) -> MemoryGraphMarkRequestV1:
     """Parse one ``/memory/graph/mark`` body; ``invalid_request`` for any body it does not
     accept (a duplicate key included)."""
-    return _parsed(MemoryGraphMarkRequestV1, body, "Memory graph mark")
+    return parsed(MemoryGraphMarkRequestV1, body, "Memory graph mark")
 
 
 type ViewMark = tuple[int, int, int, str]
@@ -351,15 +365,16 @@ def said_window(created_at: int, now: int) -> tuple[int, int]:
     return created_at - SAID_WINDOW_MS, now
 
 
-def told_at(said: Sequence[int | None], created_at: int, now: int) -> tuple[int, ToldBasis]:
-    """When a memory was told, from the said times of its delivered quotes (see the module
-    docstring)."""
+def told_at(said: Sequence[int | None], received: Sequence[int], created_at: int,
+            now: int) -> tuple[int, ToldBasis]:
+    """When a memory was told, from the said times and the receipts of its delivered quotes
+    (see the module docstring)."""
     low, high = said_window(created_at, now)
     known = [value for value in said if value is not None]
     usable = [value for value in known if low <= value <= high]
     if usable:
         return min(usable), "said"
-    return created_at, "said_clamped" if known else "recorded"
+    return min(received, default=created_at), "said_clamped" if known else "recorded"
 
 
 def in_window(value: int | None, created_at: int, now: int) -> int | None:
@@ -429,6 +444,16 @@ def entity_names(namings: Sequence[Naming]) -> dict[str, list[GraphNameV1]]:
             for entity, names in kept.items()}
 
 
+def shown_subjects(
+    statement: str, snapshot: MemorySnapshotV2, names: Mapping[str, Sequence[GraphNameV1]],
+) -> tuple[str, ...]:
+    """A memory's subjects in the order the listing and the graph show them (`shown_order`), by
+    its own names of them and those that ``names`` (`entity_names`) gives each."""
+    return shown_order(statement, [(anchor, [
+        *(naming.name for naming in snapshot.naming if naming.entity_id == anchor),
+        *(name.name for name in names.get(anchor, ()))]) for anchor in snapshot.anchors])
+
+
 def status_since(
     status: Status, *, ended: int | None, replaced: Sequence[int],
 ) -> tuple[int | None, StatusBasis | None]:
@@ -474,6 +499,68 @@ class _Told:
     told_basis: ToldBasis
     quotes: list[GraphQuoteV1]
     source_removed: bool
+    undated: bool
+    shared_time: GraphTimeV1 | None = None
+
+
+def _share_event_dates(root: RecallSnapshot, entries: Sequence[_Told]) -> None:
+    """Date the facts recorded unanchored whose time words only point back at a date.
+
+    `referred_time` decides, as at admission, over the listed memories' stored expressions
+    and the quotes this answer delivers. A memory whose words this answer does not show
+    whole can raise a doubt, never give a date (`QuotedTime.shown`), and a reference
+    admission itself left undated stays so (``AnchorV1.reference_undated``). Only the shown
+    time is set, never a recorded fact or a said time.
+    """
+    referring = {id(entry) for entry in entries
+                 if (snapshot := entry.memory.document.snapshot).time_granularity == "unanchored"
+                 and refers_back(snapshot.time_expr)
+                 and not snapshot.anchored_from.reference_undated}
+    wanted = {span.evidence_id for entry in entries if id(entry) in referring
+              for span in entry.memory.document.snapshot.quote_spans}
+    if not wanted:
+        return
+    read: dict[tuple[str, str | None, str | None], list[QuotedTime]] = {}
+    unshown: dict[str, list[QuotedTime]] = {}
+    waiting: list[tuple[_Told, tuple[str, str | None, str | None], QuotedTime]] = []
+    for entry in entries:
+        snapshot = entry.memory.document.snapshot
+        expression = snapshot.time_expr
+        if not isinstance(expression, SourceTimeExpressionV1):
+            continue
+        ranges: dict[tuple[str, str | None, str | None], list[tuple[int, int]]] = {}
+        for span in snapshot.quote_spans:
+            source = root.get_source(span.evidence_id) if span.evidence_id in wanted else None
+            if source is None:
+                continue
+            data = source.text.encode("utf-8")
+            low = span.byte_start - source.byte_start
+            words = data[low:span.byte_end - source.byte_start].decode("utf-8")
+            start = len(data[:low].decode("utf-8"))
+            place = (start, start + len(words))
+            shown = None if entry.source_removed else next(
+                (quote for quote in entry.quotes if quote.text == words), None)
+            if shown is None:
+                unshown.setdefault(span.evidence_id, []).append(
+                    QuotedTime(expression, (place,), shown=False))
+            else:
+                ranges.setdefault((span.evidence_id, shown.role, shown.speaker), []).append(place)
+        for part, quotes in ranges.items():
+            time = QuotedTime(expression, tuple(quotes))
+            read.setdefault(part, []).append(time)
+            if id(entry) in referring and len(ranges) == 1 and all(
+                    span.evidence_id == part[0] for span in snapshot.quote_spans):
+                waiting.append((entry, part, time))
+    for entry, part, time in waiting:
+        source = root.get_source(part[0])
+        window = None if source is None else referred_time(
+            time, [*read[part], *unshown.get(part[0], ())], source.text, readable_ranges(source),
+            source_observed_at=source.source_observed_at, pipeline_version=PRODUCT_PIPELINE_V50,
+            utc_offset_minutes=source.utc_offset_minutes,
+        )
+        if window is not None and window.start is not None:
+            entry.shared_time = GraphTimeV1(valid_from_ms=window.start,
+                                            granularity=window.granularity)
 
 
 def _end_instant(memory: ListedMemory, read: Readability, corpus: WorldIndex, *, now: int,
@@ -505,6 +592,7 @@ def graph_document(
     *,
     now: int,
     mark: str | None,
+    pending_forget: bool = False,
     forgotten: int,
     corpus: WorldIndex,
     speakers: Callable[[tuple[ListedMemory, ...]], dict[tuple[str, int, int], str | None]],
@@ -518,6 +606,7 @@ def graph_document(
         request: The graph request.
         now: The read's trusted clock.
         mark: The forget mark digest read before the build.
+        pending_forget: Whether an accepted forget withholds something from ``listed``.
         forgotten: The scope's `forgotten_memories` at the pin, sent as it is whatever
             the request's ``limit`` and ``before_ms``.
         corpus: The scope's memory corpus at ``root``.
@@ -534,6 +623,7 @@ def graph_document(
     for memory in listed:
         counts[memory.status] += 1
     told = _told(root, listed, scope, now=now, speakers=speakers)
+    _share_event_dates(root, told)
     told.sort(key=lambda entry: (entry.told_at_ms, entry.memory.document.memory_id))
     by_id = {entry.memory.document.memory_id: entry for entry in told}
     owners = {link.object_id: memory_id for memory_id, entry in by_id.items()
@@ -544,15 +634,18 @@ def graph_document(
             if link.link_type == "supersedes" and link.target_key in by_id:
                 successors.setdefault(link.target_key, []).append(memory_id)
     read = Readability(scope.scope_kind, scope.scope_id, now, root.get_source)
+    names = entity_names(_namings(told))
     encoded = [_memory(entry, by_id, successors, replacers, read, corpus, now=now,
-                       owners=owners).model_dump_json().encode("utf-8") for entry in told]
+                       owners=owners, names=names).model_dump_json().encode("utf-8")
+               for entry in told]
     start, end, truncated = kept_range(
         [entry.told_at_ms for entry in told], [len(item) for item in encoded],
         before_ms=request.before_ms, limit=request.limit, budget=MAX_GRAPH_BYTES)
     kept = told[start:end]
     envelope = MemoryGraphV1(
-        now_ms=now, forget_mark=mark, truncated=truncated, counts=StatusCountsV1(**counts),
-        forgotten=forgotten, memories=[], entities=_entities(root, kept, scope),
+        now_ms=now, forget_mark=mark, pending_forget=pending_forget, truncated=truncated,
+        counts=StatusCountsV1(**counts), forgotten=forgotten, memories=[],
+        entities=_entities(root, kept, scope),
     ).model_dump_json()
     filled = envelope.replace(_MEMORIES_SLOT, '"memories":[' + ",".join(
         item.decode("utf-8") for item in encoded[start:end]) + "]", 1)
@@ -582,27 +675,30 @@ def _told(
             created = memory.document.row.created_at
             lines: list[tuple[str | None, str | None, int | None, str]] = []
             keys: list[tuple[str, str, int]] = []
+            received: list[int] = []
             for line in presented.quotes.lines:
                 source = root.get_source(line.evidence_id)
                 if source is None or not line.quote:
                     continue
                 lines.append((line.role, line.speaker, source.source_observed_at, line.quote))
                 keys.append((source.session_id, source.request_id, source.ordinal))
-            at, basis = told_at([said for _, _, said, _ in lines], created, now)
+                received.append(source.ingested_at)
+            at, basis = told_at([said for _, _, said, _ in lines], received, created, now)
             found.append(_Told(
                 memory, presented.statement, presented.kind, at, basis,
                 [GraphQuoteV1(role=role, speaker=speaker,
                               said_at_ms=in_window(said, created, now), text=text,
                               message=message)
                  for (role, speaker, said, text), message in zip(
-                     lines, message_indexes(keys), strict=True)], presented.source_removed))
+                     lines, message_indexes(keys), strict=True)], presented.source_removed,
+                presented.undated))
     return found
 
 
 def _memory(
     entry: _Told, by_id: Mapping[str, _Told], successors: Mapping[str, Sequence[str]],
     replacers: Mapping[str, tuple[str, ...]], read: Readability, corpus: WorldIndex, *,
-    now: int, owners: Mapping[str, str],
+    now: int, owners: Mapping[str, str], names: Mapping[str, Sequence[GraphNameV1]],
 ) -> GraphMemoryV1:
     document = entry.memory.document
     row, snapshot, status = document.row, document.snapshot, entry.memory.status
@@ -620,31 +716,37 @@ def _memory(
         if status == "past" or key in replacing])
     newest = max(newer, key=lambda key: (by_id[key].memory.document.row.updated_at, key),
                  default=None)
+    subjects = shown_subjects(entry.statement, snapshot, names) or (USER,)
     return GraphMemoryV1(
         memory_id=memory_id, statement=entry.statement, status=status, kind=entry.kind,
         created_at_ms=row.created_at, updated_at_ms=row.updated_at,
         told_at_ms=entry.told_at_ms, told_basis=entry.told_basis, quotes=entry.quotes,
-        entity_id=snapshot.entity_id or USER,
-        about_entity_ids=sorted(snapshot.about_entity_ids),
+        time=(GraphTimeV1(valid_from_ms=snapshot.valid_from, granularity=snapshot.time_granularity)
+              if snapshot.valid_from is not None and not entry.undated
+              and snapshot.time_granularity != "unanchored"
+              else entry.shared_time),
+        entity_id=subjects[0], about_entity_ids=list(subjects[1:]),
         supersedes=sorted(link.target_key for link in targets),
         superseded_by=newest, relation=targets[0].relation if targets else None,
         status_since_ms=since, status_basis=basis, source_removed=entry.source_removed,
     )
 
 
+def _namings(entries: Sequence[_Told]) -> list[Naming]:
+    """Every naming annotation of some memories."""
+    return [Naming(naming.entity_id, naming.name, naming.name_kind, entry.statement,
+                   entry.told_at_ms, entry.memory.document.row.lifecycle_state == "active")
+            for entry in entries for naming in entry.memory.document.snapshot.naming]
+
+
 def _entities(root: RecallSnapshot, kept: Sequence[_Told], scope: ScopeV1,
               ) -> list[GraphEntityV1]:
     """``user``, then every anchor of the kept memories by first told time, then id."""
     first: dict[str, int] = {}
-    namings: list[Naming] = []
     for entry in kept:  # Oldest first: the first anchoring memory sets the order.
-        snapshot = entry.memory.document.snapshot
-        for anchor in snapshot.anchors or (USER,):
+        for anchor in entry.memory.document.snapshot.anchors or (USER,):
             first.setdefault(anchor, entry.told_at_ms)
-        active = entry.memory.document.row.lifecycle_state == "active"
-        namings.extend(Naming(naming.entity_id, naming.name, naming.name_kind, entry.statement,
-                              entry.told_at_ms, active) for naming in snapshot.naming)
-    names = entity_names(namings)
+    names = entity_names(_namings(kept))
     first.pop(USER, None)
     ordered = sorted(first, key=lambda entity: (first[entity], entity))
     possible = root.possible_matches(
@@ -812,6 +914,7 @@ class MemoryGraph:
         listed = hiding.listing(root, scope, now=now, cache=cache, replacers=replacers)
         return graph_document(
             root, listed, replacers, request, now=now, mark=mark,
+            pending_forget=bool(hiding.held),
             forgotten=forgotten_memories(self._writer, scope),
             corpus=cache.memory(scope.scope_id),
             speakers=lambda chunk: quote_speakers(

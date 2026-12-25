@@ -7,16 +7,23 @@ its evidence. In particular a vote on one detail is not a judgment on its bearer
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence, Set
 from dataclasses import dataclass
+from types import MappingProxyType
 
 from quotemem.core.early_check import letter_scripts
 from quotemem.core.ended_parts import replaced_part
 from quotemem.core.entities import USER, QuoteSpanV1
-from quotemem.core.forget_consent import VOTE_NOT_ASKED
+from quotemem.core.forget_consent import VOTE_NOT_ASKED, EffectAnswer
 from quotemem.core.forget_detail import attribute_reworded
 from quotemem.core.forget_left import asked_fact, untitled
-from quotemem.core.forget_match import chain_ties, direct_user_tie, negated, told_tie
+from quotemem.core.forget_match import (
+    chain_ties,
+    direct_user_tie,
+    negated,
+    stated_role,
+    told_tie,
+)
 from quotemem.core.forget_parts import BEARER, NAME, RELATION, has_content
 from quotemem.core.forget_pick import IDENTITY, PART, UNRELATED
 from quotemem.core.forget_reword import (
@@ -37,10 +44,23 @@ from quotemem.core.judge_structure import (
     _PLACE_PREPOSITIONS,  # pyright: ignore[reportPrivateUsage]
 )
 from quotemem.core.own_name import own_statement, states_naming
+from quotemem.core.placement import Placement, place
 from quotemem.core.privacy import clause_pieces, clause_words, naming_value, support_words
 from quotemem.core.recall_agent import content_terms
-from quotemem.core.shared_clause import own_stretches, shared_clauses
 from quotemem.core.statement import statement_digest, token_contained, token_seq
+from quotemem.decide.policy import (
+    SMALLER,
+    TiePolicy,
+    at_least,
+    contested,
+    even,
+    full,
+    one_mind,
+    smaller_allowed,
+    support,
+    verdict,
+    whole_allowed,
+)
 from quotemem.forget.coverage_aside import narrow_aside, supported_aside
 from quotemem.forget.coverage_detail import DetailReadings
 from quotemem.forget.effect import Effect
@@ -62,7 +82,6 @@ from quotemem.forget.request_record import (
     SENTENCE_ONLY,
     WHOLE,
     BasisV1,
-    EffectAnswer,
     ForgetRequestV1,
     UnitV1,
 )
@@ -74,28 +93,18 @@ from quotemem.forget.units import (
     effect_key,
     lost_words,
     name_taken,
+    refused_beside,
     remainder_key,
     said_in_order,
-    says_no_more,
     standing,
     subtract_spans,
     support_left,
 )
-from quotemem.forget.vote_policy import SMALLER, TiePolicy, smaller_allowed, whole_allowed
 
 type Ballots = tuple[EffectAnswer, ...]
 type Read = Callable[[Sequence[QuoteSpanV1]], Sequence[tuple[QuoteSpanV1, str]]]
 type Keys = tuple[int, str]
 type Retained = Mapping[QuoteSpanV1, tuple[str, bool]]
-
-
-def _settled(votes: Ballots, answer: str) -> bool:
-    return (len(votes) == 2 and votes.count(answer) == 2 or
-            len(votes) > 2 and votes.count(answer) >= max(3, len(votes) // 2 + 1))
-
-
-def _tied(votes: Ballots) -> bool:
-    return bool(votes) and 2 * votes.count(ASKED) == len(votes)
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,7 +126,9 @@ class Readings:
     selects: bool
     linked: frozenset[str]
     itself: frozenset[str]
+    apart: frozenset[str]
     naming: bool
+    beside: Set[str]
     positive: Mapping[Keys, Sequence[QuoteSpanV1]]
 
     @classmethod
@@ -125,6 +136,7 @@ class Readings:
         cls, proposal: Proposal, units: Sequence[UnitV1], shown: Sequence[Effect],
         first: Mapping[str, Ballots], again: Mapping[str, Ballots],
         *, positive: Mapping[Keys, Sequence[QuoteSpanV1]] | None = None,
+        lists: Mapping[str, Set[tuple[int, int]]] = MappingProxyType({}),
     ) -> Readings:
         displayed = {effect.memory_id: effect for effect in shown}
         return cls(
@@ -144,7 +156,8 @@ class Readings:
                       if s.nominated and not s.calls),
             proposal.split, proposal.all_of or proposal.split, proposal.selects,
             frozenset((*proposal.itself, *proposal.same_fact, *proposal.part, *proposal.listed)),
-            frozenset(proposal.itself), proposal.naming, positive or {})
+            frozenset(proposal.itself), proposal.apart, proposal.naming,
+            refused_beside(units, first, lists), positive or {})
 
     def votes(self, key: str, text: str | None, after: str | None = None) -> Ballots:
         shown = self.shown.get(key)
@@ -162,6 +175,8 @@ class Readings:
         A smaller edit still needs its own evidence, and neither outcome
         authorizes a different revision. Early unanimity can settle a new
         proposal. Replacing an existing decision needs the full ballot.
+        Where most readers asked for some items of a list and refused
+        another, those votes decide and never take the whole.
         """
         original = self.originals.get(row)
         current = rows.get(row)
@@ -178,10 +193,11 @@ class Readings:
                 or not self.first.get(key)):
             return "none"
         votes = self.votes(key, current.statement)
-        if reopen and len(votes) != 4:
+        if reopen and not full(votes):
             return "none"
         if whole_allowed(votes):
-            if reopen and not _tied(votes) and self._unrequested_parts(unit):
+            if row in self.beside or (
+                    reopen and not even(votes) and self._unrequested_parts(unit)):
                 return "none"
             return "whole"
         return SMALLER if smaller_allowed(votes) else "none"
@@ -196,7 +212,7 @@ class Readings:
         cut = self.partitions.get(unit.row)
         if (not cut or not cut.item or not unit.item or not unit.now
                 or cut.item.revision_id != unit.item.revision_id or cut.now != unit.now
-                or not _settled(self.first.get(remainder_key(unit.row), ()), VOTE_NOT_ASKED)
+                or verdict(self.first.get(remainder_key(unit.row), ())) != VOTE_NOT_ASKED
                 or not _rendered(cut)):
             return False
         raw = unit.now.encode()
@@ -204,7 +220,7 @@ class Readings:
             key = self.details.get((unit.row, pair), "")
             detail = self.shown.get(key)
             if (detail and detail.now == _piece(raw, *pair).strip(" ,;，；、")
-                    and detail.after is None and _settled(self.first.get(key, ()), ASKED)):
+                    and detail.after is None and verdict(self.first.get(key, ())) == ASKED):
                 return False
         return True
 
@@ -215,13 +231,13 @@ class Readings:
             return False
         proof = self.basis(unit)
         return (_member(proof) and proof.context == self.first.get(effect_key(unit))
-                and PART in proof.context and not _settled(proof.context, ASKED)
-                and _settled(tuple(ASKED if v == PART else v for v in proof.context), ASKED))
+                and PART in proof.context and verdict(proof.context) != ASKED
+                and at_least(proof.context, PART))
 
     def basis(self, unit: UnitV1) -> BasisV1:
         row = unit.row
         key = effect_key(unit) if unit.change == SENTENCE_ONLY else self.whole.get(row, "")
-        full = self.votes(key, unit.now)
+        context = self.votes(key, unit.now)
         slot = None if unit.item is None else self.slots.get((row, unit.item.revision_id))
         roles = dict(slot.roles) if slot else {}
         detail = self.votes(effect_key(unit), unit.now, unit.after)
@@ -231,19 +247,19 @@ class Readings:
                                 _piece(raw, *pair).strip(" ,;，；、"))
                      for pair in unit.details]
             # Keep the weakest constituent: a combined cut needs every proof.
-            detail = min(parts, key=lambda v: (int(_settled(v, ASKED)), v.count(ASKED)))
+            detail = min(parts, key=lambda v: (verdict(v) == ASKED, support(v)))
         elif unit.after and unit.now and unit.change in (REWORD, DROP_ASIDE):
             name = name_taken(unit)
             lost = name or lost_words(unit.now, unit.after)
             key = self.names.get((unit.n, name), effect_key(unit)) if name else effect_key(unit)
             detail = self.votes(key, lost)
         return BasisV1(
-            context=full, effect=detail,
+            context=context, effect=detail,
             remainder=self.votes(remainder_key(row), unit.after),
             roles=(roles.get("same_fact", 0), roles.get(PART, 0), roles.get(IDENTITY, 0),
                    roles.get(UNRELATED, 0), slot.calls if slot else 0),
             nominated=bool(slot and slot.nominated), split=self.split,
-            blocked=False, tied=_tied(detail))
+            blocked=False, tied=even(detail), apart=row in self.apart)
 
 
 def _piece(raw: bytes, start: int, end: int) -> str:
@@ -282,7 +298,8 @@ def _relation(other: CandidateRow) -> tuple[str, str] | None:
     return None
 
 
-def _tie(row: CandidateRow, rows: Mapping[str, CandidateRow]) -> str | None:
+def _tie(row: CandidateRow, rows: Mapping[str, CandidateRow], after: str) -> str | None:
+    """What the store calls the one a row names, as the wording ``after`` may say it."""
     if row.called:
         return row.called[1]
     bearers = {row.entity_id, *row.about} - {"", "user"}
@@ -309,6 +326,13 @@ def _tie(row: CandidateRow, rows: Mapping[str, CandidateRow]) -> str | None:
             for name in left_out(row.statement, ""):
                 if owned := owned_by(other.statement, name):
                     ties.add("'s ".join(owned))
+        # Without a naming, the facts of the same bearer may state the tie.
+        role = None if ties else stated_role(
+            (other.statement for other in rows.values()
+             if bearers <= {other.entity_id, *other.about}),
+            left_out(row.statement, ""))
+        if role and token_contained(USER_TIE_PREFIX + role, after):
+            ties = {USER_TIE_PREFIX + role}
     return next(iter(ties)) if len(ties) == 1 else None
 
 
@@ -471,7 +495,7 @@ def _matches(unit: UnitV1, row: CandidateRow, offers: Sequence[Offer],
         return bool(unit.sources and unit.item.after_digest == unit.statement_digest)
     # Admission separately checks the surviving source group of every stored edit.
     quotes = row.quote_texts or (unit.now,)
-    tie = _tie(row, rows) if unit.change == REWORD else None
+    tie = _tie(row, rows, unit.after) if unit.change == REWORD else None
     if valid_edit(unit.now, unit.after, quotes, named=unit.change == REWORD,
                   tie=tie, details=unit.details, place_label=" ".join(phrases)):
         return True
@@ -522,13 +546,15 @@ def _projection(
     names.update(p for p in phrases if p and token_contained(p, before))
     if after in (existence_of(before), thing_named(before, names)):
         return True
+    # A person without a tie is "someone", which claims no more than the name did.
+    replacement = tie or (NEUTRAL if row.people else None)
     for name in names:
         if not name or token_contained(name, after) or not token_contained(name, before):
             continue
         if after == owner_has(before, name):
             return True
-        if tie:
-            substitute = value_pattern(name).sub(tie.replace("\\", "\\\\"), before)
+        if replacement:
+            substitute = value_pattern(name).sub(replacement.replace("\\", "\\\\"), before)
             if substitute.casefold() == after.casefold():
                 return True
         if not tie and not any(token_contained(name, q) for q in row.quote_texts) and (
@@ -556,8 +582,8 @@ def _supported(
 ) -> bool:
     """Check the unit the table selected. A vote on another row cannot promote it."""
     member = unit.row in readings.linked or _member(proof)
-    approved = _settled(proof.effect, ASKED)
-    refused = _settled(proof.context, VOTE_NOT_ASKED)
+    approved = verdict(proof.effect) == ASKED
+    refused = verdict(proof.context) == VOTE_NOT_ASKED
     direct = _exact(unit.now or "", phrases)
     _, _, identity, unrelated, calls = proof.roles
     if (unit.change == WHOLE and not readings.split and approved and unit.item
@@ -572,15 +598,15 @@ def _supported(
     # A direct judgment on the split is stronger than an earlier search
     # omission. All three propositions must refer to the same single cut.
     if (unit.change == CUT and len(unit.details) == 1 and approved
-            and _settled(proof.remainder, VOTE_NOT_ASKED)
-            and (_settled(proof.context, PART) or (
+            and verdict(proof.remainder) == VOTE_NOT_ASKED
+            and (verdict(proof.context) == PART or (
                 readings.broad and unit.item and unit.row in readings.linked
                 and (unit.row, unit.item.revision_id) in readings.presented
-                and _settled(proof.context, ASKED)))):
+                and verdict(proof.context) == ASKED))):
         return True
     if (approved and unit.change == CUT and unit.now and unit.after
             and (person := member_removed(unit.now, unit.after)) and _exact(person, phrases)):
-        if _settled(proof.context, PART):
+        if verdict(proof.context) == PART:
             return True
         # A refusal to take the whole event leaves its separate, voted
         # companion cut available. The source check keeps the entire event.
@@ -614,23 +640,23 @@ def _supported(
                 return False
             if proof.split and proof.roles[-1] and not member and not direct:
                 return False
-            if _tied(proof.context) and not member:
+            if even(proof.context) and not member:
                 return False
-        return approved or member or _settled(votes, ASKED) and not proof.effect
+        return approved or member or verdict(votes) == ASKED and not proof.effect
     if unit.change == REWORD or unit.now == unit.after:
-        return approved or _settled(votes, ASKED)
+        return approved or verdict(votes) == ASKED
     if unit.change == DROP_ASIDE:
         # The same approved replacement may be represented by a separate older unit.
         return approved and (not refused or not calls and not readings.broad)
     if unit.details and refused and calls and unrelated * 2 > calls and not proof.nominated:
         return False
     if unit.details and refused and not member:
-        if anchored or calls and not (proof.nominated and _settled(
-                proof.remainder, VOTE_NOT_ASKED)):
+        if anchored or calls and not (
+                proof.nominated and verdict(proof.remainder) == VOTE_NOT_ASKED):
             return False
     # A refined endpoint may have its own vote, separate from the original interval.
     return approved or details.proven(unit, proof) or (
-        not proof.effect and _settled(votes, ASKED))
+        not proof.effect and verdict(votes) == ASKED)
 
 
 def _surface(row: CandidateRow | None, span: QuoteSpanV1, text: str) -> str:
@@ -681,7 +707,7 @@ def _selected_claim(
     if (not record.whole or not readings.broad or record.told or record.limits
             or len(record.selects) != 1 or len(record.named) != 1
             or unit.change != WHOLE or not unit.now or row is None
-            or not _settled(proof.context, ASKED)
+            or verdict(proof.context) != ASKED
             or len(pieces) != 1 or len(clause_pieces(unit.now)) != 1):
         return False
     same, partial, identity, unrelated, calls = proof.roles
@@ -695,7 +721,7 @@ def _selected_claim(
     part, = pieces
     if (part.change != CUT or not part.item or part.item.revision_id != row.revision_id
             or not part.after or part.now != unit.now or not _rendered(part)
-            or not _settled(details.bind(part, readings.basis).remainder, ASKED)
+            or verdict(details.bind(part, readings.basis).remainder) != ASKED
             or not any(same_statement(unit.now, text) for text in row.quote_texts)):
         return False
     low, high = record.selects[0]
@@ -779,14 +805,14 @@ def _shared_subject(
         # Keeping the other assertion does not undo a settled
         # subject vote. It can identify only a separate, disjoint clause.
         if new.protected and not (
-                _member(proof) and (proof.tied or _settled(proof.context, ASKED))
+                _member(proof) and (proof.tied or verdict(proof.context) == ASKED)
                 and subtract_spans(row.quotes, (*other.quotes, *new.sources)) == row.quotes):
             continue
         for span, text in zip(other.quotes, other.quote_texts, strict=False):
             if span.evidence_id not in evidence or not text:
                 continue
             # An independently approved assertion is quoted inside this one.
-            if (_settled(proof.context, ASKED) and len(common & support_words(text)) >= 2
+            if (verdict(proof.context) == ASKED and len(common & support_words(text)) >= 2
                     and not subtract_spans((span,), row.quotes)):
                 return True
             # Two clauses can omit their subject. Both assertions must
@@ -799,7 +825,7 @@ def _shared_subject(
                 if not readings.split and _member(proof):
                     return True
                 if (q == span and other.statement != row.statement
-                        and _settled(proof.context, ASKED)):
+                        and verdict(proof.context) == ASKED):
                     return True
     return False
 
@@ -865,7 +891,7 @@ def _aliases(
     return {(r.entity_id, span.evidence_id) for u, _ in pairs
                if readings.broad and not readings.split and u.n in proposed
                and u.change == WHOLE and u.row in readings.linked
-               and _settled(readings.basis(u).effect, ASKED)
+               and verdict(readings.basis(u).effect) == ASKED
                and (r := rows.get(u.row)) and r.entity_id and not r.about
                and len(r.people) == 1 and len(r.names) == 1
                and any(token_contained(r.names[0], p) for p in phrases)
@@ -899,7 +925,7 @@ def _named_alias(
     """A second name is directly linked on the same evidence and bearer."""
     return bool(row.names and not row.about and len(row.people) == 1
                 and unit.change == WHOLE and unit.row in readings.linked
-                and _settled(proof.context, ASKED) and _settled(proof.effect, ASKED)
+                and verdict(proof.context) == ASKED and verdict(proof.effect) == ASKED
                 and any((row.entity_id, q.evidence_id) in aliases for q in row.quotes))
 
 
@@ -923,7 +949,7 @@ def _retained_sentence(unit: UnitV1, proof: BasisV1, retained: Retained) -> bool
     if unit.change != SENTENCE_ONLY or not unit.now or len(unit.sources) != 1:
         return False
     words = token_seq(unit.now)
-    approved = _settled(proof.effect, ASKED)
+    approved = verdict(proof.effect) == ASKED
     return any(unit.sources == (q,) or (not subtract_spans(unit.sources, (q,))
                                         and token_seq(text) == words)
                for q, (text, predecessor) in retained.items() if predecessor or not approved)
@@ -942,41 +968,42 @@ def _translated_detail(old: UnitV1, new: UnitV1, row: CandidateRow) -> bool:
 def _witnesses(
     pairs: Sequence[tuple[UnitV1, UnitV1]], readings: Readings,
     proposed: set[int], rows: Mapping[str, CandidateRow],
-) -> tuple[dict[str, list[UnitV1]], set[str], list[QuoteSpanV1],
+) -> tuple[dict[str, list[UnitV1]], set[str], set[str], list[QuoteSpanV1],
            list[tuple[QuoteSpanV1, str]], Retained, list[tuple[str, QuoteSpanV1]]]:
     refused: dict[str, list[UnitV1]] = {}
     for u, _ in pairs:
-        if len(u.details) == 1 and _settled(readings.basis(u).effect, VOTE_NOT_ASKED):
+        if len(u.details) == 1 and verdict(readings.basis(u).effect) == VOTE_NOT_ASKED:
             refused.setdefault(u.row, []).append(u)
     # A rejected naming assertion can be a strict subrange of an
     # independently selected assertion. Do not promise its bytes in the
     # first place. Its evidence stays readable when the predicate goes.
     pending = {u.row for u, _ in pairs if u.n in proposed}
+    going = {u.row for u, v in pairs if u.change == WHOLE and u.n in proposed and not v.protected}
     elected = {u.row for u, v in pairs if readings.broad and u.n in proposed and not v.protected
                and u.change == WHOLE and u.row in readings.linked
-               and _settled(readings.basis(u).context, ASKED)}
+               and verdict(readings.basis(u).context) == ASKED}
     kept = [q for key, r in rows.items() if elected and key not in elected for q in r.quotes]
     sentences = [(u.sources[0], u.now) for u, v in pairs
                  if u.change == SENTENCE_ONLY and u.now and len(u.sources) == 1
                  and u.n in proposed and not v.protected and u.sources == v.sources
-                 and _settled(readings.basis(u).effect, ASKED)]
+                 and verdict(readings.basis(u).effect) == ASKED]
     # A sentence can be the requested fact even when the memory quoting it
     # stays. Distinguish that from a rejected part of the selected chain.
     retained: dict[QuoteSpanV1, tuple[str, bool]] = {}
     for u, _ in pairs:
         if (u.change == WHOLE and u.row not in pending
-                and _settled(readings.basis(u).context, VOTE_NOT_ASKED)):
+                and verdict(readings.basis(u).context) == VOTE_NOT_ASKED):
             predecessor = u.followed_by in pending
             for q in u.sources:
                 if predecessor or q not in retained:
                     retained[q] = _surface(rows.get(u.row), q, ""), predecessor
     kept_names = [(keeper.called[0], q) for u, _ in pairs if u.change == WHOLE
                   and u.row not in pending and (keeper := rows.get(u.row)) and keeper.called
-                  and _settled(readings.basis(u).context, VOTE_NOT_ASKED)
+                  and verdict(readings.basis(u).context) == VOTE_NOT_ASKED
                   for q, text in zip(keeper.quotes, keeper.quote_texts, strict=False)
                   if text and len(text.encode()) == q.byte_end - q.byte_start
                   and token_contained(keeper.called[0], text)]
-    return refused, elected, kept, sentences, retained, kept_names
+    return refused, elected, going, kept, sentences, retained, kept_names
 
 
 def _whole_and_remainder(
@@ -992,12 +1019,12 @@ def _whole_and_remainder(
             or not readings.broad or readings.naming or not unit.item or not row or row.maybe
             or unit.item.revision_id != row.revision_id or unit.now != row.statement
             or unit.followed_by or unit.choosable or unit.protected
-            or not _settled(proof.context, ASKED)
+            or verdict(proof.context) != ASKED
             or proof.context != readings.first.get(effect_key(unit))):
         return False
     key = remainder_key(unit.row)
     shown = readings.shown.get(key)
-    if not shown or not _settled(readings.first.get(key, ()), ASKED):
+    if not shown or verdict(readings.first.get(key, ())) != ASKED:
         return False
     cuts = [u for u, _ in pairs if u.row == unit.row and u.change == CUT and u.details
             and u.item and u.item.revision_id == row.revision_id and u.now == unit.now]
@@ -1009,9 +1036,10 @@ def _whole_and_remainder(
         # The first vote on the entire assertion decides it. A separate
         # confirmation of the remainder binds the link to this revision.
         return (unit.row in readings.linked and (unit.row, row.revision_id) in readings.presented
-                and _settled(readings.again.get(key, ()), ASKED))
-    return (not proof.roles[-1] and proof.context == (ASKED,) * 4 and len(cuts) == 1
-            and _settled(readings.basis(cuts[0]).effect, ASKED))
+                and verdict(readings.again.get(key, ())) == ASKED)
+    return (not proof.roles[-1] and full(proof.context) and one_mind(proof.context, ASKED)
+            and len(cuts) == 1
+            and verdict(readings.basis(cuts[0]).effect) == ASKED)
 
 
 def _dependent_remainder(row: CandidateRow, cut: UnitV1) -> bool:
@@ -1074,7 +1102,7 @@ def classified_carriers(
         if readings.decision(unit.row, rows, unit=unit, reopen=final) != WHOLE:
             continue
         proof = readings.basis(unit)
-        if _tied(proof.context):
+        if even(proof.context):
             continue  # tie_carriers records the policy resolution separately
         parts = cuts.get(unit.row, ())
         # Once the whole is elected, alternative edits still inform source
@@ -1086,9 +1114,9 @@ def classified_carriers(
             chosen = [cut for cut in parts if cut.asked and len(cut.details) == 1
                       and cut.item and cut.item.revision_id == row.revision_id
                       and cut.now == row.statement and _rendered(cut)
-                      and _settled(readings.basis(cut).effect, ASKED)]
+                      and verdict(readings.basis(cut).effect) == ASKED]
             if (not _member(proof) or len(chosen) != 1 or not (record.whole or readings.split)
-                    or not _settled(readings.first.get(remainder_key(unit.row), ()), VOTE_NOT_ASKED)
+                    or verdict(readings.first.get(remainder_key(unit.row), ())) != VOTE_NOT_ASKED
                     or not _dependent_remainder(row, chosen[0])):
                 continue
         result[index] = unit.model_copy(update={
@@ -1117,8 +1145,13 @@ def elected_units(
             {k: v for k, v in votes.items() if k not in omitted})
 
 
-def _tied_detail(unit: UnitV1, row: CandidateRow, readings: Readings) -> bool:
-    """Bind the single supported loss to the same words at one original position."""
+def _smaller_change(
+    unit: UnitV1, row: CandidateRow, readings: Readings, *, tied: bool,
+) -> bool:
+    """Whether the votes on a whole memory can go to this change of it: a single detail, bound
+    to the same words at one original position. It needs a majority of its own. Where the
+    votes on the whole are ``tied``, one reader who asked for it is enough, unless a majority
+    refused it."""
     if (not unit.item or unit.item.revision_id != row.revision_id
             or unit.change != CUT or unit.now != row.statement or not unit.after
             or unit.statement_digest != row.statement_digest or unit.protected
@@ -1128,7 +1161,8 @@ def _tied_detail(unit: UnitV1, row: CandidateRow, readings: Readings) -> bool:
         return False
     proof = readings.basis(unit)
     detail = _piece(row.statement.encode(), *unit.details[0])
-    return (ASKED in proof.effect and not _settled(proof.effect, VOTE_NOT_ASKED)
+    settled = verdict(proof.effect)
+    return ((settled == ASKED or tied and ASKED in proof.effect and settled != VOTE_NOT_ASKED)
             and proof.effect == readings.first.get(effect_key(unit))
             and has_content(detail) and row.statement.count(detail) == 1
             and row.quote_texts[0].count(detail) == 1
@@ -1140,7 +1174,7 @@ def tie_carriers(
     record: ForgetRequestV1, units: Sequence[UnitV1], readings: Readings,
     held: Collection[str], rows: Mapping[str, CandidateRow],
 ) -> tuple[UnitV1, ...]:
-    """Resolve a primary whole tie without pooling rereads or creating votes."""
+    """Resolve a divided primary ballot on a whole without pooling rereads or creating votes."""
     if (not readings.broad or readings.naming or not record.whole or record.limits
             or record.selects or record.told):
         return tuple(units)
@@ -1156,14 +1190,15 @@ def tie_carriers(
             continue
         row = rows.get(whole.row)
         context = readings.first.get(effect_key(whole), ())
-        if (not row or row.earlier_quotes or len(context) != 4 or context.count(ASKED) != 2):
+        if not row or row.earlier_quotes or not contested(context):
             continue
         decision = readings.decision(whole.row, rows, unit=whole)
-        if decision == WHOLE:
+        if decision == WHOLE and verdict(context) != ASKED:
             choice = index
         elif decision == SMALLER:
             candidates = [i for i in members[whole.row] if i != index]
-            if len(candidates) != 1 or not _tied_detail(units[candidates[0]], row, readings):
+            if len(candidates) != 1 or not _smaller_change(
+                    units[candidates[0]], row, readings, tied=even(context)):
                 continue
             choice = candidates[0]
         else:
@@ -1172,7 +1207,8 @@ def tie_carriers(
         if counts[unit.n] != 1:
             continue
         proof = readings.basis(unit).model_copy(update={
-            "resolution": WHOLE if choice == index else SMALLER, "tied": choice != index})
+            "resolution": WHOLE if choice == index else SMALLER,
+            "tied": choice != index and even(context)})
         result[choice] = unit.model_copy(update={"votes": proof.effect, "basis": proof})
     return tuple(result)
 
@@ -1201,7 +1237,7 @@ def carry_details(
                 record, whole, row, readings, pairs, readings.basis(whole)):
             continue
         held = [s for s, effect in questions.items() if (given := clauses.get(effect.memory_id))
-                and not _settled(given, ASKED)]
+                and verdict(given) != ASKED]
         extra: list[QuoteSpanV1] = []
         for cut, mapped in pairs:
             if (cut.row != whole.row or cut.change != CUT or cut.n in proposed
@@ -1209,8 +1245,8 @@ def carry_details(
                     or mapped.item != cut.item or mapped.details != cut.details
                     or not cut.item or cut.item.revision_id != row.revision_id
                     or cut.now != row.statement or len(cut.details) != 1 or not _rendered(cut)
-                    or not _settled(votes.get((cut.n, cut.row), ()), ASKED)
-                    or not _settled(readings.basis(cut).effect, ASKED)):
+                    or verdict(votes.get((cut.n, cut.row), ())) != ASKED
+                    or verdict(readings.basis(cut).effect) != ASKED):
                 continue
             detail = _piece(row.statement.encode(), *cut.details[0]).strip()
             for part in cut.sources:
@@ -1231,13 +1267,13 @@ def _detail_bounds(
 ) -> tuple[QuoteSpanV1, ...]:
     """A whole assertion may go while the separate remainder ballot keeps its words."""
     key = remainder_key(unit.row)
-    if not _settled(readings.first.get(key, ()), VOTE_NOT_ASKED):
+    if verdict(readings.first.get(key, ())) != VOTE_NOT_ASKED:
         return sources
     approved: list[QuoteSpanV1] = []
     for cut, _ in pairs:
         if (cut.row != unit.row or not cut.item or cut.item.revision_id != row.revision_id
                 or cut.now != row.statement or len(cut.details) != 1
-                or not _settled(readings.basis(cut).effect, ASKED)):
+                or verdict(readings.basis(cut).effect) != ASKED):
             continue
         detail = _piece(row.statement.encode(), *cut.details[0])
         for part in cut.sources:
@@ -1295,33 +1331,27 @@ def _framed_value(
     return ()
 
 
-def _shared_bounds(
-    row: CandidateRow, quote: QuoteSpanV1, text: str, sources: tuple[QuoteSpanV1, ...],
-    rows: Mapping[str, CandidateRow],
-) -> list[QuoteSpanV1]:
-    """Recheck a granted clause against the same citation's other assertions."""
-    peers = [other.statement for other in rows.values() if other.memory_id != row.memory_id
-             and other.readable and quote in other.quotes]
-    result: list[QuoteSpanV1] = []
-    if not peers:
-        return result
-    for clause in shared_clauses(text, row.statement, peers):
-        if not clause.located or not any(clause.told):
+def _placements(
+    row: CandidateRow, claim: str, rows: Mapping[str, CandidateRow], going: Set[str],
+) -> dict[QuoteSpanV1, Placement]:
+    """Where each citation tells the claim beside what the memories that stay cite there.
+
+    Empty unless the citations together show every word of it: the rest of a claim can be told
+    in the words nobody placed.
+    """
+    kept = [(other.statement, q) for other in rows.values() if other.readable
+            and other.memory_id != row.memory_id and other.memory_id not in going
+            for q in other.quotes]
+    placed: dict[QuoteSpanV1, Placement] = {}
+    for quote, text in zip(row.quotes, row.quote_texts, strict=False):
+        if not has_content(text) or len(text.encode()) != quote.byte_end - quote.byte_start:
             continue
-        for a, b in clause.own:
-            own = quote.model_copy(update={
-                "byte_start": quote.byte_start + a, "byte_end": quote.byte_start + b})
-            result.append(own)
-            # A placed predicate may include its adjacent grammatical
-            # markers. Never cross a gap or admit a second content word.
-            for span in sources:
-                if (span.evidence_id == own.evidence_id and span.byte_start <= own.byte_start
-                        and own.byte_end <= span.byte_end
-                        and (surface := _surface(row, span, ""))
-                        and clause_words(surface) == clause_words(_piece(text.encode(), a, b))
-                        and len(clause_pieces(surface)) == 1):
-                    result.append(span)
-    return result
+        placed[quote] = place(text, claim, [
+            (statement, [(q.byte_start - quote.byte_start, q.byte_end - quote.byte_start)])
+            for statement, q in kept if q.evidence_id == quote.evidence_id
+            and q.byte_start < quote.byte_end and quote.byte_start < q.byte_end])
+    missing = [found.missing for found in placed.values()]
+    return placed if missing and not missing[0].intersection(*missing[1:]) else {}
 
 
 def _cited_names(
@@ -1447,7 +1477,7 @@ def _placed_source(
 def _whole_bounds(
     unit: UnitV1, row: CandidateRow | None, sources: tuple[QuoteSpanV1, ...],
     rows: Mapping[str, CandidateRow], read: Read, phrases: Sequence[str], readings: Readings,
-    selectors: Sequence[str],
+    selectors: Sequence[str], going: Set[str],
 ) -> tuple[QuoteSpanV1, ...]:
     """A fragment left by subtraction must still have a positive witness."""
     if not sources or not row or not unit.now:
@@ -1455,10 +1485,19 @@ def _whole_bounds(
     positive = list(_framed_value(row, sources, rows, phrases or selectors))
     reviewed = readings.positive.get((unit.n, unit.row), ())
     pair = _relation(row)
+    for q, found in _placements(row, unit.now, rows, going).items():
+        for a, b in (*found.own, *found.apart):
+            own = q.model_copy(update={
+                "byte_start": q.byte_start + a, "byte_end": q.byte_start + b})
+            # A source that says no more takes the light words beside them along.
+            positive.extend((own, *(
+                s for s in sources if s.evidence_id == own.evidence_id
+                and s.byte_start <= own.byte_start and own.byte_end <= s.byte_end
+                and len(clause_pieces(text := _surface(row, s, ""))) == 1
+                and clause_words(text) == clause_words(_surface(row, own, "")))))
     for q, text in zip(row.quotes, row.quote_texts, strict=False):
         if not has_content(text) or len(text.encode()) != q.byte_end - q.byte_start:
             continue
-        positive.extend(_shared_bounds(row, q, text, sources, rows))
         if (pair and text.endswith(pair[0]) and text.count(pair[0]) == 1
                 and same_statement(pair[1], text.removesuffix(pair[0]))):
             positive.append(q)
@@ -1471,12 +1510,11 @@ def _whole_bounds(
         elif said_in_order(text, (unit.now,)) and said_in_order(unit.now, (text,)):
             positive.append(q)
         else:
-            # A citation can be a predicate fragment, or can contain a
-            # second assertion. Bind the runs in the original coordinates.
-            for a, b in own_stretches(text, unit.now):
+            # A claim told in other words, or in another language, still shows what it copies
+            # from the message ("实验小学").
+            for a, b in place(text, unit.now).told:
                 part = _piece(text.encode(), a, b)
-                if (len(content_terms(part)) >= 2 and (token_contained(part, unit.now)
-                        or a == 0 and b == len(text.encode()) and says_no_more(text, unit.now))):
+                if len(content_terms(part)) >= 2 and token_contained(part, unit.now):
                     positive.append(q.model_copy(update={
                         "byte_start": q.byte_start + a, "byte_end": q.byte_start + b}))
     missing = tuple(s for s in sources if not _surface(row, s, ""))
@@ -1515,8 +1553,8 @@ def _whole_bounds(
 def _claim_sources(
     record: ForgetRequestV1, old: UnitV1, proof: BasisV1, row: CandidateRow | None,
     readings: Readings, details: DetailReadings, rows: Mapping[str, CandidateRow],
-    sources: tuple[QuoteSpanV1, ...], eligible: bool, phrases: Sequence[str],
-    claims: Sequence[str], read: Read, refused: Mapping[str, list[UnitV1]],
+    going: Set[str], sources: tuple[QuoteSpanV1, ...], phrases: Sequence[str],
+    claims: Sequence[str], eligible: bool, read: Read, refused: Mapping[str, list[UnitV1]],
     kept_names: Sequence[tuple[str, QuoteSpanV1]], *, entire: bool, selectors: Sequence[str],
 ) -> tuple[bool, tuple[QuoteSpanV1, ...]]:
     if (not entire and proof.split and old.row in refused and proof.roles[-1]
@@ -1555,7 +1593,8 @@ def _claim_sources(
                            and span.byte_start <= q.byte_start
                            and q.byte_end <= span.byte_end for span in row.quotes)]
         sources = subtract_spans(sources, keepers)
-    return eligible, _whole_bounds(old, row, sources, rows, read, phrases, readings, selectors)
+    return eligible, _whole_bounds(
+        old, row, sources, rows, read, phrases, readings, selectors, going)
 
 
 def _corrected_name(
@@ -1579,7 +1618,7 @@ def _corrected_name(
     # except for the spelling, and the latter must cite this exact text.
     for prior, planned in pairs:
         if (prior.n != unit.n or prior.change != WHOLE or planned.protected or not prior.now
-                or not _settled(readings.basis(prior).context, ASKED)
+                or verdict(readings.basis(prior).context) != ASKED
                 or not any(token_contained(wrong, _surface(rows.get(prior.row), q, ""))
                            for q in planned.sources)):
             continue
@@ -1610,7 +1649,7 @@ def _displaced_value(
         if (prior.change != WHOLE or prior.n not in proposed or prior.row == unit.row
                 or prior.choosable or prior.protected or not prior.item or not prior.now
                 or not prior.basis or prior.basis.blocked
-                or not _settled(prior.basis.context, ASKED)
+                or verdict(prior.basis.context) != ASKED
                 or not token_contained(aside[1], prior.now)):
             continue
         old = rows.get(prior.row)
@@ -1627,6 +1666,13 @@ def _displaced_value(
                 and cut.support in support_left(row, unit)):
             return True
     return False
+
+
+def decided_texts(unit: UnitV1, row: CandidateRow | None) -> tuple[str, ...]:
+    """Only what a projected change takes can identify more words of the command."""
+    text = unit.now or ""
+    return (lost_words(text, unit.after) if unit.after else text,
+            *(_surface(row, span, "") for span in unit.sources))
 
 
 def planned_sources(
@@ -1663,9 +1709,9 @@ def _source_binder(
                 or not source_loss(new, effect, contexts[key], texts)):
             return proof, False, False
         ballots = readings.first.get(key, ())
-        tied = len(ballots) == 4 and _tied(ballots)
+        tied = even(ballots)
         proof = proof.model_copy(update={"context": ballots, "effect": ballots, "tied": tied})
-        return proof, not new.protected and _settled(ballots, ASKED), tied
+        return proof, not new.protected and verdict(ballots) == ASKED, tied
 
     return bind
 
@@ -1683,7 +1729,7 @@ def _named_replacement(
                 and u.sources == v.sources == sources and u.now
                 and (name := naming_value(u.now)) and name in phrases
                 and name in row.names and not token_contained(name, unit.after or "")
-                and _settled(readings.basis(u).context, ASKED)
+                and verdict(readings.basis(u).context) == ASKED
                 for u, v in pairs))
 
 
@@ -1712,13 +1758,13 @@ def _retained_tie(
 ) -> bool:
     """Report a split even when the only smaller offer failed its source check."""
     if proof.resolution == SMALLER:
-        return True
+        return proof.tied
     if not proof.tied or unit.change != WHOLE:
         return False
     if unit.row not in divided and (unit.row in readings.itself or unit.row in identified):
         return True
     return bool(readings.broad and not readings.naming and unit.item
-                and unit.row in readings.linked and len(proof.context) == 4
+                and unit.row in readings.linked and full(proof.context)
                 and (unit.row, unit.item.revision_id) in readings.presented
                 and proof.context == readings.first.get(effect_key(unit)))
 
@@ -1747,13 +1793,13 @@ def project(
     aliases = _aliases(pairs, readings, proposed, rows, phrases or selectors)
     claims = [asked_fact(p) for p in phrases]
     terms = content_terms(" ".join(phrases) or record.words or "")
-    refused, elected, kept, sentences, retained, kept_names = _witnesses(
+    refused, elected, going, kept, sentences, retained, kept_names = _witnesses(
         pairs, readings, proposed, rows)
     confirmed = _confirmed_rows(rows, elected, aliases)
     cuts: list[UnitV1] = []
     # Some replacements are shown once as the old assertion, under the same number.
     previous = {(u.n, u.followed_by): u for u, _ in pairs if u.followed_by
-                and _settled(readings.basis(u).context, ASKED)}
+                and verdict(readings.basis(u).context) == ASKED}
     for old, new in pairs:
         proof, safe, source_tie = bind(old, new)
         answers = votes.get((old.n, old.row), ())
@@ -1768,25 +1814,25 @@ def project(
             for text in (row.statement, *row.quote_texts, *row.names, *row.labels)))
         if (not named and row and readings.broad and readings.slots and not proof.roles[-1]
                 and old.change == WHOLE and not record.limits
-                and not record.selects and _settled(proof.effect, ASKED)
-                and _settled(answers, ASKED)):
+                and not record.selects and verdict(proof.effect) == ASKED
+                and verdict(answers) == ASKED):
             named = _shared_subject(row, rows, pairs, readings)
         if (not named and row and old.change == WHOLE and old.row in elected
                 and not readings.split and not record.limits and not record.selects
-                and _settled(proof.effect, ASKED) and _settled(answers, ASKED)
+                and verdict(proof.effect) == ASKED and verdict(answers) == ASKED
                 and (old.row in confirmed or row.quotes == sources and _same_bearer(
                     row, rows, elected, phrases))):
             named = True
         named = named or row is not None and _named_alias(old, row, proof, readings, aliases)
         selection = selectors if old.change == CUT and not phrases else phrases
         eligible = _supported(old, proof, readings, selection, answers, details, anchored, named)
-        if _same_review(reviewed, old, new, answers) or details.refined(old) and _settled(
-                answers, ASKED):
+        if _same_review(reviewed, old, new, answers) or details.refined(old) and (
+                verdict(answers) == ASKED):
             eligible = True
         if old.n in resolved:
             proof, eligible = resolved[old.n], True
         if new.after is not None:
-            voted = _settled(proof.effect, ASKED)
+            voted = verdict(proof.effect) == ASKED
             if old.change == DROP_ASIDE:
                 new = narrow_aside(previous.get((old.n, old.row)), new, rows, voted=voted)
                 sources = new.sources
@@ -1801,7 +1847,7 @@ def project(
                     # A surviving translation cannot expand the mapped mask.
                     sources = old.sources
                     new = new.model_copy(update={"sources": sources})
-                    if (not readings.split and _settled(proof.context, PART) and voted
+                    if (not readings.split and verdict(proof.context) == PART and voted
                             and len(terms.intersection(content_terms(row.quote_texts[0]))) >= 2):
                         eligible = True
                 if (eligible and voted and old.change == CUT and old.n in proposed
@@ -1810,25 +1856,25 @@ def project(
                         and old.details == new.details and old.sources == new.sources
                         and readings.broad and old.row in readings.linked and _member(proof)
                         and not (record.limits or record.selects or record.told)
-                        and _settled(answers, ASKED) and not _settled(proof.context, ASKED)
+                        and verdict(answers) == ASKED and verdict(proof.context) != ASKED
                         and (narrow := _narrow_modifier(new, row, offers))):
                     new, sources = narrow, narrow.sources
                 else:
                     safe = _matches(new, row, offers, rows, phrases)
                 if (safe and not eligible and voted and old.change == DROP_ASIDE
                         and old.now == new.now and old.after == new.after
-                        and old.sources == sources and _settled(answers, ASKED)):
+                        and old.sources == sources and verdict(answers) == ASKED):
                     eligible = (_displaced_value(new, row, rows, result, proposed)
                                 or _corrected_name(new, row, rows, pairs, readings, phrases))
                 if (safe and not eligible and voted and old.change == CUT and not old.details
-                        and _settled(proof.context, PART) and _settled(answers, ASKED)):
+                        and verdict(proof.context) == PART and verdict(answers) == ASKED):
                     eligible = _named_replacement(new, row, pairs, proposed, phrases, readings)
             if new.n in proposed and not eligible:
                 safe = False
             if (safe and eligible and voted and new.n in proposed and old.change == CUT
                     and old.row in readings.itself and len(old.details) == 1
-                    and _settled(proof.context, PART)
-                    and _settled(proof.remainder, VOTE_NOT_ASKED)):
+                    and verdict(proof.context) == PART
+                    and verdict(proof.remainder) == VOTE_NOT_ASKED):
                 cuts.append(new)
         elif new.change == WHOLE:
             entire = old.n in resolved or (safe and old.n in proposed and old.row not in constrained
@@ -1837,27 +1883,27 @@ def project(
             if (not eligible and safe and row and old.n in proposed and not readings.broad
                     and not anchored and old.row not in divided and not record.limits
                     and not record.selects and not record.told and proof.roles[2] >= 2
-                    and proof.roles[2] * 2 > proof.roles[-1] and _settled(proof.context, ASKED)
-                    and _settled(proof.effect, ASKED) and _settled(answers, ASKED)
+                    and proof.roles[2] * 2 > proof.roles[-1] and verdict(proof.context) == ASKED
+                    and verdict(proof.effect) == ASKED and verdict(answers) == ASKED
                     and _identified_predicate(row, sources, sentences, retained, cuts)):
                 eligible = True
             if (eligible and safe and row and old.row in elected and readings.broad
                     and not readings.split and not record.limits and not record.selects
-                    and _settled(proof.effect, ASKED) and _settled(answers, ASKED)
+                    and verdict(proof.effect) == ASKED and verdict(answers) == ASKED
                     and not subtract_spans(old.sources, sources)):
                 sources = _role_prefix(row, sources, phrases, kept)
             eligible, sources = _claim_sources(
-                record, old, proof, row, readings, details, rows, sources, eligible or entire,
-                phrases, claims, read, refused, kept_names, entire=entire, selectors=selectors)
+                record, old, proof, row, readings, details, rows, going, sources, phrases, claims,
+                eligible or entire, read, refused, kept_names, entire=entire, selectors=selectors)
             if (safe and eligible and row and old.n in proposed and readings.broad
                     and old.row in divided and not (record.limits or record.selects)
-                    and _member(proof) and _settled(proof.context, ASKED)):
+                    and _member(proof) and verdict(proof.context) == ASKED):
                 sources = _detail_bounds(old, row, readings, pairs, sources)
             if (eligible and old.row in readings.itself and not readings.broad
                     and old.row not in constrained and old.row not in divided
                     and (readings.linked <= readings.itself or anchored)
                     and not (record.limits or record.selects or new.choosable)
-                    and len(proof.context) == 4 and proof.context.count(ASKED) == 3
+                    and contested(proof.context) and verdict(proof.context) == ASKED
                     and PART not in proof.context):
                 majority = True
                 answers = proof.context

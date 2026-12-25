@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import IO, Final, Protocol, cast
 
 from quotemem.agent.place_models.kinds import EngineStatus, HelperEvent, InputKind, InstallError
+from quotemem.core.settings_table import child_environment
 
 __all__ = [
     "DETAILS", "HELPER_ENV", "INSTALL_ERROR_KINDS", "JOB_ERRORS", "Converter", "Detail",
@@ -123,6 +124,8 @@ class EngineState:
     """Bytes of the download on disk so far, partial files included."""
     bytes_per_second: float | None = None
     """The download's recent rate while it runs."""
+    retry_in: float | None = None
+    """Seconds until the download is tried again, while no source answers."""
     metric: bool = False
     """Whether a model's units are metres; without depth data photos give no true scale."""
     inputs: frozenset[str] = BASIC_INPUT_TYPES
@@ -139,7 +142,8 @@ class EngineState:
             "bytes": sum(item.bytes for item in self.download),
             "items": [{"name": item.name, "bytes": item.bytes, "source": item.source,
                        "url": item.url} for item in self.download],
-            "received_bytes": self.received_bytes, "bytes_per_second": self.bytes_per_second}
+            "received_bytes": self.received_bytes, "bytes_per_second": self.bytes_per_second,
+            "retry_in": self.retry_in}
         return {"id": self.id, "state": self.state, "reason": self.reason,
                 "percent": self.percent, "download": download, "inputs": sorted(self.inputs),
                 "memory_bytes": self.memory_bytes, "min_memory_bytes": self.min_memory_bytes}
@@ -271,7 +275,8 @@ def _macos_version() -> tuple[int, ...]:
 
 def _check_line(helper: Path) -> dict[str, object]:
     done = subprocess.run([str(helper), "--check"], capture_output=True, timeout=30,
-                          check=False, stdin=subprocess.DEVNULL)
+                          check=False, stdin=subprocess.DEVNULL,
+                          env=child_environment())
     line = done.stdout.decode("utf-8", "replace").strip().splitlines()
     parsed = cast(object, json.loads(line[-1])) if line else None
     if done.returncode != 0 or not isinstance(parsed, dict):
@@ -336,7 +341,7 @@ class ObjectCapture:
         """The last JSON line of a short helper call; ``{}`` when there is none."""
         try:
             done = subprocess.run(command, capture_output=True, timeout=seconds, check=False,
-                                  stdin=subprocess.DEVNULL)
+                                  stdin=subprocess.DEVNULL, env=child_environment())
             lines = done.stdout.decode("utf-8", "replace").strip().splitlines()
             found = cast(object, json.loads(lines[-1])) if lines else None
         except (OSError, ValueError, subprocess.SubprocessError):
@@ -406,7 +411,8 @@ def run_helper(command: Sequence[str], progress: Progress, cancel: threading.Eve
     """
     try:
         process = subprocess.Popen(list(command), stdin=subprocess.DEVNULL,
-                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                   env=child_environment())
     except OSError as error:
         raise EngineError("helper_missing", "The engine program cannot start") from error
     deadline, ended = time.monotonic() + seconds, threading.Event()
@@ -459,14 +465,6 @@ def _finish(code: int, failure: EngineError | None, cancel: threading.Event,
 # Choice -----------------------------------------------------------------------------------
 type EngineFactory = Callable[[Path], Engine]
 
-_factory: EngineFactory | None = None
-
-
-def use_engine(factory: EngineFactory | None) -> None:
-    """Replace the engine `platform_engine` returns (tests, and a fake helper)."""
-    global _factory
-    _factory = factory
-
 
 def _colmap(data_dir: Path) -> Engine:
     try:
@@ -478,8 +476,6 @@ def _colmap(data_dir: Path) -> Engine:
 
 def platform_engine(data_dir: Path) -> Engine:
     """This computer's engine: Object Capture on macOS, COLMAP + OpenMVS elsewhere."""
-    if _factory is not None:
-        return _factory(data_dir)
     if sys.platform == MAC_PLATFORM:
         return ObjectCapture()
     return _colmap(data_dir)

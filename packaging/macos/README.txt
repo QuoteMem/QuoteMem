@@ -22,11 +22,12 @@ QuoteMem 给 WorkBuddy、Claude Desktop、Cursor 等应用加上长期记忆。�
 - 运行记录在 ~/.quotemem/launch.log。
 
 升级
-新版本从空的记忆文件夹开始，不能使用旧版本保存的记忆。
+从 0.6.1 或更新的版本升级时，记忆会保留，新版本直接使用原来的记忆文件夹。
 1. 退出已连接的应用。按住 Control 点菜单栏的 QuoteMem 图标，选“停止记忆服务”。
-2. 在 Finder 里选“前往”→“前往文件夹…”，输入 ~/.local/share。把 quotemem 改个名字，
-   例如 quotemem-old，并保留它。如果你设置过 QUOTEMEM_DATA_DIR，请把它改成一个新的空文件夹。
-3. 用新的 QuoteMem 和 QuoteMem Settings 替换“应用程序”里的旧版本，再打开 QuoteMem。
+2. 用新的 QuoteMem 和 QuoteMem Settings 替换“应用程序”里的旧版本，再打开 QuoteMem。
+从 0.6.0 或更早的版本升级时，新版本不能使用旧版本保存的记忆。请在第 2 步之前，在 Finder 里选
+“前往”→“前往文件夹…”，输入 ~/.local/share，把 quotemem 改个名字，例如 quotemem-old，并保留它。
+如果你设置过 QUOTEMEM_DATA_DIR，请把它改成一个新的空文件夹。
 需要以前的聊天时，可以重新导入：
 https://github.com/QuoteMem/QuoteMem/blob/main/docs/service.md#import-past-conversations
 
@@ -69,15 +70,15 @@ Use
 - Each run is logged in ~/.quotemem/launch.log.
 
 Upgrade
-The new version starts with an empty memory folder. It cannot use memories saved by an
-earlier version.
+From 0.6.1 or later your memories stay. The new version uses the same memory folder.
 1. Quit the connected apps. Control-click the QuoteMem icon in the menu bar and choose
    Stop memory service.
-2. In Finder, choose Go > Go to Folder and enter ~/.local/share. Rename quotemem, for example
-   to quotemem-old, and keep it. If you set QUOTEMEM_DATA_DIR, point it to a new, empty
-   folder instead.
-3. Replace QuoteMem and QuoteMem Settings in Applications with the new ones, then open
+2. Replace QuoteMem and QuoteMem Settings in Applications with the new ones, then open
    QuoteMem.
+From 0.6.0 or earlier, the new version cannot use the memories saved by the old one. Before
+step 2, choose Go > Go to Folder in Finder and enter ~/.local/share. Rename quotemem, for
+example to quotemem-old, and keep it. If you set QUOTEMEM_DATA_DIR, point it to a new, empty
+folder instead.
 To bring back past chats, import them again:
 https://github.com/QuoteMem/QuoteMem/blob/main/docs/service.md#import-past-conversations
 

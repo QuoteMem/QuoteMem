@@ -21,7 +21,7 @@ import path from 'node:path';
 import { after, test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-import { HIT, IN_TURN_FORGET, TOKEN, plan, sleep, stubServer, tempDir, treeTexts, waitFor } from '../../core/test/helpers.mjs';
+import { DOWN_URL, HIT, IN_TURN_FORGET, TOKEN, logText, plan, sleep, stubServer, tempDir, treeTexts, unprovedWindows, waitFor } from '../../core/test/helpers.mjs';
 
 const PLUGIN = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const REPO = path.resolve(PLUGIN, '..', '..');
@@ -113,6 +113,30 @@ function silent(result) {
 
 // ---------------------------------------------------------------- hooks
 
+test('Interrupt: on Windows the user\'s words are kept also when the proof of the service\'s '
+  + 'address record does not come', async () => {
+  const windows = unprovedWindows(root);
+  const c = setup({ url: undefined }, { QUOTEMEM_AUTOSTART: '0' });
+  delete c.env.QUOTEMEM_URL;
+  silent(await c.hook(P.prompt(SID(40), TID(1), 'I am allergic to peanuts.')));
+  // The earlier default port: another address than the one used without a proof.
+  windows.record(c.home, 8765);
+  Object.assign(c.env, windows.env);
+  const interrupted = await c.hook(P.interrupt(SID(40), TID(1)));
+  silent(interrupted);
+  // A computer busy enough to use up the hook's time by itself: the turn is still open.
+  const busy = interrupted.ms >= 1500;
+  const { workers, longest } = windows.noted();
+  assert.ok(workers > 0 || busy, 'a proof was asked for');
+  assert.ok(longest < 1500, `no wait as long as the hook's own limit (${longest} ms)`);
+  const [{ text }] = treeTexts(path.join(c.stateDir, 'sessions'))
+    .filter((file) => file.file.endsWith('.json'));
+  const chat = JSON.parse(text);
+  const kept = busy && chat.open ? chat.open.users.map((user) => user.text)
+    : chat.capture.pending.map((m) => m.content);
+  assert.deepEqual(kept, ['I am allergic to peanuts.'], `after ${interrupted.ms} ms`);
+});
+
 test('capture: every 3 user turns from UserPromptSubmit + Stop; the flusher outlives the killed process group', async () => {
   const server = await serve({ '/memory/add': () => ({ delay: 300, body: { success: true } }) });
   const c = setup(server);
@@ -180,8 +204,7 @@ test('idle: a chat left open is saved after QUOTEMEM_IDLE_FLUSH_MS by a flusher 
   assert.ok(stop.end <= add.at, `the Stop hook ended before the idle save (${add.at - stop.end} ms)`);
   assert.equal(add.body.session_id, `codex:${s}`);
   assert.deepEqual(add.body.messages.map((m) => [m.role, m.content]), [['user', 'My kite is orange.'], ['assistant', 'Noted.']]);
-  const log = () => { try { return fs.readFileSync(path.join(c.stateDir, 'quotemem.log'), 'utf8'); } catch { return ''; } };
-  await waitFor(() => /flusher exit: .*no idle chat left/.test(log()), 8000, 'the waiting flusher to exit');
+  await waitFor(() => /flusher-exit.*idle-empty/.test(logText(c.stateDir)), 8000, 'the waiting flusher to exit');
   assert.equal(server.of('/memory/add').length, 1, 'nothing is sent twice');
 });
 
@@ -194,6 +217,17 @@ test('capture: a repeated hook (plugin and direct install both active) records a
   await new Promise((r) => setTimeout(r, 300));
   assert.equal(server.of('/memory/add').length, 1);
   assert.deepEqual(server.of('/memory/add')[0].body.messages.map((m) => m.content), ['My dog is called Rex.', 'Rex, noted.']);
+});
+
+test('capture: a message that steers the running turn is saved with it', async () => {
+  const server = await serve({ '/memory/add': () => ({ body: { success: true } }) });
+  const c = setup(server, { QUOTEMEM_CAPTURE_EVERY: '1' });
+  await c.hook(P.prompt(SID(2), TID(1), 'My dog is called Rex.'));
+  await c.hook(P.prompt(SID(2), TID(1), 'And my cat is called Miso.'));
+  await c.hook(P.stop(SID(2), TID(1), 'Both noted.'));
+  await waitFor(() => server.of('/memory/add').length === 1, 8000, 'one batch');
+  assert.deepEqual(server.of('/memory/add')[0].body.messages.map((m) => m.content),
+    ['My dog is called Rex.', 'And my cat is called Miso.', 'Both noted.']);
 });
 
 test('recall: a memory question gets additionalContext; statements, subagents and duplicates get nothing', async () => {
@@ -223,6 +257,9 @@ test('recall: a memory question gets additionalContext; statements, subagents an
   const again = await c.hook(P.prompt(SID(3), TID(4), 'Do you remember where I live?'));
   silent(again);
   assert.equal(server.of('/memory/search').length, 2, 'searched, but the same memory is not injected twice in a row');
+  silent(await c.hook(P.start(SID(3), 'compact')));
+  const compacted = await c.hook(P.prompt(SID(3), TID(5), 'Do you remember where I live?'));
+  assert.match(contextOf(compacted), /&gt; "User lives in Lisbon"/, 'a compacted chat no longer holds it');
   console.log(`# hook latency: plain prompt ${plain.ms} ms, statement ${statement.ms} ms, recall ${asked.ms} ms`);
 });
 
@@ -311,11 +348,7 @@ test('forget: pending turns are stored first, then prepare and confirm; the mode
 });
 
 test('degradation: service down, no token, bad input, unknown event: exit 0, silent, fast', async () => {
-  const down = await serve({});
-  const url = down.url;
-  await down.close();
-  servers.delete(down);
-  const c = setup({ url }, { QUOTEMEM_FORGET_TIMEOUT_MS: '600' });
+  const c = setup({ url: DOWN_URL }, { QUOTEMEM_FORGET_TIMEOUT_MS: '600' });
   // A memory question while the service is down: one short note, so the
   // model does not say that nothing is stored.
   const asked = await c.hook(P.prompt(SID(7), TID(1), 'What is my address? Do you remember?'));
@@ -339,6 +372,15 @@ test('degradation: service down, no token, bad input, unknown event: exit 0, sil
   silent(await e.run(['UserPromptSubmit'], { hook_event_name: 'UserPromptSubmit', prompt: 'Where do I live?' }));
 });
 
+test('the README names what a hook prints for the model and for the person', async () => {
+  const { promptOutput } = await import(pathToFileURL(HOOK).href);
+  const said = fs.readFileSync(path.join(PLUGIN, 'README.md'), 'utf8').split('- **Hook output.**')[1].split('\n- **')[0];
+  const [prints, never] = said.split(/\bnever\s+sets\b/);
+  for (const key of Object.keys(JSON.parse(promptOutput('for the model', 'for the person')))) {
+    assert.ok(prints.includes(`\`${key}\``) && !never.includes(key), key);
+  }
+});
+
 test('notify fallback: records turns when no hook runs, stays out when hooks run', async () => {
   const server = await serve({ '/memory/add': () => ({ body: { success: true } }), '/memory/search': () => ({ body: { data: [] } }) });
   const c = setup(server, { QUOTEMEM_CAPTURE_EVERY: '2' });
@@ -359,7 +401,7 @@ test('notify fallback: records turns when no hook runs, stays out when hooks run
 
 test('privacy: secrets redacted; no token or message text in the log or the state folder', async () => {
   const server = await serve({ '/memory/add': () => ({ status: 500, body: { code: 'internal' } }), '/memory/search': () => ({ status: 503, body: { code: 'busy' } }) });
-  const c = setup(server, { QUOTEMEM_CAPTURE_EVERY: '1', QUOTEMEM_CAPTURE_RETRY_BASE_MS: '10', QUOTEMEM_CAPTURE_MAX_ATTEMPTS: '2', QUOTEMEM_DEBUG: '1' });
+  const c = setup(server, { QUOTEMEM_CAPTURE_EVERY: '1', QUOTEMEM_CAPTURE_RETRY_BASE_MS: '10', QUOTEMEM_CAPTURE_MAX_ATTEMPTS: '2', QUOTEMEM_FLUSHER_MAX_WAIT_MS: '1000', QUOTEMEM_DEBUG: '1' });
   await c.turn(SID(12), 1, 'My key is sk-proj-AbCdEfGhIjKlMnOpQrStUvWxYz012345 and I live near the river.', 'Never share keys.');
   const busy = contextOf(await c.hook(P.prompt(SID(12), TID(2), 'What is my email again? My password is hunter2xyz')));
   assert.match(busy, /memory unavailable/);
@@ -369,8 +411,8 @@ test('privacy: secrets redacted; no token or message text in the log or the stat
   await waitFor(() => !fs.readdirSync(c.stateDir, { recursive: true }).some((name) => path.basename(name) === 'flusher.lock'), 5000, 'flusher exit');
   const disk = treeTexts(c.stateDir).map(({ text }) => text).join('\n');
   for (const text of ['sk-proj-AbCd', 'hunter2xyz', TOKEN]) assert.ok(!disk.includes(text), `state folder contains ${text}`);
-  const log = fs.readFileSync(path.join(c.stateDir, 'quotemem.log'), 'utf8');
-  assert.match(log, /dropped: internal after 2 attempts/);
+  const log = logText(c.stateDir);
+  assert.match(log, /"passed".*internal.*"attempts":2/);
   for (const text of [TOKEN, 'river', 'password', 'Never share']) assert.ok(!log.includes(text), `log contains ${text}`);
 });
 
@@ -422,6 +464,92 @@ test('install.mjs: dry run, merge with the user\'s files, idempotent, notify onl
   assert.equal(fs.readFileSync(path.join(home, 'config.toml'), 'utf8').trim(), userConfig.trim());
 });
 
+test('install.mjs: --uninstall leaves the entries of another copy that still works, and no file that held only QuoteMem', () => {
+  const home = path.join(root, 'install-two');
+  const node = path.join(root, 'node-two');
+  fs.writeFileSync(node, '');
+  assert.ok(installer.install({ codexHome: home, node, write: true }).ok);
+  const copy = path.join(root, 'copy two', 'integrations', 'codex');
+  fs.mkdirSync(copy, { recursive: true });
+  for (const name of ['hook.mjs', 'server.mjs']) fs.writeFileSync(path.join(copy, name), '');
+  const read = () => ['hooks.json', 'config.toml'].map((name) => fs.readFileSync(path.join(home, name), 'utf8'));
+  const moved = read().map((text) => text.replaceAll(JSON.stringify(PLUGIN).slice(1, -1), JSON.stringify(copy).slice(1, -1)));
+  ['hooks.json', 'config.toml'].forEach((name, i) => fs.writeFileSync(path.join(home, name), moved[i]));
+  const kept = installer.install({ codexHome: home, write: true, remove: true });
+  assert.deepEqual([kept.ok, kept.kept], [true, true]);
+  assert.match(kept.lines.join('\n'), /start another QuoteMem, so they are kept/);
+  assert.deepEqual(read(), moved);
+  fs.rmSync(path.join(root, 'copy two'), { recursive: true });
+  assert.ok(installer.install({ codexHome: home, write: true, remove: true }).ok);
+  assert.deepEqual(fs.readdirSync(home), []);
+  assert.match(installer.install({ codexHome: home, write: true, remove: true }).lines.join('\n'), /nothing to remove/);
+});
+
+// config.toml after `install codex` and one or two savings of Codex itself.
+const SAVED = '[tui]\nstatus_line = ["model", "cwd"]\n\n[projects."/home/x/a # b"]\ntrust_level = "trusted"\n';
+const REST = 'model = "gpt-5.1"\n\n[features]\nmulti_agent = true\n';
+const BLOCK = installer.mcpBlock(process.execPath);
+const [MARK_BEGIN, MARK_END] = [BLOCK.split('\n')[0], BLOCK.split('\n').at(-1)];
+const merged = (text, options) => {
+  const { text: out, problem, notes } = installer.mergeConfig(text, process.execPath, options);
+  assert.equal(problem, undefined);
+  return { out, notes };
+};
+
+test('install.mjs: the tables Codex saves between the marks survive a removal and a second install', () => {
+  // Codex puts a new table above the last comment of the file, which is the end mark.
+  const inside = `${REST}\n${BLOCK.replace(MARK_END, `\n${SAVED}${MARK_END}`)}\n`;
+  assert.equal(merged(inside, { remove: true }).out, `${REST}\n${SAVED}`);
+  const again = merged(inside).out;
+  assert.equal(again, `${REST}\n${BLOCK}\n\n${SAVED}`);
+  assert.equal(merged(again).out, again, 'a third install changes nothing');
+  assert.equal(merged(again, { remove: true }).out, `${REST}\n${SAVED}`);
+  // A mark that is gone changes nothing of this, and neither do Windows line ends.
+  for (const gone of [`${MARK_END}\n`, `${MARK_BEGIN}\n`]) assert.equal(merged(inside.replace(gone, ''), { remove: true }).out, `${REST}\n${SAVED}`);
+  assert.equal(merged(inside.replaceAll('\n', '\r\n'), { remove: true }).out, `${REST}\n${SAVED}`.replaceAll('\n', '\r\n'));
+});
+
+test('install.mjs: the server Codex wrote anew is still QuoteMem\'s, and what was set for it stays with a second install', () => {
+  // `codex mcp add other`: the servers are written again, without the begin mark.
+  const other = '[mcp_servers.other]\ncommand = "npx"\nargs = [\n  "-y", # ] not the end\n  "other",\n]\n';
+  const table = `[mcp_servers.quotemem]\ncommand = ${JSON.stringify(process.execPath)}\nargs = [${JSON.stringify(installer.SERVER_PATH)}]\nenabled = false\ntool_timeout_sec = 600.0\n`;
+  const approved = '[mcp_servers.quotemem.tools.search_memory]\napproval_mode = "approve"\n';
+  const saved = `${table}\n[mcp_servers.quotemem.env]\nQUOTEMEM_AUTO = "1"\n\n${approved}\n${other}${MARK_END}\n`;
+  assert.equal(merged(saved, { remove: true }).out, other);
+  const again = merged(saved).out;
+  assert.equal(again, `${BLOCK}\nenabled = false\n\n${approved}\n${other}`);
+  assert.equal(merged(again).out, again);
+  // Literal strings are how Codex writes a Windows path.
+  const literal = 'C:\\nowhere\\node.exe';
+  const windows = `[mcp_servers.quotemem]\ncommand = '${literal}'\nargs = ['C:\\nowhere\\integrations\\codex\\server.mjs']\n`;
+  assert.equal(merged(`${windows}\n${other}`).out, `${BLOCK}\n\n${other}`);
+  // `codex mcp remove quotemem` leaves only a mark.
+  assert.equal(merged(`${REST}${MARK_END}\n`, { remove: true }).out, REST);
+});
+
+test('install.mjs: a quotemem server that starts something else is the person\'s own: refused, kept, and said', () => {
+  const own = '[mcp_servers.quotemem]\ncommand = "my-server"\nargs = ["--port", "1"]\n\n[mcp_servers.quotemem.env]\nA = "1"\n';
+  for (const text of [own, 'mcp_servers.quotemem = { command = "my-server" }\n', '[mcp_servers]\n"quotemem".url = "http://x"\n']) {
+    assert.match(installer.mergeConfig(text, process.execPath).problem, /already has its own \[mcp_servers\.quotemem\]/);
+    const { out, notes } = merged(text, { remove: true });
+    assert.equal(out, text);
+    assert.match(notes.join('\n'), /not written by QuoteMem, so it is kept/);
+  }
+});
+
+test('install.mjs: a config.toml with an open string or list is left as it is; what only looks like a table is no table', () => {
+  for (const broken of ['a = "x\n', "a = 'x\n", 'a = """x\n', "a = '''x\n", 'a = [1,\n[b]\n', '[a\nb = 1\n']) {
+    const result = installer.mergeConfig(`${broken}\n${BLOCK}\n`, process.execPath, { remove: true });
+    assert.match(result.problem ?? '', /not valid TOML/, broken);
+  }
+  const quoted = 'a = """\n[mcp_servers.quotemem]\nnotify = 1\n"""""\nb = \'\'\'\n[hooks.Stop]\n\'\'\'\nc = [ { d = "]" }, "\\"]" ]\n\n[t]\nnotify = ["mine"]\n';
+  const both = merged(quoted, { notify: true });
+  assert.equal(both.out, `${installer.notifyBlock(process.execPath)}\n\n${quoted}\n${BLOCK}\n`);
+  assert.deepEqual(both.notes, []);
+  assert.equal(merged(both.out, { remove: true }).out, quoted);
+  assert.equal(merged(both.out).out, `${quoted}\n${BLOCK}\n`, 'an install without --notify takes the program out');
+});
+
 test('install.mjs: a hook command never lets the shell expand a path', { skip: process.platform === 'win32' ? 'needs /bin/sh' : false }, () => {
   const command = installer.hookCommand('/opt/n$de `x` "q"\\bin/node', 'Stop', 'linux');
   assert.ok(command.startsWith('"/opt/n\\$de \\`x\\` \\"q\\"\\\\bin/node" '), command);
@@ -436,6 +564,15 @@ test('install.mjs: on Windows a hook command keeps each backslash of a path as i
   assert.ok(!command.includes('\\\\'), command);
   assert.ok(command.endsWith('hook.mjs" Stop'), command);
   assert.ok(installer.isOurs(command));
+});
+
+test('install.mjs: the removal finds the Node and the script of a Windows hook command', () => {
+  const node = 'C:\\Users\\張 三\\new\\node.exe';
+  const script = 'C:\\Users\\張 三\\npm\\quotemem\\integrations\\codex\\hook.mjs';
+  const program = installer.programOf(`"${node}" "${script}" Stop`, { raw: true });
+  assert.deepEqual(program, { command: node, script });
+  assert.ok(installer.startsHere(program, [script.toUpperCase()], 'win32'));
+  assert.ok(!installer.startsHere(program, [`${script}x`], 'win32') || process.platform === 'win32');
 });
 
 test('plugin files are consistent (check_plugin.mjs)', () => {

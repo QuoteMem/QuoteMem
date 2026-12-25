@@ -61,14 +61,15 @@ _EMPTY_FIELDS = (
     "commit_seq",
     "started_at",
 )
-PrivacyRecoveryState = Literal["awaiting_client_replay", "resume"]
+PrivacyRecoveryState = Literal["awaiting_client_replay", "unstarted", "resume"]
 
 
 @dataclass(frozen=True)
 class PendingPrivacy:
     """A startup reservation, never execution authority or permission to attach.
 
-    Inputless split-secret owners await client replay and remain barred.
+    An Add's inputless child awaits its client's replay and remains barred. An
+    inputless root is unstarted: it holds nothing and is ended.
     Running owners have a verified persisted prefix; ``erase_epoch_bumps`` are
     the scope's erase_epoch advances that prefix committed.
     The caller rechecks ref_generation before adoption or publishing reservations.
@@ -410,6 +411,27 @@ def privacy_rejected_parent(
     return parent
 
 
+def check_unstarted(reader: IndexedReader, owner: dict[str, Any]) -> None:
+    """Prove that a queued cleanup owner has no effect yet, whatever failure followed it.
+
+    Raises:
+        QuoteMemError: ``service_unhealthy`` when anything stored came from it.
+    """
+    if (
+        owner["status"] != "queued"
+        or owner["stage"] != "await_input"
+        or any(owner[field] is not None for field in _EMPTY_FIELDS)
+        or owner["attempt"] != 0
+        or reader.run_effects(owner["object_id"])
+        or reader.run_children(owner["object_id"], limit=1)
+        or reader.control_provenance(owner["object_id"], limit=1)
+    ):
+        raise QuoteMemError("service_unhealthy", "Queued privacy owner has execution effects")
+    for fence in reader.scope_fences(owner["scope_id"]):
+        if fence["value"].get("owner_run_id") == owner["object_id"]:
+            raise QuoteMemError("service_unhealthy", "Queued privacy owner already owns a fence")
+
+
 def classify_pending_privacy(writer: Writer) -> tuple[PendingPrivacy, ...]:
     """Reserve unresolved cleanup scopes before ordinary inputless Add adoption.
 
@@ -417,9 +439,9 @@ def classify_pending_privacy(writer: Writer) -> tuple[PendingPrivacy, ...]:
         writer: Read-only access to the startup workspace before listeners open.
 
     Returns:
-        Immutable reservations. Inputless split-secret owners need client replay
-        and no reservation attaches an orphan plan. Running owners prove their
-        full prefix and suffix.
+        Immutable reservations. An Add's inputless child needs its client's replay,
+        an inputless root nothing: no reservation attaches an orphan plan. Running
+        owners prove their full prefix and suffix.
 
     Raises:
         QuoteMemError: On malformed owners, unrelated children, effects, or stale proof.
@@ -453,24 +475,9 @@ def classify_pending_privacy(writer: Writer) -> tuple[PendingPrivacy, ...]:
                     _only_child(writer, reader, parent, owner["object_id"])
                     _direct_effects(writer, reader, parent)
                 if owner["status"] == "queued":
-                    if (
-                        owner["stage"] != "await_input"
-                        or owner["input_ref"] is not None
-                        or any(owner[field] is not None for field in _EMPTY_FIELDS)
-                        or owner["attempt"] != 0
-                        or reader.run_effects(owner["object_id"])
-                        or reader.run_children(owner["object_id"], limit=1)
-                        or reader.control_provenance(owner["object_id"], limit=1)
-                    ):
-                        raise QuoteMemError(
-                            "service_unhealthy", "Queued privacy owner has execution effects"
-                        )
-                    for fence in reader.scope_fences(owner["scope_id"]):
-                        if fence["value"].get("owner_run_id") == owner["object_id"]:
-                            raise QuoteMemError(
-                                "service_unhealthy", "Queued privacy owner already owns a fence"
-                            )
-                    state: PrivacyRecoveryState = "awaiting_client_replay"
+                    check_unstarted(reader, owner)
+                    state: PrivacyRecoveryState = (
+                        "unstarted" if parent is None else "awaiting_client_replay")
                     bumps = 0
                 else:
                     body = _input(writer, owner, parent)

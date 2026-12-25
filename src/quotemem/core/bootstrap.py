@@ -13,7 +13,6 @@ import base64
 import contextlib
 import os
 import struct
-import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
@@ -32,6 +31,7 @@ from quotemem.core.artifacts import (
     EmbeddingCanaryParametersV1,
 )
 from quotemem.core.calibration import REFERENCE, Calibration, bind_profile
+from quotemem.core.clock import not_before, now_ms
 from quotemem.core.controls import ControlRowV1, PolicyTier
 from quotemem.core.embedding import embedding_state_token
 from quotemem.core.errors import QuoteMemError
@@ -46,6 +46,7 @@ from quotemem.core.extraction_policy import (
     SELF_IDENTITY_RULES,
     build_extraction_policy,
 )
+from quotemem.core.gc_safe import collect_if_paused
 from quotemem.core.identity import (
     ArtifactId,
     IntegrityDigest,
@@ -55,9 +56,12 @@ from quotemem.core.identity import (
 )
 from quotemem.core.inference import DEFAULT_PROVIDER_TIMEOUT_MS, default_retry_policy
 from quotemem.core.model_identity import ChatModelProfile
-from quotemem.core.platform_files import ensure_private_directory, open_private_file
+from quotemem.core.platform_files import (
+    ensure_private_directory,
+    open_private_file,
+    replace_private,
+)
 from quotemem.core.platform_files import exclusive_owner as _exclusive_owner
-from quotemem.core.platform_files import sync_directory as _sync_directory
 from quotemem.core.recall_policy import build_recall_policy
 from quotemem.core.run_inputs import (
     AbsentControlPreconditionV1,
@@ -87,9 +91,11 @@ from quotemem.store.writer import RowWrite, Writer, WriteTicket
 
 if TYPE_CHECKING:
     from quotemem.ingestion.privacy_recovery import PendingPrivacy
-    from quotemem.store.snapshot_rows import ColdRevisions
+    from quotemem.store.snapshot_rows import ColdRows
 
 BootstrapInput = PolicyBootstrapRunInputV1 | EmbeddingBootstrapRunInputV1
+type ProviderAnswer = Callable[[Callable[[], EmbeddingResult]], EmbeddingResult]
+"""Makes one provider call and returns its answer."""
 BootstrapHook = Callable[[str, str, Writer], None]
 
 
@@ -218,12 +224,7 @@ def _configuration(
         )
     keyring = LocalKeyring.load(key_path) if key_path.exists() else LocalKeyring.create(key_path)
     stored = WorkspaceConfiguration(db_uuid=uuid.uuid4().hex, providers=config)
-    descriptor = open_private_file(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-    with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-        stream.write(canonical_json(stored) + "\n")
-        stream.flush()
-        os.fsync(stream.fileno())
-    _sync_directory(root)
+    replace_private(path, (canonical_json(stored) + "\n").encode("utf-8"))
     return stored, keyring
 
 
@@ -724,13 +725,13 @@ class BootRecovery:
         writer (Writer): The initialized sole Writer, after the policy load.
         now (int): The boot clock in epoch milliseconds.
         hook (BootstrapHook | None): The crash and evidence observer.
-        revisions: Revisions held only between the audit and the cold projection.
+        rows: The rows held only between the audit and the cold projection.
     """
 
     writer: Writer
     now: int
     hook: BootstrapHook | None
-    revisions: ColdRevisions | None = None
+    rows: ColdRows | None = None
 
 
 RecoveryStep = Callable[[BootRecovery], None]
@@ -768,12 +769,12 @@ def _recover_forgets(context: BootRecovery) -> None:
         publisher = StoreReadModel.for_forget_recovery(writer)
         try:
             recover_forgets(ForgetOwner(
-                writer, publisher, clock=lambda: time.time_ns() // 1_000_000,
+                writer, publisher, clock=now_ms,
             ), scopes)
         finally:
             publisher.fail_closed()
     # A controller a crash left before its admission holds no fence.
-    abandon_orphan_controllers(writer, now=time.time_ns() // 1_000_000)
+    abandon_orphan_controllers(writer, now=now_ms())
     if hook is not None:
         hook("forget_recovery", "forgets_recovered", writer)
 
@@ -786,7 +787,7 @@ def _settle_released_owners(context: BootRecovery) -> None:
     and every other scope is quarantined.
     """
     writer, hook = context.writer, context.hook
-    writer.recover_released_finalizes(clock=lambda: time.time_ns() // 1_000_000)
+    writer.recover_released_finalizes(clock=now_ms)
     if hook is not None:
         for row in writer.iter_rows("control"):
             if row["key"].startswith("scope_quarantine:"):
@@ -798,14 +799,14 @@ def _settle_released_owners(context: BootRecovery) -> None:
 def _recover_privacy(context: BootRecovery) -> None:
     """Step 15: reserve privacy parents and resume proven cleanup plans.
 
-    Inputless split-secret owners still need their matching client boundary,
-    so they are only reserved here.
+    An Add's inputless child still needs its matching client boundary, so it is only
+    reserved here.
     """
     writer, hook = context.writer, context.hook
-    pending = writer.recover_privacy_admissions()
+    pending = writer.recover_privacy_admissions(context.now)
     if hook is not None:
         hook("privacy_recovery", "admissions_recovered", writer)
-    resumable = tuple(owner for owner in pending if owner.state != "awaiting_client_replay")
+    resumable = tuple(owner for owner in pending if owner.state == "resume")
     if resumable:
         _resume_privacy(writer, resumable, hook)
     if hook is not None:
@@ -845,8 +846,8 @@ def _cold_build_recall_snapshot(context: BootRecovery) -> None:
     from quotemem.store.read_model import StoreReadModel
 
     writer, hook = context.writer, context.hook
-    root = StoreReadModel.build_cold_root(writer, retain=True, audited=context.revisions)
-    context.revisions = None
+    root = StoreReadModel.build_cold_root(writer, retain=True, audited=context.rows)
+    context.rows = None
     cold_build(root, [
         row["key"].removeprefix("scope:") for row in writer.iter_rows("control")
         if row["key"].startswith("scope:")
@@ -892,11 +893,10 @@ def _audit_entity_names(context: BootRecovery) -> None:
     a duplicate aborts startup with ``parity_mismatch`` before any reader opens.
     """
     from quotemem.store.entity_ops import audit_entity_names
-    from quotemem.store.snapshot_rows import ColdRevisions
+    from quotemem.store.snapshot_rows import ColdRows
 
-    revisions = ColdRevisions(context.writer)
-    audit_entity_names(context.writer, collect=revisions)
-    context.revisions = revisions
+    context.rows = ColdRows(context.writer)
+    audit_entity_names(context.writer, collect=context.rows)
     if context.hook is not None:
         context.hook("entity_name_audit", "names_verified", context.writer)
 
@@ -925,7 +925,12 @@ there is no stub and no no-op in its place."""
 
 
 def _run_recovery(context: BootRecovery, progress: Callable[[str], None]) -> None:
-    """Run every landed recovery step in `RECOVERY_STEPS` order."""
+    """Run every landed recovery step in `RECOVERY_STEPS` order.
+
+    What opening and checking the store left behind is reclaimed first: the cold builds at
+    the end hold the most memory of a start.
+    """
+    collect_if_paused()
     for name in RECOVERY_STEPS:
         step = _RECOVERY.get(name)
         if step is not None:
@@ -951,14 +956,13 @@ def _resume_privacy(
     cleanup = PrivacyCleanup(
         writer,
         publisher,
-        clock=lambda: time.time_ns() // 1_000_000,
+        clock=now_ms,
         checkpoint=checkpoint,
     )
     try:
         for owner in pending:
             active = owner.owner_run_id
-            if owner.state == "resume":
-                cleanup.resume(active)
+            cleanup.resume(active)
     finally:
         publisher.fail_closed()
     # Returning drops both strong owner references before the normal service
@@ -977,6 +981,7 @@ def open_initialized_workspace(
     owner: StorageOwner | None = None,
     resources: WorkspaceBootstrapResources | None = None,
     progress: Callable[[str], None] | None = None,
+    answered: ProviderAnswer | None = None,
 ) -> Iterator[InitializedWorkspace]:
     """Initialize a workspace and complete proven privacy recovery before yielding.
 
@@ -995,6 +1000,8 @@ def open_initialized_workspace(
         owner: Optional strict process owner supplied by the service. It replaces
             the legacy lock and remains held until the runtime has shut down.
         progress: Observe fixed boot step names without workspace content.
+        answered: Makes the one provider call of the opening and returns its answer. A service
+            asks again while the provider is away; None asks once and fails with it.
         resources: Optional caller-retained bootstrap resources for explicit
             shutdown retry, including initialization failures before the yield.
 
@@ -1011,7 +1018,7 @@ def open_initialized_workspace(
     """
     from quotemem.core.platform_files import validate_private_path
     from quotemem.ingestion.nomination import NominationPolicyV1
-    from quotemem.store.offline import probe_workspace_layout
+    from quotemem.store.offline import probe_workspace_layout, remove_unfinished_start
     from quotemem.store.records_scrub import remove_compaction_leftovers
     from quotemem.store.schemas import schema_fingerprint
 
@@ -1048,11 +1055,7 @@ def open_initialized_workspace(
         report("workspace_keyring")
         # 3. Load workspace.json and the keyring.
         stored, keyring = _configuration(root, config)
-        # The previous lifetime's Catalog proof and Catalog ledger are taken and
-        # retired before any storage is probed or opened (step 9;
-        # ``quotemem.store.catalog_proof``, ``quotemem.store.catalog_ledger``).
-        proof = take_catalog_proof(root, stored.workspace_id)
-        ledger = take_catalog_ledger(root, stored.workspace_id)
+        remove_unfinished_start(root)
         report("owner_storage_probe")
         # 4. Probe owner storage.
         if owner is not None:
@@ -1078,7 +1081,12 @@ def open_initialized_workspace(
             environment=environment,
         )
         report("hb_runtime")
-        # 7. Open the HB runtime.
+        # 7. Open the HB runtime, the first step that writes to the databases. The previous
+        # lifetime's Catalog proof and Catalog ledger (step 9; ``quotemem.store.catalog_proof``,
+        # ``quotemem.store.catalog_ledger``) are taken and retired right before it, so a start
+        # that is refused until here leaves them to the next one.
+        proof = take_catalog_proof(root, stored.workspace_id)
+        ledger = take_catalog_ledger(root, stored.workspace_id)
         runtime = open_runtime(
             root, workspace_id=stored.workspace_id, owner=owner,
             retain_cleanup=acquired._retain_storage,  # pyright: ignore[reportPrivateUsage]
@@ -1095,7 +1103,8 @@ def open_initialized_workspace(
             calibration=calibration,
             bind_content_array=keyring.array_binding,
         )
-        now = time.time_ns() // 1_000_000
+        not_before(writer.indexed_reader().newest_time())
+        now = now_ms()
         writer.initialize_base(
             stored.workspace_id,
             stored.db_uuid,
@@ -1110,6 +1119,11 @@ def open_initialized_workspace(
         writer.recover_catalog(proof=proof, ledger=ledger)
         stack.callback(writer.close_catalog_ledger)
         writer.start_catalog_ledger(root, stored.workspace_id)
+        # Whoever closes this storage records the lifetime's Catalog proof once it has closed,
+        # while this process still owns the workspace, also when a later step refuses the start.
+        acquired._after_storage_closed(  # pyright: ignore[reportPrivateUsage]
+            partial(_leave_catalog_proof, writer, root, stored.workspace_id),
+        )
         report("bench_invariants")
         # 10. Check the bench-profile invariants.
         if config.profile == "bench":
@@ -1119,9 +1133,9 @@ def open_initialized_workspace(
         report("embedding_canary")
         # 11. Run the embedding canary outside the Writer mutex and compare it with
         # the durable baseline, on every start including a complete reopen.
-        vectors = providers.embedding.embed(
-            initialization_canary_request(config.embedding_dimensions)
-        )
+        ask_canary = partial(providers.embedding.embed,
+                             initialization_canary_request(config.embedding_dimensions))
+        vectors = ask_canary() if answered is None else answered(ask_canary)
         bootstrap = _Bootstrap(writer, keyring, now, hook)
         baseline = bootstrap.embedding(vectors)
         saved_vectors = [
@@ -1180,11 +1194,6 @@ def open_initialized_workspace(
         )
         if owner is not None:
             owner.validate()
-        # Whoever closes this storage records the lifetime's Catalog proof once it
-        # has closed, while this process still owns the workspace.
-        acquired._after_storage_closed(  # pyright: ignore[reportPrivateUsage]
-            partial(_leave_catalog_proof, writer, root, stored.workspace_id),
-        )
         yield InitializedWorkspace(
             runtime, writer, keyring, providers, projection, drift, deviation
         )

@@ -10,14 +10,16 @@ storage has closed, ``leave_catalog_proof`` records ``catalog-proof.json``: the
 lifetime's Writer lease (owner instance and epoch) and the identity of every database
 file it closed (device, inode, size and modification time).
 
-The next boot takes the proof before any storage is opened (``take_catalog_proof``):
-it reads the file, deletes it durably whatever it says, and keeps it only when every
-database file still has the identity it names. The Writer then skips the audit only
-when the lease its own epoch CAS replaced is the proof's lease and none of its own boot
-writes failed. No proof, an unreadable or foreign one, a file touched while the service
-was down, another lifetime's lease or a failed or interrupted mutation all keep the
-complete audit and repair. A process that crashes leaves no proof: its boot deleted the
-previous one and its close never writes another.
+The next boot takes the proof right before it opens the storage to write
+(``take_catalog_proof``): it reads the file, deletes it durably whatever it says, and
+keeps it only when every database file still has the identity it names. The Writer then
+skips the audit only when the lease its own epoch CAS replaced is the proof's lease and
+none of its own boot writes failed. No proof, an unreadable or foreign one, a file touched
+while the service was down, another lifetime's lease or a failed or interrupted mutation
+all keep the complete audit and repair. A process that crashes leaves no proof: its boot
+deleted the previous one and its close never writes another. A start refused before it
+opens the storage to write leaves the proof where it is, and one refused after its own
+step 9 leaves one of its own.
 """
 
 from __future__ import annotations
@@ -48,8 +50,6 @@ DATABASE_FILES = (
     "hb-system.db", "hb-system.db-wal", "hb-system.db-journal",
 )
 """Every file whose bytes the Catalog and its source rows live in."""
-
-FileIdentity = tuple[int, int, int, int]
 
 
 class CatalogProofV1(StrictModel):
@@ -98,7 +98,7 @@ def storage_identity(root: Path) -> dict[str, list[int] | None]:
 
 
 def take_catalog_proof(root: Path, workspace_id: str) -> CatalogProofV1 | None:
-    """Take and delete the previous lifetime's proof before any storage is opened.
+    """Take and delete the previous lifetime's proof before the storage is opened to write.
 
     The file is deleted durably whatever it holds, so a later crash can never find it.
 

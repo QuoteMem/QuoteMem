@@ -9,11 +9,15 @@
 
    GROUPS is the modules' import graph: "all" for every look and view, then what a view or a look
    adds, and what only a look's own view needs ("real web"). A test reads the modules and fails
-   when a list and the graph differ. */
+   when a list and the graph differ.
+
+   Every page of the console loads this file, so what they all do in one way stands here too: the
+   notice of a running forget, the watch over the forget mark, and the reads that a running forget
+   holds up. */
 (function () {
   "use strict";
   var GROUPS = {
-    "all": ["main.js", "early.js", "warm.js", "skin.js", "i18n.js", "data.js", "common.js", "three.js",
+    "all": ["main.js", "early.js", "warm.js", "prefs.js", "skin.js", "i18n.js", "data.js", "common.js", "three.js",
       "home.js", "globe.js", "hues.js", "card.js", "figures.js", "figure-words.js", "figure-choice.js",
       "sound.js", "sound-voices.js", "assist.js", "assist-float.js", "guide.js", "together.js"],
     "web": ["web.js", "web-kit.js", "gather.js", "web.css"],
@@ -27,7 +31,9 @@
     "real": [],
     "real web": ["real.js", "real-places.js", "real-place-models.js", "photo-gps.js", "real-models.js",
       "place-frame.js", "real-env.js", "real-veg.js", "real-veg-grow.js", "real-people.js",
-      "real-memory.js", "real-deck.js", "real-walk.js", "real-meet.js", "real-egg.js", "real-town.js",
+      "real-memory.js", "real-deck.js", "real-gait.js", "real-feet.js", "real-walk.js", "real-roam.js",
+      "real-map.js", "real-city.js", "real-life.js", "real-cars.js", "real-seat.js", "real-meet.js",
+      "real-egg.js", "real-town.js",
       "real-town-tex.js", "real-town-glsl.js", "real-budget.js", "real-cull.js", "real-grow.js",
       "real-light.js", "real-post.js", "real-shadows.js", "three-fbx-loader.js", "three-fflate.js",
       "three-nurbs-curve.js", "three-nurbs-utils.js", "three-gltf-loader.js", "three-hdr-loader.js",
@@ -139,7 +145,81 @@
   if (here) { wireHold(); }
   /* The list and both graph views share this script and the same notice. */
   function pendingForget(page) { return !!page && page.pending_forget === true; }
-  window.QMUniverse = { pendingForget: pendingForget, groups: GROUPS, files: files, warm: warm, pauseWarm: pauseWarm,
+
+  /* The forget mark (graph_mark) moves with every forget made anywhere. A visible page looks at it
+     every MARK_EVERY_MS, one wait after the last look ended, and at once when it is shown again.
+     `look` reads the mark and acts on it. Returns the function that looks now, on a hidden page
+     too: a page that reads something while it is hidden needs the mark of that moment. */
+  var MARK_EVERY_MS = 5000;
+  function watchMark(look) {
+    var timer, looking = false, again = false;
+    function now() {
+      if (looking) { again = true; return; }
+      window.clearTimeout(timer);
+      looking = true;
+      new Promise(function (resolve) { resolve(look()); }).then(next, next);
+    }
+    function inView() { if (document.visibilityState !== "hidden") { now(); } }
+    function next() {
+      looking = false;
+      if (again) { again = false; now(); return; }
+      timer = window.setTimeout(inView, MARK_EVERY_MS);
+    }
+    document.addEventListener("visibilitychange", inView);
+    next();
+    return now;
+  }
+
+  /* Whether what was read at `held.at`, under `held.mark`, is to be read again after a look that
+     answered `now`: when the mark has moved. A running forget moves it with each of its steps, and
+     what is read while it runs (`held.during`) already leaves out all it takes: that is read again
+     when the forget has ended, or after MARK_STEPS_MS, which also bounds how long a second forget
+     made meanwhile stays unseen. */
+  var MARK_STEPS_MS = 25000;
+  function markStale(held, now) {
+    if (held.during && !pendingForget(now)) { return true; }
+    return now.mark !== held.mark && (!held.during || Date.now() - held.at >= MARK_STEPS_MS);
+  }
+
+  /* Reads something a running forget may hold up: its steps slow the read, or end it (429). A
+     read ended so costs the service, and with it the forget, its time: while a forget runs it is
+     asked for again only after MARK_STEPS_MS, and at once when the forget has ended, which `look`
+     (the mark's answer, null when there is none) is asked for a longer moment apart each time.
+     When no forget runs, a refused read is asked for REFUSED_MOST more times. `told` hears
+     whether one runs when the answer is slow or refused, and ends the asking by answering
+     false. */
+  var REFUSED_MOST = 3;
+  var REFUSED_WAIT_MS = 800;
+  async function delivered(read, look, told) {
+    var refused = 0, wait = REFUSED_WAIT_MS;
+    function answer() {
+      var here = false, slow = window.setTimeout(async function () {
+        var seen = await look();
+        if (!here) { told(pendingForget(seen)); }
+      }, REFUSED_WAIT_MS);
+      return read().finally(function () { here = true; window.clearTimeout(slow); });
+    }
+    async function runs(refusal) {
+      var running = pendingForget(await look());
+      if (told(running) === false) { throw refusal; }
+      return running;
+    }
+    for (;;) {
+      try { return await answer(); } catch (refusal) {
+        if (refusal.status !== 429) { throw refusal; }
+        var since = Date.now(), running = await runs(refusal);
+        if (!running && ++refused > REFUSED_MOST) { throw refusal; }
+        do {
+          await new Promise(function (resolve) { window.setTimeout(resolve, wait); });
+          wait = Math.min(2 * wait, MARK_EVERY_MS);
+          running = await runs(refusal);
+        } while (running && Date.now() - since < MARK_STEPS_MS);
+      }
+    }
+  }
+
+  window.QMUniverse = { pendingForget: pendingForget, delivered: delivered,
+    watchMark: watchMark, markStale: markStale, groups: GROUPS, files: files, warm: warm, pauseWarm: pauseWarm,
     switched: switched, drawn: function () { drawn(); }, drop: drop };
   if (here) { now(); }
 })();

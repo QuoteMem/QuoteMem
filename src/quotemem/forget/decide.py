@@ -1,20 +1,21 @@
-"""Decide what a request's votes allow, from a table of answers and no text.
+"""Decide what a request's votes allow, from a table of answers and no text (but `still_open`).
 
-A change goes when every vote calls it asked. One thing more is needed for a whole row that
-holds a smaller change, or that replaced an older memory: every vote must have called each of
-those not asked. Measured live, a request for an old value is now and then called a request
-for the whole row by both votes, and a request for the whole row nearly always counts as one
-for the old value too, so two such answers do not say which was meant. A person is asked then.
-With nobody there to answer, the smaller change goes, because either reading contains it.
+A change goes when the votes call it asked (`UnitV1.asked`). One thing more is needed for a
+whole row that holds a smaller change, or that replaced an older memory: a majority must have
+called each of those not asked. Measured live, a request for an old value is now and then
+called a request for the whole row by both votes, and a request for the whole row nearly always
+counts as one for the old value too, so two such answers do not say which was meant. A person
+is asked then. With nobody there to answer, the smaller change goes, because either reading
+contains it.
 
 Details of one memory ("at the pool", "on Mondays") are judged beside what it says without
 them (``units.votes_of``): the whole row is asked for only when no piece of it was refused, and
-then it goes with its details. Otherwise the details every vote asked for go together in one
+then it goes with its details. Otherwise the details most votes asked for go together in one
 change, and without one the person is asked.
 
-A row any vote is unsure of, or has no answer for, becomes one line of a question. Every other
-row is left. A number is taken only when all of its rows are. A row that is taken does not wait
-for one that is unclear.
+A row the votes did not settle, or have no answer for, becomes one line of a question. Every
+other row is left. A number is taken only when all of its rows are. A row that is taken does
+not wait for one that is unclear.
 """
 
 from __future__ import annotations
@@ -22,10 +23,23 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 
-from quotemem.core.forget_consent import VOTE_ASKED, VOTE_NOT_ASKED, VOTE_UNSURE
-from quotemem.forget.request_record import CUT, REWORD, SENTENCE_ONLY, WHOLE, UnitV1
+from quotemem.core.forget_consent import (
+    PART_VERSIONS,
+    VOTE_ASKED,
+    VOTE_NOT_ASKED,
+    VOTE_UNSURE,
+)
+from quotemem.decide.policy import SMALLER, half_refused, is_refused, maybe_asked, support, verdict
+from quotemem.forget.request_record import (
+    CUT,
+    REWORD,
+    SENTENCE_ONLY,
+    WHOLE,
+    UnitV1,
+    asked_about,
+)
 from quotemem.forget.told_beside import loses_only_its_words
-from quotemem.forget.vote_policy import SMALLER
+from quotemem.forget.units import fit
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,11 +58,16 @@ class Decision:
 def _all(units: Iterable[UnitV1], answer: str) -> bool:
     if answer == VOTE_ASKED:
         return all(unit.asked for unit in units)
-    return all(unit.votes and all(vote == answer for vote in unit.votes) for unit in units)
+    return all(verdict(unit.votes) == answer for unit in units)
 
 
 def _whole(unit: UnitV1) -> bool:
     return unit.change in (WHOLE, SENTENCE_ONLY)
+
+
+def _left_open(big: UnitV1 | None) -> bool:
+    """Whether a rule or a reader left the whole memory open and most did not refuse it."""
+    return big is not None and VOTE_UNSURE in big.votes and not is_refused(big.votes)
 
 
 def _details(cuts: Sequence[UnitV1], big: UnitV1 | None) -> UnitV1 | None:
@@ -60,21 +79,22 @@ def _details(cuts: Sequence[UnitV1], big: UnitV1 | None) -> UnitV1 | None:
         return None
     # A grouped unsure answer may stand for a split whole vote. Only a
     # separately bound resolution can select its smaller effect.
-    if (big is not None and VOTE_UNSURE in big.votes
-            and not (best.basis and best.basis.resolution == SMALLER)):
+    if _left_open(big) and not (best.basis and best.basis.resolution == SMALLER):
         return None
     return best if {d for unit in asked for d in unit.details} <= set(best.details) else None
 
 
 def _detail_lines(cuts: Sequence[UnitV1], big: UnitV1 | None) -> list[int]:
-    """The details to show in a question, the likeliest first: those some vote did not refuse,
-    or each of them when none is and the whole row was not what was meant either."""
+    """The details to show in a question, the likeliest first: those the votes did not refuse,
+    or each of them when none is and the whole row was not what was meant either. Before them
+    the change that takes exactly those most votes asked for, where they are several."""
     each = [unit for unit in cuts if len(unit.details) == 1 and unit.votes]
     open_ = [unit for unit in each if not _all([unit], VOTE_NOT_ASKED)]
-    if not open_ and big is not None and VOTE_UNSURE in big.votes:
+    if not open_ and _left_open(big):
         return []
-    return [unit.n for unit in sorted(open_ or each, key=lambda unit: -unit.votes.count(
-        VOTE_ASKED))]
+    asked = {unit.details[0] for unit in each if verdict(unit.votes) == VOTE_ASKED}
+    return [unit.n for unit in cuts if len(unit.details) > 1 and set(unit.details) == asked] + [
+        unit.n for unit in sorted(open_ or each, key=lambda unit: -support(unit.votes))]
 
 
 def _everything(whole: Mapping[str, UnitV1], small: Mapping[str, Sequence[UnitV1]]) -> bool:
@@ -97,6 +117,7 @@ def decide(units: Sequence[UnitV1], *, answerable: bool = True) -> Decision:
             smaller changes first, the whole row last.
         answerable: Whether a person is there to answer a question.
     """
+    units = asked_about(units)
     numbers: dict[int, list[UnitV1]] = {}
     small: dict[str, list[UnitV1]] = {}
     """By memory: its own smaller changes, then the older memories it replaced."""
@@ -184,21 +205,44 @@ def decide(units: Sequence[UnitV1], *, answerable: bool = True) -> Decision:
                     tuple(sorted(numbers.keys() - take - shown)))
 
 
-def still_open(units: Sequence[UnitV1], decision: Decision) -> tuple[Decision, bool]:
+def still_open(units: Sequence[UnitV1], decision: Decision, asked: str = "", *,
+               several: bool = False) -> tuple[Decision, bool]:
     """What is left to ask about beside a change every vote asked for, and whether that change
     waits for the answer.
 
-    It waits only when some vote asked for another memory too, or could not tell: the request
-    may mean that one instead. What a vote refused and none asked for stays, and nobody is
-    asked about it.
+    It waits only when some vote asked for another memory too, or could not tell, and that
+    memory has as many words of what was ``asked`` as the one that goes: the request may mean
+    that one instead. One with fewer is asked about after the change, or stays when half of its
+    votes or more refused it. So does what a vote refused and none asked for.
+
+    A request that may mean ``several`` memories ("everything about Theo") can mean both, so
+    the change waits only when the readers contradict each other on the other memory: some
+    asked for it and some refused it ("the spare key", with one under the mat and one given
+    away).
     """
-    votes = {n: [set(unit.votes) for unit in units if unit.n == n]
+    units = asked_about(units)
+    less = _fit_less(units, decision.take, asked)
+    over = {n for n in less if all(half_refused(unit.votes) for unit in units if unit.n == n)}
+    votes = {n: [unit.votes for unit in units if unit.n == n]
              for line in decision.ask for n in line}
     whole = {unit.n for unit in units if _whole(unit)}
     clarify = {unit.row for unit in units if unit.basis and unit.basis.blocked}
     choices = {unit.n for unit in units if unit.row in clarify and _whole(unit)}
-    ask = tuple(line for line in decision.ask if choices.intersection(line) or any(
-        VOTE_ASKED in said or VOTE_NOT_ASKED not in said for n in line for said in votes[n]))
+    ask = tuple(line for line in decision.ask if choices.intersection(line)
+                or not over.issuperset(line) and any(
+                    VOTE_ASKED in said or VOTE_NOT_ASKED not in said
+                    for n in line for said in votes[n]))
     return replace(decision, ask=ask), any(
-        said & {VOTE_ASKED, VOTE_UNSURE} for line in ask for n in line if n in whole
-        for said in votes[n])
+        VOTE_ASKED in said and VOTE_NOT_ASKED in said if several else maybe_asked(said)
+        for line in ask for n in line if n in whole - less for said in votes[n])
+
+
+def _fit_less(units: Sequence[UnitV1], take: Iterable[int], asked: str) -> set[int]:
+    """The numbers whose every memory has fewer words of the request than one that goes. A bare
+    sentence, or a memory that cannot be read, is not compared."""
+    told = {unit.row: unit.now for unit in units if unit.now and unit.item is not None
+            and unit.item.part != PART_VERSIONS}
+    taken = {unit.row for unit in units if unit.n in take}
+    best = max((fit(asked, told[row]) for row in taken & told.keys()), default=0)
+    less = {row for row, text in told.items() if row not in taken and fit(asked, text) < best}
+    return {unit.n for unit in units} - {unit.n for unit in units if unit.row not in less}

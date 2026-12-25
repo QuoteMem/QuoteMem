@@ -32,6 +32,7 @@ from quotemem.agent.place_models.vault import (
     ModelVault,
     VaultError,
 )
+from quotemem.core import service_log
 from quotemem.core.platform_files import ensure_private_directory
 
 __all__ = ["IMPORTED", "KEEP_DAYS", "MAX_RESTARTS", "JobHooks", "ModelJobs", "public_job",
@@ -115,6 +116,7 @@ class ModelJobs:
         self._stopping = False
         self._thread: threading.Thread | None = None
         self._running: _Run | None = None
+        self._askers = service_log.Askers()
 
     # Lifecycle --------------------------------------------------------------------------
     def start(self) -> None:
@@ -160,7 +162,9 @@ class ModelJobs:
     # Requests ---------------------------------------------------------------------------
     def submit(self, user: str, body: dict[str, object]) -> dict[str, object]:
         """Queue a job (the service refuses new builds once it stops, `PlaceModels`)."""
-        self.vault.put_job(user, cast(str, body["job_id"]), body, insert=True)
+        job = cast(str, body["job_id"])
+        self._askers.of(job, service_log.asking())
+        self.vault.put_job(user, job, body, insert=True)
         with self._wake:
             self._wake.notify_all()
         return body
@@ -223,7 +227,8 @@ class ModelJobs:
                 assert run is not None
                 self._running = run
             try:
-                self._execute(run)
+                with service_log.working(self._askers.of(cast(str, run.body["job_id"]))):
+                    self._execute(run)
             finally:
                 with self._wake:
                     self._running = None
@@ -249,6 +254,7 @@ class ModelJobs:
                    started_ms=self.vault.clock_ms(), error=None)
         work = self.root / cast(str, run.body["job_id"])
         detail: dict[str, object] | None = None
+        failure: Exception | None = None
         try:
             try:
                 model = self._build(run, work, started)
@@ -256,14 +262,20 @@ class ModelJobs:
                 # The plain photos go before the job says it ended, however it ended.
                 shutil.rmtree(work, ignore_errors=True)
         except (_Failed, EngineError, VaultError) as error:
+            failure = error
             detail = error.detail if isinstance(error, EngineError) else None
             self._fail(run, error.code, str(error))
         except OSError as error:
+            failure = error
             self._fail(run, "disk_full" if error.errno == 28 else "helper_crashed",
                        "The build stopped: the computer refused a file operation")
         else:
             self._save(run, state="done", stage=None, percent=100.0, eta_s=None,
                        model_id=model, finished_ms=self.vault.clock_ms())
+        if run.body["state"] == JobState.FAILED and run.abort_code is None:
+            service_log.fault(service_log.Place.PLACE_MODELS, failure, told=True)
+        elif run.body["state"] == JobState.DONE:
+            service_log.work(service_log.Place.PLACE_MODELS, done=1)
         self.hooks.log({"event": "place_model_job", "state": run.body["state"],
                         "code": cast(dict[str, object], run.body.get("error") or {}).get(
                             "code"), "photos": run.body.get("photos"),

@@ -7,11 +7,12 @@ All content-derived receipt digests are tenant-keyed, including plan and scan.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from typing import Annotated, Final, Literal, Self, cast
 
 from pydantic import BeforeValidator, ConfigDict, Field, model_validator
 
-from quotemem.core.identity import ArtifactId
+from quotemem.core.identity import ULID, ArtifactId
 from quotemem.core.technical_types import ContentDigest, NonNegativeInt, PositiveInt
 from quotemem.store.metadata import OpaqueIdSpec, RefSpec, StrictModel
 
@@ -33,6 +34,79 @@ class ForgetRemainV1(StrictModel):
         min_length=1, max_length=64, exclude_if=lambda value: value is None)] = None
     kind: RemainKind
     count: PositiveInt = 1
+
+
+type AccountState = Literal["asks", "forgotten", "partly", "nothing"]
+type Stop = Literal[
+    "nothing_matched", "refused", "held", "undecided", "unfinished", "unclear", "declined",
+    "expired"]
+"""Why a request did nothing, or not everything it asks. ``held``: its readers agreed that it was
+meant, and a rule kept it, as more than what was asked could go. ``declined``: the message after
+its question picked no line that takes anything."""
+
+type _MemoryId = Annotated[ULID, OpaqueIdSpec("local")]
+
+
+class TopicSearchV1(StrictModel):
+    """Coverage of a stopped search. No unvisited memory is a finding.
+
+    Attributes:
+        near: The next match may stand among the ``remaining``: nothing shows that all of them
+            are far from the request.
+    """
+
+    model_config = ConfigDict(frozen=True)
+    checked: NonNegativeInt
+    remaining: PositiveInt
+    near: bool
+    stopped: Literal["quiet", "budget", "unavailable"]
+
+    @classmethod
+    def quiet(cls, checked: int, remaining: int) -> TopicSearchV1 | None:
+        """A search that pages without a finding ended; None when it left nothing."""
+        return cls(checked=checked, remaining=remaining, near=False, stopped="quiet",
+                   ) if remaining else None
+
+    @staticmethod
+    def told(searches: Iterable[TopicSearchV1 | None]) -> TopicSearchV1 | None:
+        """The one that a reply gives of all ``searches`` of its request: one whose rest may
+        hold a match before one that ended, and of these the one that left the most."""
+        return max(filter(None, searches), default=None,
+                   key=lambda search: (search.near, search.remaining))
+
+
+class ForgetAccountV1(StrictModel):
+    """What one forget did and what can still be read, by ids and counts.
+
+    Every way to ask gives it (chat, by statement, by ID, a selection, a conversation), and a
+    repeated request gives the same one.
+
+    Attributes:
+        state: ``forgotten`` when something changed and nothing is left; ``partly`` when
+            something changed otherwise; ``nothing``; ``asks`` while its question waits.
+        search: The counts and stopping point of a topic search that ended early.
+        reason: Why nothing, or not everything, happened.
+        gone: Memories no reader finds any more.
+        reworded: Memories that now read otherwise.
+        sentences: Sentences whose words are hidden, without the request's own.
+        left: What can still be read of what was asked, or that nobody could check.
+        kept: What looked close and stays: the votes, or the person, said it was not meant.
+        unread: Places nobody checked beyond those ``left`` names.
+        message: The account in English, with the texts the user's listing shows now. The
+            product server words it for each reply; no record holds one.
+    """
+
+    model_config = ConfigDict(frozen=True)
+    state: AccountState
+    search: TopicSearchV1 | None = Field(default=None, exclude_if=lambda value: value is None)
+    reason: Annotated[Stop | None, Field(exclude_if=lambda value: value is None)] = None
+    gone: Annotated[list[_MemoryId], Field(exclude_if=lambda value: not value)] = []
+    reworded: Annotated[list[_MemoryId], Field(exclude_if=lambda value: not value)] = []
+    sentences: Annotated[NonNegativeInt, Field(exclude_if=lambda value: not value)] = 0
+    left: Annotated[list[ForgetRemainV1], Field(exclude_if=lambda value: not value)] = []
+    kept: Annotated[list[ForgetRemainV1], Field(exclude_if=lambda value: not value)] = []
+    unread: Annotated[NonNegativeInt, Field(exclude_if=lambda value: not value)] = 0
+    message: Annotated[str | None, Field(exclude_if=lambda value: value is None)] = None
 
 
 def _array(value: object) -> object:

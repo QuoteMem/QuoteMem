@@ -2,8 +2,8 @@
 
 The kernel answers one question for a forget plan: does any byte the plan took remain readable?
 It records the plan's needles (the exact bytes it takes) at the prepare, sealed, and at the
-confirm scans every registered surface in a fixed set of decoded views. A rule may only add
-needles or force a remain; no rule can clear a hit. The types here are the frozen interface;
+confirm scans every registered surface in a fixed set of decoded views. A rule may nominate
+a memory or force a remain. No rule can clear a hit. The types here are the frozen interface;
 `install` connects the kernel to the forget sequence's hooks.
 
 Every closed set is an enum; a record field of an enum type also accepts its value as a string.
@@ -11,7 +11,6 @@ Every closed set is an enum; a record field of an enum type also accepts its val
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import StrEnum, auto
 from typing import TYPE_CHECKING, Annotated, Final, Literal
@@ -78,7 +77,10 @@ class Surface(StrEnum):
 class RemainKind(StrEnum):
     """Why a forget is not complete: a copy in raw bytes, a copy in another written form, a
     restatement, a surface that could not be checked, a copy said after the forget,
-    plugin-local state, a taken part bundled with other facts, or a protected fact."""
+    plugin-local state, a taken part bundled with other facts, or a protected fact.
+
+    ``own_day`` alone does not say so: a memory the request did not offer, or the words it
+    quotes, gives the day of what went as the day of its own fact. The answer names it."""
 
     EXACT = auto()
     FORM = auto()
@@ -88,16 +90,19 @@ class RemainKind(StrEnum):
     LOCAL = auto()
     BUNDLED = auto()
     PROTECTED = auto()
+    OWN_DAY = auto()
 
 
 class PublicRemainKind(StrEnum):
-    """The kinds a forget answer shows."""
+    """The kinds a forget answer shows. ``own_day`` is for its account alone, which names the
+    memory as one that stays (``forget.account``)."""
 
     UNCHECKED = auto()
     RESTATED = auto()
     READABLE = auto()
     PROTECTED = auto()
     BUNDLED = auto()
+    OWN_DAY = auto()
 
 
 _PUBLIC_KIND: Final[dict[RemainKind, PublicRemainKind]] = {
@@ -109,6 +114,7 @@ _PUBLIC_KIND: Final[dict[RemainKind, PublicRemainKind]] = {
     RemainKind.UNCHECKED: PublicRemainKind.UNCHECKED,
     RemainKind.BUNDLED: PublicRemainKind.BUNDLED,
     RemainKind.PROTECTED: PublicRemainKind.PROTECTED,
+    RemainKind.OWN_DAY: PublicRemainKind.OWN_DAY,
 }
 
 
@@ -183,6 +189,8 @@ class NeedleSetV1(_Frozen):
     needles: list[SealedNeedleV1] = []
     kept: list[_Id] = []
     """The memories the prepare's judge kept (ids only)."""
+    offered: list[_Id] = []
+    """The memories the request offered a change of (ids only)."""
     referents: list[_Id] = []
     """The forget's referent entities (ids only)."""
 
@@ -212,6 +220,8 @@ class Hit(_Frozen):
     start: _Seq
     end: _Seq
     whole_run: bool = True
+    spans: tuple[tuple[int, int], ...] = ()
+    """Its bytes in the message part ``row_ref`` names; nothing for another text."""
 
 
 class Remain(_Frozen):
@@ -221,42 +231,23 @@ class Remain(_Frozen):
     row_ref: _Ref
     kind: _Remain
     count: Annotated[int, Field(ge=1)] = 1
+    spans: tuple[tuple[int, int], ...] = ()
+    """The bytes of the message that show it. Empty: somewhere in it."""
 
 
 class Verdict(_Frozen):
-    """The kernel's answer for one plan. ``clear`` holds only with no remain and nothing
-    unchecked."""
+    """The kernel's answer for one plan. ``clear`` holds only with no remain but an
+    ``own_day`` and nothing unchecked."""
 
     clear: bool
     remains: list[Remain] = []
     unchecked: list[_Surface] = []
 
 
-class Trigger(_Frozen):
-    """A rule's only say on the request: ask the kernel's owner to look at it."""
-
-    source: _Id
-
-
 class Nomination(_Frozen):
     """A rule's only say on the take: propose a memory, never decide it."""
 
     memory_id: _Id
-    source: _Id
-
-
-class NeedleSpec(_Frozen):
-    """A needle a rule adds; the kernel decides its class from its bytes."""
-
-    text: Annotated[str, Field(min_length=1, repr=False)]
-    kind: _Kind
-    source_ref: _Ref
-
-
-class WidenNeedles(_Frozen):
-    """A rule's only say on what must not remain: more needles."""
-
-    needles: list[NeedleSpec]
     source: _Id
 
 
@@ -267,37 +258,9 @@ class ForceRemains(_Frozen):
     source: _Id
 
 
-class WidenTake(_Frozen):
-    """Kernel-internal: withhold the exact bytes of one strict hit. No rule returns it."""
-
-    hit: Hit
-
-
-RuleRole = Trigger | Nomination | WidenNeedles | ForceRemains
-"""Everything a rule may return."""
-
-
-def check(ctx: ConfirmContext) -> Verdict:
-    """The kernel's verdict on one confirm.
-
-    Raises:
-        RuntimeError: when the kernel is not installed on a store.
-    """
-    runner = _RUNNER.get(_CHECK)
-    if runner is None:
-        raise RuntimeError("The forget kernel is not installed")
-    return runner(ctx)
-
-
-_CHECK: Final = 0
-_RUNNER: dict[int, Callable[[ConfirmContext], Verdict]] = {}
-
-
 def install(hooks: ForgetHooks) -> None:
     """Register the kernel on the forget sequence's ``hooks``: needles at every prepare, the
     hits before the apply and the masker at the arm, and the verdict at every answering site."""
     from quotemem.forget_kernel.engine import Kernel
 
-    kernel = Kernel()
-    _RUNNER[_CHECK] = kernel.check_context
-    kernel.install(hooks)
+    Kernel().install(hooks)

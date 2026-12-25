@@ -61,11 +61,15 @@ def pending(cloud: CloudService) -> list[dict[str, str]]:
 def _memories(cloud: CloudService, user: str) -> bytes:
     from quotemem.agent.admin import AgentStore
     from quotemem.agent.memories import as_served, with_sources
+    from quotemem.agent.privacy import Privacy
     from quotemem.api.memory_list import MemoryListRequestV1, MemoryListV1
+    from quotemem.core.settings import OFF
 
     store = cloud.store
     if not isinstance(store, AgentStore):
         raise CloudError("service_unhealthy")
+    # The copy's page hides privacy data, also of a service that keeps it.
+    rules = Privacy.of_folder(cloud.data_dir, position=OFF)
     rows: list[dict[str, Any]] = []
     cursor = None
     while True:
@@ -73,9 +77,8 @@ def _memories(cloud: CloudService, user: str) -> bytes:
         page = MemoryListV1.model_validate_json(store.list_memories(request))
         if page.pending_forget:
             raise CloudError("cloud_copy_missing")
-        # Apply the listing's own disclosure rules, even for a service started with keep.
-        page = as_served(with_sources(page, cloud.data_dir, user), cloud.data_dir, user,
-                         {"QUOTEMEM_PRIVACY_DATA": "off"})
+        page = as_served(with_sources(page, cloud.data_dir, user, store.forget_mark(user)),
+                         rules, user)
         for memory in page.memories:
             rows.append({"statement": memory.statement, "status": memory.status,
                          "created": memory.created_at_ms, "updated": memory.updated_at_ms,

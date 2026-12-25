@@ -1,4 +1,101 @@
-"""The closed set of Parallel City assets and its format-2 file manifest."""
+"""The closed set of Parallel City assets and its format-2 file manifest.
+
+What the console reads of a pack (``universe/real-twin.js``). It holds only formats the console's
+content security policy already allows: glTF binaries (quantized meshes allowed, images inside as
+WebP), WebP images, JSON and the attribution's Markdown. ``pack.json`` is written by the build,
+never by hand (version 1 or 2):
+
+{
+  "name": "lyon-bellecour", "version": "1-..." | "2-...",  the site; a version 1 or 2 pack
+  "frame": { "lon0": 4.832, "lat0": 45.7578,               the frame's origin (WGS84 degrees)
+             "north_deg": 0,                               the true bearing of the frame's north
+                                                           axis (0, the default: east-north-up)
+             "web_anchor": { "e": 55, "n": 0 } },          where the web stands (frame metres;
+                                                           default: the site's own lon/lat)
+  "rings": { "hero": [e0, e1, n0, n1] },                   the rebuilt core: trees grow inside it
+  "keyframes": [ {                                         baked light, one set per sun direction
+      "id": "sun295-el12", "sun_azimuth_deg": 295, "sun_elevation_deg": 12,
+      "lightmap": "light/lm.rgbm.webp", "rgbm_range": 0.5, RGBM: rgb * a * range, linear
+      "shadow_mask": "light/shadow.webp",                  1 sunlit, 0 in shadow, red channel
+                                                           (version 2: red every occluder, green
+                                                           the trees)
+      "tree_shadow_mask": "light/trees.webp",              optional: the trees' own, multiplied in
+      "sky_horizontal_over_sun_normal": 0.079,             the sky ratio at this sun
+      "covers": ["mesh/ground.glb"],                       the chunks these maps belong to
+                                                           (default, and for prose with no file
+                                                           name: the ground and ortho chunks)
+      "maps": { "mesh/facade-00.glb": { "lightmap": "...", "shadow_mask": "...",
+                "tree_shadow_mask": "...", "rgbm_range": 0.5 } } } ],   other chunks' own maps
+  "exposure": {                                            version 2, all optional:
+      "sky_horizontal_over_sun_normal": 0.079,             the sky ratio when no keyframe gives one
+      "grey_card": 0.18, "key": 0.18,                      the card and its display level (numbers;
+                                                           measured cards are read as notes only)
+      "ev_bias": [[-6, -2.6], [0, -1.7], ...],             ev by sun height (degrees, stops)
+      "sky_haze": [[12, 1], [35, 1.6]],                    the open sky over the bake's, by height
+      "lightmap_sun_bounce": 0.15,                         the sun bounce in a lightmap, per sin h
+      "ground": { "albedo_scale_k": 0.813 },               photograph value to albedo (sunlit, flat)
+      "photomesh": { "capture_sun": { "azimuth_deg": 155, "elevation_deg": 56.5 },
+                     "E_horizontal_at_capture": 0.913 },   the capture's sun, and sun plus sky flat
+      "photo": { "albedo_scale", "capture_sun_azimuth_deg", "capture_sun_elevation_deg",
+                 "capture_sky_ratio", "bounce_albedo": 0.29, "sun_share": 0.6,
+                 "max_lift": 6 } },                        the same, overriding, plus the
+                                                           relighting's own settings
+  "detail": { "gravel_texture": "tex/gravel.webp", "gravel_texture_tile_m": 2,
+              "gravel_layers_m": [3, 2, 0.8],              the ortho ground's near detail: three
+                                                           square tiles one under the other (loose
+                                                           sand, hard ground, grit), their sizes
+              "gravel_weight": "tex/gravel-weight.webp",   the weight map (red: sand, green: hard
+                                                           ground, blue: the open square, held to
+                                                           their colours)
+              "weight_box": [e0, e1, n0, n1] },            what it spans, north up (default:
+                                                           rings.hero)
+  "chunks": [ { "file": "mesh/ground.glb", "kind": <kind>, "bytes": 123 } ],
+  "files": [ { "path": "mesh/ground.glb", "sha256": "<hex>" } ],   a wrong file is skipped
+  "trees": { "file": "trees.json",                         { "trees": [ { "e", "n", "ground_y",
+                                                           "height", "genus" } ] }
+             "box": [e0, e1, n0, n1] },                    where they grow (default: rings.hero)
+  "attribution": "ATTRIBUTION.md"                          its first section: the French paragraph,
+                                                           then the English
+}
+
+Chunks are glTF in the frame's metres: x east, y up, z south (minus north). A chunk's images are
+decoded from its binary without a blob: request. Kinds:
+
+- "ground" (its albedo with the gravel already in it; one chunk or several tiles) and "ortho" (the
+  bare orthophotograph with the gravel detail laid over it by the detail weight): lit, receive
+  shadows, take their keyframes' lightmaps and masks on the second UV set (TEXCOORD_1);
+- "facade" (version 2: textured rebuilt buildings): lit, cast and receive shadows; lightmapped when
+  it has TEXCOORD_1 and a keyframe names maps for it, else lit by the sky and the probe grid. A
+  wall with _AO (its openings cut out), the parts named by their materials ("facade-panes",
+  "facade-iron": _AT, _LOOK, _KIND) and the statue's "statue-stone" and "statue-bronze" are drawn
+  by real-twin-parts.js;
+- "statue": lit, its own texture or the place's stone; "column": lit stone;
+- "ring": rebuilt houses (material "ring-house") and ground farther out, with their own colour and
+  _AO (the share of the sky a point sees): lit plainly, the sun past the still shadow maps;
+- "hero", "backdrop", "skyline" and "far": photographed, unlit (real-twin.js takes their light off
+  and lights them again); the hero casts shadows; the rest cast nothing and stay out of the probe
+  bake;
+- "rise" (whole coarse tiles for the egg's climb) is not drawn yet.
+
+``things.json`` names the file of the shapes that stand about the square and how often each stands
+where (``universe/real-twin-things.js``):
+
+{
+  "file": "mesh/things.glb", "uvs": 32,          the shapes; their texture coordinates are 0 to 1
+                                                 over this many tiles
+  "static": ["balustrade"],                      shapes already in their place
+  "kinds": { "lamp": { "parts": ["lamp"], "far": ["lamp-far"] } },
+  "far": [55, 0, 80],                            past this many metres from (east, north) the
+                                                 simpler shapes stand
+  "places": { "lamp": [[east, north, up, turn, scale, tint]] },   turn in degrees (from east
+                                                 towards north)
+  "shades": "shades",                            the soft shade on the ground round each (one
+                                                 shape, its alpha the shade)
+  "pools": "pools",                              after dark: the light on the ground
+  "glows": { "lamp": ["lamp-glow", "lamp-glow-far"] },   and the lamps' glass
+  "birds": { "parts": [body, head, feet], "at": [[east, north, up, turn, tone]] }
+}
+"""
 
 from __future__ import annotations
 
@@ -69,8 +166,12 @@ LYON = Pack(
 PACKS = {LYON.name: LYON}
 
 
-class Refusal(ValueError):
+class PlaceRefusal(ValueError):
     """A public failure code, never a local path or a download URL."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = str(code)
 
 
 ALPHANUMERIC = string.ascii_letters + string.digits
@@ -101,7 +202,7 @@ def _device(leaf: str) -> bool:
 
 def _manifest(pack: Pack, data: bytes) -> dict[str, tuple[int, str]]:
     if len(data) > MAX_MANIFEST or hashlib.sha256(data).hexdigest() != pack.manifest:
-        raise Refusal("checksum")
+        raise PlaceRefusal("checksum")
     doc: dict[str, Any] = json.loads(data)
     if (
         doc["name"] != pack.name
@@ -109,7 +210,7 @@ def _manifest(pack: Pack, data: bytes) -> dict[str, tuple[int, str]]:
         or doc["pack_format"] != 2
         or len(doc["files"]) >= MAX_FILES
     ):
-        raise Refusal("refused")
+        raise PlaceRefusal("refused")
     files = {"pack.json": (len(data), pack.manifest)}
     for entry in doc["files"]:
         path, size = entry["path"], entry["bytes"]
@@ -119,10 +220,10 @@ def _manifest(pack: Pack, data: bytes) -> dict[str, tuple[int, str]]:
             or type(size) is not int
             or not 0 < size <= MAX_BYTES
         ):
-            raise Refusal("refused")
+            raise PlaceRefusal("refused")
         files[path] = size, entry["sha256"]
     if not ROOT_FILES <= files.keys() or sum(size for size, _ in files.values()) != pack.installed:
-        raise Refusal("refused")
+        raise PlaceRefusal("refused")
     return files
 
 
@@ -139,7 +240,7 @@ def _chunks(
         or header[10]
         or source.read(header[9]) != info.filename.encode("ascii")
     ):
-        raise Refusal("refused")
+        raise PlaceRefusal("refused")
     left = info.compress_size
     remaining = min(limit, info.file_size)
     crc = 0
@@ -149,10 +250,10 @@ def _chunks(
         props = source.read(9)
         left -= 9
         if len(props) != 9 or props[2:4] != b"\x05\x00" or left <= 0:
-            raise Refusal("refused")
+            raise PlaceRefusal("refused")
         dictionary = int.from_bytes(props[5:], "little")
         if dictionary > 16 * 1024 * 1024:
-            raise Refusal("refused")
+            raise PlaceRefusal("refused")
         decoder = lzma.LZMADecompressor(
             format=lzma.FORMAT_RAW,
             filters=[
@@ -173,17 +274,17 @@ def _chunks(
         if not pending and (not isinstance(decoder, lzma.LZMADecompressor) or decoder.needs_input):
             pending = source.read(min(BLOCK, left))
             if not pending:
-                raise Refusal("refused")
+                raise PlaceRefusal("refused")
             left -= len(pending)
         piece = decoder.decompress(pending, min(BLOCK, remaining + 1))
         pending = b"" if isinstance(decoder, lzma.LZMADecompressor) else decoder.unconsumed_tail
         if len(piece) > remaining:
-            raise Refusal("refused")
+            raise PlaceRefusal("refused")
         remaining -= len(piece)
         crc = zlib.crc32(piece, crc)
         yield piece
     if remaining or left or decoder.unused_data or crc != info.CRC:
-        raise Refusal("checksum")
+        raise PlaceRefusal("checksum")
 
 
 def unpack(pack: Pack, source: BinaryIO, stage: Path, check: Callable[[], None]) -> None:
@@ -196,24 +297,24 @@ def unpack(pack: Pack, source: BinaryIO, stage: Path, check: Callable[[], None])
         check: Cancellation checkpoint.
 
     Raises:
-        Refusal: Digest, size, type, path or manifest mismatch.
+        PlaceRefusal: Digest, size, type, path or manifest mismatch.
     """
     if not 42 <= pack.size <= MAX_BYTES or source.seek(0, os.SEEK_END) != pack.size:
-        raise Refusal("checksum")
+        raise PlaceRefusal("checksum")
     source.seek(0)
     digest = hashlib.sha256()
     while piece := source.read(BLOCK):
         check()
         digest.update(piece)
     if digest.hexdigest() != pack.sha256:
-        raise Refusal("checksum")
+        raise PlaceRefusal("checksum")
     # Release ZIPs are built without comments, ZIP64 or extra fields.
     # Bound the central directory before ZipFile allocates its member list.
     source.seek(-42, os.SEEK_END)
     # ZipFile gives a ZIP64 locator precedence over the ordinary end record.
     # Reject it before a second set of offsets can override these bounds.
     if source.read(20).startswith(b"PK\x06\x07"):
-        raise Refusal("refused")
+        raise PlaceRefusal("refused")
     sig, disk, start, local, count, size, offset, comment = struct.unpack(
         "<4s4H2IH", source.read(22)
     )
@@ -227,7 +328,7 @@ def unpack(pack: Pack, source: BinaryIO, stage: Path, check: Callable[[], None])
         or size > MAX_FILES * 256
         or offset + size + 22 != pack.size
     ):
-        raise Refusal("refused")
+        raise PlaceRefusal("refused")
     with zipfile.ZipFile(source) as archive:
         members: dict[str, zipfile.ZipInfo] = {}
         total = 0
@@ -246,7 +347,7 @@ def unpack(pack: Pack, source: BinaryIO, stage: Path, check: Callable[[], None])
                 or info.external_attr & 0x418
                 or total > MAX_BYTES
             ):
-                raise Refusal("refused")
+                raise PlaceRefusal("refused")
             members[name.lower()] = info
         if (
             len(members) != count
@@ -254,17 +355,17 @@ def unpack(pack: Pack, source: BinaryIO, stage: Path, check: Callable[[], None])
             or total != pack.installed
             or members["pack.json"].file_size > MAX_MANIFEST
         ):
-            raise Refusal("refused")
+            raise PlaceRefusal("refused")
         raw = b"".join(_chunks(source, members["pack.json"], MAX_MANIFEST, check))
         files = _manifest(pack, raw)
         if {prefix + path for path in files} != set(archive.namelist()):
-            raise Refusal("refused")
+            raise PlaceRefusal("refused")
         times: dict[str, list[int]] = {}
         for path, (length, expected) in files.items():
             check()
             info = members[path.lower()]
             if info.file_size != length:
-                raise Refusal("checksum")
+                raise PlaceRefusal("checksum")
             dest = stage / path
             if dest.parent != stage:
                 fs.ensure_private_directory(dest.parent)
@@ -276,7 +377,7 @@ def unpack(pack: Pack, source: BinaryIO, stage: Path, check: Callable[[], None])
                     digest.update(piece)
                     output.write(piece)
                 if output.tell() != length or digest.hexdigest() != expected:
-                    raise Refusal("checksum")
+                    raise PlaceRefusal("checksum")
             times[path] = _times(dest.lstat())
         # Private metadata moves with this generation. Never included in the
         # public file inventory and never trusted for a read or reinstall.
@@ -322,7 +423,7 @@ def _read(root: Path, pack: Pack, path: str, limit: int, digest: str | None = No
                 stamp = fs.stat_at(generation, ".verified")
                 fs.unlink_at(generation, ".verified", (stamp.st_dev, stamp.st_ino))
                 fs.sync_descriptor(generation)
-            raise Refusal("checksum")
+            raise PlaceRefusal("checksum")
         return data
 
 
@@ -351,7 +452,7 @@ def _installed(
         fs.validate_private_path(item)
         actual = item.lstat()
         if actual.st_size != size:
-            raise Refusal("checksum")
+            raise PlaceRefusal("checksum")
         if path != "pack.json" and (verify or times.get(path) != _times(actual)):
             _read(root, pack, path, size, digest)
         total += actual.st_size
@@ -363,16 +464,16 @@ def installed_size(root: Path, pack: Pack, *, verify: bool = False) -> int:
     try:
         return _installed(root, pack, verify=verify)[2]
     except FileNotFoundError as error:
-        raise Refusal("checksum") from error
+        raise PlaceRefusal("checksum") from error
 
 
 def asset(root: Path, pack: Pack, path: str) -> tuple[bytes, str]:
     """Return a named asset and its content digest from a published generation."""
     if not _allowed(path):
-        raise Refusal("refused")
+        raise PlaceRefusal("refused")
     data, files, _ = _installed(root, pack)
     if path not in files:
-        raise Refusal("refused")
+        raise PlaceRefusal("refused")
     length, digest = files[path]
     if path != "pack.json":
         data = _read(root, pack, path, length, digest)

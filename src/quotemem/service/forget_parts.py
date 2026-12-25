@@ -24,6 +24,8 @@ from quotemem.core.errors import QuoteMemError
 from quotemem.core.forget_cut import (
     _CARRIED,  # pyright: ignore[reportPrivateUsage]
     denied,
+    enumerations,
+    introducer,
     omitted_interval,
     optional_details,
     parallel_parts,
@@ -33,9 +35,11 @@ from quotemem.core.forget_cut import (
     shared_clause_choice,
     shared_objects,
     statement_without,
+    strands_member,
     witnessed_remainder,
 )
 from quotemem.core.forget_left import has_separate_clause, restates_fact, user_verb, without_ask
+from quotemem.core.forget_match import command_body, subject_description
 from quotemem.core.forget_parts import (
     BEARER,
     COMPANION,
@@ -72,17 +76,28 @@ from quotemem.core.forget_reword import (
     numbered_change,
     reworded_statement,
     shows,
+    tie_descriptions,
 )
 from quotemem.core.forget_wish import complete_assignment
+from quotemem.core.forgotten_names import written_form
 from quotemem.core.privacy import clause_pieces, clause_words
 from quotemem.core.query import ScopeV1
-from quotemem.core.recall_agent import ParsedRange, content_terms
+from quotemem.core.recall_agent import ParsedRange, content_terms, word_stem
 from quotemem.core.run_inputs import MESSAGE_ROLE_USER
 from quotemem.core.semantic import SourceTimeExpressionV1
 from quotemem.core.statement import own_token, token_contained, token_seq, token_spans
 from quotemem.decide.typed_call import Bind, Send, SendReply, SendRequest
 from quotemem.forget.request_record import DROP_ASIDE, UnitV1
-from quotemem.forget.units import CandidateRow, Offer, name_group, standing, support_left
+from quotemem.forget.units import (
+    CandidateRow,
+    Offer,
+    identifying,
+    name_group,
+    name_offers,
+    place_by_kind,
+    standing,
+    support_left,
+)
 from quotemem.forget.wish import choose_wish, narrower_parts, readings_for_wish
 from quotemem.service.forget_hooks import ReadRequest
 from quotemem.store.entity_ops import TxnRows
@@ -413,8 +428,8 @@ def cut_offers(
     memory (of 39 recorded rows 35 had their parts in a later reading).
 
     Args:
-        statements: The request's words, read only for the one name they leave out of a
-            sentence they repeat (``forget_cut.quoted_companion``).
+        statements: The request's words, for a name omitted from a repeated sentence,
+            or a place named alone.
         rows: The memories the planner named, in any number: they are read in pages.
         send: The one-attempt judge sender.
         bind: The caller's content binder. Not used.
@@ -688,6 +703,8 @@ def _smaller(
     if read and (row.names or any(p.kind == NUMBER for p in read.parts)):
         read = _joined_details(read, row, statements)
     found = [] if read is None else _cuts(read, source.quotes)
+    if read:
+        found += _named_runs(row, read, source.quotes, statements)
     if read and (paired := _paired_details(source, read)) is not None:
         precise = [offer for offer in _cuts(paired, source.quotes) if len(offer.details) == 1]
         if len(precise) == 2 and not all(
@@ -703,7 +720,30 @@ def _smaller(
         found = [item for offer in found for item in undivided(offer, row, statements)]
     if not found and read is not None and (value := _sole_value(row, read)):
         return [Offer(row.memory_id, "whole", sources=(value,), assignment=read)]
-    return found
+    return [_said_by_kind(row, offer, statements) or offer for offer in found]
+
+
+def _said_by_kind(row: CandidateRow, offer: Offer, statements: Sequence[str]) -> Offer | None:
+    """The change that keeps the kind of a place where a cut of it leaves nothing: "The user works
+    at a hospital.". Only for the whole name the reading gives and no person bears, and only that
+    name leaves the quotes: "in the choir at Cedar School" tells of a choir too."""
+    if not offer.empty or offer.assignment is None:
+        return None
+    detail = [part for part in offer.assignment.parts if (part.start, part.end) in offer.details]
+    if len(detail) != 1 or detail[0].kind not in (PLACE, NAME):
+        return None
+
+    def name_of(words: str) -> list[str]:
+        words = command_body(words) or words
+        return [word for word in token_seq(words) if word != "the"]
+
+    named = name_of(detail[0].value)
+    if any(name_of(name) == named for person in row.people for name in person):
+        return None
+    kept = place_by_kind(row.statement, [words for words in statements if name_of(words) == named])
+    told = standing([(span, text) for span, text in zip(
+        row.quotes, row.quote_texts, strict=False) if text], (detail[0].quoted_value,))
+    return Offer(row.memory_id, "cut", kept, sources=told) if kept and told else None
 
 
 def sole_value(row: CandidateRow, offer: Offer) -> bool:
@@ -775,8 +815,10 @@ def takes_only_a_name(offer: Offer, row: CandidateRow, said: Sequence[str]) -> b
     "The user's friend restores violins" still tells it. "With Isolde" is a detail, not a name.
     A request that does not say the name may ask for just that, so there the cut is offered.
     Of a memory about several people the rest is somebody else's: there the name is all that goes.
+    So is what the user does at "a hospital": a tie tells who was meant, a kind tells of nobody.
     """
-    if offer.after is None or len({row.entity_id, *row.about} - {USER, ""}) > 1:
+    if offer.after is None or len({row.entity_id, *row.about} - {USER, ""}) > 1 or (
+            row.entity_id == USER and offer.after == place_by_kind(row.statement, said)):
         return False
     names = {token for name in (*row.names, *row.labels, *(
         name for person in row.people for name in person)) for token in token_seq(name)}
@@ -850,6 +892,35 @@ def quoted_alone(
     return found
 
 
+def only_names(text: str, phrases: Iterable[str], rows: Iterable[CandidateRow]) -> bool:
+    """Whether words that no memory says tell no more of a thing than a request does: "GitHub
+    token" for "my GitHub token" beside "Someone signs in with T.". What was asked for is then
+    not in them. "Morland Hall" for "where I play chess" may be the answer itself."""
+    said = {word_stem(term) for row in rows for term in content_terms(row.statement)}
+    alone = identifying(text) - said
+    return bool(alone) and any(alone <= identifying(phrase) for phrase in phrases)
+
+
+def told_with(
+    span: QuoteSpanV1, text: str, whole: tuple[QuoteSpanV1, str], rows: Iterable[CandidateRow],
+) -> tuple[QuoteSpanV1, str] | None:
+    """What a sentence tells of the thing that words of it only name: "My GitHub token is T now"
+    around "GitHub token". It is the clause of these words where that also holds a word the
+    memories say, and else the sentence; None where it says nothing else."""
+    sentence, told = whole
+    raw, alone = told.encode(), content_terms(text)
+    if len(raw) != sentence.byte_end - sentence.byte_start or content_terms(told) <= alone:
+        return None  # Withheld bytes left it in pieces, or it is these words.
+    said = frozenset[str]().union(*(content_terms(row.statement) for row in rows))
+    for low, high in clause_pieces(told):
+        clause = sentence.model_copy(update={
+            "byte_start": sentence.byte_start + low, "byte_end": sentence.byte_start + high})
+        words = raw[low:high].decode()
+        if meets(span, (clause,)) and said & content_terms(words) - alone:
+            return clause, words
+    return whole
+
+
 def beside_corrections(
     said: Sequence[tuple[QuoteSpanV1, str]], units: Sequence[UnitV1],
     rows: Mapping[str, CandidateRow],
@@ -888,6 +959,14 @@ def clauses_apart(
     return found
 
 
+def by_message_part(spans: Iterable[QuoteSpanV1]) -> dict[str, list[QuoteSpanV1]]:
+    """Spans by the message part they are cut from, for a reader of many (`meets`)."""
+    found: dict[str, list[QuoteSpanV1]] = {}
+    for span in spans:
+        found.setdefault(span.evidence_id, []).append(span)
+    return found
+
+
 def meets(span: QuoteSpanV1, sources: Sequence[QuoteSpanV1]) -> bool:
     """Whether a span shares bytes with any of the others."""
     return any(span.evidence_id == source.evidence_id and span.byte_start < source.byte_end
@@ -919,7 +998,7 @@ def _without(statement: str, text: str) -> tuple[str, tuple[int, int] | None] | 
         left = reworded_statement(statement, names={}, values=[text], apposed=apposed)
         if left is not None:
             place = _run(statement, left[0], token_seq(text))
-            if place is not None and denied(
+            if strands_member(statement, left[0]) or place is not None and denied(
                     statement, statement.encode()[:place[0]].decode()):
                 return None
             return left[0], place
@@ -962,20 +1041,100 @@ def _run(statement: str, after: str, words: Sequence[str]) -> tuple[int, int] | 
 def _cuts(row: Parts, quotes: Sequence[tuple[QuoteSpanV1, str]]) -> list[Offer]:
     """The offers of one memory: a detail alone, then several together."""
     row, details = optional_details(row)
-    places = range(len(details))
     sizes = range(1, len(details) + 1) if len(details) <= _JOINED_DETAILS else (1, len(details))
-    offers: list[Offer] = []
-    for chosen in (group for size in sizes for group in combinations(places, size)):
-        after = statement_without(row, {details[at].id for at in chosen})
-        if after is not None:
-            offers.append(Offer(
-                row.memory_id, "cut", after, assignment=row,
-                details=tuple((details[at].start, details[at].end) for at in chosen),
-                sources=tuple(span for at in chosen for span in _told(
-                    details[at], quotes, [part for part in row.parts if part != details[at]])),
-                empty=len(token_seq(after)) == 1 + sum(
-                    len(token_seq(part.text)) for part in row.parts if part.kind == BEARER)))
-    return offers
+    return [offer for size in sizes for chosen in combinations(details, size)
+            if (offer := _cut(row, chosen, quotes)) is not None]
+
+
+def _cut(row: Parts, gone: Sequence[Part],
+         quotes: Sequence[tuple[QuoteSpanV1, str]]) -> Offer | None:
+    """The memory without these details, where it still reads."""
+    after = statement_without(row, {part.id for part in gone})
+    if after is None:
+        return None
+    return Offer(
+        row.memory_id, "cut", after, assignment=row,
+        details=tuple((part.start, part.end) for part in gone),
+        sources=_withheld(row, gone, quotes),
+        empty=len(token_seq(after)) == 1 + sum(
+            len(token_seq(part.text)) for part in row.parts if part.kind == BEARER))
+
+
+def _withheld(row: Parts, gone: Sequence[Part],
+              quotes: Sequence[tuple[QuoteSpanV1, str]]) -> tuple[QuoteSpanV1, ...]:
+    """The quoted bytes that tell these details. Members of a quoted list leave it as they
+    leave the statement's, with the separators that joined them."""
+    ids = {part.id for part in gone}
+    lists = [listed for listed in enumerations(row) if listed.members(ids)]
+    found = [span for listed in lists for span in listed.withheld(ids)]
+    places = {part.id: listed.place for listed in lists for part in listed.parts}
+    for part in gone:
+        others = [other for other in row.parts if other != part]
+        place = places.get(part.id)
+        if place is None:
+            found += _told(part, quotes, others)
+            continue
+        found += [span for span in _shown(part, quotes, others)
+                  if span.evidence_id != place.evidence_id or span.byte_end <= place.byte_start
+                  or place.byte_end <= span.byte_start]
+    return tuple(found)
+
+
+def _named_runs(
+    row: CandidateRow, read: Parts, quotes: Sequence[tuple[QuoteSpanV1, str]],
+    statements: Sequence[str],
+) -> Iterator[Offer]:
+    """The neighbours in a long list that the request names in one piece, as one change.
+
+    A cut never divides such a piece (`undivided`), and of more than `_JOINED_DETAILS` details
+    `_cuts` offers each alone.
+    """
+    read, details = optional_details(read)
+    if len(details) <= _JOINED_DETAILS:
+        return
+    ids = {part.id for part in details}
+    for listed in enumerations(read):
+        members = [part for part in listed.parts if part.id in ids]
+        for low, high in combinations(range(len(members) + 1), 2):
+            offer = _cut(read, members[low:high], quotes) if high - low > 1 else None
+            if offer and any(len(piece.details) == 1 for piece in undivided(
+                    offer, row, statements)):
+                yield offer
+
+
+def combined(offers: Sequence[Offer], row: CandidateRow) -> Offer | None:
+    """Several cuts of one reading as one change. The readers asked for each of them."""
+    read = offers[0].assignment if offers else None
+    if read is None or any(offer.assignment != read for offer in offers):
+        return None
+    places = sorted({place for offer in offers for place in offer.details})
+    gone = [part for part in read.parts if any(
+        low <= part.start and part.end <= high for low, high in places)]
+    quotes = [(span, text) for span, text in zip(
+        row.quotes, row.quote_texts, strict=False) if text]
+    offer = _cut(read, gone, quotes)
+    return offer and replace(offer, details=tuple(places))
+
+
+def lending_lists(offers: Sequence[Offer]) -> frozenset[str]:
+    """The memories with a list of which one member cannot leave by itself, because the others
+    need the noun in it: "green socks" of "red and green socks"."""
+    return frozenset(
+        offer.memory_id for offer in offers if offer.assignment and any(
+            listed.lends_noun({part.id}) for listed in enumerations(offer.assignment)
+            for part in listed.parts))
+
+
+def list_places(offers: Sequence[Offer]) -> dict[str, frozenset[tuple[int, int]]]:
+    """By memory, the byte ranges of its statement that are a list. A detail in one of them is
+    an item of that list."""
+    found: dict[str, frozenset[tuple[int, int]]] = {}
+    for offer in offers:
+        if offer.assignment:
+            found[offer.memory_id] = found.get(offer.memory_id, frozenset()) | {
+                (listed.parts[0].start, listed.parts[-1].end)
+                for listed in enumerations(offer.assignment)}
+    return found
 
 
 def separate_ends(
@@ -984,15 +1143,19 @@ def separate_ends(
     """A value, quantity or date can combine two details in one assigned span.
 
     The words naming a single person or place identify one referent.
-    Keep those together, as well as the connector before the value.
+    Keep those together, as well as the connector before the value. A member of a list leaves
+    it as one thing: "green" of "green tea and coffee" would stand there as another.
     """
     read = offer.assignment
     if not read or len(offer.details) != 1:
         return
+    listed = {part.id for one in enumerations(read) for part in one.parts}
     for part in read.parts:
-        if (part.start, part.end) != offer.details[0] or part.kind not in (VALUE, TIME, NUMBER):
+        if ((part.start, part.end) != offer.details[0] or part.id in listed
+                or part.kind not in (VALUE, TIME, NUMBER)):
             continue
         value = part.value or part.text
+        value = value[introducer(part.kind, value):]
         if not part.text.endswith(value) or any(token_contained(value, s) for s in statements):
             continue
         tokens = token_spans(value, original=True)
@@ -1033,6 +1196,22 @@ def name_alone(rows: Sequence[CandidateRow], offers: Sequence[Offer]) -> list[Of
     return [*(offer for offer in offers if offer.memory_id not in alone or offer.change != "cut"
               or offer.after is None or shows(offer.after, alone[offer.memory_id][0])),
             *(offer for _, offer in alone.values())]
+
+
+def nameless(rows: Sequence[CandidateRow], entity_id: str) -> tuple[Offer, ...]:
+    """What ``rows``, all told of one bearer, say without the name (`name_offers`), by the
+    spellings and the tie to the user they give; nothing where one that shows the name cannot be
+    said without it, as the name would stay readable there."""
+    told = [row for row in rows if row.readable]
+    names = sorted({name for row in told for name in (*row.names, *row.labels)})
+    ties = {tie for name, tie in tie_descriptions([row.statement for row in told]).items()
+            if name in names}
+    ties |= {tie for row in told for name in names
+             if (tie := subject_description(row.statement, name))}
+    offers = name_offers(told, entity_id, ties.pop() if len(ties) == 1 else None, names)
+    worded = {offer.memory_id for offer in offers}
+    return offers if all(row.memory_id in worded for row in told if any(
+        shows(row.statement, name) for name in names)) else ()
 
 
 def one_end(row: CandidateRow, offer: Offer, ends: Sequence[str]) -> Offer | None:
@@ -1182,16 +1361,32 @@ def _enclosed(text: str, at: int) -> bool:
 def _told(
     part: Part, quotes: Sequence[tuple[QuoteSpanV1, str]], others: Sequence[Part],
 ) -> tuple[QuoteSpanV1, ...]:
-    """The quoted bytes that tell a detail, wherever it stands. Words the reading gives for it
-    that say one of the ``others`` of the memory too place it only where its own words stand
-    nowhere. When no quote shows it in the words of the reading, they cannot be told apart from
-    the rest: every quote goes whole, and the memory keeps its statement without the detail."""
+    """The quoted bytes that tell a detail, wherever it stands. When no quote shows it in the
+    words of the reading, they cannot be told apart from the rest: every quote goes whole, and
+    the memory keeps its statement without the detail."""
+    return _shown(part, quotes, others) or tuple(span for span, _ in quotes)
+
+
+def _shown(
+    part: Part, quotes: Sequence[tuple[QuoteSpanV1, str]], others: Sequence[Part],
+) -> tuple[QuoteSpanV1, ...]:
+    """Where the quotes show a detail in the words of the reading. Words the reading gives for
+    it that say one of the ``others`` of the memory too place it only where its own words stand
+    nowhere. A name stands where it is written as one (`written_form`): "a rose garden" beside
+    "a dog named Rose" does not say it."""
     forms = dict.fromkeys(form for form in (
         part.quoted, part.quoted_value, part.text, part.value) if token_seq(form))
     own = tuple(form for form in forms if not any(
         token_contained(other.value or other.text, form) for other in others))
-    return standing(quotes, own) or standing(quotes, tuple(forms)) or tuple(
-        span for span, _ in quotes)
+    found = standing(quotes, own) or standing(quotes, tuple(forms))
+    if part.kind != NAME:
+        return found
+    names = [(span.evidence_id, span.byte_start + len(text[:low].encode()),
+              span.byte_start + len(text[:high].encode())) for span, text in quotes
+             for low, high in written_form(part.quoted_value or part.value, text)]
+    return tuple(span for span in found if any(
+        span.evidence_id == evidence and span.byte_start < end and start < span.byte_end
+        for evidence, start, end in names)) or found
 
 
 def read_sources(
@@ -1367,20 +1562,6 @@ def protects_detail(asked: str, original: str) -> bool:
     """Whether the read leaves a separate instruction outside the requested phrase."""
     before, found, after = original.partition(asked)
     return bool(found and (has_separate_clause(before) or has_separate_clause(after)))
-
-
-def separate_limit(reading: ReadRequest) -> bool:
-    """A separate limit on the original message cannot license a whole take.
-
-    Read the authenticated byte ranges, even if a vote classifies the
-    target as an entity. A qualifier inside the target is not a separate
-    instruction. Different message coordinates cannot absorb a limit.
-    """
-    return any(not any(
-        asked.source == limit.source and asked.source_digest == limit.source_digest
-        and asked.byte_start <= limit.byte_start < limit.byte_end <= asked.byte_end
-        for asked in vote.asked)
-        for vote in readings_for_wish(reading) for limit in vote.scope)
 
 
 def _partial_values(

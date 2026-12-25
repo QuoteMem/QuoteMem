@@ -1,103 +1,10 @@
-"""The commit fence of a forget: which rows its confirmation judges, and when it may clear.
-
-The Writer is single, so every transaction has its own ``commit_seq`` and writes are totally
-ordered. A forget plan reads the scope at its read point (the ``commit_seq`` its prepare read
-before it read the scope) and is armed at its arm point (the commit its confirmation's forget
-is admitted at, in the scope's erasure turn). Its delta is:
-
-- every row a transaction after the read point, up to and including the arm point, wrote,
-  but the plan's own forgets' rows;
-- every row written after the arm point by a Run admitted at or before the erase epoch the
-  plan was armed at (an Add admitted before the forget that commits after it), and every row
-  written after the arm point whose Run is unknown.
-
-An Add admitted after the forget's own erase epoch ran its admission checks against the
-forget's tombstones, so its rows are not in the delta. The fence reads sequence numbers and
-Run admission epochs only; it reads no text.
-
-The fence clears a plan only when every delta row was judged and none states the forgotten
-fact. A row that was not judged (no provider, no budget, or judged after the apply) remains, and
-the answer is ``incomplete``. Every judgment that needs the text of the rows runs before the
-apply.
-"""
+"""Check a forget plan's reads for changes before it commits."""
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import Literal, Protocol
-
-type RowKind = Literal["memory", "part"]
-"""A memory (its item or head changed) or an Evidence part (received)."""
-type Verdict = Literal["clear", "states", "unchecked"]
-"""A judgment of one delta row: it does not state the fact, it states it, or it was not
-judged."""
-type VetoKind = Literal["unchecked", "restated"]
-"""Why a fence does not clear: a delta row was not judged, or one states the fact."""
-
-
-@dataclass(frozen=True, slots=True)
-class DeltaRow:
-    """One row of a plan's delta, named by its kind, id and commit (``ref``).
-
-    Attributes:
-        kind: A memory or an Evidence part.
-        object_id: Its id.
-        seq: The commit that wrote it.
-        late: Written after the arm point by a Run admitted before the forget (or by an unknown
-            Run).
-    """
-
-    kind: RowKind
-    object_id: str
-    seq: int
-    late: bool = False
-
-    @property
-    def ref(self) -> str:
-        """The row at its commit: ``kind:object_id@seq``. A later change is another row."""
-        return f"{self.kind}:{self.object_id}@{self.seq}"
-
-
-@dataclass(frozen=True, slots=True)
-class FenceVeto:
-    """The fence's answer: clear, or the delta rows that remain and why.
-
-    Attributes:
-        clear: Every delta row was judged and none states the fact.
-        kind: ``restated`` when a row states the fact, else ``unchecked`` when a row was not
-            judged; None when clear.
-        restated: The rows judged to state the fact.
-        unchecked: The rows not judged.
-    """
-
-    clear: bool
-    kind: VetoKind | None
-    restated: tuple[DeltaRow, ...] = ()
-    unchecked: tuple[DeltaRow, ...] = ()
-
-    @property
-    def remains(self) -> tuple[DeltaRow, ...]:
-        """Every row that keeps the plan from ``verified``."""
-        return (*self.restated, *self.unchecked)
-
-
-def veto(rows: Iterable[DeltaRow], judgments: Mapping[str, Verdict]) -> FenceVeto:
-    """Clear only when every row of ``rows`` has a ``clear`` judgment (by ``DeltaRow.ref``)."""
-    restated: list[DeltaRow] = []
-    unchecked: list[DeltaRow] = []
-    for row in rows:
-        verdict = judgments.get(row.ref, "unchecked")
-        if verdict == "states":
-            restated.append(row)
-        elif verdict != "clear":
-            unchecked.append(row)
-    if restated:
-        return FenceVeto(False, "restated", tuple(restated), tuple(unchecked))
-    if unchecked:
-        return FenceVeto(False, "unchecked", (), tuple(unchecked))
-    return FenceVeto(True, None)
-
+from typing import Protocol
 
 type ChangeKind = str
 """What changed since a plan's read point: a memory it reads, an Evidence it reads, a

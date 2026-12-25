@@ -40,6 +40,7 @@ from quotemem.core.relearn import _names
 from quotemem.core.statement import name_norm, own_token, token_seq
 from quotemem.core.written_names import writes_near, written_name
 from quotemem.forget.parse import command_objects
+from quotemem.forget.request_record import LeftV1, left_span
 from quotemem.ingestion.forget_requests import (
     _WHOLE_ZH,
     _named_alone,
@@ -605,14 +606,16 @@ class StatementPerson(StatementForgetBase):
         return list(found.values())
 
     def _person_left(self, scope: ScopeV1, records: Mapping[str, PersonRecord],
-                     whole: Set[str], named: Set[str]) -> bool:
-        """Whether a forget left readable what the store recorded (``records``, read before it
+                     whole: Set[str], named: Set[str]) -> list[LeftV1]:
+        """Where a forget left readable what the store recorded (``records``, read before it
         ran) of the people it took: a memory about one of ``whole`` and nobody else, or a name
         of one of ``whole`` or ``named`` in a message their memories quoted or in a memory
         about them."""
-        return bool(self._person_rows(scope, records, whole) or self._person_spans(
-            scope, records, whole | named) or self._naming_people(
-                scope, records, whole | named))
+        people = whole | named
+        return [*(LeftV1(memory_id=memory_id) for memory_id in dict.fromkeys((
+            *(row.memory_id for row in self._person_rows(scope, records, whole)),
+            *self._naming_people(scope, records, people)))),
+            *map(left_span, self._person_spans(scope, records, people))]
 
     def _naming_people(self, scope: ScopeV1, records: Mapping[str, PersonRecord],
                        people: Set[str]) -> list[str]:

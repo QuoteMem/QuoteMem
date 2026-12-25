@@ -22,7 +22,7 @@
 #                          dialog shows the summary `quotemem uninstall --summary` prints
 #
 # The output of each run goes to ~/.quotemem/launch.log. Otherwise a dialog appears only when
-# something the user asked for fails.
+# something the user asked for fails; it ends with the reason the command gave.
 set -u
 
 NOT_SET_UP=3
@@ -62,10 +62,19 @@ end run
 APPLESCRIPT
 }
 
+# What a command said of its failure: the last line it wrote into the log, which held $1 bytes
+# before it, that begins with its name. Empty when it said nothing.
+said=
+listen() {
+  said=$(tail -c "+$(($1 + 1))" "$log" | grep '^quotemem' | tail -n 1)
+}
+
 quotemem() {
   note "quotemem $*"
+  before=$(wc -c < "$log")
   "$node" "$cli" "$@" >> "$log" 2>&1
   code=$?
+  listen "$before"
   note "exit $code"
   return $code
 }
@@ -73,7 +82,9 @@ quotemem() {
 failed() {
   dialog "QuoteMem 未能$1。详情见 ~/.quotemem/launch.log。
 
-QuoteMem could not $2. See ~/.quotemem/launch.log."
+QuoteMem could not $2. See ~/.quotemem/launch.log.${said:+
+
+$said}"
   exit 1
 }
 
@@ -134,8 +145,10 @@ case "$command" in
     # The dialog shows the summary the uninstall prints (what was removed, what was kept for
     # another QuoteMem copy, which apps are in the Trash); the details go to the log.
     note "quotemem uninstall --summary"
+    before=$(wc -c < "$log")
     summary=$("$node" "$cli" uninstall --summary 2>> "$log")
     code=$?
+    listen "$before"
     note "exit $code"
     if [ -z "$summary" ]; then
       failed "完全卸载" "uninstall completely"

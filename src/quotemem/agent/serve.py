@@ -23,13 +23,11 @@ A provider that fails after startup is handled by the core: Adds wait durably an
 resume, and ``/agent/status`` shows each role's latest failure.
 
 Data controls are composed here too: the daily spend guard (``quotemem.agent.spend``),
-the privacy-data setting (``QUOTEMEM_PRIVACY_DATA``, ``quotemem.agent.secrets``; the console
-changes it while the service runs, `privacy_changed`), the placeholders that replace email
-addresses and phone numbers in every provider request (``quotemem.agent.pii``) whatever the
-setting, the operator routes and store details (``quotemem.agent.admin``) and the opt-in
-automatic quarantine repair (``QUOTEMEM_AUTO_REPAIR=resume|skip``), which logs one line per
-action. A start with ``QUOTEMEM_KEEP_SECRETS`` or ``QUOTEMEM_SCRUB_PII`` set prints one line
-naming ``QUOTEMEM_PRIVACY_DATA``, which replaced them; they do nothing.
+the settings' owner (``quotemem.core.settings``: checked before anything is written, saved
+when the store opens, a switch turned while the service runs) with what the privacy-data
+switch does (``quotemem.agent.privacy``), the placeholders that replace email addresses and
+phone numbers in every provider request (``quotemem.agent.pii``) whatever the switch says,
+and the operator routes and store details (``quotemem.agent.admin``).
 
 So is the memory console (``quotemem.agent.console``): its sign-in, the client records in
 ``<data-dir>/console/clients.json`` (written once more when the service stops) and its
@@ -59,18 +57,16 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import ipaddress
-import json
-import math
 import os
 import signal
 import sqlite3
-import sys
 import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
-from typing import Literal, cast
+from typing import Final, Literal, cast
 from urllib.parse import urlsplit
 
 import httpx
@@ -78,17 +74,18 @@ from starlette.types import ASGIApp
 
 from quotemem.adapters.http.auth import HTTPCredentials
 from quotemem.agent.address import (
-    DEFAULT_PORT,
     address_url,
     bind_problem,
+    of_this_computer,
     record_address,
     remove_address,
 )
-from quotemem.agent.admin import AgentStore, RepairPolicy, repair_policy
+from quotemem.agent.admin import AgentStore
 from quotemem.agent.console.app import STATIC_DIR, STOPPING, ConsoleApp, console_link
 from quotemem.agent.console.assist import Assistant
 from quotemem.agent.console.auth import ConsoleAuth
 from quotemem.agent.console.clients import CLIENTS_FILE, ClientTracker
+from quotemem.agent.disk_state import DiskState
 from quotemem.agent.gateway import OPENING, AgentGateway, AgentState, is_loopback, plain_address
 from quotemem.agent.history_import import HistoryImports
 from quotemem.agent.import_routes import GatewayPort
@@ -96,79 +93,104 @@ from quotemem.agent.local_embedding import LocalModel
 from quotemem.agent.photos import PHOTOS_FILE, SubjectPhotos
 from quotemem.agent.pii import has_pii
 from quotemem.agent.place_models import PlaceModels
-from quotemem.agent.probe import ProbeResult, probe_providers
-from quotemem.agent.provider_settings import Applied, ProviderSettings
+from quotemem.agent.privacy import Privacy, followed, refuse_unfinished
+from quotemem.agent.privacy_removal import Blocked, Parts, PrivacyRemoval, Remover
+from quotemem.agent.probe import ProbeResult, probe_embedding, probe_providers
+from quotemem.agent.provider_settings import ProviderSettings, ServiceModels
 from quotemem.agent.routing import (
-    ProviderHealth,
+    Models,
     ProviderRoutes,
     RoutedAsyncClient,
     RoutedClient,
 )
-from quotemem.agent.secret_registry import KeptSecrets, store_key
-from quotemem.agent.secrets import (
-    PRIVACY_DATA_ENV,
-    SecretsSetting,
-    replaced_variables,
-    resolve_setting,
-)
+from quotemem.agent.secret_registry import store_key
 from quotemem.agent.settings import (
     AGENT_JOB_ID,
     ROUTED_KEYS,
     RoutedEnvironment,
     bind_store,
     check_binding,
-    describe_binding,
+    default_data_dir,
     describe_endpoints,
     inspect_store,
     load_token,
     prepare_data_dir,
     read_binding,
-    resolve_endpoints,
-    resolve_judge,
-    resolve_review,
     store_provider_config,
     token_source,
 )
 from quotemem.agent.sources import SOURCES_FILE, MemorySources
 from quotemem.agent.spend import SPEND_FILE, CheckSpend, SpendGuard, SpendLimits
 from quotemem.agent.tray.controller import TrayController
-from quotemem.agent.users import kept_main_user
+from quotemem.agent.users import (
+    MAX_USER_ID_CHARS,
+    check_main_user,
+    default_user_id,
+    kept_main_user,
+)
 from quotemem.agent.utterances import UTTERANCES_FILE, Utterances
 from quotemem.agent.value_port import MarkedValues
 from quotemem.agent.value_sweeps import ValueSweeper, ValueSweeps
-from quotemem.api.bench import DEFAULT_REQUEST_TIMEOUT_SECONDS
 from quotemem.api.interactive_search import InteractiveSearch, SearchProfile
 from quotemem.cloud.service import CloudService
+from quotemem.core import service_log
+from quotemem.core.bootstrap import ProviderAnswer
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.extraction_policy import AddMode, ReviewMode
-from quotemem.core.forgotten_values import PORT_MARKER
+from quotemem.core.failure_reason import failure_reason
 from quotemem.core.model_identity import DEFAULT_CHAT_PATTERN, LOOPBACK_HOSTS
 from quotemem.core.platform_files import (
+    STORE_IN_USE,
+    closings,
     exclusive_owner,
     local_path,
-    open_private_file,
     own_new_files,
+    storage_path,
+    validate_private_path,
 )
 from quotemem.core.request_budget import DEFAULT_REQUEST_CONTRACT_VERSION
+from quotemem.core.service_log import Place
+from quotemem.core.settings import (
+    KEEP,
+    MODELS,
+    OFF,
+    ON,
+    PRIVACY_DATA,
+    TABLE,
+    Settings,
+    Snapshot,
+    Start,
+    read_start,
+)
+from quotemem.core.terminal import notice
 from quotemem.ingestion.early_check import EarlyCheckSettings
-from quotemem.ingestion.early_parts import FUSE_FILE, early_search_enabled
+from quotemem.ingestion.early_parts import FUSE_FILE
+from quotemem.providers.adapters import ProviderError
 from quotemem.providers.config import DEFAULT_ADD_MODE, ProviderConfig, load_credentials
+from quotemem.providers.contracts import EmbeddingResult
 from quotemem.providers.factory import create_providers
 from quotemem.service.heap_policy import limit_malloc_arenas
-from quotemem.service.listener import UvicornListener, raise_descriptor_limit
+from quotemem.service.lifecycle import StartEnded
+from quotemem.service.listener import (
+    UvicornListener,
+    raise_descriptor_limit,
+    told_by_the_listener,
+)
 from quotemem.service.runtime import BenchRuntime, Concurrency
 
-AUTO_REPAIR_INTERVAL_SECONDS = 30.0
-DEFAULT_REQUEST_TIMEOUT = 600.0
+HOUSEKEEPING_INTERVAL_SECONDS = 30.0
+SWEEP_STOP_SECONDS = 5.0
+"""The longest a stop waits for the sweeps that are running."""
+DEFAULT_REQUEST_TIMEOUT = float(TABLE["request_timeout_seconds"].default)
 """Seconds one Add or Search may take end to end; a plugin applies shorter deadlines."""
 MAX_PROBE_BACKOFF_SECONDS = 60.0
-STORE_IN_USE = ("Another QuoteMem process is using this data directory; stop it, or give "
-                "this service another --data-dir")
+
 
 
 @dataclass(frozen=True)
 class AgentServeOptions:
-    """Nonsecret options of one agent service.
+    """Nonsecret options of one agent service. The values and defaults of all but the two that
+    code alone gives (``multi_user``, ``user_configured``) are those of ``core.settings_table``.
 
     Attributes:
         data_dir: The agent data directory.
@@ -179,9 +201,9 @@ class AgentServeOptions:
         request_timeout_seconds: The budget of one Add or Search.
         dimensions: The vector dimension of a new store; None keeps the store's.
         add_mode: The Add mode of a new store (None: ``agent``); None keeps an existing store's.
-        review: The review of a new ``agent`` store (``--review``; None reads
-            ``QUOTEMEM_REVIEW``, then ``standard``); an existing store keeps its own and
-            refuses another (``settings.store_provider_config``).
+        review: The review of a new ``agent`` store; None asks the variable, then counts as
+            ``standard``. An existing store keeps its own and refuses another
+            (``settings.store_provider_config``).
         allow_remote: Permit a non-loopback listen address.
         search_profile: How Search answers; ``interactive`` (the default, a plugin's
             profile: no model call besides the query embedding, compact hits, a deadline
@@ -189,9 +211,9 @@ class AgentServeOptions:
         search_deadline_seconds: The interactive profile's Search deadline.
         concurrency: ``interactive`` (the default: Search never waits for an Add, per-user
             delivery queues, recall rows written after the response) or ``bench``.
-        privacy_data: ``--privacy-data`` (True keep, False off); None reads
-            ``QUOTEMEM_PRIVACY_DATA``, then the data folder's saved setting
-            (``quotemem.agent.secrets``).
+        privacy_data: ``--privacy-data``, ``keep`` or ``off``; None asks the variable, then
+            the folder (``quotemem.core.settings``).
+        lock_settings: ``--lock-settings``, ``on`` or ``off``; None asks the variable.
         multi_user: Keep every ``user_id`` a separate user (``--multi-user``,
             ``QUOTEMEM_MULTI_USER``). Off, the service has one main user and every request
             uses it, whatever ``user_id`` it names (``gateway.AgentGateway.main_user``).
@@ -199,24 +221,77 @@ class AgentServeOptions:
         user_configured: Whether ``default_user_id`` was given (``--user-id``,
             ``QUOTEMEM_USER_ID``). Without one, a one-user service keeps the main user its
             first start chose (``users.kept_main_user``).
+        start: What the command line and the variables say, when these options come from them
+            (`options_of`). None reads the variables beside these options.
     """
 
     data_dir: Path
-    host: str = "127.0.0.1"
-    port: int = DEFAULT_PORT
+    host: str = TABLE["host"].default
+    port: int = int(TABLE["port"].default)
     default_user_id: str = "default"
-    default_top_k: int = 10
+    default_top_k: int = int(TABLE["default_top_k"].default)
     request_timeout_seconds: float = DEFAULT_REQUEST_TIMEOUT
     dimensions: Literal[1024, 2048] | None = None
     add_mode: AddMode | None = None
     review: ReviewMode | None = None
     allow_remote: bool = False
     search_profile: SearchProfile = "interactive"
-    search_deadline_seconds: float = 2.5
+    search_deadline_seconds: float = float(TABLE["search_deadline_seconds"].default)
     concurrency: Concurrency = "interactive"
-    privacy_data: bool | None = None
+    privacy_data: str | None = None
+    lock_settings: str | None = None
     multi_user: bool = True
     user_configured: bool = True
+    start: Start | None = None
+
+
+def data_dir_of(start: Start, environment: Mapping[str, str]) -> Path:
+    """The data folder of a start that is read, with or without its other settings."""
+    folder = start.get("data_dir")
+    return (default_data_dir(environment) if folder is None
+            else storage_path(Path(folder))).expanduser()
+
+
+def options_of(start: Start, environment: Mapping[str, str]) -> AgentServeOptions:
+    """The options of a start that is read (``core.settings_table.read_start``)."""
+    user = start.get("user_id")
+    dimensions = start.get("embedding_dimensions")
+    return AgentServeOptions(
+        data_dir=data_dir_of(start, environment),
+        host=start["host"], port=int(start["port"]),
+        default_user_id=(user or default_user_id(environment))[:MAX_USER_ID_CHARS],
+        default_top_k=int(start["default_top_k"]),
+        request_timeout_seconds=float(start["request_timeout_seconds"]),
+        dimensions=cast(Literal[1024, 2048] | None, dimensions and int(dimensions)),
+        add_mode=cast(AddMode | None, start.get("add_mode")),
+        review=cast(ReviewMode | None, start.get("review")),
+        allow_remote=start.on("allow_remote"),
+        search_profile=cast(SearchProfile, start["search_profile"]),
+        search_deadline_seconds=float(start["search_deadline_seconds"]),
+        concurrency=cast(Concurrency, start["concurrency"]),
+        privacy_data=start.get(PRIVACY_DATA), lock_settings=start.get("lock_settings"),
+        multi_user=start.on("multi_user"), user_configured=user is not None, start=start)
+
+
+def started(options: AgentServeOptions, environment: Mapping[str, str]) -> Start:
+    """What a start says of every setting, checked before anything is written.
+
+    Raises:
+        QuoteMemError: ``schema_invalid`` for a value a setting does not have, for two values
+            that do not go together, and for a ``--host`` that nothing here can listen on.
+    """
+    start = options.start or read_start(_flags(options), environment)
+    if options.host not in LOOPBACK_HOSTS:
+        if not options.allow_remote:
+            raise QuoteMemError("schema_invalid", "A non-loopback --host requires --allow-remote")
+        if not of_this_computer(options.host):
+            raise QuoteMemError("schema_invalid", f"--host is {TABLE['host'].words}. "
+                                                  "Correct it on the command line")
+    if options.search_deadline_seconds > options.request_timeout_seconds:
+        raise QuoteMemError("schema_invalid", "--search-deadline-seconds is at most "
+                                              "--request-timeout-seconds")
+    check_main_user(options.default_user_id)
+    return start
 
 
 @dataclass(frozen=True)
@@ -231,12 +306,13 @@ class AgentService:
     state: AgentState
     gateway: AgentGateway
     store: AgentStore
-    repair_policy: RepairPolicy = "off"
+    settings: Settings
+    """The one owner of the settings' values (``core.settings``)."""
+    privacy: Privacy
+    """What the privacy-data switch does, with the registry of kept secret values, opened
+    once the folder keeps or kept privacy data."""
     early_search: bool = True
     """Whether Search shows what was just said before it is stored (``QUOTEMEM_EARLY_SEARCH``)."""
-    secrets: KeptSecrets | None = None
-    """The privacy-data setting (``QUOTEMEM_PRIVACY_DATA``) and the registry of kept secret
-    values, opened once the folder keeps or kept privacy data."""
     check_routes: ProviderRoutes | None = None
     """The early check's route view (`check_routes`): the same endpoints, PII scrubbing and
     secret placeholders, always without extended thinking, its own health record and its
@@ -248,135 +324,172 @@ class AgentService:
         """The core's environment: the placeholder keys and the current chat model."""
         return RoutedEnvironment(lambda: self.routes.chat, lambda: self.routes.judge)
 
+    def close_files(self) -> None:
+        """Close every file the service keeps beside the store, once nothing uses them.
 
-def notice(value: dict[str, object], *, error: bool = False) -> None:
-    """Write one content-free JSON status line."""
-    try:
-        print(json.dumps(value, sort_keys=True), file=sys.stderr if error else sys.stdout,
-              flush=True)
-    except (OSError, ValueError):
-        pass
+        A file that cannot be closed is noted and the others are closed all the same. The
+        console's client records are written once more, with what the requests that ended after
+        the stop began changed; then neither they nor the day's ledger are written any more,
+        whatever still runs: a model call may outlive the request it was sent for.
+        """
+        gateway = self.gateway
+        models, imports = gateway.place_models, gateway.imports
+        for file in (gateway.tracker, gateway.spend, gateway.sources, gateway.photos,
+                     gateway.utterances, self.privacy.kept,
+                     None if models is None else models.vault,
+                     None if imports is None else imports.store):
+            if file is None:
+                continue
+            try:
+                file.close()
+            except (OSError, sqlite3.Error) as error:
+                service_log.fault(Place.FILE_CLOSE, error, file=type(file))
 
 
-def compose(options: AgentServeOptions, environment: Mapping[str, str]) -> AgentService:
+def compose(options: AgentServeOptions, environment: Mapping[str, str],
+            settings: Settings | None = None) -> AgentService:
     """Resolve and bind everything the service needs, without network access.
+
+    Args:
+        options: The start's options.
+        environment: The start's variables.
+        settings: The settings of the folder, for a caller that opened them (a rebuild); None
+            opens them as a start does.
 
     Raises:
         QuoteMemError: For configuration that cannot serve; the message names the fix.
             ``workspace_locked`` (`STORE_IN_USE`) for a store another process holds,
-            before its binding or token is written.
+            before its binding or token is written, and ``operation_conflict`` for a start on
+            an unfinished rebuild (``agent.rebuild.settle``).
         OSError: When the data directory cannot be made private.
     """
-    if not options.host or not 0 <= options.port <= 65535:
-        raise QuoteMemError("schema_invalid", "The listen address is invalid")
-    if options.host not in LOOPBACK_HOSTS and not options.allow_remote:
-        raise QuoteMemError("schema_invalid", "A non-loopback --host requires --allow-remote")
-    if not 0 < options.request_timeout_seconds <= DEFAULT_REQUEST_TIMEOUT_SECONDS:
-        raise QuoteMemError("schema_invalid", "The request timeout is out of range")
-    if not 1 <= options.default_top_k <= 100 or not options.default_user_id:
-        raise QuoteMemError("schema_invalid", "The Search defaults are invalid")
-    if not (math.isfinite(options.search_deadline_seconds)
-            and 0 < options.search_deadline_seconds <= options.request_timeout_seconds):
-        raise QuoteMemError("schema_invalid", "The Search deadline is out of range")
-    chat, embedding = resolve_endpoints(environment)
-    judge = resolve_judge(environment)
-    limits = SpendLimits.from_environment(environment)
-    policy = repair_policy(environment.get("QUOTEMEM_AUTO_REPAIR", ""))
-    review = resolve_review(options.review, environment)
-    if replaced := replaced_variables(environment):
-        notice({"status": "setting_replaced", "variables": replaced, "use": PRIVACY_DATA_ENV,
-                "hint": f"Set {PRIVACY_DATA_ENV}=keep|off or --privacy-data instead"},
-               error=True)
+    closed = closings()
+    start = started(options, environment)
+    # Before anything is written: a start that cannot serve leaves no new folder.
+    remembered, served = _remembered(start, environment, options.data_dir)
+    settings = settings or remembered
+    models = served.of(settings.now())
+    early_search = start.on("early_search")
     own_new_files()
     workspace = prepare_data_dir(options.data_dir)
     if workspace.parent != options.data_dir:
         options = replace(options, data_dir=workspace.parent)
-    # Before the binding or the token is written: a refused start writes nothing.
+    service_log.open_folder(options.data_dir)
+    if closings() != closed:
+        service_log.phase("closed_to_others", told=True)
+        notice({"status": "closed_to_others", "path": str(local_path(options.data_dir)),
+                "message": CLOSED_TO_OTHERS})
+    # Before the binding or the token is written: a refused start writes only its log.
     require_store_free(workspace)
-    setting = resolve_setting(options.privacy_data, environment, options.data_dir, write=True)
+    if settings is remembered:
+        from quotemem.agent.rebuild import settle
+
+        settle(options.data_dir)
+    settings.require(served.budget_lacks)
+    if settings.now()[PRIVACY_DATA].value == KEEP:
+        refuse_unfinished(options.data_dir)
     config = store_provider_config(
-        workspace, dimensions=options.dimensions, add_mode=options.add_mode, review=review,
+        workspace, dimensions=options.dimensions, add_mode=options.add_mode,
+        review=cast(ReviewMode | None, start.get("review")),
     )
+    settings.made_with(_made_with(config.embedding_dimensions, config.add_mode or DEFAULT_ADD_MODE,
+                                  config.review_mode))
+    embedding = models.embedding
+    previous = read_binding(options.data_dir.expanduser())
+    if previous:
+        check_binding(previous, embedding_model=embedding.model,
+                      dimensions=config.embedding_dimensions)
     if isinstance(embedding.command, LocalModel):
-        previous = read_binding(options.data_dir.expanduser())
-        if previous:
-            check_binding(previous, embedding_model=embedding.model,
-                          dimensions=config.embedding_dimensions)
-        embedding.command.prepare(config.embedding_dimensions)
+        embedding.command.prepare()
+    token, token_source = load_token(options.data_dir, environment)
     binding = bind_store(
         options.data_dir, embedding_model=embedding.model,
-        dimensions=config.embedding_dimensions, chat_model=chat.model,
+        dimensions=config.embedding_dimensions,
+        chat_model=settings.now().marked(models.chat.model),
     )
-    token, token_source = load_token(options.data_dir, environment)
+    served.bound = embedding.model  # a new folder holds this model's vectors from now on
     credentials = HTTPCredentials("bearer", token)
-    spend = SpendGuard(limits, options.data_dir / SPEND_FILE) if limits.capped else None
-    kept = KeptSecrets(setting, options.data_dir.expanduser(), workspace)
-    # Placeholders replace every email address and phone number in each provider request,
-    # whatever the setting, and in a folder that keeps or kept privacy data every secret the
-    # detector finds or the folder registered.
-    routes = ProviderRoutes(chat, embedding, config.embedding_dimensions, spend=spend, scrub=True,
-                            secrets=kept.wire, judge=judge,
+    spend = SpendGuard(lambda: SpendLimits.of(settings.now()), options.data_dir / SPEND_FILE,
+                       asked=lambda: routes.asked(), starting=lambda: state.starting)
+    privacy = Privacy.of_service(settings, options.data_dir.expanduser(), workspace)
+    # Placeholders replace every email address, phone number and secret in each provider
+    # request, whatever the switch says.
+    routes = ProviderRoutes(models.chat, embedding, config.embedding_dimensions, spend=spend,
+                            scrub=True, secrets=privacy.provider, judge=models.judge,
+                            prices=models.prices,
                             calibration_dir=options.data_dir.expanduser(), cache_calibration=True)
-    routes.health.kept = setting.kept_store
     check = check_routes(routes)
     state = AgentState(
         store={
-            **describe_binding(binding), "data_dir": str(local_path(options.data_dir)),
+            **binding.model_dump(exclude={"chat_model"}),  # `endpoints` name the one asked now
+            "embedding_model": settings.now().marked(embedding.model),
+            "data_dir": str(local_path(options.data_dir)),
             "add_mode": config.add_mode or DEFAULT_ADD_MODE, "review": config.review_mode,
             "token_source": token_source,
         },
-        health=routes.health,
-        endpoints={
-            "chat": {"base_url": chat.base_url, "model": chat.model,
-                     "structured_output": chat.structured_output,
-                     "reasoning": chat.reasoning,
-                     **({"reasoning_room": chat.reasoning_room,
-                         "reasoning_wait": chat.reasoning_wait}
-                        if chat.reasoning == "high" else {})},
-            "embedding": {"base_url": embedding.base_url, "model": embedding.model,
-                          "send_dimensions": embedding.send_dimensions},
-            **({"judge": {"base_url": judge.base_url, "model": judge.model}}
-               if judge is not None else {}),
-        },
-        controls={**setting.controls(), "auto_repair": policy, "spend_capped": limits.capped},
+        health=routes.health, endpoints=_endpoints(models),
+        shown=lambda document: settings.now().all_marked(document),
     )
     main_user = (options.default_user_id if options.multi_user or options.user_configured
                  else kept_main_user(options.data_dir.expanduser(), options.default_user_id))
     store = AgentStore()
+    store.capped = spend.exhausted
     gateway = AgentGateway(
         credentials, state, default_user_id=main_user,
         default_top_k=options.default_top_k, store=store, spend=spend,
-        self_identity=config.self_identity, secrets=kept,
+        self_identity=config.self_identity, settings=settings, privacy=privacy,
     )
     gateway.main_user = None if options.multi_user else main_user
     # The store's commits check the marks of forgotten kept values; a store that kept
     # privacy data refuses to store an Add without them (``core.forgotten_values``). Until the
     # folder keeps privacy data there are no marks, and the checks find nothing.
-    port = MarkedValues()
-    sweeps = ValueSweeps(kept, store, port, log=gateway.log)
-    gateway.sweeps = sweeps
+    port = MarkedValues(words=privacy.left_marks)
+    assert privacy.kept is not None
+    sweeps = ValueSweeps(privacy.kept, store, port)
+    gateway.sweeps, privacy.withheld = sweeps, sweeps.hidden_values
 
-    def opening() -> None:
+    def ask(now: Snapshot) -> None:
+        # Everything that waits goes on with these models. The store's record of the latest
+        # chat model comes last: it only informs.
+        models = served.of(now)
+        routes.use(models)
+        check.use(_without_thinking(models))
+        state.endpoints = _endpoints(models)
+        served.stop_unused(models.embedding)
+        store.read_waiting_again()
+        bind_store(options.data_dir, embedding_model=embedding.model,
+                   dimensions=config.embedding_dimensions,
+                   chat_model=now.marked(models.chat.model))
+
+    settings.follow(MODELS, after=ask)
+
+    def ready() -> None:
         # Before any Add the last run left goes on and anything is sent of a stored message.
+        assert privacy.kept is not None
         sweeps.load()
-        kept.read_stored(store.cut_messages)
+        privacy.kept.read_stored(store.cut_messages)
+        # A choice made since the start was read counts.
+        ask(settings.now())
 
-    store.port, store.on_open = port, opening
-    if setting.kept_store:
-        mark_kept_store(workspace)
-    gateway.prepare_privacy = lambda coming: (
-        mark_kept_store(workspace) if coming.kept_store else None)
-    gateway.on_privacy = lambda now: privacy_changed(now, store, sweeps, (routes, check))
+    def turned() -> None:
+        # The store's commits read the registry's marks; a store not open yet loads them when
+        # it opens.
+        if store.open:
+            sweeps.load()
+
+    followed(settings, workspace, turned)
+    store.port, store.on_open = port, lambda: settings.commit_start(ready)
     data_dir = options.data_dir.expanduser().resolve()
     gateway.sources = MemorySources(data_dir / SOURCES_FILE)
-    gateway.utterances = Utterances(data_dir / UTTERANCES_FILE, lambda: store_key(workspace))
+    gateway.utterances = Utterances(data_dir / UTTERANCES_FILE, lambda: store_key(workspace),
+                                    store.erasures)
     gateway.photos = SubjectPhotos(data_dir / PHOTOS_FILE, lambda: store_key(workspace))
     from quotemem import __version__ as release
     from quotemem.agent.place_models import connect as connect_place_models
 
     gateway.place_models = connect_place_models(
         data_dir, lambda: store_key(workspace), gateway.photos,
-        lambda: store if store.open else None, version=release, log=gateway.log)
+        lambda: store if store.open else None, version=release, log=notice)
     # The shutdown enters "stopping" first (`_begin_shutdown`): no build starts after it.
     gateway.place_models.stopping = lambda: state.phase == STOPPING
     # A forget warns about, and removes, the models built from the photos it removes.
@@ -385,104 +498,134 @@ def compose(options: AgentServeOptions, environment: Mapping[str, str]) -> Agent
         "url": None, "data_dir": str(local_path(data_dir)), "pid": os.getpid(),
         "default_user_id": main_user, "multi_user": options.multi_user,
         "add_mode": config.add_mode or DEFAULT_ADD_MODE, "review": config.review_mode,
-        "chat_model": chat.model, "embedding_model": embedding.model,
-        "judge_model": None if judge is None else judge.model,
-        "chat_host": urlsplit(chat.base_url).hostname,
-        "embedding_host": urlsplit(embedding.base_url).hostname,
     }
-    def changed(applied: Applied) -> None:
-        chat_now, judge_now = applied.chat, applied.judge
-        facts.update(chat_model=chat_now.model, chat_host=urlsplit(chat_now.base_url).hostname,
-                     embedding_host=urlsplit(applied.embedding.base_url).hostname,
-                     judge_model=None if judge_now is None else judge_now.model)
-        state.endpoints["chat"].update(base_url=chat_now.base_url, model=chat_now.model)
-        state.endpoints["embedding"].update(base_url=applied.embedding.base_url)
-        if judge_now is None:
-            state.endpoints.pop("judge", None)
-        else:
-            state.endpoints["judge"] = {"base_url": judge_now.base_url, "model": judge_now.model}
-        bind_store(options.data_dir, embedding_model=applied.embedding.model,
-                   dimensions=config.embedding_dimensions, chat_model=chat_now.model)
-
+    gateway.models = ProviderSettings(served, routes, settings, embedding_model=embedding.model)
     gateway.console = ConsoleApp(
-        gateway, ConsoleAuth(), ClientTracker(data_dir / CLIENTS_FILE), STATIC_DIR,
-        info=lambda: dict(facts), tray=None,
+        gateway, ConsoleAuth(),
+        ClientTracker(data_dir / CLIENTS_FILE, names=gateway.tool_names), STATIC_DIR,
+        info=lambda: {**facts, **settings.now().all_marked(_asked(routes.models))}, tray=None,
         photos=gateway.photos,
-        providers=ProviderSettings(environment, routes, views=(check,),
-                                   embedding_model=embedding.model, on_change=changed),
     )
-    gateway.console.assistant = Assistant(routes, log=gateway.log)
+    gateway.console.assistant = Assistant(routes)
     from quotemem import __version__
 
-    cloud = CloudService(data_dir, store, release=__version__)
+    cloud = CloudService(data_dir, store, release=__version__, main_user=gateway.main_user,
+                         settle_photos=partial(gateway.photos.sweep, store))
     gateway.cloud = cloud
+    gateway.disk = DiskState(data_dir)
     gateway.imports = HistoryImports(
-        data_dir, GatewayPort(gateway, routes.health, limits,
-                              address=lambda: ("127.0.0.1", options.port)),
-        environment=environment, release=__version__)
-    gateway.imports.log = gateway.log
+        data_dir, GatewayPort(gateway, routes, address=lambda: ("127.0.0.1", options.port)),
+        environment=environment, store_key=lambda: store_key(workspace), release=__version__)
+    gateway.imports.log = notice
+    imports, models = gateway.imports, gateway.place_models
+
+    def blocked() -> Blocked | None:
+        if (data_dir / "rebuild" / "journal.jsonl").exists():
+            return "rebuild"
+        return "import" if imports.chats.waiting() else None
+
+    gateway.removal = PrivacyRemoval(
+        data_dir, workspace, store, privacy, Parts(gateway.photos, models.vault),
+        blocked=blocked)
+    gateway.removal.stopping = lambda: state.phase == STOPPING
+    store.taking_out = gateway.removal.busy
     return AgentService(options, workspace, config, routes, credentials, state, gateway,
-                        store, policy, early_search_enabled(environment), kept, check,
-                        cloud)
+                        store, settings, privacy, early_search, check, cloud)
 
 
-def privacy_changed(setting: SecretsSetting, store: AgentStore, sweeps: ValueSweeps,
-                    views: tuple[ProviderRoutes, ...]) -> None:
-    """After the console changed the privacy-data setting (a folder that is to keep privacy
-    data was marked as a kept store before the change, `mark_kept_store`): its route views
-    report the secret counters, and the store's commits read the registry's marks once it is
-    open (``ValueSweeps.load``; a store not yet open loads them when it opens)."""
-    if not setting.kept_store:
-        return
-    for view in views:
-        view.health.kept = True
-    if store.open:
-        sweeps.load()
+def _remembered(start: Start, environment: Mapping[str, str],
+                data_dir: Path) -> tuple[Settings, ServiceModels]:
+    """The settings of a start with what the folder remembers, which counts for the models as for
+    the rest, and what they resolve to. Writes nothing; a folder that others may open is closed
+    to them before anything in it is read (``validate_private_path``)."""
+    folder = storage_path(data_dir.expanduser())
+    if os.path.lexists(folder):
+        validate_private_path(folder, directory=True)
+    binding = read_binding(folder)
+    return Settings.of(start, folder), ServiceModels(
+        environment, None if binding is None else binding.embedding_model)
 
 
-def mark_kept_store(workspace: Path) -> None:
-    """Write the store's mark of a folder that keeps or kept secrets (``PORT_MARKER``): its
-    store then refuses an Add from a process without the checks of forgotten kept values."""
-    path = workspace / PORT_MARKER
-    if path.exists():
-        return
-    descriptor = open_private_file(path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC)
-    with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-        stream.write('{"version": 1}\n')
+def _asked(models: Models) -> dict[str, object]:
+    """Which models are asked, and where, as the console's overview names them."""
+    judge = models.judge
+    return {"chat_model": models.chat.model, "embedding_model": models.embedding.model,
+            "judge_model": None if judge is None else judge.model,
+            "chat_host": urlsplit(models.chat.base_url).hostname,
+            "embedding_host": urlsplit(models.embedding.base_url).hostname}
+
+
+def _endpoints(models: Models) -> dict[str, dict[str, object]]:
+    """The endpoints of the status, without keys."""
+    chat, embedding, judge = models.chat, models.embedding, models.judge
+    return {
+        "chat": {"base_url": chat.base_url, "model": chat.model,
+                 "structured_output": chat.structured_output, "reasoning": chat.reasoning,
+                 **({"reasoning_room": chat.reasoning_room, "reasoning_wait": chat.reasoning_wait}
+                    if chat.reasoning == "high" else {})},
+        "embedding": {"base_url": embedding.base_url, "model": embedding.model,
+                      "send_dimensions": embedding.send_dimensions},
+        **({"judge": {"base_url": judge.base_url, "model": judge.model}}
+           if judge is not None else {}),
+    }
+
+
+def _flags(options: AgentServeOptions) -> dict[str, str | None]:
+    """Options that code gives, as a command line would name them. One at its default is not
+    named, unless a variable could say something else."""
+    named = {
+        "data_dir": str(options.data_dir), "host": options.host, "port": str(options.port),
+        "user_id": options.default_user_id if options.user_configured else None,
+        "default_top_k": str(options.default_top_k),
+        "request_timeout_seconds": str(options.request_timeout_seconds),
+        "embedding_dimensions": None if options.dimensions is None else str(options.dimensions),
+        "add_mode": options.add_mode, "review": options.review,
+        "allow_remote": ON if options.allow_remote else OFF,
+        "search_profile": options.search_profile,
+        "search_deadline_seconds": str(options.search_deadline_seconds),
+        "concurrency": options.concurrency, "privacy_data": options.privacy_data,
+        "lock_settings": options.lock_settings, "multi_user": ON if options.multi_user else OFF}
+    return {name: value for name, value in named.items() if value is not None and (
+        TABLE[name].variables or TABLE[name].read(value) != TABLE[name].default)}
+
+
+def _made_with(dimensions: int, add_mode: str, review: str) -> dict[str, str]:
+    """The settings a folder is made with, as `Settings.made_with` takes them."""
+    return {"embedding_dimensions": str(dimensions), "add_mode": add_mode, "review": review}
 
 
 def check_routes(routes: ProviderRoutes) -> ProviderRoutes:
     """The early check's view of ``routes``: the same endpoints, PII scrubbing and secret
     placeholders (``ProviderRoutes.secrets``), every chat call without extended thinking and
     failed (never sent again without it) when the provider refuses the parameter, its own
-    health record (reporting the secret counters as the store's does), and its own share of
-    the spend guard (`CheckSpend`)."""
-    spend = routes.spend
+    health record, and its own share of the spend guard (`CheckSpend`)."""
+    spend, models = routes.spend, _without_thinking(routes.models)
     return ProviderRoutes(
-        replace(routes.chat, reasoning="off"), routes.embedding, routes.dimensions,
-        health=ProviderHealth(kept=routes.health.kept),
+        models.chat, models.embedding, routes.dimensions,
         spend=CheckSpend(spend) if isinstance(spend, SpendGuard) else None,
         scrub=routes.scrub, secrets=routes.secrets, strict_thinking=True,
-        judge=None if routes.judge is None else replace(routes.judge, reasoning="off"),
+        judge=models.judge, prices=models.prices,
     )
+
+
+def _without_thinking(models: Models) -> Models:
+    judge = models.judge
+    return replace(models, chat=replace(models.chat, reasoning="off"),
+                   judge=None if judge is None else replace(judge, reasoning="off"))
 
 
 def early_check_settings(
     service: AgentService, client: httpx.Client | None,
 ) -> EarlyCheckSettings | None:
     """The early check of a served agent, or None when none may run: no client for its
-    route view, early search off, a Search profile other than the interactive one, a chat model
-    other than the default (``measured_for_early_check``, the model the check was measured
-    with), or a provider that refused the ``thinking`` parameter.
+    route view, early search off, or a Search profile other than the interactive one.
 
-    A check that runs reads the same for each Add, so a model changed while the service runs
-    (the console's provider settings) stops it: such an Add is ``unsupported`` and waits for
-    its review."""
+    Each Add reads whether the chat model of that moment is the one the check was measured with
+    (``measured_for_early_check``) and takes the ``thinking`` parameter. Otherwise the Add is
+    ``unsupported`` and waits for its review, until the models change again."""
     view = service.check_routes
     if client is None or view is None or not service.early_search or (
-            service.options.search_profile != "interactive") or (
-            service.routes.thinking_refused() or view.thinking_refused()) or (
-            not measured_for_early_check(service.routes.chat.model)):
+            service.options.search_profile != "interactive"):
         return None
     inference = create_providers(
         service.config, load_credentials(service.config, ROUTED_KEYS), client,
@@ -518,31 +661,30 @@ def check(
     Returns:
         The report: ``ok``, the failing role and hint, the store and providers.
     """
-    if options.host not in LOOPBACK_HOSTS and not options.allow_remote:
-        raise QuoteMemError("schema_invalid", "A non-loopback --host requires --allow-remote")
-    chat, embedding = resolve_endpoints(environment)
-    limits = SpendLimits.from_environment(environment)
-    policy = repair_policy(environment.get("QUOTEMEM_AUTO_REPAIR", ""))
+    start = started(options, environment)
+    settings, served = _remembered(start, environment, options.data_dir)
+    models = served.of(settings.now())
+    chat, embedding, judge = models.chat, models.embedding, models.judge
+    settings.require(served.budget_lacks)
     own_new_files()
     store, dimensions = inspect_store(
         options.data_dir, embedding_model=embedding.model, dimensions=options.dimensions,
-        add_mode=options.add_mode, review=resolve_review(options.review, environment),
+        add_mode=options.add_mode, review=cast(ReviewMode | None, start.get("review")),
     )
     store["token_source"] = token_source(options.data_dir, environment)
-    routes = ProviderRoutes(chat, embedding, dimensions, scrub=True,
-                            judge=resolve_judge(environment),
+    routes = ProviderRoutes(chat, embedding, dimensions, scrub=True, judge=judge,
                             calibration_dir=options.data_dir.expanduser())
-    setting = resolve_setting(options.privacy_data, environment, options.data_dir, write=False)
+    settings.made_with(_made_with(dimensions, str(store["add_mode"]), str(store["review"])))
     local = embedding.command if isinstance(embedding.command, LocalModel) else None
     if local:
-        local.prepare(dimensions)
+        local.prepare()
     try:
         with RoutedClient(routes, transport=transport) as client:
             result = probe_providers(client, routes)
     finally:
         if local:
             local.close()
-    providers = routes.health.snapshot()
+    providers = cast(Mapping[str, dict[str, object]], routes.health.snapshot())
     ok, role, code, hint = result.ok, result.role, result.code, result.hint
     refused = [name for name, record in providers.items() if record.get("model_mismatch")]
     if ok and refused:
@@ -550,116 +692,126 @@ def check(
         ok, role, code = False, refused[0], "model_mismatch"
         hint = (f"The {refused[0]} provider answered as another model; see "
                 "/agent/status providers or set the model or its pattern")
+    now = settings.now()
     return {
         "status": "checked", "ok": ok, "role": role, "code": code,
         "hint": hint, "provider_code": result.provider_code, "store": store,
-        "controls": {**setting.controls(), "auto_repair": policy,
-                     "spend": limits.describe() if limits.capped else None,
-                     **({"replaced_variables": replaced}
-                        if (replaced := replaced_variables(environment)) else {})},
-        "providers": {
-            "chat": {"base_url": chat.base_url, "model": chat.model, **providers["chat"]},
-            "embedding": {"base_url": embedding.base_url, "model": embedding.model,
-                          **providers["embedding"]},
-            **({"judge": {"base_url": routes.judge.base_url, "model": routes.judge.model}}
-               if routes.judge is not None else {}),
-        },
-        "settings": describe_endpoints(environment),
+        "settings": now.report(),
+        "providers": {asked: now.all_marked({**endpoint, **providers.get(asked, {})})
+                      for asked, endpoint in _endpoints(models).items()},
+        "endpoints": {asked: now.all_marked(found) for asked, found in describe_endpoints(
+            served.variables(now)).items()},
     }
 
 
-class _AutoRepair(threading.Thread):
+class _Housekeeping(threading.Thread):
     """Every interval: sweep the forget intents that expired unconfirmed, keeping only their
-    binding (``AgentStore.expire_forget_intents``), and apply the opt-in quarantine policy;
-    one log line per repair action. With ``sources``, it also settles every user's
+    binding (``AgentStore.expire_forget_intents``). With ``sources``, it also settles every user's
     memory sources (``MemorySources.sweep``) every interval, so a forget that completed in
-    the background or before a restart drops their rows; with ``photos``, it shreds the
-    photos of subjects such a forget took (``SubjectPhotos.sweep``)."""
+    the background or before a restart drops their rows; with ``tracker``, such a forget
+    takes the names of tools it hides out of the clients' records (``ClientTracker.settle``);
+    with ``photos``, it shreds the photos of subjects it took (``SubjectPhotos.sweep``).
+    What broke off goes on: the erases of a deletion that nobody runs any more
+    (``AgentStore.finish_left_erases``) and, with ``resume_forgets``, the accepted forgets.
+    An account that was let in to the data ``folder`` meanwhile is shut out again; the store
+    looks at its own files at each of its steps (``WorkspaceOwner.validate``)."""
 
-    def __init__(self, store: AgentStore, policy: RepairPolicy, interval: float,
+    def __init__(self, folder: Path, store: AgentStore, interval: float,
                  sources: MemorySources | None = None,
                  photos: SubjectPhotos | None = None,
-                 place_models: PlaceModels | None = None) -> None:
-        super().__init__(name="quotemem-auto-repair", daemon=True)
+                 place_models: PlaceModels | None = None,
+                 tracker: ClientTracker | None = None,
+                 resume_forgets: Callable[[], None] | None = None) -> None:
+        super().__init__(name="quotemem-housekeeping", daemon=True)
+        self._resume_forgets = resume_forgets
+        self._folder = folder
         self._store = store
         self._sources = sources
         self._photos = photos
         self._place_models = place_models
-        self._policy: RepairPolicy = policy
+        self._tracker = tracker
         self._interval = interval
         self.stopped = threading.Event()
+        self.value_sweeper: ValueSweeper | None = None
+        """The thread that sweeps forgotten kept values, stopped with this one."""
+        self.remover: Remover | None = None
+        """The thread that removes kept privacy data for good, stopped with this one."""
+
+    def stop(self) -> None:
+        """Begin no other sweep and wait for the running ones: they read the service's files.
+
+        A sweep ends at the next user. One step longer than `SWEEP_STOP_SECONDS` is left to
+        end with the process.
+        """
+        self.stopped.set()
+        deadline = time.monotonic() + SWEEP_STOP_SECONDS
+        if self.value_sweeper is not None:
+            self.value_sweeper.sweeps.wake.set()
+        if self.remover is not None:
+            self.remover.removal.wake.set()
+        for thread in (self, self.value_sweeper, self.remover):
+            if thread is not None and thread.is_alive():
+                thread.join(max(0.0, deadline - time.monotonic()))
 
     def run(self) -> None:
         while not self.stopped.wait(self._interval):
-            self._sweep()
-            try:
-                self._store.expire_forget_intents()
-            except (QuoteMemError, RuntimeError) as error:
-                notice({"status": "forget_intent_sweep", "ok": False,
-                        "code": getattr(error, "code", "service_unhealthy")}, error=True)
-            try:
-                actions = self._store.auto_repair(self._policy)
-            except QuoteMemError as error:
-                actions = [{"ok": False, "code": error.code}]
-            for action in actions:
-                notice({"status": "auto_repair", "policy": self._policy, **{
-                    key: value for key, value in action.items() if key != "user_id"
-                }, "scope": "user"}, error=not action.get("ok"))
+            for place, sweep in (
+                (Place.DATA_FOLDER, self._close_folder),
+                (Place.SUBJECT_PHOTOS_SWEEP, self._sweep_photos),
+                (Place.PLACE_MODELS_SWEEP, self._sweep_place_models),
+                (Place.MEMORY_SOURCES_SWEEP, self._sweep_sources),
+                (Place.CLIENT_TRACKING, self._sweep_tools),
+                (Place.FORGET_INTENT_SWEEP, self._store.expire_forget_intents),
+                (Place.FORGET_INTENT_SWEEP, self._store.finish_left_erases),
+                (Place.FORGET_INTENT_SWEEP, self._resume_forgets),
+            ):
+                if self.stopped.is_set():
+                    return
+                if sweep is not None:
+                    self._step(place, sweep)
 
-    def _sweep(self) -> None:
-        self._sweep_photos()
-        self.sweep_place_models()
-        sources = self._sources
-        if sources is None:
-            return
+    @staticmethod
+    def _step(place: Place, sweep: Callable[[], object]) -> None:
+        """Run one sweep. Whatever stops it is said in the log, and the next one tries again."""
         try:
-            dropped, failed = sources.sweep(self._store)
-        except (OSError, RuntimeError, sqlite3.Error, QuoteMemError) as error:
-            notice({"status": "memory_sources_sweep", "ok": False,
-                    "error": type(error).__name__}, error=True)
-            return
-        if dropped or failed:
-            notice({"status": "memory_sources_sweep", "ok": not failed, "dropped": dropped,
-                    "users_unread": failed}, error=bool(failed))
+            sweep()
+        except Exception as error:  # noqa: BLE001 - the thread outlives every sweep
+            service_log.not_done(place, error)
+
+    def _close_folder(self) -> None:
+        validate_private_path(self._folder, directory=True)
+
+    def _sweep_sources(self) -> None:
+        sources = self._sources
+        if sources is not None and (dropped := sources.sweep(self._store, self.stopped)):
+            service_log.work(Place.MEMORY_SOURCES_SWEEP, done=dropped)
+
+    def _sweep_tools(self) -> None:
+        if self._tracker is not None and self._store.open:
+            self._tracker.settle()
 
     def _sweep_photos(self) -> None:
         photos = self._photos
-        if photos is None:
-            return
-        try:
-            shredded, failed = photos.sweep(self._store)
-        except (OSError, RuntimeError, sqlite3.Error, QuoteMemError) as error:
-            notice({"status": "subject_photos_sweep", "ok": False,
-                    "error": type(error).__name__}, error=True)
-            return
-        if shredded or failed:
-            notice({"status": "subject_photos_sweep", "ok": not failed, "shredded": shredded,
-                    "users_unread": failed}, error=bool(failed))
+        if photos is not None and (shredded := photos.sweep(self._store, self.stopped)):
+            service_log.work(Place.SUBJECT_PHOTOS_SWEEP, done=shredded)
 
-    def sweep_place_models(self) -> None:
+    def _sweep_place_models(self) -> None:
         models = self._place_models
         if models is None or not self._store.open:
             return
-        try:
-            removed, failed = models.sweep()
-        except (OSError, sqlite3.Error, ValueError) as error:
-            notice({"status": "place_models_sweep", "ok": False,
-                    "error": type(error).__name__}, error=True)
-            return
+        removed, failed = models.sweep(self.stopped)
         if removed or failed:
-            notice({"status": "place_models_sweep", "ok": not failed, "removed": removed,
-                    "users_unread": failed}, error=bool(failed))
+            service_log.work(Place.PLACE_MODELS_SWEEP, done=removed, unread=failed)
 
-    def recover_photos(self) -> None:
-        """Recover before serving. Busy users remain fenced until a sweep succeeds."""
+    def recover(self) -> None:
+        """Before serving: finish outstanding key deletions and remove models whose memory
+        photos went while the service was stopped. A busy user remains fenced until a sweep
+        succeeds."""
         photos = self._photos
-        if photos is None:
-            return
-        for user in photos.debts.users():
-            try:
-                photos.recover(user, self._store)
-            except (OSError, QuoteMemError, sqlite3.Error, ValueError, RuntimeError):
-                notice({"status": "subject_photos_sweep", "ok": False}, error=True)
+        if photos is not None:
+            for user in photos.debts.users():
+                self._step(Place.SUBJECT_PHOTOS_SWEEP, partial(photos.recover, user, self._store))
+        self._step(Place.PLACE_MODELS_SWEEP, self._sweep_place_models)
 
 
 def _begin_shutdown(service: AgentService) -> None:
@@ -706,6 +858,71 @@ async def drain_listener(listener: UvicornListener) -> bool:
     return True
 
 
+class _ProviderWait:
+    """One wait for the providers: what a try that failed tells, and when the next one is."""
+
+    def __init__(self, service: AgentService, first_backoff_seconds: float) -> None:
+        self._state, self._pause = service.state, first_backoff_seconds
+        self._refused: tuple[object, ...] | None = None
+
+    def tell(self, result: ProbeResult) -> float:
+        """Show one result in the status, the log and the terminal.
+
+        Returns:
+            The seconds until the next try; 0 once the providers answered.
+
+        Raises:
+            QuoteMemError: provider_unavailable when no later try can pass.
+        """
+        self._state.probed(result)
+        if result.ok:
+            service_log.phase("providers_ready")
+            return 0
+        behind = () if result.failure is None else result.failure.trace
+        refused = (result.part, result.code,
+                   *((error.exception_type, error.errno) for error in behind))
+        if refused != self._refused:
+            self._refused = refused
+            service_log.providers_unavailable(result.part, result.code, here=result.here,
+                                              error=result.failure)
+        if result.code == "calibration_failed":
+            raise QuoteMemError("provider_unavailable", result.hint or "Calibration failed")
+        pause, self._pause = self._pause, min(self._pause * 2, MAX_PROBE_BACKOFF_SECONDS)
+        notice({"status": "providers_unavailable", "role": result.role, "code": result.code,
+                "hint": result.hint, "retry_seconds": pause}, error=True)
+        return pause
+
+
+def asked_until_answered(service: AgentService, client: httpx.Client, runtime: BenchRuntime,
+                         first_backoff_seconds: float) -> ProviderAnswer:
+    """How the opening of the store asks its provider (``BenchRuntime.opening_answer``).
+
+    The provider answered the probe, and can be away again when the store, opened meanwhile,
+    is compared with it. The opening then waits as the start did before it, until the provider
+    answers or a stop ends the start (``StartEnded``).
+    """
+    def answer(ask: Callable[[], EmbeddingResult]) -> EmbeddingResult:
+        waiting: _ProviderWait | None = None
+        while True:
+            try:
+                vectors = ask()
+            except ProviderError as error:
+                waiting = waiting or _ProviderWait(service, first_backoff_seconds)
+                # A probe names what is wrong and how to repair it.
+                probed = probe_embedding(client, service.routes)
+                if runtime.work_stopped(waiting.tell(probed if not probed.ok else ProbeResult(
+                        False, "embedding", error.code,
+                        "The embedding provider did not answer the check of the store",
+                        failure=failure_reason("", error)))):
+                    raise StartEnded from None
+            else:
+                if waiting is not None:
+                    waiting.tell(ProbeResult(True))
+                return vectors
+
+    return answer
+
+
 async def wait_for_providers(
     service: AgentService, client: httpx.Client, *,
     probe: Callable[[httpx.Client, ProviderRoutes], ProbeResult] = probe_providers,
@@ -731,30 +948,16 @@ async def wait_for_providers(
             loop.add_signal_handler(signum, stop.set)
         installed.append(signum)
     try:
-        backoff = first_backoff_seconds
+        waiting = _ProviderWait(service, first_backoff_seconds)
         while not stop.is_set():
             result = await asyncio.to_thread(probe, client, service.routes)
             if stop.is_set():
                 return False
-            service.state.probed(ok=result.ok, role=result.role, code=result.code,
-                                 hint=result.hint)
+            pause = waiting.tell(result)
             if result.ok:
-                routes = service.routes
-                notice({"status": "providers_ready", "chat_model": routes.chat.model,
-                        "chat_resolved_model": result.resolved_model,
-                        "judge_model": None if routes.judge is None else routes.judge.model,
-                        "embedding_model": routes.embedding.model})
                 return True
-            if result.code == "calibration_failed":
-                raise QuoteMemError("provider_unavailable", result.hint or "Calibration failed")
-            notice({"status": "providers_unavailable", "role": result.role,
-                    "code": result.code, "hint": result.hint,
-                    "retry_seconds": backoff}, error=True)
-            try:
-                await asyncio.wait_for(stop.wait(), timeout=backoff)
-            except TimeoutError:
-                pass
-            backoff = min(backoff * 2, MAX_PROBE_BACKOFF_SECONDS)
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(stop.wait(), timeout=pause)
         return False
     finally:
         for signum in installed:
@@ -793,18 +996,18 @@ def agent_runtime(
                                              early_parts=service.early_search)
         if options.search_profile == "interactive" else None,
         concurrency=options.concurrency,
-        recorded_query=lambda text, user_id: service.gateway.search_queries.recorded(
-            text, user_id),
+        recorded_query=service.gateway.privacy.recorded,
         forget_factory=ForgetService if service.gateway.sweeps is None
         else service.store.forgetting(service.gateway.sweeps.chat_watch),
     )
     def progress(step: str) -> None:
         service.state.opening_step(step)
-        notice({"status": "opening_step", **service.state.startup()})
+        service_log.phase("step", step=step)
 
     runtime.opening_progress = progress
     service.state.followups_running = runtime.followups_running
     service.state.add_forgets = runtime.add_forgets
+    service.state.swept_forgets = partial(runtime.add_forgets, swept=True)
     if service.gateway.spend is not None:
         runtime.followup_hold = service.gateway.spend.exhausted
     runtime.early_check = early_check_settings(service, check_client)
@@ -821,6 +1024,7 @@ def agent_runtime(
     service.state.early_check = early_check
 
     runtime.followup_store = service.store
+    service.store.finish_add = runtime.finish_add
 
     def overtaken() -> dict[str, int]:
         followups = runtime.followups
@@ -841,38 +1045,46 @@ def agent_runtime(
 
 def agent_front(
     service: AgentService, runtime: BenchRuntime, *,
-    repair_interval_seconds: float = AUTO_REPAIR_INTERVAL_SECONDS,
-) -> tuple[Callable[[ASGIApp], ASGIApp], _AutoRepair | None]:
+    housekeeping_interval_seconds: float = HOUSEKEEPING_INTERVAL_SECONDS,
+) -> tuple[Callable[[ASGIApp], ASGIApp], _Housekeeping]:
     """The ``wrap_app`` that binds the store to the started runtime and the gateway.
 
     Returns:
-        (the wrapper, the housekeeping thread it starts: the forget intent sweep, and the
-        automatic repair unless that is off). The caller sets the thread's ``stopped`` once
-        the runtime stops; in a folder that keeps or kept secrets that also stops the thread
-        the wrapper starts for the sweeps of forgotten kept values (``agent.value_sweeps``).
+        (the wrapper, the housekeeping thread it starts). The caller calls the thread's
+        ``stop`` once the runtime stops; in a folder that keeps or kept secrets that also
+        stops the thread the wrapper starts for the sweeps of forgotten kept values
+        (``agent.value_sweeps``).
     """
-    repair = _AutoRepair(service.store, service.repair_policy, repair_interval_seconds,
-                         service.gateway.sources, service.gateway.photos,
-                         service.gateway.place_models)
-    sweeps = service.gateway.sweeps
-    sweeper = None if sweeps is None else ValueSweeper(sweeps, repair.stopped)
+    housekeeping = _Housekeeping(
+        service.options.data_dir, service.store, housekeeping_interval_seconds,
+        service.gateway.sources,
+        service.gateway.photos, service.gateway.place_models, service.gateway.tracker,
+        runtime.resume_forgets)
+    if service.gateway.sweeps is not None:
+        housekeeping.value_sweeper = ValueSweeper(service.gateway.sweeps, housekeeping.stopped)
+    if service.gateway.removal is not None:
+        housekeeping.remover = Remover(service.gateway.removal, housekeeping.stopped)
 
     def front(app: ASGIApp) -> ASGIApp:
         service.store.attach(runtime.lifetime)
-        # Recover outstanding key deletions before any request or cloud copy.
-        repair.recover_photos()
-        repair.start()
+        # Before any request or cloud copy.
+        housekeeping.recover()
+        housekeeping.start()
+        threading.Thread(
+            target=service.gateway.finish_deletions, name="quotemem-user-deletions", daemon=True,
+            args=(service.options.port if is_loopback(service.options.host) else None,
+                  housekeeping.stopped)).start()
         if service.gateway.place_models is not None:
-            # Before serving: remove models whose memory photos went while it was stopped.
-            repair.sweep_place_models()
             service.gateway.place_models.jobs.start()
-        if sweeper is not None:
-            sweeper.start()
+        if housekeeping.value_sweeper is not None:
+            housekeeping.value_sweeper.start()
+        if housekeeping.remover is not None:
+            housekeeping.remover.start()
         if service.cloud is not None:
             service.cloud.start()
         return service.gateway.serving(app)
 
-    return front, repair
+    return front, housekeeping
 
 
 def request_stop() -> None:
@@ -891,20 +1103,14 @@ def tray_snapshot(service: AgentService) -> dict[str, object]:
     """The status document the tray reads every few seconds, without the event loop.
 
     The state's snapshot, plus the day's spend and the store details (cached by the store)
-    once the store is open, so the icon shows a reached spend cap, a quarantined user or a
-    forget that needs attention as ``/agent/status`` does.
+    once the store is open, so the icon shows a reached spend cap, a quarantined user, a
+    forget that needs attention or a disk that refuses as ``/agent/status`` does.
     """
     document = service.state.snapshot()
     gateway = service.gateway
     if gateway.spend is not None:
         document["spend"] = gateway.spend.snapshot()
-    store = gateway.store
-    if store is not None and gateway.inner is not None and store.open:
-        try:
-            details = store.details()
-        except QuoteMemError as error:
-            details = {"unavailable": error.code}
-        document["store"] = {**cast(dict[str, object], document["store"]), **details}
+    document["store"] = {**cast(dict[str, object], document["store"]), **gateway.store_details()}
     if service.cloud is not None:
         document["cloud"] = service.cloud.summary()
     return document
@@ -984,8 +1190,8 @@ async def serve_agent(
         probe: The provider probe (tests replace it).
         first_backoff_seconds: The first wait after a failed probe.
 
-    However it ends, the console's client records are written once more and the memory
-    sources' file is closed.
+    However it ends, the service's own files are closed (`AgentService.close_files`): before
+    the store's lock is free, when the store was opened.
     """
     try:
         return await _serve_agent(service, client, open_runtime, probe=probe,
@@ -994,18 +1200,7 @@ async def serve_agent(
         command = service.routes.embedding.command
         if isinstance(command, LocalModel):
             await asyncio.to_thread(command.close)
-        tracker = service.gateway.tracker
-        if tracker is not None:
-            await asyncio.to_thread(tracker.flush)
-        sources = service.gateway.sources
-        if sources is not None:
-            await asyncio.to_thread(sources.close)
-        photos = service.gateway.photos
-        if photos is not None:
-            await asyncio.to_thread(photos.close)
-        imports = service.gateway.imports
-        if imports is not None:
-            await asyncio.to_thread(imports.store.close)
+        await asyncio.to_thread(service.close_files)
 
 
 async def _serve_agent(
@@ -1015,7 +1210,7 @@ async def _serve_agent(
 ) -> int:
     listener = await bind_gateway(service)
     port = listener.port
-    notice({"status": "probing", "port": port})
+    service_log.phase("probing", port=port)
     tray = start_tray(service, port)
     try:
         return await _serve_bound(service, client, open_runtime, listener, port, probe=probe,
@@ -1045,9 +1240,11 @@ async def _serve_bound(
     if runtime is None:
         _begin_shutdown(service)
         return 0 if await drain_listener(listener) else 1
+    runtime.opening_answer = asked_until_answered(
+        service, client, runtime, first_backoff_seconds)
     service.state.enter(OPENING)
-    notice({"status": "opening", "port": port})
-    front, repair = agent_front(service, runtime)
+    service_log.phase("opening", port=port)
+    front, housekeeping = agent_front(service, runtime)
     recorded: list[str] = []
     console = service.gateway.console
     phone = console.phone if console is not None else None
@@ -1055,6 +1252,7 @@ async def _serve_bound(
     def opened(app: ASGIApp) -> ASGIApp:
         # serve_bench wraps the runtime once it started, so the store is open and its
         # lock held: no other service of this data directory runs when it is recorded.
+        service_log.hold_store()
         wrapped = front(app)
         if phone is not None:
             phone.start()
@@ -1069,6 +1267,7 @@ async def _serve_bound(
     importing = None if imports is None else asyncio.create_task(imports.run(stop_imports))
 
     photos = service.gateway.photos
+    tracker = service.gateway.tracker
 
     async def halt(clean: bool) -> None:
         _begin_shutdown(service)
@@ -1085,24 +1284,32 @@ async def _serve_bound(
             # only photos checked after the store's last change (``SubjectPhotos.records``).
             with contextlib.suppress(OSError, sqlite3.Error, QuoteMemError):
                 await asyncio.to_thread(photos.sweep, service.store)
+        if clean and tracker is not None:
+            # A tool's name is checked against the store, so one first seen just before the
+            # stop is written while the store is open.
+            await asyncio.to_thread(tracker.flush)
+
+    async def leave() -> None:
+        # The next service may open the folder once the store's lock is free, so every write
+        # beside the store ends before.
+        if importing is not None:
+            importing.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await importing
+        await asyncio.to_thread(housekeeping.stop)
+        if cloud is not None:
+            await asyncio.to_thread(cloud.stop)
+        await asyncio.to_thread(service.close_files)
 
     try:
         return await serve_bench(
             runtime, host=service.options.host, port=port, wrap_app=opened,
             listener=listener, on_failure=explain_failure, before_drain=halt,
+            before_close=leave,
         )
     finally:
         if phone is not None:
             await phone.close()
-        stop_imports.set()
-        if importing is not None:
-            importing.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await importing
-        if repair is not None:
-            repair.stopped.set()
-        if cloud is not None:
-            await asyncio.to_thread(cloud.stop)
         for nonce in recorded:
             with contextlib.suppress(OSError):
                 remove_address(service.options.data_dir.expanduser().resolve(), nonce)
@@ -1124,10 +1331,10 @@ def record_service_address(service: AgentService, port: int) -> str | None:
         nonce = record_address(service.options.data_dir.expanduser().resolve(), url,
                                release=__version__)
     except (OSError, QuoteMemError) as error:
-        notice({"status": "address_not_recorded", "error": type(error).__name__}, error=True)
+        service_log.fault(Place.ADDRESS_RECORD, error)
         return None
     service.gateway.address_nonce = nonce
-    notice({"status": "address_recorded", "url": url})
+    service_log.phase("address_recorded")
     return nonce
 
 
@@ -1146,22 +1353,45 @@ def run_agent(
     """
     limit_malloc_arenas()
     raise_descriptor_limit()
+    with service_log.installed(ignored=told_by_the_listener, data_dir=options.data_dir):
+        exit_code = _run_agent(options, environment, transport, async_transport)
+        service_log.stopped(exit_code)
+        return exit_code
+
+
+def _run_agent(
+    options: AgentServeOptions, environment: Mapping[str, str],
+    transport: httpx.BaseTransport | None, async_transport: httpx.AsyncBaseTransport | None,
+) -> int:
     service = compose(options, environment)
-    notice({"status": "agent_configured", "data_dir": str(local_path(options.data_dir)),
-            "token_source": service.state.store["token_source"],
-            "chat_model": service.routes.chat.model,
-            "embedding_model": service.routes.embedding.model,
-            "dimensions": service.config.embedding_dimensions,
-            "review": service.config.review_mode,
-            "privacy_data": None if service.secrets is None else service.secrets.setting.name})
-    view = service.check_routes or check_routes(service.routes)
-    with RoutedClient(service.routes, transport=transport) as client, RoutedClient(
+    routes, settings = service.routes, service.settings.now()
+    notice({"status": "settings", "settings": settings.logged()})
+    privacy = settings[PRIVACY_DATA]
+    service_log.configured(
+        chat_model=routes.chat.model,
+        judge_model=None if routes.judge is None else routes.judge.model,
+        embedding_model=routes.embedding.model,
+        local_model=isinstance(routes.embedding.command, LocalModel),
+        dimensions=service.config.embedding_dimensions,
+        add_mode=service.config.add_mode or DEFAULT_ADD_MODE, review=service.config.review_mode,
+        privacy=privacy.value, privacy_source=privacy.source, locked=settings.locked,
+        search_profile=options.search_profile, concurrency=options.concurrency,
+        early_search=service.early_search, multi_user=options.multi_user,
+        spend_capped=SpendLimits.of(settings).capped)
+    view = service.check_routes or check_routes(routes)
+    with RoutedClient(routes, transport=transport) as client, RoutedClient(
             view, transport=transport) as check_client:
         return asyncio.run(serve_agent(
             service, client,
             lambda: agent_runtime(service, client, async_transport=async_transport,
                                   check_client=check_client),
         ))
+
+
+CLOSED_TO_OTHERS: Final = (
+    "Other accounts of this computer could open the memory folder. Now only yours can. Nothing "
+    "in it was changed")
+"""What a start says once when it closed the folder (``platform_files``)."""
 
 
 def require_store_free(workspace: Path) -> None:
@@ -1174,13 +1404,8 @@ def require_store_free(workspace: Path) -> None:
     Raises:
         QuoteMemError: ``workspace_locked`` with `STORE_IN_USE`.
     """
-    try:
-        with exclusive_owner(workspace):
-            pass
-    except QuoteMemError as error:
-        if error.code == "workspace_locked":
-            raise QuoteMemError("workspace_locked", STORE_IN_USE) from None
-        raise
+    with exclusive_owner(workspace):
+        pass
 
 
 def _store_locked(error: BaseException) -> bool:
@@ -1199,11 +1424,14 @@ def _store_locked(error: BaseException) -> bool:
 
 
 def explain_failure(error: BaseException) -> None:
-    """Explain a store locked by another process or refused for its schema or settings."""
+    """Say why a start or the service ended and what to do; `quotemem start` and `status` read
+    the line back (core/autostart.mjs ``startFailure``)."""
+    from quotemem.agent.failures import failure_line
     from quotemem.agent.rebuild import describe_upgrade
 
     if _store_locked(error):
-        notice({"status": "failed", "code": "workspace_locked", "message": STORE_IN_USE},
-               error=True)
-    elif isinstance(error, QuoteMemError) and (hint := describe_upgrade(error.code)) is not None:
+        error = QuoteMemError("workspace_locked", STORE_IN_USE)
+    if isinstance(error, QuoteMemError) and (hint := describe_upgrade(error.code)) is not None:
         notice({"status": "store_unopenable", "code": error.code, **hint}, error=True)
+    else:
+        notice(failure_line(error, "start the service again"), error=True)

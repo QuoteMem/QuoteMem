@@ -13,13 +13,15 @@ import contextvars
 import json
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from importlib.resources import files
-from typing import Annotated, Final, cast
+from typing import Annotated, Final
 
 from pydantic import Field
 
 from quotemem.core.errors import QuoteMemError
+from quotemem.core.forget_consent import VOTE_ASKED, VOTE_PART
+from quotemem.decide.policy import NO_RULES, SCALE, RuleName, ballot, one_mind
 from quotemem.decide.typed_call import (
     Ballot,
     Bind,
@@ -27,7 +29,7 @@ from quotemem.decide.typed_call import (
     Inputs,
     Send,
     Spec,
-    call,
+    call_kept,
     prompt_digest,
 )
 from quotemem.forget.request_record import EffectAnswer
@@ -37,10 +39,11 @@ EFFECT_SCHEMA_ID: Final = "forget-effect-v1"
 MAX_EFFECTS: Final = 12
 """The rows of one page of votes."""
 _PAGES_AT_ONCE: Final = 4
+_READING: Final = "reading"
+"""The number of the page and the rules it is asked by, which no reader is shown: they tell two
+readings of the same rows apart (`typed_call.call_kept`)."""
 PROMPT: Final = (files("quotemem.forget") / "prompts" / "forget-effect-v1.txt"
                   ).read_text(encoding="utf-8")
-_ASKED: Final = "asked"
-_PART: Final = "part"
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,9 +63,13 @@ class Effect:
     about: tuple[str, ...] = field(default=(), repr=False)
     """The name the request says, where this whole memory is told of that person alone and does
     not say it (``StatementForget.who_about``). Never on a piece."""
+    line: int | None = None
+    """The number of the question's line that makes this change, where the message answers one.
+    Lines about two memories can lose the same words: "Elio" of each person called so."""
     page: int = 0
     """Rows of one page are shown together. A row as it stands and the same row without its
-    details are kept apart: side by side, the longer one is called partly asked for."""
+    details are kept apart: side by side, the longer one is called partly asked for. Rows read
+    again by the same rule stand on a page of another number."""
 
 
 class EffectRowV1(StrictModel):
@@ -81,7 +88,8 @@ class EffectReplyV1(StrictModel):
 def _render(inputs: Inputs, vote: Ballot) -> str:
     items = [{"id": handle, "now": candidate.fields["now"],
               "after": candidate.fields.get("after"),
-             **({"about": json.loads(names)} if (names := candidate.fields.get("about")) else {})}
+             **({"about": json.loads(names)} if (names := candidate.fields.get("about")) else {}),
+             **({"line": int(line)} if (line := candidate.fields.get("line")) else {})}
              for handle, candidate in vote.shown(inputs)]
     return json.dumps({"message": inputs.texts["message"],
                        "question": inputs.texts.get("question"),
@@ -102,38 +110,41 @@ _SPEC: Final = Spec(
     decision="forget_ask", prompt_version=EFFECT_SCHEMA_ID, prompt=PROMPT,
     prompt_digest=prompt_digest(PROMPT), schema_id=EFFECT_SCHEMA_ID, reply=EffectReplyV1,
     render=_render, read=_read, per_candidate=True, handle_prefix="e",
-    max_tokens=1024, timeout_ms=8000,
+    max_tokens=1024, timeout_ms=8000, scale=SCALE,
 )
 
 
 def _page(
     texts: Mapping[str, str], effects: Sequence[Effect], send: Send, bind: Bind,
+    rules: Mapping[str, RuleName],
 ) -> dict[str, tuple[EffectAnswer, ...]]:
-    """Every vote's answer for the rows of one page, ``()`` for each when the page failed."""
+    """The votes that count for each row of one page (`policy.ballot`), ``()`` for a row that too
+    few readers answered: a reader who gave no answer costs his own vote."""
     candidates = [Candidate(effect.memory_id, {
         "now": effect.now, **({} if effect.after is None else {"after": effect.after}),
-        **({"about": json.dumps(effect.about, ensure_ascii=False)} if effect.about else {})})
+        **({"about": json.dumps(effect.about, ensure_ascii=False)} if effect.about else {}),
+        **({} if effect.line is None else {"line": str(effect.line)})})
         for effect in effects]
     none: dict[str, tuple[EffectAnswer, ...]] = {effect.memory_id: () for effect in effects}
     try:
-        decision = call(_SPEC, Inputs(dict(texts), candidates), send=send, bind=bind,
-                        store_version=0, operation=bind(
-                            "decide-operation", [effect.memory_id for effect in effects]))
+        decision = call_kept(
+            replace(_SPEC, rules=rules),
+            Inputs({**texts, _READING: json.dumps([effects[0].page, sorted(set(rules.values()))])},
+                   candidates), send=send, bind=bind, store_version=0, operation=bind(
+                "decide-operation", [effect.memory_id for effect in effects]))
     except QuoteMemError as exc:
         if exc.code != "provider_unavailable":
             raise
         return none
     readings = [vote.readings for vote in decision.record.votes]
-    if len(readings) < 2 or None in readings:
-        return none
-    return {effect.memory_id: tuple(
-        cast(EffectAnswer, reading[effect.memory_id]) for reading in readings if reading)
-        for effect in effects}
+    return {effect.memory_id: ballot(
+        [None if reading is None else reading[effect.memory_id] for reading in readings],
+        rules.get(effect.memory_id, _SPEC.decision)) for effect in effects}
 
 
 def judge(message: str, effects: Sequence[Effect], *, send: Send, bind: Bind,
           question: str | None = None, original: str | None = None,
-          ) -> Mapping[str, tuple[EffectAnswer, ...]]:
+          rules: Mapping[str, RuleName] = NO_RULES) -> Mapping[str, tuple[EffectAnswer, ...]]:
     """What each vote says about each row a forget would take or change.
 
     The rows of each ``Effect.page`` go in pages of ``MAX_EFFECTS``, asked side by side. A
@@ -146,6 +157,7 @@ def judge(message: str, effects: Sequence[Effect], *, send: Send, bind: Bind,
         bind: The keyed content binder for the digests.
         question: The open question the message may answer.
         original: The request that question was about.
+        rules: The vote rule of a row that has another than ``forget_ask``'s, by its id.
 
     Returns:
         Mapping[str, tuple[EffectAnswer, ...]]: Every vote's answer by row id, in vote order;
@@ -164,10 +176,11 @@ def judge(message: str, effects: Sequence[Effect], *, send: Send, bind: Bind,
     pages = [rows[at:at + MAX_EFFECTS] for rows in apart
              for at in range(0, len(rows), MAX_EFFECTS)]
     if len(pages) < 2:
-        return _page(texts, effects, send, bind) if effects else {}
+        return _page(texts, effects, send, bind, rules) if effects else {}
     # Each page runs in a copy of the caller's context: its deadline and its budget.
     with ThreadPoolExecutor(max_workers=min(len(pages), _PAGES_AT_ONCE)) as pool:
-        asked = [pool.submit(contextvars.copy_context().run, _page, texts, page, send, bind)
+        asked = [pool.submit(contextvars.copy_context().run, _page, texts, page, send, bind,
+                             rules)
                  for page in pages]
         return {key: votes for page in asked for key, votes in page.result().items()}
 
@@ -186,9 +199,8 @@ def unasked(message: str, effects: Sequence[Effect], *, send: Send, bind: Bind,
     if effects and not any(votes.values()):
         return None
     if partial is not None:
-        partial.update(key for key, answers in votes.items() if _PART in answers)
-    return tuple(key for key, answers in votes.items()
-                 if not answers or any(answer != _ASKED for answer in answers))
+        partial.update(key for key, answers in votes.items() if VOTE_PART in answers)
+    return tuple(key for key, answers in votes.items() if not one_mind(answers, VOTE_ASKED))
 
 
 def advertise_effect(request: object) -> dict[str, object]:

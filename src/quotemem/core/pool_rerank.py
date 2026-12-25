@@ -114,7 +114,11 @@ def rerank_batches(count: int) -> list[range]:
 
 def _compact(text: str) -> str:
     text = " ".join(text.split())
-    return text if len(text) <= RERANK_TEXT_CHARS else text[:RERANK_TEXT_CHARS - 1] + "…"
+    if len(text) <= RERANK_TEXT_CHARS:
+        return text
+    from quotemem.agent.cut_values import clip
+
+    return clip(text, end=RERANK_TEXT_CHARS - 1) + "…"
 
 
 def rerank_message(query: str, candidates: Sequence[RerankCandidate], batch: range) -> str:

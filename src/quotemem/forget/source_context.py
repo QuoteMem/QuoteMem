@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import re
+from typing import TYPE_CHECKING, Final
 
 from quotemem.core.forget_reword import leaves_assignment
+from quotemem.core.statement import token_seq
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -12,6 +14,28 @@ if TYPE_CHECKING:
     from quotemem.core.entities import QuoteSpanV1
     from quotemem.forget.effect import Effect
     from quotemem.forget.request_record import UnitV1
+
+
+_GAP: Final = b"\xff"
+"""No text holds this byte."""
+
+
+def in_place(context: Sequence[QuoteSpanV1], texts: Mapping[QuoteSpanV1, str]) -> bytes | None:
+    """The bytes of some parts of one message, each at its place. What another change already
+    withholds between them is a gap; None where a part does not have the bytes it covers."""
+    joined = bytearray()
+    for part in context:
+        at = part.byte_start - context[0].byte_start
+        data = texts.get(part, "").encode()
+        if at < len(joined) or len(data) != part.byte_end - part.byte_start:
+            return None
+        joined += _GAP * (at - len(joined)) + data
+    return bytes(joined)
+
+
+def as_shown(raw: bytes) -> str:
+    """The text a reader sees of ``in_place`` bytes: a gap is an ellipsis."""
+    return re.sub(_GAP + b"+", "\N{HORIZONTAL ELLIPSIS}".encode(), raw).decode(errors="ignore")
 
 
 def source_loss(
@@ -25,26 +49,18 @@ def source_loss(
     """
     if unit.item is not None or not unit.now or not context or not unit.sources:
         return False
-    start = context[0].byte_start
-    joined = bytearray()
-    for part in context:
-        if part.byte_start != start + len(joined):
-            return False
-        data = texts.get(part, "").encode()
-        if len(data) != part.byte_end - part.byte_start:
-            return False
-        joined.extend(data)
-    raw = bytes(joined)
-    if raw != effect.now.encode():
+    start, raw = context[0].byte_start, in_place(context, texts)
+    if raw is None or as_shown(raw) != effect.now:
         return False
     low, high = unit.sources[0].byte_start, unit.sources[-1].byte_end
-    if not start <= low < high <= start + len(joined):
+    if not start <= low < high <= start + len(raw):
         return False
     expected = [(part.evidence_id, max(low, part.byte_start), min(high, part.byte_end))
                 for part in context if part.byte_start < high and part.byte_end > low]
     if expected != [(s.evidence_id, s.byte_start, s.byte_end) for s in unit.sources]:
         return False
     left, right = low - start, high - start
+    after = as_shown(raw[:left] + raw[right:])
     return (raw[left:right] == unit.now.encode()
-            and raw[:left] + raw[right:] == (effect.after or "").encode()
-            and not leaves_assignment(raw[right:].decode()))
+            and (after == effect.after if effect.after else not token_seq(after))
+            and not leaves_assignment(as_shown(raw[right:])))

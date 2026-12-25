@@ -586,6 +586,7 @@ def _close_judge_records(
     """
     from quotemem.core.controls import ControlRowV1
     from quotemem.core.judge_records import JudgeOutputLocatorV1
+    from quotemem.store.judge_records import output_locator_key
 
     calls, results = records.calls, records.results
     gone_calls = gone_calls | {
@@ -624,20 +625,18 @@ def _close_judge_records(
         row = writer.get_row("artifact", reference)
         if row is not None:
             found[reference] = ("artifact", row)
-    reader = writer.indexed_reader()
-    after: str | None = None
-    while True:
-        page = reader.judge_output_controls(scope[1], after=after)
-        for raw in page:
-            value = ControlRowV1.model_validate(raw).value
-            if not isinstance(value, JudgeOutputLocatorV1):
-                raise QuoteMemError("binding_mismatch", "A judge output locator has another value")
-            if value.result_ref in gone_results or value.output_ref in gone_outputs:
-                found[raw["key"]] = ("control", raw)
-                links += [(raw["key"], value.result_ref), (raw["key"], value.output_ref)]
-        if len(page) < 128:
-            break
-        after = page[-1]["key"]
+    for reference in sorted(gone_results):
+        result = results[reference]
+        raw = None if result.output_ref is None else writer.get_control(output_locator_key(
+            writer, scope[1], result.binding_digest, result.member_input_digest))
+        if raw is None:
+            continue
+        value = ControlRowV1.model_validate(raw).value
+        if not isinstance(value, JudgeOutputLocatorV1):
+            raise QuoteMemError("binding_mismatch", "A judge output locator has another value")
+        if value.result_ref in gone_results or value.output_ref in gone_outputs:
+            found[raw["key"]] = ("control", raw)
+            links += [(raw["key"], value.result_ref), (raw["key"], value.output_ref)]
     return _groups(writer, found, links)
 
 

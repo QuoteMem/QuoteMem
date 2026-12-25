@@ -3,12 +3,20 @@
 from __future__ import annotations
 
 import unicodedata
-from collections.abc import Callable, Mapping, Sequence, Set
+from collections.abc import Callable, Iterable, Mapping, Sequence, Set
+from itertools import pairwise
 
 from quotemem.core.entities import QuoteSpanV1
 from quotemem.core.forget_detail import detail_question, detail_values, quote_ranges
 from quotemem.core.forget_match import direct_user_tie
-from quotemem.core.forget_reword import listed_values, shows, thing_named
+from quotemem.core.forget_reword import (
+    assigns_only,
+    leaves_assignment,
+    listed_values,
+    shows,
+    thing_named,
+)
+from quotemem.core.placement import place
 from quotemem.core.privacy import (
     clause_pieces,
     clause_separator,
@@ -18,7 +26,6 @@ from quotemem.core.privacy import (
     shown_terms,
 )
 from quotemem.core.recall_agent import request_sentences
-from quotemem.core.shared_clause import own_stretches
 from quotemem.core.statement import token_contained, token_seq, token_spans
 from quotemem.forget.effect import Effect
 from quotemem.forget.last_offer import leaves_statement
@@ -260,7 +267,7 @@ def _shared_ranges(
         if common in row.statement and token_contained(common, row.statement):
             shared.append((low, high))
         else:
-            shared.extend((low + a, low + b) for a, b in own_stretches(common, row.statement))
+            shared.extend((low + a, low + b) for a, b in place(common, row.statement).told)
     return shared
 
 
@@ -274,7 +281,7 @@ def _clause_ranges(
     aligned = [run for u in owners if u.after is None and u.row in rows
                and rows[u.row].readable
                for run in ([(0, len(text.encode()))] if text == rows[u.row].statement
-                           else own_stretches(text, rows[u.row].statement))]
+                           else place(text, rows[u.row].statement).told)]
     # A phrase shared by two clauses cannot decide which was meant.
     # Read each neighbouring clause intact unless it is itself agreed.
     clauses = [piece for a, b in request_sentences(text)
@@ -419,6 +426,12 @@ def _retained_assertion(
     return False
 
 
+def _nameless(row: CandidateRow, quotes: Sequence[str], known: Iterable[str]) -> bool:
+    """Whether a memory says one of the known names and its quotes do not."""
+    said = [name for name in known if shows(row.statement, name)]
+    return bool(said) and not any(shows(text, name) for text in quotes for name in said)
+
+
 def source_clauses(
     units: Sequence[UnitV1], numbers: Set[int], rows: Mapping[str, CandidateRow],
     *, request: str, selected: Set[str], refused_rows: Set[str], unchecked: set[str],
@@ -426,12 +439,13 @@ def source_clauses(
     asked: Callable[[Sequence[Effect]], frozenset[str]], phrases: Sequence[str] = (),
     agreed_rows: Set[str] = frozenset(), names_asked: bool = False,
     positive: dict[tuple[int, str], list[QuoteSpanV1]] | None = None,
-    questions: dict[QuoteSpanV1, Effect] | None = None,
+    questions: dict[QuoteSpanV1, Effect] | None = None, choosing: bool = False,
 ) -> tuple[UnitV1, ...]:
     """A memory vote does not authorize taking a second clause in its source.
 
     Nor does a split clause keep a memory: one of ``agreed_rows``, which every vote asks for
     whole, goes though no clause of its quotes does. Their words stay readable and are named.
+    ``choosing``: the person is there to pick a memory in doubt the same way, by its number.
 
     With ``names_asked`` the request is for a name, and who bears it stays known: a memory that
     says nothing but the name takes only that out of its quote (`_name_places`).
@@ -453,6 +467,7 @@ def source_clauses(
     plans: dict[_Choice, list[QuoteSpanV1]] = {}
     own_parts: dict[_Choice, set[QuoteSpanV1]] = {}
     leads: dict[_Choice, dict[QuoteSpanV1, QuoteSpanV1]] = {}
+    fields: dict[_Choice, dict[QuoteSpanV1, QuoteSpanV1]] = {}
     for n, span in dict.fromkeys((u.n, s) for u in active for s in u.sources):
         text = texts.get(span, "")
         if not text or len(text.encode()) != span.byte_end - span.byte_start:
@@ -506,6 +521,12 @@ def source_clauses(
         own_parts[n, span] = spoken
         plans[n, span] = [p for p, _ in pieces]
         leads[n, span] = dict(_continued(pieces, ranges, partial))
+        for (label, _), (value, body) in pairwise(pieces):
+            gap = text.encode()[label.byte_end - span.byte_start:value.byte_start - span.byte_start]
+            if leaves_assignment(gap.decode()) and any(
+                    u.item and u.after is None and u.now and assigns_only(u.now, body)
+                    for u in owners):
+                fields.setdefault((n, span), {})[label] = value
         for part, body in pieces:
             if part not in shown and part not in spoken and part not in leads[n, span]:
                 shown[part] = Effect(f"source-{len(shown)}", body)
@@ -525,6 +546,11 @@ def source_clauses(
         spoken = own_parts[key]
         kept = [p for p in parts if p in spoken or (lead := leads[key].get(p, p)) in spoken
                 or lead not in contested and shown[lead].memory_id in agreed]
+        # A vote on the label alone cannot settle the assignment it introduces.
+        for label, value in fields.get(key, {}).items():
+            if label in kept and value not in kept:
+                kept.remove(label)
+                unchecked.add(shown[leads[key].get(value, value)].memory_id)
         if len(kept) != len(parts):
             return kept
         # Preserve one authorization when it was wholly approved. Splitting
@@ -550,20 +576,28 @@ def source_clauses(
             p for s in unit.sources for p in allowed.get((unit.n, s), [s])))
         if parts == unit.sources:
             return unit
-        if not parts and unit.after is None and unit.item is not None and unit.row in agreed_rows:
+        whole = unit.item is not None and unit.after is None
+        disputed = whole and any(
+            p in contested for s in unit.sources for p in plans.get((unit.n, s), ()))
+        agreed_on = unit.row in agreed_rows
+        if not parts and whole and (agreed_on or choosing and not disputed):
             clauses = [shown[p].memory_id for s in unit.sources
                        for p in plans.get((unit.n, s), ()) if p in shown]
             # A unanimous refusal of every piece of a distinct, retained
-            # assertion leaves nothing to mask. Keep actual ballot gaps.
-            if unchecked.isdisjoint(clauses) and not (unit.row in rows and all(
-                    all(p in shown for p in plans[unit.n, s])
-                    and _retained_assertion(
-                        s, texts[s], rows[unit.row], rows, refused_rows, request)
-                    for s in unit.sources)):
-                unchecked.update(clauses[:1])
-            return unit.model_copy(update={"sources": (), "exact_sources": True})
-        if not parts and (unit.item is None or unit.after is not None or not any(
-                p in contested for s in unit.sources for p in plans.get((unit.n, s), ()))):
+            # assertion leaves nothing to mask, and neither does one of words that
+            # do not say the name asked for. Keep actual ballot gaps.
+            if unchecked.isdisjoint(clauses) and not (unit.row in rows and (
+                    names_asked and _nameless(
+                        rows[unit.row], [texts[s] for s in unit.sources], known)
+                    or all(all(p in shown for p in plans[unit.n, s])
+                           and _retained_assertion(
+                               s, texts[s], rows[unit.row], rows, refused_rows, request)
+                           for s in unit.sources))):
+                unchecked.update(clauses)
+            return unit.model_copy(update={
+                "sources": (), "exact_sources": True,
+                "choosable": unit.choosable or not agreed_on})
+        if not parts and not disputed:
             return unit.model_copy(update={"protected": True})
         return unit.model_copy(update={"sources": parts, "exact_sources": True})
 

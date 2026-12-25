@@ -54,8 +54,9 @@ and a digest of each original message its memories quote (``api.subject_reads``)
 rebuild replays with the same ids. ``agent.photo_transfer`` writes them into an export and
 `adopt` attaches them to the live subjects of the rebuilt store that match strongly and
 mutually (`_assign`); one with no such match, or whose subject a forget took, is dropped.
-An export and the cloud copy carry only the photos of users settled at the forget marks and
-the change count read with the store (`records`, `prune_copy`).
+An export carries only the photos of users settled at the forget marks and the change count
+read with the store (`records`); the cloud copy, made while the store moves on, those settled
+at these marks and at that count or a later one (`prune_copy`).
 
 Nothing here logs or returns a name, a memory or a picture's bytes outside the serving
 reads: receipts carry ids, revisions and sizes.
@@ -69,6 +70,7 @@ import json
 import secrets
 import sqlite3
 import struct
+import threading
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import StrEnum, auto
@@ -116,6 +118,7 @@ from quotemem.agent.media_vault import (
     shred_seq,
 )
 from quotemem.agent.photo_debt import PhotoDebt
+from quotemem.core import service_log
 from quotemem.core.errors import QuoteMemError
 
 if TYPE_CHECKING:
@@ -311,9 +314,10 @@ class SubjectPhotos(Attachments):
                         return 0
                     if debt.plan is not None:
                         from quotemem.agent.admin import AgentStore
+                        from quotemem.core.forget_outcome import VERIFIED
 
-                        verified = isinstance(store, AgentStore) and store.statement_verified(
-                            user, debt.plan)
+                        verified = isinstance(store, AgentStore) and (
+                            store.statement_outcome(user, debt.plan) == VERIFIED)
                     else:
                         view = store.live_moments(user)
                         verified = (debt.target is not None and debt.target not in view.memories
@@ -369,7 +373,7 @@ class SubjectPhotos(Attachments):
                                                state[1])
         settled, generation, settled_seq = (None, 0, None) if held is None else held
         # The mark and the count first: a forget or an Add committed after them makes them
-        # stale, never the subjects read after them.
+        # stale, never the subjects read after them. A stale count only settles again.
         mark = mark_text(store.forget_mark(user_id))
         seq = store.change_seq()
         if not force and resolved is None and mark is not None and (
@@ -384,7 +388,7 @@ class SubjectPhotos(Attachments):
         live = view.subjects
         if withholding or store.withholding(user_id):
             return _Settled(0, live, mark, seq, complete=False)
-        if mark_text(store.forget_mark(user_id)) != mark or store.change_seq() != seq:
+        if mark_text(store.forget_mark(user_id)) != mark:
             raise PhotoError("photos_settling", "Memories changed. Try again")
         if not has_items:
             return _Settled(0, live, mark, seq, complete=True, view=view)
@@ -516,19 +520,23 @@ class SubjectPhotos(Attachments):
                     (keys, namers, int(change.fate == Fate.REVIEW), photo_id))
         return stale
 
-    def sweep(self, store: PhotoStore) -> tuple[int, int]:
-        """Settle every user with photos; ``(photos shredded, users that could not be
-        read)``. Nothing is read while the store is not open."""
-        shredded = failed = 0
-        if not store.open:
-            return shredded, failed
+    def sweep(self, store: PhotoStore,
+              stopped: threading.Event | None = None) -> int:
+        """Settle every user with photos and say how many photos were shredded; a user who
+        could not be read is told to the log and comes again with the next sweep. Nothing is
+        read while the store is not open, and no other user once ``stopped``."""
+        shredded = 0
+        if not store.open or (stopped is not None and stopped.is_set()):
+            return shredded
         self.reclaim()
         for user_id in self.debts.users().union(self.users()):
+            if stopped is not None and stopped.is_set():
+                break
             try:
                 shredded += self.settle(user_id, store)
-            except (OSError, QuoteMemError, sqlite3.Error, ValueError, RuntimeError):
-                failed += 1
-        return shredded, failed
+            except (OSError, QuoteMemError, sqlite3.Error, ValueError, RuntimeError) as error:
+                service_log.not_done(service_log.Place.SUBJECT_PHOTOS_SWEEP, error)
+        return shredded
 
     def _served(self, user_id: str, store: PhotoStore) -> _Settled:
         """Read the live subjects and settle the user at them, so a photo whose subject is

@@ -30,6 +30,7 @@ from pydantic import ConfigDict, Field, ValidationError, field_validator, model_
 from quotemem.api.memory_many import (
     ForgetIdentityV1,
     MemoryManyConfirmV1,
+    MemoryManyEntryV1,
     MemoryManyOperations,
     MemoryManyPreparedV1,
     MemoryManyPrepareV1,
@@ -39,7 +40,7 @@ from quotemem.api.memory_many import (
 )
 from quotemem.core.entities import QuoteSpanV1
 from quotemem.core.errors import QuoteMemError
-from quotemem.core.forget import ForgetReceiptV3
+from quotemem.core.forget import ForgetAccountV1, ForgetReceiptV3
 from quotemem.core.forget_match import Exclusion
 from quotemem.core.forget_pick import (
     FORGET_PICK_PROMPT_VERSION,
@@ -147,6 +148,7 @@ class MemoryForgetResponseV2(StrictModel):
     receipt_ref: ArtifactId
     receipt: ForgetReceiptV3
     scope_state: Literal["ready", "maintenance_pending"]
+    account: Annotated[ForgetAccountV1 | None, Field(exclude_if=lambda value: value is None)] = None
 
 
 class MatchReplyV1(StrictModel):
@@ -159,8 +161,22 @@ class MatchReplyV1(StrictModel):
     same: bool
 
 
-class MemoryForgetStatementPrepareRequestV1(StrictModel):
-    """Name a statement or conversation to forget in the authenticated user scope."""
+class _SourceSelection(StrictModel):
+    """Pin the current versions whose whole source messages the user wants to delete."""
+
+    delete_sources: list[MemoryManyEntryV1] | None = Field(
+        default=None, min_length=1, max_length=100, exclude_if=lambda v: v is None)
+
+    @field_validator("delete_sources")
+    @classmethod
+    def unique_sources(cls, rows: list[MemoryManyEntryV1] | None) -> list[MemoryManyEntryV1] | None:
+        if rows and len({row.memory_id for row in rows}) != len(rows):
+            raise ValueError("Select each memory once")
+        return rows
+
+
+class MemoryForgetStatementPrepareRequestV1(_SourceSelection):
+    """Name a statement, conversation or set of memories whose messages go."""
 
     model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
     schema_version: Literal[1]
@@ -192,7 +208,9 @@ class MemoryForgetStatementPrepareRequestV1(StrictModel):
                 raise ValueError("Replay requires the original read and one late Add")
         if self.choose_ref is not None and self.match_reply is not None:
             raise ValueError("A numbered reply cannot change its target")
-        if self.conversation is None:
+        if self.delete_sources and self.conversation is not None:
+            raise ValueError("Select messages or a conversation")
+        if self.conversation is None and not self.delete_sources:
             if not self.statement:
                 raise ValueError("Missing forget target")
         elif self.model_fields_set & {"statement", "request_key", "match_reply", "choose_ref"}:
@@ -233,7 +251,7 @@ MAX_FORGET_TARGETS = 64
 other memories it finds stating the statement."""
 
 
-class MemoryForgetStatementRequestV1(StrictModel):
+class MemoryForgetStatementRequestV1(_SourceSelection):
     """Confirm a prepared statement plan exactly as prepared; never inferred from text.
 
     ``plan_binding`` is the workspace's keyed binding of the whole plan (principal,
@@ -282,7 +300,9 @@ class MemoryForgetStatementRequestV1(StrictModel):
 
     @model_validator(mode="after")
     def forgets_something(self) -> Self:
-        if self.conversation is not None:
+        if self.delete_sources and self.conversation is not None:
+            raise ValueError("Select messages or a conversation")
+        if self.conversation is not None or self.delete_sources:
             if not self.spans or self.span_intent or self.bundled or self.statement:
                 raise ValueError("A conversation plan selects whole messages")
             return self
@@ -399,11 +419,12 @@ class ForgetProgressV1(StrictModel):
 
 
 class ConversationCountsV1(StrictModel):
-    """Message and memory counts for one whole conversation."""
+    """Message and memory counts for a conversation or a set of whole messages."""
 
     messages: NonNegativeInt
     memories_forgotten: NonNegativeInt
     memories_kept: NonNegativeInt
+    shared: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 CHOOSE: Final = "choose"
@@ -494,6 +515,9 @@ class MemoryForgetStatementPreparedV1(StrictModel):
                         Field(exclude_if=lambda value: not value)] = []
     """The memories outside the targets the confirmation may leave unreadable (``agent``
     mode): a kept memory whose only support the forget withholds."""
+    account: Annotated[ForgetAccountV1 | None, Field(exclude_if=lambda value: value is None)] = None
+    """For ``nothing_matched``: why nothing goes, and what looked close and stays. For a
+    question: what may be meant too and no line takes."""
 
     @model_validator(mode="after")
     def plan_fields(self) -> Self:
@@ -530,13 +554,11 @@ def unasked_notice(request: str, statements: Sequence[str]) -> str:
     return "\n".join(lines)
 
 
-WORDS_WITHHELD = "No memory matched. The words that tell it in your messages are withheld."
+WORDS_WITHHELD = ("No memory was read as telling this. The words that tell it in your messages are "
+                  "withheld.")
 """What a report says when a request took words of messages and no memory."""
 PART_IS_DONE = "What was clear is already forgotten. The lines are what is left to decide."
 """What a report says beside a question when the request has changed something already."""
-PART_WAITS = ("Nothing has changed yet. One line takes only what is clear. Every other line that "
-              "takes something takes that too.")
-"""What a report says beside a question when what was clear waits for the answer."""
 SPELLING_HELP: Final = (
     "If this is the same person, ask to forget their name using the spelling shown here."
 )
@@ -619,6 +641,7 @@ class MemoryForgetStatementResponseV1(StrictModel):
                                                    exclude_if=lambda value: not value)] = []
     """What a hook that stopped the forget said remains (``incomplete``): surfaces, rows, kinds
     and counts, never text."""
+    account: Annotated[ForgetAccountV1 | None, Field(exclude_if=lambda value: value is None)] = None
 
 
 MAX_READ_TEXT_CHARS = 4000
@@ -680,21 +703,34 @@ class MemoryForgetReadResponseV1(StrictModel):
 
     ``status`` is the request parse's own answer for the message: ``yes`` when it settled at
     least one request, ``unsure`` when a sentence may be one and it did not settle it
-    (nothing is forgotten, and nothing is hidden), and ``no`` when it asks nothing.
+    (nothing is forgotten, and nothing is hidden), and ``no`` when it asks nothing. A message
+    no model answers about has no status: the read is ``provider_unavailable``, unless a
+    sentence begins as a request does, which is ``unsure``. A message the provider refuses
+    to read is ``unsure`` without ``requests``: whether it asks is not known, and no later
+    read tells it.
     ``unsettled`` says whether any sentence stayed unsettled, also beside settled requests.
+    ``pick`` says how the shown list ended that the message came after and took nothing of. A
+    message that is wholly a pick took no line (``none``) or came when the list was over
+    (``expired``). One about something else ended the list (``other``) and is read as well:
+    the other fields are of that reading. ``unread`` stands for that reading while no model
+    answers about the message: the list is over, and what the message asks is not known yet.
     """
 
     model_config = ConfigDict(frozen=True)
     schema_version: Literal[1] = 1
     progress: Annotated[ForgetProgressV1 | None,
                         Field(exclude_if=lambda v: v is None)] = None
-    status: RequestAnswer | Literal["choose"]
+    status: RequestAnswer | Literal["choose", "unread"]
     choices: Annotated[list[ForgetChoiceV1], Field(max_length=5, repr=False,
                                                    exclude_if=lambda v: not v)] = []
     choose_ref: ContentDigest | None = Field(default=None, repr=False,
                                             exclude_if=lambda v: v is None)
     requests: Annotated[list[ForgetReadRequestV1], Field(max_length=MAX_READ_REQUESTS)]
     unsettled: bool = False
+    pick: Annotated[Literal["none", "other", "expired"] | None,
+                    Field(exclude_if=lambda v: v is None)] = None
+    account: Annotated[ForgetAccountV1 | None, Field(exclude_if=lambda v: v is None)] = None
+    """For ``choose``: what may be meant too and no line takes."""
 
     @model_validator(mode="after")
     def consistent_choices(self) -> Self:
@@ -758,7 +794,8 @@ def parse_memory_forget_request[RequestT: ForgetRequest](
     """Validate wire or SDK input while dropping payload-bearing validation errors."""
     if isinstance(raw, StrictModel):
         payload = dict(raw.__dict__)
-        if isinstance(raw, MemoryForgetStatementPrepareRequestV1) and raw.conversation:
+        if isinstance(raw, MemoryForgetStatementPrepareRequestV1) and (
+                raw.conversation or raw.delete_sources):
             # Omitted defaults are not a second form when revalidating the SDK model.
             for key in ("statement", "match_reply", "request_key", "choose_ref"):
                 if key not in raw.model_fields_set and not payload.get(key):

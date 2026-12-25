@@ -24,25 +24,22 @@ and the Writer's retirement token read before those rows were read, exactly as a
 is (``row_cache.ScanMemo``): an erasure retires each row it changes, and
 ``Writer.release_erased_caches`` drops the records of retired rows with the other proofs.
 
-The setting ``QUOTEMEM_FORGET_INDEX`` is ``off`` (records are not used), ``shadow`` (the scans
-decide as before; beside each, the record is asked, and a row the scan found something in that
-the record would have skipped is logged by its id and counted) or ``on`` (a row its record
-rules out is not scanned). Under ``on`` every `AUDIT_EVERY`-th reader also runs in shadow, and
-one mismatch switches the records off for the rest of the process.
+A row its record rules out is not scanned. One reader in `AUDIT_EVERY` scans every row all the
+same and compares: a row the scan found something in that its record would have skipped is
+counted by the reader, and one such mismatch switches the records off for the rest of
+the process.
 """
 
 from __future__ import annotations
 
 import hashlib
-import logging
-import os
 import secrets
 import threading
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from enum import StrEnum, auto
 from typing import TYPE_CHECKING, Any, Final
 
+from quotemem.core import service_log
 from quotemem.store.row_cache import RowCache
 
 if TYPE_CHECKING:
@@ -51,24 +48,13 @@ if TYPE_CHECKING:
     from quotemem.forget_kernel.surfaces import Row
 
 
-class Mode(StrEnum):
-    """How the records are used."""
-
-    OFF = auto()
-    SHADOW = auto()
-    ON = auto()
-
-
-SETTING: Final = "QUOTEMEM_FORGET_INDEX"
-DEFAULT: Final = Mode.ON
 AUDIT_EVERY: Final = 16
-"""Under ``on``, one reader in this many compares every row with its scan."""
+"""One reader in this many compares every row with its scan."""
 OCCURRENCE_BYTES: Final = 256 * 1024 * 1024
 """Resident bytes of records before new ones are no longer kept (their rows are then read as
 without records)."""
 BITS_PER_CHARACTER: Final = 16
 MIN_BITS: Final = 256
-LOG: Final = logging.getLogger("quotemem.forget_index")
 _KEY: Final = secrets.token_bytes(32)
 _DIGEST_BYTES: Final = 16
 _UTF8: Final = "utf-8"
@@ -79,12 +65,6 @@ _SENTENCE_BYTES: Final = 96
 Keys = tuple[tuple[str, str], ...]
 Sentences = tuple[tuple[int, int, bool], ...]
 """A part's sentence ranges, in characters, each with whether it is a forget request."""
-
-
-def mode() -> Mode:
-    """The setting's value; anything else than its three words is the default."""
-    value = os.environ.get(SETTING, "").strip().lower()
-    return Mode(value) if value in tuple(Mode) else DEFAULT
 
 
 def text_digest(text: str) -> bytes:
@@ -174,7 +154,7 @@ class Occurrences:
         self.skipped = 0
         """Rows not scanned because their record ruled them out."""
         self.disabled = False
-        """Set by the first mismatch under ``on``: the scans decide again."""
+        """Set by the first mismatch: the scans decide again."""
 
     def __len__(self) -> int:
         with self._lock:
@@ -207,24 +187,18 @@ class Occurrences:
                 self._bytes -= self._records.pop(key).size
         return len(stale)
 
-    def start(self) -> tuple[Mode, bool]:
-        """A new reader's mode and whether it compares every row with its scan."""
-        chosen = mode()
-        if chosen is Mode.OFF or self.disabled:
-            return Mode.OFF, False
-        if chosen is Mode.SHADOW:
-            return chosen, True
+    def start(self) -> bool:
+        """Count a new reader: whether it compares every row with its scan."""
         with self._lock:
             self._readers += 1
-            return chosen, self._readers % AUDIT_EVERY == 1
+            return self._readers % AUDIT_EVERY == 1
 
-    def mismatch(self, rule: str, row_ref: str) -> None:
-        """Count and log (ids only) a row its record would have skipped wrongly."""
+    def mismatch(self, reader: type[KernelReader | SentenceReader]) -> None:
+        """Count the mismatch, disable the records and report which reader found it."""
         with self._lock:
             self.mismatches += 1
-            if mode() is Mode.ON:
-                self.disabled = True
-        LOG.error("forget index mismatch rule=%s row=%s", rule, row_ref)
+            self.disabled = True
+        service_log.fault(service_log.Place.FORGET_RECHECK, None, file=reader)
 
     def record(self, keys: Keys, text: str, token: int) -> _Record:
         """The record of ``text``, read from the rows ``keys`` at or after ``token``: the kept
@@ -273,8 +247,6 @@ _ROW_KINDS: Final[Mapping[str, str]] = {
     "memory_head": "item", "revision": "revision", "entity_name": "entity_name",
 }
 _EVIDENCE: Final = "evidence"
-KERNEL_RULE: Final = "kernel_needles"
-SENTENCE_RULE: Final = "request_sentences"
 
 
 def _row_keys(row: Row) -> Keys | None:
@@ -295,7 +267,7 @@ class KernelReader:
 
         self._table = table
         self._token = table.token
-        self._mode, self._audit = table.start()
+        self._audit = table.start()
         self._matcher = matcher
         self._probes = {view: Probe(text for _, text in pairs)
                         for view, pairs in matcher.pairs.items()}
@@ -332,8 +304,8 @@ class KernelReader:
         return any(probe.may_occur(record.views[view]) for view, probe in self._probes.items())
 
     def scan(self, row: Row) -> list[Hit]:
-        """The matcher's hits on ``row``; under ``on``, none for a row its record rules out."""
-        if self._mode is Mode.OFF or self._table.disabled:
+        """The matcher's hits on ``row``; a row its record rules out has none."""
+        if self._table.disabled:
             return self._matcher.scan(row)
         may = self.may_hit(row)
         table = self._table
@@ -343,14 +315,15 @@ class KernelReader:
         found = self._matcher.scan(row)
         table.checked += 1
         if found and not may:
-            table.mismatch(KERNEL_RULE, row.row_ref)
+            table.mismatch(KernelReader)
         return found
 
 
 def kernel_reader(store: object, matcher: Matcher) -> KernelReader | None:
-    """A reader for one verdict, or None when the records are off or the store keeps none."""
+    """A reader for one verdict, or None when the records are switched off or the store keeps
+    none."""
     table = of(store)
-    if table is None or table.disabled or mode() is Mode.OFF:
+    if table is None or table.disabled:
         return None
     return KernelReader(table, matcher)
 
@@ -362,7 +335,7 @@ class SentenceReader:
     """One walk's use of the records: each part's sentence ranges and request flags.
 
     ``cut`` gives a text's sentence ranges and ``asks`` says whether a sentence is a forget
-    request; with the records off, a call is exactly those two functions.
+    request; without records, a call is exactly those two functions.
     """
 
     def __init__(self, store: object, cut: Callable[[str], Sequence[tuple[int, int]]],
@@ -372,7 +345,7 @@ class SentenceReader:
         self._cut = cut
         self._asks = asks
         self._token = 0 if table is None else table.token
-        self._mode, self._audit = (Mode.OFF, False) if table is None else table.start()
+        self._audit = table is not None and table.start()
 
     def _read(self, text: str) -> Sentences:
         return tuple((start, end, self._asks(text[start:end])) for start, end in self._cut(text))
@@ -381,7 +354,7 @@ class SentenceReader:
         """The sentence ranges of the part ``row`` (its ``text``), each with its request flag."""
         text: str = row["text"]
         table = self._table
-        if table is None or self._mode is Mode.OFF or table.disabled:
+        if table is None or table.disabled:
             return self._read(text)
         record = table.record(((_EVIDENCE, str(row["object_id"])),), text, self._token)
         kept = record.sentences
@@ -395,5 +368,5 @@ class SentenceReader:
         fresh = self._read(text)
         table.checked += 1
         if fresh != kept:
-            table.mismatch(SENTENCE_RULE, str(row["object_id"]))
+            table.mismatch(SentenceReader)
         return fresh

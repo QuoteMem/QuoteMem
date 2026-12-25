@@ -30,7 +30,6 @@ every vowel sign, so that different names such as राम and रोम shared
 
 from __future__ import annotations
 
-import functools
 import hashlib
 import re
 import unicodedata
@@ -105,7 +104,6 @@ MAX_WITHHELD_SPANS: Final = 256
 MAX_TOMBSTONE_SOURCES: Final = 256  # Evidence a tombstone cites
 MAX_ENTITY_BINDINGS: Final = 128
 MAX_REENTRY: Final = 64
-MAX_ARTIFACT_BODY_CHARS: Final = 262_144
 MAX_MESSAGE_BYTES: Final = 1_048_576
 
 ERASED_DIGEST: Final = "0" * 64
@@ -190,6 +188,18 @@ _TOKEN = re.compile(
     f"|[{_SEA}](?<=\\w)[{_MARKS}]*"
     f"|{SPACED_WORD}+(?:(?=[^\\x00-\\x7f])[{_MARKS}]+{SPACED_WORD}*)*"
 )
+_NUMBER = re.compile(r"(?<!\w)(?<!\d[.,:'’])\d+(?:[.,:'’]\d+)+\w*")
+_GROUPED = dict.fromkeys(map(ord, ".,:'’"), "x")
+_CURRENCY = "$¢-¥฿\u20a0-\u20cf"
+_SIGN = f"[{_CURRENCY}#%+<=>~±≈≤≥-]"
+_SIGNED_WORD = r"[^\W\u0e00-\U0003ffff]"  # No character of a script without spaces is one.
+_WRITTEN = re.compile(
+    rf"(?:(?<!{_SIGNED_WORD})(?<!{_SIGN}){_SIGN}+)?(?P<word>{_SIGNED_WORD}+)"
+    rf"(?:{_SIGN}+(?!{_SIGN}|{_SIGNED_WORD}))?")
+"""A word with the signs that touch it ("$500", "-5", "C++"). Signs with a word on each side
+join the two and belong to neither ("3-4", "x=5")."""
+_UNIT = re.compile(rf"[{_CURRENCY}]|#(?=\w)|(?<=\w)%")
+"""A sign that a word can stand for beside the number ("500 euros", "number 4", "10 percent")."""
 _OWN = re.compile(f"[{_CJK}{_SEA}]")
 _OWN_SEA = re.compile(f"[{_SEA}]")
 _DIGEST_EDGES = " .,;:!?…、。！，：；？"
@@ -227,7 +237,8 @@ def canonical_statement(text: str) -> str:
         )
     if not any(char.isalnum() for char in canonical):
         raise ValueError("A statement needs at least one letter or digit")
-    if any(
+    # Every control, surrogate, private-use and bidi control character is unprintable.
+    if not canonical.isprintable() and any(
         char in _BIDI_CONTROLS or unicodedata.category(char) in _FORBIDDEN_CATEGORIES
         for char in canonical
     ):
@@ -254,11 +265,14 @@ def fit_statement(text: str) -> str:
     canonical = " ".join(unicodedata.normalize("NFC", text).split())
     if len(canonical) <= MAX_STATEMENT_CHARS:
         return text
+    from quotemem.agent.cut_values import clip
+
     head = canonical[:MAX_STATEMENT_CHARS]
     clause = max(head.rfind("; "), head.rfind(". "))
     if clause >= MAX_STATEMENT_CHARS // 2:
-        return f"{head[:clause].rstrip(' ,:;.')}."
-    return f"{head[:MAX_STATEMENT_CHARS - 1].rsplit(' ', 1)[0].rstrip(' ,:;.')}…"
+        return f"{clip(canonical, end=clause).rstrip(' ,:;.')}."
+    word = len(head[:MAX_STATEMENT_CHARS - 1].rsplit(" ", 1)[0])
+    return f"{clip(canonical, end=word).rstrip(' ,:;.')}…"
 
 
 def statement_digest(text: str) -> str:
@@ -359,6 +373,49 @@ def token_spans(text: str, *, original: bool = False) -> list[tuple[str, int, in
     source = text if original else folded(text)
     return [(folded(match.group()) if original else match.group(), *match.span())
             for match in _written_tokens(source)]
+
+
+def number_spans(text: str) -> list[tuple[int, int]]:
+    """Where the numbers written in several groups stand, no space in them: "1,250", "6:40".
+    The ends of a range and the parts of a date are numbers of their own ("3-4", "5/12")."""
+    return [found.span() for found in _NUMBER.finditer(text)]
+
+
+def whole_numbers(text: str) -> str:
+    """``text`` with each number a token of its own, whatever marks its groups: "1,250" and
+    "1.250" as "1x250", "6:40" as "6x40"."""
+    return _NUMBER.sub(lambda found: found.group().translate(_GROUPED), text)
+
+
+@privacy_epoch.memo(maxsize=1 << 12)
+def _signs(text: str) -> dict[str, set[tuple[str, str]]]:
+    """How a text writes each of its words: with its signs less the `_UNIT`, and those."""
+    found: dict[str, set[tuple[str, str]]] = {}
+    for written in _WRITTEN.finditer(whole_numbers(folded(text)).replace("\u2212", "-")):
+        said = written.group()
+        found.setdefault(written["word"], set()).add(
+            (_UNIT.sub("", said), "".join(_UNIT.findall(said))))
+    return found
+
+
+def keeps_signs(text: str, other: str) -> bool:
+    """Whether ``other`` writes the words it shares with ``text`` with the same signs.
+
+    `token_seq` holds no sign, so "$500" and "€500", "-5" and "5", "C++" and "C#" or "O+" and
+    "O-" are the same token of two different facts. A unit that only one of the two writes as
+    a sign is no difference: the other says it in a word ("$500" and "500 dollars").
+
+    Examples:
+        ```python
+        assert not keeps_signs("The rent is $500.", "The rent is €500.")
+        assert keeps_signs("The rent is $500.", "The rent is 500 dollars.")
+        ```
+    """
+    held = _signs(other)
+    return all(any(said == kept and (unit == given or not unit or not given)
+                   for kept, given in held[word])
+               for word, forms in _signs(text).items() if word in held
+               for said, unit in forms)
 
 
 def own_token(token: str) -> bool:
@@ -709,11 +766,3 @@ def mint_key(owner_run_id: str, unit_no: int, local_key: str) -> str:
             local_key]))`` in lowercase hex.
     """
     return _sha256(["aml-mint-v1", owner_run_id, unit_no, local_key])
-
-
-@functools.lru_cache(maxsize=4096)
-def declaration_keys(owner_run_id: str, unit_no: int) -> frozenset[str]:
-    """Return the keys one extraction unit mints its declarations under (`mint_key` of
-    ``N1``..``N32``), so a key that is none of them was minted for something else."""
-    return frozenset(mint_key(owner_run_id, unit_no, f"N{number}")
-                     for number in range(1, MAX_NEW_ENTITIES + 1))

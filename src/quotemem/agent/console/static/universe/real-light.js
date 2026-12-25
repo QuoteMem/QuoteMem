@@ -1,4 +1,4 @@
-/* QuoteMem memory universe: the real skin's light, looked up for less (imported by real-env.js only).
+/* The real skin's light, looked up for less (imported by real-env.js only).
 
    Every lit surface of the real skin asks for the same three things: the sun's shadow, the light the
    place bounces (the probe grid, the light-probe grid add-on) and the sky's reflection. These are

@@ -1,23 +1,12 @@
-/* QuoteMem memory universe: what stands about a real place's square (imported by real-twin.js only, where the pack has any).
+/* What stands about a real place's square (imported by real-twin.js only, where the pack has any).
 
    buildThings({ THREE, doc, load, lit, work, seed }) → { group, casts, update(dt, reduced), setHour({ elevation, night, lamp }),
-   dispose() }: doc: the pack's own list (below); load(file) → a checked scene of the pack; lit(material, geometry) → a promise
+   dispose() }: doc: the pack's own list (things.json, agent/places/archive.py); load(file) → a checked scene of the pack; lit(material, geometry) → a promise
    of that material lit as the monument is; work(fn, rank): a task of its own for anything long. group: in the place's metres
    (x east, y up, z south); casts: what throws a shade.
 
-   The list names the shapes' file and how often each stands where:
-   { "file": "mesh/things.glb", "uvs": 32,          the shapes; their texture coordinates are 0 to 1 over this many tiles
-     "static": ["balustrade"],                      shapes already in their place
-     "kinds": { "lamp": { "parts": ["lamp"], "far": ["lamp-far"] } },
-     "far": [55, 0, 80],                            past this many metres from (east, north) the simpler shapes stand
-     "places": { "lamp": [[east, north, up, turn, scale, tint]] },   turn in degrees (from east towards north)
-     "shades": "shades",                            the soft shade on the ground round each (one shape, its alpha the shade)
-     "pools": "pools", "glows": { "lamp": ["lamp-glow", "lamp-glow-far"] },   after dark: the light on the ground, the lamps' glass
-     "birds": { "parts": [body, head, feet], "at": [[east, north, up, turn, tone]] } }
    Every corner has a tint (COLOR_0, 1.6 at 255) over the scanned surface and, as its alpha, the share of the light that
-   reaches it. What stands is joined into one mesh a material, so the square's furniture is a few draw calls.
-
-   Pure parts for tests: turned, strut. */
+   reaches it. What stands is joined into one mesh a material, so the square's furniture is a few draw calls. */
 
 const TINT = 1.6;
 const RAD = Math.PI / 180;

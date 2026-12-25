@@ -18,7 +18,8 @@ rewritten for the configured endpoint before it leaves the process:
   member (seen in an end-to-end test); the same calls answer in seconds without it. A
   provider that answers 400 naming ``thinking`` gets the call again without it, and
   every later call goes without it (``thinking_refused``);
-- chat under ``high``: every call asks for thinking (``thinking: {"type": "enabled"}``)
+- chat under ``high``: a call that the core sends without thinking stays one; every other
+  asks for it (``thinking: {"type": "enabled"}``)
   and requests ``reasoning_effort: "high"``. DashScope's compatible mode accepts both
   and validates the effort's value, but no effect of the effort was measurable there
   (``none``, ``low`` and ``high`` reasoned alike); the
@@ -64,16 +65,18 @@ a spend guard refuses a call locally, as a 429 without any network request, once
 daily cap is reached and prices each reply's usage; and PII scrubbing replaces email
 addresses and phone numbers in every outgoing text and restores them in chat replies.
 
-In a store that keeps secrets, or kept them before (``quotemem.agent.secrets``), every
-recognized or registered secret value, a forgotten one too, is replaced, before PII, by a
-placeholder such as ``[secret-1]``: in each string of a chat message that is JSON (its
-identifier fields excepted; a message is encoded again only when one of its strings
-changed) or in its plain text, and in each embedding input on its own. A chat reply that
+Whatever the privacy-data setting (``quotemem.agent.secrets``), every recognized or
+registered secret value, a forgotten one too, is replaced, before PII, by a placeholder such
+as ``[secret-1]``: in each string of a chat message that is JSON (its identifier fields
+excepted; a message is encoded again only when one of its strings changed) or in its plain
+text, and in each embedding input. A value recognized in one text of a request is replaced
+in all of them (``secrets.SecretScrubbing``). A chat reply that
 is JSON has its strings restored after PII; an extraction fact whose statement, keywords
 or naming hold a placeholder its own quotes do not hold keeps its quotes unrestored, so
 the core refuses exactly that fact (``secret_binding_refused``), and every other string of
 an extraction reply gets back only the values it may take (``secrets.restore_reply``):
-outside the facts, those of the request's own fresh sources.
+outside the facts, those of the request's own fresh sources. The requests of one question to
+the console's assistant share their placeholders (`Conversation`), and it restores them.
 
 The early check of a recent message (``ingestion/early_check.py``) sends its calls through a
 route view of its own (`ProviderRoutes.strict_thinking`): the same endpoints, PII scrubbing
@@ -91,16 +94,17 @@ import json
 import math
 import threading
 import time
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, field, replace
 from functools import cached_property
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Final, Literal, cast
+from typing import Any, Final, Literal, cast
+from urllib.parse import urlsplit
 
 import httpx
 
 from quotemem.agent.pii import Scrubbing
-from quotemem.agent.proxy import loopback, provider_options
+from quotemem.agent.proxy import provider_options
 from quotemem.agent.secrets import (
     ExtractionTexts,
     SecretMatcher,
@@ -112,21 +116,33 @@ from quotemem.agent.settings import (
     CANONICAL_EMBEDDING_BASE_URL,
     ChatEndpoint,
     EmbeddingEndpoint,
+    RoutedEnvironment,
 )
+from quotemem.agent.spend import Asked, CheckSpend, Prices, SpendGuard
 from quotemem.core.calibration import Calibration
+from quotemem.core.clock import now_ms
 from quotemem.core.identity import canonical_json
-from quotemem.core.model_identity import ChatModelProfile
-
-if TYPE_CHECKING:
-    from quotemem.agent.spend import CheckSpend, SpendGuard
+from quotemem.core.log_words import told_failure
+from quotemem.core.model_identity import (
+    PROFILE_EXTENSION,
+    ChatModelProfile,
+    on_this_computer,
+    provider_kind,
+)
+from quotemem.core.settings import without_keys
+from quotemem.providers import call_log
 
 type Role = Literal["chat", "embedding"]
+type Part = Literal["chat", "judge", "embedding"]
+"""Whose model a call asks: the judge's calls have the chat role."""
 EMBEDDING_ROLE_NAME: Final[Role] = "embedding"
-EMBEDDING_PROBE_EXTENSION: Final = "quotemem_embedding_probe"
-KEEP_SECRET_PLACEHOLDERS_EXTENSION: Final = "quotemem_keep_secret_placeholders"
-"""A chat request with this extension set gets its reply with secret placeholders as the
-provider wrote them. The console's assistant sets it: its answer is shown on a page and kept
-in a browser, so no value its reads or the scrubbing hid is put back into it."""
+CONVERSATION_EXTENSION: Final = "quotemem_conversation"
+"""The `Conversation` a chat request belongs to (a question to the console's assistant):
+
+- its messages are words, read as one text also where a person typed JSON, so a value stands
+  beside its label; only a tool's result is a document of the service's own, read leaf by leaf;
+- its placeholders are the conversation's, and its reply keeps them as the provider wrote them:
+  the assistant puts the values back where a person or a read on this computer needs them."""
 
 SCHEMA_INSTRUCTION = (
     "Return only one JSON object, with no surrounding text, that conforms to this "
@@ -163,6 +179,12 @@ class RoleHealth:
     last_success_ms: int | None = None
     last_failure_ms: int | None = None
     last_failure: str | None = None
+    last_failure_told: str | None = None
+    """The word a person is told for it (``log_words.told_failure``)."""
+    last_failure_part: Part | None = None
+    """Whose model failed; the judge's calls on its own endpoint are the chat role's too."""
+    refused_until_ms: int | None = None
+    """Until when the provider refuses, as its answer to the latest call said."""
     scrubbed: int = 0
     spend_refusals: int = 0
     prompt_tokens: int = 0
@@ -171,6 +193,7 @@ class RoleHealth:
     unreported_model: int = 0
     model_mismatch: int = 0
     padded_vectors: int = 0
+    shortened_vectors: int = 0
     thinking_refused: int = 0
     reasoning_tokens: int = 0
     reasoning_cutoffs: int = 0
@@ -184,32 +207,32 @@ class RoleHealth:
 
 
 SECRET_COUNTERS: Final = ("scrubbed_secrets", "secret_binding_refused")
-"""Counters reported only by a store that keeps or kept secrets (`ProviderHealth.kept`)."""
+"""What the secret placeholders did: the values replaced, and the facts refused because a
+reply moved one."""
 
 
 @dataclass
 class ProviderHealth:
-    """Thread-safe call records of both roles.
+    """Thread-safe call records of both roles."""
 
-    Attributes:
-        kept: The store keeps or kept secrets: `SECRET_COUNTERS` are reported.
-    """
-
-    clock_ms: Callable[[], int] = field(default=lambda: time.time_ns() // 1_000_000)
+    clock_ms: Callable[[], int] = field(default=now_ms)
     _roles: dict[Role, RoleHealth] = field(
         default_factory=lambda: {"chat": RoleHealth(), "embedding": RoleHealth()},
     )
-    kept: bool = False
     _secrets: dict[Role, dict[str, int]] = field(default_factory=lambda: {
         "chat": dict.fromkeys(SECRET_COUNTERS, 0),
         "embedding": dict.fromkeys(SECRET_COUNTERS, 0)})
     _lock: threading.Lock = field(default_factory=threading.Lock)
 
-    def record(self, role: Role, *, failure: str | None = None, resolved: str | None = None,
-               judge_resolved: str | None = None, **counts: int) -> None:
+    def record(self, role: Role, *, failure: str | None = None, part: Part | None = None,
+               here: bool = False, resolved: str | None = None,
+               judge_resolved: str | None = None, refused_seconds: float | None = None,
+               **counts: int) -> None:
         """Record one finished call; ``counts`` add to the role's named counters, and
         ``resolved`` (``judge_resolved`` for the judge's own endpoint) names the model an
-        admitted reply reported."""
+        admitted reply reported. A failed one is that of ``part``, the role's own unless
+        named, whose model runs on this computer when it is ``here``; ``refused_seconds`` is
+        how long its provider said that it goes on refusing."""
         with self._lock:
             health = self._roles[role]
             health.calls += 1
@@ -221,12 +244,18 @@ class ProviderHealth:
                 health.judge_resolved_model = judge_resolved
             if failure is None:
                 health.consecutive_failures = 0
+                health.refused_until_ms = None
                 health.last_success_ms = self.clock_ms()
             else:
                 health.failures += 1
-                health.consecutive_failures += 1
+                if failure != "spend_cap_reached":  # The user's own cap: no fault of a model.
+                    health.consecutive_failures += 1
+                    health.refused_until_ms = None if refused_seconds is None else (
+                        self.clock_ms() + round(refused_seconds * 1000))
                 health.last_failure_ms = self.clock_ms()
                 health.last_failure = failure
+                health.last_failure_told = told_failure(failure, here=here)
+                health.last_failure_part = part or role
 
     def add(self, role: Role, **counts: int) -> None:
         """Add to the role's named counters without recording a call."""
@@ -257,28 +286,64 @@ class ProviderHealth:
         with self._lock:
             self._secrets[role][name] += value
 
+    def refused_seconds(self) -> int:
+        """How long a provider goes on refusing, as its answer to the latest call of a role
+        said; 0 when none does."""
+        with self._lock:
+            until = max(health.refused_until_ms or 0 for health in self._roles.values())
+        return max(0, math.ceil((until - self.clock_ms()) / 1000))
+
     def count(self, role: Role, name: str) -> int:
         """One counter of one role."""
         with self._lock:
             return cast(int, getattr(self._roles[role], name))
 
+    def moved(self, role: Role) -> None:
+        """The role has another model, address or key: what the calls to the earlier one said of
+        it no longer holds. The counters go on."""
+        with self._lock:
+            health = self._roles[role]
+            health.consecutive_failures = 0
+            health.last_failure = health.last_failure_ms = None
+            health.last_failure_told = health.last_failure_part = None
+            health.refused_until_ms = None
+            health.resolved_model = health.judge_resolved_model = None
+
     def snapshot(self) -> dict[Role, dict[str, object]]:
         """A copy of both roles' records."""
         with self._lock:
-            return {role: {**vars(health), **(self._secrets[role] if self.kept else {})}
+            return {role: {**vars(health), **self._secrets[role]}
                     for role, health in self._roles.items()}
+
+
+@dataclass(frozen=True)
+class Models:
+    """The models of a service at one moment: each part's endpoint and the prices.
+
+    Attributes:
+        judge: The memory judge's own endpoint; None sends judge attempts to ``chat``.
+    """
+
+    chat: ChatEndpoint
+    embedding: EmbeddingEndpoint
+    judge: ChatEndpoint | None = None
+    prices: Prices = Prices()
 
 
 @dataclass(frozen=True)
 class ProviderRoutes:
     """The configured endpoints, the store's dimension and the shared health record.
 
+    A call takes one frozen copy (`of_call`) and does everything with it, so a change of the
+    models (`use`) never sends a key to another model's address, and never reads or prices a
+    reply as another model's.
+
     Attributes:
-        spend: The daily spend guard, or None when uncapped.
+        prices: What the model of each part costs.
+        spend: The daily spend guard; None where nothing is counted (a provider check).
         scrub: Replace email addresses and phone numbers in outgoing texts.
-        secrets: The matcher of what a store that keeps or kept privacy data never sends
-            (``KeptSecrets.wire``), read for each request; None, or a call that answers None,
-            for any other store, which sends its secrets as the Add stored them: redacted.
+        secrets: The matcher of the secret values no request carries (``KeptSecrets.wire``),
+            read for each request; None where no user's text is sent (a provider check).
         strict_thinking: The early check's view: a chat call the provider refuses for its
             ``thinking`` parameter fails, and once that happened every later chat call is
             refused locally, never sent without the parameter.
@@ -290,14 +355,20 @@ class ProviderRoutes:
     health: ProviderHealth = field(default_factory=ProviderHealth)
     spend: SpendGuard | CheckSpend | None = None
     scrub: bool = False
-    secrets: Callable[[], SecretMatcher | None] | None = None
+    secrets: Callable[[], SecretMatcher] | None = None
     strict_thinking: bool = False
     judge: ChatEndpoint | None = None
     """The memory judge's own endpoint; None sends judge attempts to ``chat``."""
+    prices: Prices = field(default_factory=Prices)
     calibration_dir: Path | None = None
     cache_calibration: bool = False
     _thinking_refused: threading.Event = field(default_factory=threading.Event, repr=False)
     """Set once the chat provider refused ``thinking`` (``off``); later calls omit it."""
+    _earlier: dict[tuple[bool, ChatModelProfile], ProviderRoutes] = field(
+        default_factory=dict[tuple[bool, ChatModelProfile], "ProviderRoutes"], repr=False)
+    """The routes before a change, by the chat model a call reads its replies by, the judge's or
+    not: a call that began with that model ends with it."""
+    _turning: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def client_options(
         self, options: dict[str, Any], *, asynchronous: bool = False,
@@ -306,24 +377,46 @@ class ProviderRoutes:
         if self.chat.managed:
             options["trust_env"] = False
             options["follow_redirects"] = False
-        elif "trust_env" not in options and all(
-            loopback(httpx.URL(endpoint.base_url).host)
-            for endpoint in (self.chat, self.embedding, self.judge) if endpoint is not None
-        ):
-            options["trust_env"] = False
         return provider_options(options, asynchronous=asynchronous)
 
-    def use_endpoints(self, chat: ChatEndpoint, embedding: EmbeddingEndpoint,
-                      judge: ChatEndpoint | None = None) -> None:
-        """Send later calls to these endpoints (the console's provider settings).
+    @property
+    def models(self) -> Models:
+        return Models(self.chat, self.embedding, self.judge, self.prices)
 
-        A reply to a call routed before the change is checked against the new chat model
-        and may count as a ``model_mismatch``. The embedding model and the store's
-        dimension never change here (``agent/provider_settings.py``).
-        """
-        object.__setattr__(self, "chat", chat)
-        object.__setattr__(self, "embedding", embedding)
-        object.__setattr__(self, "judge", judge)
+    def use(self, models: Models) -> None:
+        """Send every later call to these models. The embedding model and the store's
+        dimension never change here (``agent/provider_settings.py``)."""
+        with self._turning:
+            before = replace(self)
+            self._earlier.update({(judged, self._profile(judged)): before
+                                  for judged in (False, True)})
+            if (models.chat.base_url, models.chat.model) != (
+                    self.chat.base_url, self.chat.model):
+                object.__setattr__(self, "_thinking_refused", threading.Event())
+            for name in ("chat", "embedding", "judge", "prices"):
+                object.__setattr__(self, name, getattr(models, name))
+        if (before.chat, before.judge) != (models.chat, models.judge):
+            self.health.moved("chat")
+        if before.embedding != models.embedding:
+            self.health.moved("embedding")
+
+    def of_call(self, request: httpx.Request) -> ProviderRoutes:
+        """The routes of one call, which no change reaches. The core takes no reply of another
+        chat model than the one it asked (`PROFILE_EXTENSION`), so a call that a change
+        overtakes between two tries ends with the models it began with."""
+        with self._turning:
+            now = replace(self)
+            asked = request.extensions.get(PROFILE_EXTENSION)
+            judged = request.extensions.get("aml_judge_attempt") is not None
+            if asked is None or not self._earlier or asked == self._profile(judged):
+                return now
+            return self._earlier.get((judged, asked), now)
+
+    def _profile(self, judged: bool) -> ChatModelProfile:
+        """The chat model by which the core reads a reply of these routes."""
+        return ChatModelProfile.from_environment(
+            RoutedEnvironment(lambda: self.chat, lambda: self.judge),
+            "judge" if judged else "chat")
 
     def chat_endpoint(self, request: httpx.Request) -> ChatEndpoint:
         """The endpoint of one chat call: the judge's for a memory judge attempt (its
@@ -331,6 +424,39 @@ class ProviderRoutes:
         if self.judge is not None and request.extensions.get("aml_judge_attempt") is not None:
             return self.judge
         return self.chat
+
+    def endpoint(self, role: Role, request: httpx.Request) -> ChatEndpoint | EmbeddingEndpoint:
+        """The endpoint of one call."""
+        return self.chat_endpoint(request) if role == "chat" else self.embedding
+
+    def finished(self, role: Role, request: httpx.Request, failure: str | None = None, *,
+                 reported: str | None = None, refused_seconds: float | None = None,
+                 **counts: int) -> None:
+        """Record one call by whose model it asked: ``reported``, the name an admitted reply
+        gave, or why there is no usable reply (and for how long the provider refuses). A judge
+        reply on its own endpoint does not stand for the chat model."""
+        endpoint = self.endpoint(role, request)
+        judged = endpoint is self.judge
+        self.health.record(role, failure=failure, here=on_this_computer(endpoint.base_url),
+                           part="judge" if judged else role, resolved=None if judged else reported,
+                           judge_resolved=reported if judged else None,
+                           refused_seconds=refused_seconds, **counts)
+
+    def asked(self) -> tuple[Asked, ...]:
+        """The models in use with their prices."""
+        parts = (("chat", self.chat, self.prices.chat), ("judge", self.judge, self.prices.judge),
+                 ("embedding", self.embedding, self.prices.embedding))
+        return tuple(Asked(f"{part} {endpoint.model} {urlsplit(endpoint.base_url).netloc}", price)
+                     for part, endpoint, price in parts if endpoint is not None)
+
+    def _charge(self, role: Role, request: httpx.Request, usage: object = None) -> None:
+        """Count one call that was sent, at the price of the model it went to."""
+        if self.spend is None:
+            return
+        chat, *judge, embedding = self.asked()
+        called = embedding if role == EMBEDDING_ROLE_NAME else (
+            judge[0] if self.chat_endpoint(request) is self.judge else chat)
+        self.spend.charge(role, usage, called)
 
     def thinking_refused(self) -> bool:
         """Whether the chat provider refused the ``thinking`` parameter."""
@@ -387,13 +513,17 @@ class ProviderRoutes:
             if wait is None:
                 thinking = False
                 self.health.add(role, reasoning_skips=1)
+        talk = _conversation(request)
+        if talk is not None and scrubbing is not None:
+            scrubbing = talk.contacts
         if role == "chat":
             chat = self.chat_endpoint(request)
             endpoint: ChatEndpoint | EmbeddingEndpoint = chat
             base, canonical = chat.base_url, CANONICAL_CHAT_BASE_URL
             if matcher is not None:
-                hidden = SecretScrubbing(matcher)
-                extraction = _scrub_secret_messages(payload, hidden)
+                hidden = SecretScrubbing(matcher) if talk is None else talk.begin()
+                extraction = _scrub_secret_messages(payload, hidden,
+                                                    conversation=talk is not None)
                 secret_count = hidden.replaced
             if scrubbing is not None:
                 _scrub_messages(payload, scrubbing)
@@ -418,6 +548,7 @@ class ProviderRoutes:
         ]
         if endpoint.api_key:
             headers.append(("Authorization", f"Bearer {endpoint.api_key}"))
+        call_log.routed(provider_kind(endpoint.base_url), endpoint.model)
         extensions: Mapping[str, Any] = request.extensions
         if wait is not None and _reasons(payload):
             extensions = _read_wait(extensions, wait, shortened=True)
@@ -436,14 +567,16 @@ class ProviderRoutes:
         """A local 429 when the spend guard refuses this call, a local 400 for a chat call of a
         strict view whose provider refused ``thinking``, else None."""
         if self.strict_thinking and role == "chat" and self._thinking_refused.is_set():
-            self.health.record(role, failure="thinking_refused")
+            self.finished(role, request, "thinking_refused")
+            call_log.refused("thinking_refused")
             return httpx.Response(400, json={"error": {
                 "code": "thinking_refused",
                 "message": "The provider does not take the thinking parameter",
             }}, request=request)
         if self.spend is None or self.spend.admit(role):
             return None
-        self.health.record(role, failure="spend_cap_reached", spend_refusals=1)
+        self.finished(role, request, "spend_cap_reached", spend_refusals=1)
+        call_log.refused("spend_cap_reached")
         return httpx.Response(429, json={"error": {
             "code": "spend_cap_reached", "message": "The daily provider spend cap is reached",
         }}, headers={"retry-after": str(self.spend.retry_after_seconds())}, request=request)
@@ -497,7 +630,7 @@ class ProviderRoutes:
         try:
             values = cast(dict[str, Any], json.loads(response.content))
             choice: object = cast(list[Any], values["choices"])[0]
-        except (ValueError, KeyError, IndexError, TypeError):
+        except (ValueError, RecursionError, KeyError, IndexError, TypeError):
             return False
         if not isinstance(choice, dict) or (
             cast(dict[str, Any], choice).get("finish_reason") != "length"
@@ -505,14 +638,12 @@ class ProviderRoutes:
             return False
         usage = values.get("usage")
         reported = cast(dict[str, Any], usage) if isinstance(usage, dict) else {}
-        if self.spend is not None:
-            self.spend.charge(role, reported or None)
-        self.health.add(
-            role, reasoning_cutoffs=1,
-            prompt_tokens=_token_count(reported.get("prompt_tokens")),
-            completion_tokens=_token_count(reported.get("completion_tokens")),
-            reasoning_tokens=_reasoning_tokens(reported),
-        )
+        self._charge(role, outgoing, reported or None)
+        entered = _token_count(reported.get("prompt_tokens"))
+        written = _token_count(reported.get("completion_tokens"))
+        self.health.add(role, reasoning_cutoffs=1, prompt_tokens=entered,
+                        completion_tokens=written, reasoning_tokens=_reasoning_tokens(reported))
+        call_log.resent("truncated", tokens_in=entered or None, tokens_out=written or None)
         return True
 
     def reasoning_late(self, role: Role, outgoing: httpx.Request, error: Exception) -> bool:
@@ -525,17 +656,16 @@ class ProviderRoutes:
                 or not isinstance(error, httpx.ReadTimeout) or not _reasons_on_wire(outgoing)
                 or not outgoing.extensions.get(_SHORTENED_WAIT)):
             return False
-        if self.spend is not None:
-            # The provider may bill the unanswered call; no usage came back to price.
-            self.spend.charge(role, None)
+        # The provider may bill the unanswered call; no usage came back to price.
+        self._charge(role, outgoing)
         self.health.add(role, reasoning_timeouts=1)
+        call_log.resent("timeout")
         return True
 
-    def cancelled(self, role: Role) -> None:
+    def cancelled(self, role: Role, request: httpx.Request) -> None:
         """Count a call its caller closed before the reply (no usage came back)."""
-        if self.spend is not None:
-            # The provider may bill the unanswered call; no usage came back to price.
-            self.spend.charge(role, None)
+        # The provider may bill the unanswered call; no usage came back to price.
+        self._charge(role, request)
         self.health.record_cancel(role)
 
     def refuses_thinking(self, role: Role, outgoing: httpx.Request,
@@ -555,6 +685,8 @@ class ProviderRoutes:
         if not self._thinking_refused.is_set():
             self._thinking_refused.set()
             self.health.record_refusal(role)
+        if not self.strict_thinking:
+            call_log.resent("thinking_refused")
         return True
 
     def adapt(
@@ -563,26 +695,25 @@ class ProviderRoutes:
     ) -> httpx.Response:
         """Map one reply back to the core's identities and record the call.
 
-        A chat reply has every placeholder ``scrubbing`` issued restored first, secret ones
-        only for a request without ``KEEP_SECRET_PLACEHOLDERS_EXTENSION``.
+        A chat reply has every placeholder ``scrubbing`` issued restored first, but for one of
+        a `Conversation`, which restores its own.
         """
         if not response.is_success:
-            if self.spend is not None:
-                self.spend.charge(role, None)
-            self.health.record(role, failure=f"http_{response.status_code}")
+            self._charge(role, request)
+            self.finished(role, request, f"http_{response.status_code}",
+                          refused_seconds=_retry_after(response.headers))
             return response
         try:
             raw: object = json.loads(response.content)
-        except ValueError:
-            self.health.record(role, failure="reply_not_json")
+        except (ValueError, RecursionError):
+            self.finished(role, request, "reply_not_json")
             return response
         if not isinstance(raw, dict):
-            self.health.record(role, failure="reply_not_object")
+            self.finished(role, request, "reply_not_object")
             return response
         values = cast(dict[str, Any], raw)
         counts: dict[str, int] = {}
-        endpoint: ChatEndpoint | EmbeddingEndpoint = (
-            self.chat_endpoint(request) if role == "chat" else self.embedding)
+        endpoint = self.endpoint(role, request)
         reported = values.get("model")
         if reported is None or reported == "":
             # Some local servers omit it; the request went only to this endpoint.
@@ -594,39 +725,40 @@ class ProviderRoutes:
             # configuration and stores; an embedding reply names the store's bound model.
             values["model"] = reported if role == "chat" else logical
         else:
-            values["model"] = reported
+            # The name goes into an error, and a provider can name the key it was sent.
+            values["model"] = without_keys(reported, endpoint.api_key) if (
+                isinstance(reported, str)) else reported
             counts["model_mismatch"] = 1
             failure = "model_mismatch"
         if role == "embedding":
-            counts.update(self._embedding_reply(
-                values, pad=not request.extensions.get(EMBEDDING_PROBE_EXTENSION)))
-        elif scrubbing is not None:
+            counts.update(self._embedding_reply(values))
+        elif scrubbing is not None and _conversation(request) is None:
             if scrubbing.pii is not None:
                 _restore_choices(values, scrubbing.pii)
-            if scrubbing.secrets is not None and not request.extensions.get(
-                    KEEP_SECRET_PLACEHOLDERS_EXTENSION):
+            if scrubbing.secrets is not None:
                 refused = _restore_secret_choices(values, scrubbing.secrets,
                                                   scrubbing.extraction)
                 if refused:
                     self.health.add_secret(role, "secret_binding_refused", refused)
         counts.update(_usage(role, values, request))
-        if self.spend is not None:
-            self.spend.charge(role, values.get("usage"))
-        # A judge reply on its own endpoint does not stand for the chat model.
-        named = None if failure is not None else cast(str, reported)
-        judged = endpoint is self.judge
-        self.health.record(role, failure=failure, resolved=None if judged else named,
-                           judge_resolved=named if judged else None, **counts)
+        if "estimated_replies" in counts:
+            call_log.estimated()
+        self._charge(role, request, values.get("usage"))
+        self.finished(role, request, failure,
+                      reported=None if failure is not None else cast(str, reported), **counts)
         headers = [
             (name, value) for name, value in response.headers.multi_items()
             if name.lower() not in _DROPPED_RESPONSE_HEADERS
         ]
         return httpx.Response(
-            response.status_code, headers=headers,
-            content=json.dumps(values, ensure_ascii=False).encode("utf-8"), request=request,
+            response.status_code, headers=headers, request=request,
+            # A reply cut inside an emoji can hold half of a character, which UTF-8 cannot.
+            content=json.dumps(values, ensure_ascii=False).encode("utf-8", errors="replace"),
         )
 
-    def _embedding_reply(self, values: dict[str, Any], *, pad: bool) -> dict[str, int]:
+    def _embedding_reply(self, values: dict[str, Any]) -> dict[str, int]:
+        """Fit each vector to the store: a shorter one is filled up with zeros, which change
+        neither norms nor dot products, and a longer one is cut if its model allows it."""
         counts: dict[str, int] = {}
         entries = values.get("data")
         if isinstance(entries, list):
@@ -636,15 +768,34 @@ class ProviderRoutes:
                 item = cast(dict[str, Any], entry)
                 item.setdefault("index", position)
                 vector = item.get("embedding")
-                if (pad and isinstance(vector, list)
-                        and len(cast(list[Any], vector)) < self.dimensions):
-                    # Zero coordinates change neither norms nor dot products.
-                    item["embedding"] = [
-                        *cast(list[Any], vector),
-                        *([0.0] * (self.dimensions - len(cast(list[Any], vector)))),
-                    ]
+                if not isinstance(vector, list):
+                    continue
+                numbers = cast(list[Any], vector)
+                if (missing := self.dimensions - len(numbers)) > 0:
+                    item["embedding"] = [*numbers, *([0.0] * missing)]
                     counts["padded_vectors"] = counts.get("padded_vectors", 0) + 1
+                elif missing and self.embedding.shorten:
+                    item["embedding"] = _unit(numbers[:self.dimensions])
+                    counts["shortened_vectors"] = counts.get("shortened_vectors", 0) + 1
         return counts
+
+
+def _retry_after(headers: httpx.Headers) -> float | None:
+    """The seconds of a ``Retry-After``; None without one or for one that names a date."""
+    try:
+        seconds = float(headers.get("retry-after", ""))
+    except ValueError:
+        return None
+    return seconds if 0 <= seconds < 1e9 else None
+
+
+def _unit(numbers: list[Any]) -> list[Any]:
+    """The same direction at length one. Anything that is not a direction stays as it is, for
+    the caller's own check to refuse."""
+    if not all(isinstance(value, int | float) for value in numbers):
+        return numbers
+    length = math.hypot(*numbers)
+    return [value / length for value in numbers] if 0 < length < math.inf else numbers
 
 
 def _scrub_messages(payload: dict[str, Any], scrubbing: Scrubbing) -> None:
@@ -670,6 +821,74 @@ def _scrub_messages(payload: dict[str, Any], scrubbing: Scrubbing) -> None:
             entry["content"] = scrubbing.scrub(cast(str, entry["content"]))
     for part in parts:
         part["text"] = scrubbing.scrub(cast(str, part["text"]))
+
+
+class Conversation:
+    """The placeholders of one question to the console's assistant, in all it sends: its
+    messages and what its tools read.
+
+    The model names a value by its placeholder, in its answer and in a tool's arguments, and
+    never sees the value. Equal values have one placeholder, and so have the spellings of one
+    contact, so a condition on one (SQL over the rows read) finds the rows that hold it. The
+    values go back only on this computer: into a read's request and into what the page shows
+    (`restored`, `values_in`).
+
+    Args:
+        matcher: The secret values no request carries (``privacy.Privacy.provider``).
+    """
+
+    def __init__(self, matcher: Callable[[], SecretMatcher] | None = None) -> None:
+        self._matcher = matcher or SecretMatcher
+        self.secrets = SecretScrubbing(self._matcher())
+        self.contacts = Scrubbing()
+
+    def begin(self) -> SecretScrubbing:
+        """Before a request or a read is written: the secret placeholders, which look for the
+        values registered since too."""
+        self.secrets.follow(self._matcher())
+        return self.secrets
+
+    def heard(self, text: str) -> str:
+        """``text`` as it is, once its values and the placeholders it holds are known: such a
+        placeholder is never issued, and a value is replaced also where no label names it."""
+        self.secrets.read(text)
+        self.contacts.reserve(text)
+        return text
+
+    def text(self, text: str) -> str:
+        """``text`` with every value as its placeholder."""
+        return self.contacts.scrub(self.secrets.scrub(text))
+
+    def name(self, text: str) -> str:
+        """An identifier or an object key, with every registered value as its placeholder."""
+        return self.secrets.scrub_name(text)
+
+    def originals(self) -> Iterable[str]:
+        """The secret values replaced so far."""
+        return self.secrets.originals.values()
+
+    def restored(self, value: object) -> object:
+        """A JSON value with the values back in its strings."""
+        if isinstance(value, str):
+            # A contact can hold a secret's placeholder; a secret holds none.
+            return self.secrets.restore(self.contacts.restore(value))
+        if isinstance(value, list):
+            return [self.restored(item) for item in cast(list[object], value)]
+        if isinstance(value, dict):
+            return {key: self.restored(item)
+                    for key, item in cast(dict[str, object], value).items()}
+        return value
+
+    def values_in(self, text: str) -> dict[str, object]:
+        """The placeholders ``text`` holds, each with its value."""
+        issued = {**self.contacts.originals, **self.secrets.originals}
+        return {token: self.restored(token) for token in issued if token in text}
+
+
+def _conversation(request: httpx.Request) -> Conversation | None:
+    """The conversation a request belongs to (`CONVERSATION_EXTENSION`)."""
+    found: object = request.extensions.get(CONVERSATION_EXTENSION)
+    return found if isinstance(found, Conversation) else None
 
 
 @dataclass(frozen=True)
@@ -720,10 +939,21 @@ def _leaves(value: object) -> list[str]:
     return []
 
 
-def _scrub_secret_messages(payload: dict[str, Any], scrubbing: SecretScrubbing,
-                           ) -> ExtractionTexts | None:
-    """Replace kept secret values in every chat message; for an extraction request, its
-    texts as scrubbed (None for any other request)."""
+def _document(content: str) -> object | None:
+    """The JSON object or array ``content`` is, else None."""
+    try:
+        loaded: object = json.loads(content)
+    except (ValueError, RecursionError):
+        return None
+    return cast(object, loaded) if isinstance(loaded, dict | list) else None
+
+
+def _scrub_secret_messages(payload: dict[str, Any], scrubbing: SecretScrubbing, *,
+                           conversation: bool = False) -> ExtractionTexts | None:
+    """Replace the secret values in every chat message: a document the service wrote (JSON)
+    leaf by leaf, any other one, and what a person or the model says in a ``conversation``
+    (`CONVERSATION_EXTENSION`), as one text. For an extraction request, its texts as scrubbed
+    (None for any other request)."""
     messages = payload.get("messages")
     if not isinstance(messages, list):
         return None
@@ -734,16 +964,13 @@ def _scrub_secret_messages(payload: dict[str, Any], scrubbing: SecretScrubbing,
         content = entry.get("content")
         if not isinstance(content, str):
             continue
-        try:
-            loaded: object = json.loads(content)
-        except (ValueError, RecursionError):
-            loaded = None
-        document = cast(object, loaded) if isinstance(loaded, dict | list) else None
+        document = _document(content) if (
+            not conversation or entry.get("role") == "tool") else None
         parsed.append((entry, document))
         if document is None:
-            scrubbing.reserve(content)
+            scrubbing.read(content)
         else:
-            scrubbing.reserve_leaves(document)
+            scrubbing.read_leaves(document)
     extraction: ExtractionTexts | None = None
     for entry, document in parsed:
         content = cast(str, entry["content"])
@@ -758,24 +985,26 @@ def _scrub_secret_messages(payload: dict[str, Any], scrubbing: SecretScrubbing,
 
 
 def _scrub_secret_inputs(payload: dict[str, Any], matcher: SecretMatcher) -> int:
-    """Replace kept secret values in each embedding input on its own; how many inputs."""
+    """Replace the secret values of every embedding input, each input's placeholders
+    numbered on their own (`SecretScrubbing.alone`); how many were replaced."""
     texts = payload.get("input")
-    changed = 0
-
-    def scrub(text: str) -> str:
-        nonlocal changed
-        scrubbed = SecretScrubbing(matcher)
-        scrubbed.reserve(text)
-        result = scrubbed.scrub(text)
-        changed += scrubbed.replaced
-        return result
-
-    if isinstance(texts, str):
-        payload["input"] = scrub(texts)
-    elif isinstance(texts, list):
-        payload["input"] = [scrub(text) if isinstance(text, str) else text
-                            for text in cast(list[Any], texts)]
-    return changed
+    inputs = [texts] if isinstance(texts, str) else (
+        cast(list[Any], texts) if isinstance(texts, list) else [])
+    request = SecretScrubbing(matcher)
+    for text in inputs:
+        if isinstance(text, str):
+            request.read(text)
+    count = 0
+    scrubbed: list[Any] = []
+    for text in inputs:
+        if isinstance(text, str):
+            own = request.alone()
+            text = own.scrub(text)
+            count += own.replaced
+        scrubbed.append(text)
+    if count:
+        payload["input"] = scrubbed[0] if isinstance(texts, str) else scrubbed
+    return count
 
 
 def _restore_secret_choices(values: dict[str, Any], scrubbing: SecretScrubbing,
@@ -792,7 +1021,7 @@ def _restore_secret_choices(values: dict[str, Any], scrubbing: SecretScrubbing,
         if not isinstance(message, dict):
             continue
         content = cast(dict[str, Any], message).get("content")
-        if not isinstance(content, str) or "[secret-" not in content:
+        if not isinstance(content, str) or not scrubbing.issued_in(content):
             continue
         try:
             document: object = json.loads(content)
@@ -973,7 +1202,7 @@ class RoutedClient(httpx.Client):
 
     def send(self, request: httpx.Request, **kwargs: Any) -> httpx.Response:
         """Route, send and adapt one request; a spend refusal sends nothing."""
-        routes = self.routes
+        routes = self.routes.of_call(request)
         started = time.monotonic()
         role, logical, outgoing, scrubbing = routes.route_scrubbed(request)
         refused = routes.refusal(role, request)
@@ -985,13 +1214,13 @@ class RoutedClient(httpx.Client):
                 left = _time_left(request, time.monotonic() - started)
                 response = command.send(outgoing, left)
             else:
-                response = self._attempt(role, outgoing, **kwargs)
+                response = self._attempt(routes, role, outgoing, **kwargs)
             if response is not None and routes.refuses_thinking(
                     role, outgoing, response) and not routes.strict_thinking:
                 response.close()
                 role, logical, outgoing, scrubbing = routes.route_scrubbed(
                     request, spent=time.monotonic() - started)
-                response = self._attempt(role, outgoing, **kwargs)
+                response = self._attempt(routes, role, outgoing, **kwargs)
             if response is None or routes.reasoning_cut(role, outgoing, response):
                 if response is not None:
                     response.close()
@@ -1000,18 +1229,18 @@ class RoutedClient(httpx.Client):
                 response = super().send(outgoing, **kwargs)
                 response.read()
         except Exception as error:
-            routes.health.record(role, failure=type(error).__name__)
+            routes.finished(role, request, type(error).__name__)
             raise
         return routes.adapt(role, logical, request, response, scrubbing)
 
-    def _attempt(self, role: Role, outgoing: httpx.Request,
+    def _attempt(self, routes: ProviderRoutes, role: Role, outgoing: httpx.Request,
                  **kwargs: Any) -> httpx.Response | None:
         """Send one attempt; None when it was a reasoning attempt that ran out of its wait."""
         try:
             response = super().send(outgoing, **kwargs)
             response.read()
         except httpx.ReadTimeout as error:
-            if not self.routes.reasoning_late(role, outgoing, error):
+            if not routes.reasoning_late(role, outgoing, error):
                 raise
             return None
         return response
@@ -1026,7 +1255,7 @@ class RoutedAsyncClient(httpx.AsyncClient):
 
     async def send(self, request: httpx.Request, **kwargs: Any) -> httpx.Response:
         """Route, send and adapt one request; a spend refusal sends nothing."""
-        routes = self.routes
+        routes = self.routes.of_call(request)
         started = time.monotonic()
         role, logical, outgoing, scrubbing = routes.route_scrubbed(request)
         refused = routes.refusal(role, request)
@@ -1041,13 +1270,13 @@ class RoutedAsyncClient(httpx.AsyncClient):
                 response = await command.send_async(outgoing, left)
                 unread.sent = False
             else:
-                response = await self._attempt(role, outgoing, unread, **kwargs)
+                response = await self._attempt(routes, role, outgoing, unread, **kwargs)
             if response is not None and routes.refuses_thinking(
                     role, outgoing, response) and not routes.strict_thinking:
                 await response.aclose()
                 role, logical, outgoing, scrubbing = routes.route_scrubbed(
                     request, spent=time.monotonic() - started)
-                response = await self._attempt(role, outgoing, unread, **kwargs)
+                response = await self._attempt(routes, role, outgoing, unread, **kwargs)
             if response is None or routes.reasoning_cut(role, outgoing, response):
                 if response is not None:
                     await response.aclose()
@@ -1056,20 +1285,20 @@ class RoutedAsyncClient(httpx.AsyncClient):
                 response = await self._read(outgoing, unread, **kwargs)
         except asyncio.CancelledError:
             if unread.sent:
-                routes.cancelled(role)
+                routes.cancelled(role, request)
             raise
         except Exception as error:
-            routes.health.record(role, failure=type(error).__name__)
+            routes.finished(role, request, type(error).__name__)
             raise
         return routes.adapt(role, logical, request, response, scrubbing)
 
-    async def _attempt(self, role: Role, outgoing: httpx.Request, unread: _Unread,
-                       **kwargs: Any) -> httpx.Response | None:
+    async def _attempt(self, routes: ProviderRoutes, role: Role, outgoing: httpx.Request,
+                       unread: _Unread, **kwargs: Any) -> httpx.Response | None:
         """Send one attempt; None when it was a reasoning attempt that ran out of its wait."""
         try:
             return await self._read(outgoing, unread, **kwargs)
         except httpx.ReadTimeout as error:
-            if not self.routes.reasoning_late(role, outgoing, error):
+            if not routes.reasoning_late(role, outgoing, error):
                 raise
             unread.sent = False  # charged as an unanswered call
             return None

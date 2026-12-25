@@ -119,7 +119,9 @@ def _metadata(
         raise QuoteMemError("workspace_binding_mismatch", "Stored workspace identity differs")
     jobs = list(store.job_rows())
     if not jobs:
-        raise QuoteMemError("reference_missing", "Existing workspace has no job binding")
+        raise QuoteMemError("reference_missing", "The first start of this store did not end: "
+                            "start the memory service once (`quotemem start`), then run the "
+                            "command again")
     if len(jobs) != 1:
         raise QuoteMemError("workspace_binding_mismatch", "Existing workspace has multiple jobs")
     job = ControlRowV1.model_validate(jobs[0])

@@ -17,9 +17,12 @@ const integrations = path.dirname(here);
 /** Adapter folders that ship a copy, relative to integrations/. */
 export const TARGETS = ['claude-code/core', 'codex/core', 'hooks/core', 'gemini-cli/core', 'openclaw/core', 'opencode/core'];
 
-const ships = (name) => (name.endsWith('.mjs') && name !== 'sync.mjs') || name === 'capture-notices.json';
+// What the modules read beside themselves: the native notice translations and the forms of
+// privacy data.
+const DATA = ['capture-notices.json', 'privacy-forms.json'];
+const ships = (name) => (name.endsWith('.mjs') && name !== 'sync.mjs') || DATA.includes(name);
 
-/** The core files that are shipped, including the native notice translations. */
+/** The core files that are shipped, including the data the modules read. */
 export function coreFiles() {
   return fs.readdirSync(here).filter(ships).sort();
 }

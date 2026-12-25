@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from typing import TYPE_CHECKING, Any, cast
 
-from quotemem.identity.index import TIE_INDEX, IdentityIndex
+from quotemem.identity.index import IdentityIndex
 
 if TYPE_CHECKING:
     from quotemem.service.forget_hooks import HookStore, PrepareFacts, VerdictInput, Veto
@@ -57,7 +57,7 @@ def held_veto(request: VerdictInput) -> Veto:
         rows = _readable(facts.store, facts)
     if rows is None:
         return VETO_CLEAR
-    index = IdentityIndex(rows, ())
+    index = IdentityIndex(rows)
     undecided = sorted(index.undecided(row["object_id"] for row in rows))
     if not undecided:
         return VETO_CLEAR
@@ -67,12 +67,9 @@ def held_veto(request: VerdictInput) -> Veto:
 
 
 def install(hooks: object) -> None:
-    """Register the identity verdict veto and the tie index's listener with the service's
-    hook registry."""
+    """Register the identity verdict veto with the service's hook registry."""
     from quotemem.service.forget_hooks import ForgetHooks
 
     registry = cast(ForgetHooks, hooks)
     if held_veto not in registry.verdict_veto:
         registry.verdict_veto.append(held_veto)
-    if TIE_INDEX.published not in registry.published_listeners:
-        registry.published_listeners.append(TIE_INDEX.published)

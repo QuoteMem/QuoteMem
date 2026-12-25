@@ -18,14 +18,23 @@
     } catch (e) { /* storage may be unavailable: the key stays in memory */ }
   }
 
-  function ApiError(status, code, message, body) {
+  /* message: a refusal of the program begins with its code, which errorCode shows at the end.
+     request: the id of the request's line in the service's log (requestId), when it has one.
+     starting: the store is not open yet. Every other 503 has a code of its own. */
+  function ApiError(status, code, message, body, request) {
     this.status = status;
     this.code = code || ("http_" + status);
-    this.message = message || "";
+    this.message = message && message.indexOf(this.code + ": ") === 0 ? message.slice(this.code.length + 2) : message || "";
     this.body = body;
+    this.request = request || "";
+    this.starting = status === 503 && (!code || code === "service_unhealthy");
+  }
+  function requestId(response) {
+    var id = response.headers?.get("x-quotemem-request");
+    return /^[a-z]{10}$/.test(id || "") ? id : "";
   }
 
-  var listeners = { session: [], starting: [], ready: [] };
+  var listeners = { session: [], starting: [], ready: [], add: [] };
   function emit(kind, detail) { listeners[kind].forEach(function (fn) { fn(detail); }); }
 
   /* signal (optional): an AbortSignal that cancels the request; it then rejects with code
@@ -53,11 +62,10 @@
         }
         var code = data && typeof data.code === "string" ? data.code : null;
         var message = data && typeof data.message === "string" ? data.message : "";
-        var error = new ApiError(response.status, code, message, data);
+        var error = new ApiError(response.status, code, message, data, requestId(response));
+        error.retryAfter = Number(response.headers?.get("Retry-After")) || (code === "photos_settling" ? 1 : 0);
         if (response.status === 401 && route !== "session") { emit("session", error); }
-        if (response.status === 503 && code === "photos_settling") {
-          error.retryAfter = Number(response.headers?.get("Retry-After")) || 1;
-        } else if (response.status === 503) { emit("starting", error); }
+        if (error.starting) { emit("starting", error); }
         throw error;
       });
     }, function () {
@@ -65,25 +73,48 @@
     });
   }
 
+  /* A read for a view that is drawn as soon as it can be: `told`, when given, hears whether a
+     running forget holds the answer up, and the read waits for it (universe/preload.js). */
+  function waiting(userId, read, told) {
+    return told ? window.QMUniverse.delivered(read, function () {
+      return QM.api.graphMark(userId).catch(function () { return null; });
+    }, told) : read();
+  }
+
   /* What an error says: the page's words for its code, then the service's own message. The
      service writes in English, so a Chinese page shows only a message that is in Chinese.
-     When neither says anything, plain words for what the code or the status means. */
+     When neither says anything, plain words for what the code or the status means. A model that
+     the day's cap keeps from being called is told by the cap: the overview knows it. */
   function describeError(error) {
     if (!error) { return ""; }
     if (error instanceof ApiError) {
+      var spend = QM.state && QM.state.overview && QM.state.overview.spend;
+      if (error.code === "provider_unavailable" && spend && spend.exhausted) {
+        return QM.t("code.spend_cap_reached") + " " + errorCode(error);
+      }
       var known = QM.i18n && QM.i18n.has("code." + error.code) ? QM.t("code." + error.code) : null;
       var said = QM.i18n && QM.i18n.lang === "zh" && !/[\u4e00-\u9fff]/.test(error.message) ? "" : error.message;
       var parts = [];
-      if (known) { parts.push(known); }
-      if (said && said !== known) { parts.push(said); }
+      if (known && !said.startsWith(known)) { parts.push(known); }
+      if (said) { parts.push(said); }
       if (!parts.length) {
         parts.push(QM.t("refused." + (QM.i18n.has("refused." + error.code) ? error.code
           : error.status === 429 || error.status === 503 ? "busy" : "failed")));
       }
-      parts.push("(" + error.code + (error.status ? " · " + error.status : "") + ")");
+      parts.push(errorCode(error));
       return parts.join(" ");
     }
     return String(error.message || error);
+  }
+  /* The sentence for the service's own words of a failure, the likeliest cause first. */
+  function faultText(words) {
+    var keys = [];
+    (words || []).forEach(function (word) { keys.push("fault.why." + word, "code." + word, "refused." + word); });
+    return QM.t(keys.filter(QM.i18n.has)[0] || "fault.why.unknown");
+  }
+  /* What somebody who helps the user needs: the code, the status and the request's id. */
+  function errorCode(error) {
+    return "(" + [error.code, error.status, error.request].filter(Boolean).join(" · ") + ")";
   }
 
   /* After an Add, a forget, a user's deletion or a change of the privacy-data setting, an open
@@ -102,13 +133,13 @@
      SITTING_IDLE_MS without one or on another local day, so a sitting never reaches back to
      another day. A diary entry is a conversation of its own and takes no sitting. */
   var SITTING_IDLE_MS = 30 * 60 * 1000;
-  function newSitting(now) {
+  function newId() {
     var bytes = new Uint8Array(16), random = window.crypto || (typeof crypto === "undefined" ? null : crypto);
     if (random && random.getRandomValues) { random.getRandomValues(bytes); }
     else { for (var i = 0; i < bytes.length; i++) { bytes[i] = Math.floor(Math.random() * 256); } }
-    var hex = Array.prototype.map.call(bytes, function (b) { return (b < 16 ? "0" : "") + b.toString(16); }).join("");
-    return { id: "console-" + hex, last: now };
+    return "console-" + Array.prototype.map.call(bytes, function (b) { return (b < 16 ? "0" : "") + b.toString(16); }).join("");
   }
+  function newSitting(now) { return { id: newId(), last: now }; }
   function localDay(ms) { var d = new Date(ms); return d.getFullYear() + "-" + d.getMonth() + "-" + d.getDate(); }
   var sitting = newSitting(Date.now());
   function sittingId() {
@@ -120,28 +151,212 @@
     return sitting.id;
   }
 
+  /* Adds. One click is one request: the page names it once (request_id, session, time and offset)
+     and sends that same request until it reads the final answer, so a lost answer, a reload or a
+     restart of the service never makes a second Add. Until then this browser keeps it, and it
+     goes on when the console is opened again; on a phone only the open page keeps it, and
+     signing out ends it. An Add here is
+     {user, at, body, saved, error, done, answer}: saved once the service answered that it holds
+     the words (202), error while the last try got no answer or was put off, done with its answer
+     or with the refusal in error. "add" is emitted at each change. */
+  var ADDS_STORE = "quotemem.console.adds";
+  var FIRST_RESEND_MS = 1000, MAX_RESEND_MS = 5000, MAX_PUT_OFF_MS = 3600000;
+  /* Refusals for now. Any other 4xx is final. */
+  var PUT_OFF = [401, 408, 425, 429];
+  var adds = [], loaded = false;
+
+  function keptAdds() {
+    try {
+      var kept = JSON.parse(window.localStorage.getItem(ADDS_STORE));
+      return (Array.isArray(kept) ? kept : []).filter(function (k) {
+        return k && k.body && typeof k.body.request_id === "string" && typeof k.body.text === "string";
+      });
+    } catch (e) { return []; }
+  }
+  function isKept(add) { return keptAdds().some(function (k) { return k.body.request_id === add.body.request_id; }); }
+  /* Keep, or with keep false remove, what is needed to go on with an Add. */
+  function store(add, keep) {
+    if (QM.phone) { add.kept = false; return; }
+    var kept = keptAdds().filter(function (k) { return k.body.request_id !== add.body.request_id; });
+    if (keep) { kept.push({ at: add.at, saved: add.saved, body: add.body }); }
+    try {
+      if (kept.length) { window.localStorage.setItem(ADDS_STORE, JSON.stringify(kept)); } else { window.localStorage.removeItem(ADDS_STORE); }
+    } catch (e) { /* storage may be unavailable: this page still follows the Add */ }
+    add.kept = keep && isKept(add);
+  }
+  function track(kept) {
+    var add = { user: kept.body.user_id, at: kept.at, body: kept.body, saved: !!kept.saved, kept: true,
+      error: null, done: false, answer: null, sending: null, timer: null, tries: 0 };
+    adds.push(add);
+    return add;
+  }
+  function settle(add, answer, error) {
+    clearTimeout(add.timer);
+    add.done = true; add.answer = answer; add.error = error;
+    adds = adds.filter(function (a) { return a !== add; });
+    store(add, false);
+    if (answer) { changed(answer); }
+    emit("add", add);
+    goOn();
+  }
+  /* The user's words this browser keeps that the service does not hold yet, in the order they
+     were written, also those of another tab: that tab may be closed. */
+  function unsaved(userId) {
+    keptAdds().forEach(function (kept) {
+      if (kept.body.user_id === userId && !kept.saved && !adds.some(function (a) { return a.body.request_id === kept.body.request_id; })) {
+        emit("add", track(kept));
+      }
+    });
+    return adds.filter(function (a) { return a.user === userId && !a.saved; }).sort(function (a, b) { return a.at - b.at; });
+  }
+  function failing(add, error) {
+    var news = (add.error && add.error.code) !== (error && error.code);
+    add.error = error;
+    if (news) { emit("add", add); }
+  }
+  /* One try, unless another is on its way. What a user wrote is saved in the order they wrote
+     it: a request to forget never passes the words before it. */
+  function sendAdd(add) {
+    if (add.sending || add.done) { return add.sending || Promise.resolve(); }
+    /* Another tab stopped it, or read its answer. */
+    if (add.kept && !add.saved && !isKept(add)) { settle(add, null, null); return Promise.resolve(); }
+    clearTimeout(add.timer);
+    add.timer = null;
+    var first = add.saved ? add : unsaved(add.user)[0];
+    if (first !== add) { failing(add, first.error); return first.timer ? Promise.resolve() : sendAdd(first); }
+    add.sending = request("POST", "add", add.body).then(function (data) {
+      add.sending = null;
+      if (add.done) { return; }
+      if (data.status !== "pending") { settle(add, data, null); return; }
+      var news = !add.saved || !!add.error;
+      add.saved = true; add.error = null;
+      later(add, 0);
+      /* Signing out in another tab took it away: it is not kept again. */
+      if (news) { store(add, !add.kept || isKept(add)); emit("add", add); goOn(); }
+    }, function (error) {
+      add.sending = null;
+      if (add.done) { return; }
+      if (error.status >= 400 && error.status < 500 && PUT_OFF.indexOf(error.status) < 0) { settle(add, null, error); return; }
+      failing(add, error);
+      /* An ended session waits for the next sign-in (resumeAdds). */
+      if (error.status !== 401) { later(add, error.retryAfter * 1000); }
+      /* What waits behind it waits for the same reason. */
+      adds.forEach(function (a) { if (a.user === add.user && !a.saved && !a.timer && !a.sending) { failing(a, error); } });
+    });
+    return add.sending;
+  }
+  function later(add, putOff) {
+    var wait = Math.min(MAX_RESEND_MS, FIRST_RESEND_MS * Math.pow(1.25, add.tries++));
+    add.timer = setTimeout(function () { add.timer = null; sendAdd(add); }, Math.max(wait, Math.min(putOff || 0, MAX_PUT_OFF_MS)));
+  }
+  /* Send what waits for no timer: also an Add behind one that was saved or ended. */
+  function goOn() { adds.slice().forEach(function (add) { if (!add.timer) { sendAdd(add); } }); }
+  function resumeAdds() {
+    if (!loaded) {
+      loaded = true;
+      keptAdds().forEach(function (kept) {
+        if (!adds.some(function (a) { return a.body.request_id === kept.body.request_id; })) { emit("add", track(kept)); }
+      });
+    }
+    goOn();
+  }
+  /* Resolves once the service holds everything the user wrote here; rejects when a try fails. */
+  function allSaved(userId) {
+    var first = unsaved(userId)[0];
+    if (!first) { return Promise.resolve(); }
+    return sendAdd(first).then(function () {
+      if (!first.saved && !first.done) { throw new ApiError(0, "words_unsaved", ""); }
+      return allSaved(userId);
+    });
+  }
+  /* End these Adds here, whatever becomes of a try that arrived. */
+  function drop(these) {
+    these.forEach(function (add) { add.done = true; });
+    these.forEach(function (add) { settle(add, null, null); });
+  }
+  /* How often the user was erased when this page last read its users (app.js): the service takes
+     no words from before an erasure the page did not know of. */
+  function erased(userId) {
+    var row = ((QM.state && QM.state.users) || []).find(function (user) { return user.user_id === userId; });
+    return (row && row.erased) || 0;
+  }
+  QM.adds = {
+    send: function (userId, text, diaryDate) {
+      var now = Date.now();
+      // Read the offset on the entry's day, which may be on the other side of a clock change.
+      var at = diaryDate ? new Date(diaryDate + "T12:00") : new Date(now + (QM.dateSkew || 0));
+      var body = { user_id: userId, text: text, request_id: newId(), utc_offset_minutes: -at.getTimezoneOffset(), erased: erased(userId) };
+      if (diaryDate) { body.diary_date = diaryDate; } else { body.session_id = sittingId(); body.timestamp = at.toISOString(); }
+      var add = track({ at: now, body: body });
+      store(add, true);
+      /* A click tries at once, also what waits before it. */
+      var first = unsaved(userId)[0];
+      add.error = first.error;
+      sendAdd(first);
+      return add;
+    },
+    /* Go on with what this browser keeps and with what an ended session stopped. */
+    resume: resumeAdds,
+    /* Send it no more. A try that arrived is still finished by the service. */
+    stop: function (add) { settle(add, null, null); },
+    /* Whether the service does not hold some of them yet: signing out gives these up. */
+    unsaved: function () { return keptAdds().concat(adds).some(function (a) { return !a.saved; }); },
+  };
+
   QM.ApiError = ApiError;
   QM.describeError = describeError;
+  QM.faultText = faultText;
+  QM.errorCode = errorCode;
+  QM.requestId = requestId;
+  /* How far this browser's clock is from the two clocks an overview gives: the service's, which
+     never runs backwards and with which its times are compared (QM.now), and the computer's own,
+     which says what day it is (QM.dateNow). */
+  function clocks(doc) {
+    var here = Date.now();
+    if (typeof doc.now_ms === "number") { QM.clockSkew = doc.now_ms - here; }
+    if (typeof doc.computer_ms === "number") { QM.dateSkew = doc.computer_ms - here; }
+    return doc;
+  }
+
   QM.api = {
     on: function (kind, fn) { listeners[kind].push(fn); },
     /* Whether this tab holds a page key; it says nothing of whether the session is still valid. */
     hasKey: function () { return key !== null; },
+    /* The page key, for the requests of the assistant, which streams its answers. */
+    pageKey: function () { return key; },
     session: function (code) {
       return request("POST", "session", { code: code }).then(function (data) { setKey(data.key); return data; });
     },
     /* A stale link's page asks the service for a fresh sign-in: the tray icon opens a new window
        with a new code. The answer holds no code. */
     reopen: function (code) { return request("POST", "reopen", { code: code }); },
-    logout: function () { return request("POST", "logout", {}).then(function (data) { setKey(null); return data; }); },
+    /* What this browser keeps goes with the session, answered or not: whoever opens the console
+       next neither reads nor sends it. */
+    logout: function () {
+      try { window.localStorage.removeItem(ADDS_STORE); } catch (e) { /* storage may be unavailable */ }
+      drop(adds.slice());
+      return request("POST", "logout", {}).then(function (data) { setKey(null); return data; });
+    },
     phoneAccess: function (body) { return request("POST", "phone", body); },
-    overview: function () { if (QM.phone) { return QM.api.users().then(function () { return { phase: "serving" }; }); } return request("GET", "overview"); },
+    overview: function () { if (QM.phone) { return QM.api.users().then(function () { return { phase: "serving" }; }); } return request("GET", "overview").then(clocks); },
     clients: function () { if (QM.phone) { return Promise.resolve({}); } return request("GET", "clients"); },
     activity: function (after, limit) {
       return request("GET", "activity?after=" + encodeURIComponent(String(after || 0)) +
         "&limit=" + encodeURIComponent(String(limit || 500)));
     },
     users: function () { return request("GET", "users"); },
-    memories: function (body) { return request("POST", "memories", body).then(QM.diarySources); },
+    /* {name, text}: a report file about what the service did and what failed. */
+    report: function () { return request("GET", "report"); },
+    /* {faults: [...]}: the last faults, from the same log. */
+    faults: function () { return request("GET", "faults"); },
+    /* "listed": what the user holds now, for the picker (app.js). */
+    memories: function (body, told) {
+      return waiting(body.user_id, function () { return request("POST", "memories", body).then(QM.diarySources); }, told)
+        .then(function (data) {
+          if (data && data.counts) { QM.emit("listed", { user: body.user_id, counts: data.counts }); }
+          return data;
+        });
+    },
     /* The user's memory graph, as the memory universe reads it (the subjects' hues). */
     graph: function (userId) { return request("POST", "graph", { schema_version: 1, user_id: userId }); },
     history: function (userId, memoryId, signal) { return request("POST", "history", { user_id: userId, memory_id: memoryId }, signal); },
@@ -152,13 +367,6 @@
     /* The Why of an Add item that wrote no memory: its cited words a read still shows. */
     itemProvenance: function (userId, item) { return request("POST", "provenance", { user_id: userId, item: item }); },
     search: function (userId, query, topK) { return request("POST", "search", { user_id: userId, query: query, top_k: topK || 10 }); },
-    add: function (userId, text, diaryDate) {
-      // Read the offset on the entry's day, which may be on the other side of a clock change.
-      var at = diaryDate ? new Date(diaryDate + "T12:00") : new Date();
-      var body = { user_id: userId, text: text, utc_offset_minutes: -at.getTimezoneOffset() };
-      if (diaryDate) { body.diary_date = diaryDate; } else { body.session_id = sittingId(); }
-      return request("POST", "add", body).then(changed);
-    },
     heldItems: function (userId, limit, offset) {
       return request("POST", "add-held", { user_id: userId, limit: limit, offset: offset });
     },
@@ -167,7 +375,8 @@
         : { user_id: userId, item_ref: ref, action: action };
       return request("POST", "add-review", body).then(changed);
     },
-    forgetPrepare: function (body) { return request("POST", "forget/prepare", body); },
+    /* A forget never passes the words before it: they are sent first. */
+    forgetPrepare: function (body) { return allSaved(body.user_id).then(function () { return request("POST", "forget/prepare", body); }); },
     forgetProgress: function (userId, binding) {
       return request("POST", "forget/confirm", { user_id: userId, progress: binding });
     },
@@ -175,26 +384,40 @@
       return request("POST", "forget/confirm", { user_id: userId, confirmation: confirmation }).then(changed);
     },
     deleteUser: function (userId, confirm) {
-      return request("POST", "delete-user", { user_id: userId, confirm: confirm }).then(changed);
+      return request("POST", "delete-user", { user_id: userId, confirm: confirm }).then(function (data) {
+        /* What this browser still keeps for the user goes too: it is not sent after the erasure. */
+        keptAdds().forEach(function (kept) { if (kept.body.user_id === userId) { store(kept, false); } });
+        drop(adds.filter(function (add) { return add.user === userId; }));
+        return changed(data);
+      });
     },
     tray: function (visible) { return request("POST", "tray", { visible: visible }); },
     /* The subjects' photos (views-photos.js): subject-photos and subject-photo/<action>. */
     subjectPhotos: function (route, body) { return request("POST", route, body); },
     providers: function () { return request("GET", "providers"); },
-    changeProviders: function (body) { return request("POST", "providers/change", body); },
-    // What every read shows changes with it: an open memory universe page reloads.
-    // Keeping is sent with its confirmation only once the Settings dialog was accepted.
-    privacy: function (value) {
-      return request("POST", "privacy", value === "keep" ? { privacy_data: value, confirm: "keep" }
-        : { privacy_data: value }).then(changed);
+    /* `parts` are the fields that change, null for none; `revision` that of what they are
+       changed from (`providers`). */
+    changeModels: function (parts, revision) {
+      return request("POST", "settings", { name: "models", value: parts, revision: revision });
+    },
+    /* Turn a switch. What every read shows can change with it: an open memory universe page
+       reloads. `confirm` repeats a value that a dialog asked for first. */
+    changeSetting: function (name, value, confirm) {
+      return request("POST", "settings", confirm ? { name: name, value: value, confirm: value }
+        : { name: name, value: value }).then(changed);
     },
     cloud: function (method, route, body) { return request(method, "cloud/" + route, body); },
     /* The original-text view: "sessions" or "messages" (views-source.js). */
-    source: function (route, body) { return request("POST", route, body); },
+    source: function (route, body, told) {
+      return waiting(body.user_id, function () { return request("POST", route, body); }, told);
+    },
     imports: function () { return request("GET", "imports"); },
+    importFile: function (part, signal) { return request("POST", "import/file", part, signal); },
     importPreview: function (body) { return request("POST", "import/preview", body); },
     importStart: function (previewId) { return request("POST", "import/start", { preview_id: previewId }); },
     importControl: function (jobId, action) { return request("POST", "import/control", { job_id: jobId, action: action }); },
+    /* One step of the removal of kept privacy data (views-kept.js). */
+    removeKept: function (action, body) { return request("POST", "remove-kept/" + action, body || {}); },
     /* The system data view (views-system.js). */
     systemTables: function (userId) { return request("POST", "system/tables", { schema_version: 1, user_id: userId }); },
     systemRows: function (body) { return request("POST", "system/rows", Object.assign({ schema_version: 1 }, body)); },

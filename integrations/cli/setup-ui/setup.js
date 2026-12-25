@@ -12,10 +12,15 @@ const TEXT = {
     models: 'Models',
     presetFast: 'Fast (recommended): DeepSeek V4.1 Flash with thinking off, Qwen3.7 embeddings. Saves memories in seconds.',
     presetDefault: 'Careful: the same models with thinking on. Slower and costs more.',
-    localWait: 'Preparing Qwen3 embeddings. Keep this window open for up to 25 minutes of downloads (about 665 MB). QuoteMem retries automatically and can switch to ModelScope for the weights. If interrupted, check again to resume.',
+    localWait: 'Preparing the local embedding model. Keep this window open.',
+    downloading: 'Downloading {name} from {source}: {have} of {size} MB ({percent}%).',
+    downloadingAt: 'Downloading {name} from {source}: {have} of {size} MB ({percent}%), {speed} MB/s, about {left} left.',
+    downloadStopped: 'The download of {name} from {source} stopped. {have} of {size} MB are kept. Trying again in {wait} s.',
+    downloaded: 'Downloaded {name}. Checking it.',
+    minutes: '{n} min', seconds: '{n} s',
     presetLocal: 'Local Qwen3 0.6B embeddings (about 665 MB on first use). DeepSeek chat still uses Model Studio.',
     localChoice: 'Run Qwen3 0.6B embeddings here (about 665 MB download)',
-    localBinding: 'Local Qwen requires a new or rebuilt store with 1,024 dimensions. Remove any embedding command and enable dimensions.',
+    localBinding: 'Your memory store was made with another embedding model. Rebuild it for this one with `quotemem rebuild` first. A local model also needs QUOTEMEM_EMBED_COMMAND and QUOTEMEM_EMBED_SEND_DIMENSIONS removed.',
     presetCustom: 'Custom: your own OpenAI-compatible endpoints',
     key: 'Alibaba Cloud Model Studio (Bailian) API key',
     keySaved: 'A key is saved. Leave this empty to keep it.',
@@ -23,14 +28,15 @@ const TEXT = {
     chatUrl: 'Chat model base URL', chatModel: 'Chat model name', chatKey: 'Chat API key',
     structured: 'Structured output', reasoning: 'Thinking',
     reasoningDefault: 'the provider\'s default', reasoningOff: 'off', reasoningHigh: 'high',
-    embedUrl: 'Embedding base URL (empty: the chat URL)', embedModel: 'Embedding model name', embedKey: 'Embedding API key (empty: the chat key)',
+    embedUrl: 'Embedding base URL (empty: the chat URL)', embedModel: 'Embedding model name', embedKey: 'Embedding API key (empty: the chat key on the same host, none for a server on this computer)',
     review: 'Review of new memories',
     reviewStandard: 'standard (recommended): the model checks memories that may update stored ones',
     reviewFast: 'fast: local rules only',
     reviewFull: 'full: the model checks every new memory',
     reviewFixed: 'Your memory store already exists, so its review stays as it is.',
     check: 'Check key', checking: 'Checking (one call to each model)...',
-    checkOk: 'Key works.',
+    checkOk: 'Both models answer.',
+    checkCustomKey: 'The key was refused. Check the key for this provider.',
     checkKey: 'The key was refused. Use a Model Studio key from the China region, not a DeepSeek key.',
     checkArrears: 'The Alibaba Cloud account is overdue. Top it up, then check again.',
     checkRate: 'The provider is rate limiting or out of quota. Try again later.',
@@ -70,6 +76,8 @@ const TEXT = {
     openNextApp: 'To open it, click the QuoteMem icon in the tray or menu bar, or open QuoteMem again. You can close this window.',
     done: 'Done. QuoteMem is running; you can close this window.',
     autostartFailed: 'The start at sign-in could not be changed.',
+    modelsStay: 'If you chose models on the memory console, they still count before these. Undo the choice on its Settings page.',
+    budgetGone: 'There is no daily budget any more. It needs the price of each model, and the prices belonged to the earlier models. Set the prices and the budget on the Settings page of the memory console.',
     error: 'Something went wrong.',
     // What the server reports, by its code: the service, the sign-in entry, an app's file, this page.
     'service-settings': 'A QUOTEMEM_ setting on this computer (the address or the token) is not valid. `quotemem doctor` names it.',
@@ -126,10 +134,15 @@ const TEXT = {
     models: '模型',
     presetFast: '快速（推荐）：DeepSeek V4.1 Flash（不思考）+ Qwen3.7 向量模型，几秒内存好记忆。',
     presetDefault: '细致：同样的模型，打开思考。更慢，费用更高。',
-    localWait: '正在准备 Qwen3 向量模型，首次下载约 665 MB，最多下载 25 分钟。请保持窗口打开。下载失败时会自动重试，模型文件可切换到魔搭下载。若中断，请再次检查以续传。',
+    localWait: '正在准备本机向量模型，请保持窗口打开。',
+    downloading: '正在从 {source} 下载 {name}：{have} / {size} MB（{percent}%）。',
+    downloadingAt: '正在从 {source} 下载 {name}：{have} / {size} MB（{percent}%），{speed} MB/s，约剩 {left}。',
+    downloadStopped: '从 {source} 下载 {name} 时中断，已保留 {have} / {size} MB，{wait} 秒后重试。',
+    downloaded: '{name} 已下载，正在校验。',
+    minutes: '{n} 分钟', seconds: '{n} 秒',
     presetLocal: '本机运行 Qwen3 0.6B 向量模型（首次下载约 665 MB）。DeepSeek 对话仍使用百炼。',
     localChoice: '在本机运行 Qwen3 0.6B 向量模型（下载约 665 MB）',
-    localBinding: '本机 Qwen 需要新建或重建为 1024 维的记忆库。请移除自定义向量命令并开启维度参数。',
+    localBinding: '已有的记忆库使用的是另一个向量模型。请先运行 `quotemem rebuild` 为新模型重建记忆库。使用本机模型时，还需移除 QUOTEMEM_EMBED_COMMAND 和 QUOTEMEM_EMBED_SEND_DIMENSIONS。',
     presetCustom: '自定义：你自己的 OpenAI 兼容接口',
     key: '阿里云百炼（Model Studio）API Key',
     keySaved: '已保存一个 Key，留空则保留。',
@@ -137,14 +150,15 @@ const TEXT = {
     chatUrl: '对话模型 Base URL', chatModel: '对话模型名称', chatKey: '对话模型 API Key',
     structured: '结构化输出', reasoning: '思考',
     reasoningDefault: '服务商默认', reasoningOff: '关闭', reasoningHigh: '高',
-    embedUrl: '向量模型 Base URL（留空：同对话模型）', embedModel: '向量模型名称', embedKey: '向量模型 API Key（留空：同对话模型）',
+    embedUrl: '向量模型 Base URL（留空：同对话模型）', embedModel: '向量模型名称', embedKey: '向量模型 API Key（留空：同一主机则同对话模型，本机服务可不填）',
     review: '新记忆的审核',
     reviewStandard: '标准（推荐）：可能更新已有记忆时由模型审核',
     reviewFast: '快速：只用本地规则',
     reviewFull: '完整：每条新记忆都由模型审核',
     reviewFixed: '记忆库已经建立，审核方式保持不变。',
     check: '检查 Key', checking: '正在检查（每个模型调用一次）……',
-    checkOk: 'Key 可用。',
+    checkOk: '两个模型都能正常回答。',
+    checkCustomKey: 'Key 被拒绝。请检查这家服务商的 Key。',
     checkKey: 'Key 被拒绝。请使用百炼中国内地地域的 Key，不要用 DeepSeek 平台的 Key。',
     checkArrears: '阿里云账号欠费，请充值后再检查。',
     checkRate: '服务商限流或额度用完，请稍后再试。',
@@ -184,6 +198,8 @@ const TEXT = {
     openNextApp: '要打开它，请点托盘或菜单栏里的 QuoteMem 图标，或再打开一次 QuoteMem。这个窗口可以关闭了。',
     done: '完成。QuoteMem 正在运行，可以关闭这个窗口了。',
     autostartFailed: '开机启动没能修改。',
+    modelsStay: '如果你在记忆控制台里选过模型，那个选择仍然优先于这里的设置。请在控制台的“设置”页撤销它。',
+    budgetGone: '每日预算已经取消：它要按每个模型的价格来算，而原来的价格属于换掉的模型。请在记忆控制台的“设置”页重新填写价格和预算。',
     error: '出错了。',
     'service-settings': '这台电脑上的某个 QUOTEMEM_ 设置（地址或令牌）无效。运行 `quotemem doctor` 可以看到是哪一个。',
     'service-remote': 'QUOTEMEM_URL 指向另一台电脑。请在那台电脑上启动并打开 QuoteMem。',
@@ -255,12 +271,12 @@ const t = (name, vars = {}) => (TEXT[lang][name] ?? TEXT.en[name] ?? name).repla
 
 /**
  * Why something failed, in the page's words: the text of the code a report carries, with its
- * facts (an address, a log file, seconds). {why}, or {why: '', raw} for a code the page does not
- * know: the original text, shown in a smaller line.
+ * facts (an address, a log file, seconds). {why, raw}: `raw`, shown in a smaller line, is what
+ * the service itself said, or for a code the page does not know the original text.
  */
 function reason(group, report, raw = '') {
   const name = `${group}-${report?.code}`;
-  return Object.hasOwn(TEXT.en, name) ? { why: t(name, report) } : { why: '', raw };
+  return Object.hasOwn(TEXT.en, name) ? { why: t(name, report), raw: report.reason } : { why: '', raw };
 }
 
 /** A message that says why, as lines in red: `name`'s text with the reason in it, then what is raw. */
@@ -480,28 +496,69 @@ function sayCheck(draw, { cls = '', raw = '', fix = false } = {}) {
 }
 
 /** What a failed check says: the kind's text, then the model and the provider's code. */
-function checkText({ kind, model, what }) {
+function checkText({ kind, model, what }, custom) {
   if (what === 'timeout') return t('checkTimeout');
-  const name = t({ key: 'checkKey', arrears: 'checkArrears', rate: 'checkRate', config: 'checkConfig', access: 'checkAccess', unavailable: 'checkUnavailable', runtime: 'checkRuntime' }[kind] ?? 'checkOther');
+  const name = t({
+    key: custom ? 'checkCustomKey' : 'checkKey', arrears: 'checkArrears', rate: 'checkRate',
+    config: 'checkConfig', access: 'checkAccess', unavailable: 'checkUnavailable',
+    runtime: 'checkRuntime',
+  }[kind] ?? 'checkOther');
   if (kind === 'runtime') return name;
   const at = [model ? t(model === 'chat' ? 'checkChat' : 'checkEmbedding') : null, what].filter(Boolean).join(', ');
   return at ? `${name} (${at})` : name;
 }
 
+/** How far a download is ({name, source, received, size, rate, retryIn}), in the page's words. */
+function downloadText({ name, source, received, size, rate, retryIn }) {
+  if (received >= size) return t('downloaded', { name });
+  const mb = (bytes) => (bytes / 1e6).toFixed(1);
+  const facts = { name, source, have: mb(received), size: mb(size), percent: Math.floor((100 * received) / size) };
+  if (retryIn !== null) return t('downloadStopped', { ...facts, wait: Math.ceil(retryIn) });
+  if (!rate) return t('downloading', facts);
+  const left = (size - received) / rate;
+  return t('downloadingAt', {
+    ...facts, speed: (rate / 1e6).toFixed(rate < 1e6 ? 2 : 1),
+    left: left < 90 ? t('seconds', { n: Math.max(1, Math.round(left)) }) : t('minutes', { n: Math.round(left / 60) }),
+  });
+}
+
+/**
+ * While a step that may download the local model runs, `tell(draw)` shows how far that is in the
+ * box `id`. Returns what ends it. The box is busy meanwhile: a screen reader reads the result only.
+ */
+function followDownload(id, tell) {
+  const box = $(id);
+  let on = true;
+  box.setAttribute('aria-busy', 'true');
+  const look = async () => {
+    const { download } = await api('/api/progress').catch(() => ({}));
+    if (!on) return;
+    tell(() => (download ? downloadText(download) : t('localWait')));
+    setTimeout(() => { if (on) look(); }, 1000);
+  };
+  look();
+  return () => {
+    on = false;
+    box.setAttribute('aria-busy', 'false');
+  };
+}
+
 async function check() {
-  const wait = usesLocalModel() ? 'localWait' : 'checking';
-  sayCheck(() => t(wait));
+  const local = usesLocalModel();
+  sayCheck(() => t(local ? 'localWait' : 'checking'));
+  const ended = local ? followDownload('checkResult', (draw) => sayCheck(draw)) : () => {};
   running.check = true;
   showRunning();
   try {
-    const result = await api('/api/check', { form: form() });
+    const submitted = form();
+    const result = await api('/api/check', { form: submitted }).finally(ended);
     markProblems(result.problems);
     if (result.problems) sayCheck(() => t('fix'), { cls: 'bad', fix: true });
     else if (result.ok) sayCheck(() => t('checkOk'), { cls: 'good' });
     else {
       // These kinds do not tell why; the check's own words do.
       const raw = ['config', 'unavailable', 'other'].includes(result.kind) && result.what !== 'timeout' ? result.detail : '';
-      sayCheck(() => checkText(result), { cls: 'bad', raw });
+      sayCheck(() => checkText(result, submitted.preset === 'custom'), { cls: 'bad', raw });
     }
   } catch (error) {
     sayCheck(() => (closed ? '' : errorLines(error)[0][0]), { cls: 'bad', raw: closed ? '' : errorLines(error)[1]?.[0] });
@@ -516,12 +573,13 @@ async function save() {
   running.save = true;
   showRunning();
   closeLabel('closeSaved');
-  const wait = usesLocalModel() ? 'localWait' : 'saving';
-  say(() => [t(wait)]);
+  const local = usesLocalModel();
+  say(() => [t(local ? 'localWait' : 'saving')]);
+  const ended = local ? followDownload('result', (draw) => say(() => [draw()])) : () => {};
   try {
     const body = { form: form(), apps: appChoices() };
     if (state.autostart.supported) body.autostart = $('autostart').checked;
-    const result = await api('/api/save', body);
+    const result = await api('/api/save', body).finally(ended);
     markProblems(result.problems);
     if (!result.ok) {
       closeLabel(before); // nothing was written
@@ -579,6 +637,8 @@ function savedLines(result) {
     if (why) lines.push([why, ok ? '' : 'bad']);
     else lines.push(ok ? null : [t('autostartFailed'), 'bad'], [raw, 'raw']);
   }
+  if (result.modelsStay) lines.push([t('modelsStay'), 'bad']);
+  if (result.budgetGone) lines.push([t('budgetGone'), 'bad']);
   if (result.service.code === 0) lines.push(t('running'));
   else lines.push(...failed('notRunning', reason('service', result.service.reason, result.service.message)));
   return [...lines, ...next];

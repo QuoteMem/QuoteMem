@@ -37,7 +37,9 @@ from dataclasses import dataclass, field, replace
 from itertools import groupby
 from typing import Literal, Protocol
 
+from quotemem.agent.cut_values import clip
 from quotemem.core.add_read_view import EvidenceRecord, MessageKey
+from quotemem.core.forget_remainder import says
 from quotemem.core.readability import MaskedText, Readability
 from quotemem.core.semantic import TimeGranularity
 from quotemem.core.statement import UNSPACED_SCRIPTS, label_speaker_key, name_norm, participant_key
@@ -445,11 +447,13 @@ def render_source(
         scope_id (str): The scope, for labelled-speaker keys.
 
     Returns:
-        RenderedSource | None: The source, or None when no byte of it is
-            readable, since a source made only of markers says nothing.
+        RenderedSource | None: The source, or None when nothing of it can be
+            read: what is left beside its markers says nothing (``says``).
     """
     masked = read.render_masked(run.parts, start=run.byte_start, end=run.byte_end)
-    if not masked.segments:
+    left = "".join(masked.text[s.rendered_char_start:s.rendered_char_end]
+                   for s in masked.segments)
+    if not left or left != masked.text and not says(left):
         return None
     first = run.head
     return RenderedSource(
@@ -469,8 +473,9 @@ def tail_runs(runs: Sequence[SourceRun], *, max_sources: int, max_words: int) ->
     """Select the same-request tail: the newest runs before a unit.
 
     The tail keeps whole runs newest first until ``max_sources`` runs, and cuts
-    the oldest kept run at a word start so that at most ``max_words`` words
-    remain (``segment.py:621-642``).
+    the oldest kept run at a word start, after a value that would be cut
+    (``cut_values.clip``), so that at most ``max_words`` words remain
+    (``segment.py:621-642``).
 
     Args:
         runs (Sequence[SourceRun]): The runs of the request's parts before the
@@ -490,7 +495,10 @@ def tail_runs(runs: Sequence[SourceRun], *, max_sources: int, max_words: int) ->
         text = "".join(piece for _, piece in pieces)
         starts = sorted(word_starts(text))
         if len(starts) > max_words - words:
-            cut = starts[-(max_words - words)]
+            whole = len(text) - len(clip(text, starts[-(max_words - words)]))
+            cut = next((start for start in starts if start >= whole), None)
+            if cut is None:
+                break
             run = replace(run, byte_start=_byte_at(pieces, cut))
             text = text[cut:]
         words += word_count(text)

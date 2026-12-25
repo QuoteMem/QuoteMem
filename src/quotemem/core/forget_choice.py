@@ -15,21 +15,38 @@ def parse_choice(text: str, count: int) -> tuple[int, ...] | None:
     """
     if not 1 <= count <= 5:
         return None
-    answer = text.strip().casefold().removesuffix(".").removesuffix("。").rstrip()
+    answer = _reply(text)
     if answer in ("none", "都不要", "算了"):
         return ()
     if answer in ("all", "全部"):
         return tuple(range(1, count + 1))
+    positions = numbered_reply(text)
+    if positions and all(1 <= n <= count for n in positions):
+        return positions
+    return None
+
+
+def _reply(text: str) -> str:
+    return text.strip().casefold().removesuffix(".").removesuffix("。").rstrip()
+
+
+def numbered_reply(text: str) -> tuple[int, ...] | None:
+    """Read positions without a list bound. A malformed number list has no positions."""
+    answer = _reply(text)
     # Keep empty fields so an unfinished or malformed list cannot select a subset.
     fields = answer.replace("，", ",").replace("、", ",").replace("和", ",")
     fields = fields.replace("&", ",").replace(", and ", ",").replace(" and ", ",")
     numbers: dict[int, None] = {}
+    invalid = False
     for field in fields.split(","):
         if not field.strip():
-            return None
+            invalid = True
         for token in field.split():
             index = choice_number(token)
-            if index is None or not 1 <= index <= count:
-                return None
+            if index is None:
+                if not token.isdecimal():
+                    return None
+                invalid = True
+                continue
             numbers[index] = None
-    return tuple(numbers)
+    return () if invalid else tuple(numbers)

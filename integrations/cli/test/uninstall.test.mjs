@@ -16,7 +16,9 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { ended, memoryLog, stopChild, tempDir, testSettings, waitFor } from '../../core/test/helpers.mjs';
+import {
+  DOWN_URL, ended, memoryLog, stopChild, tempDir, testSettings, waitFor,
+} from '../../core/test/helpers.mjs';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 const MACOS = path.join(REPO, 'packaging', 'macos');
@@ -139,7 +141,7 @@ test('uninstall identifies a worker that will not stop and succeeds after it clo
 
 test('the shipped Codex flusher exits on uninstall with an unsent turn still saved', async () => {
   const mac = fresh();
-  const settings = await testSettings('http://127.0.0.1:9', path.join(mac.home, 'codex-state'));
+  const settings = await testSettings(DOWN_URL, path.join(mac.home, 'codex-state'));
   const queue = new DiskQueue(settings, memoryLog());
   const [job] = buildJobs(settings, 'codex:uninstall', 1, 1, [{ role: 'user', content: 'A turn kept on disk', timestamp: 1 }]);
   job.nextAt = Date.now() + 60_000;
@@ -502,6 +504,7 @@ test('quotemem uninstall: the desktop app uses its own Node and offers JSON and 
   const npm = await run([], { env: { HOME: root }, platform: 'darwin' });
   assert.equal(npm.code, 2);
   assert.match(npm.err, /installed QuoteMem desktop app/);
+  assert.match(npm.err, /quotemem stop\n +quotemem install --remove --all --write .*\n +npm uninstall -g quotemem\n/, 'and what removes the npm package');
   const windows = await run([], { env: { HOME: root }, platform: 'win32' });
   assert.deepEqual([windows.code, /installed QuoteMem desktop app/.test(windows.err)], [2, true]);
   assert.equal((await run(['--yes'], { env: {}, platform: 'darwin' })).code, 2);

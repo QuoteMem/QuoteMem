@@ -12,11 +12,12 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Final
 
+from quotemem.core.settings_table import start_value
+
 if TYPE_CHECKING:
     from quotemem.core.inference import ReasoningEffort
     from quotemem.providers.contracts import InferenceRequest
 
-VARIABLE: Final = "QUOTEMEM_FORGET_THINKING"
 CALL_MS: Final = 300_000
 ROOM: Final = 32_768
 _MAX_OUTPUT: Final = 131_072
@@ -30,7 +31,7 @@ _EFFORT: ContextVar[ReasoningEffort | None] = ContextVar("quotemem_forget_effort
 
 def paper() -> bool:
     """Enable the opt-in policy only for the named setting."""
-    return os.environ.get(VARIABLE, "").strip().casefold() == "paper"
+    return start_value("forget_thinking", os.environ) == "paper"
 
 
 def budget_ms(released: int) -> int:

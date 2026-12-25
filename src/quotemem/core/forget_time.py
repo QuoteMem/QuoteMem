@@ -107,12 +107,6 @@ def _speech_parts(before: str, after: str) -> tuple[str, str, bool] | None:
     return None
 
 
-def source_period(text: str) -> str | None:
-    """The folded time expression for the request reader, without inferred dates."""
-    reference = source_reference(text)
-    return reference.period if reference else None
-
-
 def source_window(period: str, *, now: int, offset_minutes: int) -> tuple[int, int] | None:
     """Return half-open UTC bounds for a period on the requester's calendar."""
     if not valid_utc_offset(offset_minutes):

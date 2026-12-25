@@ -1,4 +1,4 @@
-/* QuoteMem memory universe: what a photograph from the air cannot hold, for a real place's near
+/* What a photograph from the air cannot hold, for a real place's near
    buildings and its monument (imported by real-twin.js only).
 
    The build cuts the windows out of the photographed walls and hands over flat parts: the panes set

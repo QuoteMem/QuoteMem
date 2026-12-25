@@ -51,8 +51,9 @@ from dataclasses import dataclass, field
 from functools import cache
 from typing import Final
 
-MIN_DIGIT_VALUE: Final = 12
-"""The fewest digits of a value found among a text's digits (`digit_runs`)."""
+from quotemem.core.privacy_rule import MIN_DIGIT_VALUE
+from quotemem.core.privacy_rule import is_digit_value as is_digit_value
+
 MAX_VIEW_DEPTH: Final = 3
 """How many decoders deep a view reads (`views`): a decoder reads what another decoded."""
 MAX_VIEWS: Final = 48
@@ -360,11 +361,6 @@ def digit_runs(text: str) -> list[tuple[str, list[int]]]:
         if len(positions) >= MIN_DIGIT_VALUE:
             runs.append(("".join(text[position] for position in positions), positions))
     return runs
-
-
-def is_digit_value(value: str) -> bool:
-    """A value of `MIN_DIGIT_VALUE` or more ASCII digits and nothing else."""
-    return len(value) >= MIN_DIGIT_VALUE and value.isascii() and value.isdigit()
 
 
 def digits_of(value: str) -> str | None:

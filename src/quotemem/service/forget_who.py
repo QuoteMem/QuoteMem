@@ -18,11 +18,11 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from quotemem.core.entities import given_naming
-from quotemem.core.forget_consent import VOTE_NOT_ASKED
 from quotemem.core.forget_match import asks_name, command_body, nickname_request
 from quotemem.core.forget_reword import shows
 from quotemem.core.statement import token_contained, token_seq
 from quotemem.core.written_names import misspelt_in
+from quotemem.decide.policy import is_refused
 from quotemem.forget.parse import command_objects
 from quotemem.forget.request_record import (
     DROP_ASIDE,
@@ -116,7 +116,7 @@ def who_was_asked(
             scope, people & forget._people_taken(people, forget._heads(scope, rows)),
             {unit.row for unit in record.units if unit.item is not None and (
                 unit.after is not None if unit.n in numbers else unit.row not in rows
-                and set(unit.votes) == {VOTE_NOT_ASKED})})
+                and is_refused(unit.votes))})
     names = forget._forgotten_names(scope, frozenset(), forget._names(
         scope, rows, ties=not nick, aliases=nick, every=not nick), uncertain=False)
     if naming:
@@ -223,6 +223,6 @@ def _messages(forget: StatementForget, message_ids: Sequence[str]) -> tuple[Outc
             text = "" if part is None else " ".join(
                 piece.strip() for _, piece in readable_pieces(part) if piece.strip())
             if text:
-                found.append(OutcomeRow(0, "", message, MESSAGE, statement=text,
-                                        reason=STILL_MENTIONS))
+                found.append(OutcomeRow(0, "", "", MESSAGE, statement=text,
+                                        reason=STILL_MENTIONS, message=message))
     return tuple(found)

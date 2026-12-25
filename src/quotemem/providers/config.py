@@ -193,8 +193,8 @@ class ProviderConfig(StrictModel):
         return EXTRACTION_CALL_BUDGETS[self.add_mode or DEFAULT_ADD_MODE]
 
     @property
-    def chat_forget(self) -> ChatForgetRule | None:
-        """The in-chat forget rule that this configuration releases, else None."""
+    def chat_forget(self) -> ChatForgetRule:
+        """The in-chat forget rule that this configuration releases."""
         return CHAT_FORGET_RULES[self.add_mode or DEFAULT_ADD_MODE]
 
     @property

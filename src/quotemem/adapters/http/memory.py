@@ -11,8 +11,9 @@ body is cleared once it is sent.
 Each route answers only its codes: History and Why ``invalid_request``,
 ``authentication_failed``, ``scope_denied``, ``index_rebuilding``,
 ``delivery_busy``, ``authorization_unavailable`` and ``service_unhealthy``;
-add-items the same without ``scope_denied`` and ``index_rebuilding``. Every
-other failure fails closed to ``service_unhealthy``.
+add-items the same without ``scope_denied`` and ``index_rebuilding``; all of them a
+disk's ``storage_full`` and ``storage_failed``. Every other failure fails closed to
+``service_unhealthy``.
 """
 
 from __future__ import annotations
@@ -41,6 +42,7 @@ from quotemem.core.errors import QuoteMemError
 from quotemem.core.identity import ULID, scope_id
 from quotemem.core.query import ScopeV1
 from quotemem.core.semantic import SystemTimestamp
+from quotemem.core.storage_faults import STORAGE_CODES
 from quotemem.core.technical_types import ExternalId
 from quotemem.publication.add_completions import StoredAddCompletions
 from quotemem.publication.add_items import (
@@ -59,13 +61,13 @@ from quotemem.publication.judge_verdicts import StoredJudgeVerdicts
 from quotemem.publication.why import MemoryWhyV2, WhyReader, WhyTargetV2
 from quotemem.store.metadata import StrictModel
 
-_READ_CODES: Final[frozenset[HTTPErrorCode]] = frozenset({
+_READ_CODES: Final[frozenset[HTTPErrorCode]] = STORAGE_CODES | frozenset[HTTPErrorCode]({
     "invalid_request", "authentication_failed", "scope_denied", "index_rebuilding",
     "delivery_busy", "authorization_unavailable", "service_unhealthy",
 })
 """The public codes of ``/memory/history`` and ``/memory/why``."""
 
-_ADD_ITEMS_CODES: Final[frozenset[HTTPErrorCode]] = frozenset({
+_ADD_ITEMS_CODES: Final[frozenset[HTTPErrorCode]] = STORAGE_CODES | frozenset[HTTPErrorCode]({
     "invalid_request", "authentication_failed", "delivery_busy", "authorization_unavailable",
     "service_unhealthy",
 })
@@ -350,7 +352,7 @@ class MemoryReadHTTP:
             path = request.url.path
             try:
                 credentials.verify(request.headers.raw)
-                admit(request.scope)
+                await admit(request.scope)
                 content_type = request.headers.get("content-type", "").partition(";")[0]
                 if content_type.strip().lower() != "application/json":
                     raise QuoteMemError("invalid_request", "Memory reads require JSON content")

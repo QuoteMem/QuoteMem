@@ -25,12 +25,12 @@
 .tele-scale { display: flex; align-items: center; gap: 8px; margin-top: 5px; }
 .tele-bar { display: block; width: 60px; height: 5px; border: 1px solid rgba(147, 160, 242, 0.7); border-top: 0; }
 
-@media (max-width: 760px) {
+@media (max-width: 760px), (max-width: 1160px) and (max-height: 500px) {
   .web-tele { left: 10px; bottom: 8px; min-width: 0; padding: 6px 10px 7px 9px; font-size: 9.5px; }
   .tele-t { font-size: 14px; }
   .tele-counts { gap: 1px 9px; }
-  .web-hud.is-card .web-tele { display: none; }
 }
+@media (max-width: 760px) { .web-hud.is-card .web-tele { display: none; } }
 
 /* A soft scrim sits behind the telemetry. */
 .web-tele { background: linear-gradient(90deg, rgba(5, 8, 18, 0.82) 0%, rgba(5, 8, 18, 0.55) 60%, rgba(5, 8, 18, 0) 100%); border-radius: 0 10px 10px 0; }
@@ -137,6 +137,23 @@ body.skin-real[data-view="web"] .caption-hint { color: var(--text); }
 .square-error:not(:empty) { margin-top: 12px; }
 .square-form .square-notice { margin: 12px 0 16px; font-size: 13px; }
 .square-status p { overflow-wrap: anywhere; }
+.square-progress {
+  display: grid; grid-template-columns: 1fr auto; gap: 7px 12px; align-items: baseline;
+  flex: 1 1 100%; font-size: 13px; font-weight: 600; color: var(--ink);
+}
+.square-status .square-progress { margin-top: 18px; }
+.place-build .square-progress { padding: 6px; }
+.square-progress b { color: var(--muted); font-variant-numeric: tabular-nums; font-weight: 500; }
+.place .square-progress progress {
+  grid-column: 1 / -1; width: 100%; margin: 0; height: 9px; border: 0;
+  border-radius: 6px; overflow: hidden; background: var(--panel-line); accent-color: var(--ink);
+}
+.square-progress progress::-webkit-progress-bar { background: var(--panel-line); }
+.square-progress progress::-webkit-progress-value { background: var(--ink); border-radius: 6px; }
+.square-progress progress::-moz-progress-bar { background: var(--ink); border-radius: 6px; }
+@media (prefers-reduced-motion: no-preference) {
+  .square-progress progress::-webkit-progress-value { transition: width 240ms ease-out; }
+}
 .square-form .place-primary:disabled { opacity: 0.75; }
 
 /* Models built from the user's photos (real-place-models.js): under each place, and their dialog. */
@@ -265,7 +282,8 @@ body.has-assist .place { right: 0; bottom: calc(100% + 6px); }
 @media (max-width: 1239px) {
   .stage:has(.place-panel:not([hidden])) .qm-twin-credits { left: 12px; right: auto; max-width: calc(100vw - 440px); }
 }
-@media (min-width: 761px) and (max-width: 840px) {
+/* the look's own row (app.css) */
+@media (min-width: 761px) and (max-width: 840px), (min-width: 761px) and (max-width: 1160px) and (min-height: 501px) {
   .qm-twin-credits { bottom: 154px; max-height: calc(100% - 166px); }
 }
 @media (max-width: 760px), (max-height: 400px) {
@@ -293,3 +311,139 @@ body.has-assist .place { right: 0; bottom: calc(100% + 6px); }
 @media (max-width: 760px) { .place-models-note { bottom: 136px; max-width: calc(100vw - 96px); } }
 .place-model-card .place-model-fact { margin: 0; font-size: 14px; line-height: 1.5; }
 .place-model-card .place-model-actions { display: flex; gap: 8px; }
+
+
+/* The switch stays reachable above the scene while the web and its picking layer rest. */
+.roam-toggle {
+  position: absolute; top: 12px; right: 16px; z-index: 6;
+  display: inline-flex; align-items: center; gap: 10px; padding: 0 13px; height: 36px;
+  border: 1px solid rgba(255,255,255,.36); border-radius: 99px;
+  background: rgba(13,22,32,.82); color: white; cursor: pointer;
+  font: 560 13px/1 system-ui, sans-serif; box-shadow: 0 2px 8px #0002;
+}
+.roam-toggle::after {
+  content: ""; width: 30px; height: 18px; border-radius: 99px;
+  background: radial-gradient(circle at 9px 50%, white 6px, transparent 7px), #58626d;
+}
+.roam-toggle[aria-checked="true"]::after {
+  background: radial-gradient(circle at 21px 50%, #132031 6px, transparent 7px), var(--amber, #f0c879);
+}
+.roam-toggle:hover { border-color: white; }
+.roam-toggle:disabled { opacity: .65; cursor: wait; }
+.roam-surface { position: absolute; inset: 0; z-index: 5; cursor: grab; touch-action: none; user-select: none; transition: opacity .35s; }
+/* the map and the hints come and go with the walk */
+.roam-surface[hidden] { display: block !important; opacity: 0; visibility: hidden; pointer-events: none; transition: opacity .35s, visibility 0s .35s; }
+.roam-surface:active { cursor: grabbing; }
+.roam-surface > span {
+  position: absolute; bottom: 16px; left: 50%; transform: translateX(-50%); width: max-content;
+  max-width: calc(100% - 32px); padding: 8px 14px; border-radius: 16px; text-align: center;
+  font: 500 12px/1.5 system-ui, sans-serif; color: white; background: rgba(13,22,32,.82);
+}
+.roam-guide, .roam-status, .roam-action, .roam-card {
+  background: rgba(13,22,32,.9); color: #faf7ef; border: 1px solid #ffffff40;
+  font: 500 13px/1.55 system-ui, sans-serif; box-shadow: 0 4px 16px #0002;
+}
+.roam-guide, .roam-status { position: absolute; left: 16px; border-radius: 18px; }
+.roam-guide { top: 12px; padding: 8px 14px 9px 54px; border-radius: 15px; min-width: 124px; cursor: default; }
+.roam-instruction { color: #e8edf2; font-size: 12px; margin-top: 1px; }
+.roam-guide b {
+  position: absolute; display: grid; place-items: center; top: calc(50% - 17px); left: 11px;
+  width: 34px; height: 34px; border-radius: 50%; color: #18202a; background: #ffda8d; font: bold 22px/1 system-ui;
+}
+.roam-guide select { padding: 2px 0; margin-left: -3px; margin-right: 8px; max-width: 180px; text-overflow: ellipsis; color: inherit; background: transparent; border: 0; font: inherit; cursor: pointer; }
+.roam-guide option { color: #111e29; background: white; }
+.roam-guide small { color: #ffda8d; font: inherit; font-variant-numeric: tabular-nums; }
+.roam-status { top: 82px; padding: 4px 12px; font-size: 12px; }
+.roam-box { position: absolute; bottom: 64px; left: 50%; transform: translateX(-50%); width: min(390px, 90%); text-align: center; }
+.roam-action, .roam-card button { border-radius: 22px; padding: 8px 17px; cursor: pointer; }
+.roam-action kbd { background: #ffda8d; color: #142332; padding: 2px 7px; margin-right: 10px; border-radius: 5px; font: bold 13px system-ui; }
+.roam-action:hover { border-color: #ffda8d; }
+.roam-action:disabled { cursor: default; }
+.roam-card { margin-bottom: 10px; border-radius: 16px; padding: 16px 20px; text-align: left; cursor: auto; user-select: text; touch-action: pan-y; overflow-wrap: anywhere; }
+.roam-card strong { color: #ffda8d; }
+.roam-card p { font-size: 15px; max-height: min(22vh, 190px); overflow: auto; white-space: pre-wrap; margin: 8px 0; }
+.roam-card button { border: 0; background: #ffda8d; color: #142332; font: inherit; font-weight: 600; padding: 5px 12px; }
+/* The area map (real-map.js) under the switch, and the same card larger. The canvas keeps the
+   size it is growing to and stays in the middle of the card. The script reads --top for the room
+   under it, since `top` itself may still be moving. */
+.roam-map {
+  --top: 56px;
+  position: absolute; top: var(--top); right: 16px; width: 200px; height: 200px; overflow: hidden; cursor: default;
+  border-radius: 18px; background: #101c27; color: #faf7ef; box-shadow: 0 6px 22px #0005;
+  opacity: 0; transition: .34s cubic-bezier(.3,.7,.2,1); transition-property: width, height, top, opacity;
+}
+.roam-map.is-drawn { opacity: 1; } /* no empty card while its ground is worked out */
+.roam-map.is-still { transition-property: opacity; }
+.roam-map-ground { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); }
+.roam-map.is-large .roam-map-ground { cursor: grab; }
+.roam-map.is-large .roam-map-ground.is-over { cursor: pointer; }
+.roam-map-open { position: absolute; inset: 0; padding: 0; border: 0; background: none; cursor: pointer; }
+.roam-map::after {
+  content: ""; position: absolute; inset: 0; border: 1px solid #ffffff52; border-radius: inherit; pointer-events: none;
+}
+.roam-map:hover::after { border-color: #ffffff8c; }
+.roam-map:has(.roam-map-open:focus-visible)::after { border: 2px solid #ffda8d; }
+.roam-map-name, .roam-map-close { opacity: 0; visibility: hidden; transition: opacity .2s, visibility 0s .2s; }
+.roam-map.is-large :is(.roam-map-name, .roam-map-close) { opacity: 1; visibility: visible; transition: opacity .25s .12s; }
+.roam-map.is-large .roam-map-open { display: none; }
+.roam-map-name {
+  position: absolute; top: 12px; left: 12px; max-width: calc(100% - 74px); box-sizing: border-box; padding: 4px 13px;
+  border-radius: 99px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; pointer-events: none;
+  background: rgba(13,22,32,.82); font: 600 13px/1.6 system-ui, sans-serif;
+}
+.roam-map-close {
+  position: absolute; top: 10px; right: 10px; width: 32px; height: 32px; padding: 0; border: 0; border-radius: 50%;
+  color: inherit; background: rgba(13,22,32,.82); cursor: pointer;
+}
+.roam-map-close::before, .roam-map-close::after {
+  content: ""; position: absolute; top: 15px; left: 9px; width: 14px; height: 1.8px; border-radius: 1px;
+  background: currentColor; transform: rotate(45deg);
+}
+.roam-map-close::after { transform: rotate(-45deg); }
+.roam-map-close:hover { background: #2a3b49; }
+.roam-surface [hidden] { display: none; }
+@media (min-width: 800px) {
+  .roam-box:has(.roam-card:not([hidden])) { left: 20px; transform: none; width: min(35%, 390px); text-align: left; }
+}
+/* a small or zoomed window: the card beside the map, not under it */
+@media (min-width: 480px) and (max-width: 799px) {
+  .roam-box:has(.roam-card:not([hidden])) { left: 8px; transform: none; width: min(100% - 154px, 390px); text-align: left; }
+}
+@media (max-width: 620px) {
+  .roam-box { bottom: 85px; }
+  .roam-surface > span { max-width: calc(100% - 16px); padding: 8px 10px; }
+  .roam-guide { left: 8px; top: 8px; font-size: 12px; padding: 5px 8px 6px 43px; min-width: 112px; }
+  .roam-guide select { max-width: 108px; }
+  .roam-guide b { left: 8px; width: 28px; height: 28px; top: calc(50% - 14px); }
+  .roam-instruction { font-size: 11px; }
+  .roam-status { left: 8px; top: 69px; }
+}
+/* a phone upright: the guide ends before the switch, and the larger map starts under both */
+@media (max-width: 479px) {
+  .roam-guide { box-sizing: border-box; max-width: calc(100% - 163px); }
+  .roam-status { top: 84px; }
+  .roam-map.is-large { --top: 120px; }
+}
+:where(:has(> .roam-toggle:enabled)) > .label-layer { transition: opacity .5s; }
+.is-roaming > .label-layer { opacity: 0; visibility: hidden; transition: opacity .5s, visibility 0s .5s; }
+.is-roaming :is(.hud, .web-hud, .u-controls, .place-models),
+.stage:has(.is-roaming) :is(.view-caption, .gesture-hint, .together) { display: none; }
+@media (min-width: 761px) {
+  body.has-assist :is(.roam-toggle, .roam-map) { right: 466px; }
+  body.has-card :is(.roam-toggle, .roam-map) { right: 420px; }
+}
+@media (min-width: 761px) and (max-width: 860px) {
+  .roam-map.is-large { --top: 80px; } /* its corner below the guide */
+}
+@media (min-width: 761px) and (max-width: 940px) {
+  body:is(.has-assist, .has-card) .roam-map { --top: 118px; } /* below the guide */
+}
+@media (min-width: 761px) and (max-width: 1320px) {
+  body:is(.has-assist, .has-card) .roam-map.is-large { --top: 118px; }
+}
+@media (max-width: 760px) {
+  .roam-toggle { top: 8px; right: 10px; height: 32px; font-size: 12px; }
+  .roam-map { --top: 66px; right: 10px; width: 128px; height: 128px; border-radius: 16px; }
+  .stage:has(.roam-toggle) .view-caption { right: 132px; }
+}
+.view:has(.roam-toggle) .fps-readout { top: 54px; }

@@ -13,11 +13,13 @@ from __future__ import annotations
 
 import re
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping, Sequence, Set
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence, Set
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import Final, get_args
 
+from quotemem.core.descriptor_repair import takes_a_pronoun
 from quotemem.core.ended_parts import replaced_part, replaced_text
 from quotemem.core.entities import USER, QuoteSpanV1
 from quotemem.core.errors import QuoteMemError
@@ -28,25 +30,31 @@ from quotemem.core.forget_consent import (
     VOTE_NOT_ASKED,
     VOTE_PART,
     VOTE_UNSURE,
+    EffectAnswer,
     ItemPart,
     ItemRef,
 )
-from quotemem.core.forget_detail import choice_number
-from quotemem.core.forget_left import verb_stem
+from quotemem.core.forget_detail import EN_PLAIN, choice_number
+from quotemem.core.forget_left import value_candidates, verb_stem
 from quotemem.core.forget_match import (
     HONORIFIC,
     chain_ties,
     command_body,
     name_request,
     negated,
+    probe,
+    stated_role,
     subject_description,
     tied_name,
     told_tie,
 )
+from quotemem.core.forget_match import ties as tie_words
 from quotemem.core.forget_parts import Parts
 from quotemem.core.forget_reword import (
     asked_values,
     existence_of,
+    field_assignment,
+    keeps_language,
     kind_of,
     left_out,
     member_removed,
@@ -60,10 +68,19 @@ from quotemem.core.forget_reword import (
     tie_named,
     value_pattern,
 )
-from quotemem.core.forgotten_names import USER_TIE_PREFIX, denial_start, user_tie
+from quotemem.core.forgotten_names import (
+    NEUTRAL,
+    USER_TIE_PREFIX,
+    ForgottenName,
+    denial_start,
+    gives_name,
+    occurrences,
+    reword,
+    user_tie,
+)
 from quotemem.core.judge_structure import ended_parts
-from quotemem.core.privacy import clause_pieces, naming_value, support_words
-from quotemem.core.recall_agent import content_terms, word_stem
+from quotemem.core.privacy import clause_pieces, clause_words, naming_value, support_words
+from quotemem.core.recall_agent import GENERIC, STOP, content_terms, word_stem
 from quotemem.core.statement import (
     canonical_statement,
     statement_digest,
@@ -72,15 +89,26 @@ from quotemem.core.statement import (
     token_spans,
 )
 from quotemem.core.written_names import misspelt_in
+from quotemem.decide.policy import (
+    as_votes,
+    at_most,
+    even,
+    is_refused,
+    one_mind,
+    together,
+    verdict,
+)
 from quotemem.forget.effect import Effect
+from quotemem.forget.guard import same_statement
+from quotemem.forget.limits import marks
 from quotemem.forget.request_record import (
     ASKED,
     CUT,
     DROP_ASIDE,
+    MAX_UNITS,
     REWORD,
     SENTENCE_ONLY,
     Change,
-    EffectAnswer,
     PartBindingV1,
     UnitV1,
 )
@@ -147,7 +175,7 @@ class CandidateRow:
     why: str = ""
     """Which finder offered it; shown nowhere, kept for the outcome's counts."""
     sensitive: bool = False
-    """Whether the memory is marked sensitive: no question shows its text."""
+    """Whether the memory is marked sensitive: a reply counts it and does not quote it."""
     prior_sources: tuple[tuple[str, str, tuple[QuoteSpanV1, ...]], ...] = field(
         default=(), repr=False, compare=False)
     """Citations by revision for readback. A pooled citation cannot identify its version."""
@@ -389,6 +417,112 @@ def said_in_order(statement: str, asked: Iterable[str]) -> bool:
     return bool(told) and any(
         said[at:at + len(told)] == told for said in map(_told_words, asked)
         for at in range(len(said) - len(told) + 1))
+
+
+def tells_only(statement: str, asked: Iterable[str]) -> bool:
+    """Whether a memory tells nothing but what a request names, so that nothing else can go with
+    it: the request says the memory word for word and nothing more, or it names the very field
+    that the memory gives one value ("my locker code" and "The user's locker code is 4472."). An
+    old value beside the new one is the same field's. "The user's desk is an oak desk by the
+    window." may tell more than that. "The user has a dog." tells something else than "my dog's
+    birthday", which only rests on it."""
+    phrases = tuple(map(probe, asked))
+    if identifying(statement) and any(same_statement(statement, text) for text in phrases):
+        return True
+    field, *values = field_assignment(statement) or ("",)
+    return bool(field) and naming_value(statement) is None and all(
+        not value or _one_value(value) for value in values) and identifying(field) in map(
+        identifying, phrases)
+
+
+def _one_value(text: str) -> bool:
+    """Whether a text gives one value: a single word, or a name, code, date or amount."""
+    def words(part: str) -> list[str]:
+        return [word for word in _told_words(part) if word not in EN_PLAIN]
+
+    told = words(re.sub(rf"^{HONORIFIC}", "", text))
+    return len(told) == 1 or any(words(value) == told for value in value_candidates(text))
+
+
+def identifying(text: str) -> frozenset[str]:
+    """The words of a text that say what it is about, singular and plural alike."""
+    return marks(text) | {word_stem(term) for term in content_terms(text) - GENERIC}
+
+
+def fit(asked: str, statement: str) -> int:
+    """How many of the words that say what a request is about a memory has."""
+    return len(identifying(asked) & identifying(statement))
+
+
+def _said(text: str) -> frozenset[str]:
+    """What a text says word by word, in every script."""
+    return support_words(text) | marks(text)
+
+
+def says_all(row: CandidateRow, asked: Iterable[str]) -> bool:
+    """Whether a memory shows every word that one of the ``asked`` phrases names its thing by,
+    itself, in its quotes or in its names. "The user joined Birch Hall gym." does for "my gym",
+    and not for "my old gym" or "my first gym": nothing there tells that it is that one."""
+    said = _said(" ".join((row.statement, *row.quote_texts, *row.names)))
+    return any((words := (clause_words(phrase) | marks(phrase)) - STOP - GENERIC)
+               and words <= said for phrase in asked)
+
+
+def without_old_halves(
+    units: Sequence[UnitV1], rows: Mapping[str, CandidateRow], asked: str,
+) -> tuple[UnitV1, ...]:
+    """The units without each old value beside a new one that cannot be what was meant: the
+    memory, or its quote, still says every word of the request when it is gone. "Forget my
+    favorite color" does not ask to drop only "not turquoise"."""
+    wanted = _said(asked)
+
+    def meant(unit: UnitV1) -> bool:
+        row = rows.get(unit.row)
+        if unit.change != DROP_ASIDE or not unit.after or row is None or not wanted or (
+                wanted & _said(lost_words(unit.now or "", unit.after))):
+            return True
+        left = [unit.after, *(kept for span, text in zip(
+            row.quotes, row.quote_texts, strict=False)
+            if (kept := _without(span, text, unit.sources)) != text)]
+        return not any(wanted <= _said(text) for text in left)
+
+    return tuple(unit for unit in units if meant(unit))
+
+
+def said_exactly(rows: Iterable[CandidateRow], texts: Iterable[str]) -> list[str]:
+    """The memories whose statement one of the texts is, word for word."""
+    said: set[str] = set()
+    for text in texts:
+        with suppress(ValueError):
+            said.add(canonical_statement(text))
+    return [row.memory_id for row in rows if row.statement in said]
+
+
+def numbered_alone(units: Sequence[UnitV1], alone: Collection[str]) -> tuple[UnitV1, ...]:
+    """The units, each whole memory of ``alone`` under a number no other memory shares.
+
+    A number goes only when all of its rows do. A request that states one memory word for word
+    takes that memory alone (``rules.the_statement_itself``), so what a newer memory still says
+    of it can neither go with it nor hold it.
+    """
+    def key(unit: UnitV1) -> tuple[int, str]:
+        return unit.n, unit.row if unit.change == PART_WHOLE and unit.row in alone else ""
+
+    if len({key(unit) for unit in units}) == len({unit.n for unit in units}):
+        return tuple(units)
+    numbers = {pair: n for n, pair in enumerate(sorted({key(unit) for unit in units}), 1)}
+    return tuple(unit.model_copy(update={"n": numbers[key(unit)]}) for unit in units)
+
+
+def _without(span: QuoteSpanV1, text: str, taken: Iterable[QuoteSpanV1]) -> str:
+    """A quote with the bytes a change takes left blank."""
+    raw = bytearray(text.encode())
+    for part in taken:
+        if part.evidence_id == span.evidence_id:
+            low = max(0, part.byte_start - span.byte_start)
+            high = min(len(raw), part.byte_end - span.byte_start)
+            raw[low:high] = b" " * max(0, high - low)
+    return raw.decode(errors="ignore")
 
 
 def says_more_often(statement: str, asked: str) -> bool:
@@ -815,7 +949,7 @@ class _Builder:
         for offer in offers:
             row = self._rows.get(offer.memory_id)
             if row is None or not row.readable or offer.change == DROP_ASIDE or (
-                    offer.change == CUT and row.memory_id in self._joined):
+                    row.memory_id in self._joined and offer.change in (CUT, REWORD)):
                 continue
             number = groups.get(offer.group) if offer.group is not None else None
             if number is None:
@@ -1049,15 +1183,24 @@ def _name_wording(
     return False
 
 
+def _by_kind(now: str, value: str) -> str | None:
+    """``now`` with a named place said by its kind ("at a school")."""
+    if not kind_of(value):
+        return None
+    kept = reworded_statement(now, names={}, values=(value,), kinded=(value,))
+    return None if kept is None or shows(kept[0], value) else kept[0]
+
+
 def _as_kind(now: str, after: str, wanted: Set[str]) -> bool:
     """A place need not have an entity of its own if the request singles it out."""
-    if len(wanted) != 1:
-        return False
-    (value,) = wanted
-    if not kind_of(value) or shows(after, value):
-        return False
-    kept = reworded_statement(now, names={}, values=(value,), kinded=(value,))
-    return kept is not None and kept[0] == after
+    return len(wanted) == 1 and _by_kind(now, next(iter(wanted))) == after
+
+
+def place_by_kind(statement: str, asked: Iterable[str]) -> str | None:
+    """What a memory still says once the place that a request names, and nothing else, is only
+    known by its kind: "The user works at a hospital." for "Forget Ruijin Hospital."."""
+    return next((kept for text in asked if (kept := _by_kind(
+        statement, (command_body(text) or text).strip(" .。!！"))) is not None), None)
 
 
 def without_names(rows: Sequence[CandidateRow], offers: Iterable[Offer]) -> list[Offer]:
@@ -1123,6 +1266,52 @@ def _of_the_tie(
         row.statement, values=(), names=dict.fromkeys(
             sorted(titled, key=len, reverse=True), relation))
     return told[0] if told is not None else None
+
+
+def _of_someone(row: CandidateRow, who: str, names: Set[str]) -> str | None:
+    """Say the fact of "someone", as an Add says it once the name is forgotten (`reword`), for a
+    person no memory ties to anybody: "Someone lent the user his drill." of "Mjke lent ...".
+    Only where the name stands alone, as "my dentist Mjke" does not, and beside no other one."""
+    if (not row.people or naming_value(row.statement) is not None
+            or NEUTRAL in token_seq(row.statement)):
+        return None
+    left = row.statement
+    for name in sorted(names, key=len, reverse=True):
+        told = reword(left, ForgottenName(who, name, NEUTRAL, ""), NEUTRAL)
+        if told is None or NEUTRAL in token_seq(told) and not all(
+                takes_a_pronoun(left, *at) for at in occurrences(name, left)):
+            return None
+        left = told
+    return left if keeps_language(row.statement, left) else None
+
+
+def _untied(
+    row: CandidateRow, who: str, forms: Set[str], facts: Sequence[str], asked: Sequence[str],
+) -> str | None:
+    """Say the fact of a person whom no memory only ties to somebody: by the tie that his
+    ``facts`` state ("The user's colleague Elio paints."), else of "someone". Never where the
+    request means another one, or where the fact is about the name."""
+    names = {name for name in forms if shows(row.statement, name)}
+    roles = {role for fact in facts for name in forms if (role := subject_description(fact, name))}
+    if any(gives_name(row.statement, name) for name in names) or not _asks_for(
+            asked, names, roles):
+        return None
+    tie = stated_role(facts, forms)
+    return tie and _of_the_tie(row, names, {USER_TIE_PREFIX + tie}, True, ()) or _of_someone(
+        row, who, names)
+
+
+def _asks_for(asked: Iterable[str], names: Set[str], roles: Iterable[str]) -> bool:
+    """Whether a request for a name means this bearer: it says the name and no tie, or one of
+    his ``roles`` with no other name beside it. "My cat Max's name" is not the coworker's."""
+    own = frozenset(tie for role in roles for tie in chain_ties(role))
+    for text in asked:
+        said = any(shows(text, name) for name in names)
+        tied = name_request(text)
+        if any(item.ties & own and (said or not item.given) for item in tied) or (
+                said and not tied and not tie_words(text)):
+            return True
+    return False
 
 
 def _unheld(rows: Iterable[CandidateRow]) -> dict[str, tuple[str, str]]:
@@ -1224,15 +1413,75 @@ def nameless_beside(
     candidate, and that no vote asks for, has no name to lose ("The user has a dog."). Readers
     who call it a part of what was asked mean the dog.
     """
-    agreed = {row for (_, row), found in votes.items() if set(found) == {ASKED}}
+    sure = {row for (_, row), found in votes.items() if one_mind(found, ASKED)}
     names = {name for row in rows.values()
              for name in (*row.names, naming_value(row.statement)) if name}
-    if not agreed or not names:
+    if not sure or not names:
         return {}
-    return {(unit.n, unit.row): tuple(VOTE_NOT_ASKED for _ in found) for unit in units
-            if unit.change == PART_WHOLE and unit.row in rows.keys() - agreed
+    return {(unit.n, unit.row): as_votes(VOTE_NOT_ASKED) for unit in units
+            if unit.change == PART_WHOLE and unit.row in rows.keys() - sure
             and (found := votes.get((unit.n, unit.row), ())) and ASKED not in found
             and not any(shows(rows[unit.row].statement, name) for name in names)}
+
+
+def only_named_by(
+    rows: Mapping[str, CandidateRow], pool: Mapping[str, CandidateRow],
+) -> dict[str, str]:
+    """By id, each candidate that only gives the name of something one other candidate alone
+    tells of, with that other one.
+
+    "A school is named Ashleigh Primary." says nothing beside "The user's daughter attends
+    Ashleigh Primary.": it quotes no other words, and no third memory that can be read is about
+    the school. The name of the one a candidate is about ("Omar" of "Omar's number is
+    555 0101.") is no detail of it, and a name another memory is about stays for that one.
+
+    Args:
+        rows: The candidates of the request.
+        pool: Every memory of the scope that can be read.
+    """
+    every = {memory_id: row for memory_id, row in {**pool, **rows}.items() if row.readable}
+    named = {memory_id: row.entity_id for memory_id, row in every.items()
+             if row.quotes and row.entity_id not in ("", USER) and not row.about
+             and naming_value(row.statement) in row.names}
+    told: dict[str, list[CandidateRow]] = {}
+    for memory_id, row in every.items():
+        for bearer in {row.entity_id, *row.about} if memory_id not in named else ():
+            told.setdefault(bearer, []).append(row)
+    return {memory_id: row.memory_id for memory_id, bearer in named.items()
+            if memory_id in rows and len(tellers := told.get(bearer, ())) == 1
+            and (row := tellers[0]).memory_id in rows and row.entity_id != bearer
+            and not subtract_spans(every[memory_id].quotes, row.quotes)}
+
+
+def named_along(
+    units: Sequence[UnitV1], votes: Mapping[tuple[int, str], tuple[EffectAnswer, ...]],
+    names: Mapping[str, str], rows: Mapping[str, CandidateRow],
+) -> tuple[tuple[UnitV1, ...], dict[tuple[int, str], tuple[EffectAnswer, ...]]]:
+    """The units and their votes with each memory of ``names`` (`only_named_by`) under the numbers
+    of the one that tells of what it names, instead of a number of its own.
+
+    Whoever takes the school from "The user's daughter attends Ashleigh Primary." means its name
+    too. The words that go with the name are those of its own number. Where a change that most
+    votes did not refuse leaves the name there, as one that takes only a town does, the memory
+    that gives the name is asked for by itself. So is one whose words may not go.
+    """
+    own = {unit.row: unit for unit in units if unit.change == PART_WHOLE and not unit.protected}
+    along: list[UnitV1] = []
+    for memory_id, teller in names.items():
+        if memory_id not in own:
+            continue
+        changes = [unit for unit in units if unit.row == teller and (
+            given := votes.get((unit.n, teller))) and not is_refused(given)]
+        if all(unit.change == PART_WHOLE if unit.after is None else not any(
+                shows(unit.after, name) for name in rows[memory_id].names) for unit in changes):
+            along += [own[memory_id].model_copy(update={
+                "n": unit.n, "goes_with": teller, "basis": None, "choosable": False})
+                for unit in changes]
+    joined = {unit.row for unit in along}
+    kept = tuple(unit for unit in units if unit.row not in joined)
+    if len(kept) + len(along) > MAX_UNITS:
+        return tuple(units), dict(votes)
+    return (*kept, *along), {key: given for key, given in votes.items() if key[1] not in joined}
 
 
 def things_kept(
@@ -1243,7 +1492,8 @@ def things_kept(
 
     For a request that asks for a name. A memory that only gives the name ("The user's band is
     named 铁皮青蛙.") keeps what it says besides ("The user has a band."), and one that tells
-    more says it of the band, unless another memory is that very sentence. ``told_of`` are
+    more says it of the band, unless another memory about it is that very sentence. Where no
+    memory gives the tie of the one asked for, his facts may (`_untied`). ``told_of`` are
     the scope's rows, ``offers`` what a planner found already: one that takes more than the
     name is replaced ("The user grows leeks." by "... at the user's allotment."). Where the
     store holds nobody for a name, the memory that gives it says whose it is (`_unheld`).
@@ -1251,16 +1501,14 @@ def things_kept(
     Returns:
         The rewordings, and the rows no vote takes: one that only names somebody of whom nothing
         else tells ("A person is named 婷婷."), and one that says more beside the name and has no
-        wording without it ("Karen helps the user with the reports."). Last, the rows of which
-        only the name would be lost, because a memory that stays tells the rest: a vote that
-        calls such a row more than was asked means nothing that goes. A row in both goes when
-        every vote asks for it and is left and named otherwise.
+        wording without it ("Clover sleeps in the barn.", if nothing tells what Clover is). Last,
+        the rows of which only the name would be lost, because a memory that stays tells the
+        rest: a vote that calls such a row more than was asked means nothing that goes. A row in
+        both goes when every vote asks for it and is left and named otherwise.
     """
     worded = {offer.memory_id: offer.after for offer in offers
               if offer.change == REWORD and offer.after}
     store = {row.memory_id: row for row in (*told_of, *rows) if row.readable}
-    stay = {statement_digest(text) for text in (*(row.statement for row in store.values()), *(
-        offer.after for offer in offers if offer.change == REWORD and offer.after))}
     unheld = _unheld(store.values())
 
     def bearers(row: CandidateRow) -> frozenset[str]:
@@ -1269,6 +1517,12 @@ def things_kept(
             who for who, (name, tie) in unheld.items()
             if shows(row.statement, name) and shows(row.statement, tie))
 
+    # Whom each statement that stays is about: the same words of another one tell another fact.
+    stay: dict[str, set[frozenset[str]]] = {}
+    for text, row in (*((row.statement, row) for row in store.values()), *(
+            (offer.after, store[offer.memory_id]) for offer in offers
+            if offer.change == REWORD and offer.after and offer.memory_id in store)):
+        stay.setdefault(statement_digest(text), set()).add(bearers(row))
     known = {who for row in rows if row.memory_id in worded for who in bearers(row)}
     # Of whom the store tells anything but a name, also where the request reached only the name.
     beside = {who for row in store.values() if naming_value(row.statement) is None
@@ -1282,10 +1536,13 @@ def things_kept(
                 proposals.setdefault(offer.memory_id, []).append(offer.after)
     borne = _names_borne(store.values()) | {who: {name} for who, (name, _) in unheld.items()}
     ties = {who: {tie} for who, (_, tie) in unheld.items()}
+    facts: dict[str, list[str]] = {}
     given_at: dict[str, list[tuple[QuoteSpanV1, str]]] = {}
     subjects: dict[tuple[str, str], list[QuoteSpanV1]] = {}
     for row in store.values():
         mine = bearers(row)
+        for bearer in mine:
+            facts.setdefault(bearer, []).append(row.statement)
         told_as = told_tie(row.statement)
         tie = tie_named(row.statement) or (told_as and told_as[0])
         if tie and len(mine) != 1:
@@ -1342,6 +1599,8 @@ def things_kept(
                                         for after in cut.get(row.memory_id, ()) for name in names)
             kept = _of_the_tie(row, names, ties.get(who, set()), taken, [
                 span for name in names for span in subjects.get((who, name), ())])
+            if kept is None and not ties.get(who):
+                kept = _untied(row, who, borne[who], facts[who], asked)
         proposed = proposals.get(row.memory_id, ())
         if any(len(tuple(value_pattern(name).finditer(row.statement))) > 1 and any(
                 not shows(after, name) for after in (*proposed, kept) if after)
@@ -1369,8 +1628,9 @@ def things_kept(
             bare.append(row)
             continue
         known |= mine
-        if statement_digest(kept) not in stay:
-            stay.add(statement_digest(kept))
+        same = stay.setdefault(statement_digest(kept), set())
+        if not any(others <= mine for others in same):
+            same.add(mine)
             found.append(Offer(row.memory_id, REWORD, kept, group,
                                thing=thing is not None))
         else:
@@ -1393,7 +1653,11 @@ def tombstone_text(words: str, units: Sequence[UnitV1]) -> str:
         text for unit in units if unit.change != SENTENCE_ONLY
         for text in (_detail_words(unit) if unit.details else
                      [effect.now for effect in effects((unit,)) if effect.after is None]))
-    return canonical_statement(" — ".join((words.strip(), *lost)))
+    if not (words.strip() or lost):
+        # The request points at what stands elsewhere, and a new wording names no piece.
+        lost = dict.fromkeys(_lost_name(unit.now, unit.after)
+                             for unit in units if unit.now and unit.after)
+    return canonical_statement(" — ".join(filter(None, (words.strip(), *lost))))
 
 
 def _clauses_telling(span: QuoteSpanV1, text: str, gone: Set[str],
@@ -1442,12 +1706,27 @@ def _tells(span: QuoteSpanV1, texts: Mapping[str, _Quote]) -> bool:
 
 def lost_words(now: str, after: str) -> str:
     """The words of a statement that its shorter form no longer has, as they stand in it."""
+    low, high = _lost_range(now, after)
+    spans = [(start, end) for _, start, end in token_spans(now, original=True)
+             if start < high and low < end]
+    return now[spans[0][0]:spans[-1][1]] if spans else now[low:high]
+
+
+def _lost_range(now: str, after: str) -> tuple[int, int]:
+    """Where a statement and its shorter form differ, in characters of the statement."""
     size = min(len(now), len(after))
     low = next((at for at in range(size) if now[at] != after[at]), size)
     high = next((at for at in range(size - low) if now[-1 - at] != after[-1 - at]), size - low)
-    spans = [(start, end) for _, start, end in token_spans(now, original=True)
-             if start < len(now) - high and low < end]
-    return now[spans[0][0]:spans[-1][1]] if spans else now[low:len(now) - high]
+    return low, len(now) - high
+
+
+def taken_ranges(unit: UnitV1) -> tuple[tuple[int, int], ...]:
+    """The bytes of its statement a smaller change takes, where it takes one piece or marks each:
+    the details of a cut, or the old half beside a new value."""
+    if unit.change != DROP_ASIDE or not unit.now or not unit.after:
+        return unit.details
+    low, high = _lost_range(unit.now, unit.after)
+    return ((len(unit.now[:low].encode()), len(unit.now[:high].encode())),)
 
 
 def _detail_words(unit: UnitV1) -> list[str]:
@@ -1490,30 +1769,55 @@ def _left(units: Sequence[UnitV1]) -> dict[str, str]:
 def asked_remainders(
     units: Sequence[UnitV1], answers: Mapping[str, Sequence[EffectAnswer]],
 ) -> set[str]:
-    """Rows still unanimously asked for after removing every offered detail."""
-    return {row for row in _left(units) if set(answers.get(remainder_key(row), ())) == {ASKED}}
+    """Rows still unanimously asked for after removing every offered detail. One whose
+    shortest text keeps a detail that every vote asked for is asked for by that detail."""
+    return _asked_left(_left(units), answers) - asked_in_rest(units, answers)
 
 
-_EVERY_READING: Final = 4
-"""How many votes both readings of a row in doubt give."""
-
-
-def asked_beyond_details(
+def asked_in_rest(
     units: Sequence[UnitV1], answers: Mapping[str, Sequence[EffectAnswer]],
 ) -> set[str]:
-    """Rows of which four votes or more, every one, asked for the whole and also for what is left
-    without the details. Then no detail of it was meant, whatever the readers called the
-    request: "all the career-related information" was an attribute to most of them.
+    """The rows of which the shortest offered text keeps a detail that most votes asked for, so
+    that a vote for that text says nothing of what stays beside the detail."""
+    return _tells_asked(units, _left(units), _given(units, answers))
 
-    Counted in 6,067 recorded runs: in 17 of 19 of the two topics that were read as an
-    attribute, and in 1 of 1,139 of requests for a detail. A memory that tells nothing but the
-    detail can show it too ("which school my son goes to"), and goes.
-    """
-    left = {row for row in asked_remainders(units, answers)
-            if len(answers[remainder_key(row)]) >= _EVERY_READING}
-    return {unit.row for unit in units if unit.change == PART_WHOLE and unit.row in left
-            and len(found := answers.get(effect_key(unit), ())) >= _EVERY_READING
-            and set(found) == {ASKED}}
+
+def _given(
+    units: Sequence[UnitV1], answers: Mapping[str, Sequence[EffectAnswer]],
+) -> dict[tuple[int, str], Sequence[EffectAnswer]]:
+    return {(unit.n, unit.row): answers.get(effect_key(unit), ()) for unit in units}
+
+
+def _asked_left(
+    left: Mapping[str, str], answers: Mapping[str, Sequence[EffectAnswer]],
+) -> set[str]:
+    return {row for row in left if one_mind(answers.get(remainder_key(row), ()), ASKED)}
+
+
+def refused_beside(
+    units: Sequence[UnitV1], answers: Mapping[str, Sequence[EffectAnswer]],
+    lists: Mapping[str, Set[tuple[int, int]]],
+) -> set[str]:
+    """The rows with a list of which most votes asked for one item and not for another: the
+    votes on the items say what goes, and one for the whole memory, or for what is left of it,
+    does not take the refused one. A place or a time beside the list is no item of it."""
+    return _divided_lists(units, _given(units, answers), lists)
+
+
+def _divided_lists(
+    units: Sequence[UnitV1], votes: Mapping[tuple[int, str], Sequence[EffectAnswer]],
+    lists: Mapping[str, Set[tuple[int, int]]],
+) -> set[str]:
+    said: dict[tuple[str, tuple[int, int]], set[bool]] = {}
+    for unit in units:
+        given = votes[unit.n, unit.row]
+        if len(unit.details) != 1 or not given:
+            continue
+        (low, high), = unit.details
+        for start, end in lists.get(unit.row, ()):
+            if start <= low and high <= end:
+                said.setdefault((unit.row, (start, end)), set()).add(_refused(given))
+    return {row for (row, _), refused in said.items() if len(refused) > 1}
 
 
 def asked_entirely(
@@ -1522,8 +1826,8 @@ def asked_entirely(
     """Rows of which every vote asked for each detail by itself and for what is left."""
     spoken = _spoken_for(units)
     short = {unit.row for unit in units if len(unit.details) == 1
-             and set(answers.get(spoken[effect_key(unit)], ())) != {ASKED}}
-    return asked_remainders(units, answers) - short
+             and not one_mind(answers.get(spoken[effect_key(unit)], ()), ASKED)}
+    return _asked_left(_left(units), answers) - short
 
 
 def _spoken_for(units: Sequence[UnitV1]) -> dict[str, str]:
@@ -1548,7 +1852,8 @@ def _spoken_for(units: Sequence[UnitV1]) -> dict[str, str]:
     return shown
 
 
-def effects(units: Sequence[UnitV1], *, names: Set[str] = frozenset()) -> tuple[Effect, ...]:
+def effects(units: Sequence[UnitV1], *, names: Set[str] = frozenset(),
+            lines: Mapping[int, int] = MappingProxyType({})) -> tuple[Effect, ...]:
     """What a vote is shown of the units: those of one memory together, least loss first.
 
     A replaced value or a name is shown as the words that would go, never as the sentence
@@ -1561,7 +1866,12 @@ def effects(units: Sequence[UnitV1], *, names: Set[str] = frozenset()) -> tuple[
     what the memory says without any of them. "Forget where I dry the herbs" asks for a detail
     and not for what is left, "forget that I dry herbs" for what is left, whatever the details
     are called. Several details together are not shown: their answers follow from each one's.
+
+    ``lines`` gives the line of a shown question that takes each number. What a memory says
+    without its details goes with the line that takes it whole.
     """
+    rest = {unit.row: lines[unit.n] for unit in units
+            if unit.change == PART_WHOLE and unit.n in lines}
     order = {memory_id: at for at, memory_id in enumerate(dict.fromkeys(
         unit.row for unit in units))}
     spoken = _spoken_for(units)
@@ -1575,7 +1885,7 @@ def effects(units: Sequence[UnitV1], *, names: Set[str] = frozenset()) -> tuple[
         if unit.change == CUT and unit.details and after is not None:
             if len(unit.details) == 1:
                 word, = _detail_words(unit)
-                details.append(Effect(effect_key(unit), word, page=1))
+                details.append(Effect(effect_key(unit), word, line=lines.get(unit.n), page=1))
             continue
         if after == now:
             # It takes bytes of messages and leaves the statement: no vote can read that off
@@ -1585,24 +1895,25 @@ def effects(units: Sequence[UnitV1], *, names: Set[str] = frozenset()) -> tuple[
             now, after = lost_words(now, after), None
         elif after is not None and unit.change == REWORD:
             now, after = _lost_name(now, after), None
-        found.append(Effect(effect_key(unit), now, after))
-    details += [Effect(remainder_key(row), text, page=1) for row, text in _left(units).items()]
+        found.append(Effect(effect_key(unit), now, after, line=lines.get(unit.n)))
+    details += [Effect(remainder_key(row), text, line=rest.get(row), page=1)
+                for row, text in _left(units).items()]
     found.extend(Effect(remainder_key(u.row), u.after) for u in units
                  if u.row in names and u.change == REWORD and u.after)
     return (*found, *details)
 
 
-def to_settle(units: Sequence[UnitV1], rows: Set[str]) -> frozenset[str]:
-    """The names of everything a vote is shown of ``rows`` (`effects`): what is read once more
-    when nobody is there to be asked about them (`without_asking`)."""
-    spoken = _spoken_for(units)
-    return frozenset((*(spoken[effect_key(unit)] for unit in units if unit.row in rows),
-                      *(remainder_key(row) for row in rows)))
-
-
-def _most(votes: Sequence[EffectAnswer]) -> bool:
-    """Whether more than half of the votes asked for it."""
-    return 2 * votes.count(ASKED) > len(votes)
+def to_confirm(units: Sequence[UnitV1], answers: Mapping[str, Sequence[EffectAnswer]],
+               rows: Set[str], lists: Mapping[str, Set[tuple[int, int]]]) -> frozenset[str]:
+    """The names of the whole memories among ``rows`` that every reader asked for, and of what
+    each is without its details (`effects`): when nobody is there to be asked, two more readers
+    are, before any of them goes whole (`without_asking`). Of ``lists`` with a refused item
+    there is no such rest (`refused_beside`)."""
+    whole = {effect_key(unit): unit.row for unit in units
+             if unit.change == PART_WHOLE and unit.row in rows
+             and one_mind(answers.get(effect_key(unit), ()), ASKED)}
+    rest = set(whole.values()) - refused_beside(units, answers, lists)
+    return frozenset((*whole, *map(remainder_key, rest)))
 
 
 def _agreed_cuts(
@@ -1614,114 +1925,95 @@ def _agreed_cuts(
 
     The second page shows the shortest remainder. It speaks for a particular
     cut only if that cut leaves exactly those words. An unresolved vote
-    without a refusal leaves the choice open, even after a second reading.
+    without a refusal leaves the choice open.
     """
     found: dict[str, tuple[UnitV1, EffectAnswer]] = {}
     for unit in units:
         if (len(unit.details) != 1 or unit.after != left.get(unit.row)
-                or set(votes[unit.n, unit.row]) != {ASKED}):
+                or not one_mind(votes[unit.n, unit.row], ASKED)):
             continue
         rest = answers.get(remainder_key(unit.row), ())
-        if rest and set(rest) != {ASKED}:
+        if rest and not one_mind(rest, ASKED):
             unsure = VOTE_UNSURE in rest and VOTE_NOT_ASKED not in rest
             found[unit.row] = unit, VOTE_UNSURE if unsure else VOTE_PART
     return found
 
 
+def _tells_asked(
+    units: Sequence[UnitV1], left: Mapping[str, str],
+    votes: Mapping[tuple[int, str], Sequence[EffectAnswer]],
+) -> set[str]:
+    """The rows whose shortest offered text still has a detail in it that most votes asked for.
+
+    No list goes whole by a cut, so of three members it is the memory with one of them. A vote
+    for that text speaks of the member in it and asks for nothing more.
+    """
+    asked: dict[str, set[tuple[int, int]]] = {}
+    taken: dict[str, tuple[tuple[int, int], ...]] = {}
+    for unit in units:
+        if len(unit.details) == 1 and verdict(votes[unit.n, unit.row]) == ASKED:
+            asked.setdefault(unit.row, set()).update(unit.details)
+        if unit.change == CUT and unit.details and unit.after == left.get(unit.row):
+            taken.setdefault(unit.row, unit.details)
+    return {row for row, details in asked.items() if any(
+        all(high <= start or end <= low for start, end in taken.get(row, ()))
+        for low, high in details)}
+
+
 def without_asking(
-    units: Sequence[UnitV1], answers: Mapping[str, Sequence[EffectAnswer]], rows: Set[str], *,
-    own: Set[str] = frozenset(), selects: bool = False, limited: bool = False,
-    several: Set[str] = frozenset(), empty: Set[str] = frozenset(),
-    told: Set[str] = frozenset(), held: Set[str] = frozenset(),
-    by: Mapping[str, Set[tuple[int, int]]] = MappingProxyType({}), topic: bool = False,
+    units: Sequence[UnitV1], votes: Mapping[tuple[int, str], Sequence[EffectAnswer]],
+    answers: Mapping[str, Sequence[EffectAnswer]], rows: Set[str], *,
+    sure: Set[str] = frozenset(), held: Set[str] = frozenset(), empty: Set[str] = frozenset(),
+    topic: bool = False,
 ) -> dict[tuple[int, str], tuple[EffectAnswer, ...]]:
-    """What most votes decide about ``rows`` in doubt when nobody is there to answer.
+    """What the readers decide about ``rows`` a person would be asked about, with nobody there.
 
-    One change of each row goes, or none. Taking a whole memory requires agreement across
-    both readings. A majority for a smaller change cannot widen it. Also check its scope:
+    The ``votes`` are the ones that would raise the question (`votes_of`), made of the
+    ``answers``. Of each row one change goes, or none, and three alike decide:
 
-    - the request selects memories (``selects``, ``limited``, ``topic``, as in `votes_of`), or
-      most votes asked for nothing of the row but what it selects by (``by``, `selected_rows`);
-    - the pick called the row the asked fact itself (``own``) and it has no detail, or none was
-      meant and no name or value is left without them, or nothing is (``empty``);
-    - it is one of ``several`` memories the pick called a part of what was asked, and no
-      piece of it was refused, or every vote asked for each of them and for what is left;
-    - it tells nothing the asking words do not say (``told``), or only what another memory
-      replaced: what else it tells lives on there;
-    - most asked for what is left without its details and refused none of them.
+    - a change shown with the text it leaves, the smallest one first: a vote for it says that
+      this was all that was asked. A later reader who called the whole memory not asked for
+      counts against it, as he asked for no piece either;
+    - the whole memory. It is the most there is to lose, and nobody is shown it before it goes,
+      so four readers have to ask for it and none may not (``sure``, `to_confirm`), and no piece
+      of it may be refused. Where a piece was asked for, what is left without it has to be asked
+      for too, unless that says nothing (``empty``): else the piece was meant. In a request
+      that may be about a ``topic`` a refused piece is no limit when the four ask for what is
+      left as well: the month somebody joined a team, in "all about my work". A memory that a
+      rule holds (``held``) stays;
+    - an aside or the pieces, shown by what they lose.
 
-    Else the smaller change most votes asked for, also of the asked fact itself when that
-    change is a cut shown with what it leaves, unless one vote said that nothing of the row
-    was asked, or most asked for what is left as well, or for the whole row and each of its
-    several details: with a person that is a question too. Else nothing. A row in ``held`` never
-    goes whole: a rule holds it. The asked fact itself loses no aside instead: "Forget my
-    favorite color." is not done by that.
-
-    Counted: of 1,594 recorded vote rounds most votes, but not all, asked for 365 rows; none of
-    them was meant whole. One of those votes said "part" for 94 of the 101 whose detail was
-    meant. "What is left was asked for" alone is no reason either: it would have lost 45, "who
-    joined me when I painted in Frome" among them, whose companion no reading had offered.
+    A row of which nothing goes is named.
     """
     spoken = _spoken_for(units)
-    said = {(unit.n, unit.row): tuple(answers.get(spoken[effect_key(unit)], ())) for unit in units}
-    whole = {unit.row for unit in units if unit.change == PART_WHOLE
-             and set(said[unit.n, unit.row]) == {ASKED}}
-    pair = whole - _open_pieces(units, answers, by) if (
-        limited and two_memories(units, whole)) else set[str]()
-    chosen = selected_rows(units, answers, by, most=True)
-    left = _left(units)
-    agreed = _agreed_cuts(units, left, said, answers)
-    joined = whole & several if two_memories(units, whole & several) else set[str]()
-    sure = {unit.row for unit in units if unit.row in joined and unit.change == PART_WHOLE
-            and set(said[unit.n, unit.row]) == {ASKED}}
-    sure = sure if two_memories(units, sure) else set[str]()
     found: dict[tuple[int, str], tuple[EffectAnswer, ...]] = {}
     for row in rows:
         mine = [unit for unit in units if unit.row == row]
-        big = next((unit for unit in mine if unit.change in (PART_WHOLE, SENTENCE_ONLY)), None)
-        full = () if big is None else said[big.n, row]
-        details = {unit.details[0]: said[unit.n, row] for unit in mine if len(unit.details) == 1}
-        meant = {detail for detail, votes in details.items() if _most(votes)} - (
-            by.get(row, frozenset[tuple[int, int]]()))
-        rest = tuple(answers.get(remainder_key(row), ()))
-        bare = row in empty and len(meant) == len(details)
-        old = big is not None and big.followed_by is not None
-        selected = selects or row in pair or topic and set(rest) == {ASKED}
-        fits = selected or row in chosen or row in told or old or (
-            row in sure and set(rest) == {ASKED}) or row in own and (
-            bare or not details or not meant and _bare(left.get(row, ""))) or (
-            row in joined and not any(map(_refused, (*details.values(), *([rest] if details
-                                                                        else []))))) or (
-            big is not None and big.item is None) or bool(details) and (
-            _most(rest) and not any(map(_refused, details.values())))
-        smaller = sorted((unit for unit in mine if unit is not big and not unit.details
-                          and _most(said[unit.n, row])), key=lambda unit: _LOSS_ORDER[unit.change])
-        every = len(details) > 1 and len(meant) == len(details) and _most(full)
-        # A limit can select a row without asking for all of it. If the votes refuse every
-        # detail and still say only part of the rest was asked for, that part was never offered.
-        unoffered = (VOTE_PART in rest and all(map(_refused, details.values()))
-                     and row not in told)
-        cuts = [] if bare or _most(rest) or every else [
-            unit for unit in mine if unit.details and set(unit.details) <= meant]
-        goes = None
-        if smaller and (smaller[0].change == CUT or not (row in own and _most(full))):
-            goes = smaller[0]
-        elif (row in agreed and set(full) == {ASKED} and not (bare or selected or old)
-              and row not in chosen and row not in told
-              and (row not in joined or VOTE_NOT_ASKED in rest)):
-            cut, vote = agreed[row]
-            if vote == VOTE_PART and set(cut.details) <= meant:
-                goes = cut
-        elif (big is not None and fits and row not in held
-              and (row in whole if big.change == PART_WHOLE else _most(full))
-              and (selected and not unoffered or row in chosen or old or VOTE_PART not in full)):
-            goes = big
-        elif cuts and VOTE_NOT_ASKED not in full:
-            goes = max(cuts, key=lambda unit: len(unit.details))
-        refused = 2 * full.count(VOTE_NOT_ASKED) > len(full)
+        whole = next((unit for unit in mine if unit.change in (PART_WHOLE, SENTENCE_ONLY)), None)
+        told = answers.get(effect_key(whole), ()) if whole else ()
+        said: dict[int, EffectAnswer | None] = {}
         for unit in mine:
-            found[unit.n, row] = (ASKED if unit is goes else VOTE_NOT_ASKED
-                                  if goes is not None or refused else VOTE_UNSURE,) * 2
+            heard = answers.get(spoken[effect_key(unit)], ())
+            later = told[len(heard):] if heard and unit is not whole else ()
+            said[unit.n] = verdict((*votes.get((unit.n, row), ()), *(
+                vote for vote in later if vote == VOTE_NOT_ASKED)))
+        pieces = {verdict(answers.get(spoken[effect_key(unit)], ())) for unit in mine
+                  if len(unit.details) == 1}
+        entire = whole is not None and row not in held and (
+            said[whole.n] == ASKED if whole.change == SENTENCE_ONLY else
+            said[whole.n] != VOTE_PART and effect_key(whole) in sure and (
+                topic and remainder_key(row) in sure or VOTE_NOT_ASKED not in pieces and (
+                    ASKED not in pieces or row in empty
+                    or verdict(answers.get(remainder_key(row), ())) == ASKED)))
+        smaller = sorted((unit for unit in mine if unit is not whole and said[unit.n] == ASKED),
+                         key=lambda unit: (_LOSS_ORDER[unit.change], -len(unit.details)))
+        goes = next((unit for unit in smaller if unit.after is not None and not unit.details
+                     and unit.change != DROP_ASIDE), whole if entire else None) or next(
+                         iter(smaller), None)
+        refused = whole is not None and said[whole.n] == VOTE_NOT_ASKED
+        for unit in mine:
+            found[unit.n, row] = as_votes(ASKED if unit is goes else VOTE_NOT_ASKED
+                                        if goes is not None or refused else VOTE_UNSURE)
     return found
 
 
@@ -1766,10 +2058,11 @@ def votes_of(
     units: Sequence[UnitV1], answers: Mapping[str, Sequence[EffectAnswer]], *,
     own: Set[str] = frozenset(), selects: bool = False, limited: bool = False,
     empty: Set[str] = frozenset(), told: Set[str] = frozenset(),
-    target: str = "",
+    bound: Set[str] = frozenset(), target: str = "",
     members: Mapping[tuple[int, str], str] = MappingProxyType({}),
     rendered: Set[tuple[str, str, str]] = frozenset(),
     by: Mapping[str, Set[tuple[int, int]]] = MappingProxyType({}), topic: bool = False,
+    lists: Mapping[str, Set[tuple[int, int]]] = MappingProxyType({}),
 ) -> dict[tuple[int, str], tuple[EffectAnswer, ...]]:
     """The answers of one vote round for every unit, as the record stores them.
 
@@ -1782,8 +2075,8 @@ def votes_of(
 
     "Forget that I bake rye bread" doesn't name the clay oven, so the votes refuse it. The row
     goes all the same when every vote asked for what is left, the pick called the memory the
-    asked fact itself (``own``; one it called a part holds another fact), and no name or value
-    is left in it: one that is may be the detail that was meant, found by no reading. Nor does
+    asked fact itself (``own``; one it called a part holds another fact), and no unmentioned name
+    or value is left in it. Such a name may be a detail no reading separated. Nor does
     it go when every vote asked for one detail beside a refused one: that one was meant. A request
     that ``selects`` memories ("all events from December") names no piece of any of them.
 
@@ -1797,15 +2090,21 @@ def votes_of(
     pieces were meant whole and none for a detail.
 
     A vote for the shortest alternative cannot contradict the one agreed cut
-    when that alternative still contains the very detail named by ``target``.
+    when that alternative still contains the very detail named by ``target``. Nor does it, or
+    a vote for the whole, ask for an item of a list that most votes did not ask for beside
+    one they did (``lists``, `refused_beside`).
+
+    In a memory with a list of which one member cannot be cut out (``bound``), a vote for the
+    whole may mean that member alone. A refusal of another one stands against it.
 
     Not every reading calls such a request one for a whole thing. Where its own words hold a
     limit all the same (``limited``), two different memories every vote asked for as they
     stand are selected by it, unless another piece of them may be what was meant
     (`selected_rows`). Without a limit two memories show nothing here: "forget Cedar Pool"
     has the same votes for each memory that only names the pool. A request for a ``topic``
-    asks for a memory whole when every vote asks for what is left without its pieces too:
-    the clinic of a screening is no limit to "all my health information".
+    asks for a memory whole when every vote asks for what is left without its pieces too: the
+    clinic of a screening is no limit to "all my health information". A refused item of a list
+    is one.
     """
     spoken = _spoken_for(units)
     found = {(unit.n, unit.row): tuple(answers.get(spoken[effect_key(unit)], ()))
@@ -1815,7 +2114,7 @@ def votes_of(
               if len(unit.details) == 1}
     left = _left(units)
     pair = {unit.row for unit in units if limited and unit.change == PART_WHOLE
-              and set(found[unit.n, unit.row]) == {ASKED}}
+              and one_mind(found[unit.n, unit.row], ASKED)}
     pair = pair - _open_pieces(units, answers, by) if two_memories(units, pair) else set[str]()
     chosen = selected_rows(units, answers, by)
     for unit in units:
@@ -1823,85 +2122,97 @@ def votes_of(
         if len(unit.details) == 1 and unit.row not in chosen and (
                 unit.details[0] in by.get(unit.row, ())):
             found[unit.n, unit.row] = single[unit.row, unit.details[0]] = (
-                VOTE_NOT_ASKED,) * len(found[unit.n, unit.row])
+                as_votes(VOTE_NOT_ASKED) if found[unit.n, unit.row] else ())
     proven = {(u.n, u.row): name for u in units if (name := members.get((u.n, u.row)))
               and (u.row, name, u.after or "") in rendered}
     peers = {(u.row, u.details[0]): proven.get((u.n, u.row), "") for u in units
              if len(u.details) == 1 and VOTE_NOT_ASKED in found[u.n, u.row]
-             and set(found[u.n, u.row]) <= {VOTE_NOT_ASKED, VOTE_PART}}
+             and one_mind(found[u.n, u.row], VOTE_NOT_ASKED, VOTE_PART)}
     retained = {u.row for u in units if target and len(u.details) == 1 and u.row in left
-                and set(found[u.n, u.row]) == {ASKED}
+                and one_mind(found[u.n, u.row], ASKED)
                 and _still_named(u, target, left[u.row], proven.get((u.n, u.row), ""), (
                     (span, peers.get((row, span), "")) for (row, span), votes in single.items()
                     if row == u.row and votes and _refused(votes)))}
-    agreed = _agreed_cuts(units, left, found, answers)
+    one_cut = _agreed_cuts(units, left, found, answers)
     entire = asked_entirely(units, answers)
+    # Where the votes refuse the very words of the request they say nothing so sure.
+    again = _divided_lists(units, found, lists) - {
+        unit.row for unit in units if len(unit.details) == 1
+        and _refused(found[unit.n, unit.row]) and token_contained(
+            (unit.now or "").encode()[slice(*unit.details[0])].decode(), target)}
     for unit in units:
         if len(unit.details) > 1:
-            found[unit.n, unit.row] = _together(
+            found[unit.n, unit.row] = together(
                 [single.get((unit.row, detail), ()) for detail in unit.details])
         elif unit.change == PART_WHOLE and unit.row in left:
-            full, rest = found[unit.n, unit.row], answers.get(remainder_key(unit.row), ())
+            given, rest = found[unit.n, unit.row], answers.get(remainder_key(unit.row), ())
             details = [votes for (row, _), votes in single.items() if row == unit.row]
             if unit.row in chosen:
-                if set(full) != {ASKED}:
-                    found[unit.n, unit.row] = (VOTE_UNSURE,) * len(full)
+                if given and not one_mind(given, ASKED):
+                    found[unit.n, unit.row] = as_votes(VOTE_UNSURE)
                 continue
-            if unit.row in told and set(full) == {ASKED}:
+            if unit.row in told and one_mind(given, ASKED):
                 continue
-            if unit.row in empty and all(set(votes) == {ASKED} for votes in details):
-                if full and (set(full) != {ASKED} or unit.row not in own):
-                    found[unit.n, unit.row] = (VOTE_UNSURE,) * len(full)
+            if unit.row in bound and ASKED in given and any(map(_refused, details)):
+                found[unit.n, unit.row] = as_votes(VOTE_UNSURE)
+                continue
+            if unit.row in empty and all(one_mind(votes, ASKED) for votes in details):
+                if given and not (one_mind(given, ASKED) and unit.row in own):
+                    found[unit.n, unit.row] = as_votes(VOTE_UNSURE)
                 emptied.add(unit.row)
                 continue
-            if selects and full and set(full) == {ASKED} and _refused(rest) and any(
-                    set(votes) == {ASKED} for votes in details):
+            if selects and one_mind(given, ASKED) and _refused(rest) and any(
+                    one_mind(votes, ASKED) for votes in details):
                 # It selects memories and asks for a detail of them all the same.
-                found[unit.n, unit.row] = (VOTE_UNSURE,) * len(full)
+                found[unit.n, unit.row] = as_votes(VOTE_UNSURE)
                 continue
-            if unit.row in pair or full and set(full) == {ASKED} and (
-                    selects or unit.row in entire or topic and (
-                    set(rest) == {ASKED}) or (
-                    unit.row in own and set(rest) == {ASKED} and _bare(left[unit.row])
-                    and not any(set(votes) == {ASKED} for votes in details))):
+            if unit.row in pair or one_mind(given, ASKED) and (
+                    selects or unit.row in entire or topic and unit.row not in again and (
+                    one_mind(rest, ASKED)) or (
+                    unit.row in own and one_mind(rest, ASKED) and _bare(left[unit.row], target)
+                    and not any(one_mind(votes, ASKED) for votes in details))):
                 continue
-            if not (full and rest and all(details)):
+            if not (given and rest and all(details)):
                 found[unit.n, unit.row] = ()
-            elif unit.row in agreed and set(full) == {ASKED}:
-                found[unit.n, unit.row] = (agreed[unit.row][1],) * len(full)
-            elif (unit.row in retained and set(rest) == {ASKED} and ASKED in full
-                  and set(full) <= {ASKED, VOTE_PART} and any(map(_refused, details))
-                  and sum(set(votes) == {ASKED} for votes in details) == 1):
-                found[unit.n, unit.row] = (VOTE_PART,) * len(full)
-            elif (set(full) == {ASKED} and VOTE_PART in rest
-                  and any(set(votes) == {ASKED} for votes in details)
+            elif unit.row in again and one_mind(given, ASKED, VOTE_PART):
+                found[unit.n, unit.row] = as_votes(VOTE_PART)
+            elif unit.row in one_cut and one_mind(given, ASKED):
+                found[unit.n, unit.row] = as_votes(one_cut[unit.row][1])
+            elif (unit.row in retained and one_mind(rest, ASKED) and ASKED in given
+                  and one_mind(given, ASKED, VOTE_PART) and any(map(_refused, details))
+                  and sum(one_mind(votes, ASKED) for votes in details) == 1):
+                found[unit.n, unit.row] = as_votes(VOTE_PART)
+            elif (one_mind(given, ASKED) and VOTE_PART in rest
+                  and any(one_mind(votes, ASKED) for votes in details)
                   and any(VOTE_NOT_ASKED in votes for votes in details)):
                 # A vote for only part of the remainder and a refusal on another detail
                 # contradict the whole. Let the table take only the agreed detail.
-                found[unit.n, unit.row] = (VOTE_PART,) * len(full)
-            elif (less := set(full) != {ASKED}) and set(rest) != {ASKED}:
+                found[unit.n, unit.row] = as_votes(VOTE_PART)
+            elif (less := not one_mind(given, ASKED)) and not one_mind(rest, ASKED):
                 pass
             elif less or _refused(rest) or any(map(_refused, details)):
                 # Without its details alone the row would still tell what was asked for: more than
                 # half of the votes asked for what is left, or half did and no detail is refused,
                 # or each of several details was asked for and what is left was not refused
                 # outright.
-                every = len(details) > 1 and all(set(votes) == {ASKED} for votes in details)
-                asked = 2 * rest.count(ASKED) - len(rest)
-                found[unit.n, unit.row] = (VOTE_UNSURE if asked > 0 or (
-                    not any(map(_refused, details)) and asked == 0
+                every = len(details) > 1 and all(one_mind(votes, ASKED) for votes in details)
+                found[unit.n, unit.row] = as_votes(VOTE_UNSURE if verdict(rest) == ASKED or (
+                    not any(map(_refused, details)) and even(rest)
                 ) or not less and every and (ASKED in rest or VOTE_NOT_ASKED not in rest)
-                    else VOTE_PART,) * len(full)
-    # Three votes of four settle the one smaller change of a memory on which no four agree. A
-    # second change goes beyond it, and all a memory tells takes every vote. So does a change
-    # that leaves out more than one clause: one of them may be what the fourth vote refused.
-    small = [unit for unit in units if unit.change not in (PART_WHOLE, SENTENCE_ONLY)
-             and len(clause_pieces(unit.now or "")) - len(clause_pieces(unit.after or "")) < 2
-             and 4 * found[unit.n, unit.row].count(ASKED) >= 3 * len(found[unit.n, unit.row]) > 0]
-    counted = Counter(unit.row for unit in small)
+                    else VOTE_PART)
+    # A majority settles the one smaller change of a memory its readers differ on, and a
+    # sentence no memory holds. A cut that takes the details of every other one is still that
+    # one. Any second change goes beyond it, and all a memory tells takes every vote. So does
+    # what leaves out more than one clause: one of them may be what the others refused, but
+    # for several details, of which each was voted on by itself.
+    small = [unit for unit in units if unit.change != PART_WHOLE
+             and (len(unit.details) > 1 or len(clause_pieces(unit.now or "")) - len(
+                 clause_pieces(unit.after or "")) < 2)
+             and verdict(found[unit.n, unit.row]) == ASKED]
     for unit in small:
-        if counted[unit.row] == 1:
-            found[unit.n, unit.row] = (ASKED,) * len(found[unit.n, unit.row])
+        if all(other is unit or other.row != unit.row
+               or other.details and set(other.details) < set(unit.details) for other in small):
+            found[unit.n, unit.row] = as_votes(ASKED)
     return {(unit.n, unit.row): () if unit.row in emptied and unit.after == left[unit.row]
             else found[unit.n, unit.row] for unit in units}
 
@@ -1921,7 +2232,7 @@ def two_memories(units: Sequence[UnitV1], asked: Set[str]) -> bool:
 
 def selected_rows(
     units: Sequence[UnitV1], answers: Mapping[str, Sequence[EffectAnswer]],
-    by: Mapping[str, Set[tuple[int, int]]], *, most: bool = False,
+    by: Mapping[str, Set[tuple[int, int]]],
 ) -> frozenset[str]:
     """The rows of which the votes asked for a detail the request only selects by, and refused
     every other: "everything about events from August" over a concert at the park in August.
@@ -1932,14 +2243,13 @@ def selected_rows(
         units: The units of one request.
         answers: The judge's replies by `effect_key`.
         by: By memory, the places of its details that say what the request selects by.
-        most: More than half of the votes are enough, where nobody is there to answer.
     """
     spoken = _spoken_for(units)
     asked: set[str] = set()
     for unit in units:
         votes = answers.get(spoken[effect_key(unit)], ()) if len(unit.details) == 1 and (
             unit.details[0] in by.get(unit.row, ())) else ()
-        if set(votes) == {ASKED} or most and _most(votes):
+        if one_mind(votes, ASKED):
             asked.add(unit.row)
     return frozenset(asked - _open_pieces(units, answers, by))
 
@@ -1954,25 +2264,15 @@ def _open_pieces(
     pieces = [(unit.row, answers.get(spoken[effect_key(unit)], ())) for unit in units
               if len(unit.details) == 1 and unit.details[0] not in by.get(unit.row, ())]
     return {row for row, votes in pieces
-            if 2 * (votes.count(VOTE_NOT_ASKED) + votes.count(VOTE_PART)) <= len(votes)}
+            if not at_most(votes, VOTE_PART)}
 
 
-def _bare(text: str) -> bool:
-    """Whether a text shows no name or value, nor a number in words ("swims two kilometers").
-    Other scripts don't tell, so they never do."""
-    return text.isascii() and not left_out(text, "") and not any(
+def _bare(text: str, target: str) -> bool:
+    """No unmentioned name or value and no number in words. Other scripts are uncertain."""
+    return text.isascii() and not left_out(text, target) and not any(
         choice_number(word) is not None for word in token_seq(text))
 
 
 def _refused(votes: Sequence[EffectAnswer]) -> bool:
-    """Whether half of the votes or more did not ask for a piece of a row."""
-    return 2 * sum(vote in (VOTE_NOT_ASKED, VOTE_PART) for vote in votes) >= len(votes)
-
-
-def _together(votes: Sequence[Sequence[EffectAnswer]]) -> tuple[EffectAnswer, ...]:
-    """Each vote's answer for several details at once: asked for when every one of them is,
-    else what it said of the first that is not."""
-    if not all(votes):
-        return ()
-    return tuple(next((answer for answer in row if answer != ASKED), ASKED)
-                 for row in zip(*votes, strict=False))
+    """Whether no majority asked for a piece of a row."""
+    return verdict(votes) != ASKED

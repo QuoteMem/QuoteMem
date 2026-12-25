@@ -8,16 +8,22 @@ reports a forget names these, and is not done while one of them still reads
 from __future__ import annotations
 
 from collections.abc import Iterable, Sequence, Set
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING
 
-from quotemem.core.forget_consent import PART_VERSIONS, PART_WHOLE, VOTE_ASKED, VOTE_UNSURE
+from quotemem.core.forget_consent import (
+    PART_REWORD,
+    PART_VERSIONS,
+    PART_WHOLE,
+    VOTE_ASKED,
+    VOTE_NOT_ASKED,
+    VOTE_PART,
+)
 from quotemem.core.statement import token_contained
+from quotemem.decide.policy import one_mind
 
 if TYPE_CHECKING:
     from quotemem.core.entities import QuoteSpanV1
-    from quotemem.forget.request_record import EffectAnswer, UnitV1
-
-_PART: Final[EffectAnswer] = "part"
+    from quotemem.forget.request_record import UnitV1
 
 
 def _inside(piece: QuoteSpanV1, quotes: Iterable[QuoteSpanV1]) -> bool:
@@ -27,10 +33,11 @@ def _inside(piece: QuoteSpanV1, quotes: Iterable[QuoteSpanV1]) -> bool:
 
 def loses_only_its_words(sentence: UnitV1, units: Sequence[UnitV1], taken: Set[int]) -> bool:
     """Whether a sentence of a message holds more than was asked and the asked words in it go by
-    themselves: "Neill fixed my fence." loses the name, and the rest is nobody's question."""
-    return sentence.item is None and bool(sentence.votes) and not {
-        VOTE_ASKED, VOTE_UNSURE} & set(sentence.votes) and any(
-            unit.item is None and unit.n in taken and unit.n != sentence.n
+    themselves: "Neill fixed my fence." loses the name, and the rest is nobody's question. They
+    go so too where a memory resting on the sentence loses just them."""
+    return sentence.item is None and one_mind(sentence.votes, VOTE_NOT_ASKED, VOTE_PART) and any(
+            (unit.item is None or unit.item.part == PART_REWORD)
+            and unit.n in taken and unit.n != sentence.n
             and any(_inside(span, sentence.sources) for span in unit.sources) for unit in units)
 
 
@@ -83,7 +90,7 @@ def told_beside(units: Sequence[UnitV1], taken: Set[int], *,
                 unit.item is not None and unit.item.part == PART_VERSIONS) or (
                 loses_only_its_words(unit, units, taken)):
             continue
-        if unit.row in linked or VOTE_ASKED in unit.votes or _PART in unit.votes:
+        if unit.row in linked or VOTE_ASKED in unit.votes or VOTE_PART in unit.votes:
             left[unit.row] = unit
         elif unit.item is not None and any(
                 token_contained(word.now or "", unit.now or "") and any(

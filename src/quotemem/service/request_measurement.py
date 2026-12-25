@@ -672,38 +672,6 @@ def resource_phase(
         _RESOURCE.reset(token)
 
 
-@contextmanager
-def resource_run(*, scope_id: ScopeId, run_id: ULID) -> Iterator[None]:
-    """Bind an inherited worker phase to its verified provider-owning child.
-
-    Args:
-        scope_id: Actual child scope, which must equal the inherited phase scope.
-        run_id: Actual child read and authorized by the existing executor.
-
-    Yields:
-        None: Attribution only; no context is invented for an unmeasured caller.
-    """
-    context = current_resource_context()
-    if context is None:
-        yield
-        return
-    if scope_id != context.scope_id:
-        if context.resources is not None:
-            context.resources.incomplete("provider")
-        token = _RESOURCE.set(ResourceContext(
-            None, scope_id, context.phase, run_id, measurement=context.measurement,
-        ))
-    else:
-        token = _RESOURCE.set(ResourceContext(
-            context.resources, scope_id, context.phase, run_id, context.cycle,
-            context.measurement,
-        ))
-    try:
-        yield
-    finally:
-        _RESOURCE.reset(token)
-
-
 def observe_extraction(observation: ExtractionObservation) -> None:
     """Count one fresh extraction reply for the current capture, if one is configured.
 
@@ -775,47 +743,6 @@ def resource_session_event(
             resources.incomplete("session")
     except Exception:
         _resource_failed(resources, "session")
-
-
-@contextmanager
-def resource_execution(
-    *, scope_id: ScopeId, session_hash: str, run_id: ULID,
-) -> Iterator[None]:
-    """Count one existing extraction callback until its actual return or unwind.
-
-    Args:
-        scope_id: Actual verified child scope, equal to the current owner context.
-        session_hash: Actual selected session target without external session text.
-        run_id: Actual admitted extraction child, never a queue descriptor.
-
-    Yields:
-        None: Identity-bound telemetry retains concurrent callbacks of one session
-            until each returns. The context owns no worker, task or cancellation.
-    """
-    context = current_resource_context()
-    if context is None or context.resources is None:
-        yield
-        return
-    resources = context.resources
-    execution = None
-    try:
-        if scope_id != context.scope_id:
-            resources.incomplete("session")
-        else:
-            execution = resources.execution_started(
-                scope_id=scope_id, session_hash=session_hash, run_id=run_id,
-                at_ns=time.monotonic_ns(),
-            )
-    except Exception:
-        _resource_failed(resources, "session")
-    try:
-        yield
-    finally:
-        if execution is not None:
-            try:
-                resources.execution_finished(execution, at_ns=time.monotonic_ns())
-            except Exception:
-                _resource_failed(resources, "session")
 
 
 def current_request_measurement() -> RequestMeasurementOwner | None:

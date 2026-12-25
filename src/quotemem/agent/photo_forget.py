@@ -7,16 +7,16 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Protocol, cast
+from typing import TYPE_CHECKING, Any, Protocol, cast
 from weakref import WeakValueDictionary
 
 from quotemem.agent.attachments import Fate
 from quotemem.agent.media_vault import PhotoError
 from quotemem.api.moment_reads import MomentPlan
+from quotemem.core.clock import now_ms
 from quotemem.core.errors import QuoteMemError
 
 if TYPE_CHECKING:
@@ -27,6 +27,19 @@ if TYPE_CHECKING:
 def _key(confirmation: object) -> str:
     """Bind every field of the unmodified confirmation, independent of key order."""
     return hashlib.sha256(json.dumps(confirmation, sort_keys=True).encode()).hexdigest()
+
+
+def _answered(store: AgentStore, user: str, fields: Mapping[str, Any]) -> bool:
+    """Whether the store holds the outcome of this confirmation: sent again it takes nothing,
+    and the user may have added photos since."""
+    if isinstance(plan := fields.get("plan_binding"), str):
+        return store.statement_outcome(user, plan) is not None
+    # A malformed body names nothing here; its route refuses it.
+    named = fields.get("memory_ids", [fields])
+    entries = cast(list[object], named) if isinstance(named, list) else []
+    targets = [memory for entry in entries if isinstance(entry, dict)
+               and isinstance(memory := cast(dict[str, object], entry).get("memory_id"), str)]
+    return not any(store.memory_heads(user, targets).values())
 
 
 class ModelSources(Protocol):
@@ -70,7 +83,6 @@ class PhotoForgets:
     def __init__(self) -> None:
         self._locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self._warnings: OrderedDict[tuple[bool, str], _Warning] = OrderedDict()
-        self._empty: OrderedDict[str, None] = OrderedDict()
         self.models: ModelSources | None = None
         """The place models, when the service has them (``agent.serve``)."""
 
@@ -83,8 +95,8 @@ class PhotoForgets:
         try:
             async with asyncio.timeout(1 if photo_write else None):
                 await lock.acquire()
-        except TimeoutError as error:
-            raise PhotoError("photos_settling", "Try the photos again") from error
+        except TimeoutError:
+            raise PhotoError("photos_settling", "Try the photos again") from None
         try:
             task = asyncio.ensure_future(operation())
             try:
@@ -113,7 +125,7 @@ class PhotoForgets:
         if len(self._warnings) >= 256:
             self._warnings.popitem(last=False)[1].expiry.cancel()
         expires = prepared.get("expires_at")
-        delay = max(0, expires / 1000 - time.time()) if isinstance(expires, int) else 300
+        delay = max(0, (expires - now_ms()) / 1000) if isinstance(expires, int) else 300
         timer = asyncio.get_running_loop().call_later(delay, self._drop, key)
         models = await asyncio.to_thread(self._models, user, _removed(covered))
         self._warnings[key] = _Warning(plan, covered, timer, frozenset(m[0] for m in models))
@@ -145,8 +157,8 @@ class PhotoForgets:
         key = _key(fields)
         await asyncio.to_thread(photos.recover, user, store)
         replay = await asyncio.to_thread(photos.removal_count, user, key)
-        if replay is not None or key in self._empty:
-            return PhotoCheck(key, set(), replay or 0)
+        if replay is not None:
+            return PhotoCheck(key, set(), replay)
         warning = self._warnings.get((console, key))
         if warning is not None:
             current: dict[str, Fate] = {}
@@ -162,8 +174,10 @@ class PhotoForgets:
             if any(model not in warning.models for model, _, _ in models):
                 raise QuoteMemError("operation_conflict", "Prepare the forget again")
         before = await asyncio.to_thread(photos.item_ids, user)
-        # Eviction or restart must not turn an unseen MCP deletion into consent.
         if warning is None and before:
+            if await asyncio.to_thread(_answered, store, user, fields):
+                return PhotoCheck(key, set(), 0)
+            # Eviction or restart must not turn an unseen MCP deletion into consent.
             raise QuoteMemError("operation_conflict", "Prepare the forget again")
         if before:
             await asyncio.to_thread(photos.begin_forget, user, store, key, len(before),
@@ -182,9 +196,6 @@ class PhotoForgets:
             # or photo receipt, but the same immediate settlement after confirmation.
             await asyncio.to_thread(photos.settle, user, store)
             await self.settle_models(photos, user)
-            self._empty[check.key] = None
-            if len(self._empty) > 256:
-                self._empty.popitem(last=False)
             return 0
         removed = await asyncio.to_thread(photos.publish_forget, user, store, verified)
         # The photos are gone first; a model outliving them until here is never served

@@ -101,17 +101,25 @@ owner's 1,800 s that every judge send draws on; the reservation logic
 further caps a judge deadline at the one the owner's current budget record holds."""
 
 
-UnitCallEndCause = Literal["truncated", "output_bound", "owner_time"]
-"""Why a unit's extraction call ended for good without an accepted reply."""
+UNREAD_TRIES: Final = 3
+"""Tries of one unit call that stay without an answer while the provider answers others: after
+the last one the unit is refused, so one message never holds its user's queue for good."""
+
+UnitCallEndCause = Literal["truncated", "output_bound", "owner_time", "unanswered"]
+"""Why a unit's extraction call ended for good without an accepted reply, or, for
+``unanswered`` alone, without a reading of its messages' requests."""
 
 UnitCallEndOutcome = Literal[
-    "split", "single_part", "unit_bound", "first_stands", "not_started",
+    "split", "single_part", "unit_bound", "first_stands", "not_started", "refused",
+    "sentences_hidden",
 ]
 """What the extraction stage made of that end.
 
 ``split`` admits the unit's halves; ``single_part`` and ``unit_bound`` name why an
 unsplittable unit ended spent; ``first_stands`` keeps call 0's reply beside a
-spent fresh call; ``not_started`` ends a split piece the owner's deadline no longer fits."""
+spent fresh call; ``not_started`` ends a split piece the owner's deadline no longer fits.
+``refused`` ends a unit without facts after ``UNREAD_TRIES``; ``sentences_hidden`` admits its
+reply without the sentences the request reader never answered for."""
 
 
 class UnitCallEndV1(StrictModel):
@@ -135,6 +143,11 @@ class UnitCallEndV1(StrictModel):
         """Only the owner's deadline leaves a call unstarted; only a split records a duration."""
         if (self.cause == "owner_time") != (self.outcome == "not_started"):
             raise ValueError("Only a piece the owner deadline does not fit is not started")
+        if self.outcome in {"refused", "sentences_hidden"} and self.cause != "unanswered" or (
+            self.cause == "unanswered"
+            and self.outcome not in {"refused", "sentences_hidden", "first_stands"}
+        ):
+            raise ValueError("An unanswered call is refused, hides sentences or is replaced")
         if (self.outcome == "split") != (self.elapsed_ms is not None):
             raise ValueError("A split records how long its call took; no other end does")
         return self
@@ -151,6 +164,8 @@ class ExtractionOwnerBudgetV1(StrictModel):
     ``outage_resumes`` counts the extra physical sends explicitly granted to
     an exhausted Add extraction call; its reservations stay cumulative.
     Automatic recovery preserves both counts. Judges never receive this grant.
+    ``unread_tries`` counts the tries of an Add extraction call that stayed without an
+    answer while the provider answered others (``UNREAD_TRIES``).
     ``ended`` marks an Add extraction call that ended for good (`UnitCallEndV1`):
     it never sends again, and no resume renews it.
 
@@ -173,6 +188,9 @@ class ExtractionOwnerBudgetV1(StrictModel):
         int, Field(ge=0, le=EXTRACTION_REQUEST_CAP + MAX_OWNER_RESUMES),
     ] = 0
     outage_resumes: Annotated[int, Field(ge=0, le=MAX_OWNER_RESUMES)] = 0
+    unread_tries: Annotated[int, Field(ge=0, le=UNREAD_TRIES)] = Field(
+        default=0, exclude_if=lambda value: value == 0,
+    )
     judge_attempt: Literal[1, 2] | None = Field(
         default=None, exclude_if=lambda value: value is None,
     )
@@ -194,7 +212,9 @@ class ExtractionOwnerBudgetV1(StrictModel):
             self.judge_timeout_ms is None or self.judge_timeout_ms > JUDGE_SECOND_TIMEOUT_MS
         ):
             raise ValueError("The second judge allowance exceeds its timeout policy")
-        if self.purpose != "extract" and (self.outage_resumes or self.ended is not None):
+        if self.purpose != "extract" and (
+            self.outage_resumes or self.unread_tries or self.ended is not None
+        ):
             raise ValueError("Only extraction calls receive outage resume sends or end marks")
         if self.attempts_reserved > EXTRACTION_REQUEST_CAP + self.outage_resumes:
             raise ValueError("Owner budget sends exceed its granted allowance")

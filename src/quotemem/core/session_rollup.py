@@ -258,8 +258,10 @@ def rollup_entries(statement: str) -> list[str]:
 def _cut(entry: str, cap: int) -> str:
     if len(entry) <= cap:
         return entry
-    cut = entry[: cap - 1].rsplit(" ", 1)[0].rstrip(" ,.:")
-    return f"{cut or entry[: cap - 1]}…"
+    from quotemem.agent.cut_values import clip
+
+    word = len(entry[: cap - 1].rsplit(" ", 1)[0])
+    return f"{clip(entry, end=word).rstrip(' ,.:') or clip(entry, end=cap - 1)}…"
 
 
 def fit_entries(entries: Sequence[str], budget: int) -> list[str]:
@@ -320,12 +322,14 @@ def rollup_statement(
 
 def rollup_quote(text: str) -> str:
     """The rollup's quote of a user source: its opening words, verbatim, at most
-    `ROLLUP_QUOTE_CHARS` characters cut at a word."""
+    `ROLLUP_QUOTE_CHARS` characters cut at a word; empty when one longer value opens it."""
     text = text.strip()
     if len(text) <= ROLLUP_QUOTE_CHARS:
         return text
-    cut = text[:ROLLUP_QUOTE_CHARS].rsplit(" ", 1)[0].rstrip()
-    return cut or text[:ROLLUP_QUOTE_CHARS]
+    from quotemem.agent.cut_values import clip
+
+    word = len(text[:ROLLUP_QUOTE_CHARS].rsplit(" ", 1)[0])
+    return clip(text, end=word).rstrip()
 
 
 def rollup_fact(

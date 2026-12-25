@@ -8,9 +8,9 @@ the owner's callbacks before calling ``close``; no index enters RecallSnapshot.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from itertools import batched
-from typing import Final
+from typing import Any, Final
 
 from pydantic import ValidationError
 
@@ -19,12 +19,16 @@ from quotemem.core.entities import is_sealed_statement
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.query import ScopeV1
 from quotemem.core.semantic import ScopeKind
+from quotemem.ingestion.relearn import only_names
 from quotemem.store.domain import TombstoneRowV1
 from quotemem.store.indexed import MAX_PAGE_SIZE, IndexedReader, TombstoneRows
 from quotemem.store.withheld_bytes import WithheldSeal
 
 TOMBSTONE_CHUNK_SIZE: Final = 1024
 """Rows prepared together during the cold load."""
+
+type RunRows = Callable[[Sequence[str]], Sequence[Mapping[str, Any] | None]]
+"""Reads up to ``MAX_PAGE_SIZE`` Runs by id, each at its id's place."""
 
 
 class TombstoneIndex:
@@ -53,7 +57,7 @@ class TombstoneIndex:
     @classmethod
     def load(
         cls, reader: IndexedReader, scope: ScopeV1, *, sequence: Callable[[], int],
-        check: Callable[[], None], seal: WithheldSeal,
+        check: Callable[[], None], seal: WithheldSeal, runs: RunRows | None = None,
     ) -> TombstoneIndex:
         """Stream a complete scope in 1,024-row chunks and verify its sequence.
 
@@ -66,6 +70,9 @@ class TombstoneIndex:
                 after storage reads and whenever content is requested.
             seal: The store's seal (``Writer.withheld_seal``), which opens each sealed
                 statement as it is loaded (``store.withheld_bytes.opened_tombstone``).
+            runs: Reads the forget Runs, for an owner that asks what was told after them
+                (``TombstoneRecord.ran``) or sends a statement (``TombstoneRecord.thing``);
+                None for one that does neither.
 
         Returns:
             A fully loaded index implementing ``TombstoneSource``.
@@ -81,7 +88,7 @@ class TombstoneIndex:
         index = cls(scope, current, sequence=sequence, check=check)
         try:
             rows: list[TombstoneRecord] = []
-            for chunk in batched(index._stream(reader, seal), TOMBSTONE_CHUNK_SIZE):
+            for chunk in batched(index._stream(reader, seal, runs), TOMBSTONE_CHUNK_SIZE):
                 for row in chunk:
                     key = (row.entity_id, row.statement_digest)
                     if key in index._keys:
@@ -96,12 +103,19 @@ class TombstoneIndex:
             index.close()
             raise
 
-    def _stream(self, reader: IndexedReader, seal: WithheldSeal) -> Iterator[TombstoneRecord]:
+    def _stream(
+        self, reader: IndexedReader, seal: WithheldSeal, runs: RunRows | None,
+    ) -> Iterator[TombstoneRecord]:
         query = TombstoneRows(scope_kind=self.scope_kind, scope_id=self.scope_id)
         after: str | None = None
         while True:
             self._validate()
             page = reader.page(query, after=after, limit=MAX_PAGE_SIZE)
+            forgets = [] if runs is None else list(dict.fromkeys(
+                raw["forget_run_id"] for raw in page))
+            ran = {} if runs is None or not forgets else {
+                key: run for key, run in zip(forgets, runs(forgets), strict=True)
+                if run is not None}
             self._validate()
             for raw in page:
                 try:
@@ -115,11 +129,10 @@ class TombstoneIndex:
                     raise QuoteMemError("parity_mismatch", "Invalid stored tombstone") from None
                 if (row.scope_kind, row.scope_id) != (self.scope_kind, self.scope_id):
                     raise QuoteMemError("scope_denied", "Tombstone belongs to another scope")
-                if row.tombstone_seq > self._tombstone_seq or (
-                    after is not None and row.object_id <= after
-                ):
+                if row.tombstone_seq > self._tombstone_seq:
                     raise QuoteMemError("parity_mismatch", "Tombstone page differs from its pin")
                 after = row.object_id
+                run = ran.get(row.forget_run_id)
                 yield TombstoneRecord(
                     object_id=row.object_id, scope_kind=row.scope_kind, scope_id=row.scope_id,
                     entity_id=row.entity_id, about_entity_ids=tuple(row.about_entity_ids),
@@ -127,7 +140,8 @@ class TombstoneIndex:
                     valid_from=row.valid_from, valid_to=row.valid_to,
                     time_granularity=row.time_granularity, embedding=tuple(row.embedding),
                     embedding_space=row.embedding_space, tombstone_seq=row.tombstone_seq,
-                    created_at=row.created_at,
+                    created_at=row.created_at, ran=None if run is None else run["created_at"],
+                    thing=run is not None and only_names(run, row.statement),
                 )
             if len(page) < MAX_PAGE_SIZE:
                 return

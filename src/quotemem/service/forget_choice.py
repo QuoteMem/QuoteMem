@@ -8,13 +8,11 @@ Chat answers go through `forget_answers.answer_turn`.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence, Set
-from types import MappingProxyType
-from typing import TYPE_CHECKING, cast
+from collections.abc import Callable, Mapping, Sequence
+from typing import TYPE_CHECKING, Literal, NamedTuple, cast
 
 from quotemem.api.memory_forget import (
     PART_IS_DONE,
-    PART_WAITS,
     WORDS_WITHHELD,
     ChoiceTake,
     ForgetChoiceV1,
@@ -25,9 +23,8 @@ from quotemem.api.memory_forget import (
     MemoryForgetStatementPreparedV1,
     MemoryForgetStatementPrepareRequestV1,
 )
-from quotemem.core.entities import USER
 from quotemem.core.errors import QuoteMemError
-from quotemem.core.forget import ForgetRemainV1
+from quotemem.core.forget import ForgetAccountV1, ForgetRemainV1
 from quotemem.core.forget_choice import parse_choice
 from quotemem.core.forget_left import has_separate_clause, states_fact
 from quotemem.core.forget_match import clauses
@@ -36,20 +33,22 @@ from quotemem.core.identity import ContentBindingDigest, forget_turn_binding
 from quotemem.core.readmission import admitted_request_ids
 from quotemem.core.recall_agent import request_sentences
 from quotemem.core.statement import token_contained, token_seq
-from quotemem.forget.request_record import DONE, KEPT, VERSIONS, WHOLE, displayed
+from quotemem.forget.account import NOTHING, Account, asking
+from quotemem.forget.request_record import DONE, EXPIRED, KEPT, MAX_LINES, LeftOpen
 from quotemem.forget_kernel.api import Surface
 from quotemem.service.forget_answers import chat_turn, next_turn
-from quotemem.service.forget_core import asked_words, question_text, sensitive_rows
-from quotemem.service.forget_hooks import AddReadSource
+from quotemem.service.forget_core import At, asked_words
+from quotemem.service.forget_hooks import AddReadSource, AskedWords
+from quotemem.service.forget_lines import question_lines
 from quotemem.service.forget_rows import StoreRows
 from quotemem.service.forget_sequence import WriterStore
 from quotemem.store.add_outcome import read_completed_add
-from quotemem.store.forget_ledger import NOTHING_MATCHED
 from quotemem.store.forget_request import requests_of, turn_key
 
 if TYPE_CHECKING:
     from quotemem.core.query import ScopeV1
-    from quotemem.forget.request_record import ForgetRequestV1, UnitV1
+    from quotemem.core.technical_types import ContentDigest
+    from quotemem.forget.request_record import ForgetRequestV1
     from quotemem.ingestion.boundary import AddRequestV1
     from quotemem.providers.auth import PrincipalGrant
     from quotemem.service.forget_statement import StatementForget, StatementPlanReplay
@@ -57,80 +56,81 @@ if TYPE_CHECKING:
     from quotemem.store.writer import Writer
 
 
-def _nothing() -> MemoryForgetStatementPreparedV1:
+def _nothing(account: Account | None = None) -> MemoryForgetStatementPreparedV1:
+    """No line waits for a confirmation. Without an ``account`` no question was open."""
     return MemoryForgetStatementPreparedV1(
-        status="nothing_matched", confirmation=None, expires_at=None, candidates=[], decision=None)
+        status="nothing_matched", confirmation=None, expires_at=None, candidates=[],
+        decision=None, account=(account or Account(NOTHING, EXPIRED)).public)
 
 
-def _no_request() -> MemoryForgetReadResponseV1:
-    return MemoryForgetReadResponseV1(status="no", requests=[])
+def _no_request(pick: Literal["none", "expired"]) -> MemoryForgetReadResponseV1:
+    return MemoryForgetReadResponseV1(status="no", requests=[], pick=pick)
 
 
-def _line(n: int, units: Sequence[UnitV1], people: set[str],
-          secret: Set[str], asked: str,
-          current: Mapping[str, str] = MappingProxyType({})) -> ForgetChoiceV1 | None:
-    """The whole group is one line. A cut shows what stays, a whole what goes. The text of a
-    memory marked sensitive (``secret``) is left out; alone, it shows the asking words.
-
-    A number that takes only the earlier wordings of a memory leaves what it says now: that is
-    the text (``current``, by row), never the old wording, which is what goes."""
-    if not units or any(not unit.now or (
-            unit.change == VERSIONS and unit.row not in current) for unit in units):
-        return None
-    plain = [unit for unit in units if unit.row not in secret]
-    stays = [current.get(unit.row) if unit.change == VERSIONS else unit.after for unit in plain]
-    texts = [text for text in stays if text] or [unit.now or "" for unit in plain]
-    first = next((unit for unit in units if unit.item), units[0])
-    # An old memory that goes with the words about it is part of that smaller change. Alone, it
-    # goes whole, and the line says so.
-    whole = all(unit.item is None or unit.change == WHOLE for unit in units)
-    action = ChoiceTake.WHOLE if whole else ChoiceTake.PART
-    return ForgetChoiceV1(
-        n=n, memory_id=first.item.memory_id if first.item else None, takes=action,
-        statement=" ".join(texts) or asked,
-        subject_id=next(iter(people)) if len(people) == 1 else None)
+def _own(alone: Callable[[], MemoryForgetReadResponseV1],
+         pick: Literal["other"] | None = None) -> MemoryForgetReadResponseV1:
+    """The own reading of a message no question waits for any more; ``pick`` where the message
+    ended the question. That the question is over is also told while no model answers about the
+    message, or forgets of the user keep crossing its read."""
+    try:
+        own = alone()
+    except QuoteMemError as error:
+        if error.code not in ("provider_unavailable", "delivery_busy"):
+            raise
+        own = MemoryForgetReadResponseV1(status="unread", requests=[])
+    return own.model_copy(update={"pick": pick})
 
 
 def project(record: ForgetRequestV1, rows: StoreRows, scope: ScopeV1) -> list[ForgetChoiceV1]:
     """Project every stored number or none. Never renumber the survivors of a stale question."""
     question = record.question
-    if question is None or question.preview or not record.live:
+    if question is None or question.preview or not record.live or not any(question.shown):
         return []
-    groups = [[unit for unit in record.units if unit.n in line]
-              for line in displayed(question.shown)]
-    heads = rows.heads(scope, [
-        unit.item.memory_id for group in groups for unit in group if unit.item is not None])
-    secret = sensitive_rows(rows, scope, [unit for group in groups for unit in group])
-    choices: dict[int, ForgetChoiceV1] = {}
-    for index, (line, group) in enumerate(zip(question.shown, groups, strict=True), 1):
-        if not line:
-            continue
-        people: set[str] = set()
-        for unit in group:
-            if unit.item is None:
-                continue
-            head = heads.get(unit.item.memory_id)
-            if head is None or not head.readable or head.lifecycle == "erased" or (
-                    head.revision_id != unit.item.revision_id and (
-                        unit.change == VERSIONS or head.statement_digest != unit.statement_digest)):
-                return []
-            people.update(person for person in (head.entity_id, *head.about)
-                          if person and person != USER)
-        choice = _line(index, group, people, secret, question_text(record), {
-            row: head.statement for row, head in heads.items()})
-        if choice is None:
-            return []
-        choices[index] = choice
-    if not choices:
-        return []
-    first = next(iter(choices.values()))
-    # Keeping the first group leaves its current wording, even when line one is a cut.
-    kept = " ".join(
-        heads[unit.item.memory_id].statement if unit.item else unit.now or ""
-        for unit in groups[first.n - 1] if unit.row not in secret)
-    return [choices.get(i) or first.model_copy(update={
-                "n": i, "takes": ChoiceTake.NOTHING, "statement": kept or question_text(record)})
-            for i in range(1, len(groups) + 1)]
+    lines = question_lines(record.units, question, rows, scope)
+    return [ForgetChoiceV1(
+        n=line.n, memory_id=line.memory_id, takes=ChoiceTake(line.takes), statement=line.text,
+        subject_id=line.subject_id) for line in lines] if all(
+            line.stands for line in lines) else []
+
+
+class Asked(NamedTuple):
+    """One question as every reply carries it."""
+
+    ref: ContentBindingDigest
+    choices: list[ForgetChoiceV1]
+    account: ForgetAccountV1
+    """What may be meant too and no line takes, each with why."""
+
+    def prepared(self, key: ContentBindingDigest | None) -> MemoryForgetStatementPreparedV1:
+        return MemoryForgetStatementPreparedV1(
+            status="choose", choices=self.choices, choose_ref=self.ref, request_key=key,
+            confirmation=None, expires_at=None, candidates=[], decision=None,
+            account=self.account)
+
+    @property
+    def read(self) -> MemoryForgetReadResponseV1:
+        return MemoryForgetReadResponseV1(
+            status="choose", choices=self.choices, choose_ref=self.ref, requests=[],
+            account=self.account)
+
+    @property
+    def report(self) -> dict[str, object]:
+        """Its fields of one of an Add's reports."""
+        return {"status": "choose", "choose_ref": self.ref,
+                "choices": [line.model_dump(mode="json") for line in self.choices],
+                "account": self.account.model_dump(mode="json")}
+
+
+def asked(record: ForgetRequestV1, rows: StoreRows, scope: ScopeV1) -> Asked | None:
+    """The question of a stored record; None once a line of it no longer stands."""
+    choices = project(record, rows, scope)
+    if not choices or record.question is None:
+        return None
+    return Asked(ContentBindingDigest(record.question.ref), choices, asking(record).public)
+
+
+type ReadAnswer = Callable[[ScopeV1, str, str, str, At], tuple[int, ...] | None]
+"""(scope, record id, turn, text, where) -> what the turn takes (``ForgetCore.read_answer``)."""
 
 
 class ForgetChoices:
@@ -138,9 +138,10 @@ class ForgetChoices:
 
     def __init__(self, writer: Writer, records: ForgetRequests, *, now: Callable[[], int],
                  authorize: Callable[[str], tuple[ScopeV1, PrincipalGrant]],
-                 statements: Callable[[], StatementForget]) -> None:
+                 statements: Callable[[], StatementForget], answer: ReadAnswer) -> None:
         self.writer = writer
         self.records = records
+        self.answer = answer
         self.now = now
         self.rows = StoreRows(writer, now)
         self.authorize = authorize
@@ -170,7 +171,7 @@ class ForgetChoices:
         return record
 
     def offer(self, user: str, session: str, route: str, turn: str, *,
-              start: int | None = None) -> tuple[ContentBindingDigest, list[ForgetChoiceV1]] | None:
+              start: int | None = None) -> Asked | None:
         """Show only the question the planner asked for this request of this turn."""
         scope, grant = self.authorize(user)
         record = self._find(scope, grant, session, route)
@@ -179,45 +180,61 @@ class ForgetChoices:
             return None
         if start is not None and not any(left == start for left, _ in record.asked):
             return None
-        choices = project(record, self.rows, scope)
-        return (ContentBindingDigest(record.question.ref), choices) if choices else None
+        return asked(record, self.rows, scope)
 
-    def read(self, request: MemoryForgetReadRequestV1) -> MemoryForgetReadResponseV1 | None:
-        """Read a delayed notice, or bind the user's reply before issuing its prepare key."""
-        ref = request.choose_ref
-        if ref is None:
-            return None
+    def _over(self, scope: ScopeV1, grant: PrincipalGrant, ref: str, turn: str, text: str,
+              alone: Callable[[], MemoryForgetReadResponseV1]) -> MemoryForgetReadResponseV1:
+        """What a list that no longer waits says to a message. The turn that ended it and took
+        nothing hears the same again. Any other was meant for it only when it is wholly a pick."""
+        key = turn_key(self.writer, scope, turn)
+        ended = next((row.answer for row in requests_of(self.writer, scope) if (
+            row.question is not None and row.question.ref == ref and row.state in (DONE, KEPT)
+            and row.principal_id == grant.principal_id and row.answer is not None
+            and row.answer.turn == key and not row.answer.numbers)), None)
+        if ended is not None:
+            return _own(alone, "other") if ended.other else _no_request("none")
+        return _own(alone) if parse_choice(text, MAX_LINES) is None else _no_request("expired")
+
+    def read(self, request: MemoryForgetReadRequestV1, ref: ContentDigest,
+             alone: Callable[[], MemoryForgetReadResponseV1]) -> MemoryForgetReadResponseV1:
+        """Read a delayed notice, or bind the user's reply before issuing its prepare key.
+
+        Args:
+            ref: The question the message came after.
+            alone: The reading of the message as one of its own, for one that is no reply.
+        """
         scope, grant = self.authorize(request.user_id)
         session = request.client_session_id
-        turn = self.writer.bind_content("forget-choice-turn", [
-            grant.principal_id, scope.scope_id, session, request.turn_key, ref, request.text])
+        # The turn is stored later, under this binding: the answer finds its message by it.
+        turn = forget_turn_binding(
+            self.writer.bind_content, scope.scope_id, session, request.turn_key, request.text)
         record = self._find(scope, grant, session, "plugin", ref=ref, turn=turn)
         if record is None:
-            return _no_request()
+            return self._over(scope, grant, ref, turn, request.text, alone)
         if request.text:
-            numbers = self.records.answer(scope, record.id, turn, request.text)
+            numbers = self.answer(
+                scope, record.id, turn, request.text, At(session, turn, person=True))
             record = self.records.load(scope, record.id)
             if record is None or record.answer is None or record.answer.turn != turn_key(
                     self.writer, scope, turn):
-                return _no_request()
+                return self._over(scope, grant, ref, turn, request.text, alone)
             if numbers is None:
-                return None
-            # The turn is stored later, under this binding: it states nothing of its own.
-            WriterStore(self.writer, self.now).mark_answer(scope.scope_id, forget_turn_binding(
-                self.writer.bind_content, scope.scope_id, session, request.turn_key,
-                request.text))
+                return _own(alone, "other")
+            if not record.answer.other:
+                # A number states nothing of its own.
+                WriterStore(self.writer, self.now).mark_answer(scope.scope_id, turn)
             if numbers:
                 return MemoryForgetReadResponseV1(status="yes", requests=[ForgetReadRequestV1(
-                    statement=request.text, request_key=turn, choose_ref=ref, kind=None,
+                    statement=request.text, request_key=ContentBindingDigest(turn),
+                    choose_ref=ref, kind=None,
                     sentence=ForgetReadSentenceV1(start=0, end=len(request.text.encode("utf-8"))),
                     refers_back=True, keeps_rest=False)])
             if not record.answer.again:
-                return _no_request()
-        choices = project(record, self.rows, scope)
-        if not choices:
-            return _no_request()
-        return MemoryForgetReadResponseV1(status="choose", choices=choices, choose_ref=ref,
-                                          requests=[])
+                return _no_request("none")
+        found = asked(record, self.rows, scope)
+        if found is not None:
+            return found.read
+        return _no_request("expired") if request.text else alone()
 
     def prepare(self, request: MemoryForgetStatementPrepareRequestV1,
                 ) -> MemoryForgetStatementPreparedV1 | StatementPlanReplay:
@@ -238,18 +255,15 @@ class ForgetChoices:
                     self.writer, scope, key) or not record.answer.numbers:
                 return _nothing()
             if record.answer.words != request.statement:
-                raise QuoteMemError("binding_mismatch", "The answer changed after its read")
-        prepared = self.statements().prepare_picked(
-            scope, grant, request, record.id, request.statement, answer_turn=turn)
-        current = self.records.load(scope, record.id)
-        if (current is None or current.answer is None or not current.answer.again
-                or not current.waits(self.now())):
-            return prepared
-        # It picked lines that exclude each other: the same lines still wait.
-        choices = project(current, self.rows, scope)
-        return _nothing() if not choices else MemoryForgetStatementPreparedV1(
-            status="choose", choices=choices, choose_ref=ref, request_key=key,
-            confirmation=None, expires_at=None, candidates=[], decision=None)
+                raise QuoteMemError("operation_conflict", "The answer changed after its read")
+        elif not self.answer(scope, record.id, turn, request.statement,
+                             At(session, turn, person=True)):
+            current = self.records.load(scope, record.id)
+            # It does not say for sure which lines: the same ones still wait.
+            again = None if current is None else asked(current, self.rows, scope)
+            return again.prepared(key) if again is not None else _nothing(
+                None if current is None else Account.of(current))
+        return self.statements().prepare_picked(scope, grant, request, record.id)
 
     def stored_add(self, scope: ScopeV1, request: AddRequestV1) -> tuple[str, int]:
         """The id the Add's messages are stored under (its own, or a re-admission's), and when
@@ -326,8 +340,10 @@ class ForgetChoices:
                                                                  [detail, turn]))
         store.mark_answer(scope.scope_id, source.record(store.bind_content))
 
-    def report(self, request: AddRequestV1) -> tuple[list[dict[str, object]], bool]:
-        """A stored answer's receipt and whether its message contained only a pick."""
+    def report(self, request: AddRequestV1, *,
+               swept: bool = False) -> tuple[list[dict[str, object]], bool]:
+        """A stored answer's receipt and whether its message contained only a pick. With
+        ``swept`` the values it asked for were taken since (`Account.swept`)."""
         scope, grant = self.authorize(request.user_id)
         said = next_turn(request, self.stored_add(scope, request)[1])
         if said is None:
@@ -363,36 +379,53 @@ class ForgetChoices:
                 or not record.answer or record.answer.turn != turn or not record.question):
             return [], False
         answer = record.answer
-        if answer.again and record.waits(self.now()):
+        if answer.again and record.live:
             current = self.records.load(scope, record.id)
-            if current and (choices := project(current, self.rows, scope)):
-                question = _question_row(message.content, record.question.ref, choices)
+            if current and current.waits(self.now()) and (
+                    again := asked(current, self.rows, scope)):
+                question: dict[str, object] = {
+                    "request": message.content, "forgotten": 0, "withheld_spans": 0,
+                    "earlier": False, "bundled": 0, **again.report}
                 tied = any(unit.basis and unit.basis.tied for unit in current.units)
-                return [_with_tie(question, tied=tied)], True
-        if not answer.numbers and record.state == KEPT:
-            return [], not answer.other
-        if not answer.numbers and not record.taken:
+                return [_with_tie(question, tied=tied)], not answer.other
+            # The lines can no longer be shown: the question is over, and the reply says so.
+            self.records.end(scope, record.id, EXPIRED, record.taken, record.receipt)
+            record = self.records.load(scope, record.id) or record
+        if not answer.numbers and (record.live or any(row.turn == turn for row in records)):
+            # Its readers have not answered yet, or it asks for something itself and is
+            # answered by what that did.
             return [], False
-        complete = (record.state == DONE and bool(record.taken)
-                    and set(answer.numbers) <= set(record.taken) and record.reply == "forgotten")
-        # "Forgotten" is said of memories: a picked line can be words of a message alone.
-        changed = record.changed
-        words = complete and changed is not None and changed.words_only
-        forgotten = len(changed.taken) if changed is not None else record.forgotten
+        account = Account.of(record)
+        if swept:
+            account = account.swept(LeftOpen(), self.rows, scope, checking=account.checking)
+        told = account.public.model_dump(mode="json")
+        changed = account.changed
         receipt: dict[str, object] = {
-            "request": message.content,
-            "status": NOTHING_MATCHED if words else "forgotten" if complete else "incomplete",
-            "forgotten": forgotten, "withheld_spans": record.reply_sentences,
-            "earlier": False, "bundled": 0,
+            "request": message.content, "status": account.status(),
+            "forgotten": len(changed.taken) if changed is not None else record.forgotten,
+            "withheld_spans": account.sentences, "earlier": False, "bundled": 0, "account": told,
         }
-        if words:
+        if account.complete and account.words_only:
+            # "Forgotten" is said of memories: a picked line can be words of a message alone.
             receipt["message"] = WORDS_WITHHELD
-        if record.left:
-            receipt["remains"] = [ForgetRemainV1(
-                surface=(Surface.EVIDENCE if row.evidence_id else Surface.MEMORY_HEAD).value,
-                row_ref=str(row.evidence_id or row.memory_id), kind=row.kind,
-            ).model_dump(mode="json") for row in record.left]
+        if account.left:
+            receipt["remains"] = told["left"]
         return [_with_tie(receipt)], not answer.other
+
+    def itself(self, request: AddRequestV1, asked: Sequence[AskedWords]) -> str | None:
+        """The words of the request that is the answer this Add gave: the only one read where
+        the answer tells what it took (``AnswerV1.asked``), and of one thing."""
+        scope, _ = self.authorize(request.user_id)
+        stored, _ = self.stored_add(scope, request)
+        told = {answer.evidence[2]: answer.asked for record in requests_of(self.writer, scope)
+                if (answer := record.answer) is not None and answer.numbers
+                and answer.evidence is not None and answer.evidence[0] == request.session_id
+                and answer.evidence[1] in (request.request_id, stored)}
+        inside = [row for row in asked if row.at is not None and row.ordinal in told and all(
+            any(low <= start and end <= high for low, high in told[row.ordinal])
+            for start, end in row.at.places.asked)]
+        return inside[0].words if len(inside) == 1 and inside[0].at is not None and (
+            len(inside[0].at.places.named) < 2) else None
 
     def ask_chat(self, request: AddRequestV1, rows: list[dict[str, object]],
                  ) -> list[dict[str, object]]:
@@ -426,8 +459,8 @@ class ForgetChoices:
             # Save the position of the clarification actually returned to the chat.
             WriterStore(self.writer, self.now).mark_answer(scope.scope_id, found.question.ref)
             return rows
-        choices = project(record, self.rows, scope)
-        if not choices:
+        question = asked(record, self.rows, scope)
+        if question is None:
             return rows
         words = asked_words(record)
         for index, row in enumerate(rows):
@@ -439,13 +472,8 @@ class ForgetChoices:
             # says what the request has changed before it: "nothing" doesn't bring that back.
             rows[index] = _with_tie({
                 **{key: value for key, value in row.items() if key != "message"},
-                **({"message": PART_IS_DONE} if record.taken else
-                   {"message": PART_WAITS} if any(
-                       line != about for line, about in zip(
-                           found.question.shown, displayed(found.question.shown),
-                           strict=True)) else {}),
-                "status": "choose", "choose_ref": found.question.ref,
-                "choices": [line.model_dump(mode="json") for line in choices]},
+                **({"message": PART_IS_DONE} if record.taken else {}),
+                **question.report},
                 tied=any(unit.basis and unit.basis.tied for unit in record.units))
             break
         return rows
@@ -462,9 +490,3 @@ def _with_tie(row: dict[str, object], *, tied: bool = False) -> dict[str, object
             return row
         notice = f"{notice} {prior}"
     return {**row, "message": notice}
-
-
-def _question_row(text: str, ref: str, choices: Sequence[ForgetChoiceV1]) -> dict[str, object]:
-    return {"request": text, "status": "choose", "forgotten": 0, "withheld_spans": 0,
-            "earlier": False, "bundled": 0, "choose_ref": ref,
-            "choices": [line.model_dump(mode="json") for line in choices]}

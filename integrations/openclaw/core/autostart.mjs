@@ -16,7 +16,9 @@
 // Where the plugins look for the service (serviceUrl), unless QUOTEMEM_URL
 // says: the address <data-dir>/service.json records while its service runs,
 // else the running instance service.lock records (a service of an earlier
-// release writes no service.json), else DEFAULT_URL. Only an address on
+// release writes no service.json), else DEFAULT_URL. On Windows the listener
+// has to prove that it wrote service.json, unless the address is the one the
+// lookup gives without that file. Only an address on
 // DEFAULT_PORT or EARLIER_DEFAULT_PORT is followed: what the plugins keep for
 // a service (queued memories and forgets, capture.mjs ownerKey) is kept by
 // its address, and these two name one owner. A service elsewhere needs
@@ -57,10 +59,10 @@ import { Worker } from 'node:worker_threads';
 
 import { lifecycleGate, paused, resumeAfterInstall, resumeLifecycle } from './lifecycle.mjs';
 import { lockOwned, readJson, releaseLock, tryLock, writeFileAtomic } from './lock.mjs';
-import { DIRECT_START_FILE, alive, bootTime, homeDir, hostName, ownerGone, powershellEnv, powershellPath, processIdentity, recordOutlived, spawnDetached, windowsStartLimit } from './proc.mjs';
+import { DIRECT_START_FILE, alive, bootTime, homeDir, hostName, ownerGone, powershellEnv, powershellPath, processIdentity, recordOutlived, spawnDetached, timeLeft, windowsStartLimit } from './proc.mjs';
 
 /** The service release these plugins start; check_package.mjs keeps it equal to package.json. */
-export const SERVICE_RELEASE = '0.6.5';
+export const SERVICE_RELEASE = '0.6.6';
 /** Where `quotemem serve` listens unless told otherwise (the service's DEFAULT_PORT). */
 export const DEFAULT_PORT = 28765;
 /** The service URL when nothing else names one. */
@@ -70,7 +72,17 @@ export const EARLIER_DEFAULT_PORT = 8765;
 /** The address record a running service keeps in its data folder. */
 export const RECORD_FILE = 'service.json';
 const MAX_RECORD_BYTES = 4096;
+// The proof of a Windows address record (recordProof). The worker that asks
+// for it says when it runs. RECORD_START_MS covers its start, which takes
+// longer than the process's own on a loaded computer. RECORD_PROOF_MS counts
+// from there: what the listener has to answer. Together they take at most
+// RECORD_SHARE of the time a hook has left (proc.mjs timeLeft).
+const RECORD_START_MS = 2000;
 const RECORD_PROOF_MS = 750;
+const RECORD_SHARE = 2 / 3;
+const RECORD_WORKER = new URL('./record-proof.mjs', import.meta.url);
+// What that worker and the lookup that waits for it share: one of these numbers.
+const PROOF = Object.freeze({ starting: 0, asking: 1, proved: 2, refused: 3 });
 const RECORD_NONCE = /^[a-f0-9]{32}$/;
 // The only addresses a record may name: this computer's, over plain http.
 const RECORDED_URL = /^http:\/\/(127\.0\.0\.1|\[::1\]):([1-9]\d{0,4})$/;
@@ -88,7 +100,7 @@ export const RESTART_BACKOFF_MS = 60_000;
 // The log is moved to service.log.1 at each start, and cut when it passes
 // this size while the service runs (the service appends; a cut is safe).
 export const LOG_MAX_BYTES = 4 * 1024 * 1024;
-const MAX_ENV_BYTES = 64 * 1024;
+export const MAX_ENV_BYTES = 64 * 1024;
 const NAME = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 const OFF = new Set(['0', 'off', 'false', 'no', 'none', 'disabled']);
 // How long one process reuses its last answer (a retry loop asks again at once).
@@ -171,46 +183,106 @@ export function isLoopbackUrl(url) {
   }
 }
 
-/**
- * Parse `NAME=value` lines (`export `, comments, blank lines and one pair of
- * surrounding quotes allowed). Any variable name is taken: the service also
- * reads provider and proxy variables.
- */
-export function parseServiceEnv(text) {
-  const out = {};
-  for (const raw of String(text ?? '').split(/\r?\n/)) {
+/** The values of an env file, and the numbers of its lines that are no NAME=value. */
+export function readLines(text, { plugin = false } = {}) {
+  const values = {};
+  const unread = [];
+  for (const [index, raw] of String(text ?? '').split(/\r?\n/).entries()) {
     const line = raw.trim();
     if (!line || line.startsWith('#')) continue;
     const match = /^(?:export\s+)?([^=\s]+)\s*=\s*(.*)$/.exec(line);
-    if (!match || !NAME.test(match[1])) continue;
+    if (!match || !NAME.test(match[1])) {
+      unread.push(index + 1);
+      continue;
+    }
     let value = match[2].trim();
+    if (plugin && (/^["']/.test(value) && (value.length < 2 || value.at(-1) !== value[0])
+        || value.includes('\0'))) {
+      unread.push(index + 1);
+      continue;
+    }
     if (value.length >= 2 && (value[0] === '"' || value[0] === "'") && value.at(-1) === value[0]) value = value.slice(1, -1);
-    out[match[1]] = value;
+    values[match[1]] = value;
   }
-  return out;
+  return { values, unread };
 }
 
-/** The service settings in ~/.quotemem/service.env, or null when there is none. */
+/**
+ * The text of a settings file as UTF-8 bytes and its mode, or null when there
+ * is none. A thrown error's `reason` says why one that is there cannot be read.
+ */
+export function settingsFile(file) {
+  const refuse = (reason) => Object.assign(new Error(`${file} ${reason}`), { reason });
+  let stat;
+  let bytes;
+  try {
+    stat = fs.statSync(file);
+    if (stat.isFile() && stat.size <= MAX_ENV_BYTES) bytes = fs.readFileSync(file);
+  } catch (error) {
+    if (['ENOENT', 'ENOTDIR'].includes(error.code)) return null;
+    throw refuse(`cannot be opened (${error.code ?? 'error'})`);
+  }
+  if (!stat.isFile()) throw refuse('is not a file');
+  if (!bytes) throw refuse('is larger than 64 KiB');
+  // UTF-16, as some Windows programs write it, says so in its first two bytes.
+  const wide = { fffe: 'utf-16le', feff: 'utf-16be' }[bytes.toString('hex', 0, 2)];
+  if (wide) bytes = Buffer.from(new TextDecoder(wide).decode(bytes));
+  if (bytes.includes(0)) throw refuse('is not UTF-8 text');
+  return { bytes, mode: stat.mode };
+}
+
+/** Why the service.env that is there gives no settings, and what to do; null when it can be read or is not there. */
+export function serviceEnvProblem(env = process.env) {
+  const { envFile } = servicePaths(env);
+  try {
+    settingsFile(envFile);
+    return null;
+  } catch (error) {
+    return `the service settings file ${envFile} ${error.reason ?? 'cannot be read'}; `
+      + 'repair it, or move it away and run `quotemem setup`';
+  }
+}
+
+/** The service settings in ~/.quotemem/service.env, or null when there is none (serviceEnvProblem says why one that is there gives none). */
 export function readServiceEnv(env = process.env) {
   return readEnvFile(servicePaths(env).envFile);
 }
 
-/** Whether the saved settings have a key for the chat provider. */
+/** Whether the saved settings name a chat provider that can be called: its key, or an address on this computer. */
 export function serviceConfigured(values) {
   return Boolean(values?.QUOTEMEM_CHAT_API_KEY?.trim()
+    || isLoopbackUrl(values?.QUOTEMEM_CHAT_BASE_URL?.trim() ?? '')
     || (values?.QUOTEMEM_CHAT_PROVIDER?.trim().toLowerCase() !== 'custom'
       && values?.DASHSCOPE_API_KEY?.trim()));
 }
 
-/** The NAME=value pairs of an env file, or null when it is missing, not a file or too large. */
+/** The NAME=value pairs of an env file, or null when it is missing or cannot be read (settingsFile). */
 export function readEnvFile(file) {
+  return readFile(file)?.values ?? null;
+}
+
+function readFile(file) {
   try {
-    const stat = fs.statSync(file);
-    if (!stat.isFile() || stat.size > MAX_ENV_BYTES) return null;
-    return parseServiceEnv(fs.readFileSync(file, 'utf8'));
+    const read = settingsFile(file);
+    return read && readLines(read.bytes.toString('utf8'));
   } catch {
     return null;
   }
+}
+
+/**
+ * `env` with what the service needs to say where a setting stands
+ * (QUOTEMEM_SETTINGS_FILE, core/settings_table.py): the path of service.env,
+ * the variables of `env` it sets, and the numbers of its lines that set none
+ * (`unread`: the service names them, for it reads no file itself). No value
+ * is in it.
+ */
+export function namingFile(env, file) {
+  const { QUOTEMEM_SETTINGS_FILE: _, ...out } = env;
+  const read = readFile(file);
+  if (!read) return out;
+  const names = Object.keys(read.values).filter((name) => out[name] === read.values[name]);
+  return { ...out, QUOTEMEM_SETTINGS_FILE: JSON.stringify({ path: file, names, unread: read.unread }) };
 }
 
 // What the started service takes from the starting tool's environment: only
@@ -286,9 +358,9 @@ export function dataDirOf(env, cwd = process.cwd()) {
  * What the plugins know about a service on this computer, or null when the
  * URL is not a loopback one. JSON-safe (a background flusher gets a copy).
  * @returns {{dir: string, envFile: string, dataDir: string, configured: boolean,
- *   enabled: boolean, autostart: boolean, host: string, port: number} | null}
- *   `configured`: service.env has a provider key; `enabled`: QUOTEMEM_AUTOSTART is not
- *   off; `autostart`: both, so it may be started.
+ *   enabled: boolean, autostart: boolean, host: string, port: number, problem?: string} | null}
+ *   `configured`: serviceConfigured(service.env); `enabled`: QUOTEMEM_AUTOSTART is not
+ *   off; `autostart`: both, so it may be started; `problem`: serviceEnvProblem.
  */
 export function localService(env, url) {
   if (!url || !isLoopbackUrl(url)) return null;
@@ -297,6 +369,7 @@ export function localService(env, url) {
   const serviceEnv = readServiceEnv(env);
   const configured = serviceConfigured(serviceEnv);
   const enabled = !OFF.has(String(env.QUOTEMEM_AUTOSTART ?? '').trim().toLowerCase());
+  const problem = serviceEnv ? null : serviceEnvProblem(env);
   return {
     dir: paths.dir,
     envFile: paths.envFile,
@@ -306,6 +379,7 @@ export function localService(env, url) {
     autostart: enabled && configured,
     host: parsed.hostname.replace(/^\[|\]$/g, ''),
     port: Number(parsed.port || (parsed.protocol === 'https:' ? 443 : 80)),
+    ...(problem ? { problem } : {}),
   };
 }
 
@@ -324,10 +398,14 @@ export function serviceDataDir(env = process.env) {
  * on POSIX, this user owns and no other user can read or write, naming an
  * http URL on 127.0.0.1 or [::1] with a port. On POSIX the process that
  * wrote it still runs (proc.mjs recordOutlived). On Windows the listener
- * proves it holds the record's nonce.
+ * proves it holds the record's nonce, within `limits` (recordProof); no proof
+ * is asked for `known`, an address the caller uses without its record: null.
  * @returns {{url: string, pid: number, release: string|null, file: string}|null}
  */
-export function recordedAddress(env = process.env, dataDir = serviceDataDir(env), ports = null) {
+export function recordedAddress(
+  env = process.env, dataDir = serviceDataDir(env), ports = null,
+  { known = null, ...limits } = {},
+) {
   const file = path.join(dataDir, RECORD_FILE);
   let record;
   try {
@@ -345,28 +423,52 @@ export function recordedAddress(env = process.env, dataDir = serviceDataDir(env)
   if (!Number.isInteger(record.pid) || record.pid <= 0) return null;
   const windows = process.platform === 'win32';
   if ((!windows && !ownProcess(record.pid)) || recordOutlived(record, record.pid)) return null;
-  if (windows && !recordProof(url, record.nonce)) return null;
+  if (windows && (url === known || !recordProof(url, record.nonce, limits))) return null;
   return { url, pid: record.pid, release: typeof record.release === 'string' ? record.release : null, file };
 }
 
-// A worker performs the Windows loopback probe while the synchronous settings
-// lookup waits up to RECORD_PROOF_MS, including the worker's startup.
-function recordProof(url, nonce) {
+/**
+ * Whether the listener at `url` holds the record's nonce (Windows). A worker
+ * asks it (record-proof.mjs) while this synchronous lookup waits: at most
+ * `startMs` for the worker to run, then at most `proofMs` for its answer, and
+ * at most RECORD_SHARE of the time this process has left: the rest is for its
+ * work. One process keeps the answer for MEMO_MS: a hook resolves its settings
+ * several times.
+ * @param {string} url
+ * @param {unknown} nonce - the record's; another shape than 32 hex digits proves nothing.
+ * @param {{worker?: URL, startMs?: number, proofMs?: number}} [options] - tests: another
+ *   worker, other limits.
+ */
+export function recordProof(url, nonce, {
+  worker = RECORD_WORKER, startMs = RECORD_START_MS, proofMs = RECORD_PROOF_MS,
+} = {}) {
   if (typeof nonce !== 'string' || nonce.length !== 32 || !RECORD_NONCE.test(nonce)) return false;
-  const result = new Int32Array(new SharedArrayBuffer(4));
-  try {
-    const worker = new Worker(new URL('./record-proof.mjs', import.meta.url), {
-      workerData: { url, nonce, result },
-      execArgv: [],
-    });
-    worker.on('error', () => {});
-    worker.unref();
-    if (Atomics.wait(result, 0, 0, RECORD_PROOF_MS) !== 'timed-out') return Atomics.load(result, 0) === 1;
-    void worker.terminate();
-  } catch {
-    // A probe that cannot start leaves the address unverified.
+  const key = `${url}|${nonce}`;
+  if (proof?.key !== key || Date.now() - proof.at >= MEMO_MS) {
+    const proved = askListener(url, nonce, { worker, startMs, proofMs });
+    proof = { key, at: Date.now(), proved };
   }
-  return false;
+  return proof.proved;
+}
+
+function askListener(url, nonce, { worker, startMs, proofMs }) {
+  const state = new Int32Array(new SharedArrayBuffer(4));
+  const until = Date.now() + timeLeft() * RECORD_SHARE;
+  const within = (ms) => Math.max(0, Math.min(ms, until - Date.now()));
+  try {
+    const workerData = { url, nonce, state, codes: PROOF };
+    const asking = new Worker(worker, { workerData, execArgv: [] });
+    asking.on('error', () => {});
+    asking.unref();
+    if (Atomics.wait(state, 0, PROOF.starting, within(startMs)) !== 'timed-out') {
+      Atomics.wait(state, 0, PROOF.asking, within(proofMs));
+    }
+    const found = Atomics.load(state, 0);
+    if (found === PROOF.starting || found === PROOF.asking) void asking.terminate();
+    return found === PROOF.proved;
+  } catch {
+    return false; // a worker that cannot start leaves the address unverified
+  }
 }
 
 // POSIX: whether a process with this pid runs that this user may signal.
@@ -398,11 +500,8 @@ export function isEarlierDefaultUrl(url) {
  * @returns {{url: string, source: 'env'|'recorded'|'started'}}
  */
 export function setAddress(url, env = process.env) {
-  if (isEarlierDefaultUrl(url)) {
-    const found = serviceUrl(env);
-    if (found.source !== 'default') return found;
-  }
-  return { url, source: 'env' };
+  const written = { url, source: 'env' };
+  return isEarlierDefaultUrl(url) ? serviceUrl(env, written) : written;
 }
 
 // Whether a URL is plain http on this computer at a followed port.
@@ -420,19 +519,30 @@ function followedLoopback(url) {
  * followed port: its URL is one QuoteMem chose (not QUOTEMEM_URL), or
  * QUOTEMEM_URL on the earlier default address (setAddress).
  */
-export function followsService(settings) {
+function followsService(settings) {
   return followedLoopback(settings?.url) && (settings.urlSource !== 'env' || isEarlierDefaultUrl(settings.url));
 }
 
 /**
  * Where the plugins find the service when QUOTEMEM_URL does not say (the
  * header): `recorded` (service.json), `started` (the running instance
- * service.lock records), each only on a followed port, else `default`.
- * @returns {{url: string, source: 'recorded'|'started'|'default'}}
+ * service.lock records), each only on a followed port, else `otherwise`.
+ * @param {{url: string, source: string}} [otherwise] - the default address, or the one set
+ *   (setAddress).
+ * @returns {{url: string, source: 'recorded'|'started'|'default'|'env'}}
  */
-export function serviceUrl(env = process.env) {
-  const recorded = recordedAddress(env, serviceDataDir(env), FOLLOWED_PORTS);
-  if (recorded) return { url: recorded.url, source: 'recorded' };
+export function serviceUrl(
+  env = process.env, otherwise = { url: DEFAULT_URL, source: 'default' },
+) {
+  const next = startedAddress(env) ?? otherwise;
+  const recorded = recordedAddress(
+    env, serviceDataDir(env), FOLLOWED_PORTS, { known: next.url },
+  );
+  return recorded ? { url: recorded.url, source: 'recorded' } : next;
+}
+
+// The running instance service.lock records, on a followed port, or null.
+function startedAddress(env) {
   try {
     const current = stateOf(servicePaths(env), { checkCommand: false });
     const url = current.record?.url;
@@ -443,7 +553,7 @@ export function serviceUrl(env = process.env) {
   } catch {
     // no record
   }
-  return { url: DEFAULT_URL, source: 'default' };
+  return null;
 }
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -601,7 +711,7 @@ export function launchEnvironment(launcher, runEnv) {
  * The first executable named uvx on PATH, or null. On Windows only uvx.exe:
  * a .cmd shim cannot be started without a shell.
  */
-export function findUvx(env = process.env) {
+function findUvx(env = process.env) {
   const names = process.platform === 'win32' ? ['uvx.exe'] : ['uvx'];
   const dirs = String(env.PATH ?? env.Path ?? '').split(path.delimiter).filter(Boolean);
   for (const dir of dirs) {
@@ -634,17 +744,8 @@ export function wantsTrayExtra(runEnv, platform = process.platform) {
   return Boolean(String(runEnv?.DISPLAY ?? '').trim() || String(runEnv?.WAYLAND_DISPLAY ?? '').trim());
 }
 
-/**
- * The `uvx` arguments that run the service for a local service record, in
- * the environment `env` it runs with (`serviceEnvironment`).
- */
-export function serveArgs(local, { env = {}, platform = process.platform } = {}) {
-  const from = wantsTrayExtra(env, platform) ? 'quotemem[tray]' : 'quotemem';
-  return ['--from', `${from}==${SERVICE_RELEASE}`, 'quotemem', ...serveCommand(local)];
-}
-
 /** `serve` and its address options for a local service record (after the launcher's arguments). */
-export function serveCommand(local) {
+function serveCommand(local) {
   const args = ['serve'];
   if (local.host && local.host !== '127.0.0.1' && local.host !== 'localhost') args.push('--host', local.host);
   if (local.port !== DEFAULT_PORT) args.push('--port', String(local.port));
@@ -676,7 +777,7 @@ export function commandLineOf(pid, { windows = true } = {}) {
 }
 
 /** Whether a command line is a QuoteMem service started through uvx, the app's Python (`-m quotemem serve`), or a stand-in. */
-export function isServiceCommand(commandLine) {
+function isServiceCommand(commandLine) {
   return typeof commandLine === 'string' && /quotemem/i.test(commandLine) && /\bserve\b/.test(commandLine);
 }
 
@@ -709,6 +810,62 @@ function removeLock(file, nonce) {
   }
 }
 
+// How much of service.log is read for the last failure, and how much of it is told.
+const FAILURE_TAIL_BYTES = 65_536;
+const FAILURE_CHARS = 1000;
+
+// uv ends with `error: …` and its causes, or with `× …` and a tree of reasons.
+const UV_FAILURE = /^\s*(?:error: |× )/;
+
+/** Why uv ended instead of running the service, from what it printed: its words and what to do, or null. */
+export function uvFailure(text) {
+  const lines = String(text ?? '').split('\n');
+  const from = lines.findIndex((line) => UV_FAILURE.test(line));
+  if (from < 0) return null;
+  const words = lines.slice(from).join(' ').replace(/[×\u2500-\u257f▶\p{C}\p{Zl}\p{Zp}]/gu, ' ')
+    .replace(/\s+/g, ' ').replace(/^ ?(?:error: )?/, '').trim().slice(0, FAILURE_CHARS);
+  return `uv did not get the memory service. It said: ${/[.!?]$/.test(words) ? words : `${words}.`} `
+    + 'A new release needs the network once, and Python 3.12 or later (`uv python install 3.12` installs one).';
+}
+
+/**
+ * Why the service that wrote service.log last ended, in its own words (the
+ * last JSON line with a failure and its `message` or `upgrade`: they name
+ * settings and fixes, and never a value), or uv's when the service never ran
+ * (uvFailure). Null: neither said why, or service.env was changed since, so
+ * the next start may well succeed. The home folder is written as `~`.
+ */
+export function startFailure(env = process.env) {
+  const paths = servicePaths(env);
+  let text;
+  try {
+    const { size, mtimeMs } = fs.statSync(paths.log);
+    if (fs.statSync(paths.envFile, { throwIfNoEntry: false })?.mtimeMs > mtimeMs) return null;
+    const buffer = Buffer.alloc(Math.min(size, FAILURE_TAIL_BYTES));
+    const fd = fs.openSync(paths.log, 'r');
+    try { fs.readSync(fd, buffer, 0, buffer.length, size - buffer.length); } finally { fs.closeSync(fd); }
+    text = buffer.toString('utf8');
+  } catch {
+    return null;
+  }
+  // A shell reads `~` only outside the quotes of a path it is given.
+  const inOneLine = (words) => words.replace(/[\s\p{C}\p{Zl}\p{Zp}]+/gu, ' ').replaceAll(`'${homeOf(env)}/`, "~/'").replaceAll(homeOf(env), '~');
+  let ran = false;
+  for (const line of text.split('\n').reverse()) {
+    if (!line.startsWith('{')) continue;
+    ran = true;
+    let said;
+    try { said = JSON.parse(line); } catch { continue; }
+    if (said?.status !== 'failed' && said?.status !== 'store_unopenable') continue;
+    const words = [said.message, said.upgrade].filter((part) => typeof part === 'string' && part.trim())
+      .map((part) => part.trim())
+      .map((part) => (/[.!?]$/.test(part) ? part : `${part}.`)).join(' ');
+    if (words) return inOneLine(words).slice(0, FAILURE_CHARS);
+  }
+  const uv = ran ? null : uvFailure(text);
+  return uv && inOneLine(uv);
+}
+
 /** Keep service.log under LOG_MAX_BYTES: its tail goes to service.log.1, then it is cut. */
 export function capLog(file, { rotate = false } = {}) {
   try {
@@ -737,6 +894,7 @@ const NOTES = {
   'no-setup': 'Open QuoteMem Settings to set up the memory service in the desktop app, or run `npx quotemem setup` for the command-line installation.',
   'no-uvx': 'uvx is not on PATH. Open the QuoteMem desktop app to start with its bundled runtime, or install uv (https://docs.astral.sh/uv/) for a command-line installation.',
   'other-url': 'Another agent tool already started the QuoteMem memory service on this computer, at a different address than this tool uses (QUOTEMEM_URL). Use the same QUOTEMEM_URL in every tool, or leave it unset everywhere.',
+  backoff: 'The QuoteMem memory service on this computer stopped soon after it started, so memory is off for now. `npx quotemem doctor` names its log, which may say why.',
 };
 
 /** host:port of a service URL, with localhost taken as 127.0.0.1 (where the service listens for it). */
@@ -836,7 +994,7 @@ function abort(pid) {
  * the record it was asked about.
  * @returns {boolean} whether the lock was removed.
  */
-export function dropReusedLock(lock, nonce, pid) {
+function dropReusedLock(lock, nonce, pid) {
   const record = readJson(lock);
   if (!record || record.nonce !== nonce || record.pid !== pid) return false;
   const line = commandLineOf(pid);
@@ -879,12 +1037,18 @@ const MODEL_NOTES = {
   'other-url': 'Another agent tool already started the QuoteMem memory service on this computer, at a different address than this tool uses. Give every agent tool the same QuoteMem service address, or leave the address unset in all of them.',
 };
 
-/** The user-facing note for an ensureService state, or null. */
-export function setupNote(state) {
+/**
+ * The user-facing note for an ensureService state, or null. `reason` (its
+ * startFailure) names the setting that must be corrected.
+ */
+export function setupNote(state, reason = null) {
+  if (reason && state === 'started') return `The QuoteMem memory service on this computer is being started again, because its last start failed. It said why: ${reason}`;
+  if (reason) return `The QuoteMem memory service on this computer does not start, so memory is off. It says why: ${reason} Once that is corrected, it starts again by itself.`;
   return MODEL_NOTES[state] ?? null;
 }
 
 let memo = null;
+let proof = null;
 
 /**
  * Start the local service if it may be started and is not already starting.
@@ -898,10 +1062,11 @@ let memo = null;
  *   `spawnFn(command, args, options)`: as spawnDetached (tests);
  *   `bundleFrom`: where serviceLauncher looks for the desktop app (tests);
  *   `retryAfterCrash`: an explicit user start may retry a recently stopped service once.
- * @returns {{state: 'remote'|'disabled'|'no-setup'|'no-uvx'|'starting'|'backoff'|'started'|'failed'|'other-url'|'paused', pid?: number, note?: string, url?: string}}
+ * @returns {{state: 'remote'|'disabled'|'no-setup'|'no-uvx'|'starting'|'backoff'|'started'|'failed'|'other-url'|'paused', pid?: number, note?: string, url?: string, reason?: string}}
  *   `remote`: not a loopback URL; `starting`: an instance is already
  *   recorded (it may still be downloading); `started`: this call started it;
- *   `other-url`: the recorded instance serves another address (`url`).
+ *   `other-url`: the recorded instance serves another address (`url`);
+ *   `reason`: why the last one did not start (startFailure), when it said so.
  */
 export function ensureService(settings, {
   env = process.env, log, spawnFn = spawnDetached, platform = process.platform, bundleFrom = HERE, retryAfterCrash = false,
@@ -919,32 +1084,35 @@ export function ensureService(settings, {
     resumeAfterInstall(local.dir, env, SERVICE_RELEASE);
     result = startService(settings, local, { env, log, spawnFn, platform, bundleFrom, retryAfterCrash });
   } catch (error) {
-    log?.warnOnce?.('autostart:lifecycle', `could not check whether QuoteMem can start (${error?.code ?? 'error'})`);
+    log?.warnOnce?.('lifecycle', { code: error?.code });
     return { state: 'failed' };
   } finally {
     releaseLock(handle);
   }
-  if (result.note) log?.warnOnce?.(`autostart:${result.state}`, result.state === 'other-url' ? `${result.note} (it listens at ${result.url}; this tool uses ${settings.url})` : result.note);
+  if (result.note) log?.warnOnce?.('autostart', { code: result.state });
+  if (result.reason) log?.warnOnce?.('autostart-reason');
   if (result.state !== 'paused') memo = { key: `${local.dir}|${settings.url}`, at: Date.now(), result };
   return result;
 }
 
-/** Forget the per-process memo (tests). */
+/** Forget what this process keeps of its last answers (tests). */
 export function resetAutostartMemo() {
   memo = null;
+  proof = null;
 }
 
 function startService(settings, local, { env, log, spawnFn, platform, bundleFrom, retryAfterCrash }) {
   if (local.enabled === false) return { state: 'disabled' };
   const paths = pathsIn(local.dir);
   const serviceEnv = readEnvFile(paths.envFile);
-  if (!serviceConfigured(serviceEnv)) return { state: 'no-setup', note: NOTES['no-setup'] };
-  const runEnv = startEnvironment(env, serviceEnv, settings?.userId);
+  if (!serviceConfigured(serviceEnv)) return { state: 'no-setup', note: local.problem ?? NOTES['no-setup'] };
+  const runEnv = namingFile(startEnvironment(env, serviceEnv, settings?.userId), paths.envFile);
   const launcher = serviceLauncher(runEnv, { dir: paths.dir, platform, from: bundleFrom, extra: wantsTrayExtra(runEnv, platform) ? 'tray' : null });
   if (!launcher) return { state: 'no-uvx', note: NOTES['no-uvx'] };
   if (paused(paths.dir, launcher.kind === 'uvx' ? null : launcher.command, { env, release: SERVICE_RELEASE })) return { state: 'paused' };
 
   // An instance is recorded: still starting (uvx may be downloading), or gone.
+  let failure = null;
   const current = stateOf(paths, { checkCommand: false });
   if (current.record && (Number.isInteger(current.record.pid) || current.running)) {
     // A record without startedAt is a starter's, written while it starts
@@ -972,11 +1140,14 @@ function startService(settings, local, { env, log, spawnFn, platform, bundleFrom
           if (followsService(settings) && followedLoopback(current.record.url)) return { state: 'starting', pid: current.record.pid, url: current.record.url };
           return { state: 'other-url', pid: current.record.pid, url: current.record.url, note: NOTES['other-url'] };
         }
-        if (age > STARTUP_GRACE_MS) log?.warnOnce?.('autostart:slow', `the memory service started ${Math.round(age / 60_000)} minutes ago (pid ${current.record.pid}) still does not answer; see ${paths.log}`);
+        if (age > STARTUP_GRACE_MS) log?.warnOnce?.('autostart-slow', { ms: age });
       }
       return { state: 'starting', pid: current.record.pid };
     }
-    if (!retryAfterCrash && age >= 0 && age < RESTART_BACKOFF_MS) return { state: 'backoff', pid: current.record.pid };
+    // The next start rotates the log that says it. A person who starts the service is
+    // told what that start says.
+    if (!retryAfterCrash) failure = startFailure(env);
+    if (!retryAfterCrash && age >= 0 && age < RESTART_BACKOFF_MS) return { state: 'backoff', pid: current.record.pid, ...(failure ? { reason: failure } : {}) };
   }
 
   let handle;
@@ -984,7 +1155,7 @@ function startService(settings, local, { env, log, spawnFn, platform, bundleFrom
     fs.mkdirSync(paths.dir, { recursive: true, mode: 0o700 });
     handle = tryLock(paths.lock, { ignoreHost: true });
   } catch (error) {
-    log?.warnOnce?.('autostart:lock', `could not take ${paths.lock} (${error?.code ?? 'error'})`);
+    log?.warnOnce?.('autostart-lock', { code: error?.code });
     return { state: 'failed' };
   }
   if (!handle) return { state: 'starting' };
@@ -1006,7 +1177,7 @@ function startService(settings, local, { env, log, spawnFn, platform, bundleFrom
     fs.closeSync(fd);
     fd = null;
     child = spawnFn(launcher.command, args, { cwd: paths.dir, env: launchEnvironment(launcher, runEnv), logFile: paths.log, label: 'quotemem serve', log, mark: path.join(paths.dir, DIRECT_START_FILE) });
-    child.on?.('error', (error) => log?.warnOnce?.('autostart:spawn', `could not start the memory service (${error?.code ?? 'error'})`));
+    child.on?.('error', (error) => log?.warnOnce?.('autostart-spawn', { code: error?.code }));
     // Started with no pid known (Windows: PowerShell stopped before telling
     // it): recorded without one, as starting, so no second one is started.
     const pid = Number.isInteger(child.pid) ? child.pid : null;
@@ -1026,12 +1197,12 @@ function startService(settings, local, { env, log, spawnFn, platform, bundleFrom
     }));
     child.unref?.();
     log?.debug?.(`started the memory service, pid ${pid ?? 'unknown'}`);
-    return { state: 'started', pid, url: startUrl };
+    return { state: 'started', pid, url: startUrl, ...(failure ? { reason: failure } : {}) };
   } catch (error) {
     // A started but unrecorded service could never be stopped: stop it now.
     if (child && Number.isInteger(child.pid)) abort(child.pid);
     removeLock(paths.lock, handle.nonce);
-    log?.warnOnce?.('autostart:spawn', `could not start the memory service (${error?.code ?? 'error'}); see ${paths.log}`);
+    log?.warnOnce?.('autostart-spawn', { code: error?.code });
     return { state: 'failed' };
   } finally {
     if (fd !== null) try { fs.closeSync(fd); } catch { /* closed */ }
@@ -1135,7 +1306,7 @@ async function stopProcess(pid, waitMs, since = null, shutdownDeadline = Infinit
 
 // How long a replacement of one recorded instance is not asked for again
 // (a stop that failed is tried again after it).
-export const REPLACE_AGAIN_MS = 10 * 60_000;
+const REPLACE_AGAIN_MS = 10 * 60_000;
 
 /**
  * For a listener that does not answer the listener check (listener.mjs):
@@ -1199,7 +1370,7 @@ export function replaceOlder(settings, { env = process.env, log, spawnFn = spawn
   } catch {
     return { state: 'older' };
   }
-  log?.warnOnce?.('autostart:replace', `the memory service the plugins started (pid ${record.pid}, release ${record.release ?? 'not recorded'}) does not answer the listener check: it is stopped, and the current release (${SERVICE_RELEASE}) is started`);
+  log?.warnOnce?.('autostart-replace');
   return { state: 'restarting', pid: record.pid };
 }
 

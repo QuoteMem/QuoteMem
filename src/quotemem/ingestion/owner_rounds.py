@@ -125,6 +125,7 @@ from quotemem.ingestion.reentry import (
     ReentryTouchV1,
     pending_candidate,
 )
+from quotemem.ingestion.repeat_check import NewFactV1, RepeatCheck, Told, ask, new_facts
 from quotemem.ingestion.review_round import (
     LoadedMemberV1,
     PreparedMemberV1,
@@ -161,6 +162,7 @@ from quotemem.store.memory_commit import (
     FollowerV1,
     RejectionEntryV1,
     commit_rejection,
+    commit_told_sentences,
     journaled_positions,
     proposal_groups,
 )
@@ -309,6 +311,9 @@ class RoundSession(OwnerSession, Protocol):
     def write_ticket(self) -> WriteTicket: ...
 
     @property
+    def keys(self) -> Sequence[MessageKey]: ...
+
+    @property
     def policy(self) -> ExtractionPolicyConfigV2: ...
 
     @property
@@ -324,6 +329,8 @@ class RoundSession(OwnerSession, Protocol):
     def clock(self) -> int: ...
 
     def publish(self, committed: CommittedRows) -> None: ...
+
+    def watched(self, provider: StructuredInferenceProvider) -> StructuredInferenceProvider: ...
 
     def read_view(self, consumer: Callable[[AddReadView], None]) -> None: ...
 
@@ -341,11 +348,14 @@ def judge_packing(policy: ExtractionPolicyConfigV2) -> PackingRuleV1:
 
 
 def judge_provider(
-    policy: ExtractionPolicyConfigV2, model: StructuredInferenceProvider,
+    policy: ExtractionPolicyConfigV2, model: StructuredInferenceProvider, *,
+    repeat_vote: bool = False,
 ) -> StructuredInferenceProvider:
     """The provider that answers the owner's judge requests: the model's, or the
     lean mode's local judge (``judge_mode`` ``local-lean-v1``)."""
-    return LeanLocalJudge() if policy.parameters.judge_mode == "local-lean-v1" else model
+    if policy.parameters.judge_mode == "local-lean-v1":
+        return LeanLocalJudge(repeat_vote=repeat_vote)
+    return model
 
 
 def relearns(policy: ExtractionPolicyConfigV2) -> bool:
@@ -636,12 +646,15 @@ class OwnerRounds:
     stage sends it (`MemberInputObserver`; the recorded-replay harness).
     ``commits`` sees each round's membership and each component's fence as the
     commit runs (`CommitObserver`, for the recorded replay).
+    ``repeats`` finds the facts of a round that state a forgotten one before the round commits
+    (``repeat_check``); None in the modes that have no such vote.
     """
 
     provider: StructuredInferenceProvider
     policy: NominationPolicyV1 = field(default_factory=NominationPolicyV1)
     observe: MemberInputObserver | None = None
     commits: CommitObserver | None = None
+    repeats: RepeatCheck | None = None
 
     # RoundStage -----------------------------------------------------------------------------
 
@@ -717,7 +730,8 @@ class OwnerRounds:
         self, session: OwnerSession, outcome: ExtractionOutcome, round: Round,
         previous: OwnerRound | None, *, reentry: bool = True,
     ) -> OwnerRound:
-        """Select, prepare and judge one round's members."""
+        """Select, prepare and judge one round's members, and refuse those that state a
+        forgotten fact (``repeats``)."""
         owner = cast(RoundSession, session)
         if round == 1:
             result = OwnerRound(1, followers=_followers(outcome.duplicates))
@@ -734,6 +748,7 @@ class OwnerRounds:
             rows = {(row.owner_run_id, row.unit_no, row.position): row
                     for row in selection.candidates}
             if not outcome.review and not rows and not routed:
+                self._refuse_repeats(owner, result, outcome, view)
                 return result
             touched: set[PositionKey] = set() if owner.whole_run or not (rows or routed) else (
                 journaled_positions(writer, owner.run_id, owner_run_id=owner.run_id, round_no=1,
@@ -781,6 +796,7 @@ class OwnerRounds:
                 ),
                 stale=carry,
             )
+            self._refuse_repeats(owner, result, outcome, view)
             return result
         if previous is None or previous.prepared is None or previous.committed is None:
             raise QuoteMemError("binding_mismatch",
@@ -849,32 +865,89 @@ class OwnerRounds:
                     stale=change if last else carry,
                     declared=result.declared,
                 )
+                prepared = result.prepared
+                if prepared is None:
+                    return
+                # Each re-entered member carries its earlier touch, rewritten when it is
+                # reviewed again.
+                result.prepared = replace(prepared, members=tuple(
+                    replace(member, touch=_round2_touch(plan, member, carried))
+                    if member.pending is not None and not member.expire else member
+                    for member in prepared.members))
+                result.inputs = self._inputs(owner, result, result.prepared, outcome, view)
+                self._refuse_repeats(owner, result, outcome, view)
             except ProviderError as error:
                 # The read guard replaces a callback's error with a content-free
                 # failure; a provider failure leaves the callback whole, without
                 # its frames, so the owner pauses.
                 error.__cause__ = error.__context__ = None
                 stopped.append(error.with_traceback(None))
-                return
-            prepared = result.prepared
-            if prepared is None:
-                return
-            # Each re-entered member carries its earlier touch, rewritten when it is
-            # reviewed again.
-            result.prepared = replace(prepared, members=tuple(
-                replace(member, touch=_round2_touch(plan, member, carried))
-                if member.pending is not None and not member.expire else member
-                for member in prepared.members))
-            result.inputs = round_commit_inputs(
-                result.prepared, result.judged.values(), view, bind=writer.bind_content,
-                weights=_weights(owner.policy), candidates=result.candidates,
-                context=result.context, kind_bound=agent_release(owner.policy),
-                request_ranges=outcome.request_ranges,
-            )
         owner.read_view(at_pin)
         if stopped:
             raise stopped[0]
         return result
+
+    @staticmethod
+    def _inputs(
+        owner: RoundSession, result: OwnerRound, prepared: RoundPreparationV1,
+        outcome: ExtractionOutcome, view: AddReadView,
+        told: Told | None = None,
+    ) -> RoundCommitInputsV1:
+        """The commit inputs of a judged round, the repeats of ``told`` refused."""
+        told = told or Told()
+        return round_commit_inputs(
+            prepared, result.judged.values(), view, bind=owner.writer.bind_content,
+            weights=_weights(owner.policy), candidates=result.candidates,
+            context=result.context, kind_bound=agent_release(owner.policy),
+            request_ranges=outcome.request_ranges, denied=told.repeats, rests=told.rests,
+        )
+
+    def _refuse_repeats(
+        self, owner: RoundSession, result: OwnerRound, outcome: ExtractionOutcome,
+        view: AddReadView,
+    ) -> None:
+        """Take out of the round's plan each fact a vote finds stating a forgotten one
+        (``repeats``). The first round asks about the Add's sentences too, so a provider that
+        is out stops it before any of them shows.
+
+        Raises:
+            ProviderError: The vote is not answered yet.
+        """
+        if self.repeats is None or owner.policy.parameters.chat_forget is None:
+            return
+        prepared, facts = result.prepared, list[NewFactV1]()
+        if prepared is not None and prepared.members:
+            result.inputs = result.inputs or self._inputs(owner, result, prepared, outcome, view)
+            facts = new_facts(prepared, result.inputs, outcome.request_ranges)
+        first = result.round == 1
+        if not facts and not first:
+            return
+        told = self._told(owner, self.repeats, facts, sentences=first)
+        if prepared is not None and told.repeats:
+            result.inputs = self._inputs(owner, result, prepared, outcome, view, told)
+
+    def _told(self, owner: RoundSession, repeats: RepeatCheck, facts: Sequence[NewFactV1], *,
+              sentences: bool) -> Told:
+        return ask(
+            repeats, owner.scope, tuple(dict.fromkeys(key.request_id for key in owner.keys)),
+            facts, owner.watched(self.provider), sentences=sentences, authorize=owner.check)
+
+    def finish(self, session: OwnerSession) -> None:
+        """Withhold the sentences a vote finds telling a forgotten fact again, once every fact
+        of the owner is written: what such a fact rests on is known then, and nothing of the
+        owner's Adds shows yet. A rerun finds them withheld.
+
+        Raises:
+            ProviderError: The vote is not answered yet.
+        """
+        owner = cast(RoundSession, session)
+        if self.repeats is None or owner.policy.parameters.chat_forget is None:
+            return
+        told = self._told(owner, self.repeats, (), sentences=True).sentences
+        if told:
+            commit_told_sentences(
+                owner.writer, owner.write_ticket, owner_run_id=owner.run_id, told=told,
+                updated_at=owner.clock(), publish=owner.publish, clock=owner.clock)
 
     def _prepare_and_judge(
         self, owner: RoundSession, result: OwnerRound, loaded: Sequence[LoadedMemberV1],
@@ -962,8 +1035,11 @@ class OwnerRounds:
             for member in prepared.review:
                 self.observe(member.input, view)
         if prepared.review:
+            vote = self.repeats is not None and relearns(owner.policy)
             stage: JudgeStage | TargetedJudgeStage = JudgeStage(
-                records, judge_provider(owner.policy, self.provider), binding=binding,
+                records, judge_provider(owner.policy, owner.watched(self.provider),
+                                        repeat_vote=vote),
+                binding=binding,
                 bind=writer.bind_content, packing=judge_packing(owner.policy),
                 owner_run_id=owner.run_id,
                 output_bound=AGENT_OUTPUT_TOKENS if agent_release(owner.policy)
@@ -972,7 +1048,8 @@ class OwnerRounds:
                                            list(prepared.review)))
             if gate is not None and lean is not None and lean_records is not None:
                 stage = TargetedJudgeStage(stage, JudgeStage(
-                    lean_records, LeanLocalJudge(), binding=lean, bind=writer.bind_content,
+                    lean_records, LeanLocalJudge(repeat_vote=vote), binding=lean,
+                    bind=writer.bind_content,
                     owner_run_id=owner.run_id), gate)
             result.judged = {item.position_key: item
                              for item in stage.review(list(prepared.review), result.round)}
@@ -1111,12 +1188,7 @@ class OwnerRounds:
         writer = owner.writer
         inputs = judged.inputs
         if inputs is None:
-            inputs = round_commit_inputs(
-                prepared, judged.judged.values(), owner.view, bind=writer.bind_content,
-                weights=_weights(owner.policy), candidates=judged.candidates,
-                context=judged.context, kind_bound=agent_release(owner.policy),
-                request_ranges=outcome.request_ranges,
-            )
+            inputs = self._inputs(owner, judged, prepared, outcome, owner.view)
             judged.inputs = inputs
         followers = judged.followers
         control = ControlRowV1.model_validate(writer.get_control("policy:embedding_space"))

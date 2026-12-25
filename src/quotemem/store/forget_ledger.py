@@ -24,7 +24,7 @@ Every judgment that needs the text of a row is recorded before the apply (`Forge
 
 from __future__ import annotations
 
-import time
+from collections import Counter
 from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
@@ -33,7 +33,9 @@ from typing import TYPE_CHECKING, Annotated, Final, Literal, Protocol, Self
 from pydantic import Field, ValidationError, model_validator
 
 from quotemem.api.memory_forget import MAX_READ_REQUESTS, ForgetStatementAffectedV1
+from quotemem.core.clock import now_ms as _now
 from quotemem.core.entities import MAX_SEALED_STATEMENT_CHARS, USER, EntityRef
+from quotemem.core.forget import ForgetAccountV1
 from quotemem.core.forget_state import INTENT_TTL_MS
 from quotemem.core.identity import ULID, ArtifactId, ContentBindingDigest
 from quotemem.core.semantic import EmbeddingVector, ScopeKind
@@ -151,6 +153,11 @@ class StatementPlanReceiptV1(StrictModel):
     request_digest: Annotated[Integrity | None, Field(
         exclude_if=lambda value: value is None)] = None
     recheck_verified: Annotated[bool | None, Field(exclude_if=lambda value: value is None)] = None
+    account: Annotated[ForgetAccountV1 | None, Field(
+        exclude_if=lambda value: value is None)] = None
+    record: Annotated[ContentBindingDigest | None, OpaqueIdSpec("digest"), Field(
+        exclude_if=lambda value: value is None)] = None
+    """The record of the confirmed list. The kept plan that names it ends with the receipt."""
 
 
 class PlanReceiptV1(StrictModel):
@@ -262,6 +269,8 @@ class ForgetTurnCoordinate(StrictModel):
     binding: ContentDigest
     context: ContentDigest
     sentence_start: NonNegativeInt
+    target: Annotated[NonNegativeInt | None, Field(exclude_if=lambda value: value is None)] = None
+    """`TurnRequestV1.target`."""
 
 
 class ForgetRequestPlanV1(StrictModel):
@@ -336,10 +345,19 @@ class TurnRequestV1(StrictModel):
     """One request's key, its position in the original message and how it was read."""
 
     sentence_start: NonNegativeInt
+    target: Annotated[NonNegativeInt | None, Field(exclude_if=lambda value: value is None)] = None
+    """The first byte of what a later request of its sentence asks for; None for the first."""
     request_key: ContentDigest
+    repeats: Annotated[ContentDigest | None, Field(exclude_if=lambda value: value is None)] = None
+    """The key of the request of its message that already asks for the same: it is that
+    request's, and only its words are its own."""
     reading: Annotated[RequestReadingV1 | None,
                        Field(exclude_if=lambda value: value is None)] = None
 
+    @property
+    def place(self) -> tuple[int, int]:
+        """Its order in the message: by its sentence, then by what it asks for."""
+        return self.sentence_start, -1 if self.target is None else self.target
 
     @property
     def request_start(self) -> int:
@@ -376,9 +394,24 @@ class ForgetTurnRequestsV1(StrictModel):
     """An Add's separate settlement slot holds only its keyed context and how many
     of its own additions it took. No message length, ranges or reading time."""
 
+    def owned(self, key: str) -> list[tuple[int, int]]:
+        """The bytes with which the message makes one request, and asks for the same again: the
+        command, or the words that name its thing in a sentence with several requests."""
+        beside = Counter(entry.sentence_start for entry in self.requests)
+        return [place for entry in self.requests if key in (entry.request_key, entry.repeats)
+                and (reading := entry.reading) is not None
+                for place in ([(entry.request_start, reading.end)] if beside[
+                    entry.sentence_start] == 1 else [(quote.byte_start, quote.byte_end)
+                                                     for quote in reading.asked
+                                                     if not quote.previous])]
+
     @model_validator(mode="after")
     def validate_requests(self) -> Self:
-        """Require distinct request keys and strictly increasing sentence starts."""
+        """Require distinct request keys and strictly increasing places, and that a repeated
+        request names one that stands."""
+        first = {row.request_key for row in self.requests if row.repeats is None}
+        if any(row.repeats is not None and row.repeats not in first for row in self.requests):
+            raise ValueError("A repeated request names the request it repeats")
         for row in self.requests:
             reading = row.reading
             if reading is not None and any(
@@ -404,11 +437,11 @@ class ForgetTurnRequestsV1(StrictModel):
                         or any(q.previous or not row.sentence_start <= q.byte_start
                                < q.byte_end <= reading.stop for q in reading.asked)):
                     raise ValueError("An earlier correction must precede a local value request")
-        starts = [row.sentence_start for row in self.requests]
-        if starts != sorted(set(starts)) or len({row.request_key for row in self.requests}) != len(
+        places = [row.place for row in self.requests]
+        if places != sorted(set(places)) or len({row.request_key for row in self.requests}) != len(
             self.requests
         ):
-            raise ValueError("A turn indexes each sentence and request key once, in order")
+            raise ValueError("A turn indexes each request and request key once, in order")
         return self
 
 
@@ -627,8 +660,10 @@ class ControlStore(Protocol):
         """The stored version and raw value of ``key``, or None."""
         ...
 
-    def write(self, rows: Sequence[tuple[str, StrictModel, int]]) -> None:
-        """Store ``(key, value, version)`` rows in one transaction."""
+    def write(self, rows: Sequence[tuple[str, StrictModel, int]],
+              gone: Sequence[str] = ()) -> None:
+        """Store ``(key, value, version)`` rows, and remove the rows of ``gone``, in one
+        transaction."""
         ...
 
     def delete(self, keys: Sequence[str]) -> None:
@@ -746,9 +781,11 @@ class ForgetLedger:
 
     def keep_turn(
         self, scope_id: str, binding: ContentBindingDigest, reading: ForgetTurnRequestsV1,
+        *, gone: Sequence[str] = (),
     ) -> ForgetTurnRequestsV1:
         """Keep how a message was read before anything acts on it, and return the reading in
-        force: the first one, once a plan was reserved for any of its requests.
+        force: the first one, once a plan was reserved for any of its requests. The write
+        that keeps it also removes the rows of ``gone``, which end with it.
 
         Raises:
             LedgerError: The turn index row cannot be read.
@@ -761,7 +798,7 @@ class ForgetLedger:
                 return stored[0]
             if stored is not None and reading.unanswered:
                 reading = reading.model_copy(update={"read_at": stored[0].read_at})
-            self._store.write([(key, reading, 0 if stored is None else stored[1] + 1)])
+            self._store.write([(key, reading, 0 if stored is None else stored[1] + 1)], gone)
         return reading
 
     def _reserved(self, scope_id: str, reading: ForgetTurnRequestsV1) -> bool:
@@ -893,21 +930,22 @@ class ForgetLedger:
         """The turn's row with this reservation; None when its reading already lists it."""
         key = turn_requests_key(scope_id, turn.binding)
         stored = self._turn_requests(key)
-        entry = TurnRequestV1(sentence_start=turn.sentence_start, request_key=request_key)
+        entry = TurnRequestV1(sentence_start=turn.sentence_start, target=turn.target,
+                              request_key=request_key)
         if stored is None:
             return key, ForgetTurnRequestsV1(context=turn.context, requests=[entry]), 0
         index, version = stored
         if index.context != turn.context:
             raise LedgerError("The reserved turn context does not match")
-        if any((saved.sentence_start, saved.request_key) == (turn.sentence_start, request_key)
+        if any((saved.place, saved.request_key) == (entry.place, request_key)
                for saved in index.requests):
             return None
-        if any(saved.sentence_start == turn.sentence_start or saved.request_key == request_key
+        if any(saved.place == entry.place or saved.request_key == request_key
                for saved in index.requests):
-            raise LedgerError("The turn sentence already has a reservation")
+            raise LedgerError("The request of the turn already has a reservation")
         if len(index.requests) >= MAX_READ_REQUESTS:
             raise LedgerError("The turn request index is full")
-        requests = sorted([*index.requests, entry], key=lambda row: row.sentence_start)
+        requests = sorted([*index.requests, entry], key=lambda row: row.place)
         return key, index.model_copy(update={"requests": requests}), version + 1
 
     @staticmethod
@@ -1000,14 +1038,17 @@ class ForgetLedger:
                     "receipt": receipt.model_copy(update={"statement": updated})}))
             return True
 
-    def record_statement_recheck(self, scope_id: str, plan_id: str, *, verified: bool) -> None:
-        """Keep the post-sweep verdict without extending the receipt window."""
+    def record_statement_recheck(self, scope_id: str, plan_id: str, *, verified: bool,
+                                 account: ForgetAccountV1 | None = None) -> None:
+        """Keep the post-sweep verdict, and the ``account`` it was read from, without extending
+        the receipt window."""
         plan = self._statement_receipted_plan(scope_id, plan_id)
         if (plan is None or (receipt := plan.receipt) is None
                 or (statement := receipt.statement) is None
                 or statement.recheck_verified is not None):
             return
-        checked = statement.model_copy(update={"recheck_verified": verified})
+        checked = statement.model_copy(update={
+            "recheck_verified": verified, "account": account or statement.account})
         self._put(scope_id, plan.model_copy(update={
             "receipt": receipt.model_copy(update={"statement": checked}),
         }))
@@ -1349,8 +1390,10 @@ class WriterControls:
             stored = self._writer.get_control(key)
         return None if stored is None else (int(stored["version"]), stored["value"])
 
-    def write(self, rows: Sequence[tuple[str, StrictModel, int]]) -> None:
-        """Store the rows in one write, or none when a stored version moved."""
+    def write(self, rows: Sequence[tuple[str, StrictModel, int]],
+              gone: Sequence[str] = ()) -> None:
+        """Store the rows and remove those of ``gone`` in one write, or do nothing when a
+        stored version moved."""
         from quotemem.store.writer import RowWrite
 
         writer = self._writer
@@ -1364,6 +1407,7 @@ class WriterControls:
                 key, value.model_dump(mode="json"), version, now))
                 for key, value, version in rows]
             _, plan = writer.plan_rows(controls, None)
+            writer.plan_control_deletes(plan, gone)
             writer.write_plan(plan)
 
     def delete(self, keys: Sequence[str]) -> None:
@@ -1482,10 +1526,6 @@ def open_statement_plan(writer: Writer, scope_id: str, plan_id: str, read_seq: i
         request_key=request_key,
         read_epoch=epoch, read_tombstone_seq=stones, state="prepared", created_at=now,
         expires_at=now + PLAN_TTL_MS))
-
-
-def _now() -> int:
-    return int(time.time() * 1000)
 
 
 def ledger_behind(store: object) -> ForgetLedger | None:

@@ -102,7 +102,7 @@ NAME_CHECK_VOTES: Final = 2
 """Votes one check takes: its call's request sent this many times, as separate calls with the
 same prompt and message, without reasoning (`combine`)."""
 MAX_CALL_CHECKS: Final = 24
-"""Checks one call carries; a unit with more sends more calls, in item order."""
+"""Checks one call carries; a unit with more sends more calls at the same time."""
 MAX_UNIT_CHECKS: Final = 64
 """Checks one unit asks in all (three calls); later ones are ``unavailable`` by rule."""
 MAX_UNIT_CALLS: Final = NAME_CHECK_VOTES * -(-MAX_UNIT_CHECKS // MAX_CALL_CHECKS)

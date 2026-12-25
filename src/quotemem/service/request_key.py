@@ -6,10 +6,6 @@ the text the service received, keyed under the workspace's key (`mint`). Every r
 same request uses that key: the Add that carries the request returns it, and the plugin's
 forget by statement sends it back, so the plugin never computes a byte range itself. A
 request that comes without a key (an API call with no turn) gets one minted from what it sent.
-
-A forget answer may carry, beside its own fields (`ForgetAnswerExtrasV1`): the request key,
-what remains (surface, row, kind and count; never text) and the local state a
-``local_state`` hook gives.
 """
 
 from __future__ import annotations
@@ -24,9 +20,8 @@ from typing import TYPE_CHECKING, Annotated, Final, Literal, Self
 from pydantic import ConfigDict, Field, model_validator
 
 from quotemem.core.forget import MAX_REMAINS as MAX_REMAINS
-from quotemem.core.forget import ForgetReceiptV3
+from quotemem.core.forget import ForgetAccountV1, ForgetReceiptV3
 from quotemem.core.forget import ForgetRemainV1 as ForgetRemainV1
-from quotemem.core.forget import RemainKind as RemainKind
 from quotemem.core.identity import ULID, ArtifactId, ContentBindingDigest, IntegrityDigest
 from quotemem.core.technical_types import ContentDigest
 from quotemem.store.metadata import StrictModel
@@ -37,14 +32,16 @@ if TYPE_CHECKING:
 REQUEST_KEY_PURPOSE: Final = "forget-request-key"
 """The keyed-digest purpose of a request key."""
 RequestKey = ContentDigest
-LocalState = Literal["checked", "unchecked", "hits"]
+type RequestSpan = tuple[int, int] | tuple[int, int, int]
+"""A request's sentence as a UTF-8 byte range. A later request of the same sentence adds the
+first byte of what it asks for."""
 
 
 def mint(bind: Callable[[str, object], ContentBindingDigest], *, session_id: str,
-         received_text: str, span: tuple[int, int], turn_key: str | None = None,
+         received_text: str, span: RequestSpan, turn_key: str | None = None,
          request_id: str | None = None, scope_id: str = "", previous: str = "",
          ) -> ContentBindingDigest:
-    """Bind one request to the scope, its source messages and its sentence byte range.
+    """Bind one request to the scope, its source messages and its place in them.
 
     The client session and either its turn key or its direct operation id identify this input.
     The source digests cover the full message and the previous message offered to the read.
@@ -56,7 +53,7 @@ def mint(bind: Callable[[str, object], ContentBindingDigest], *, session_id: str
     if (turn_key is None) == (request_id is None):
         raise ValueError("A request key names a turn or a request id, not both")
     data = received_text.encode("utf-8")
-    start, end = span
+    start, end = span[0], span[1]
     if not 0 <= start < end <= len(data):
         raise ValueError("A request key's span lies inside the received text")
     try:
@@ -68,7 +65,7 @@ def mint(bind: Callable[[str, object], ContentBindingDigest], *, session_id: str
         "scope": scope_id,
         "session": session_id,
         **({"turn": turn_key} if turn_key is not None else {"request": request_id}),
-        "span": [start, end],
+        "span": list(span),
         "message": hashlib.sha256(data).hexdigest(),
         "previous": hashlib.sha256(previous.encode("utf-8")).hexdigest(),
     })
@@ -145,16 +142,6 @@ class EarlyReads:
             return self._reads.pop(key)
 
 
-class ForgetAnswerExtrasV1(StrictModel):
-    """Optional fields a forget by statement's or an in-chat forget's answer carries."""
-
-    model_config = ConfigDict(frozen=True)
-    request_key: Annotated[RequestKey | None, Field(exclude_if=lambda value: value is None)] = None
-    remains: Annotated[list[ForgetRemainV1], Field(max_length=MAX_REMAINS,
-                                                   exclude_if=lambda value: not value)] = []
-    local: Annotated[LocalState | None, Field(exclude_if=lambda value: value is None)] = None
-
-
 class MemoryForgetResponseV3(StrictModel):
     """A forget by memory id's answer: ``verified``, or ``incomplete`` with what remains."""
 
@@ -171,7 +158,7 @@ class MemoryForgetResponseV3(StrictModel):
     request_key: Annotated[RequestKey | None, Field(exclude_if=lambda value: value is None)] = None
     remains: Annotated[list[ForgetRemainV1], Field(max_length=MAX_REMAINS,
                                                    exclude_if=lambda value: not value)] = []
-    local: Annotated[LocalState | None, Field(exclude_if=lambda value: value is None)] = None
+    account: Annotated[ForgetAccountV1 | None, Field(exclude_if=lambda value: value is None)] = None
 
     @model_validator(mode="after")
     def validate_status(self) -> Self:
@@ -183,8 +170,3 @@ class MemoryForgetResponseV3(StrictModel):
                 self.status == "verified" or any(value is not None for value in receipted)):
             raise ValueError("A verified answer carries its receipt; a refused one none of it")
         return self
-
-
-def install(hooks: object) -> None:
-    """Register the request key's hooks; registers nothing until its wiring."""
-    del hooks

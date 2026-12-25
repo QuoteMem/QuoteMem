@@ -17,7 +17,10 @@ import path from 'node:path';
 import { after, test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-import { HIT, IN_TURN_FORGET, TOKEN, WINDOWS_ENV, plan, sleep, stubServer, tempDir, waitFor } from '../../core/test/helpers.mjs';
+import {
+  DOWN_URL, HIT, IN_TURN_FORGET, TOKEN, WINDOWS_ENV, logText, plan, sleep, stubServer,
+  tempDir, waitFor,
+} from '../../core/test/helpers.mjs';
 
 const HERE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const adapter = await import(pathToFileURL(path.join(HERE, 'adapter.js')).href);
@@ -76,13 +79,7 @@ for (const stream of [process.stdout, process.stderr]) {
   };
 }
 
-function logOf(e) {
-  try {
-    return fs.readFileSync(path.join(e.QUOTEMEM_STATE_DIR, 'quotemem.log'), 'utf8');
-  } catch {
-    return '';
-  }
-}
+const logOf = (e) => logText(e.QUOTEMEM_STATE_DIR);
 
 // ------------------------------------------------------------- 1.x driver
 
@@ -97,9 +94,8 @@ function fakeProcess() {
 let seq = 0;
 
 /** A 1.x host: the hooks object and helpers that send what OpenCode sends. */
-async function v1(e, { client, runtime = process.execPath, options = {}, drop = [], process: proc = fakeProcess(), overrides = {} } = {}) {
+async function v1(e, { client, runtime = process.execPath, options = {}, process: proc = fakeProcess(), overrides = {} } = {}) {
   const hooks = await serverWith({ client, project: { id: 'prj' }, directory: root, worktree: root, serverUrl: new URL('http://127.0.0.1:4096') }, options, { env: e, runtime, process: proc, ...overrides });
-  for (const name of drop) delete hooks[name];
   cleanups.push(async () => hooks.dispose?.());
   const model = { providerID: 'stub', modelID: 'stub-model' };
 
@@ -226,17 +222,22 @@ test('1.x: capture every 3 turns, gated recall injected into the request only, n
   assert.deepEqual(written, [], 'nothing written to stdout or stderr');
 });
 
-test('1.x: system prompt fallback when the messages hook is missing', async () => {
+test('1.x: a memory stands in the turn\'s own request, not in the title\'s, and again after a compaction', async () => {
   const server = await serve({ '/memory/add': ok, '/memory/search': () => ({ body: { data: [HIT('01JX0000000000000000000002', 'User drinks green tea', { score: 0.8 })] } }) });
-  const host = await v1(env(server.url), { drop: ['experimental.chat.messages.transform'] });
+  const host = await v1(env(server.url));
   const u = await host.user('ses_S', 'What do I usually drink?');
-  const { system } = await host.step('ses_S', u);
-  assert.equal(system.length, 2);
-  assert.ok(system[1].startsWith(RECALL_HEADER));
-  assert.match(system[1], /green tea/);
+  const system = ['You are a title generator.'];
+  await host.hooks['experimental.chat.system.transform']?.({ sessionID: 'ses_S' }, { system });
+  assert.deepEqual(system, ['You are a title generator.']);
+  assert.match(injected((await host.step('ses_S', u)).messages)[0].text, /green tea/);
   await host.assistant('ses_S', u, 'Green tea.');
-  const next = await host.step('ses_S', await host.user('ses_S', 'ok'));
-  assert.deepEqual(next.system, ['You are OpenCode.'], 'cleared once the turn ends');
+  // A compacted chat no longer holds the memory it was shown.
+  const later = await host.user('ses_S', 'What do I usually drink?');
+  assert.equal(injected((await host.step('ses_S', later)).messages).length, 0);
+  await host.assistant('ses_S', later, 'Green tea.');
+  await host.hooks.event({ event: { type: 'session.compacted', properties: { sessionID: 'ses_S' } } });
+  const compacted = await host.user('ses_S', 'What do I usually drink?');
+  assert.match(injected((await host.step('ses_S', compacted)).messages)[0].text, /green tea/);
 });
 
 test('1.x: slash commands, subagents and aborted turns', async () => {
@@ -473,7 +474,7 @@ test('1.x: without node or bun the batches are sent from inside OpenCode', async
   await other.hooks.dispose();
   await sleep(300);
   assert.equal(server.of('/memory/add').length, 1, 'unloaded without a sender: the batch waits on disk');
-  assert.match(logOf(e), /stay queued until OpenCode starts again/);
+  assert.match(logOf(e), /left-queued/);
   await v1(e, { runtime: null });
   await waitFor(() => server.of('/memory/add').length === 2, WAIT_MS, 'the dispose batch, sent at the next start');
   assert.deepEqual(server.of('/memory/add')[1].body.messages.map((m) => m.content), ['I collect stamps.', 'Read back.']);
@@ -678,8 +679,8 @@ test('2.x: subagents skipped, final reply read back, missing APIs degrade', asyn
   await bare.cleanup();
   await waitFor(() => server.of('/memory/add').length === 2, WAIT_MS, 'the bare batch');
   assert.deepEqual(server.of('/memory/add')[1].body.messages.map((m) => m.content), ['I teach maths.', 'I live by the sea.']);
-  assert.match(logOf(e), /did not accept the "context" session hook/);
-  assert.match(logOf(e), /no event stream/);
+  assert.match(logOf(e), /register/);
+  assert.match(logOf(e), /no-events/);
 });
 
 test('helpers: runtime choice and reply extraction', () => {
@@ -798,7 +799,7 @@ test('2.x context leaves the source, the current user and disabled or unavailabl
   }) });
   const old = Object.freeze({ role: 'assistant', content: [{ type: 'text', text: 'Nimbus and pottery' }] });
   const current = { role: 'user', content: [{ text: 'Nimbus today' }] };
-  for (const url of [server.url, 'http://127.0.0.1:1', 'invalid']) {
+  for (const url of [server.url, DOWN_URL, 'invalid']) {
     const { hooks } = await v2(env(url));
     const event = { sessionID: 'ctx', messages: [old, current], system: [] };
     await hooks.get('context')?.(event);

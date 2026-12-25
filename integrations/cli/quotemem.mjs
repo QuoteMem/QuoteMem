@@ -14,7 +14,7 @@
 //   quotemem doctor --compact           rewrite the stopped store without its free pages
 //   quotemem --version | --help
 //
-//   quotemem serve | check | memories | import | export | rebuild | delete-user | repair | bench | cloud ...
+//   quotemem serve | check | report | memories | import | export | rebuild | delete-user | repair | bench | cloud ...
 //                                       the service's own commands: run as
 //                                       `uvx quotemem <command> <args>` (the
 //                                       Python package `quotemem`; the desktop
@@ -34,9 +34,13 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { BUNDLE_FILE, DEFAULT_PORT, bundledRuntime, recordedRuntime, resumeService } from '../core/autostart.mjs';
+import { nodePath } from '../codex/install.mjs';
 import { nativeMarkers } from '../core/native.mjs';
 import { homeDir } from '../core/proc.mjs';
-import { CLI_CLIENT, cmdSetup, cmdStatus, cmdStop, doctorLines, runServiceCommand, setupInGitBash } from './service.mjs';
+import {
+  CLI_CLIENT, cmdSetup, cmdStatus, cmdStop, doctorLines, runServiceCommand, setupInGitBash, startLines, usedLines,
+  waitingLines, waitReason,
+} from './service.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const PACKAGE_DIR = path.resolve(here, '..', '..');
@@ -56,7 +60,7 @@ const HOOKS = {
 const HOOK_ALIASES = { claude: 'claude-code', 'gemini-cli': 'gemini', windsurf: 'devin' };
 
 /** Commands of the Python service, handed to `uvx quotemem` unchanged. */
-const SERVICE_COMMANDS = ['serve', 'check', 'memories', 'import', 'export', 'rebuild', 'delete-user', 'repair', 'bench', 'cloud', 'forget', 'compact', 'phone', 'place'];
+const SERVICE_COMMANDS = ['serve', 'check', 'report', 'memories', 'import', 'export', 'rebuild', 'delete-user', 'repair', 'bench', 'cloud', 'forget', 'compact', 'phone', 'place', 'settings', 'remove-kept'];
 /** Where `quotemem serve` listens unless told otherwise (the service's DEFAULT_PORT). */
 const SERVICE_PORT = String(DEFAULT_PORT);
 /** How long a SIGINT may take to reach the service on its own before it is passed on. */
@@ -86,9 +90,11 @@ starts by itself whenever an agent needs it, and keeps running for all of them.
                                       (use quotemem start to resume)
   quotemem autostart on|off|status    start the desktop app when you sign in
   quotemem uninstall                  remove the desktop app and stop its background programs
+                                      (with the npm package: says how to remove that)
 
 plugin commands:
   quotemem install <tool> [--write]   set up one agent; a dry run unless --write
+  quotemem install <tool> --remove [--write]   take QuoteMem out of it again
   quotemem mcp                        run the QuoteMem MCP server (stdio)
   quotemem hook <agent> <event>       run the hook program (agents: ${Object.keys(HOOKS).join(', ')})
   quotemem doctor                     check the settings, the token, uvx and the service
@@ -102,23 +108,29 @@ service commands (run as \`uvx quotemem <command> ...\` with the settings of
   quotemem serve [options]            run the memory service on 127.0.0.1:${SERVICE_PORT} by hand
                                       (data: ~/.local/share/quotemem)
   quotemem check                      check its configuration and probe the model providers
+  quotemem report [--out FILE]        write a file about what the service did and what
+                                      failed, to attach to a GitHub issue yourself: no
+                                      memories, names, keys or paths. An issue is public
   quotemem memories [--user U] [--status S] [--json | --html FILE]
                                       list what is remembered (read-only): status,
                                       statement, dates and quotes; --html FILE
                                       writes a local read-only page. The user is
-                                      the plugins' (QUOTEMEM_USER_ID, else your OS
-                                      user name) unless --user is given
+                                      the agents' (QUOTEMEM_USER_ID below)
+                                      unless --user is given
   quotemem import <tool> [--range 30d|90d|all|new] [--since DAY] [--until DAY]
                                       bring a tool's past conversations into memory
                                       (claude-code, codex, cursor): a preview of the
                                       last 30 days first; nothing is sent until you
                                       confirm. \`quotemem import status\` shows imports
+  quotemem import FILE                bring in a chat file (JSON, JSON Lines, CSV or ZIP)
   quotemem forget ...                 forget selected memories or a conversation
   quotemem place list | build | install | remove
                                       Parallel City places (\`quotemem place --help\`)
   quotemem place model status | build | list | ...
                                       3D models of places from your own photos
   quotemem phone on | off | status    connect a phone on a private network
+  quotemem settings [set | clear]     show or change the settings, also while the service runs
+  quotemem remove-kept                show the hidden privacy data, or remove it for good
   quotemem export | rebuild | delete-user | repair | compact
                                       store maintenance; \`quotemem <command> --help\`
   quotemem bench ...                  the benchmark tools
@@ -128,60 +140,117 @@ The plugins use the service on this computer, http://127.0.0.1:${SERVICE_PORT}, 
 QUOTEMEM_URL says otherwise.
 The token is read from a file, never needed in the environment: a service on
 this computer is reached with its own token, another one with the file
-QUOTEMEM_TOKEN_FILE names. QUOTEMEM_USER_ID defaults to your OS user name
-everywhere, so every agent shares one memory. memories, import, delete-user, repair and
-cloud reach the service the same way, also with the settings of ~/.quotemem/env.
+QUOTEMEM_TOKEN_FILE names. QUOTEMEM_USER_ID defaults to the name \`quotemem setup\`
+saved, else your OS user name, so every agent shares one memory. The commands that ask
+the service (memories, import, forget, phone, place, settings, remove-kept, cloud,
+repair, delete-user) reach it the same way, also with the settings of
+~/.quotemem/env.
 Run \`quotemem install --help\` for the tools.
 `;
 
-/** `quotemem setup` options that take a value (never a key). */
-const SETUP_OPTIONS = ['--preset', '--chat-url', '--chat-model', '--chat-structured-output', '--chat-reasoning', '--chat-model-pattern', '--embed-url', '--embed-model', '--review', '--user'];
+/** The options of a command: `flags` stand alone, `values` take one (never a key), `either` may. */
+const INSTALL_OPTIONS = { flags: ['write', 'remove', 'all', 'detect', 'json', 'yes'], values: ['codex-home', 'dir', 'project', 'node'], either: ['import-history'] };
+const SETUP_OPTIONS = {
+  flags: ['yes', 'local-embeddings', 'no-check'],
+  values: ['preset', 'chat-url', 'chat-model', 'chat-structured-output', 'chat-reasoning', 'chat-model-pattern', 'embed-url', 'embed-model', 'review', 'user'],
+  either: [],
+};
 
-function parseArgs(argv) {
+/** The options and the other words of `argv`; `problem`: the first word the command does not know. */
+function parseArgs(argv, { flags: alone, values, either }) {
   const flags = {};
   const rest = [];
+  let problem = null;
   for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i];
-    if (['--write', '--help', '-h', '--yes', '--local-embeddings', '--no-check', '--remove', '--detect', '--json', '--all', '--import-history'].includes(arg)) flags[arg.replace(/^-+/, '')] = true;
-    else if (arg.startsWith('--') && arg.includes('=')) flags[arg.slice(2, arg.indexOf('='))] = arg.slice(arg.indexOf('=') + 1);
-    else if (['--codex-home', '--dir', '--project', '--node', ...SETUP_OPTIONS].includes(arg) && i + 1 < argv.length) flags[arg.slice(2)] = argv[++i];
-    else rest.push(arg);
+    const [, name, value] = /^--([^=]+)(?:=([\s\S]*))?$/.exec(argv[i]) ?? [];
+    if (argv[i] === '-h' || (name === 'help' && value === undefined)) flags.help = true;
+    else if (name === undefined && !argv[i].startsWith('-')) rest.push(argv[i]);
+    else if (value === undefined && [...alone, ...either].includes(name)) flags[name] = true;
+    else if (value !== undefined && [...values, ...either].includes(name)) flags[name] = value;
+    else if (values.includes(name) && i + 1 < argv.length && !argv[i + 1].startsWith('--')) flags[name] = argv[++i];
+    // A value may be a key, which is never shown.
+    else problem ??= values.includes(name) ? `--${name} needs a value` : `unknown option ${name === undefined ? argv[i] : `--${name}`}`;
   }
-  return { flags, rest };
+  return { flags, rest, problem };
+}
+
+/** Say why `command` did nothing, and where its options are; its exit code. */
+function misused(command, problem) {
+  process.stderr.write(`quotemem ${command}: ${problem} (nothing was done). \`quotemem ${command} --help\` shows how it is used.\n`);
+  return 2;
+}
+
+const STATUS_USAGE = `usage: quotemem status
+
+Says whether the memory service runs, its address, process and log, and the
+settings it uses. Exit code: 0 while it serves, 1 otherwise.
+`;
+const STOP_USAGE = `usage: quotemem stop
+
+Stops the plugins' background programs and the memory service. No agent starts
+it again until \`quotemem start\`.
+`;
+const DOCTOR_USAGE = `usage: quotemem doctor
+       quotemem doctor --compact
+       quotemem doctor --delete-album NAME --yes
+
+Checks the settings, the token, uvx and the service; no key or token is shown.
+Exit code: 0 when nothing failed, 1 otherwise.
+  --compact       rewrite the stopped store without the free pages that may keep
+                  deleted words
+  --delete-album  delete one set-aside album that doctor lists
+`;
+
+/** The exit code after `--help` (0) or a word the command does not know (2); null: run it. */
+function usageOnly(command, argv, usage, known = () => false) {
+  if (argv.includes('--help') || argv.includes('-h')) {
+    process.stdout.write(usage);
+    return 0;
+  }
+  const word = argv.find((arg) => !known(arg));
+  return word === undefined ? null : misused(command, `unknown option ${word}`);
 }
 
 async function cmdInstall(argv) {
-  const { flags, rest } = parseArgs(argv);
+  const { flags, rest, problem } = parseArgs(argv, INSTALL_OPTIONS);
   const { install, toolList, toolOf, detectApps, removeConnected } = await import('./install.mjs');
-  const node = flags.node ?? process.execPath;
-  if (flags.detect && !flags.help && !flags.h) {
+  if (!flags.help) {
+    if (problem) return misused('install', problem);
+    if (rest.length > 1) return misused('install', `it sets up one tool at a time, not ${rest.join(' and ')}`);
+    if (rest.length > 0 && flags.all) return misused('install', '--all is for every tool; leave it out to name one');
+  }
+  const node = flags.node ?? nodePath();
+  if (flags.detect && !flags.help) {
     const found = detectApps({ node });
     if (flags.json) process.stdout.write(`${JSON.stringify(found, null, 2)}\n`);
     else if (found.apps.length === 0) process.stdout.write('No desktop app with MCP settings was found (WorkBuddy, Claude Desktop, Cherry Studio, Cursor).\n');
     else process.stdout.write(`${found.apps.map((a) => `${a.name.padEnd(15)} ${a.file ?? a.dir}${a.connected ? ' (connected)' : ''}${a.problem ? ` (${a.problem})` : ''}`).join('\n')}\n`);
     return 0;
   }
-  if (flags.remove && flags.all && !flags.help && !flags.h) {
-    const result = removeConnected({ write: Boolean(flags.write), node });
+  if (flags.remove && flags.all && !flags.help) {
+    const result = removeConnected({ write: Boolean(flags.write) });
     (result.ok ? process.stdout : process.stderr).write(`${result.lines.join('\n')}\n`);
     return result.ok ? 0 : 1;
   }
-  if (flags.help || flags.h || rest.length === 0) {
+  if (flags.help || rest.length === 0) {
     process.stdout.write([
       'usage: quotemem install <tool> [--write] [--remove]',
       '       quotemem install --detect [--json]      the desktop apps found, with the entry each would get',
-      '       quotemem install --remove --all [--write]   take out every app entry this QuoteMem wrote',
+      '       quotemem install --remove --all [--write]   take out every entry this QuoteMem wrote',
       '',
       'Prints what it would do; --write writes the files. The token is never written.',
-      '--remove takes out the entry this QuoteMem wrote (workbuddy, claude-desktop, cursor), if unchanged.',
+      '--remove takes out what this QuoteMem wrote for the tool and nothing else. For a tool',
+      'that installs the plugin itself, it says how to remove it there.',
       'Options: --project DIR (Devin, Continue; default .), --codex-home DIR (Codex),',
-      '         --dir DIR (Cline hooks folder), --node PATH (default: this node)',
+      '         --dir DIR (Cline hooks folder), --node PATH (default: this node),',
+      '         --import-history[=1m|3m|all|FROM..TO] (Claude Code, Codex, Cursor: also import',
+      '         that much of its past conversations; without it a terminal is asked)',
       '',
       'tools:',
       ...toolList(),
       '',
     ].join('\n'));
-    return rest.length === 0 && !(flags.help || flags.h) ? 2 : 0;
+    return rest.length === 0 && !flags.help ? 2 : 0;
   }
   if (!toolOf(rest[0])) {
     process.stderr.write(`quotemem: unknown tool ${JSON.stringify(rest[0])}\ntools:\n${toolList().join('\n')}\n`);
@@ -195,7 +264,7 @@ async function cmdInstall(argv) {
   });
   (result.ok ? process.stdout : process.stderr).write(`${result.lines.join('\n')}\n`);
   if (!result.ok) return 1;
-  if (flags.write) {
+  if (flags.write && !flags.remove) {
     if (result.installed && !resumeService(process.env, bundledRuntime())) {
       process.stderr.write('QuoteMem is being stopped or this desktop copy was removed. Run the install again from a working copy.\n');
       return 1;
@@ -228,25 +297,10 @@ async function askLine(question) {
 }
 
 async function cmdMcp(argv) {
-  // Complete the environment from ~/.quotemem/env, as the agents' launchers do.
-  const { hostEnv } = await import(pathToFileURL(integration('hooks', 'env.mjs')).href);
-  const { env, notes } = hostEnv(process.env);
-  for (const [name, value] of Object.entries(env)) {
-    if (name.startsWith('QUOTEMEM_') && (process.env[name] === undefined || process.env[name] === '')) process.env[name] = value;
-  }
-  for (const note of notes) process.stderr.write(`[quotemem-mcp] ${note}\n`);
   process.argv = [process.argv[0], integration('dsh', 'server.mjs'), ...argv];
   await import(pathToFileURL(integration('dsh', 'server.mjs')).href);
 }
 
-// The doctor's line about the service's privacy-data setting (QUOTEMEM_PRIVACY_DATA).
-function secretsLine(controls) {
-  if (!controls || typeof controls.privacy_data !== 'string') return null;
-  const pinned = controls.privacy_data_pinned ? ' (set by the environment)' : '';
-  if (controls.privacy_data === 'keep') return `privacy data: kept and searchable (QUOTEMEM_PRIVACY_DATA=keep)${pinned}; the plugins follow it from their next search or save`;
-  if (controls.privacy_data_hidden) return `privacy data: redacted; what was kept earlier is hidden${pinned}`;
-  return `privacy data: redacted${pinned}`;
-}
 
 async function cmdHook(argv) {
   const name = String(argv[0] ?? '').toLowerCase();
@@ -289,11 +343,13 @@ function uvxPath(env = process.env) {
  * The user the plugins store under (QUOTEMEM_USER_ID, also from
  * ~/.quotemem/env, else the OS user name), so `quotemem memories` lists the
  * memories the agents saved; the service's default user is the same one.
+ * `problem` says why that user is not known.
  */
 async function pluginUser() {
-  const { hostEnv } = await import(pathToFileURL(integration('hooks', 'env.mjs')).href);
-  const { resolveSettings } = await import(pathToFileURL(integration('core', 'config.mjs')).href);
-  return resolveSettings({}, hostEnv(process.env).env, {}).userId;
+  const config = pathToFileURL(integration('core', 'config.mjs'));
+  const { hostEnv, resolveUser } = await import(config.href);
+  const { env, problem } = hostEnv(process.env);
+  return { userId: resolveUser(env).userId, problem };
 }
 
 async function cmdService(command, argv) {
@@ -302,9 +358,21 @@ async function cmdService(command, argv) {
   // are added to the environment, and a command that calls the service gets
   // the plugins' URL and token (clientEnvironment in service.mjs).
   // A preview of `quotemem import <tool>` reads for the plugins' user too.
+  const { serviceEnvProblem } = await import(pathToFileURL(integration('core', 'autostart.mjs')).href);
+  // A report must come out whatever is wrong here.
+  const unread = command === 'report' ? null : serviceEnvProblem(process.env);
+  if (unread) {
+    process.stderr.write(`quotemem ${command}: ${unread}\n`);
+    return 1;
+  }
   const imports = command === 'import' && ['claude-code', 'codex', 'cursor'].includes(argv[0]);
   if ((command === 'memories' || imports) && !argv.some((arg) => arg === '--user' || arg.startsWith('--user='))) {
-    argv = [...argv, '--user', await pluginUser()];
+    const { userId, problem } = await pluginUser();
+    if (problem) {
+      process.stderr.write(`quotemem ${command}: ${problem}\n`);
+      return 1;
+    }
+    argv = [...argv, '--user', userId];
   }
   const { child, launcher } = await runServiceCommand(command, argv, { release: VERSION });
   if (!child) {
@@ -355,9 +423,15 @@ function deleteAlbum(local, args) {
   const dir = path.join(local.dataDir, 'console');
   const saved = path.join(dir, name);
   const parts = new Set(['photos.sqlite3', 'photos.sqlite3-wal', 'photos.sqlite3-shm', 'photos.sqlite3-journal']);
-  if (!fs.lstatSync(dir).isDirectory() || !fs.lstatSync(saved).isDirectory()) throw new Error('Expected a local album directory.');
+  const kept = (why) => {
+    process.stderr.write(`quotemem: ${why} Nothing was deleted.\n`);
+    return 1;
+  };
+  const found = [dir, saved].map((at) => fs.lstatSync(at, { throwIfNoEntry: false }));
+  if (!found.every(Boolean)) return kept(`${dir} holds no set-aside album ${name}. \`quotemem doctor\` lists the ones it holds.`);
+  if (!found.every((entry) => entry.isDirectory())) return kept(`${saved} is not a folder of its own, or ${dir} is not.`);
   const files = fs.readdirSync(saved, { withFileTypes: true });
-  if (files.some((file) => !parts.has(file.name) || !file.isFile())) throw new Error('Unexpected file in the saved album. Inspect the folder first.');
+  if (files.some((file) => !parts.has(file.name) || !file.isFile())) return kept(`${saved} holds a file that is not of an album. Look into the folder first.`);
   for (const file of files) fs.unlinkSync(path.join(saved, file.name));
   fs.rmdirSync(saved);
   process.stdout.write(`Deleted the set-aside album ${saved}.\n`);
@@ -368,8 +442,8 @@ async function cmdDoctor(args) {
   const { envFilePath, hostEnv, parseEnvFile } = await import(pathToFileURL(integration('hooks', 'env.mjs')).href);
   const { resolveSettings } = await import(pathToFileURL(integration('core', 'config.mjs')).href);
   const { serviceTokenFile } = await import(pathToFileURL(integration('core', 'token.mjs')).href);
-  const { readServiceEnv } = await import(pathToFileURL(integration('core', 'autostart.mjs')).href);
-  const { env, notes } = hostEnv(process.env);
+  const { readServiceEnv, servicePaths } = await import(pathToFileURL(integration('core', 'autostart.mjs')).href);
+  const { env, problem: fileProblem } = hostEnv(process.env);
   const settings = resolveSettings({}, env, { client: CLI_CLIENT, version: VERSION });
   if (args.includes('--delete-album')) return deleteAlbum(settings.localService, args);
   const lines = [];
@@ -384,7 +458,7 @@ async function cmdDoctor(args) {
   const versions = adapterVersions();
   const odd = versions.filter(([, v]) => v !== VERSION);
   line(odd.length === 0, odd.length === 0 ? `all ${versions.length} adapter manifests are ${VERSION}` : `adapter versions differ: ${odd.map(([n, v]) => `${n} ${v}`).join(', ')}`);
-  line(!settings.problem || !/URL/.test(settings.problem), `service URL ${settings.url ?? '(invalid)'}`);
+  line(!settings.problem || !/URL/.test(settings.problem), `service URL ${settings.url ?? `(invalid): ${settings.problem}`}`);
   const pending = !settings.token && settings.localService?.autostart;
   const fromServiceEnv = settings.localService?.configured && Boolean(readServiceEnv(env)?.QUOTEMEM_TOKEN || readServiceEnv(env)?.QUOTEMEM_HTTP_AUTH_SECRET);
   const tokenFrom = process.env.QUOTEMEM_TOKEN || process.env.QUOTEMEM_HTTP_AUTH_SECRET
@@ -393,7 +467,8 @@ async function cmdDoctor(args) {
       ? (fromServiceEnv ? `the service's settings (${settings.localService.envFile})` : `the service's own token file (${serviceTokenFile(env, settings.localService)})`)
     : settings.tokenSource === 'file' || process.env.QUOTEMEM_TOKEN_FILE ? 'the file QUOTEMEM_TOKEN_FILE names'
     : '~/.quotemem/env';
-  line(settings.token ? true : pending ? null : false, settings.token
+  if (!settings.url) line(null, 'the token is looked for once the service URL is valid');
+  else line(settings.token ? true : pending ? null : false, settings.token
     ? `token found in ${tokenFrom} (not shown)`
     : pending ? 'no token yet: the memory service creates it on its first start, and the plugins read it'
       : `no token: ${settings.problem && /TOKEN_FILE/.test(settings.problem) && !/another computer/.test(settings.problem) ? settings.problem
@@ -404,9 +479,10 @@ async function cmdDoctor(args) {
   }
   for (const [good, text] of await doctorLines(env, settings)) line(good, text);
   const ownerNote = { os: ' (the OS user name, the default in every agent; `npx quotemem setup` saves a name)', default: ' (no OS user name was found; `npx quotemem setup` saves a name)', setup: ' (saved by `npx quotemem setup`)' };
-  line(true, `memory owner (QUOTEMEM_USER_ID): ${settings.userId}${ownerNote[settings.userSource] ?? ''}`);
-  for (const note of notes) line(null, note);
+  line(!fileProblem, fileProblem ?? `memory owner (QUOTEMEM_USER_ID): ${settings.userId}${ownerNote[settings.userSource] ?? ''}`);
+  line(null, 'Claude Code plugin options override the URL, token and memory name when set.');
   for (const warning of settings.warnings) line(null, warning);
+  for (const text of (await import('./install.mjs')).deadEntries()) line(false, text);
   const app = appRuntimeLine(env);
   if (app) line(true, app);
   const uvx = uvxPath(env);
@@ -415,6 +491,9 @@ async function cmdDoctor(args) {
       ? `uvx at ${uvx} (runs \`quotemem serve\` and the other service commands${app ? ' the app does not' : ''})`
       : 'uvx not on PATH: `quotemem serve` and the other service commands need uv (https://docs.astral.sh/uv/); a service started another way is not affected');
   }
+  const folders = await import(pathToFileURL(integration('core', 'folders.mjs')).href);
+  let used = [];
+  let said = null;
   if (settings.url) {
     const http = await import(pathToFileURL(path.join(here, '..', 'core', 'http.mjs')).href);
     // A service on this computer is reached at one address (`localhost` is 127.0.0.1).
@@ -428,8 +507,11 @@ async function cmdDoctor(args) {
     // GET /agent/status needs the token and touches no memory; it goes on the
     // connection the check proved.
     const checked = health.status && settings.token ? await http.checkedGet(settings, '/agent/status') : null;
-    const listener = checked?.verdict ?? (health.status && http.onThisComputer(settings.url)
-      ? await http.checkListener(settings) : { ok: true, url: base });
+    // A program that takes the connection and says nothing holds the port too.
+    const heard = health.status || health.error !== 'ECONNREFUSED';
+    const verdict = checked?.verdict ?? (heard && http.onThisComputer(settings.url)
+      ? await http.checkListener(settings) : { ok: true });
+    const listener = verdict.refused ? { ok: true } : verdict;
     if (listener.ok) line(health.status >= 200 && health.status < 300 ? true : settings.localService?.autostart ? null : false, health.status ? `service answers /health with ${health.status}` : down);
     if (!listener.ok) {
       const { describeRefusal } = await import(pathToFileURL(path.join(here, '..', 'core', 'listener.mjs')).href);
@@ -440,21 +522,44 @@ async function cmdDoctor(args) {
         // Two people signed in at once share one port: the first one's service refuses the second one's token.
         const { portOwner, userPort } = await import(pathToFileURL(path.join(here, '..', 'core', 'proc.mjs')).href);
         const owner = portOwner(settings.localService.port);
-        line(false, `the service refused the token: it must equal the service's own (its <data-dir>/token), or the service at ${settings.url} is another user's QuoteMem on this computer${owner && !owner.mine ? ` (it runs as ${owner.owner})` : ''} (two people signed in at once). Then give this user a port of its own: QUOTEMEM_URL=http://127.0.0.1:${userPort(env)} in ~/.quotemem/env and in the environment Claude Code, Codex and DSH start in (its plugins then start its own service there)`);
+        line(false,
+          `the service refused the token: it must equal the service's `
+            + `own (its <data-dir>/token), or the service at ${settings.url} is `
+            + `another user's QuoteMem `
+            + `on this computer${owner && !owner.mine
+              ? ` (it runs as ${owner.owner})` : ''} `
+            + `(two people signed in at once). Then give this user a port `
+            + `of its own: QUOTEMEM_URL=http://127.0.0.1:${userPort(env)} `
+            + `in ~/.quotemem/env (its plugins then start its own service there)`);
       } else if (auth.status === 401) line(false, 'the service refused the token (it must equal the service\'s token: the QUOTEMEM_TOKEN it was started with, or its <data-dir>/token)');
       else if (auth.status >= 200 && auth.status < 300) {
         line(true, 'the service accepts the token');
-        const secrets = secretsLine(checked.data?.controls);
-        if (secrets) line(null, secrets);
+        const waits = waitReason(checked.data);
+        if (waits) line(false, `the service does not serve yet. ${waits}`);
+        if (checked.data?.multi_user === false
+            && folders.asksForMoreUsers(settings.stateDir, env, settings.url)) {
+          line(null, 'The service keeps one user, and OpenClaw asked it for one per sender '
+            + '(userScope sender), which it cannot save. Set QUOTEMEM_MULTI_USER=1 on the '
+            + 'service and restart it, or set userScope to owner in OpenClaw.');
+        }
+        said = checked.data;
+        used = usedLines(said);
+        for (const text of waitingLines(checked.data)) line(null, text);
         for (const [good, text] of scrubLines(checked.body)) line(good, text);
       }
       else line(null, `could not check the token (/agent/status answered ${auth.status || auth.error})`);
     }
   }
-  const folders = stateFolders(env, envFilePath, parseEnvFile);
-  for (const [good, text] of folders.lines) line(good, text);
+  const disk = folders.diskProblem(said, settings.stateDir, env);
+  if (disk) line(false, disk);
+  const queued = folders.queuedLine(settings.stateDir, env);
+  if (queued) line(null, queued);
+  const paths = servicePaths(env);
+  for (const text of used.length ? used : startLines(readServiceEnv(env), paths.envFile)) line(null, text);
+  const seen = stateFolders(env, envFilePath, parseEnvFile);
+  for (const [good, text] of seen.lines) line(good, text);
   // Markers in ~/.quotemem and in every state folder seen, whatever this shell sets.
-  const native = [...new Set(folders.dirs.flatMap((dir) => nativeMarkers({ ...env, QUOTEMEM_STATE_DIR: dir ?? '' })))].sort();
+  const native = [...new Set(seen.dirs.flatMap((dir) => nativeMarkers({ ...env, QUOTEMEM_STATE_DIR: dir ?? '' })))].sort();
   if (native.length > 0) line(true, `agents seen with their own adapter: ${native.join(', ')}`);
   process.stdout.write(`${lines.join('\n')}\n`);
   return ok ? 0 : 1;
@@ -607,35 +712,20 @@ async function main() {
     case 'doctor':
       // `uvx quotemem compact` rewrites the store; the service must be stopped.
       if (argv.includes('--compact')) return cmdService('compact', argv.filter((arg) => arg !== '--compact'));
-      return cmdDoctor(argv);
+      return usageOnly('doctor', argv, DOCTOR_USAGE, () => argv.includes('--delete-album')) ?? cmdDoctor(argv);
     case 'open': {
       const { OPEN_USAGE, cmdOpen } = await import('./open.mjs');
-      if (argv.includes('--help') || argv.includes('-h')) {
-        process.stdout.write(OPEN_USAGE);
-        return 0;
-      }
-      if (argv.length > 0) {
-        process.stderr.write(OPEN_USAGE);
-        return 2;
-      }
-      return cmdOpen(process.env, { release: VERSION });
+      return usageOnly('open', argv, OPEN_USAGE) ?? cmdOpen(process.env, { release: VERSION });
     }
     case 'start': {
       const { START_USAGE, cmdStart } = await import('./open.mjs');
-      if (argv.includes('--help') || argv.includes('-h')) {
-        process.stdout.write(START_USAGE);
-        return 0;
-      }
-      if (argv.length > 0) {
-        process.stderr.write(START_USAGE);
-        return 2;
-      }
-      return cmdStart(process.env, { release: VERSION });
+      return usageOnly('start', argv, START_USAGE) ?? cmdStart(process.env, { release: VERSION });
     }
     case 'setup': {
       if (argv.includes('--ui')) return (await import('./setup-ui.mjs')).cmdSetupUi(argv, { release: VERSION });
-      const { flags } = parseArgs(argv);
-      if (!flags.yes && !flags.help && !flags.h) {
+      const { flags, rest, problem } = parseArgs(argv, SETUP_OPTIONS);
+      if (!flags.help && (problem || rest.length > 0)) return misused('setup', problem ?? 'it takes options and no other words');
+      if (!flags.yes && !flags.help) {
         const bridged = setupInGitBash(argv);
         if (bridged !== null) return bridged;
       }
@@ -643,8 +733,8 @@ async function main() {
     }
     case 'autostart': return (await import('./desktop.mjs')).cmdAutostart(argv);
     case 'uninstall': return (await import('./desktop.mjs')).cmdUninstall(argv);
-    case 'status': return cmdStatus(process.env, { release: VERSION, probe });
-    case 'stop': return cmdStop(process.env, argv);
+    case 'status': return usageOnly('status', argv, STATUS_USAGE) ?? cmdStatus(process.env, { release: VERSION, probe });
+    case 'stop': return usageOnly('stop', argv, STOP_USAGE, (arg) => arg.startsWith('--runtime=')) ?? cmdStop(process.env, argv);
     case '--version': case '-v': case 'version':
       process.stdout.write(`${VERSION}\n`);
       return 0;
@@ -658,6 +748,25 @@ async function main() {
   }
 }
 
-const code = await main();
+/** Why a file or folder was refused, and what to do about it. */
+const FILE_PROBLEMS = {
+  EACCES: 'your user may not read or change it. Give your user the right to it and to its folder',
+  EROFS: 'it is on a read-only disk. Choose another place',
+  ENOSPC: 'the disk is full. Make room',
+  ENOTDIR: 'a part of its path is a file, not a folder. Move that file',
+  EISDIR: 'a folder is in its place. Move that folder',
+  EBUSY: 'another program has it open. Close that program',
+};
+FILE_PROBLEMS.EPERM = FILE_PROBLEMS.EACCES;
+
+/** A refused file ends a command with one sentence; any other error is a fault of QuoteMem's and keeps its trace. */
+function refusedFile(error) {
+  const problem = error?.path && Object.hasOwn(FILE_PROBLEMS, error.code ?? '') ? FILE_PROBLEMS[error.code] : null;
+  if (!problem || String(error.syscall).startsWith('spawn')) throw error;
+  process.stderr.write(`quotemem: ${error.path} (${error.code}): ${problem}, then run the command again.\n`);
+  return 1;
+}
+
+const code = await main().catch(refusedFile);
 // The MCP server and the hook programs keep running and exit on their own.
 if (code !== null) process.exitCode = code;

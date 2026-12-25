@@ -14,12 +14,12 @@ from pydantic import (
     model_validator,
 )
 
-from quotemem.core.add_outcome import CompletedAddOutcomeV1
+from quotemem.core.add_outcome import AddWaitingV1, CompletedAddOutcomeV1
 from quotemem.core.entities import MAX_SEALED_STATEMENT_CHARS, QuoteSpanV1
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.extraction_bounds import ExtractionRefusalDetailV1
 from quotemem.core.extraction_records import ErasedProposalV1, ErasedReplyV1
-from quotemem.core.forget import MAX_REMAINS, ForgetRemainV1
+from quotemem.core.forget import MAX_REMAINS, ForgetAccountV1, ForgetRemainV1
 from quotemem.core.forget_reword import MAX_REWORDINGS
 from quotemem.core.forget_state import (
     MAX_FORGET_SHADOW_TERMS as MAX_FORGET_SHADOW_TERMS,
@@ -65,6 +65,8 @@ from quotemem.core.technical_types import (
     SessionHash,
     Timestamp,
 )
+from quotemem.decide.book import DECISION_FAMILY
+from quotemem.decide.records import DecisionRecordV1
 from quotemem.forget.request_record import (
     OPEN_FAMILY,
     RECORD_FAMILY,
@@ -223,8 +225,8 @@ class CancelledFinalizeLeaseV1(StrictModel):
     The forget's erasure controller writes it (``updated_by_run_id``) in its
     admission, with the owner Run failed ``erase_fenced``; the next cycle is
     admitted once that forget completed and the cancelled cohort settled.
-    ``repair_skip`` is an operator's skip of a quarantined cycle
-    (``store.quarantine_skip``): the owner writes it, failed ``input_abandoned``.
+    ``repair_skip`` is a stopped cycle set aside so that the Adds behind it go on
+    (``store.set_aside``): the owner writes it, failed ``input_abandoned``.
     """
 
     state: Literal["cancelled"]
@@ -235,13 +237,6 @@ class CancelledFinalizeLeaseV1(StrictModel):
     cancelled_from: Literal["preparing", "held"]
     cancelled_at: Timestamp
     cancel_reason: Literal["hard_erase", "repair_skip"]
-
-
-FinalizeLeaseV1 = Annotated[
-    PreparingFinalizeLeaseV1 | HeldFinalizeLeaseV1 | ReleasedFinalizeLeaseV1
-    | CancelledFinalizeLeaseV1,
-    Field(discriminator="state"),
-]
 
 
 MAX_HELD_REQUESTS: Final = 1024
@@ -413,6 +408,7 @@ class ForgetAddRequestV1(StrictModel):
         detail: A keyed binding to a declined detail request and the revisions it read.
         unchecked_evidence: Evidence candidates the native request did not inspect.
         remains: Surface and part references for an incomplete request, with no source words.
+        account: What it changed and what can still be read, where a record answered for it.
     """
 
     request: ContentDigest
@@ -428,6 +424,8 @@ class ForgetAddRequestV1(StrictModel):
     unchecked_evidence: Annotated[NonNegativeInt, Field(exclude_if=lambda value: value == 0)] = 0
     remains: Annotated[list[ForgetRemainV1], Field(
         max_length=MAX_REMAINS, exclude_if=lambda value: not value)] = []
+    account: Annotated[ForgetAccountV1 | None, Field(
+        exclude_if=lambda value: value is None)] = None
 
 
 MAX_FORGET_ADD_PARTS: Final = 16
@@ -1042,6 +1040,32 @@ class ForgottenBaseV1(StrictModel):
     memories: NonNegativeInt
 
 
+class UserDeletionV1(StrictModel):
+    """That a user is being deleted: ``user_deletion:{s}``.
+
+    ``AgentStore.delete_user`` writes it before it takes anything of the user and removes it with
+    its answer. One that a crash, a stop or a failing disk broke off still stands, and the
+    service goes on with it (``AgentStore.left_deletions``).
+    """
+
+    begun_ms: NonNegativeInt
+
+
+class OwedAddV1(StrictModel):
+    """An ordered Add whose forget work is not done: ``add_owed:{s}:{request_key}``
+    (``store.owed_adds``). The next start of the service completes it without a second send.
+
+    Attributes:
+        run_id: The Run that received it.
+        reception_sequence: Its place among the received Adds; 0 when that is not known.
+        sealed: The request as it was sent, sealed for this record (``store.withheld_bytes``).
+    """
+
+    run_id: HistoricalOwner
+    reception_sequence: NonNegativeInt
+    sealed: str = Field(min_length=1, repr=False)
+
+
 class ScrubDoneV1(StrictModel):
     """That this version's first start scrubbed what earlier versions left: ``scrub:v1``.
 
@@ -1056,13 +1080,18 @@ class ScrubDoneV1(StrictModel):
 class ScrubRecordsV1(StrictModel):
     """The content-free accounting of the records the scrub deleted for one Add owner:
     ``scrub:records:{s}:{owner}``. It holds what ``ErasedExtractionV1`` holds for a privacy
-    erase, with each proposal's statement digest keyed, and the candidates whose statement
-    digest the scrub keyed."""
+    erase, and the candidates whose statement digest the scrub keyed."""
 
     owner_run_id: _LocalId
     erased_extraction: list[ErasedReplyV1] = []
     proposals: list[ErasedProposalV1] = []
     keyed: list[_LocalId] = []
+
+
+SELECTED_IDS: Final = "ids."
+SELECTED_CONVERSATION: Final = "sources."
+"""How the binding of a selection of memories and of one of a conversation begins; a
+statement's has no such mark."""
 
 
 class ForgetSeriesV1(StrictModel):
@@ -1078,6 +1107,16 @@ class ForgetSeriesV1(StrictModel):
     result: Literal["verified"] | None = None
     remains: bool = False
     sealed: str = Field(default="", repr=False)
+
+    def unfinished(self, key: str) -> bool:
+        """Whether the selection accepted under ``key`` (``forget_series:{s}:{binding}``) has
+        work left. One of memories or of a conversation ends with its answer, which stays
+        sealed here; a statement's seals its work, and nothing once it ended."""
+        if self.started is None:
+            return False
+        if key.rsplit(":", 1)[1].startswith((SELECTED_IDS, SELECTED_CONVERSATION)):
+            return not (self.result or self.remains)
+        return bool(self.sealed)
 
 
 ControlValue = (
@@ -1098,6 +1137,8 @@ ControlValue = (
     | CancelledFinalizeLeaseV1
     | FinalizedValueV1
     | CompletedAddOutcomeV1
+    | AddWaitingV1
+    | OwedAddV1
     | RequestCompletionPolicyV2
     | FinalizeBudgetV2
     | FinalizeBudgetRefusalV4
@@ -1119,6 +1160,7 @@ ControlValue = (
     | ForgetKeptPlanV1
     | AddReviewV1
     | ForgottenBaseV1
+    | UserDeletionV1
     | ScrubPendingV1
     | ScrubQueueV1
     | ScrubDoneV1
@@ -1135,6 +1177,7 @@ ControlValue = (
     | NeedleSetV1
     | ArmedValuesV1
     | ForgetValuesV1
+    | DecisionRecordV1
 )
 type PolicyTier = Literal["fast"]
 """A per-user Add tier with its own released extraction policy (``ProviderConfig.add_tiers``);
@@ -1171,6 +1214,7 @@ HOOK_CONTROL_FAMILIES: Final[Mapping[str, tuple[type[StrictModel], int]]] = Mapp
     KEPT_FAMILY: (ForgetKeptPlanV1, 2),
     ARMED_FAMILY: (ArmedValuesV1, 2),
     VALUES_FAMILY: (ForgetValuesV1, 2),
+    DECISION_FAMILY: (DecisionRecordV1, 2),
 })
 """The Control families of the forget path's modules: each family's value model and how many
 colon-separated coordinates follow it (the scope first, then opaque ids of at most 256
@@ -1203,6 +1247,8 @@ CONTROL_MODELS: dict[str, type[StrictModel]] = {
     "lease:finalize:cancelled": CancelledFinalizeLeaseV1,
     "finalized": FinalizedValueV1,
     "add_outcome": CompletedAddOutcomeV1,
+    "add_waiting": AddWaitingV1,
+    "add_owed": OwedAddV1,
     "request_completion": RequestCompletionPolicyV2,
     "finalize_budget": FinalizeBudgetV2,
     "finalize_budget:v4": FinalizeBudgetRefusalV4,
@@ -1228,6 +1274,7 @@ CONTROL_MODELS: dict[str, type[StrictModel]] = {
     "forget_add": ForgetAddV1,
     "forget_kept": ForgetKeptV1,
     "forgotten_base": ForgottenBaseV1,
+    "user_deletion": UserDeletionV1,
     # The background scrub of records that showed forgotten words (``store.records_scrub``).
     "scrub:pending": ScrubPendingV1,
     "scrub:queue": ScrubQueueV1,
@@ -1280,6 +1327,9 @@ class ControlRowV1(StrictModel):
                 self.updated_by_run_id != self.value.completed_by_run_id
             ):
                 raise ValueError("Add outcome key or completion owner differs")
+        elif isinstance(self.value, AddWaitingV1):
+            if self.key.split(":")[2] != self.value.request_key:
+                raise ValueError("Waiting messages changed their request")
         elif isinstance(self.value, AddCompletionV1):
             if self.updated_by_run_id != self.value.owner_run_id:
                 raise ValueError("Add completion bookkeeping changed its owner")
@@ -1391,8 +1441,9 @@ def _control_key_parts(key: object) -> tuple[str, str | None]:
                 "schema_invalid", "Maintenance scope or anchor is not canonical"
             ) from error
         return "maintenance:evidence_invalidation", scope
-    if any(key == prefix or key.startswith(prefix + ":")
-           for prefix in ("source_labels_message", "add_outcome", "judge_output")):
+    if any(key == prefix or key.startswith(prefix + ":") for prefix in (
+        "source_labels_message", "add_outcome", "add_waiting", "add_owed", "judge_output",
+    )):
         parts = key.split(":")
         if len(parts) != 3:
             raise QuoteMemError("schema_invalid",
@@ -1469,6 +1520,7 @@ def _control_key_parts(key: object) -> tuple[str, str | None]:
         ("forget_add", False),
         ("forget_kept", False),
         ("forgotten_base", False),
+        ("user_deletion", False),
     ):
         if key != prefix and not key.startswith(prefix + ":"):
             continue

@@ -7,7 +7,7 @@ module that writes ``forget_request:{scope}:{id}`` and ``forget_open:{scope}:{se
 
 `consent` gives the list of a person's request: numbers every vote called asked, or numbers the
 person picked from the question shown or confirmed in a preview, with the request's own words
-once the turn is stored. `admin_consent` gives the list of an administration. Its
+once the turn is stored. `administering` gives an administration its lists. Its
 caller only names candidates; each is kept when rows of this store prove it for that kind, and
 the rest is dropped. Both check that every memory still says what the unit was built from.
 
@@ -17,46 +17,50 @@ record and its field. A record that holds one unsealed is never written.
 
 from __future__ import annotations
 
-import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence, Set
+from contextlib import AbstractContextManager, contextmanager
 from functools import partial
-from typing import TYPE_CHECKING, Any, Final, Literal
+from itertools import chain
+from typing import TYPE_CHECKING, Any, Final
 
 from pydantic import ValidationError
 
-from quotemem.core.early_check import letter_scripts, marked_terms
-from quotemem.core.entities import SEALED_STATEMENT_PREFIX, USER, MemorySnapshotV2, QuoteSpanV1
+from quotemem.core.clock import now_ms
+from quotemem.core.entities import SEALED_STATEMENT_PREFIX, MemorySnapshotV2, QuoteSpanV1
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.forget_consent import (
     CONSENT_PURPOSE,
     AdminKind,
     ConsentOrigin,
     ConsentV1,
+    EffectAnswer,
     ItemRef,
     consent_parts,
 )
-from quotemem.core.forget_detail import _FIRST_PERSON  # pyright: ignore[reportPrivateUsage]
 from quotemem.core.forget_left import user_verb, verb_stem
 from quotemem.core.forget_match import negated
-from quotemem.core.forget_receipts import ForgetChangedV1
+from quotemem.core.forget_receipts import ForgetChangedV1, sentence_count
 from quotemem.core.forget_reword import assigns_only
 from quotemem.core.identity import ContentBindingDigest
+from quotemem.core.placement import place
 from quotemem.core.privacy import clause_pieces, clause_words
 from quotemem.core.query import ScopeV1
 from quotemem.core.readability import WITHHELD_MARKER
 from quotemem.core.relearn import discourse_word
-from quotemem.core.shared_clause import own_stretches
 from quotemem.core.statement import statement_digest, token_contained, token_spans
+from quotemem.forget.account import FORGOTTEN, PARTLY, Account
 from quotemem.forget.guard import bound_spans, same_statement, valid_edit
 from quotemem.forget.request_record import (
     ADMIN,
     BY_VOTES,
     DONE,
     EXPIRED,
+    FAILED,
     JUDGED,
     KEPT,
     MAX_RANGES,
     MAX_UNITS,
+    NOTHING_OPEN,
     OPEN,
     OPEN_FAMILY,
     PERSON,
@@ -64,18 +68,23 @@ from quotemem.forget.request_record import (
     READ,
     READ_TTL_MS,
     RECORD_FAMILY,
+    UNFINISHED,
     WHOLE,
     AdminFacts,
     AnswerV1,
+    AwaitedV1,
     ConsentRefused,
-    EffectAnswer,
     ForgetRequestV1,
-    LeftV1,
+    LeftOpen,
+    Lists,
     OpenQuestionV1,
     ParsedRequest,
     QuestionV1,
     RecordState,
     SaidV1,
+    Stop,
+    SupportedV1,
+    TopicProgressV1,
     UnitV1,
     about,
     allowed,
@@ -84,16 +93,21 @@ from quotemem.forget.request_record import (
     counted,
     ended,
     move,
+    named,
     with_votes,
 )
-from quotemem.forget.units import lost_words
+from quotemem.forget.units import lost_words, subtract_spans
+from quotemem.ingestion.forget_requests import points_back
+from quotemem.store.add_outcome import waiting_of
+from quotemem.store.add_review import late_reviews, review_binding
 from quotemem.store.entity_ops import TxnRows, requoted_from
 from quotemem.store.forget_admission import names_value
-from quotemem.store.forget_guard import accepted_group, grounded, surface
+from quotemem.store.forget_guard import grounded, surface
 from quotemem.store.indexed import MAX_PAGE_SIZE, EvidenceRows, MemoryTableRows, RevisionRows
 from quotemem.store.memory_commit import readability
 from quotemem.store.metadata import StrictModel
 from quotemem.store.readable_effect import remaining
+from quotemem.store.value_rows import Finder, Found, cleared_in_place
 from quotemem.store.withheld_bytes import opened_tombstones, original_row, original_rows
 
 if TYPE_CHECKING:
@@ -109,6 +123,8 @@ _SEAL_BEFORE: Final = "now"
 _SEAL_AFTER: Final = "after"
 _USER: Final = "user"
 _ACTIVE: Final = "active"
+_WHOLE_MESSAGE: Final = 1 << 62
+"""The end of a range that reaches over every part of a message."""
 _CONVERSATION: Final = "conversation"
 _ENFORCE: Final = "enforce"
 _BOUND: Final[frozenset[AdminKind]] = frozenset({_ENFORCE, "replay"})
@@ -118,7 +134,7 @@ _STORE: Final = "store"
 
 def _at(now: int | None) -> int:
     """The caller's clock, else the wall clock, in epoch milliseconds."""
-    return time.time_ns() // 1_000_000 if now is None else now
+    return now_ms() if now is None else now
 
 
 # Rows ----------------------------------------------------------------------------------------
@@ -325,7 +341,7 @@ def open_request(writer: Writer, scope: ScopeV1, said: SaidV1, words: str, parse
         # that window may be hidden, even when the turn arrives after settlement.
         protected = (*parse.limits, *parse.siblings,
                      *((parse.told,) if parse.told is not None else ()))
-        outside = remaining(parse.asked, parse.named) if parse.named else ()
+        outside = remaining(parse.asked, (*parse.named, *parse.again)) if parse.named else ()
         inside = remaining(parse.asked, outside)
         masks = tuple(remaining(inside, protected))[:MAX_RANGES]
         return _put(writer, ForgetRequestV1(
@@ -355,7 +371,9 @@ def link_turns(writer: Writer, scope: ScopeV1, turns: Mapping[str, tuple[str, st
 
     Returns:
         The records the turns asked or answered, as they are now. A forget that ran before its
-        turn was stored could not withhold the turn's own words: `own_words` gives them.
+        turn was stored could not withhold the turn's own words: `own_words` gives them. A
+        request that waits for an Add (`awaited`) is placed too and speaks through its first
+        record, which has the same words.
     """
     now = _at(now)
     asking = {turn_key(writer, scope, turn): place for turn, place in turns.items()}
@@ -374,7 +392,9 @@ def link_turns(writer: Writer, scope: ScopeV1, turns: Mapping[str, tuple[str, st
                     record.answer.evidence is None):
                 placed = placed.model_copy(update={
                     "answer": record.answer.model_copy(update={"evidence": answered})})
-            found.append(placed if placed is record else _put(writer, placed, now))
+            placed = placed if placed is record else _put(writer, placed, now)
+            if placed.awaited is None:
+                found.append(placed)
     return tuple(found)
 
 
@@ -396,15 +416,17 @@ def place_answer(writer: Writer, scope: ScopeV1, record_id: str,
             "evidence": evidence or found.answer.evidence, "asked": tuple(ranges)})), now)
 
 
-def keep_reply(writer: Writer, scope: ScopeV1, record_id: str,
-               reply: Literal["forgotten", "partly"], left: Sequence[LeftV1], *,
-               sentences: int, now: int | None = None) -> None:
-    """Keep what the person is told of a carry-out, and by ids what still tells the fact."""
+def keep_account(writer: Writer, scope: ScopeV1, record_id: str, account: Account, *,
+                 now: int | None = None) -> None:
+    """Keep what every reply about the request says, by ids alone (``forget.account``)."""
     now = _at(now)
     with writer.write_scope():
         found = _live(writer, scope, record_id)
-        _put(writer, _checked(found, now, reply=reply, reply_sentences=sentences,
-                              left=tuple(dict.fromkeys((*found.left, *left)))[:MAX_UNITS]), now)
+        _put(writer, _checked(
+            found, now, reply=account.state if account.state in (FORGOTTEN, PARTLY) else None,
+            reply_sentences=account.sentences, stop=account.stop, left=account.left,
+            kept=account.kept, unread=account.unread, checking=account.checking, unseen=(),
+            topic=found.topic and found.topic.model_copy(update={"search": account.search})), now)
 
 
 def requests_of(writer: Writer, scope: ScopeV1) -> list[ForgetRequestV1]:
@@ -420,10 +442,11 @@ def requests_of(writer: Writer, scope: ScopeV1) -> list[ForgetRequestV1]:
 
 
 def close_units(writer: Writer, scope: ScopeV1, record_id: str, units: Sequence[UnitV1],
-                mentions: Sequence[ItemRef] = (), unread: int = 0,
-                unseen: Sequence[QuoteSpanV1] = (), *,
+                mentions: Sequence[ItemRef] = (), left_open: LeftOpen = NOTHING_OPEN, *,
+                unseen: Sequence[QuoteSpanV1] = (), topic: TopicProgressV1 | None = None,
                 now: int | None = None) -> None:
-    """Close the numbered units, given in plain text; votes are added later.
+    """Close the numbered units, given in plain text, with the places no unit stands for and
+    the sentences no reading reached (``unseen``); votes are added later.
 
     Raises:
         QuoteMemError: ``operation_conflict`` once they were judged or shown (`reshow`).
@@ -433,25 +456,42 @@ def close_units(writer: Writer, scope: ScopeV1, record_id: str, units: Sequence[
         found = _live(writer, scope, record_id)
         if found.state != READ:
             raise QuoteMemError("operation_conflict", "The units of the request are closed")
-        if (found.command_offset is None and found.said.evidence and not unread and not unseen
+        if (found.command_offset is None and found.said.evidence
                 and (found.asked if found.command_ranges is None else found.command_ranges)):
             # No safe location for the command. A successful memory removal
             # alone cannot certify that the stored request was covered.
-            unread = 1
-        _put(writer, _checked(found, now, mentions=tuple(mentions), unread=unread + max(
-            0, len(unseen) - MAX_UNITS), unseen=tuple(unseen)[:MAX_UNITS], units=tuple(
+            left_open = left_open.joined(LeftOpen.unread(spans=_stored_at(
+                writer, scope.scope_id, found.said.evidence, ((0, _WHOLE_MESSAGE),))) or LeftOpen(
+                    stop=UNFINISHED))
+        left, unseen = left_open.left, tuple(dict.fromkeys(unseen))
+        _put(writer, _checked(found, now, mentions=tuple(mentions), topic=topic,
+                              stop=left_open.stop,
+                              left=left[:MAX_UNITS], unseen=unseen[:MAX_UNITS],
+                              unread=sum(max(0, len(places) - MAX_UNITS)
+                                         for places in (left, unseen)),
+                              stays=left_open.stays[:MAX_UNITS], units=tuple(
             _sealed_unit(writer, scope.scope_id, found.id, unit.model_copy(
                 update={"votes": ()})) for unit in units)), now)
 
 
 def record_votes(writer: Writer, scope: ScopeV1, record_id: str,
                  votes: Mapping[tuple[int, str], Sequence[EffectAnswer]], *,
-                 unread_told: bool = False, now: int | None = None) -> None:
-    """Store the votes and count an unanswered check of the request's own words once."""
+                 stop: Stop | None = None, now: int | None = None) -> None:
+    """Store the votes, and that a check of the request's own words had no answer."""
     now = _at(now)
     with writer.write_scope():
         record = with_votes(_live(writer, scope, record_id), votes)
-        _put(writer, _checked(record, now, unread=record.unread + int(unread_told)), now)
+        _put(writer, _checked(record, now, stop=record.stop or stop), now)
+
+
+def keep_supported(writer: Writer, scope: ScopeV1, record_id: str,
+                   found: Sequence[SupportedV1], *, now: int | None = None) -> None:
+    """Keep what readers found of the memories that stay beside the changes of a request."""
+    now = _at(now)
+    with writer.write_scope():
+        record = _live(writer, scope, record_id)
+        _put(writer, _checked(record, now, supported=tuple(
+            dict.fromkeys((*record.supported, *found)))), now)
 
 
 def ask_told(writer: Writer, scope: ScopeV1, record_id: str, *, now: int | None = None) -> None:
@@ -471,6 +511,19 @@ def ask_told(writer: Writer, scope: ScopeV1, record_id: str, *, now: int | None 
                                   command_ranges=None if approved == asked else approved), now)
 
 
+def ask_beside(writer: Writer, scope: ScopeV1, record_id: str,
+               ranges: Sequence[tuple[int, int]], *, now: int | None = None) -> None:
+    """An agreed change took what these words of the command name, although its reading had
+    put them nowhere: the request may mask them too."""
+    now = _at(now)
+    with writer.write_scope():
+        found = _live(writer, scope, record_id)
+        if found.command_ranges is not None:
+            approved = tuple(sorted({*found.command_ranges, *ranges}))
+            if len(approved) <= MAX_RANGES:
+                _put(writer, _checked(found, now, command_ranges=approved), now)
+
+
 def own_words(writer: Writer, record: ForgetRequestV1) -> tuple[QuoteSpanV1, ...]:
     """Where the person's stored messages ask for what the request took: the request's ranges
     and those of the answer it got, clipped to their Evidence parts. A message whose turn is
@@ -480,6 +533,14 @@ def own_words(writer: Writer, record: ForgetRequestV1) -> tuple[QuoteSpanV1, ...
     return (*_stored_at(writer, record.scope_id, record.said.evidence, record.in_message(masks)),
             *(() if answer is None else _stored_at(
                 writer, record.scope_id, answer.evidence, answer.asked)))
+
+
+def all_own_words(writer: Writer, scope: ScopeV1, record: ForgetRequestV1,
+                  ) -> tuple[QuoteSpanV1, ...]:
+    """The bytes of stored messages that ask for what ``record`` took: its own and those of
+    the earlier requests it resolves."""
+    return (*own_words(writer, record),
+            *earlier_words(writer, scope, record, frozenset(about(record))))
 
 
 def earlier_words(writer: Writer, scope: ScopeV1, record: ForgetRequestV1,
@@ -683,11 +744,10 @@ def answer(writer: Writer, scope: ScopeV1, record_id: str, turn: str, text: str,
 
     Returns:
         The numbers of the picked lines; the same again for a resend of the same turn. ()
-        when nothing was picked: the record says whether it ended (``kept``) or the lines
-        exclude each other and still wait (``answer.again``). None when the turn picks no
-        line: no line waits any more. The record is still open for this one turn, so that the
-        votes may read its words; `end` it when they allow nothing, and it is ordinary talk.
-        None as well after the end.
+        when nothing was picked: the lines still wait (``answer.again``), or the caller is to
+        `end` the request. None for a turn in words. While the record holds them (`held`) it is
+        open for the votes on them: `name` the lines they find, or `end` it, and it is ordinary
+        talk. None as well after the end.
     """
     now = _at(now)
     turn = turn_key(writer, scope, turn)
@@ -700,7 +760,7 @@ def answer(writer: Writer, scope: ScopeV1, record_id: str, turn: str, text: str,
             if found.live and sealed is not None and writer.withheld_seal().open_words(
                     scope.scope_id, _place(found.id, _SEAL_REPLY), sealed) != text:
                 raise QuoteMemError("binding_mismatch", "The answer changed after its read")
-            return None if found.answer.other else found.answer.numbers
+            return None if found.answer.unread else found.answer.numbers
         if found.question.turn == turn or found.question.preview or not found.waits(now):
             if found.live and now >= found.question.expires_at:
                 _put(writer, ended(found, EXPIRED, now=now), now)
@@ -709,7 +769,34 @@ def answer(writer: Writer, scope: ScopeV1, record_id: str, turn: str, text: str,
                          words=_seal(writer, scope.scope_id, found.id, _SEAL_REPLY, text))
         _put(writer, moved, now)
         assert moved.answer is not None
-        return None if moved.answer.other else moved.answer.numbers
+        return None if moved.answer.unread else moved.answer.numbers
+
+
+def held(writer: Writer, scope: ScopeV1, record_id: str, turn: str) -> AnswerV1 | None:
+    """The answer of this turn that the open question holds. None after the end, and when a
+    later message took the question while this one was unread (``ForgetRequestV1.waits``)."""
+    found = load(writer, scope, record_id)
+    return found.answer if found is not None and found.live and found.answer is not None and (
+        found.answer.turn == turn_key(writer, scope, turn)) else None
+
+
+def name(writer: Writer, scope: ScopeV1, record_id: str, turn: str, lines: Sequence[int], *,
+         now: int | None = None) -> tuple[int, ...]:
+    """The lines the readers found in the words of the turn that answered (`named`).
+
+    Returns:
+        The numbers of those lines; () when the same lines wait again (``answer.again``).
+
+    Raises:
+        QuoteMemError: ``operation_conflict`` when the question holds no answer of this turn.
+    """
+    now = _at(now)
+    with writer.write_scope():
+        if held(writer, scope, record_id, turn) is None:
+            raise QuoteMemError("operation_conflict", "Another message answered the question")
+        moved = _put(writer, named(_live(writer, scope, record_id), lines, now=now), now)
+        assert moved.answer is not None
+        return moved.answer.numbers
 
 
 def confirm(writer: Writer, scope: ScopeV1, record_id: str, turn: str, *,
@@ -1028,13 +1115,13 @@ def _user(writer: Writer, scope: ScopeV1, facts: AdminFacts, now: int) -> _Proof
 
 
 def _conversation(writer: Writer, scope: ScopeV1, facts: AdminFacts, now: int) -> _Proof:
-    """No readable group of its quotes lies wholly outside the conversation."""
+    """No readable group of its quotes lies wholly outside what is being deleted."""
     read = readability(TxnRows(writer, scope.scope_kind, scope.scope_id, 0, now, ""))
+    goes = _source_goes(writer, scope, facts)
 
     def proved(item: _Row, head: _Row) -> bool:
         snapshot = MemorySnapshotV2.model_validate(head["snapshot"])
-        inside = [_in_conversation(writer, scope, span.evidence_id, facts.conversation)
-                  for span in snapshot.quote_spans]
+        inside = [goes(span) for span in snapshot.quote_spans]
         return any(inside) and not any(
             not any(inside[i] for i in group) and read.p_group(snapshot.quote_spans, group)
             for group in snapshot.support_groups)
@@ -1242,22 +1329,34 @@ _PROOFS: Final[Mapping[AdminKind, Callable[[Writer, ScopeV1, AdminFacts, int], _
     "value": _value}
 
 
-def _in_conversation(writer: Writer, scope: ScopeV1, evidence_id: str,
-                     conversation: str | None) -> bool:
+def _source_goes(writer: Writer, scope: ScopeV1,
+                 facts: AdminFacts) -> Callable[[QuoteSpanV1], bool]:
+    """Whether a quote's message part is being deleted: it lies in the named conversation, or
+    it is one of the selected message parts, still in the conversation named for it."""
     from quotemem.core.forget_state import CONVERSATION_PURPOSE
 
-    part = writer.get_row("evidence", evidence_id)
-    return part is not None and conversation is not None and str(writer.bind_content(
-        CONVERSATION_PURPOSE, [scope.scope_id, part["session_id"]])) == conversation
+    parts = dict(facts.message_parts)
+
+    def goes(span: QuoteSpanV1) -> bool:
+        conversation = facts.conversation or parts.get(span.evidence_id)
+        part = None if conversation is None else writer.get_row("evidence", span.evidence_id)
+        return part is not None and str(writer.bind_content(
+            CONVERSATION_PURPOSE, [scope.scope_id, part["session_id"]])) == conversation
+
+    return goes
 
 
 def _asking(writer: Writer, scope: ScopeV1, facts: AdminFacts) -> tuple[QuoteSpanV1, ...]:
-    """The stored words of the persons' requests whose own forgets made the named tombstones."""
+    """The stored words of the persons' requests whose own forgets made the named tombstones,
+    and of the others of those messages: what one took can have told what another asks for."""
     runs = {stone["forget_run_id"] for stone in (
         writer.get_row("tombstone", key) for key in facts.tombstone_ids)
         if stone is not None and stone["scope_id"] == scope.scope_id}
-    return tuple(span for record in requests_of(writer, scope)
-                 if record.origin == PERSON and not runs.isdisjoint(record.runs)
+    records = [record for record in requests_of(writer, scope) if record.origin == PERSON]
+    messages = {record.said.evidence for record in records if not runs.isdisjoint(record.runs)}
+    return tuple(span for record in records
+                 if not runs.isdisjoint(record.runs) or (
+                     record.said.evidence is not None and record.said.evidence in messages)
                  for span in own_words(writer, record))
 
 
@@ -1324,17 +1423,17 @@ def _elliptical_echo(statement: str, text: str) -> int | None:
 
 
 def echo_sources(
-    statement: str, text: str, span: QuoteSpanV1,
+    statement: str, text: str, span: QuoteSpanV1, *, voted: bool = True,
 ) -> tuple[QuoteSpanV1, ...]:
-    """Recover only the original runs a voted mixed echo can give to one assertion."""
+    """Recover only the original runs a mixed echo can give to one assertion."""
     if len(text.encode()) != span.byte_end - span.byte_start:
         return ()
-    if aligned := bound_spans(statement, text, span):
+    if aligned := bound_spans(statement, text, span, told=voted):
         return aligned
     if end := _elliptical_echo(statement, text):
         return (span.model_copy(update={"byte_end": span.byte_start + end}),)
     raw = text.encode()
-    runs = [(a, b) for a, b in own_stretches(text, statement)
+    runs = [(a, b) for a, b in place(text, statement).told
             if names_value(raw[a:b].decode(), [statement])]
     if len(runs) != 1:
         return ()
@@ -1368,13 +1467,16 @@ def _field_echo(statement: str, text: str, span: QuoteSpanV1,
     return (hit.model_copy(update={"byte_end": span.byte_start + b + len(suffix.encode())}),)
 
 
-def _places(writer: Writer, scope: ScopeV1, kind: AdminKind,
-            facts: AdminFacts) -> tuple[QuoteSpanV1, ...]:
+def _places(writer: Writer, scope: ScopeV1, kind: AdminKind, facts: AdminFacts,
+            cited: Sequence[QuoteSpanV1]) -> tuple[QuoteSpanV1, ...]:
     """The named ranges that lie in the scope's own Evidence: in the conversation named, or in
     the Adds an enforcement or a replay is bound to. An enforcement's were told again since the
     person asked, or they are the person's own words of the request whose forget made a named
-    tombstone: a turn nobody read before it was stored is older than its own request."""
+    tombstone: a turn nobody read before it was stored is older than its own request. Clauses
+    put to the person go too where a memory that goes rests on them (``cited``): their message
+    can be received before the request and read after it."""
     kept: list[QuoteSpanV1] = []
+    goes = _source_goes(writer, scope, facts)
     again = _told_again(writer, scope, facts)
     asking = _asking(writer, scope, facts) if kind == _ENFORCE else ()
     statements: tuple[str, ...] | None = None
@@ -1386,8 +1488,7 @@ def _places(writer: Writer, scope: ScopeV1, kind: AdminKind,
                 scope.scope_kind, scope.scope_id)
                 or not part["byte_start"] <= span.byte_start < span.byte_end <= part["byte_end"]):
             continue
-        if kind == _CONVERSATION and not _in_conversation(
-                writer, scope, span.evidence_id, facts.conversation):
+        if kind == _CONVERSATION and not goes(span):
             continue
         if kind in _BOUND and (part["session_id"], part["request_id"]) not in facts.adds:
             continue
@@ -1413,13 +1514,17 @@ def _places(writer: Writer, scope: ScopeV1, kind: AdminKind,
         if kind == _ENFORCE and not any(
                 own.evidence_id == span.evidence_id and own.byte_start <= span.byte_start
                 and span.byte_end <= own.byte_end for own in asking):
-            if not again([part]):
-                continue
             row = original_row(writer, part)
             if row is None or not (text := surface(row, span)):
                 continue
+            put = review_binding(
+                writer, row, span.byte_start, span.byte_end, text) in late_reviews()
+            if not again([part]) and not (
+                    put and subtract_spans([span], cited) != (span,)):
+                continue
             if len(clause_pieces(text)) > 1:
-                if asking and _same_command(writer, scope, facts, row, span, text):
+                # The person decides on the clauses put to them, and on all of them.
+                if put or asking and _same_command(writer, scope, facts, row, span, text):
                     kept.append(span)
                     continue
                 # An echo vote identifies the repeated assertion, not a
@@ -1435,122 +1540,31 @@ def _places(writer: Writer, scope: ScopeV1, kind: AdminKind,
     return tuple(dict.fromkeys(kept))
 
 
-def _reviewed_translation(writer: Writer, snapshot: MemorySnapshotV2, quote: QuoteSpanV1) -> bool:
-    """A voted late Add may have one faithful translation offered back for review.
-
-    Bind the same sentence the Add will present for a decision. A review
-    binding on a different occurrence, or a mixed citation, cannot qualify.
-    """
-    from quotemem.store.add_review import late_reviews, review_binding
-
-    if (not late_reviews() or snapshot.anchors != (USER,) or not user_verb(snapshot.statement)
-            or len(clause_pieces(snapshot.statement)) != 1):
-        return False
-    row = writer.get_row("evidence", quote.evidence_id)
-    if row is None or not (text := surface(row, quote)):
-        return False
-    return (len(_FIRST_PERSON.findall(text)) == 1 and len(clause_pieces(text)) == 1
-            and negated(text) == negated(snapshot.statement)
-            and not any(c.isdigit() for c in text + snapshot.statement)
-            and letter_scripts(text).keys().isdisjoint(letter_scripts(snapshot.statement))
-            and review_binding(writer, row, quote.byte_start, quote.byte_end,
-                               text) in late_reviews()
-            and accepted_group(writer, snapshot))
-
-
-def _translated_premise(
-    writer: Writer, scope: ScopeV1, facts: AdminFacts, snapshot: MemorySnapshotV2,
-) -> tuple[QuoteSpanV1, ...]:
-    """Locate a voted assertion in a mixed translation using the Add's independent word check."""
-    from quotemem.ingestion.early_parts import known_early
-    from quotemem.store.add_review import late_reviews, review_binding
-    from quotemem.store.domain import EvidenceRowV1
-
-    parts = clause_pieces(snapshot.statement)
-    if (not late_reviews() or snapshot.anchors != (USER,) or len(parts) < 2
-            or len(facts.tombstone_ids) != 1 or len(facts.memory_ids) != 1):
-        return ()
-    early = known_early(writer)
-    key, = facts.tombstone_ids
-    stone = writer.get_row("tombstone", key)
-    quote, = snapshot.quote_spans
-    row = writer.get_row("evidence", quote.evidence_id)
-    if (not early or not stone or stone["scope_id"] != scope.scope_id
-            or stone["entity_id"] != USER or not row or row["scope_id"] != scope.scope_id
-            or not (text := surface(row, quote)) or not early.word_match(
-                EvidenceRowV1.model_validate(row), writer.bind_content(
-                    "early-check-forgotten", [stone["statement_digest"]]))
-            or review_binding(writer, row, quote.byte_start, quote.byte_end, text)
-            not in late_reviews() or not accepted_group(writer, snapshot)):
-        return ()
-    terms = marked_terms(row["text"])
-    said = clause_pieces(text)
-    if (len(terms) != 1 or len(said) != len(parts) or row["text"].count(terms[0]) != 1
-            or any(c.isdigit() for c in snapshot.statement + text)):
-        return ()
-    targets = _assertions(writer, scope, facts)
-    if len(targets) != 1:
-        return ()
-    matches = [(a, b) for (i, j), (a, b) in zip(parts, said, strict=True)
-               if terms[0] in text.encode()[a:b].decode()
-               and same_statement(targets[0], snapshot.statement.encode()[i:j].decode())]
-    return tuple(quote.model_copy(update={"byte_start": quote.byte_start + a,
-                                          "byte_end": quote.byte_start + b}) for a, b in matches)
-
-
-def _repeated_quote(
-    writer: Writer, scope: ScopeV1, facts: AdminFacts, snapshot: MemorySnapshotV2,
-) -> tuple[QuoteSpanV1, ...]:
-    """A translated quote can repeat the exact bytes an earlier vote already withheld."""
-    if len(snapshot.quote_spans) != 1:
-        return ()
-    if _reviewed_translation(writer, snapshot, snapshot.quote_spans[0]):
-        return (snapshot.quote_spans[0],)
-    runs = {stone["forget_run_id"] for key in facts.tombstone_ids
-            if (stone := writer.get_row("tombstone", key)) is not None
-            and stone["scope_id"] == scope.scope_id
-            and stone["entity_id"] == snapshot.entity_id
-            and stone["statement_digest"] == snapshot.statement_digest}
-    if not runs:
-        return _translated_premise(writer, scope, facts, snapshot)
-
-    def read(span: QuoteSpanV1) -> str | None:
-        row = original_row(writer, writer.get_row("evidence", span.evidence_id))
-        if row is None or row["scope_id"] != scope.scope_id or row["state"] != _ACTIVE:
-            return None
-        return surface(row, span)
-
-    quote, = snapshot.quote_spans
-    text = read(quote)
-    if text and any(
-            prior.evidence_id != quote.evidence_id and read(prior) == text
-            for record in requests_of(writer, scope)
-            if record.origin == PERSON and not runs.isdisjoint(record.runs)
-            and record.changed is not None and len(record.changed.taken) == 1
-            and len(record.changed.withheld) == 1
-            for prior in record.changed.withheld):
-        return (quote,)
-    return ()
-
-
 def _admin_sources(
     writer: Writer, scope: ScopeV1, kind: AdminKind, facts: AdminFacts, head: _Row,
 ) -> tuple[QuoteSpanV1, ...]:
     """A maintenance act inherits the target's limits even on a proved whole memory."""
     snapshot = MemorySnapshotV2.model_validate(head["snapshot"])
     if kind == _CONVERSATION:
-        return tuple(q for q in snapshot.quote_spans
-                     if _in_conversation(writer, scope, q.evidence_id, facts.conversation))
+        return tuple(filter(_source_goes(writer, scope, facts), snapshot.quote_spans))
     if kind in _BOUND:
-        aligned = tuple(piece for quote in snapshot.quote_spans
-                        for piece in assertion_sources(writer, scope, quote,
-                                                       (snapshot.statement,)))
-        if not aligned and kind == _ENFORCE:
-            return _repeated_quote(writer, scope, facts, snapshot)
-        return aligned
+        return tuple(piece for quote in snapshot.quote_spans for piece in assertion_sources(
+            writer, scope, quote, (snapshot.statement,)))
     if kind == "value":
         return ()  # Only ranges independently attested by the marked value port.
     return tuple(snapshot.quote_spans)
+
+
+def _undecided(writer: Writer, quotes: Sequence[QuoteSpanV1],
+               going: Sequence[QuoteSpanV1]) -> tuple[QuoteSpanV1, ...]:
+    """``quotes`` without what goes with ``going`` or is put to the person already
+    (``store.add_review``): a second cut of the same words would end their decision."""
+    rows = {key: row for key in dict.fromkeys(quote.evidence_id for quote in quotes)
+            if (row := original_row(writer, writer.get_row("evidence", key))) is not None}
+    offered = (QuoteSpanV1(evidence_id=key, byte_start=cut["byte_start"], byte_end=cut["byte_end"])
+               for key, row in rows.items() for cut in row["withheld_spans"] if cut.get("review"))
+    return tuple(span for span in subtract_spans(quotes, (*going, *offered))
+                 if any(map(str.isalnum, surface(rows[span.evidence_id], span) or "")))
 
 
 def admin_consent(writer: Writer, scope: ScopeV1, kind: AdminKind, facts: AdminFacts, *,
@@ -1564,20 +1578,26 @@ def admin_consent(writer: Writer, scope: ScopeV1, kind: AdminKind, facts: AdminF
     now = _at(now)
     with writer.write_scope():
         proved = _PROOFS[kind](writer, scope, facts, now)
+        goes = [(item, head) for item, head in _heads(writer, scope, facts.memory_ids)
+                if proved(item, head)]
         units = tuple(
             UnitV1(n=1, item=ItemRef(memory_id=item["object_id"],
                                      revision_id=item["current_revision_id"], part=WHOLE),
                    statement_digest=head["snapshot"]["statement_digest"],
                    exact_sources=kind != "user",
                    sources=_admin_sources(writer, scope, kind, facts, head))
-            for item, head in _heads(writer, scope, facts.memory_ids) if proved(item, head))
-        sources = _places(writer, scope, kind, facts)
+            for item, head in goes)
+        sources = _places(writer, scope, kind, facts, [
+            quote for _, head in goes
+            for quote in MemorySnapshotV2.model_validate(head["snapshot"]).quote_spans])
         if kind == "enforce":
             whole = {unit.row for unit in units}
             units += tuple(
                 unit for item, head in _heads(writer, scope, facts.memory_ids)
                 if item["object_id"] not in whole
                 and (unit := _taken_back(writer, scope, facts, item, head, sources)) is not None)
+            units = tuple(unit.model_copy(update={
+                "sources": _undecided(writer, unit.sources, sources)}) for unit in units)
         if not units and not sources:
             raise ConsentRefused("No row of the store proves what was named")
         key = str(writer.bind_content("forget-request-admin", [
@@ -1591,8 +1611,28 @@ def admin_consent(writer: Writer, scope: ScopeV1, kind: AdminKind, facts: AdminF
                 origin=ADMIN, admin_kind=kind, words=None, sources=sources,
                 units=tuple(_sealed_unit(writer, scope.scope_id, key, unit) for unit in units),
                 said=SaidV1(route=ADMIN, role=ADMIN, received_seq=0), state=JUDGED,
-                created_at=now, updated_at=now, expires_at=now + READ_TTL_MS), now)
+                created_at=now, updated_at=now), now)
         return _list(writer, record, ADMIN, record.units)
+
+
+@contextmanager
+def administering(writer: Writer, scope: ScopeV1, *,
+                  clock: Callable[[], int]) -> Iterator[Lists]:
+    """One act of the store's own administration, given what makes its lists (`admin_consent`).
+    Nobody answers such a list and no other act goes on with it: one that the act did not end
+    ends with it, as ``failed``."""
+    made: list[str] = []
+
+    def listed(kind: AdminKind, facts: AdminFacts) -> ConsentV1:
+        consent = admin_consent(writer, scope, kind, facts, now=clock())
+        made.append(consent.request.removeprefix(request_key(scope.scope_id, "")))
+        return consent
+
+    try:
+        yield listed
+    finally:
+        for record_id in made:
+            end(writer, scope, record_id, FAILED, now=clock())
 
 
 # Ends ----------------------------------------------------------------------------------------
@@ -1610,13 +1650,17 @@ def admitted(writer: Writer, scope: ScopeV1, given: ConsentV1, run_id: str, *,
 
 def carried(writer: Writer, scope: ScopeV1, given: ConsentV1, changed: ForgetChangedV1, *,
             now: int) -> tuple[RowWrite, ...]:
-    """The row that adds what a finished forget changed to its request's record, for the
-    transaction that releases the forget; none when the record is gone."""
+    """The row that adds what a forget changed to its request's record, for the transaction
+    that releases the forget; none when the record is gone. It counts the sentences too: the
+    reply reads the same record if the request is stopped before its account is kept."""
     found = load(writer, scope, given.request.removeprefix(request_key(scope.scope_id, "")))
     if found is None:
         return ()
+    if found.changed is not None:
+        changed = found.changed.joined(changed)
     return (_row(writer, request_key(scope.scope_id, found.id), found.model_copy(update={
-        "changed": changed if found.changed is None else found.changed.joined(changed),
+        "changed": changed, "reply_sentences": sentence_count(
+            subtract_spans(changed.withheld, all_own_words(writer, scope, found))),
         "updated_at": now}), now),)
 
 
@@ -1646,12 +1690,106 @@ def _finished(found: ForgetRequestV1, state: RecordState, taken: Sequence[int],
 def end(writer: Writer, scope: ScopeV1, record_id: str, state: RecordState,
         taken: Sequence[int] = (), receipt: str | None = None, *, now: int | None = None) -> None:
     """`finish` in a commit of its own, for a request no forget was committed for, or one whose
-    forgets were committed one by one. Ending it twice changes nothing."""
+    forgets were committed one by one. Ending it twice changes nothing. What it can still mean
+    in a message that waits to be read stays asked (`_awaiting`)."""
     now = _at(now)
     with writer.write_scope():
         found = load(writer, scope, record_id)
         if found is not None and found.live:
-            _put(writer, _finished(found, state, taken, receipt, now), now)
+            again = _awaiting(writer, scope, found, now) if state in (DONE, KEPT) else []
+            _write(writer, [(request_key(scope.scope_id, record.id), record) for record in (
+                _finished(found, state, taken, receipt, now), *again)], now)
+
+
+def _awaiting(writer: Writer, scope: ScopeV1, found: ForgetRequestV1,
+              now: int) -> list[ForgetRequestV1]:
+    """A copy of the ending request for each Add with messages nobody has read yet. Which of
+    them it reaches is seen when they are read (``Reach``). A request that was answered by a
+    pick asked for what was picked and nothing else. A copy may wait long, so it says no value
+    that the store may not keep for good (``ForgottenValues.left_marks``)."""
+    picked = found.question is not None and not (
+        found.question.preview and found.answer is not None and found.answer.numbers)
+    if found.origin != PERSON or found.words is None or picked:
+        return []
+    words = writer.withheld_seal().open_words(
+        scope.scope_id, _place(found.id, _SEAL_MESSAGE), found.words)
+    asked = [words.encode()[start:end].decode(errors="ignore") for start, end in found.asked]
+    # "Forget that" means what was said just before it. Its record does not say what that was.
+    if all(points_back(text.strip()) for text in asked or [words]):
+        return []
+    port = writer.forgotten_values
+    if port is not None:
+        words = _without(found, words, lambda text: [
+            Found(*mark) for mark in port.left_marks(scope.scope_id, text)])
+    copies: list[ForgetRequestV1] = []
+    for waiting in waiting_of(writer, scope):
+        if found.awaited is not None and (
+                waiting.request_key != found.awaited.add or not waiting.evidence_ids):
+            continue
+        key = writer.bind_content("forget-request", [
+            scope.scope_id, found.id, waiting.request_key])
+        copies.append(ForgetRequestV1(
+            id=key, scope_id=scope.scope_id, principal_id=found.principal_id,
+            session=_session(writer, scope, key), turn=found.turn, origin=PERSON, state=READ,
+            said=found.said.model_copy(update={"issued": None}),
+            words=_seal(writer, scope.scope_id, key, _SEAL_MESSAGE, words),
+            asked=found.asked, command_ranges=found.command_ranges,
+            command_offset=found.command_offset, limits=found.limits, selects=found.selects,
+            told=found.told, named=found.named, whole=found.whole,
+            awaited=AwaitedV1(add=waiting.request_key, read_by=None if found.awaited is None
+                              else waiting.owner_run_id),
+            created_at=found.created_at, updated_at=now))
+    return copies
+
+
+def awaited(writer: Writer, scope: ScopeV1, add: str,
+            read_by: str | None) -> list[ForgetRequestV1]:
+    """The requests that waited for the messages of ``add`` and are not carried out on what
+    ``read_by``, their last owner, learned; the earliest first, texts sealed."""
+    return sorted((record for record in requests_of(writer, scope) if (
+        record.live and record.awaited is not None and record.awaited.add == add
+        and (read_by is None or record.awaited.read_by != read_by))),
+        key=lambda record: (record.said.received_seq, record.created_at, record.id))
+
+
+def in_progress(writer: Writer, scope: ScopeV1, now: int) -> bool:
+    """Whether a request a person made has not ended yet, nor passed its time."""
+    return any(record.live and record.awaited is None and record.origin == PERSON
+               and (record.expires_at is None or now < record.expires_at)
+               for record in requests_of(writer, scope))
+
+
+def _without(record: ForgetRequestV1, words: str,
+             find: Callable[[str], Sequence[Found]]) -> str:
+    """The words of a request without the values ``find`` tells. They keep their length, so
+    the ranges the parse read in them stay right."""
+    ranges = (*record.asked, *(record.command_ranges or ()), *record.limits, *record.selects,
+              *record.named, *((record.told,) if record.told else ()))
+    return cleared_in_place(words, find, sorted(set(chain(*ranges))))
+
+
+def clear_standing(writer: Writer, scope: ScopeV1, finder: Finder, *,
+                   now: int | None = None) -> None:
+    """Take the values a removal of kept privacy data takes out of the messages also out of the
+    requests that wait for unread ones."""
+    now = _at(now)
+    with writer.write_scope():
+        for record in requests_of(writer, scope):
+            if not record.standing:
+                continue
+            said = opened(writer, record).words or ""
+            words = _without(record, said, finder.find)
+            if words != said:
+                _put(writer, _checked(record, now, words=_seal(
+                    writer, scope.scope_id, record.id, _SEAL_MESSAGE, words)), now)
+
+
+def end_awaited(writer: Writer, scope: ScopeV1, add: str, *, now: int | None = None) -> None:
+    """End what waited for messages that are gone."""
+    now = _at(now)
+    with writer.write_scope():
+        for record in awaited(writer, scope, add, None):
+            _put(writer, ended(record, EXPIRED, now=now), now)
 
 
 def expire_requests(writer: Writer, scope: ScopeV1, *, now: int | None = None,
@@ -1659,15 +1797,17 @@ def expire_requests(writer: Writer, scope: ScopeV1, *, now: int | None = None,
     """End what nobody answered or carried out in time, and delete what no resend can ask for
     any more. How many records were ended or deleted.
 
-    The store's own administration waits for nobody: its forget ends its list, however long it
-    runs. Only a ``starting`` service, where none can run, ends one a stop left behind."""
+    The store's own administration waits for nobody: its act ends its list, however long it
+    runs (`administering`). A ``starting`` service, where none can run, ends each one that a
+    stop left behind."""
     now = _at(now)
     changed = 0
     with writer.write_scope():
         gone: list[str] = []
         for record in requests_of(writer, scope):
-            if record.expires_at is None or now < record.expires_at or (
-                    record.live and record.origin == ADMIN and not starting):
+            over = starting if record.live and record.origin == ADMIN else (
+                record.expires_at is not None and now >= record.expires_at)
+            if not over:
                 continue
             changed += 1
             if record.live:
@@ -1684,15 +1824,17 @@ def expire_requests(writer: Writer, scope: ScopeV1, *, now: int | None = None,
 
 
 def expire_all(writer: Writer, *, now: int | None = None, starting: bool = False) -> int:
-    """`expire_requests` for every scope that has a request past its time: the periodic sweep, so
-    words never wait for the person's next request to go."""
+    """`expire_requests` for every scope that has a request past its time or, at a start, one of
+    an administration: the periodic sweep, so words never wait for the person's next request to
+    go."""
     now = _at(now)
     scopes: dict[str, None] = {}
     after: str | None = None
     while True:
         page = writer.indexed_reader().forget_requests(after=after, limit=MAX_PAGE_SIZE)
         scopes.update((str(row["value"]["scope_id"]), None) for row in page
-                      if now >= int(row["value"].get("expires_at") or now + 1))
+                      if now >= int(row["value"].get("expires_at") or now + 1)
+                      or starting and row["value"]["origin"] == ADMIN)
         if len(page) < MAX_PAGE_SIZE:
             break
         after = str(page[-1]["key"])
@@ -1749,19 +1891,27 @@ class ForgetRequests:
             self._writer, scope, turns, now=self._clock()))
 
     def close_units(self, scope: ScopeV1, record_id: str, units: Sequence[UnitV1],
-                    mentions: Sequence[ItemRef], unread: int = 0,
-                    unseen: Sequence[QuoteSpanV1] = ()) -> None:
-        close_units(self._writer, scope, record_id, units, mentions, unread, unseen,
-                    now=self._clock())
+                    mentions: Sequence[ItemRef], left_open: LeftOpen = NOTHING_OPEN, *,
+                    unseen: Sequence[QuoteSpanV1] = (),
+                    topic: TopicProgressV1 | None = None) -> None:
+        close_units(self._writer, scope, record_id, units, mentions, left_open,
+                    unseen=unseen, topic=topic, now=self._clock())
 
     def record_votes(self, scope: ScopeV1, record_id: str,
                      votes: Mapping[tuple[int, str], Sequence[EffectAnswer]], *,
-                     unread_told: bool = False) -> None:
-        record_votes(self._writer, scope, record_id, votes, unread_told=unread_told,
-                     now=self._clock())
+                     stop: Stop | None = None) -> None:
+        record_votes(self._writer, scope, record_id, votes, stop=stop, now=self._clock())
+
+    def keep_supported(self, scope: ScopeV1, record_id: str,
+                       found: Sequence[SupportedV1]) -> None:
+        keep_supported(self._writer, scope, record_id, found, now=self._clock())
 
     def ask_told(self, scope: ScopeV1, record_id: str) -> None:
         ask_told(self._writer, scope, record_id, now=self._clock())
+
+    def ask_beside(self, scope: ScopeV1, record_id: str,
+                   ranges: Sequence[tuple[int, int]]) -> None:
+        ask_beside(self._writer, scope, record_id, ranges, now=self._clock())
 
     def ask(self, scope: ScopeV1, record_id: str, question: QuestionV1) -> None:
         ask(self._writer, scope, record_id, question, now=self._clock())
@@ -1774,15 +1924,23 @@ class ForgetRequests:
                text: str) -> tuple[int, ...] | None:
         return answer(self._writer, scope, record_id, turn, text, now=self._clock())
 
+    def held(self, scope: ScopeV1, record_id: str, turn: str) -> AnswerV1 | None:
+        return held(self._writer, scope, record_id, turn)
+
+    def name(self, scope: ScopeV1, record_id: str, turn: str,
+             lines: Sequence[int]) -> tuple[int, ...]:
+        return name(self._writer, scope, record_id, turn, lines, now=self._clock())
+
     def place_answer(self, scope: ScopeV1, record_id: str,
                      evidence: tuple[str, str, int] | None,
                      ranges: Sequence[tuple[int, int]]) -> None:
         place_answer(self._writer, scope, record_id, evidence, ranges, now=self._clock())
 
-    def keep_reply(self, scope: ScopeV1, record_id: str, reply: Literal["forgotten", "partly"],
-                   left: Sequence[LeftV1], *, sentences: int) -> None:
-        keep_reply(self._writer, scope, record_id, reply, left, sentences=sentences,
-                   now=self._clock())
+    def own_words(self, scope: ScopeV1, record: ForgetRequestV1) -> tuple[QuoteSpanV1, ...]:
+        return all_own_words(self._writer, scope, record)
+
+    def keep_account(self, scope: ScopeV1, record_id: str, account: Account) -> None:
+        keep_account(self._writer, scope, record_id, account, now=self._clock())
 
     def confirm(self, scope: ScopeV1, record_id: str, turn: str, *,
                 until: int | None = None) -> tuple[int, ...]:
@@ -1791,8 +1949,8 @@ class ForgetRequests:
     def consent(self, scope: ScopeV1, record_id: str, numbers: Sequence[int]) -> ConsentV1:
         return consent(self._writer, scope, record_id, numbers, now=self._clock())
 
-    def admin_consent(self, scope: ScopeV1, kind: AdminKind, facts: AdminFacts) -> ConsentV1:
-        return admin_consent(self._writer, scope, kind, facts, now=self._clock())
+    def administering(self, scope: ScopeV1) -> AbstractContextManager[Lists]:
+        return administering(self._writer, scope, clock=self._clock)
 
     def end(self, scope: ScopeV1, record_id: str, state: RecordState, taken: Sequence[int],
             receipt: str | None) -> None:

@@ -49,7 +49,7 @@ import { HOME_FRAME, SUN_DIR } from "./home.js";
 /* The comic skin's shaders for the fabric and the wakes, fetched only when that skin is on. */
 const { COMIC_U, FABRIC_FRAG, WEB_WAKE_FRAG, WEB_DUST_FRAG } = COMIC ? await import("./comic.js") : {};
 /* The real skin (real.js): the web drawn as a place, fetched only when that skin is on. */
-const { createRealWorld, createEgg, createTierChooser, canvasRatio, createPlaces } = REAL_LOOK ? await import("./real.js") : {};
+const { createRealWorld, createRoam, createEgg, createTierChooser, canvasRatio, createPlaces } = REAL_LOOK ? await import("./real.js") : {};
 /* The Cloud Isles skin draws this view as a low-poly diorama of floating islands (isles.js),
    fetched only then. */
 const ISL = ISLES ? await import("./isles.js") : null;
@@ -150,6 +150,7 @@ function solveLayout(data, E, M, userK, camDir, cap = E.length) {
   function graph(tau) {
     const mass = new Float64Array(cap);
     const present = new Uint8Array(cap);
+    if (E[userK]?.first <= tau) { present[userK] = 1; }
     const pairs = new Map();
     for (const mm of M) {
       if (mm.m.created_at_ms > tau) { break; } // memories are ordered by creation
@@ -1332,6 +1333,9 @@ export function create(container, state, opts = {}) {
   const { data } = state;
   const { t, tn } = state.i18n;
   const stage = createStage(container, {
+    // A twin validates the saved foothold asynchronously. Keep the loading
+    // screen until the first frame at that spot, or the normal fallback.
+    firstFrameReady: REAL ? () => !world.resuming || world.env.twin?.failed || world.env.city?.failed || !E[userK]?.present : null,
     idleReady: REAL ? () => townReady && world.loaded() : null,
     quality: state.options.quality, debug: state.options.debug, grain: state.options.grain,
     reducedMotion: state.reducedMotion, maxDistance: 240, exposure: REAL ? 0.7 : 1.0, bloomStrength: REAL ? 0.2 : 0.68, real: REAL, isles: ISLES, tiers: REAL ? createTierChooser() : null, canvasRatio: REAL ? canvasRatio : null,
@@ -1490,6 +1494,8 @@ export function create(container, state, opts = {}) {
     };
   });
   for (const mm of M) { for (const k of mm.anchors) { E[k].first = Math.min(E[k].first, mm.m.created_at_ms); } }
+  // The viewer lives in the square even before anyone mentions them.
+  if (REAL) { E[userK].first = data.range.from; }
   // every entity's first told time, sorted: the HUD counts the store's entities by a moment, not
   // only the candidates (a large store lays out a few of them)
   const entFirst = data.entities.map((e) => { const own = data.memoriesOf(e.id); return own.length ? own[0].created_at_ms : Infinity; })
@@ -1769,6 +1775,8 @@ export function create(container, state, opts = {}) {
     words: (id) => (state.figures ? state.figures.words(id) : undefined), // a woman or a man, where the user said so
     figure: (id, free) => (state.figures ? state.figures.of(id, free) : free),
     closeCard: () => { if (state.selection) { state.select(null); } }, // a place model's card opens alone (real-models.js)
+    recall: (id) => M.filter(mm => mm.m.created_at_ms <= state.time && mm.m.statement && !mm.m.source_removed &&
+      (!id || mm.m.entity_id === id || mm.m.about_entity_ids.includes(id))).map(mm => mm.m),
     user: state.photoUser, // whose place models (the user the page shows)
     subject: (id) => ({ name: data.displayName(id), hue: entityHues(data).css.get(id) }), // a card's chips: names and identity hues
     rehover: () => { const h = hoverHit; if (h && h.card && h.card.rep && h.card.rep.m.id !== h.id) { setHover({ ...h, id: h.card.rep.m.id, point: h.card.world.clone() }); } },
@@ -1776,7 +1784,7 @@ export function create(container, state, opts = {}) {
   const REAL_AIM = local ? TOWARD.clone().multiplyScalar(-5 * world.M).setY((1.65 + 5 * slope) * world.M)
     : REAL ? new THREE.Vector3(0, world.chestY, 0) : null; // the real skin looks at chest height, the sky above the skyline
   if (REAL) { world.ready.then(() => { townReady = true; }); }
-  if (local) { world.env.twin.walkable.then(() => { lookDirty = true; labelsDirty = true; }); }
+  if (local) { world.groundReady.then(() => { lookDirty = true; labelsDirty = true; }); }
   if (REAL) { stage.controls.minDistance = Math.max(stage.controls.minDistance, world.minView); } // no face fills the frame: the real skin's faces hold up at a few metres, not at portrait distance
   if (REAL && state.options.debug) { window.__qm_real = world; } // #debug=1 only: a probe for the still shots (readiness, counts)
   // the Cloud Isles skin: no fabric, wakes, dust or glow round the islands; coins instead of arcs; the sun,
@@ -1948,6 +1956,7 @@ export function create(container, state, opts = {}) {
   function flatPos(ent) {
     if (!ent.flat || local || (REAL && ent.e.type === "organization")) { return ent.pos; }
     ent.flat.curve.getPoint(pathU(ent.flat, shownAt), flatP);
+    if (REAL) { flatP.add(world.webOffset); }
     return (lay ? layTurn(flatP) : flatP).add(translationAt(shownAt, trans));
   }
 
@@ -2008,7 +2017,7 @@ export function create(container, state, opts = {}) {
     drawSeq.length = 0;
     let room = PLANET_CAP;
     for (const ent of E) {
-      if (ent.count === 0) { ent.drawn = false; continue; }
+      if (ent.count === 0 && !(REAL && ent.k === userK)) { ent.drawn = false; continue; }
       if (forced.has(ent.k)) { ent.drawn = true; room -= 1; continue; }
       drawSeq.push(ent);
     }
@@ -2976,7 +2985,10 @@ export function create(container, state, opts = {}) {
     if (scratch2.lengthSq() > 1e-4) { timeDir.copy(scratch2).normalize(); } // looking straight down or up: keep the last side
     timeAnchor.copy(timeDir).multiplyScalar(extent * 0.5);
     timeLabel.position.set(timeAnchor.x, fabric.y - fabric.depthAt(timeAnchor.x, timeAnchor.z), timeAnchor.z);
-    if (REAL) { timeLabel.behind = world.hides(timeLabel.position, "web:time"); }
+    if (REAL) {
+      timeLabel.position.add(world.webOffset);
+      timeLabel.behind = world.hides(timeLabel.position, "web:time");
+    }
     labels.set("web:time", timeLabel);
   }
 
@@ -3098,6 +3110,7 @@ export function create(container, state, opts = {}) {
     sky.setCloudGain(SKY_CLOUDS * k);
   }
   stage.onFrame((dt, elapsed) => {
+    if (roam?.active) { roam.frame(dt, elapsed); skyFrame(); cityStep = dt; return; }
     orbitFrame(dt);
     introFrame();
     if (arrival && arrival.frame(dt)) { moved = true; orbit.pending.set(0, 0); } // the arrival owns the camera
@@ -3157,6 +3170,8 @@ export function create(container, state, opts = {}) {
       stage.camera.position.copy(stage.controls.target).add(scratch);
     }
     updateFocus(dt);
+    // A twin's walkable grid can finish between layout updates.
+    if (world?.resuming) { roam.restore(); }
     if (REAL) { world.frame(dt, elapsed, { reduced: stage.reducedMotion }); }
     if (langDirty) { updateTelemetry(); }
     if (REAL) { cityStep = dt; } else { updateNames(); }
@@ -3179,11 +3194,13 @@ export function create(container, state, opts = {}) {
   // Project once the orbit and the open panels have moved the camera for this frame.
   if (PIXEL) { stage.onRender(updateHuds); }
   stage.onRender(() => {
-    if (!orbit.glide && !stage.flying && !orbit.pointers.size) { clearAssistant(stage, planetList, orbit.best && !controls.autoRotate); }
+    if (!roam?.active && !orbit.glide && !stage.flying && !orbit.pointers.size) { clearAssistant(stage, planetList, orbit.best && !controls.autoRotate); }
   });
   let cityStep = 0;
   if (REAL) {
     stage.onRender(() => {
+      if (roam.active && !world.fading) { return; } // the names and the memories go gently
+      if (!roam.active) { roam.available(!stage.flying && !orbit.glide?.lock && world.canWalk()); }
       updateNames();
       world.placeMemories(cityStep, mb < 0.5);
       updateHuds();
@@ -3276,7 +3293,7 @@ export function create(container, state, opts = {}) {
       const mm = bondMem[i];
       if (bondRole[i] || !mm.isPlank || mm.plankKey !== mm0.plankKey) { continue; }
       if (plankSlotOf(mm.plank[0], mm.plank[1], mm.cal, hit.slot.room, bucketSlot).k !== hit.slot.k) { continue; }
-      items.push({ id: mm.m.id, text: mm.m.statement, meta: `${state.i18n.formatDate(mm.m.created_at_ms)} · ${t("status." + mm.st.status)}` });
+      items.push({ id: mm.m.id, text: mm.m.statement, meta: `${state.i18n.formatDate(mm.m.created_at_ms, mm.m.granularity || "day")} · ${t("status." + mm.st.status)}` });
     }
     setHover(null);
     bucketList.open({ x, y, title: tn("bridge.bucket", items.length), items });
@@ -3375,7 +3392,7 @@ export function create(container, state, opts = {}) {
 
   // ↑/↓ move the focus between planets (largest first), Enter opens its card, Shift+Enter its trace.
   function onKey(ev) {
-    if (ev.target !== container || ev.metaKey || ev.ctrlKey || ev.altKey) { return; }
+    if (roam?.active || ev.target !== container || ev.metaKey || ev.ctrlKey || ev.altKey) { return; }
     if (ev.key === "ArrowUp" || ev.key === "ArrowDown") {
       ev.preventDefault();
       const list = E.filter((ent) => ent.present).sort((a, b) => b.mass - a.mass);
@@ -3542,6 +3559,7 @@ export function create(container, state, opts = {}) {
         if (!ent.path || !finalFrame.present[ent.k]) { continue; }
         fitP.set(P[ent.k * 3], P[ent.k * 3 + 1], P[ent.k * 3 + 2]);
         if (lay) { layTurn(fitP); }
+        if (REAL) { fitP.add(world.webOffset); }
         take(fitP, ringReach(finalMass[ent.k]) * 0.8);
       }
     }
@@ -3644,7 +3662,7 @@ export function create(container, state, opts = {}) {
     mode = m;
     offset.dirty = true;
     labelControls();
-    stage.setIdleDrift(!local && mode === "3d"); // 2D holds still
+    stage.setIdleDrift(!local && mode === "3d" && !world?.anchored); // 2D and a walker's view hold still
     orbit.pointers.clear();
     if (mode === "3d") { liveHome(); }
     glideTo(bestPose(mode), MODE_MS, true);
@@ -3674,7 +3692,7 @@ export function create(container, state, opts = {}) {
     introSize = stage.size();
   }
   function onOrbitKey(ev) {
-    if (state.view !== "web" || ev.defaultPrevented || ev.metaKey || ev.ctrlKey || ev.altKey) { return; }
+    if (roam?.active || state.view !== "web" || ev.defaultPrevented || ev.metaKey || ev.ctrlKey || ev.altKey) { return; }
     const tag = (ev.target && ev.target.tagName) || "";
     if (["INPUT", "SELECT", "TEXTAREA"].includes(tag)) { return; }
     if (ev.key === "Home" || (ev.key === "Escape" && !state.selection)) { ev.preventDefault(); bestView(); cue("sweep", { best: true }); }
@@ -3711,6 +3729,27 @@ export function create(container, state, opts = {}) {
     state.replacePlace((section) => create(section, state, { choice }))) : null;
   ctrl.append(modeBtn, bestBtn);
   container.appendChild(ctrl);
+  const roam = REAL ? createRoam(container, stage, world, t, () => {
+    const going = orbit.glide;
+    if (stage.flying || going?.lock || !world.canWalk()) { return false; }
+    orbit.glide = null;
+    state.pause();
+    if (state.selection) { state.select(null); }
+    world.models.close(false);
+    setHover(null);
+    orbit.pending.set(0, 0);
+    orbit.pointers.clear();
+    return going ? { eye: new THREE.Vector3(0, 0, going.d1).applyQuaternion(going.qb).add(going.t1), target: going.t1 } : true;
+  }, (shift, back) => {
+    REAL_AIM.add(shift);
+    orbit.best = false;
+    stage.setIdleDrift(false);
+    moved = lookDirty = labelsDirty = offset.dirty = true;
+    if (back) {
+      const eye = back.eye.sub(back.target);
+      glideTo({ q: quatOf(eye.clone().normalize(), UP), d: eye.length(), fov: stage.camera.fov, target: back.target }, 1600);
+    }
+  }, () => mode, () => Boolean(orbit.glide)) : null;
   function labelControls() {
     bestText.textContent = t("web.best");
     bestBtn.setAttribute("aria-label", t("web.best"));
@@ -3875,9 +3914,10 @@ export function create(container, state, opts = {}) {
 
   const offs = [
     onAssistant(() => { offset.dirty = true; }),
-    state.on("time", () => { moved = true; }),
+    state.on("time", () => { roam?.exit(); moved = true; }),
     state.on("moment", () => { moved = true; labelsDirty = true; }),
     state.on("select", (sel) => {
+      if (sel) { roam?.exit(); }
       admitForced();
       if (REAL && sel) { world.models.close(false); } // one card at a time
       lookDirty = true; selDirty = true; labelsDirty = true; offset.dirty = true;
@@ -3893,7 +3933,7 @@ export function create(container, state, opts = {}) {
       }
     }),
     state.on("entity", () => { labelsDirty = true; if (big) { admitForced(); lookDirty = true; } }),
-    state.on("wmode", (m) => setMode(m)),
+    state.on("wmode", (m) => { roam?.exit(); setMode(m); }),
     state.on("picks", () => { admitForced(); lookDirty = true; labelsDirty = true; selDirty = true; }),
     state.on("greet", (g) => { // the Cloud Isles skin: a greeting figure turns toward the viewer and waves (sound.js)
       if (!ISLES || !g || !entIndex.has(g.id)) { return; }
@@ -3904,7 +3944,7 @@ export function create(container, state, opts = {}) {
       const ent = id && entIndex.has(id) ? E[entIndex.get(id)] : null;
       if (ent && ent.planet && ent.planet.refigure) { ent.planet.refigure(); }
     }),
-    state.on("lang", () => { langDirty = true; selDirty = true; labelControls(); if (hoverHit) { const h = hoverHit; hoverHit = null; setHover(h); } }),
+    state.on("lang", () => { langDirty = true; selDirty = true; labelControls(); roam?.label(); if (hoverHit) { const h = hoverHit; hoverHit = null; setHover(h); } }),
     state.on("motion", (v) => { stage.setReducedMotion(v); offset.dirty = true; M.forEach((mm) => { mm.birth = BIRTH_NONE; }); lookDirty = true; }),
   ];
 
@@ -3920,6 +3960,8 @@ export function create(container, state, opts = {}) {
   measure(shownAt);
   troughList = topTroughs();
   placeAll(1);
+  // Restore the web and camera together, before drawing anything at the old origin.
+  const restoredView = roam?.restore();
   for (const ent of E) { if (ent.planet && ent.present) { ent.presence = 1; ent.planet.setRadius(ent.radius); } }
   drawLooks();
   placeNebula();
@@ -3936,15 +3978,17 @@ export function create(container, state, opts = {}) {
     stage.camera.position.fromArray(handed.position);
     stage.camera.up.fromArray(handed.up || [0, 1, 0]);
     stage.camera.lookAt(stage.controls.target);
-  } else if (local || state.options.intro === false) { // straight to the mode's best view
-    const pose = bestPose(mode);
-    stage.controls.target.copy(pose.target);
-    stage.camera.position.copy(pose.target).addScaledVector(mode === "3d" ? VIEW_DIR : UP, pose.d);
-    stage.camera.up.copy(mode === "3d" ? UP : TOP_UP);
-  } else {
-    introTo(3200);
+  } else if (!restoredView) {
+    if (local || world?.resuming || world?.anchored || state.options.intro === false) {
+      const pose = bestPose(mode);
+      stage.controls.target.copy(pose.target);
+      stage.camera.position.copy(pose.target).addScaledVector(mode === "3d" ? VIEW_DIR : UP, pose.d);
+      stage.camera.up.copy(mode === "3d" ? UP : TOP_UP);
+    } else {
+      introTo(3200);
+    }
   }
-  stage.setIdleDrift(!local && mode === "3d"); // 2D holds still
+  stage.setIdleDrift(!local && mode === "3d" && !world?.anchored && !world?.resuming);
   stage.onFirstFrame(() => { state.markReady("web"); flatMay = true; makeFlatSoon(); });
   // the arrival after the real skin's easter egg (gather.js): the egg's world, still moving away, gives
   // way to the user's body while the camera goes on pulling back and the other planets gather in
@@ -4131,7 +4175,7 @@ export function create(container, state, opts = {}) {
   }
   const egg = REAL ? createEgg({
     stage, container, landing: cosmosLanding,
-    canStart: () => mode === "3d" && state.view === "web" && !orbit.glide && !stage.flying,
+    canStart: () => !roam.active && mode === "3d" && state.view === "web" && !orbit.glide && !stage.flying,
     // the Cosmos web, built beside the town while the egg rises and swapped in where it lands
     prepare: (land) => (state.prepareLook ? state.prepareLook("cosmos", (section) => create(section, state, { look: "cosmos", landing: land })) : null),
   }) : null;
@@ -4164,11 +4208,12 @@ export function create(container, state, opts = {}) {
       // Arriving from the Universe view: a short fly-in to the whole web, framed at the size the stage
       // has now (it was shrunk to its empty section while hidden; under reduced motion the view is set at
       // once, with no flight left to correct it when the size comes back)
-      if (opts.arrive) { stage.resize(); introTo(700, 2.2); }
+      if (opts.arrive && !world?.anchored && !world?.resuming) { stage.resize(); introTo(700, 2.2); }
       stage.start();
       makeFlatSoon();
     },
     hide({ contextLost = false } = {}) {
+      roam?.exit();
       stage.stop();
       places?.hide();
       if (contextLost && egg) { egg.dispose(); }
@@ -4180,6 +4225,7 @@ export function create(container, state, opts = {}) {
     resize() { stage.resize(); offset.dirty = true; offset.w = 0; if (arrival) { arrival.resize(); } },
     dispose() {
       flatStop();
+      roam?.dispose();
       places?.dispose();
       if (REAL) { document.removeEventListener("visibilitychange", webVisibility); }
       if (chatter) { chatter.dispose(); }

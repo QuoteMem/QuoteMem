@@ -2,22 +2,58 @@
 // QuoteMem; every route answers through a handler and the server records the
 // requests and the most requests it had in flight at once.
 import { spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
+import { createRequire } from 'node:module';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
+import { blockedPort } from '../config.mjs';
+
 export const CORE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const { listenerProof, plainAddress } = await import(pathToFileURL(path.join(CORE, 'listener.mjs')).href);
-const { powershellEnv, powershellPath } = await import(pathToFileURL(path.join(CORE, 'proc.mjs')).href);
+const { bootTime, powershellEnv, powershellPath } = await import(pathToFileURL(path.join(CORE, 'proc.mjs')).href);
 
 // No test starts a real memory service: settings resolved from this process's
 // environment (and every child that inherits it) keep autostart off. The
 // autostart tests pass their own environment with a stub uvx.
 process.env.QUOTEMEM_AUTOSTART ??= '0';
 export const TOKEN = 'qm-core-test-token-5d2b';
+
+let taken = 0;
+
+/**
+ * A loopback port for a service that a test starts later; nothing listens on it. Two test files that run at
+ * the same time never get the same one: each process counts through a block of its own, below the ports that
+ * the operating systems hand out by themselves.
+ */
+export async function freePort() {
+  for (;;) {
+    const port = 10_000 + (process.pid % 300) * 20 + taken++ % 20;
+    if (blockedPort(port)) continue;
+    const probe = net.createServer();
+    const free = await new Promise((resolve) => {
+      probe.once('error', () => resolve(false));
+      probe.listen(port, '127.0.0.1', () => probe.close(() => resolve(true)));
+    });
+    if (free) return port;
+  }
+}
+
+/** Keep the test listener on the requested port or an assigned one that fetch can use. */
+export async function listen(server, port = 0, host = '127.0.0.1') {
+  for (;;) {
+    server.listen(port, host);
+    await once(server, 'listening');
+    const bound = server.address().port;
+    if (port || !blockedPort(bound)) return bound;
+    await new Promise((resolve) => server.close(resolve));
+  }
+}
 
 // No test may touch the real profile's ~/.quotemem: every test that gives
 // the code a home of its own sets HOME and USERPROFILE (Windows reads
@@ -61,6 +97,13 @@ export const WINDOWS_ENV = process.platform === 'win32'
   : {};
 
 export const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// A limit that only ends a hang: no computer is this slow, and no passing test waits for it.
+export const HANG_MS = 120_000;
+
+// A service that is down: a port below those a server on port 0 gets. The port of a
+// server just closed is free for any other test's server.
+export const DOWN_URL = 'http://127.0.0.1:2';
 
 // The forget wait of a turn whose forget outcome a test reads in that turn.
 // A prompt that asks to forget waits for the background sender, which on
@@ -161,6 +204,86 @@ export async function waitFor(check, ms = 5000, what = 'condition') {
 }
 
 /**
+ * Holds the background starts (proc.mjs spawnDetachedAsync) of the processes
+ * that run with `env`, as a slow computer does: a start asked for after
+ * `hold()` waits until `release()`, or until the test `t` has ended.
+ */
+export function heldStarts(t, dir) {
+  const file = path.join(dir, `hold-${randomUUID()}`);
+  const release = () => fs.rmSync(file, { force: true });
+  t.after(release);
+  const hold = () => fs.writeFileSync(file, '');
+  return { env: { QUOTEMEM_TEST_LAUNCH_HOLD: file }, hold, release };
+}
+
+/**
+ * Simulated Windows for hook processes that run with `env`, where the proof of a service's
+ * address record never comes: its worker does not run (core/autostart.mjs recordProof).
+ * `record(home, port)` records a service on `port` in the data folder of `home`; `noted()` tells
+ * how many of those workers were asked for and the longest any one wait of the processes could
+ * take (ms), since `record`.
+ */
+export function unprovedWindows(dir) {
+  const id = randomUUID();
+  const file = path.join(dir, `waits-${id}`);
+  const preload = path.join(dir, `windows-${id}.cjs`);
+  fs.writeFileSync(preload, `
+    const workers = require('node:worker_threads');
+    const { appendFileSync } = require('node:fs');
+    const { wait } = Atomics;
+    const note = (word) => appendFileSync(${JSON.stringify(file)}, word + '\\n');
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    workers.Worker = class { constructor() { note('worker'); } on() {} unref() {} terminate() {} };
+    require('node:module').syncBuiltinESMExports();
+    Atomics.wait = (state, index, value, ms) => { note(ms); return wait(state, index, value, ms); };
+  `);
+  const record = (home, port) => {
+    const dataDir = path.join(home, 'service');
+    fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(path.join(home, '.quotemem'), { recursive: true, mode: 0o700 });
+    const write = (name, text) => fs.writeFileSync(name, text, { mode: 0o600 });
+    write(path.join(home, '.quotemem', 'service.env'), `QUOTEMEM_DATA_DIR=${dataDir}\n`);
+    write(path.join(dataDir, 'service.json'), JSON.stringify({
+      format_version: 1, url: `http://127.0.0.1:${port}`, pid: process.pid,
+      nonce: 'a'.repeat(32), boot_ms: bootTime(),
+    }));
+    fs.writeFileSync(file, '');
+  };
+  const noted = () => {
+    const lines = fs.readFileSync(file, 'utf8').split('\n').filter(Boolean);
+    return {
+      workers: lines.filter((line) => line === 'worker').length,
+      longest: Math.max(0, ...lines.map(Number).filter(Number.isFinite)),
+    };
+  };
+  const options = `--require "${preload.replaceAll('\\', '/')}"`;
+  return { env: { NODE_OPTIONS: options, QUOTEMEM_AUTOSTART: '0' }, record, noted };
+}
+
+/**
+ * `server` (stubServer) as a service on another computer: `url` names it by a host name,
+ * which only a program that runs with `env` (or this process, after this call) resolves
+ * to it.
+ */
+export function onAnotherComputer(server, dir) {
+  const preload = path.join(dir, `names-${randomUUID()}.cjs`);
+  fs.writeFileSync(preload, `
+    const dns = require('node:dns');
+    const { lookup } = dns;
+    dns.lookup = (name, options, done = options) => {
+      if (name !== 'memory.example') return lookup(name, options, done);
+      const all = typeof options === 'object' && options?.all;
+      process.nextTick(() => (all ? done(null, [{ address: '127.0.0.1', family: 4 }]) : done(null, '127.0.0.1', 4)));
+    };
+  `);
+  createRequire(import.meta.url)(preload);
+  return {
+    url: `http://memory.example:${server.port}`,
+    env: { NODE_OPTIONS: `--require "${preload.replaceAll('\\', '/')}"` },
+  };
+}
+
+/**
  * The text of every file under `dir`, read while background processes
  * (a flusher, an idle waiter) may still write and remove files there: a file
  * or folder that vanished between the listing and the read is skipped.
@@ -184,6 +307,13 @@ export function treeTexts(dir) {
   };
   walk(dir);
   return out;
+}
+
+/** What the programs of one state folder logged so far: the faults, then the debug lines. */
+export function logText(stateDir) {
+  return ['quotemem.log', 'quotemem.debug.log'].map((name) => {
+    try { return fs.readFileSync(path.join(stateDir, name), 'utf8'); } catch { return ''; }
+  }).join('');
 }
 
 /**
@@ -266,6 +396,14 @@ export async function stubServer(handlers = {}, port = 0, { token = TOKEN } = {}
         inflight -= 1;
         return;
       }
+      // Header-only privacy probes are recorded when a test supplies the handler.
+      if (req.url === '/agent/status' && !handlers[req.url]
+          && req.headers['x-quotemem-status'] === 'headers') {
+        inflight -= 1;
+        res.writeHead(200, { connection: 'close' });
+        res.end('{}');
+        return;
+      }
       // Nor is a plugin's read of a message's forget requests (core/forget.mjs
       // FORGET_READ_ROUTE), unless a test gives the route a handler of its
       // own: the stub then answers as the service's parse would (serviceRead).
@@ -292,8 +430,7 @@ export async function stubServer(handlers = {}, port = 0, { token = TOKEN } = {}
       res.end(JSON.stringify(answer.body ?? {}));
     });
   });
-  await new Promise((resolve) => server.listen(port, '127.0.0.1', resolve));
-  const bound = server.address().port;
+  const bound = await listen(server, port);
   return {
     url: `http://127.0.0.1:${bound}`,
     port: bound,
@@ -316,14 +453,10 @@ export async function testSettings(url, stateDir, extra = {}, env = {}) {
   return Object.assign(settings, extra);
 }
 
-/** A log that records lines. */
+import { makeLog } from '../log.mjs';
+
 export function memoryLog(lines = []) {
-  return {
-    lines,
-    warn(message) { lines.push(`[quotemem] ${message}`); },
-    warnOnce(_key, message) { lines.push(`[quotemem] ${message}`); },
-    debug(message) { lines.push(`[quotemem] debug: ${message}`); },
-  };
+  return { lines, ...makeLog({ debug: true }, (line) => lines.push(line)) };
 }
 
 export const HIT = (id, text, extra = {}) => ({
@@ -332,6 +465,14 @@ export const HIT = (id, text, extra = {}) => ({
   created_at: '2026-11-01T10:00:00Z',
   ...extra,
 });
+
+/** Fail every write of this process, as a disk without room does, until the returned function is called. */
+export function fillDisk() {
+  const { writeSync, writeFileSync } = fs;
+  const refused = () => { throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' }); };
+  Object.assign(fs, { writeSync: refused, writeFileSync: refused });
+  return () => Object.assign(fs, { writeSync, writeFileSync });
+}
 
 /** A prepare answer with one target, and the confirmation the client must echo. */
 export function plan(body, memoryIds = ['01JX00000000000000000000F1']) {

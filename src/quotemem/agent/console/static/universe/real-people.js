@@ -1,4 +1,4 @@
-/* QuoteMem memory universe: the real skin's people and animals.
+/* The real skin's people and animals.
 
    The rigged characters arrive with Phong materials (blind to image-based light). Each becomes a
    physically based material: its colour and normal maps, a roughness read from its own specular
@@ -99,6 +99,22 @@ function markCloth(geometry, materials) {
   geometry.setIndex(new THREE.BufferAttribute(order, 1));
 }
 
+// The colour of a cloth with this tag in these fabrics; a top of zero leaves it as it was.
+export const DYED = /* glsl */ `
+  vec3 qmDyed(vec3 original, float cloth, vec3 top, vec3 legs) {
+    if (cloth < 0.5 || top.r <= 0.0) { return original; }
+    vec3 dye = abs(cloth - 2.0) < 0.5 ? legs : top;
+    // Preserve the brass buttons, red shirt and the hoodie's black and white bands.
+    vec3 sc = sqrt(max(original, 0.0));
+    float amount = 0.94;
+    if (cloth > 4.5) { amount *= 1.0 - smoothstep(0.0, 0.08, sc.r - sc.b); }
+    else if (cloth > 3.5) { amount *= 1.0 - smoothstep(0.04, 0.10, sc.r - sc.g); }
+    else if (cloth > 2.5) { amount = smoothstep(0.06, 0.22, sc.b - sc.r); }
+    float weave = dot(original, vec3(0.213, 0.715, 0.072));
+    return mix(original, min(weave * dye, vec3(1.0)), amount);
+  }
+`;
+
 // Shared by head and body. Keep skin lighting, the sun rim and specular detail independent of dye.
 function personShader(std, spec, outfit) {
   std.onBeforeCompile = (sh) => {
@@ -113,7 +129,7 @@ function personShader(std, spec, outfit) {
     sh.fragmentShader = sh.fragmentShader
       .replace("#include <common>", `#include <common>
         uniform sampler2D uSpec; uniform vec3 uTop, uLegs, uWrap; uniform float uSunSide;
-        varying float vCloth;`)
+        varying float vCloth;${DYED}`)
       .replace("#include <map_fragment>", `#include <map_fragment>
         vec3 sc = sqrt(max(diffuseColor.rgb, 0.0));
         float mxc = max(sc.r, max(sc.g, sc.b)); float mnc = min(sc.r, min(sc.g, sc.b));
@@ -133,17 +149,7 @@ function personShader(std, spec, outfit) {
           diffuseColor.rgb = mix(diffuseColor.rgb, grey * vec3(1.1, 1.0, 0.91), hair);
           skinMask *= 1.0 - hair;
         #endif
-        if (vCloth > 0.5 && uTop.r > 0.0) {
-          vec3 original = diffuseColor.rgb;
-          vec3 dye = abs(vCloth - 2.0) < 0.5 ? uLegs : uTop;
-          // Preserve the brass buttons, red shirt and the hoodie's black and white bands.
-          float amount = 0.94;
-          if (vCloth > 4.5) { amount *= 1.0 - smoothstep(0.0, 0.08, sc.r - sc.b); }
-          else if (vCloth > 3.5) { amount *= 1.0 - smoothstep(0.04, 0.10, sc.r - sc.g); }
-          else if (vCloth > 2.5) { amount = smoothstep(0.06, 0.22, sc.b - sc.r); }
-          float weave = dot(original, vec3(0.213, 0.715, 0.072));
-          diffuseColor.rgb = mix(original, min(weave * dye, vec3(1.0)), amount);
-        }`)
+        diffuseColor.rgb = qmDyed(diffuseColor.rgb, vCloth, uTop, uLegs);`)
       .replace("#include <roughnessmap_fragment>", `#include <roughnessmap_fragment>
         float specK = texture2D(uSpec, vMapUv).g;
         roughnessFactor = clamp(mix(0.95, 0.14, pow(specK, 0.75)), 0.08, 1.0);
@@ -438,13 +444,16 @@ const FABRICS = [
 ];
 const COLOURS = FABRICS[0].length - 1;
 
+// What figure `pick` wears in slot `slot`, as DYED takes it: [top, trousers].
+export function fabric(pick, slot) {
+  const [top, legs, ...pairs] = FABRICS[pick], dyes = slot ? pairs[slot - 1] : [];
+  return [top, legs].map((k, i) => new THREE.Color(dyes[i] || 0).multiplyScalar(1 / k));
+}
+
 // Keep the uniforms themselves when freeing a colour for somebody already on screen.
 function colour(outfit, slot) {
-  const fabric = FABRICS[outfit.pick];
-  const [top, legs] = slot ? fabric[slot + 1] : [];
   outfit.slot = slot;
-  outfit.top.value = new THREE.Color(top || 0).multiplyScalar(1 / fabric[0]);
-  outfit.legs.value = new THREE.Color(legs || 0).multiplyScalar(1 / fabric[1]);
+  [outfit.top.value, outfit.legs.value] = fabric(outfit.pick, slot);
 }
 
 // The user's figure first, then first mention and id. Count what is actually worn, including
@@ -535,7 +544,7 @@ export function createCrowd(camera, M, shadowReach = Infinity) {
           return { s, d: at.distanceTo(camera.position) / M };
         }).sort((a, b) => a.d - b.d);
         ranked.forEach(({ s, d }, i) => {
-          const cast = i < NEAR_SHADOWS && d < shadowReach;
+          const cast = i < NEAR_SHADOWS && d < shadowReach && !s.aboard; // (nor does the car it sits in)
           if (s.casting !== cast) { s.casting = cast; s.person.traverse((o) => { if (o.isMesh) { o.castShadow = cast; } }); }
           s.far = d > FAR_ANIM;
         });

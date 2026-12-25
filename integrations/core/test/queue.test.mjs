@@ -10,7 +10,7 @@ import path from 'node:path';
 import { after, test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 
-import { CORE, TOKEN, WINDOWS_ENV, forgetTargetRefusal, memoryLog, plan, sleep, stubServer, tempDir, testSettings, waitFor } from './helpers.mjs';
+import { CORE, DOWN_URL, TOKEN, WINDOWS_ENV, forgetTargetRefusal, logText, memoryLog, plan, sleep, stubServer, tempDir, testSettings, waitFor } from './helpers.mjs';
 
 // The queue drains and prunes replay markers using process.env, even
 // when resolveSettings received an explicit per-test state directory.
@@ -26,7 +26,7 @@ after(() => {
 });
 
 const core = await import(pathToFileURL(path.join(CORE, 'index.mjs')).href);
-const { DiskQueue, PROBE_EVERY_MS, buildJobs, lockHeld, releaseLock, runFlusher, sha16, tryLock } = core;
+const { DiskQueue, PROBE_EVERY_MS, buildJobs, lockHeld, releaseLock, runFlusher, tryLock } = core;
 
 let dirSeq = 0;
 const newDir = () => path.join(root, `s${(dirSeq += 1)}`);
@@ -51,6 +51,16 @@ const forgetJob = (settings, statement, requestId = `test:S:forget:${statement.l
   nextAt: 0,
 });
 
+// Every queued job is due now.
+function makeDue(queue) {
+  for (const { file } of queue.entries()) fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, 'utf8')), nextAt: 0 }));
+}
+
+const droppedForget = (line, code) => {
+  const row = JSON.parse(line);
+  return row.event === 'forget-drop' && row.job && row.code === code;
+};
+
 /** Run a small ESM script in a child process; resolves with its exit code. */
 function runChild(source, env = {}) {
   const file = path.join(root, `child-${Math.random().toString(16).slice(2)}.mjs`);
@@ -62,6 +72,53 @@ function runChild(source, env = {}) {
   });
 }
 const coreUrl = pathToFileURL(path.join(CORE, 'index.mjs')).href;
+
+test('log lines name the file number and the request of the service, and nothing made from the words', async () => {
+  const named = (id) => ({ 'x-quotemem-request': id });
+  let adds = 0;
+  const server = await serve({
+    '/memory/add': ({ messages: [{ content }] }) => {
+      if (content !== 'Anneliese is my sister') return { status: 422, headers: named(content === 'fact 2' ? 'nmkjhgfdcb' : 'not an id'), body: { code: 'invalid_request' } };
+      adds += 1;
+      return adds === 1
+        ? { status: 202, headers: { ...named('bcdfghjkmn'), 'retry-after': '0' }, body: { status: 'pending' } }
+        : { headers: named('pqrstvwxzb'), body: { success: true, outcome: { added: 1 } } };
+    },
+    '/memory/forget/prepare': () => ({ status: 422, headers: named('zxwvtsrqpn'), body: { code: 'invalid_request' } }),
+  });
+  const settings = await testSettings(server.url, newDir(), { debug: true });
+  const queue = new DiskQueue(settings, memoryLog());
+  // A short numeric suffix also occurs in timestamps and queue numbers.
+  const jobs = [
+    addJob(settings, 'S', 1, 'Anneliese is my sister'),
+    addJob(settings, 'S', 2),
+    addJob(settings, 'S', 3),
+    forgetJob(settings, 'my old address', 'test:S:forget:private-request-suffix'),
+  ];
+  queue.enqueue(jobs);
+  const numbers = queue.entries().map((entry) => entry.number);
+  const keys = queue.entries().map((entry) => entry.key);
+  const log = memoryLog();
+  assert.equal(await runFlusher(settings, log), 'empty');
+  const said = log.lines.join('\n');
+  const rows = log.lines.map(JSON.parse);
+  const find = (event, i) => rows.find((row) => row.event === event && row.job === numbers[i]);
+  assert.equal(find('pending', 0).req, 'bcdfghjkmn');
+  assert.equal(find('stored', 0).req, 'pqrstvwxzb');
+  assert.equal(find('drop', 1).req, 'nmkjhgfdcb');
+  assert.equal(find('drop', 2).req, undefined);
+  assert.equal(find('forget-drop', 3).req, 'zxwvtsrqpn');
+  for (const row of [find('drop', 1), find('drop', 2), find('forget-drop', 3)]) {
+    assert.equal(row.status, 422);
+    assert.equal(row.code, 'invalid_request');
+  }
+  const privateIds = jobs.flatMap(({ request_id }) => [
+    request_id, core.sha16(request_id), request_id.split(':').at(-1),
+  ]);
+  for (const made of [...keys, ...privateIds, 'Anneliese', 'address']) {
+    assert.ok(!said.includes(made), `${made} in\n${said}`);
+  }
+});
 
 // ------------------------------------------------------------------ locks
 
@@ -250,7 +307,7 @@ test('flusher: async Add: acknowledged batches are read again unchanged, the nex
   assert.equal(queue.result(job.request_id).status, 'forgotten');
   assert.equal(queue.result(job.request_id).inChat, true, 'its note may say the service still checks the request');
   assert.equal(queue.entries().length, 0);
-  assert.ok(lines.some((l) => /pending .* read again in 1000 ms/.test(l)));
+  assert.ok(lines.some((l) => /pending.*"ms":1000/.test(l)));
 });
 
 test('flusher: async Add: a batch queued while saved batches wait for their next read is sent '
@@ -371,7 +428,7 @@ test('flusher: async Add: an acknowledged batch is never sent under a new id, an
   const lines = [];
   assert.equal(await runFlusher(settings, memoryLog(lines)), 'empty');
   assert.deepEqual(server.of('/memory/add').map((r) => r.body.request_id), [job.request_id, job.request_id, job.request_id], 'no rotated id after the acknowledgement');
-  assert.ok(lines.some((l) => /dropped: 422 operation_conflict/.test(l)));
+  assert.ok(lines.some((l) => /drop.*operation_conflict/.test(l)));
 
   // An acknowledged batch the service never confirms is dropped at the age limit.
   const silent = await serve({ '/memory/add': () => ({ status: 202, body: { success: true, status: 'pending' } }) });
@@ -383,26 +440,30 @@ test('flusher: async Add: an acknowledged batch is never sent under a new id, an
   assert.equal(await runFlusher(settings2, memoryLog(lines2)), 'empty');
   assert.equal(silent.of('/memory/add').length, 0);
   // Saved by the service: not lost, so not logged as dropped (REVISION 12.2).
-  assert.ok(lines2.some((l) => /batch \S+ is held by the service; no longer waiting for it to be confirmed stored/.test(l)), lines2.join('\n'));
-  assert.ok(!lines2.some((l) => /dropped/.test(l)), lines2.join('\n'));
+  assert.ok(lines2.some((l) => /abandoned/.test(l)), lines2.join('\n'));
+  assert.ok(!lines2.some((l) => /drop/.test(l)), lines2.join('\n'));
 
-  // One whose read keeps hanging is let go after acceptedMaxWaitMs, so the
-  // forget behind it runs.
+  // One whose read keeps hanging no longer holds the forget behind it after
+  // acceptedMaxWaitMs; it stays queued, and is read again until it is stored.
+  let hangs = true;
   const hung = await serve({
-    '/memory/add': () => ({ delay: 3000, body: { success: true } }),
+    '/memory/add': () => ({ delay: hangs ? 3000 : 0, body: { success: true } }),
     '/memory/forget/prepare': () => ({ body: { schema_version: 1, status: 'nothing_matched', confirmation: null, expires_at: null, candidates: [], decision: null } }),
     '/memory/search': () => ({ body: { data: [] } }),
   });
-  const settings3 = await testSettings(hung.url, newDir(), { acceptedReadTimeoutMs: 100, acceptedMaxWaitMs: 1500 });
+  const settings3 = await testSettings(hung.url, newDir(), { acceptedReadTimeoutMs: 100, acceptedMaxWaitMs: 1500, flusherMaxWaitMs: 5000 });
   const queue3 = new DiskQueue(settings3, memoryLog());
   const stuck = { ...addJob(settings3, 'S', 3), accepted: true, acceptedAt: Date.now() };
   const behind = forgetJob(settings3, 'my address');
   queue3.enqueue([stuck, behind]);
   const lines3 = [];
-  assert.equal(await runFlusher(settings3, memoryLog(lines3)), 'empty');
-  assert.ok(lines3.some((l) => /is held by the service; no longer waiting for it to be confirmed stored/.test(l)));
-  assert.ok(!lines3.some((l) => /dropped/.test(l)), lines3.join('\n'));
+  assert.equal(await runFlusher(settings3, memoryLog(lines3)), 'waiting');
+  assert.equal(lines3.filter((l) => /"passed"/.test(l)).length, 1, lines3.join('\n'));
+  assert.ok(!lines3.some((l) => /drop|abandoned/.test(l)), lines3.join('\n'));
   assert.equal(queue3.result(behind.request_id).status, 'nothing', 'the forget behind it ran');
+  hangs = false;
+  makeDue(queue3);
+  assert.equal(await runFlusher(settings3, memoryLog()), 'empty', 'stored in the end');
 });
 
 test('flusher: async Add: a slow read of an acknowledged batch is still pending, not an error', async () => {
@@ -432,7 +493,7 @@ test('flusher: async Add: a slow read of an acknowledged batch is still pending,
   const adds = server.of('/memory/add');
   assert.equal(adds.length, 3, 'saved, a slow read given up, then read again');
   assert.ok(adds.every((r) => r.body.request_id === job.request_id), 'never under a new id');
-  assert.ok(lines.some((l) => /pending .*; no answer within 300 ms, read again in 2000 ms/.test(l)), lines.join('\n'));
+  assert.ok(lines.some((l) => /pending.*"ms":2000/.test(l)), lines.join('\n'));
   assert.ok(!lines.some((l) => /retry|dropped/.test(l)), 'not an error');
   const prepareAt = server.of('/memory/forget/prepare')[0].at;
   assert.ok(prepareAt >= forget.created + core.FORGET_EARLIER_WAIT_MS - 50 && prepareAt < adds[2].at, 'the forget waited 2 s, then ran');
@@ -462,8 +523,8 @@ test('flusher: async Add: an acknowledged batch is not dropped while the service
   const lines = [];
   assert.equal(await runFlusher(settings, memoryLog(lines)), 'empty');
   assert.equal(server.of('/memory/add').length, 5);
-  assert.ok(!lines.some((l) => /dropped/.test(l)), lines.join('\n'));
-  assert.ok(lines.some((l) => /retry reading .* \(service_starting\)/.test(l)));
+  assert.ok(!lines.some((l) => /drop/.test(l)), lines.join('\n'));
+  assert.ok(lines.some((l) => /retry-read.*service_starting/.test(l)));
   assert.ok(server.of('/memory/forget/prepare')[0].at >= server.of('/memory/add')[4].at);
   assert.equal(queue.result(forget.request_id).status, 'forgotten');
 });
@@ -483,7 +544,7 @@ test('flusher: async Add: a saved batch waits while the batches before it comple
   queue.enqueue([addJob(settings, 'S', 1), addJob(settings, 'S', 2)]);
   const lines = [];
   assert.equal(await runFlusher(settings, memoryLog(lines)), 'empty');
-  assert.ok(!lines.some((l) => /dropped/.test(l)), lines.join('\n'));
+  assert.ok(!lines.some((l) => /drop/.test(l)), lines.join('\n'));
   const last = server.of('/memory/add').at(-1);
   assert.equal(last.body.messages[0].content, 'fact 2');
   assert.ok(last.at - t0 > 2500, 'confirmed later than the wait limit after it was saved');
@@ -506,7 +567,8 @@ test('flusher: the service\'s daily spend cap defers a batch until the reset, wi
   const job = core.readJson(entries[0].file);
   assert.equal(job.attempts, 0);
   assert.ok(job.nextAt >= before + 7_200_000 - 1000 && job.nextAt <= Date.now() + 7_200_000, 'sent again at the reset');
-  assert.ok(lines.some((l) => /daily spend cap; memory writes wait for its reset/.test(l)));
+  assert.ok(lines.some((l) => /capture-deferred/.test(l)));
+  assert.ok(Number(queue.state().cappedUntil) >= job.nextAt - 5, 'an answer that names no reset ends the cap at the retry');
   assert.equal(queue.startFlusher(), false, 'no flusher is started for a batch due hours later');
   assert.equal(core.deferMs({ retryAfter: '30' }), 60_000, 'at least a minute');
   assert.equal(core.deferMs({ data: { retry_after_seconds: 999_999 } }), 86_400_000, 'at most a day');
@@ -538,7 +600,7 @@ test('flusher: a batch the service holds back as busy waits without using its at
   queue.enqueue([b, addJob(settings, 'S', 3)]);
   const lines = [];
   assert.equal(await runFlusher(settings, memoryLog(lines)), 'empty');
-  assert.ok(!lines.some((l) => /dropped/.test(l)), lines.join('\n'));
+  assert.ok(!lines.some((l) => /drop/.test(l)), lines.join('\n'));
   const adds = server.of('/memory/add');
   const sentB = adds.filter((r) => r.body.messages[0].content === 'fact 2');
   assert.equal(sentB.length, 12, '10 busy answers, then saved (202), then stored (200)');
@@ -548,33 +610,106 @@ test('flusher: a batch the service holds back as busy waits without using its at
   assert.ok(adds[firstC].at >= sentB[10].at, 'not before the 202');
   assert.equal(queue.entries().length, 0);
 
-  // Busy for longer than the limit: dropped, with the time it waited.
+  // Busy for longer than a forget may be: it waits on, and is kept.
   const endless = await serve({ '/memory/add': () => ({ status: 429, body: { code: 'delivery_busy', retryable: true } }) });
-  const s2 = await testSettings(endless.url, newDir(), { retryBaseMs: 10, captureMaxAttempts: 2, captureBusyMaxWaitMs: 300 });
+  const s2 = await testSettings(endless.url, newDir(), { retryBaseMs: 10, captureMaxAttempts: 2, captureBusyMaxWaitMs: 300, flusherMaxWaitMs: 1000 });
   const q2 = new DiskQueue(s2, memoryLog());
-  q2.enqueue([addJob(s2, 'S', 1)]);
+  q2.enqueue([addJob(s2, 'S', 1), addJob(s2, 'S', 2)]);
   const log2 = [];
-  assert.equal(await runFlusher(s2, memoryLog(log2)), 'empty');
+  assert.equal(await runFlusher(s2, memoryLog(log2)), 'waiting');
   assert.ok(endless.of('/memory/add').length > 2, 'the busy answers used no attempts');
-  assert.ok(log2.some((l) => /batch \S+ dropped: delivery_busy for \d+ s$/.test(l)), log2.join('\n'));
-  assert.equal(q2.entries().length, 0);
+  assert.ok(endless.of('/memory/add').every((r) => r.body.messages[0].content === 'fact 1'), 'the next one keeps its place');
+  assert.ok(!log2.some((l) => /drop|"passed"/.test(l)), log2.join('\n'));
+  assert.equal(q2.entries().length, 2);
 
-  // Another retryable answer still uses an attempt, and ends the wait.
+  // Another retryable answer still uses an attempt, and ends the wait. After
+  // the last attempt the batch lets the others go on, and is sent again later.
   let stage = 0;
   const mixed = await serve({
-    '/memory/add': () => {
+    '/memory/add': (body) => {
+      if (body.messages[0].content === 'fact 2') return { body: { success: true, outcome: { added: 1 } } };
       stage += 1;
+      if (stage > 5) return { body: { success: true, outcome: { added: 1 } } };
       return stage <= 3 ? { status: 429, headers: { 'retry-after': '0' }, body: { code: 'delivery_busy' } } : { status: 503, headers: { 'retry-after': '0' }, body: { code: 'service_unhealthy' } };
     },
   });
-  const s3 = await testSettings(mixed.url, newDir(), { retryBaseMs: 10, captureMaxAttempts: 2 });
+  const s3 = await testSettings(mixed.url, newDir(), { retryBaseMs: 10, captureMaxAttempts: 2, flusherMaxWaitMs: 1000 });
   const q3 = new DiskQueue(s3, memoryLog());
-  q3.enqueue([addJob(s3, 'S', 1)]);
+  const troubled = addJob(s3, 'S', 1);
+  q3.enqueue([troubled, addJob(s3, 'S', 2)]);
   const log3 = [];
-  assert.equal(await runFlusher(s3, memoryLog(log3)), 'empty');
-  assert.equal(mixed.of('/memory/add').length, 5, '3 busy answers, then 2 attempts');
-  assert.ok(log3.some((l) => /dropped: service_unhealthy after 2 attempts/.test(l)), log3.join('\n'));
+  assert.equal(await runFlusher(s3, memoryLog(log3)), 'waiting');
+  const texts = () => mixed.of('/memory/add').map((r) => r.body.messages[0].content);
+  assert.deepEqual(texts(), [...Array(5).fill('fact 1'), 'fact 2'], '3 busy answers, 2 attempts, then the next batch');
+  assert.ok(log3.some((l) => /"passed".*service_unhealthy.*"attempts":2/.test(l)), log3.join('\n'));
+  assert.ok(!log3.some((l) => /drop/.test(l)), log3.join('\n'));
+  makeDue(q3);
+  assert.equal(await runFlusher(s3, memoryLog()), 'empty', 'stored once the service takes it');
+  assert.equal(mixed.of('/memory/add').at(-1).body.request_id, troubled.request_id);
 });
+
+test('flusher: while nothing answers, no batch is passed over or dropped, and all go in order once the service is back', async () => {
+  const down = await stubServer({});
+  const port = down.port;
+  await down.close();
+  const settings = await testSettings(`http://127.0.0.1:${port}`, newDir(), { retryBaseMs: 10, captureMaxAttempts: 2, flusherMaxWaitMs: 1000 });
+  const queue = new DiskQueue(settings, memoryLog());
+  queue.enqueue([1, 2, 3].map((n) => addJob(settings, 'S', n)));
+  const lines = [];
+  // Well more tries than the attempt limit.
+  assert.equal(await runFlusher(settings, memoryLog(lines)), 'waiting');
+  const head = JSON.parse(fs.readFileSync(queue.entries()[0].file, 'utf8'));
+  assert.ok(head.attempts > 2, JSON.stringify(head));
+  assert.equal(queue.entries().length, 3);
+  assert.ok(!lines.some((l) => /drop|"passed"/.test(l)), lines.join('\n'));
+  const up = await serve({ '/health': () => ({ body: { status: 'ok' } }), '/memory/add': () => ({ body: { success: true, outcome: { added: 1 } } }) }, port);
+  queue.noteContact();
+  assert.equal(await runFlusher(settings, memoryLog()), 'empty');
+  assert.deepEqual(up.of('/memory/add').map((r) => r.body.messages[0].content), ['fact 1', 'fact 2', 'fact 3']);
+});
+
+// As Windows answers while a virus scanner holds a file: every such call on a file of the
+// state folder fails for HELD_MS, then works again.
+const HELD_MS = 1500;
+const FILE_CALLS = [
+  ['readdirSync'], ['readFileSync'], ['utimesSync'], ['renameSync'], ['unlinkSync'],
+  ['openSync', 'linkSync'], ['readFileSync', 'openSync', 'linkSync', 'renameSync', 'unlinkSync', 'utimesSync', 'readdirSync'],
+];
+for (const [n, calls] of FILE_CALLS.entries()) {
+  const code = ['EPERM', 'EBUSY', 'EACCES'][n % 3];
+  test(`the sender waits out a file another process holds, and sends every batch (${code}: ${calls.join(', ')})`, async () => {
+    const server = await serve({ '/memory/add': () => ({ body: { success: true, outcome: { added: 1 } } }) });
+    const settings = await testSettings(server.url, newDir());
+    const queue = new DiskQueue(settings, memoryLog());
+    const jobs = [1, 2, 3].map((job) => addJob(settings, 'S', job));
+    queue.enqueue(jobs);
+    const inject = path.join(root, `held-${n}.mjs`);
+    fs.writeFileSync(inject, `
+      import fs from 'node:fs';
+      const end = Date.now() + ${HELD_MS};
+      for (const name of ${JSON.stringify(calls)}) {
+        const real = fs[name];
+        fs[name] = (file, ...rest) => {
+          if (Date.now() < end && String(file).startsWith(${JSON.stringify(settings.stateDir)})) throw Object.assign(new Error('held'), { code: '${code}' });
+          return real(file, ...rest);
+        };
+      }`);
+    const { idleWait, ...plain } = core.publicSettings(settings);
+    const exit = await new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, ['--import', pathToFileURL(inject).href, path.join(CORE, 'flusher.mjs')], {
+        stdio: 'ignore',
+        env: { ...WINDOWS_ENV, ...profile, PATH: process.env.PATH, QUOTEMEM_FLUSHER_SETTINGS: JSON.stringify(plain), QUOTEMEM_TOKEN: TOKEN },
+      });
+      child.on('error', reject);
+      child.on('exit', resolve);
+    });
+    assert.equal(exit, 0);
+    assert.equal(queue.entries().length, 0, 'nothing is left to the next chat');
+    const sent = server.of('/memory/add').map((r) => r.body.request_id);
+    assert.deepEqual([...new Set(sent)], jobs.map((job) => job.request_id), 'every batch, in order');
+    assert.equal(lockHeld(queue.lockFile), false);
+  });
+}
 
 test('flusher: forget outcomes (nothing matched, expired plan, refused request)', async () => {
   let confirms = 0;
@@ -602,7 +737,7 @@ test('flusher: forget outcomes (nothing matched, expired plan, refused request)'
   assert.deepEqual({ ...queue.result('r-expired'), at: 0 }, { status: 'incomplete', forgotten: 1, sentences: 0, earlier: 0, earlierSentences: 0, changed: 1, bundled: [], excluded: [], at: 0 });
   assert.equal(server.of('/memory/forget/prepare').filter((r) => r.body.request_id === 'r-expired').length, 2, 'an expired plan is prepared again once');
   assert.equal(queue.result('r-invalid').status, 'failed');
-  assert.ok(log.lines.some((l) => l.includes(`forget ${sha16('r-invalid')} dropped: 422 invalid_request`)));
+  assert.ok(log.lines.some((l) => droppedForget(l, 'invalid_request')));
 });
 
 const NOTHING = (candidates = []) => ({ body: { schema_version: 1, status: 'nothing_matched', confirmation: null, expires_at: null, candidates, decision: null } });
@@ -747,7 +882,7 @@ test('flusher: forget errors: a busy service resumes the same plan, a conflict i
   assert.equal(expired.code, 'operation_conflict');
   assert.equal(server.of('/memory/forget/prepare').filter((r) => r.body.request_id === 'r-expired').length, 2 * core.FORGET_CONFLICT_ATTEMPTS,
     'each attempt prepares once more after a conflict; then it is given up');
-  assert.ok(log.lines.some((l) => l.includes(`forget ${sha16('r-expired')} dropped: operation_conflict after 3 plans`)));
+  assert.ok(log.lines.some((l) => droppedForget(l, 'operation_conflict')));
   const note = core.forgetNote('my plan expired', expired);
   assert.match(note, /could not be completed or confirmed right now \(operation_conflict\)/);
   assert.match(note, /Do not say that it was forgotten, and do not say that nothing was deleted/);
@@ -834,6 +969,60 @@ test('flusher: a resent plan reports that its lost confirmation forgot a memory 
   }
 });
 
+test('flusher: a cap that is raised acts on the batch that met it and on what waits behind it', async () => {
+  let capped = true;
+  const server = await serve({
+    '/memory/add': () => (capped
+      ? { status: 429, headers: { 'retry-after': '60' }, body: { code: 'spend_cap_reached', status: 'deferred', retry_after_seconds: 60, reset_after_seconds: 43_200 } }
+      : { body: { success: true, outcome: { added: 1 } } }),
+    '/memory/forget/prepare': () => NOTHING(),
+    '/memory/search': () => ({ body: { data: [] } }),
+  });
+  const settings = await testSettings(server.url, newDir(), { captureMaxAttempts: 1, flusherMaxWaitMs: 10, retryBaseMs: 10 });
+  const queue = new DiskQueue(settings, memoryLog());
+  queue.enqueue([addJob(settings, 'S', 1)]);
+  const aMinuteLater = () => {
+    const [first] = queue.entries();
+    const job = core.readJson(first.file);
+    assert.ok(job.nextAt > Date.now() + 50_000 && job.nextAt <= Date.now() + 60_000, 'asked again in a minute, not at the reset');
+    for (const key of ['created', 'nextAt']) job[key] -= 60_000;
+    fs.writeFileSync(first.file, JSON.stringify(job));
+    return job;
+  };
+  for (let asked = 1; asked <= 3; asked += 1) {
+    assert.equal(await runFlusher(settings, memoryLog()), 'waiting');
+    assert.equal(server.of('/memory/add').length, asked);
+    assert.equal(aMinuteLater().attempts, 0, 'the cap uses up no attempt');
+  }
+  capped = false;
+  queue.enqueue([addJob(settings, 'S', 2), forgetJob(settings, 'green tea', 'r-raised', {})]);
+  assert.equal(await runFlusher(settings, memoryLog()), 'empty');
+  assert.deepEqual(server.of('/memory/add').slice(3).map((add) => add.body.messages[0].content), ['fact 1', 'fact 2']);
+  assert.equal(queue.result('r-raised').status, 'nothing');
+});
+
+test('flusher: a saved batch that asks often under the cap is held once until the reset', async () => {
+  const server = await serve({
+    '/memory/add': () => (server.of('/memory/add').length === 1
+      ? { status: 202, headers: { 'retry-after': '0' }, body: { success: true, status: 'pending' } }
+      : { status: 429, headers: { 'retry-after': '60' }, body: { code: 'spend_cap_reached', status: 'deferred', retry_after_seconds: 60, reset_after_seconds: 43_200 } }),
+  });
+  const settings = await testSettings(server.url, newDir(), { acceptedMaxWaitMs: 60_000, flusherMaxWaitMs: 1000 });
+  const queue = new DiskQueue(settings, memoryLog());
+  queue.enqueue([addJob(settings, 'S', 1)]);
+  const reset = Date.now() + 43_200_000;
+  for (let asked = 2; asked <= 5; asked += 1) {
+    assert.equal(await runFlusher(settings, memoryLog()), 'waiting');
+    assert.equal(server.of('/memory/add').length, asked);
+    const [held] = queue.entries();
+    const job = core.readJson(held.file);
+    for (const until of [job.acceptedAt, Number(queue.state().cappedUntil)]) assert.ok(Math.abs(until - reset) < 5000, 'held until the reset');
+    assert.ok(Math.abs(job.cappedMs - 43_200_000) < 5000, 'counted once');
+    // Nobody asks for hours: longer than a saved batch may stay unconfirmed.
+    fs.writeFileSync(held.file, JSON.stringify({ ...job, nextAt: Date.now() - 1 }));
+  }
+});
+
 test('flusher: under the spend cap a saved batch stays held past the reset; the forget behind it waits only briefly', async () => {
   let reset = 0;
   const server = await serve({
@@ -875,7 +1064,7 @@ test('flusher: under the spend cap a saved batch stays held past the reset; the 
   queue.setState({ ...state, cappedUntil: state.cappedUntil - HOUR });
   reset = Date.now();
   assert.equal(await runFlusher(settings, memoryLog(lines)), 'empty');
-  assert.ok(!lines.some((l) => /dropped/.test(l)), lines.join('\n'));
+  assert.ok(!lines.some((l) => /drop/.test(l)), lines.join('\n'));
   const read = server.of('/memory/add').at(-1);
   assert.ok(read.at >= reset, 'read again after the reset');
   assert.equal(queue.entries().length, 0);
@@ -895,35 +1084,36 @@ test('flusher: one that loses its lock stops before its next job', async () => {
   assert.equal(server.of('/memory/add').length, 1, 'the second job is left to the new owner');
   assert.equal(queue.entries().length, 1);
   assert.ok(fs.existsSync(queue.lockFile), 'the other owner keeps its lock');
-  assert.ok(log.lines.some((l) => /lost its lock/.test(l)));
+  assert.ok(log.lines.some((l) => /flusher-lock-lost/.test(l)));
   fs.unlinkSync(queue.lockFile);
 });
 
 test('flusher: drop rules, refused token, interrupted attempts and other services', async () => {
-  // Non-retryable answers drop at once; repeated 500s after the attempt cap.
+  // Non-retryable answers drop at once; repeated 500s never do.
   const failing = await serve({
     '/memory/add': (body) => (body.messages[0].content.includes('invalid') ? { status: 422, body: { code: 'invalid_request' } } : { status: 500, body: { code: 'internal' } }),
   });
-  const settings = await testSettings(failing.url, newDir(), { retryBaseMs: 10, captureMaxAttempts: 3 });
+  const settings = await testSettings(failing.url, newDir(), { retryBaseMs: 10, captureMaxAttempts: 3, flusherMaxWaitMs: 5000 });
   const queue = new DiskQueue(settings, memoryLog());
   const title = 'Wallaby-Way-4207';
   queue.enqueue([addJob(settings, title, 1, 'invalid'), addJob(settings, title, 2)]);
   const log = memoryLog();
-  assert.equal(await runFlusher(settings, log), 'empty');
+  assert.equal(await runFlusher(settings, log), 'waiting');
   assert.equal(failing.of('/memory/add').length, 4);
+  assert.equal(queue.entries().length, 1, 'the one the service could not save is kept');
   assert.ok(log.lines.every((line) => !line.includes(title)));
-  assert.ok(log.lines.some((l) => /dropped: 422 invalid_request/.test(l)));
-  assert.ok(log.lines.some((l) => /dropped: internal after 3 attempts/.test(l)));
+  assert.ok(log.lines.some((l) => /drop.*invalid_request/.test(l)));
+  assert.ok(log.lines.some((l) => /"passed".*internal.*"attempts":3/.test(l)));
 
   // A refused token pauses the queue; the flusher does not wait 10 minutes.
   const refusing = await serve({ '/memory/add': () => ({ status: 401, body: { code: 'unauthorized' } }) });
   const s2 = await testSettings(refusing.url, newDir(), { flusherMaxWaitMs: 1000 });
   const q2 = new DiskQueue(s2, memoryLog());
   q2.enqueue([addJob(s2, 'S', 1)]);
-  assert.equal(await runFlusher(s2, memoryLog()), 'waiting');
+  assert.equal(await runFlusher(s2, memoryLog()), 'paused');
   assert.ok(q2.state().pausedUntil > Date.now() + 500_000);
   assert.equal(q2.entries().length, 1, 'the batch is kept');
-  assert.equal(await runFlusher(s2, memoryLog()), 'waiting', 'a new flusher respects the pause');
+  assert.equal(await runFlusher(s2, memoryLog()), 'paused', 'a new flusher respects the pause');
   assert.equal(q2.startFlusher(), false, 'no background flusher is started while the queue is paused');
   assert.equal(refusing.of('/memory/add').length, 1);
 
@@ -999,8 +1189,7 @@ test('background flusher: a short-lived hook process queues and exits; the detac
   assert.equal(queue.entries().length, 0);
   await sleep(100);
   assert.equal(server.of('/memory/add').length, 3, 'nothing sent twice');
-  const logFile = path.join(stateDir, 'quotemem.log');
-  if (fs.existsSync(logFile)) assert.ok(!fs.readFileSync(logFile, 'utf8').includes(TOKEN));
+  assert.ok(!logText(stateDir).includes(TOKEN));
   assert.equal(queue.startFlusher(), false, 'nothing queued: no flusher');
 });
 
@@ -1095,7 +1284,7 @@ test('flusher: async Add: reads back off to at most 3 s, and the service\'s Retr
   const lines = [];
   assert.equal(await runFlusher(settings, memoryLog(lines)), 'empty');
   // The schedule: 1 s, 2 s, then capped at 3 s; after the Retry-After of 1 s, 1 s.
-  const planned = lines.map((line) => /read again in (\d+) ms/.exec(line)?.[1]).filter(Boolean).map(Number);
+  const planned = lines.map(JSON.parse).filter((r) => r.event === 'pending').map((r) => r.ms);
   assert.deepEqual(planned, [1000, 2000, 3000, 3000, 1000]);
   const gaps = server.of('/memory/add').slice(1).map((r, i) => r.at - server.of('/memory/add')[i].at);
   assert.equal(gaps.length, 5);
@@ -1400,7 +1589,7 @@ test('in-chat forget: what it removed beyond the plugin\'s own forget of the sam
 });
 
 test('in-chat forget: an outcome whose plugin forget still runs waits for it; one that removed nothing beyond it is not told', async () => {
-  const settings = await testSettings('http://127.0.0.1:9', newDir());
+  const settings = await testSettings(DOWN_URL, newDir());
   const queue = new DiskQueue(settings, memoryLog());
   const key = core.requestKey('my old address');
   queue.enqueue([forgetJob(settings, 'my old address', 'r-address', { inChat: true })]);
@@ -1437,12 +1626,12 @@ test('a delayed choice carries the receipt to its own session without the words'
   assert.equal(queue.takeChoice('test:B'), null);
   const choice = queue.takeChoice('test:A');
   assert.deepEqual(choice.receipt, { memories_forgotten: 1, sentences_forgotten: 0 });
-  assert.match(forgetChoiceNote([{ n: 1, statement: '工作室' }], choice.receipt), /1 stored memory was forgotten.*工作室/s);
+  assert.match(forgetChoiceNote({ choices: [{ n: 1, statement: '工作室' }], receipt: choice.receipt }), /1 stored memory was forgotten.*工作室/s);
   assert.equal(queue.takeChoice('test:A'), null);
 });
 
 test('in-chat forget keeps incomplete outcomes and their counts through the queue', async () => {
-  const settings = await testSettings('http://127.0.0.1:9', newDir());
+  const settings = await testSettings(DOWN_URL, newDir());
   const queue = new DiskQueue(settings, memoryLog());
   const words = 'my old library card';
   const key = core.requestKey(words);
@@ -1464,7 +1653,7 @@ test('in-chat forget keeps incomplete outcomes and their counts through the queu
 });
 
 test('in-chat forget: a question about a part of a memory stays one through the queue', async () => {
-  const settings = await testSettings('http://127.0.0.1:9', newDir());
+  const settings = await testSettings(DOWN_URL, newDir());
   const queue = new DiskQueue(settings, memoryLog());
   await queue.addChatForgets(core.chatForgetsOf({ agent: { forgets: [
     { request: 'my old locker 12', status: 'which_one', part_only: true, message: 'Which part?\nThe locker is 40, not 12.' },
@@ -1494,7 +1683,7 @@ const readable = (settings) => fs.readdirSync(settings.stateDir, { recursive: tr
   .filter((name) => name.endsWith('.json') && fs.statSync(name).isFile()).map((name) => fs.readFileSync(name, 'utf8')).join('\n');
 
 test('still mentioned: an in-chat forget keeps the memories sealed, then names them and asks once', async () => {
-  const settings = await testSettings('http://127.0.0.1:9', newDir());
+  const settings = await testSettings(DOWN_URL, newDir());
   const queue = new DiskQueue(settings, memoryLog());
   const given = async (row) => {
     await queue.addChatForgets(core.chatForgetsOf({ agent: { forgets: [{ request: 'my zebra', status: 'forgotten', forgotten: 1, ...row }] } }));
@@ -1531,7 +1720,7 @@ test('still mentioned: an in-chat forget keeps the memories sealed, then names t
 });
 
 test('in-chat forget: a request inside a long message tells what was done and what was left, and asks nothing', async () => {
-  const settings = await testSettings('http://127.0.0.1:9', newDir());
+  const settings = await testSettings(DOWN_URL, newDir());
   const queue = new DiskQueue(settings, memoryLog());
   const note = async (...rows) => {
     await queue.addChatForgets(core.chatForgetsOf({ agent: { forgets: rows.map((row) => ({ request: 'my zebra', message: 'zebra?', ...row })) } }));
@@ -1579,12 +1768,33 @@ test('in-chat forget: a sentence the service could not read reaches the next pro
   assert.deepEqual(await told(done('my zebra'), open('Please drop my zebra.'), open('And the lion?')), { statuses: ['forgotten', 'not_done'], lines: 1 });
 });
 
-test('still mentioned: an entry an older plugin kept, a damaged one, and one a later forget overtook name none', async () => {
-  const settings = await testSettings('http://127.0.0.1:9', newDir());
+test('an outcome names memories for its note only: its file holds no statement', async () => {
+  const settings = await testSettings(DOWN_URL, newDir());
+  const queue = new DiskQueue(settings, memoryLog());
+  for (const [id, result] of Object.entries({
+    done: { status: 'forgotten', forgotten: 2, matched: 'The zebra is called Zoe.', bundled: ['The zebra lives in Rome.'], excluded: [{ statement: 'The zebra is no lion.', why: 'negated' }] },
+    nothing: { status: 'nothing', closest: ['The zebra likes hay.'] },
+  })) {
+    queue.writeResult(id, result);
+    assert.doesNotMatch(readable(settings), /zebra/);
+    assert.deepEqual({ ...queue.result(id), at: 0 }, { ...result, at: 0 });
+    const file = queue.resultFile(id);
+    const whole = fs.readFileSync(file, 'utf8');
+    fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(whole), sealed: 'AAAA' }));
+    assert.equal(core.forgetNote('it', queue.result(id)), core.forgetNote('it', { ...JSON.parse(whole), sealed: undefined }), 'a damaged one gives its counts');
+    fs.writeFileSync(file, whole);
+    queue.markResultRead(id);
+    assert.equal(queue.result(id).status, result.status);
+    assert.doesNotMatch(JSON.stringify(queue.result(id)), /zebra/);
+  }
+});
+
+test('still mentioned: an entry with no names, a damaged one, and one a later forget overtook name none', async () => {
+  const settings = await testSettings(DOWN_URL, newDir());
   const queue = new DiskQueue(settings, memoryLog());
   const plain = core.chatForgetNote([{ status: 'forgotten', forgotten: 1 }]);
   const row = { at: Date.now(), status: 'forgotten', forgotten: 1, withheld: 0, bundled: 0 };
-  for (const extra of [{}, { sealedStill: 'AAAA', stillMore: 2 }]) {
+  for (const extra of [{}, { sealed: 'AAAA' }]) {
     await queue.addChatForgets([{ status: 'pending' }]);
     fs.writeFileSync(queue.chatForgetsFile, JSON.stringify({ version: 1, told: [], items: [{ ...row, ...extra }] }));
     assert.equal(core.chatForgetNote(await queue.takeChatForgets()), plain);
@@ -1660,7 +1870,7 @@ test('in-chat forget: a question the plugin\'s own forget asked is not asked aga
 });
 
 test('in-chat forget: an entry an older plugin kept still asks which memory is meant', async () => {
-  const settings = await testSettings('http://127.0.0.1:9', newDir());
+  const settings = await testSettings(DOWN_URL, newDir());
   const queue = new DiskQueue(settings, memoryLog());
   await queue.addChatForgets([{ status: 'pending' }]);
   fs.writeFileSync(queue.chatForgetsFile, JSON.stringify({ version: 1, told: [], items: [
@@ -1673,7 +1883,7 @@ test('in-chat forget: an entry an older plugin kept still asks which memory is m
 });
 
 test('in-chat forget reports a new incomplete outcome once when counts match', async () => {
-  const settings = await testSettings('http://127.0.0.1:9', newDir());
+  const settings = await testSettings(DOWN_URL, newDir());
   const queue = new DiskQueue(settings, memoryLog());
   const key = core.requestKey('my old library card');
   queue.writeResult('r-card', { status: 'forgotten', forgotten: 1, key });
@@ -1782,7 +1992,7 @@ test('in-chat forget: a failed forget by statement of the same request keeps its
 });
 
 test('in-chat forget: the same words asked again later are another request: only that request\'s own forget is taken from its outcome', async () => {
-  const settings = await testSettings('http://127.0.0.1:9', newDir());
+  const settings = await testSettings(DOWN_URL, newDir());
   const queue = new DiskQueue(settings, memoryLog());
   const key = core.requestKey('my cat\'s name');
   const outcome = { status: 'forgotten', forgotten: 2, withheld: 1, bundled: 0, earlier: true, key };
@@ -1807,7 +2017,7 @@ test('in-chat forget: the same words asked again later are another request: only
 });
 
 test('in-chat forget: other memories the plugin\'s own forget reported are not counted again; what it forgot whole is carried', async () => {
-  const settings = await testSettings('http://127.0.0.1:9', newDir());
+  const settings = await testSettings(DOWN_URL, newDir());
   const queue = new DiskQueue(settings, memoryLog());
   const WORDS = 'Sofia\'s name';
   const key = core.requestKey(WORDS);
@@ -1847,7 +2057,7 @@ test('flusher: a forget the service holds back as busy waits without using its a
   queue.enqueue([forgetJob(settings, 'my old address', 'r-held'), addJob(settings, 'S', 1)]);
   const lines = [];
   assert.equal(await runFlusher(settings, memoryLog(lines)), 'empty');
-  assert.ok(!lines.some((l) => /dropped/.test(l)), lines.join('\n'));
+  assert.ok(!lines.some((l) => /drop/.test(l)), lines.join('\n'));
   assert.deepEqual([queue.result('r-held').status, queue.result('r-held').forgotten], ['forgotten', 1]);
   const confirms = server.of('/memory/forget/confirm');
   assert.equal(confirms.length, 6);
@@ -1863,7 +2073,7 @@ test('flusher: a forget the service holds back as busy waits without using its a
   const log2 = [];
   assert.equal(await runFlusher(s2, memoryLog(log2)), 'empty');
   assert.ok(endless.of('/memory/forget/prepare').length > 2, 'the busy answers used no attempts');
-  assert.ok(log2.some((l) => l.includes(`forget ${sha16('r-endless')} dropped: `) && /delivery_busy for \d+ s$/.test(l)), log2.join('\n'));
+  assert.ok(log2.some((l) => droppedForget(l, 'delivery_busy')), log2.join('\n'));
   assert.deepEqual([q2.result('r-endless').status, q2.result('r-endless').code], ['failed', 'delivery_busy']);
 
   // Another retryable answer still uses an attempt, and starts the wait again.
@@ -1877,7 +2087,7 @@ test('flusher: a forget the service holds back as busy waits without using its a
   const log3 = [];
   assert.equal(await runFlusher(s3, memoryLog(log3)), 'empty');
   assert.equal(mixed.of('/memory/forget/prepare').length, 5, '3 busy answers, then 2 attempts');
-  assert.ok(log3.some((l) => l.includes(`forget ${sha16('r-mixed')} dropped: service_unhealthy after 2 attempts`)), log3.join('\n'));
+  assert.ok(log3.some((l) => droppedForget(l, 'service_unhealthy')), log3.join('\n'));
 });
 
 test('flusher: a forget, in-chat or not, waits behind a batch the service holds back as busy until it is saved', async () => {
@@ -1899,6 +2109,29 @@ test('flusher: a forget, in-chat or not, waits behind a batch the service holds 
     assert.ok(server.of('/memory/forget/prepare')[0].at >= adds.at(-1).at, `inChat ${inChat}: the forget never runs ahead of the batch before it`);
     assert.equal(queue.result(`r-behind-${inChat}`).status, 'forgotten');
   }
+});
+
+test('flusher: the first try that fails for a reason leaves a warning with the job and the service\'s request', async () => {
+  const down = await stubServer({});
+  const port = down.port;
+  await down.close();
+  const settings = await testSettings(`http://127.0.0.1:${port}`, newDir(), { retryBaseMs: 10, captureMaxAttempts: 30, flusherMaxWaitMs: 50 });
+  const lines = [];
+  const warnings = () => lines.map(JSON.parse).filter((row) => row.level === 'fault');
+  const queue = new DiskQueue(settings, memoryLog());
+  queue.enqueue([addJob(settings, 'S', 1)]);
+  assert.equal(await runFlusher(settings, memoryLog(lines)), 'waiting');
+  assert.deepEqual(warnings().map(({ event, code }) => [event, code]), [['retry', 'ECONNREFUSED']], 'tries for one reason, one warning');
+  assert.match(warnings()[0].job, /^\d{15}-/);
+  assert.ok(lines.length > 1, 'the later tries are debug lines');
+
+  // Another reason is told too, with the request that leads to the service's own line. A code
+  // that is no word of this log is named `other`.
+  lines.length = 0;
+  await serve({ '/memory/add': () => ({ status: 503, headers: { 'x-quotemem-request': 'bcdfghjkmn' }, body: { code: 'storage_full', retryable: true } }) }, port);
+  queue.noteContact();
+  assert.equal(await runFlusher(settings, memoryLog(lines)), 'waiting');
+  assert.deepEqual(warnings().map(({ event, code, req }) => [event, code, req]), [['retry', 'other', 'bcdfghjkmn']]);
 });
 
 test('flusher: after an outage, a hook that reaches the service makes the waiting jobs due at once; a job the service held back keeps its time', async () => {
@@ -1962,10 +2195,7 @@ test('flusher: while a job waits out an outage it asks GET /health at most every
   assert.equal(up.of('/memory/add').length, 1);
 
   // A hook starts a flusher for a due probe, even though the retry is far off.
-  const gone = await stubServer({});
-  const port2 = gone.port;
-  await gone.close();
-  const s2 = await testSettings(`http://127.0.0.1:${port2}`, newDir(), { retryBaseMs: 600_000, flusherMaxWaitMs: 1000 });
+  const s2 = await testSettings(DOWN_URL, newDir(), { retryBaseMs: 600_000, flusherMaxWaitMs: 1000 });
   const q2 = new DiskQueue(s2, memoryLog());
   q2.enqueue([addJob(s2, 'S', 1)]);
   assert.equal(await runFlusher(s2, memoryLog()), 'waiting');
@@ -1989,7 +2219,7 @@ test('flusher: while a job waits out an outage it asks GET /health at most every
 });
 
 test('buildJobs untimed: the id and body come from the words only, so a turn read again with other times keeps its id', () => {
-  const settings = { userId: 'quei', url: 'http://127.0.0.1:9' };
+  const settings = { stateDir: tempDir(), userId: 'quei', url: 'http://127.0.0.1:9' };
   const words = (time) => [{ role: 'user', content: 'My kite is orange.', ...(time === null ? {} : { timestamp: time }) }, { role: 'assistant', content: 'Noted.', ...(time === null ? {} : { timestamp: time }) }];
   const id = (time, untimed) => buildJobs(settings, 'cursor:c', 3, 3, words(time), Date.now(), { untimed })[0].request_id;
   assert.equal(id(1_000, true), id(2_000, true));
@@ -2464,7 +2694,7 @@ test('a reused macOS pid must match the recorded process start', { skip: process
 test('statementForgets: only finished outcomes count, never a file still being written', async () => {
   // REVISION 12.2: a `.tmp` file in the results folder was read as an outcome, so "an earlier
   // forget also forgot N" could count a result twice or one not finished.
-  const settings = await testSettings('http://127.0.0.1:9', newDir());
+  const settings = await testSettings(DOWN_URL, newDir());
   const queue = new DiskQueue(settings, memoryLog());
   const key = core.requestKey('my address');
   queue.writeResult('test:S:forget:a', { status: 'forgotten', forgotten: 1, sentences: 0, key, created: 1000 });
@@ -2487,7 +2717,7 @@ test('flusher: an Add answered "deleted" (its user was deleted after it was said
   assert.equal(server.of('/memory/add').length, 1, 'sent once, never again');
   assert.equal(queue.entries().length, 0);
   assert.equal(queue.state().storedAt, undefined, 'nothing was stored: no prompt waits on it');
-  assert.ok(lines.some((l) => /batch \S+ not stored: its user was deleted after it was said/.test(l)), lines.join('\n'));
+  assert.ok(lines.some((l) => /"event":"deleted"/.test(l)), lines.join('\n'));
 });
 
 test('nothing_matched ends an automatic request even with an almost identical hit', async () => {
@@ -2527,4 +2757,35 @@ test('the disk queue resumes the admitted confirmation after the service restart
   assert.equal(next.of('/memory/forget/prepare').length, 0);
   assert.deepEqual(next.of('/memory/forget/confirm')[0].body, first.of('/memory/forget/confirm')[0].body);
   assert.equal(new DiskQueue(settings, memoryLog()).result(job.request_id).status, 'forgotten');
+});
+
+test('a job stays queued until what became of it is written, and the same request asks for it again', async (t) => {
+  const server = await serve({
+    '/memory/add': () => ({ body: { success: true, agent: { forgets: [{ request: 'my tea', status: 'forgotten', forgotten: 1, withheld_spans: 0, bundled: 0, earlier: false }] } } }),
+    '/memory/forget/prepare': (body) => ({ body: plan(body, [M(1)]) }),
+    '/memory/forget/confirm': () => CONFIRMED('verified', [{ memory_id: M(1), outcome: 'verified' }]),
+  });
+  for (const [job, sent] of [[(settings) => addJob(settings, 'S', 1, 'Forget my tea.'), '/memory/add'],
+    [(settings) => forgetJob(settings, 'my tea', 'full-1'), '/memory/forget/prepare']]) {
+    const settings = await testSettings(server.url, newDir(), { retryBaseMs: 10 });
+    const queue = new DiskQueue(settings, memoryLog());
+    queue.enqueue([job(settings)]);
+    const real = fs.renameSync;
+    t.after(() => { fs.renameSync = real; });
+    let refused = 0;
+    fs.renameSync = (from, to) => {
+      if (refused === 0 && [queue.resultsDir, queue.chatForgetsFile].some((place) => String(to).startsWith(place))) {
+        refused += 1;
+        throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' });
+      }
+      return real(from, to);
+    };
+    const before = server.of(sent).length;
+    assert.equal(await runFlusher(settings, memoryLog()), 'empty');
+    fs.renameSync = real;
+    const asked = server.of(sent).slice(before).map(({ body }) => body.request_id);
+    assert.deepEqual([refused, asked.length, new Set(asked).size], [1, 2, 1]);
+    const [told] = sent === '/memory/add' ? await queue.takeChatForgets() : [queue.result('full-1')];
+    assert.deepEqual([told.status, told.forgotten], ['forgotten', 1]);
+  }
 });

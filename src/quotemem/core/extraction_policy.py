@@ -203,8 +203,6 @@ The review is frozen into the store's extraction policy when the store is create
 bootstrap installs one policy release, and a reopen with another one is refused. A store
 moves to another review by ``quotemem rebuild``.
 """
-DEFAULT_REVIEW: Final[ReviewMode] = "standard"
-"""The review of an ``agent`` store that names none: the targeted judge."""
 REVIEW_JUDGE_MODES: Final[Mapping[str, JudgeMode]] = MappingProxyType({
     "fast": "local-lean-v1", "standard": JUDGE_MODES["agent"], "full": "model",
 })
@@ -228,7 +226,7 @@ Both names carry out the same forget, through the one forget core
 (``service/forget_core.py``): the same request with the same votes ends the same in every Add
 mode. The names differ in one thing, how a later Add takes what the person says again
 (``learns_again``): ``explicit-request-v1`` is the full and lean-local modes'. A forget
-(``forgets_completely``, ``service/forget_statement.py``):
+(``service/forget_statement.py``):
 
 - the memories recording this Add's requests ("The user asked to forget that ...") are
   forgotten with the fact, so a memory made in the same Add never outlives the request;
@@ -246,25 +244,18 @@ mode. The names differ in one thing, how a later Add takes what the person says 
   restatement is still checked against the tombstone.
 """
 
-CHAT_FORGET_RULES: Final[Mapping[str, ChatForgetRule | None]] = MappingProxyType({
+CHAT_FORGET_RULES: Final[Mapping[str, ChatForgetRule]] = MappingProxyType({
     "full": "explicit-request-v1", "lean-local": "explicit-request-v1",
     "agent": "explicit-request-v2",
 })
-"""The in-chat forget rule of each Add mode; None carries out no in-chat
-request. Every Add mode carries them out (``ingestion/forget_requests.py``,
-``service/chat_forget.py``), all of them completely (``forgets_completely``)."""
-
-
-def forgets_completely(rule: ChatForgetRule | None) -> bool:
-    """Whether a store whose frozen policy names ``rule`` carries out in-chat requests, and then
-    every forget, completely: each rule does (``ChatForgetRule``)."""
-    return rule is not None
+"""The in-chat forget rule of each Add mode: every one carries out what a message asks to
+forget (``ingestion/forget_requests.py``, ``service/chat_forget.py``)."""
 
 
 def learns_again(rule: ChatForgetRule | None) -> bool:
     """Whether an Add learns again what the person states in their own words after a forget: the
-    ``agent`` mode's rule alone. Under the other, an Add refuses a forgotten statement for good,
-    as it always did, so how a full or lean-local Add runs does not change."""
+    ``agent`` mode's rule alone. Under the other, an Add refuses a forgotten statement for
+    good."""
     return rule == "explicit-request-v2"
 
 
@@ -558,12 +549,6 @@ class ExtractionPolicyConfigV2(StrictModel):
     policy_kind: Literal["extraction"]
     config_version: Literal[2]
     parameters: ExtractionPolicyV2
-
-    @property
-    def checks_forget_result(self) -> bool:
-        """Check the whole fact on forget, in every Add mode and at every review level. How
-        ordinary Adds run does not change with it."""
-        return forgets_completely(self.parameters.chat_forget)
 
 
 class ExtractionPolicySnapshotV2(StrictModel):

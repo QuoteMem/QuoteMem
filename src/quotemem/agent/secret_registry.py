@@ -23,21 +23,22 @@ would. So every value found in an Add of a store that keeps secrets is registere
   answer) still hides it. ``piece_scan`` names the users whose stored messages were read
   with every value now registered.
 - ``sweep``: each forget of a kept value as a state machine (planned, marked, done,
-  incomplete or abandoned) that survives a restart (``agent.value_sweeps``).
+  incomplete or abandoned) that survives a restart (``agent.value_sweeps``). The memories
+  that went with the value, which its answer lists, are sealed as the value is.
 
 A forget marks the values it removes: the mark's time is the line between what was said
 before the forget (removed, and withheld when it is stored later) and what was said after
 it (kept). A forgotten value stays sealed for `SEALED_DAYS` days after its mark, then only
 its digest is kept: the placeholders toward the providers still replace it by its digest,
-which a forget's tombstone may still hold (`KeptSecrets.wire_matcher`), and an export hides
+which a forget's tombstone may still hold (`KeptSecrets.wire`), and an export hides
 every value the folder registered, forgotten ones too, in the statements of its forgets
 (`recorded_matchers`).
 
 A registry an earlier version wrote (digests only) gets the new columns and tables when it
 opens; its values keep their digests alone, which match whole tokens only.
 
-`KeptSecrets` bundles the service's privacy-data setting with the registry, opened on first use
-once the folder keeps or kept privacy data.
+`KeptSecrets` opens the registry on first use, once the folder keeps or kept privacy data, and
+reads what an Add and the stored messages register.
 """
 
 from __future__ import annotations
@@ -48,9 +49,9 @@ import json
 import os
 import sqlite3
 import threading
-import time
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence, Set
-from contextlib import closing
+from collections import Counter
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence, Set
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final, Literal, cast
@@ -71,17 +72,17 @@ from quotemem.agent.exact_values import ExactValues
 from quotemem.agent.secrets import (
     Registered,
     SecretMatcher,
-    SecretsSetting,
     ValueKey,
-    change_setting,
     is_short,
     normalize_value,
-    refuse_pinned,
     secret_spans,
 )
 from quotemem.core import privacy_epoch
+from quotemem.core.clock import now_ms as clock_now
 from quotemem.core.errors import QuoteMemError
+from quotemem.core.identity import scope_id
 from quotemem.core.platform_files import open_private_file, sqlite_uri
+from quotemem.core.sqlite_transaction import transaction
 
 REGISTRY_FILE: Final = "secret-values.sqlite"
 SCHEMA_VERSION: Final = 2
@@ -122,7 +123,8 @@ OPEN_STATES: Final = frozenset({"planned", "marked"})
 
 @dataclass(frozen=True)
 class SealKey:
-    """Seals and opens one folder's kept values (AES-256-GCM, bound to user and digest)."""
+    """Seals and opens one folder's kept values (AES-256-GCM, bound to user and digest), and
+    what a sweep's report lists (bound to user and sweep)."""
 
     key: bytes = field(repr=False)
 
@@ -220,6 +222,11 @@ class SweepRow:
     created_ms: int
 
 
+def _touched(user_id: str) -> None:
+    """End what is being read of the user's texts: what they hide changed."""
+    privacy_epoch.advance([scope_id("user", user_id)])
+
+
 @dataclass
 class SecretRegistry:
     """One folder's kept values; a single writer (the service).
@@ -234,7 +241,7 @@ class SecretRegistry:
     path: Path
     key: ValueKey
     seal: SealKey | None = None
-    clock_ms: Callable[[], int] = field(default=lambda: time.time_ns() // 1_000_000)
+    clock_ms: Callable[[], int] = field(default=clock_now)
     _lock: threading.RLock = field(default_factory=threading.RLock)
     _connection: sqlite3.Connection | None = None
     _rows: dict[tuple[str, str], tuple[bool, int | None]] | None = None
@@ -279,8 +286,7 @@ class SecretRegistry:
     @staticmethod
     def _migrate(connection: sqlite3.Connection) -> None:
         """Bring a registry of an earlier version (digests only) up to this one."""
-        connection.execute("BEGIN IMMEDIATE")
-        try:
+        with transaction(connection):
             for statement in _SCHEMA:
                 connection.execute(statement)
             columns = {row[1] for row in connection.execute("PRAGMA table_info(value)")}
@@ -293,15 +299,22 @@ class SecretRegistry:
             connection.execute("UPDATE value SET mark_ms = forgotten_ms "
                                "WHERE mark_ms IS NULL AND forgotten_ms IS NOT NULL")
             connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
-            connection.execute("COMMIT")
-        except BaseException:
-            connection.execute("ROLLBACK")
-            raise
 
     def _loaded(self) -> dict[tuple[str, str], tuple[bool, int | None]]:
         self._open()
         assert self._rows is not None
         return self._rows
+
+    @contextmanager
+    def _change(self, connection: sqlite3.Connection) -> Iterator[None]:
+        """One transaction (the lock is held). The cached rows may hold what an error undid, so
+        they are then read again."""
+        try:
+            with transaction(connection):
+                yield
+        except BaseException:
+            self.close()
+            raise
 
     def _changed(self, user_id: str | None) -> None:
         if user_id is None:
@@ -329,8 +342,7 @@ class SecretRegistry:
         with self._lock:
             rows = self._loaded()
             connection = self._open()
-            connection.execute("BEGIN IMMEDIATE")
-            try:
+            with self._change(connection):
                 for item in values:
                     entry = item if isinstance(item, Registered) else Registered(
                         item[0], (item[1],), ())
@@ -370,12 +382,6 @@ class SecretRegistry:
                               start, end) for value, ordinal, start, end in entry.places])
                 if changed:
                     connection.execute("DELETE FROM piece_scan WHERE user_id = ?", (user_id,))
-                connection.execute("COMMIT")
-            except BaseException:
-                connection.execute("ROLLBACK")
-                # The cached rows may hold what was rolled back: read them again.
-                self.close()
-                raise
             self._changed(user_id)
         return changed
 
@@ -528,7 +534,7 @@ class SecretRegistry:
                 rows[(user_id, digest)] = (short, now)
                 marked.append(digest)
             self._changed(user_id)
-            privacy_epoch.advance()
+            _touched(user_id)
         return marked
 
     def forgotten(self, user_id: str) -> Mapping[str, int]:
@@ -600,6 +606,26 @@ class SecretRegistry:
                 privacy_epoch.advance()
             return changed
 
+    def let_go(self) -> None:
+        """Delete every value the registry holds and what tells of one: the names, places and
+        pieces, and the reports of finished sweeps. A forgotten value leaves its digest and its
+        marks, which tell it when it comes back."""
+        with self._lock:
+            connection = self._open()
+            with self._change(connection):
+                connection.execute(
+                    "DELETE FROM value WHERE forgotten_ms IS NULL AND mark_ms IS NULL")
+                connection.execute("UPDATE value SET sealed = NULL")
+                for table in ("alias", "occurrence", "piece", "piece_scan"):
+                    connection.execute(f"DELETE FROM {table}")
+                connection.execute(
+                    f"DELETE FROM sweep WHERE state NOT IN ({','.join('?' * len(OPEN_STATES))})",
+                    sorted(OPEN_STATES))
+            # The rows are read again at the next use.
+            self.close()
+            self._changed(None)
+            privacy_epoch.advance()
+
     def delete_user(self, user_id: str) -> int:
         """Every row of the user, in every table."""
         with self._lock:
@@ -611,21 +637,25 @@ class SecretRegistry:
             for key in gone:
                 del rows[key]
             self._changed(user_id)
-            privacy_epoch.advance()
+            _touched(user_id)
         return len(gone)
-
-    def has_values(self) -> bool:
-        with self._lock:
-            return bool(self._loaded())
 
     def users(self) -> list[str]:
         with self._lock:
             return sorted({user for user, _ in self._loaded()} | {
                 row[0] for row in self._open().execute("SELECT DISTINCT user_id FROM piece")})
 
+    def kept_counts(self) -> Counter[str]:
+        """How many values the registry can still read, by user."""
+        with self._lock:
+            return Counter(dict(self._open().execute(
+                "SELECT user_id, COUNT(*) FROM value WHERE sealed IS NOT NULL GROUP BY user_id"
+            ).fetchall()))
+
     # Sweeps -----------------------------------------------------------------------------
     def sweep_put(self, row: SweepRow) -> None:
-        """Write one sweep row; what reads hide changes when its state does (`generation`)."""
+        """Write one sweep row, the memories its report lists sealed (`_counts_written`); what
+        reads hide changes when its state does (`generation`)."""
         with self._lock:
             connection = self._open()
             before = connection.execute("SELECT state, mark_ms FROM sweep WHERE sweep_id = ?",
@@ -637,23 +667,25 @@ class SecretRegistry:
                 (row.sweep_id, row.user_id, row.source,
                  json.dumps(dict(row.add_ids), sort_keys=True), json.dumps(list(row.digests)),
                  row.mark_ms, row.state, row.attempts, row.next_ms,
-                 None if row.counts is None else json.dumps(dict(row.counts), sort_keys=True),
+                 self._counts_written(row),
                  None if row.preread is None else json.dumps(dict(row.preread), sort_keys=True),
                  row.created_ms))
             if before is None or tuple(before) != (row.state, row.mark_ms):
                 self.generation += 1
-                privacy_epoch.advance()
+                _touched(row.user_id)
 
     def sweep_abandon(self, sweep_id: str) -> bool:
         """Abandon a sweep that is still ``planned``, in one conditional update: a sweep
         marked meanwhile stays marked. Whether it was abandoned."""
         with self._lock:
-            changed = self._open().execute(
+            connection = self._open()
+            changed = connection.execute(
                 "UPDATE sweep SET state = 'abandoned' WHERE sweep_id = ? AND state = 'planned'",
                 (sweep_id,)).rowcount
             if changed:
                 self.generation += 1
-                privacy_epoch.advance()
+                _touched(connection.execute(
+                    "SELECT user_id FROM sweep WHERE sweep_id = ?", (sweep_id,)).fetchone()[0])
             return bool(changed)
 
     def sweeps(self, *, states: Iterable[str] | None = None, user_id: str | None = None,
@@ -676,20 +708,39 @@ class SecretRegistry:
         if clauses:
             query += " WHERE " + " AND ".join(clauses)
         with self._lock:
-            found = [_sweep_row(row) for row in self._open().execute(
+            found = [self._sweep_row(row) for row in self._open().execute(
                 query + " ORDER BY created_ms, sweep_id", parameters)]
         return found
 
+    def _counts_written(self, row: SweepRow) -> str | None:
+        """A sweep's counts as the file holds them: its ``also_forgotten``, the statements of
+        memories a forget took, only sealed (left out without a seal key)."""
+        if row.counts is None:
+            return None
+        counts = dict(row.counts)
+        listed = counts.pop("also_forgotten", None)
+        if listed and self.seal is not None:
+            counts["sealed"] = self.seal.seal(row.user_id, row.sweep_id, json.dumps(listed))
+        return json.dumps(counts, sort_keys=True)
 
-def _sweep_row(row: Sequence[Any]) -> SweepRow:
-    return SweepRow(
-        sweep_id=row[0], user_id=row[1], source=row[2],
-        add_ids=cast(dict[str, str], json.loads(row[3])),
-        digests=tuple(cast(list[str], json.loads(row[4]))), mark_ms=row[5], state=row[6],
-        attempts=row[7], next_ms=row[8],
-        counts=None if row[9] is None else cast(dict[str, Any], json.loads(row[9])),
-        preread=None if row[10] is None else cast(dict[str, Any], json.loads(row[10])),
-        created_ms=row[11])
+    def _counts_read(self, user_id: str, sweep_id: str, written: str) -> dict[str, Any]:
+        counts = cast(dict[str, Any], json.loads(written))
+        sealed = counts.pop("sealed", None)
+        opened = None if sealed is None or self.seal is None else self.seal.open(
+            user_id, sweep_id, sealed)
+        if opened is not None:
+            counts["also_forgotten"] = json.loads(opened)
+        return counts
+
+    def _sweep_row(self, row: Sequence[Any]) -> SweepRow:
+        return SweepRow(
+            sweep_id=row[0], user_id=row[1], source=row[2],
+            add_ids=cast(dict[str, str], json.loads(row[3])),
+            digests=tuple(cast(list[str], json.loads(row[4]))), mark_ms=row[5], state=row[6],
+            attempts=row[7], next_ms=row[8],
+            counts=None if row[9] is None else self._counts_read(row[1], row[0], row[9]),
+            preread=None if row[10] is None else cast(dict[str, Any], json.loads(row[10])),
+            created_ms=row[11])
 
 
 def recorded_matchers(data_dir: Path, workspace: Path) -> Callable[[str], SecretMatcher]:
@@ -698,7 +749,7 @@ def recorded_matchers(data_dir: Path, workspace: Path) -> Callable[[str], Secret
 
     Raises:
         QuoteMemError: ``keyring_unavailable`` or ``keyring_invalid`` for a registry whose
-            store key cannot be read (`tenant_value_key`).
+            store key cannot be read (`tenant_keys`).
     """
     path = data_dir / REGISTRY_FILE
     if not path.is_file():
@@ -772,7 +823,7 @@ def marked_values(data_dir: Path, workspace: Path,
     if not path.is_file():
         return lambda _: None
     key, seal = tenant_keys(workspace)
-    cutoff = (time.time_ns() // 1_000_000 if now_ms is None else now_ms) - SEALED_MS
+    cutoff = (clock_now() if now_ms is None else now_ms) - SEALED_MS
     marked: dict[str, set[str]] = {}
     found: dict[str, list[str]] = {}
     uri = sqlite_uri(path, "mode=ro")
@@ -805,6 +856,26 @@ def marked_values(data_dir: Path, workspace: Path,
     return exact.get
 
 
+def sweeps_unfinished(data_dir: Path) -> bool:
+    """Whether a forget's sweep left something an export cannot settle, read without writing:
+    one whose forget nobody looked at since took its values or nothing (``planned``), and only
+    the sweep finds a short value, where a long one is hidden meanwhile (`marked_values`). A
+    sweep that only waits for the records scrub has taken its values."""
+    path = data_dir / REGISTRY_FILE
+    if not path.is_file():
+        return False
+    with closing(sqlite3.connect(sqlite_uri(path, "mode=ro"), uri=True)) as connection:
+        if connection.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND "
+                              "name = 'sweep'").fetchone() is None:
+            return False
+        short = set(connection.execute("SELECT user_id, digest FROM value WHERE short"))
+        return any(
+            state == "planned" or not json.loads(counts or "{}").get("records_pending") and any(
+                (user_id, digest) in short for digest in json.loads(digests))
+            for user_id, digests, state, counts in connection.execute(
+                "SELECT user_id, digests, state, counts FROM sweep") if state in OPEN_STATES)
+
+
 def _tenant_key(workspace: Path) -> bytes:
     try:
         descriptor = open_private_file(workspace / "tenant.key", os.O_RDONLY)
@@ -827,15 +898,6 @@ def store_key(workspace: Path) -> bytes:
     return _tenant_key(workspace)
 
 
-def tenant_value_key(workspace: Path) -> ValueKey:
-    """The registry key, derived from the store's key file (``tenant.key``).
-
-    Raises:
-        QuoteMemError: ``keyring_unavailable`` when the key file cannot be read.
-    """
-    return ValueKey.derive(_tenant_key(workspace))
-
-
 def tenant_keys(workspace: Path) -> tuple[ValueKey, SealKey]:
     """The registry's digest and seal keys, both derived from the store's key file."""
     key = _tenant_key(workspace)
@@ -844,44 +906,35 @@ def tenant_keys(workspace: Path) -> tuple[ValueKey, SealKey]:
 
 @dataclass
 class KeptSecrets:
-    """One service's privacy-data setting and, in a kept store, its registry (opened on
-    first use, once the store's key file exists). The setting changes while the service
-    runs (`change`): the object is replaced whole under the lock and `epoch` counts the
-    changes, so the ingest side and every read take one consistent snapshot of it for each
-    use (``AgentGateway.privacy``, ``AgentGateway.privacy_epoch``).
+    """The registry of one service's folder, opened on first use once the folder holds
+    something from a Keep and the store's key file exists.
 
     Attributes:
-        setting: The current setting.
         data_dir: The data folder (the registry's home).
         workspace: The store directory (its ``tenant.key``).
+        holds: Whether the folder keeps privacy data or kept some (``agent.privacy``).
     """
 
-    setting: SecretsSetting
     data_dir: Path
     workspace: Path
-    clock_ms: Callable[[], int] = field(default=lambda: time.time_ns() // 1_000_000)
-    epoch: int = 0
-    """How many times the setting changed while the service runs (`change`): what a cache of
-    anything a read shows keys on, with the setting itself."""
+    holds: Callable[[], bool] = field(default=lambda: True)
+    clock_ms: Callable[[], int] = field(default=clock_now)
     _registry: SecretRegistry | None = None
     _lock: threading.Lock = field(default_factory=threading.Lock)
     _wire: tuple[int, SecretMatcher] | None = None
 
     @property
-    def keep(self) -> bool:
-        return self.setting.keep
-
-    @property
-    def kept_store(self) -> bool:
-        return self.setting.kept_store
-
-    @property
-    def hidden(self) -> bool:
-        return self.setting.hidden
+    def generation(self) -> int | None:
+        """Where the open registry stands (`SecretRegistry.generation`): every change of a
+        registered value, of a forget's mark and of a sweep's state moves it before the change
+        is answered. Read without a lock, so the event loop may ask."""
+        registry = self._registry
+        return None if registry is None else registry.generation
 
     def registry(self) -> SecretRegistry | None:
-        """The registry of a kept store; None otherwise or while the key file is missing."""
-        if not self.setting.kept_store:
+        """The registry; None in a folder that holds nothing, or while the key file is
+        missing."""
+        if not self.holds():
             return None
         with self._lock:
             if self._registry is None:
@@ -939,36 +992,10 @@ class KeptSecrets:
                 self.read_parts(user, messages(user))
                 registry.was_read(user)
 
-    def change(self, keep: bool,
-               prepare: Callable[[SecretsSetting], None] = lambda _setting: None,
-               ) -> SecretsSetting:
-        """Change the setting to ``keep`` and save it (`secrets.change_setting`); the new
-        setting. ``prepare`` runs first with the setting to come (the service marks a folder
-        that is to keep privacy data), so its failure changes nothing. A change also advances
-        the process's privacy epoch (``core.privacy_epoch``): every cache of what an answer
-        shows is dropped, as after a forget.
-
-        Raises:
-            QuoteMemError: ``operation_conflict`` for a pinned setting.
-            OSError: When ``prepare`` or the file write fails; nothing changed.
-        """
-        with self._lock:
-            refuse_pinned(self.setting)
-            prepare(SecretsSetting(keep, "data_dir", keep or self.setting.marker))
-            self.setting = change_setting(self.setting, keep, self.data_dir,
-                                          clock_ms=self.clock_ms)
-            self.epoch += 1
-            privacy_epoch.advance()
-            return self.setting
-
-    def wire(self) -> SecretMatcher | None:
-        """What never goes to a model provider (`wire_matcher`), read for each request: None
-        while the folder has never kept privacy data, whose Adds and queries carry redaction
-        markers instead of secrets (a label before a marker is no value to replace)."""
-        return self.wire_matcher() if self.setting.kept_store else None
-
-    def wire_matcher(self) -> SecretMatcher:
-        """What never goes to a model provider: the detector with every value the folder
+    def wire(self) -> SecretMatcher:
+        """What never goes to a model provider, read for each request: what the detector
+        finds, in every folder (a folder that never kept privacy data stores markers, but a
+        question to the console's assistant arrives as typed), with every value the folder
         registered, of every user, forgotten ones too (a forget's tombstone keeps the words
         of the memory it forgot, and later reviews and forgets read them)."""
         registry = self.registry()

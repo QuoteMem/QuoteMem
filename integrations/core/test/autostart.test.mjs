@@ -8,12 +8,14 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
-import net from 'node:net';
 import path from 'node:path';
 import { after, test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 
-import { CORE, HIT, ended, memoryLog, ownProcesses, sleep, stopChild, stopOwn, tempDir, waitFor } from './helpers.mjs';
+import {
+  CORE, DOWN_URL, HIT, ended, freePort, memoryLog, ownProcesses, sleep, stopChild, stopOwn,
+  tempDir, waitFor,
+} from './helpers.mjs';
 
 const auto = await import(pathToFileURL(path.join(CORE, 'autostart.mjs')).href);
 const configModule = await import(pathToFileURL(path.join(CORE, 'config.mjs')).href);
@@ -78,9 +80,15 @@ const fs = require('node:fs');
 const http = require('node:http');
 const path = require('node:path');
 const args = process.argv.slice(2);
-fs.appendFileSync(process.env.STUB_RECORD, JSON.stringify({ pid: process.pid, args, noProxy: process.env.NO_PROXY ?? null }) + '\\n');
+fs.appendFileSync(process.env.STUB_RECORD, JSON.stringify({ pid: process.pid, args, noProxy: process.env.NO_PROXY ?? null, settingsFile: process.env.QUOTEMEM_SETTINGS_FILE ?? null }) + '\\n');
 const port = args.includes('--port') ? Number(args[args.indexOf('--port') + 1]) : 28765;
 function serve() {
+  // STUB_REFUSE: a value of service.env is wrong; the service says which and ends (core/settings_table.py).
+  if (process.env.STUB_REFUSE) {
+    const { path: file } = JSON.parse(process.env.QUOTEMEM_SETTINGS_FILE);
+    process.stderr.write(JSON.stringify({ status: 'failed', code: 'schema_invalid', message: 'QUOTEMEM_TRAY is on or off. Correct it in ' + file }) + '\\n', () => process.exit(1));
+    return;
+  }
   if (process.env.STUB_MODE === 'hang') { setInterval(() => {}, 1000); return; }
   const dataDir = process.env.QUOTEMEM_DATA_DIR;
   fs.mkdirSync(dataDir, { recursive: true });
@@ -249,14 +257,6 @@ async function releaseStub(box, port) {
   }, 60_000, 'the stub listening file');
 }
 
-async function freePort() {
-  const server = net.createServer();
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const { port } = server.address();
-  await new Promise((resolve) => server.close(resolve));
-  return port;
-}
-
 function envOf(box, port, extra = {}) {
   return {
     HOME: box.home, USERPROFILE: box.home,
@@ -302,6 +302,18 @@ function caller(env) {
     });
   });
 }
+
+test('freePort skips a blocked port even when nothing listens there', async () => {
+  const pid = Object.getOwnPropertyDescriptor(process, 'pid');
+  try {
+    // The first port in process block 4 is 10080.
+    Object.defineProperty(process, 'pid', { value: 304 });
+    const port = await freePort();
+    assert.ok(port > 10080 && port < 10100, String(port));
+  } finally {
+    Object.defineProperty(process, 'pid', pid);
+  }
+});
 
 test('a refused call starts the service once, even with 5 callers at the same time; later calls work', async () => {
   const box = sandbox({ serviceEnv: { STUB_HOLD: 1 } });
@@ -414,7 +426,7 @@ test('without service.env nothing starts, and the session gets one note pointing
   assert.ok(!String(second.context ?? '').includes(SETUP_HEADER), 'the note is given once per session');
   assert.equal(starts(box).length, 0);
   assert.equal(fs.existsSync(path.join(box.home, '.quotemem', 'service.lock')), false);
-  assert.ok(lines.some((l) => /npx quotemem setup/.test(l)), 'the note is logged too');
+  assert.ok(lines.some((l) => /autostart/.test(l)), 'the note is logged too');
 });
 
 test('no token and no setup: automatic memory stays off with a problem that names setup', () => {
@@ -466,7 +478,7 @@ test('a URL that is not on this computer never starts anything', async () => {
   assert.equal(auto.ensureService(settings, { env }).state, 'remote');
   assert.equal(auto.ensureService({ ...settings, localService: null }, { env }).state, 'remote');
   // A refused connection to such a URL (simulated through a non-loopback name) starts nothing.
-  const lan = resolveSettings({}, { ...env, QUOTEMEM_URL: 'http://memory.invalid:1' }, {});
+  const lan = resolveSettings({}, { ...env, QUOTEMEM_URL: 'http://memory.invalid:2' }, {});
   await assert.rejects(postJson(lan, '/memory/search', {}));
   assert.equal(starts(box).length, 0);
   assert.equal(fs.existsSync(path.join(box.home, '.quotemem', 'service.lock')), false);
@@ -507,7 +519,7 @@ test('setup writes service.env 600 in a 700 folder and never prints a key', asyn
   const file = path.join(box.home, '.quotemem', 'service.env');
   assertMode(file, 0o600);
   assertMode(path.dirname(file), 0o700);
-  const saved = auto.parseServiceEnv(fs.readFileSync(file, 'utf8'));
+  const saved = auto.readEnvFile(file);
   assert.equal(saved.QUOTEMEM_CHAT_API_KEY, 'sk-chat-secret-AAAA');
   assert.equal(saved.QUOTEMEM_EMBED_MODEL, 'text-embedding-3-small');
   assert.equal(saved.QUOTEMEM_CHAT_STRUCTURED_OUTPUT, 'json_object');
@@ -524,7 +536,7 @@ test('setup writes service.env 600 in a 700 folder and never prints a key', asyn
   assert.equal(asked.status, 0, asked.stdout + asked.stderr);
   assert.doesNotMatch(asked.stdout + asked.stderr, /sk-openai-chat|sk-chat-secret|sk-embed-secret/);
   assert.match(asked.stdout, /1\) default \(recommended\): DeepSeek V4\.1 Flash \(thinking high\) \+ Qwen3\.7 embeddings, one Model Studio key\n/);
-  const again = auto.parseServiceEnv(fs.readFileSync(file, 'utf8'));
+  const again = auto.readEnvFile(file);
   assert.equal(again.QUOTEMEM_CHAT_BASE_URL, 'https://api.openai.com/v1');
   assert.equal(again.QUOTEMEM_CHAT_MODEL, 'gpt-4o-mini');
   assert.equal(again.QUOTEMEM_CHAT_STRUCTURED_OUTPUT, 'json_schema');
@@ -553,28 +565,50 @@ test('setup saves one memory name for the service and every agent: the OS user n
   assert.equal(named.status, 0, named.stderr);
   assert.match(named.stdout, /Memory name: Ana Li/);
   const serviceFile = path.join(box.home, '.quotemem', 'service.env');
-  assert.equal(auto.parseServiceEnv(fs.readFileSync(serviceFile, 'utf8')).QUOTEMEM_USER_ID, 'Ana Li', 'the service\'s user');
-  assert.deepEqual(auto.parseServiceEnv(fs.readFileSync(pluginFile, 'utf8')), { QUOTEMEM_URL: 'http://127.0.0.1:28765', QUOTEMEM_USER_ID: 'Ana Li' }, 'the agents\' user; other lines kept');
+  assert.equal(auto.readEnvFile(serviceFile).QUOTEMEM_USER_ID, 'Ana Li', 'the service\'s user');
+  assert.deepEqual(auto.readEnvFile(pluginFile), {
+    QUOTEMEM_URL: 'http://127.0.0.1:28765', QUOTEMEM_USER_ID: 'Ana Li',
+  }, 'the agents\' user; other lines kept');
   assertMode(pluginFile, 0o600);
   assert.equal(resolveSettings({}, { HOME: box.home, USERPROFILE: box.home, USER: 'someone-else' }, {}).userId, 'Ana Li', 'every agent stores under it');
   // Asked again: Enter keeps the saved name; a typed one replaces it.
   const kept = spawnSync(process.execPath, [CLI, 'setup', '--no-check', '--preset', 'fast', '--review', 'fast'], { env, input: '\n\n', encoding: 'utf8' });
   assert.equal(kept.status, 0, kept.stdout + kept.stderr);
   assert.match(kept.stdout, /name \[Ana Li\]: /);
-  assert.equal(auto.parseServiceEnv(fs.readFileSync(pluginFile, 'utf8')).QUOTEMEM_USER_ID, 'Ana Li');
+  assert.equal(auto.readEnvFile(pluginFile).QUOTEMEM_USER_ID, 'Ana Li');
   const typed = spawnSync(process.execPath, [CLI, 'setup', '--no-check', '--preset', 'fast', '--review', 'fast'], { env, input: '\nquei\n', encoding: 'utf8' });
   assert.equal(typed.status, 0, typed.stdout + typed.stderr);
-  assert.equal(auto.parseServiceEnv(fs.readFileSync(serviceFile, 'utf8')).QUOTEMEM_USER_ID, 'quei');
-  assert.equal(auto.parseServiceEnv(fs.readFileSync(pluginFile, 'utf8')).QUOTEMEM_USER_ID, 'quei');
+  assert.equal(auto.readEnvFile(serviceFile).QUOTEMEM_USER_ID, 'quei');
+  assert.equal(auto.readEnvFile(pluginFile).QUOTEMEM_USER_ID, 'quei');
   // A first setup with nothing saved offers the OS user name.
   const fresh = sandbox({ setup: false });
   const first = spawnSync(process.execPath, [CLI, 'setup', '--yes', '--no-check', '--preset', 'fast'], { env: { ...env, HOME: fresh.home, USERPROFILE: fresh.home }, encoding: 'utf8' });
   assert.equal(first.status, 0, first.stderr);
   const { osUser } = configModule;
-  assert.equal(auto.parseServiceEnv(fs.readFileSync(path.join(fresh.home, '.quotemem', 'env'), 'utf8')).QUOTEMEM_USER_ID, osUser() || 'default');
+  assert.equal(
+    auto.readEnvFile(path.join(fresh.home, '.quotemem', 'env')).QUOTEMEM_USER_ID,
+    osUser() || 'default');
   const bad = spawnSync(process.execPath, [CLI, 'setup', '--yes', '--no-check', '--user', ' padded'], { env, encoding: 'utf8' });
   assert.equal(bad.status, 2);
   assert.match(bad.stderr, /--user is one line/);
+});
+
+test('setup saves no dataset as the memory name: not from --user, an answer or an agent\'s own QUOTEMEM_USER_ID', () => {
+  const box = sandbox({ setup: false });
+  const env = { HOME: box.home, USERPROFILE: box.home, PATH: process.env.PATH, QUOTEMEM_CHAT_API_KEY: 'sk-chat-secret-AAAA' };
+  const setup = (args, extra = {}, input = '') => spawnSync(process.execPath, [CLI, 'setup', '--no-check', ...args], { env: { ...env, ...extra }, input, encoding: 'utf8' });
+  const asked = ['--preset', 'fast', '--review', 'fast'];
+  const agent = { QUOTEMEM_USER_ID: 'dataset:Work' };
+  for (const refused of [setup(['--yes', '--user', 'dataset:Work']), setup(['--yes', '--user', 'Dataset :Work']), setup(['--yes', '--user', 'data\u200bset\uff1aWork']), setup(asked, {}, 'sk-typed-dash-LLLL\ndataset:Work\n'), setup(['--yes'], agent), setup(asked, agent)]) {
+    assert.equal(refused.status, 2, refused.stdout + refused.stderr);
+    assert.match(refused.stderr, /dataset[^]*--user/, 'the reason, and what to give instead');
+  }
+  for (const file of ['env', 'service.env']) assert.ok(!fs.existsSync(path.join(box.home, '.quotemem', file)), `${file} is not written`);
+  const named = setup(['--yes', '--user', 'my dataset: Work'], agent);
+  assert.equal(named.status, 0, named.stderr);
+  assert.equal(
+    auto.readEnvFile(path.join(box.home, '.quotemem', 'service.env')).QUOTEMEM_USER_ID,
+    'my dataset: Work');
 });
 
 test('setup checks the settings through uvx with the saved file and sums the check up in a line or two, without printing keys', () => {
@@ -678,6 +712,167 @@ test('the MCP server starts the service on demand and tells the model it is star
   }
 });
 
+/** A service.env the service refuses, and a first start that has ended by itself. */
+async function refusedStart() {
+  const box = sandbox({ serviceEnv: { STUB_REFUSE: '1' } });
+  const port = await freePort();
+  const env = envOf(box, port);
+  const settings = resolveSettings({}, env, {});
+  const lines = [];
+  const again = (options = {}) => {
+    auto.resetAutostartMemo();
+    return auto.ensureService(settings, { env, log: memoryLog(lines), ...options });
+  };
+  assert.deepEqual([again().state, auto.startFailure(env) === null], ['started', true]);
+  await waitFor(() => auto.startFailure(env) !== null && !auto.serviceState(env).running, LAUNCH_MS, 'the refused start');
+  return { box, env, lines, again };
+}
+const REFUSAL = `QUOTEMEM_TRAY is on or off. Correct it in ${path.join('~', '.quotemem', 'service.env')}.`;
+
+test('the service is told which variables come from service.env and which of its lines are none, never a value', async () => {
+  const box = sandbox({ serviceEnv: { STUB_MODE: 'hang', QUOTEMEM_CHAT_MODLE: 'sk-in-a-wrong-name' } });
+  const file = path.join(box.home, '.quotemem', 'service.env');
+  fs.appendFileSync(file, '# a comment\n\nsk-in-a-wrong-line\nQUOTEMEM CHAT MODEL=x\n');
+  const env = envOf(box, await freePort(), { QUOTEMEM_SETTINGS_FILE: '{"path":"/another"}' });
+  auto.resetAutostartMemo();
+  assert.equal(auto.ensureService(resolveSettings({}, env, {}), { env }).state, 'started');
+  try {
+    await waitFor(() => starts(box).length === 1, LAUNCH_MS, 'the stub to start');
+    const [{ settingsFile }] = starts(box);
+    const told = JSON.parse(settingsFile);
+    assert.equal(told.path, file);
+    assert.deepEqual(told.names.sort(), ['QUOTEMEM_CHAT_API_KEY', 'QUOTEMEM_CHAT_MODLE', 'QUOTEMEM_DATA_DIR', 'STUB_MODE', 'STUB_RECORD']);
+    const text = fs.readFileSync(file, 'utf8').split('\n');
+    assert.deepEqual(told.unread.map((line) => text[line - 1]), ['sk-in-a-wrong-line', 'QUOTEMEM CHAT MODEL=x']);
+    assert.doesNotMatch(settingsFile, /sk-/);
+  } finally {
+    await auto.stopService({ HOME: box.home, USERPROFILE: box.home });
+  }
+  const other = { QUOTEMEM_CHAT_API_KEY: 'from the shell' };
+  assert.deepEqual(JSON.parse(auto.namingFile(other, file).QUOTEMEM_SETTINGS_FILE).names, [], 'a value the file did not give is not the file\'s');
+  assert.deepEqual(auto.namingFile({ QUOTEMEM_SETTINGS_FILE: 'x' }, path.join(box.home, 'none')), {});
+});
+
+test('a service that refused its settings: the plugins say why until service.env is corrected', async () => {
+  const { box, env, lines, again } = await refusedStart();
+  const waiting = again();
+  assert.deepEqual([waiting.state, waiting.reason], ['backoff', REFUSAL]);
+  assert.ok(lines.some((l) => /autostart-reason/.test(l)), lines.join('\n'));
+  assert.ok(auto.setupNote('backoff', REFUSAL).includes(REFUSAL));
+  assert.match(auto.setupNote('backoff'), /stopped soon after it started.*npx quotemem doctor/);
+  // A later message starts it again, and says why the last start failed.
+  const lockFile = path.join(box.home, '.quotemem', 'service.lock');
+  const record = JSON.parse(fs.readFileSync(lockFile, 'utf8'));
+  fs.writeFileSync(lockFile, JSON.stringify({ ...record, startedAt: Date.now() - 2 * auto.RESTART_BACKOFF_MS }), { mode: 0o600 });
+  const later = again();
+  assert.deepEqual([later.state, later.reason], ['started', REFUSAL]);
+  assert.match(auto.setupNote('started', REFUSAL), /started again, because its last start failed/);
+  assert.equal(auto.setupNote('started'), null);
+  await waitFor(() => starts(box).length === 2 && !auto.serviceState(env).running && auto.startFailure(env) !== null, LAUNCH_MS, 'the second refused start');
+  // Once the file is changed, what the log says is about the old one.
+  const file = path.join(box.home, '.quotemem', 'service.env');
+  fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace('STUB_REFUSE=1\n', ''));
+  fs.utimesSync(file, new Date(Date.now() + 5000), new Date(Date.now() + 5000));
+  assert.equal(auto.startFailure(env), null);
+  assert.equal(again().reason, undefined);
+});
+
+test('a service that refused its settings: the hooks tell the user once, and the commands and the MCP server say why', async () => {
+  const { env } = await refusedStart();
+  const noted = ['one', 'two'].map((turn) => spawnSync(process.execPath, [CLI, 'hook', 'claude-code', 'UserPromptSubmit'], {
+    env, encoding: 'utf8', input: JSON.stringify({ hook_event_name: 'UserPromptSubmit', session_id: 'refused', prompt_id: turn, prompt: 'What is my address?', cwd: root, transcript_path: null }),
+  }).stdout);
+  const reason = REFUSAL.replace(/[.\\]/g, '\\$&');
+  const note = JSON.parse(noted[0]).hookSpecificOutput.additionalContext;
+  assert.match(note, new RegExp(`\\[QuoteMem: memory service not running\\] .*Tell the user once, briefly: .*${reason}`));
+  assert.match(noted[1], /memory unavailable/);
+  assert.doesNotMatch(noted[1], /QUOTEMEM_TRAY/, 'once per session');
+  for (const [command, exit, said] of [
+    ['status', 1, new RegExp(`^why: ${reason}$`, 'm')],
+    ['doctor', 1, /^FAIL {2}the memory service did not start\. It says why: QUOTEMEM_TRAY is on or off\. /m],
+    ['start', 1, /^quotemem start: the memory service stopped while it was starting; see .*service\.log\. It says why: QUOTEMEM_TRAY is on or off\. /m],
+    ['open', 1, /^quotemem open: the memory service stopped while it was starting; see .*service\.log\. It says why: QUOTEMEM_TRAY is on or off\. /m],
+  ]) {
+    const run = await runNode([CLI, command], env);
+    assert.equal(run.code, exit, run.out + run.err);
+    assert.match(run.out + run.err, said, command);
+  }
+  const child = spawn(process.execPath, [SERVER], { env, stdio: ['pipe', 'pipe', 'pipe'] });
+  let out = '';
+  child.stdout.on('data', (d) => { out += d; });
+  const send = (id, method, params) => child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+  const answer = (id) => JSON.parse(out.trim().split('\n').find((l) => l.includes(`"id":${id}`)));
+  try {
+    send(1, 'initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '1' } });
+    for (const [id, name, args] of [[2, 'quotemem_search', { query: 'where do I live?' }], [3, 'quotemem_health', {}]]) {
+      send(id, 'tools/call', { name, arguments: args });
+      await waitFor(() => out.includes(`"id":${id}`), LAUNCH_MS, `the answer of ${name}`);
+      const text = answer(id).result.content[0].text;
+      const message = name === 'quotemem_health' ? JSON.parse(text).next : text;
+      assert.match(message, new RegExp(`does not start\\. .*${reason}`));
+    }
+  } finally {
+    child.kill();
+  }
+});
+
+test('why the service ended is read from the end of its log, in one line and without the home folder', () => {
+  const box = sandbox();
+  const env = { HOME: box.home, USERPROFILE: box.home };
+  const log = path.join(box.home, '.quotemem', 'service.log');
+  const said = (...lines) => {
+    fs.writeFileSync(log, lines.map((line) => (typeof line === 'string' ? line : JSON.stringify(line))).join('\n'));
+    return auto.startFailure(env);
+  };
+  assert.equal(auto.startFailure(env), null, 'no log');
+  assert.equal(said('starting', { status: 'ready', port: 1 }, '{"status": "fai'), null);
+  assert.equal(said({ status: 'failed', code: 'service_failed', stage: 'open' }), null, 'a failure without words');
+  const upgrade = 'This store was made by another QuoteMem release.';
+  assert.equal(said({ status: 'store_unopenable', code: 'schema_mismatch', upgrade }, { status: 'failed', code: 'service_failed' }), upgrade);
+  assert.equal(said({ status: 'failed', code: 'a_code', message: `${box.home}/x\u202e is\nin use`, upgrade }), `~/x is in use. ${upgrade}`);
+  assert.equal(said({ status: 'failed', message: `run \`chmod 700 '${box.home}/a b'\` or \`ls ${box.home}/c\`` }), "run `chmod 700 ~/'a b'` or `ls ~/c`.");
+  assert.equal(said('x'.repeat(100_000), { status: 'failed', message: 'y'.repeat(5000) }).length, 1000);
+  assert.equal(said({ status: 'failed', message: 'too far back' }, 'x'.repeat(100_000)), null);
+});
+
+test('a service uv did not get: why it ended is what uv said, with what a new release needs', () => {
+  const box = sandbox();
+  const env = { HOME: box.home, USERPROFILE: box.home };
+  const log = path.join(box.home, '.quotemem', 'service.log');
+  const said = (...lines) => {
+    fs.writeFileSync(log, ['2026 quotemem: starting the memory service', ...lines].join('\n'));
+    return auto.startFailure(env);
+  };
+  const needs = 'A new release needs the network once, and Python 3.12 or later (`uv python install 3.12` installs one).';
+  assert.equal(said('Downloading x (1.0MiB)', 'error: Request failed after 3 retries', '  Caused by: Connection refused (os error 111)'),
+    `uv did not get the memory service. It said: Request failed after 3 retries Caused by: Connection refused (os error 111). ${needs}`);
+  assert.equal(said('  × No solution found:', '  ╰─▶ Because quotemem==1 requires Python >=3.12, we', '      conclude that it fails.'),
+    `uv did not get the memory service. It said: No solution found: Because quotemem==1 requires Python >=3.12, we conclude that it fails. ${needs}`);
+  assert.equal(said('warning: slow', 'Downloading x (1.0MiB)'), null);
+  assert.equal(said('error: an earlier word', JSON.stringify({ status: 'serving' })), null, 'the service ran');
+});
+
+test('a service.env that is there and cannot be read is told as that, not as a missing setup', () => {
+  const box = sandbox();
+  const env = { HOME: box.home, USERPROFILE: box.home };
+  const file = path.join(box.home, '.quotemem', 'service.env');
+  const text = 'QUOTEMEM_CHAT_API_KEY=fixture-key\n';
+  const problem = () => resolveSettings({}, env, {}).problem;
+  const ways = [['is not UTF-8 text', () => fs.writeFileSync(file, text, 'utf16le')], ['is not a file', () => fs.mkdirSync(file)]];
+  if (process.platform !== 'win32' && process.getuid() !== 0) ways.push(['cannot be opened (EACCES)', () => fs.writeFileSync(file, text, { mode: 0 })]);
+  for (const [why, write] of ways) {
+    fs.rmSync(file, { recursive: true, force: true });
+    write();
+    assert.equal(problem(), `the service settings file ${file} ${why}; repair it, or move it away and run \`quotemem setup\``);
+  }
+  fs.rmSync(file, { recursive: true, force: true });
+  assert.match(problem(), /no memory service set up/);
+  fs.writeFileSync(file, `\ufeff${text}`);
+  assert.equal(problem(), null, 'UTF-8 with a mark, as Notepad writes it');
+  fs.writeFileSync(file, `\ufeff${text}`, 'utf16le');
+  assert.equal(problem(), null, 'UTF-16 with its mark, as a redirection of Windows PowerShell writes it');
+});
+
 test('the service log is cut once it grows past its cap', () => {
   const box = sandbox();
   const log = path.join(box.home, '.quotemem', 'service.log');
@@ -708,7 +903,7 @@ test('a tool with another QUOTEMEM_URL port is told so once, and never waits for
   const other = auto.ensureService(settingsB, { env: envOf(box, portB), log: memoryLog(lines) });
   assert.equal(other.state, 'other-url');
   assert.equal(other.url, `http://127.0.0.1:${portA}`);
-  assert.ok(lines.some((l) => l.includes(`127.0.0.1:${portA}`) && /same QUOTEMEM_URL/.test(l)), lines.join('\n'));
+  assert.ok(lines.some((l) => /other-url/.test(l)), lines.join('\n'));
   assert.match(auto.setupNote('other-url'), /the same QuoteMem service address/);
   for (const state of ['no-setup', 'no-uvx', 'other-url']) assert.doesNotMatch(auto.setupNote(state), NOISE, state);
   assert.match(auto.setupNote('no-setup'), /Open QuoteMem Settings/);
@@ -729,7 +924,7 @@ test('the service gets its identity from service.env only, not from the tool tha
     UV_CACHE_DIR: '/tmp/uvc', TMPDIR: '/tmp',
     QUOTEMEM_TOKEN: 'tool-token', QUOTEMEM_HTTP_AUTH_SECRET: 'tool-secret',
     QUOTEMEM_DATA_DIR: '/elsewhere', XDG_DATA_HOME: '/xdg', OPENAI_API_KEY: 'sk-openai-env', DASHSCOPE_API_KEY: 'sk-dashscope-env',
-    QUOTEMEM_URL: 'http://127.0.0.1:1', QUOTEMEM_FLUSHER_SETTINGS: '{}', RANDOM_TOOL_VAR: 'x',
+    QUOTEMEM_URL: DOWN_URL, QUOTEMEM_FLUSHER_SETTINGS: '{}', RANDOM_TOOL_VAR: 'x',
   };
   const runEnv = auto.serviceEnvironment(toolEnv);
   for (const name of ['HOME', 'PATH', 'LANG', 'LC_ALL', 'HTTPS_PROXY', 'no_proxy', 'UV_CACHE_DIR', 'TMPDIR']) assert.equal(runEnv[name], toolEnv[name], name);
@@ -896,7 +1091,7 @@ test('an older service the plugins cannot replace: no token and no memory data a
         : /from an older release, restart it once with the current release: run `npx quotemem stop`/s);
       assert.doesNotMatch(answers[0].context, NOISE);
       assert.ok(answers.slice(1).every((a) => !a.context.includes(MEMORY_OFF_HEADER)), 'the note is given once per session');
-      assert.ok(lines.some((l) => /no token and no memory data were sent to .*does not answer the check \(404\)/.test(l)), lines.join('\n'));
+      assert.ok(lines.some((l) => /listener/.test(l)), lines.join('\n'));
       // The MCP server tells the model the same, and sends no token or memory data either.
       const child = spawn(process.execPath, [SERVER], { env, stdio: ['pipe', 'pipe', 'pipe'] });
       let out = '';
@@ -1080,7 +1275,7 @@ test('setup: Enter for the embedding key writes the chat key; a key shows as * o
   assert.match(echo.text, /gpt-4o-mini/, 'plain answers are echoed to stderr');
   assert.match(echo.text, /\n\*{18}\n\n/, 'the key shows one * per character');
   assert.doesNotMatch(output.text + echo.text, /sk-typed-chat/);
-  const saved = auto.parseServiceEnv(fs.readFileSync(path.join(box.home, '.quotemem', 'service.env'), 'utf8'));
+  const saved = auto.readEnvFile(path.join(box.home, '.quotemem', 'service.env'));
   assert.equal(saved.QUOTEMEM_CHAT_API_KEY, 'sk-typed-chat-EEEE');
   assert.equal(saved.QUOTEMEM_EMBED_API_KEY, 'sk-typed-chat-EEEE', 'written out, so DASHSCOPE_API_KEY elsewhere cannot replace it');
 
@@ -1089,7 +1284,9 @@ test('setup: Enter for the embedding key writes the chat key; a key shows as * o
   const same = spawnSync(process.execPath, [CLI, 'setup', '--yes', '--no-check', '--chat-url', 'https://api.openai.com/v1', '--chat-model', 'gpt-4o-mini', '--embed-model', 'text-embedding-3-small'],
     { env: { HOME: yes.home, USERPROFILE: yes.home, PATH: process.env.PATH, QUOTEMEM_CHAT_API_KEY: 'sk-env-chat-FFFF', DASHSCOPE_API_KEY: 'sk-dash-GGGG' }, encoding: 'utf8' });
   assert.equal(same.status, 0, same.stderr);
-  assert.equal(auto.parseServiceEnv(fs.readFileSync(path.join(yes.home, '.quotemem', 'service.env'), 'utf8')).QUOTEMEM_EMBED_API_KEY, 'sk-env-chat-FFFF');
+  assert.equal(
+    auto.readEnvFile(path.join(yes.home, '.quotemem', 'service.env')).QUOTEMEM_EMBED_API_KEY,
+    'sk-env-chat-FFFF');
   const otherHost = sandbox({ setup: false });
   const refusedRun = spawnSync(process.execPath, [CLI, 'setup', '--yes', '--no-check', '--chat-url', 'https://api.deepseek.com/v1', '--chat-model', 'deepseek-chat',
     '--embed-url', 'https://api.openai.com/v1', '--embed-model', 'text-embedding-3-small'],
@@ -1117,7 +1314,8 @@ test('setup presets: default is the competition configuration with one key, fast
   for (const id of ['deepseek-v4-1-flash', 'deepseek-v4.1-flash-1018', 'deepseek-chat', 'xdeepseek-v4.1-flash']) assert.doesNotMatch(id, reported);
 
   const setup = (box, args, env = {}, input) => spawnSync(process.execPath, [CLI, 'setup', ...args], { env: { HOME: box.home, USERPROFILE: box.home, PATH: process.env.PATH, ...env }, encoding: 'utf8', input });
-  const saved = (box) => withoutName(auto.parseServiceEnv(fs.readFileSync(path.join(box.home, '.quotemem', 'service.env'), 'utf8')));
+  const saved = (box) =>
+    withoutName(auto.readEnvFile(path.join(box.home, '.quotemem', 'service.env')));
   const text = (box) => fs.readFileSync(path.join(box.home, '.quotemem', 'service.env'), 'utf8');
 
   // --yes with nothing saved and no option: the default preset; one key for both models.
@@ -1195,16 +1393,14 @@ test('setup presets: default is the competition configuration with one key, fast
   assert.deepEqual(saved(asked), { ...PRESETS.fast.values, QUOTEMEM_CHAT_API_KEY: 'sk-typed-dash-LLLL', QUOTEMEM_EMBED_API_KEY: 'sk-typed-dash-LLLL', QUOTEMEM_REVIEW: 'standard' });
 });
 
-test('setup asks the review: standard by default, fixed per store; --review and QUOTEMEM_REVIEW for --yes; status and doctor show it', async () => {
+test('setup asks the review: standard by default, fixed per store; --review and QUOTEMEM_REVIEW for --yes', async () => {
   const { DEFAULT_REVIEW, PRESETS, REVIEWS, reviewOf } = await import(pathToFileURL(path.resolve(CORE, '..', 'cli', 'service.mjs')).href);
   assert.deepEqual(Object.keys(REVIEWS), ['fast', 'standard', 'full']);
   assert.equal(DEFAULT_REVIEW, 'standard');
-  assert.deepEqual(reviewOf({}), { value: 'standard', source: 'default' });
-  assert.deepEqual(reviewOf({ QUOTEMEM_REVIEW: 'Full' }), { value: 'full', source: 'service.env' });
-  assert.deepEqual(reviewOf({ QUOTEMEM_REVIEW: 'max' }), { value: null, source: 'service.env' });
+  assert.deepEqual([{}, { QUOTEMEM_REVIEW: 'Full' }, { QUOTEMEM_REVIEW: 'max' }].map(reviewOf), ['standard', 'full', null]);
   const setup = (box, args, env = {}, input) => spawnSync(process.execPath, [CLI, 'setup', ...args], { env: { HOME: box.home, USERPROFILE: box.home, PATH: process.env.PATH, ...env }, encoding: 'utf8', input });
   const file = (box) => path.join(box.home, '.quotemem', 'service.env');
-  const saved = (box) => withoutName(auto.parseServiceEnv(fs.readFileSync(file(box), 'utf8')));
+  const saved = (box) => withoutName(auto.readEnvFile(file(box)));
   const key = { QUOTEMEM_CHAT_API_KEY: 'sk-review-MMMM' };
 
   // --yes: standard unless asked; the preset stays the preset (the review is not a model setting).
@@ -1265,37 +1461,102 @@ test('setup asks the review: standard by default, fixed per store; --review and 
 
   // A store already exists: changing the review says how to move it, and how to keep it.
   const store = sandbox({ setup: false });
+  writeUvx(store.bin, '');
+  Object.assign(key, { PATH: `${store.bin}${path.delimiter}${process.env.PATH}` });
   assert.equal(setup(store, ['--yes', '--no-check'], key).status, 0);
   const dataDir = path.join(store.home, '.local', 'share', 'quotemem');
-  fs.mkdirSync(path.join(dataDir, 'workspace'), { recursive: true });
-  const same = setup(store, ['--yes', '--no-check', '--review', 'standard']);
+  const made = (dir, providers) => {
+    fs.mkdirSync(path.join(dir, 'workspace'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'workspace', 'workspace.json'), JSON.stringify({ providers: { add_mode: 'agent', ...providers } }));
+  };
+  made(dataDir, {});
+  const same = setup(store, ['--yes', '--no-check', '--review', 'standard'], key);
   assert.doesNotMatch(same.stdout, /keeps the review it was created with/);
-  const moved = setup(store, ['--yes', '--no-check', '--review', 'full']);
+  const moved = setup(store, ['--yes', '--no-check', '--review', 'full'], key);
   assert.equal(moved.status, 0, moved.stderr);
-  assert.match(moved.stdout, /keeps the review it was created with \(standard, as saved before\)/);
-  assert.match(moved.stdout, /Within the same release/);
+  assert.match(moved.stdout, /keeps the review it was created with \(standard\)/);
+  assert.doesNotMatch(moved.stdout, /same release/, 'an older one would leave out kept privacy data');
   assert.ok(moved.stdout.includes(`quotemem rebuild --from ${dataDir} --to <new data dir> --review full`), moved.stdout);
   assert.match(moved.stdout, /quotemem setup --review standard/);
+  // The store of the folder that is named now counts, and not the review saved before.
+  const next = path.join(store.home, 'rebuilt');
+  made(next, { review: 'fast' });
+  fs.appendFileSync(file(store), `QUOTEMEM_DATA_DIR=${next}\n`);
+  assert.doesNotMatch(setup(store, ['--yes', '--no-check', '--review', 'fast'], key).stdout, /keeps the review/);
+  assert.match(setup(store, ['--yes', '--no-check', '--review', 'full'], key).stdout, /keeps the review it was created with \(fast\)/);
+  assert.match(setup(store, ['--yes', '--no-check'], key).stdout, /quotemem setup --review fast/, 'also the next time');
+});
 
-  // status and doctor show the saved review; an invalid one is a doctor FAIL.
-  const env = { HOME: store.home, USERPROFILE: store.home, PATH: process.env.PATH, QUOTEMEM_URL: 'http://127.0.0.1:9' };
-  const status = spawnSync(process.execPath, [CLI, 'status'], { env, encoding: 'utf8' });
-  assert.match(status.stdout, /^review: full; fixed when a store is created$/m);
-  const doctor = spawnSync(process.execPath, [CLI, 'doctor'], { env, encoding: 'utf8' });
-  assert.match(doctor.stdout, /^ ok {3}review: full; fixed when a store is created$/m);
-  assert.doesNotMatch(doctor.stdout, /quotemem (?:rebuild|export)/);
-  fs.appendFileSync(file(store), 'QUOTEMEM_REVIEW=thorough\n');
-  const bad = spawnSync(process.execPath, [CLI, 'doctor'], { env, encoding: 'utf8' });
-  assert.match(bad.stdout, /^FAIL {2}review: QUOTEMEM_REVIEW=thorough in service.env is not fast, standard or full/m);
-  const unset = sandbox({ serviceEnv: {} });
-  const plain = spawnSync(process.execPath, [CLI, 'status'], { env: { ...env, HOME: unset.home, USERPROFILE: unset.home }, encoding: 'utf8' });
-  assert.match(plain.stdout, /^review: standard \(the default\);/m);
+test('status and doctor name what service.env gives only while no service says what it uses, and show no value', () => {
+  const box = sandbox({ setup: false });
+  const env = {
+    HOME: box.home, USERPROFILE: box.home,
+    PATH: process.env.PATH, QUOTEMEM_URL: DOWN_URL,
+  };
+  const told = (command) => spawnSync(process.execPath, [CLI, command], { env, encoding: 'utf8' }).stdout;
+  assert.doesNotMatch(told('status') + told('doctor'), /gives its next start/);
+  const file = path.join(box.home, '.quotemem', 'service.env');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, 'QUOTEMEM_CHAT_MODEL=sk-in-no-place\nQUOTEMEM_CHAT_API_KEY=sk-in-its-line\nQUOTEMEM_JUDGE_MODEL=\n', { mode: 0o600 });
+  for (const command of ['status', 'doctor']) {
+    const said = told(command);
+    assert.ok(said.includes(`the service does not say what it uses. ${file} gives its next start QUOTEMEM_CHAT_MODEL, QUOTEMEM_CHAT_API_KEY; `), said);
+    assert.doesNotMatch(said, /sk-in/);
+  }
+});
+
+test('setup over a store drops the models chosen on the memory console, and says what a running service keeps', async () => {
+  const box = sandbox({ setup: false });
+  const calls = path.join(box.home, 'calls.json');
+  writeUvx(box.bin, [
+    "const fs = require('node:fs');",
+    "const args = process.argv.slice(2);",
+    "const command = args.slice(args.indexOf('quotemem') + 1);",
+    `const file = ${JSON.stringify(calls)};`,
+    "fs.writeFileSync(file, JSON.stringify([...(fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : []), [command, process.env.QUOTEMEM_CHAT_MODEL]]));",
+    "if (command[0] === 'check') { console.log(JSON.stringify({ status: 'checked', ok: true })); process.exit(0); }",
+    `const mode = fs.existsSync(${JSON.stringify(`${calls}.mode`)}) ? fs.readFileSync(${JSON.stringify(`${calls}.mode`)}, 'utf8') : '';`,
+    "if (mode) { console.error(JSON.stringify({ status: 'failed', code: mode, message: 'no' })); process.exit(1); }",
+  ].join('\n'));
+  const setup = (args, url = DOWN_URL) => {
+    fs.rmSync(calls, { force: true });
+    const run = spawnSync(process.execPath, [CLI, 'setup', '--yes', '--preset', 'custom', '--chat-url', 'https://api.deepseek.com/v1', '--embed-model', 'm', '--chat-model', ...args], {
+      env: { HOME: box.home, USERPROFILE: box.home, PATH: `${box.bin}${path.delimiter}${process.env.PATH}`, QUOTEMEM_CHAT_API_KEY: 'sk-setup-OOOO', QUOTEMEM_URL: url }, encoding: 'utf8',
+    });
+    assert.equal(run.status, 0, run.stdout + run.stderr);
+    return { said: run.stdout, calls: fs.existsSync(calls) ? JSON.parse(fs.readFileSync(calls, 'utf8')) : [] };
+  };
+  const drop = ['settings', 'clear', 'models', '--next-start'];
+  // Without a store nobody can have chosen anything.
+  assert.deepEqual(setup(['one']).calls, [[['check'], 'one']]);
+  fs.mkdirSync(path.join(box.home, '.local', 'share', 'quotemem', 'workspace'), { recursive: true });
+  // The choice goes before the check, so the check calls what setup has saved.
+  const over = setup(['two']);
+  assert.deepEqual(over.calls, [[drop, 'two'], [['check'], 'two']]);
+  assert.doesNotMatch(over.said, /still count|running service/);
+  // Where the settings are locked no choice counts; any other refusal is said.
+  fs.writeFileSync(`${calls}.mode`, 'settings_locked');
+  assert.doesNotMatch(setup(['two', '--no-check']).said, /still count/);
+  fs.writeFileSync(`${calls}.mode`, 'service_unreachable');
+  assert.match(setup(['two', '--no-check']).said, /^If you chose models on the memory console, they still count before these\. Undo the choice/m);
+  const script = `
+    require('node:http').createServer((q, a) => a.end('{}'))
+      .listen(${await freePort()}, '127.0.0.1', function () { console.log(this.address().port); });
+  `;
+  const running = spawn(process.execPath, ['-e', script], { stdio: ['ignore', 'pipe', 'inherit'] });
+  try {
+    const port = await new Promise((resolve) => { running.stdout.once('data', (text) => resolve(Number(text))); });
+    assert.match(setup(['two', '--no-check'], `http://127.0.0.1:${port}`).said, /^The running service keeps its settings until you start it again\. Run `quotemem stop`, then `quotemem start`\.$/m);
+  } finally {
+    running.kill();
+  }
 });
 
 test('setup: each numbered question takes the option name, in any case, as well as the number', async () => {
   const { PRESETS } = await import(pathToFileURL(path.resolve(CORE, '..', 'cli', 'service.mjs')).href);
   const setup = (box, input) => spawnSync(process.execPath, [CLI, 'setup', '--no-check'], { env: { HOME: box.home, USERPROFILE: box.home, PATH: process.env.PATH }, encoding: 'utf8', input });
-  const saved = (box) => withoutName(auto.parseServiceEnv(fs.readFileSync(path.join(box.home, '.quotemem', 'service.env'), 'utf8')));
+  const saved = (box) =>
+    withoutName(auto.readEnvFile(path.join(box.home, '.quotemem', 'service.env')));
   const keys = (key) => ({ QUOTEMEM_CHAT_API_KEY: key, QUOTEMEM_EMBED_API_KEY: key });
 
   // Models and review by name.
@@ -1601,7 +1862,8 @@ test('in the desktop app a plugin starts the service with the app\'s Python, iso
   const kept = await auto.stopService(env, { runtime: other.python });
   assert.equal(kept.kept, bundle.python);
   assert.equal(auto.serviceState(env).running, true);
-  const wrongPort = await auto.stopService({ ...env, QUOTEMEM_URL: 'http://127.0.0.1:9' }, { runtime: bundle.python });
+  const wrongPort = await auto.stopService({ ...env, QUOTEMEM_URL: DOWN_URL },
+    { runtime: bundle.python });
   assert.equal(wrongPort.stopped, false);
   const stop = await auto.stopService(env, { runtime: bundle.python });
   assert.equal(stop.stopped, true, stop.message);
@@ -1662,7 +1924,7 @@ for (const [name, serviceEnv, expected] of [
       assert.ok(Date.now() - started >= 6000, 'it waited for the store to open');
       assert.match(run.out, /The QuoteMem memory service is running at /);
     } else {
-      assert.match(run.err, /^quotemem start: the memory service stopped while it was starting; see .*service\.log\n$/);
+      assert.match(run.err, /^quotemem start: the memory service stopped while it was starting; see .*service\.log\. `quotemem doctor` looks for the reason\n$/);
     }
     assert.equal(starts(box).length, 1, 'started once');
     if (expected === 0) await runNode([bundle.cli, 'stop'], env);

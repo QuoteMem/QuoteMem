@@ -13,7 +13,10 @@ import path from 'node:path';
 import { after, test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 
-import { CORE, TOKEN, ended, ownProcesses, sleep, stopChild, stopOwn, stubServer, tempDir, waitFor } from './helpers.mjs';
+import {
+  CORE, DOWN_URL, HANG_MS, TOKEN, ended, freePort, heldStarts, ownProcesses, sleep, stopChild,
+  stopOwn, stubServer, tempDir, waitFor,
+} from './helpers.mjs';
 
 const CORE_URL = pathToFileURL(path.join(CORE, 'index.mjs')).href;
 const core = await import(CORE_URL);
@@ -130,27 +133,37 @@ test('a launch file Windows refuses to remove for a moment is tried again; the s
   assert.equal(removeLaunchFile(real), true, 'a file already gone');
 });
 
-test('settleLaunches waits, within its time, for a start asked for once another start is done', async () => {
+test('settleLaunches waits, within its time, for a start asked for once another start is done', async (t) => {
   // DiskQueue.startFlusher asks for a flusher start again once the start on
   // its way is done: a hook about to exit waits for that one too.
-  const env = { ...process.env, QUOTEMEM_TEST_LAUNCH_DELAY_MS: '300' };
-  const quick = ['-e', '0'];
-  let second = null;
-  let secondDone = false;
+  const first = heldStarts(t, root);
+  const second = heldStarts(t, root);
+  const start = (starts) => core.spawnDetachedAsync(process.execPath, ['-e', '0'], { env: { ...process.env, ...starts.env } });
+  const seen = [];
   const next = () => {
-    second = core.spawnDetachedAsync(process.execPath, quick, { env });
-    second.then(() => { secondDone = true; }, () => { secondDone = true; });
+    seen.push('the first start is done');
+    const done = () => seen.push('the second start is done');
+    start(second).then(done, done);
   };
-  core.spawnDetachedAsync(process.execPath, quick, { env }).then(next, next);
-  await core.settleLaunches(30_000);
-  assert.ok(second, 'the second start was asked for');
-  assert.ok(secondDone, 'and waited for');
-  // Never longer than its time.
-  const slow = core.spawnDetachedAsync(process.execPath, quick, { env: { ...env, QUOTEMEM_TEST_LAUNCH_DELAY_MS: '3000' } });
-  const t0 = Date.now();
+  first.hold();
+  second.hold();
+  start(first).then(next, next);
+  const settled = core.settleLaunches(HANG_MS).then(() => seen.push('settled'));
+  first.release();
+  await waitFor(() => seen.length > 0, HANG_MS, 'the first start');
+  await sleep(50);
+  assert.deepEqual(seen, ['the first start is done'], 'the start asked for then is waited for');
+  second.release();
+  await settled;
+  assert.deepEqual(seen, ['the first start is done', 'the second start is done', 'settled']);
+  // Never longer than its time: it returns while a start is still held.
+  first.hold();
+  let started = false;
+  const slow = start(first).catch(() => null).then(() => { started = true; });
   await core.settleLaunches(200);
-  assert.ok(Date.now() - t0 < 2500, `returned after ${Date.now() - t0} ms`);
-  await slow.catch(() => null);
+  assert.equal(started, false, 'the start is still held');
+  first.release();
+  await slow;
 });
 
 test('on Windows, a word with a quote is refused before anything starts', () => {
@@ -164,7 +177,7 @@ const auto = await import(pathToFileURL(path.join(CORE, 'autostart.mjs')).href);
 const { resolveSettings } = await import(pathToFileURL(path.join(CORE, 'config.mjs')).href);
 const { doctorLines } = await import(pathToFileURL(path.resolve(CORE, '..', 'cli', 'service.mjs')).href);
 const lines = [];
-const log = { warn(m) { lines.push(m); }, warnOnce(_k, m) { lines.push(m); }, debug() {} };
+const log = { warn(m) { lines.push(m); }, warnOnce(event, fields) { lines.push({ event, ...fields }); }, debug() {} };
 // No double quote in the words: a Windows command line could not pass it (EINVAL).
 const program = (text) => ['-e', `console.log('${text} ' + process.cwd()); setTimeout(() => {}, 30000) // ${MARK}`];
 // Whether the program a test started (its first word) runs: found by its
@@ -262,7 +275,7 @@ test('Windows: the launcher runs in ConstrainedLanguage mode; without PowerShell
   assert.ok(Number.isInteger(direct.pid));
   await readSoon(directLog, /direct /);
   assert.equal(lines.length, 1);
-  assert.match(lines[0], /PowerShell could not start a background process \(ENOENT\); it was started directly/);
+  assert.equal(lines[0].event, 'detached-direct');
   assert.equal(JSON.parse(fs.readFileSync(mark, 'utf8')).reason, 'ENOENT');
   stop();
   // The check doctor runs.
@@ -371,15 +384,6 @@ function serviceBox(name) {
   return home;
 }
 
-async function freePort() {
-  const net = await import('node:net');
-  const server = net.createServer();
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const { port } = server.address();
-  await new Promise((resolve) => server.close(resolve));
-  return port;
-}
-
 test('the service starts through spawnDetached: its log, its lock with the pid, stop, and the stop of a start that lost its lock', async () => {
   const modes = windows ? ['shell', 'constrained', 'direct'] : ['shell'];
   for (const mode of modes) {
@@ -426,7 +430,10 @@ test('the service starts through spawnDetached: its log, its lock with the pid, 
 
 test('doctor reports how background processes start, and a direct start', async () => {
   const home = serviceBox('doctor');
-  const env = { ...process.env, HOME: home, USERPROFILE: home, QUOTEMEM_URL: 'http://127.0.0.1:9', QUOTEMEM_USER_ID: 'quei', QUOTEMEM_STATE_DIR: path.join(home, 'state') };
+  const env = {
+    ...process.env, HOME: home, USERPROFILE: home, QUOTEMEM_URL: DOWN_URL,
+    QUOTEMEM_USER_ID: 'quei', QUOTEMEM_STATE_DIR: path.join(home, 'state'),
+  };
   const settings = resolveSettings({}, env, {});
   fs.mkdirSync(path.join(home, '.quotemem', 'cursor'), { recursive: true });
   fs.writeFileSync(path.join(home, '.quotemem', 'cursor', core.DIRECT_START_FILE), JSON.stringify({ at: Date.UTC(2026, 10, 21), reason: 'ENOENT' }));
@@ -451,7 +458,8 @@ test('two people signed in at once: a local service that refuses this user\'s to
   assert.equal(block, null);
   const port = core.userPort();
   assert.ok(port >= 20000 && port < 26000 && port === core.userPort(), 'the same port every time, below 27000');
-  assert.match(lines.join('\n'), new RegExp(`refused this user's token \\(401\\); it may be another user's QuoteMem on this computer \\(two people signed in at once\\)\\. Give this user a port of its own: QUOTEMEM_URL=http://127\\.0\\.0\\.1:${port} in ~/\\.quotemem/env and in the environment Claude Code, Codex and DSH start in`));
+  assert.equal(lines.at(-1).event, 'recall-auth');
+  assert.equal(lines.at(-1).status, 401);
   // The port's listener is this user's own here.
   if (process.platform === 'linux' || process.platform === 'darwin') assert.equal(core.portOwner(server.port)?.mine, true);
 });

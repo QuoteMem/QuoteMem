@@ -344,7 +344,7 @@ export function wrap(text, maxW, maxLines, env, px = 13) {
    most once per 6 months of play. j: the page index (0 = the page of now). */
 export function windowPage(T, range, cal) {
   let b = 0;
-  while (b < 600 && cal.monthStart(range.to, b) > T) { b += 1; }
+  while (cal.monthStart(range.to, b) > Math.max(T, range.from)) { b += 1; }
   const j = Math.floor(b / 6);
   const from = Math.max(range.from, cal.monthStart(range.to, 6 * j + 11));
   const to = cal.monthEnd(cal.monthStart(range.to, 6 * j));
@@ -360,7 +360,7 @@ export function windowPage(T, range, cal) {
 
 const LINE = Object.freeze({
   sealX: 12, x0: 72, right: 28, top: 72, bottom: 44, axis: 22, notch: 24, gap: 10,
-  lineH: 16, plateGapY: 16, barAbove: 28, barBelow: 16, foldH: 16, laneLead: 40,
+  lineH: 16, plateGapY: 16, barAbove: 28, barBelow: 16, foldH: 16,
   strip: 32, // the route strip's band above the plot (planStrip), when the pane is tall enough
 });
 
@@ -1252,7 +1252,7 @@ function layLine(index, opts, env, grow) {
     now: { x: xT, top: top - 8, bottom, isNow: index.now - T < 86400000 },
     axis, axisY: H - LINE.axis,
     counts: { stops: nBy, before: firstPos },
-    partners, moreLines: more, chip,
+    partners, chip,
     empty: nBy === 0,
     // (a following lens: the sides its names took, which planLine keeps while the page fills)
     sides: paged && best && best.above ? { above: Object.fromEntries(sorted.map((st, j) => [st.id, best.above[j]])), eager: best.eager } : null,

@@ -24,9 +24,9 @@ from __future__ import annotations
 import hashlib
 import re
 import unicodedata
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from types import MappingProxyType
-from typing import Annotated, Final, Literal, Self, cast, get_args
+from typing import Annotated, Any, Final, Literal, Self, cast, get_args
 
 from pydantic import (
     BeforeValidator,
@@ -154,7 +154,6 @@ NAME: Final[NameKind] = get_args(NameKind)[0]
 FORMER: Final[NameKind] = get_args(NameKind)[2]
 """The ``former`` kind of `NameKind`, a name had before."""
 WithheldReason = Literal["forgotten", "restated_forgotten", "forgotten_value"]
-EntityChoiceKind = Literal["user", "participant", "existing", "new", "unresolved"]
 SensitivityBasis = Literal["explicit_source", "policy_classification"]
 
 # Copied value sets of the Evidence row, named for the pure types.
@@ -320,6 +319,10 @@ class WithheldSpanV1(StrictModel):
     byte_end: _Offset
     reason: WithheldReason
     whole_conversation: bool = Field(default=False, exclude_if=lambda value: not value)
+    """The part went with the whole conversation, which the person forgot."""
+    whole_message: bool = Field(default=False, exclude_if=lambda value: not value)
+    """The part went with its message, which the person deleted on its own. It says nothing
+    about the rest of the conversation."""
     review: str | None = Field(default=None, exclude_if=lambda value: value is None)
     """The refused statement’s digest sealed to this exact range, for a repeat forget."""
     run_id: Annotated[ULID, RefSpec("run", ref_mode="historical_locator", fulfillment="none")]
@@ -336,9 +339,23 @@ class WithheldSpanV1(StrictModel):
     def check_range(self) -> Self:
         """Require ``0 <= byte_start < byte_end <= 1,048,576``."""
         _check_range(self.byte_start, self.byte_end)
-        if self.whole_conversation and (self.review or self.echoes):
-            raise ValueError("A conversation cut cannot be reviewed")
+        if self.whole_conversation and self.whole_message:
+            raise ValueError("A part goes with its message or with its conversation")
+        if (self.whole_conversation or self.whole_message) and (self.review or self.echoes):
+            raise ValueError("A whole message cut cannot be reviewed")
         return self
+
+
+type WholeCut = Literal["conversation", "message"]
+"""What a person took a whole message part with: its conversation, or its message alone."""
+
+
+def taken_whole(spans: Iterable[WithheldSpanV1 | Mapping[str, Any]]) -> bool:
+    """Whether the person deleted this part's message, alone or with its conversation, from
+    the part's withheld ranges, stored or validated."""
+    return any(
+        span.whole_conversation or span.whole_message if isinstance(span, WithheldSpanV1)
+        else span.get("whole_conversation") or span.get("whole_message") for span in spans)
 
 
 class EntityBindingV1(StrictModel):

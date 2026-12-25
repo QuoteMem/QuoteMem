@@ -16,10 +16,11 @@ answer, so a Search there must be fast and small. The default ``bench`` profile
 - an internal deadline (`InteractiveSearch.deadline_seconds`). A query embedding that
   has not answered within `InteractiveSearch.embedding_seconds`, or that fails, is
   replaced by a keyword-only ranking (the lexical and trigger routes; the vector routes
-  are dropped), and the first hit then opens with `LEXICAL_ONLY_NOTE`. The late
-  embedding still finishes in the background and fills the query-vector cache, so the
-  same query ranks on every route next time. Any other wait past the deadline (the
-  delivery queue, the Writer) answers 429 ``delivery_busy`` instead of hanging.
+  are dropped); the first hit then opens with `LEXICAL_ONLY_NOTE`, and the answer says
+  ``keyword_only``, also without a hit. The late embedding still finishes in the
+  background and fills the query-vector cache, so the same query ranks on every route
+  next time. Any other wait past the deadline (the delivery queue, the Writer) answers
+  429 ``delivery_busy`` instead of hanging.
 
 - the agent ranking (``core/recall.recall_interactive``, rules in ``core/recall_agent``):
   what a forget took or withheld is left out, and so is a hit that quotes a marked
@@ -71,6 +72,7 @@ from dataclasses import dataclass
 from html import escape
 from typing import TYPE_CHECKING, Final, Literal
 
+from quotemem.agent.cut_values import clip
 from quotemem.api.bench import SearchDelivery, SearchHit, SearchResult
 from quotemem.api.bench_interval import delivered_interval
 from quotemem.api.bench_render import (
@@ -117,9 +119,9 @@ NOT_REVIEWED: Final = "Status: not_reviewed"
 """The line closing a message part shown before it is stored: saved, not yet read into
 memory or checked."""
 LEXICAL_ONLY_NOTE: Final = (
-    "Note: keyword-only results; the semantic index did not answer in time."
+    "Note: keyword-only results; the semantic index gave no answer."
 )
-"""The line the first hit opens with when the query embedding missed its deadline."""
+"""The line the first hit opens with when the query embedding failed or was late."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -201,7 +203,9 @@ class DeadlineDelivery:
 
 
 def _clip(text: str) -> str:
-    return text if len(text) <= MAX_EVIDENCE_CHARS else text[:MAX_EVIDENCE_CHARS] + " [...]"
+    if len(text) <= MAX_EVIDENCE_CHARS:
+        return text
+    return clip(text, end=MAX_EVIDENCE_CHARS) + " [...]"
 
 
 def _memory_body(projection: DeliveryProjection, status: Status | None,
@@ -230,7 +234,8 @@ def _memory_body(projection: DeliveryProjection, status: Status | None,
             break
     for who, pieces in passages:
         quote = "".join(pieces)
-        if separate or quote != memory.statement:
+        # Blanks before a mark keep a message as long as it was; they say nothing new.
+        if separate or "".join(quote.split()) != "".join(memory.statement.split()):
             lines.append(f'- {who}: "{quote}"')
     return "\n".join(lines)
 
@@ -281,12 +286,15 @@ def render_compact(
     drops every hit holding one). A memory ranked by ``recall_interactive`` carries a
     ``Status:`` line after its statement: ``current`` (still holds), ``past`` (replaced,
     retracted or ended) or ``possibly_outdated`` (a later memory or user message conflicts
-    with it, unresolved; `quotemem.core.recall_agent.Status`). Ids, ranks and ``created_at``
-    are the bench ones; scores are the ranking's relevances.
+    with it, unresolved; `quotemem.core.recall_agent.Status`). Ids and ranks are the bench ones.
+    Only a known source time gives a hit its ``created_at``.
 
     A part the user's saved Add holds before it is stored (``early``, at its place among
     the hits) is rendered as a stored part is, with the line `NOT_REVIEWED` after its text.
     Its id is the one the part is stored with.
+
+    Each hit's ``kind`` says whether its text shows a memory or a message, so that a reader
+    never tells the two apart by words that a user may have written.
 
     Args:
         projections: Values produced by ``delivery_projections`` under the same guard.
@@ -340,9 +348,9 @@ def render_compact(
             hits.append(SearchHit(
                 part.row.object_id,
                 f"{OPEN}\n{escape(chr(10).join(lines), quote=False)}\n{CLOSE}",
-                scope.scope_id, part.score, render_created_at(
-                    part.row.ingested_at if part.row.source_observed_at is None
-                    else part.row.source_observed_at),
+                scope.scope_id, part.score, None if part.row.source_observed_at is None
+                else render_created_at(part.row.source_observed_at),
+                trust_tier=UNTRUSTED if untrusted_tool(part.row) else None, kind="message",
             ))
             continue
         found = next(stored, None)
@@ -360,19 +368,20 @@ def render_compact(
                 target.object_id, "current"), whole.get(target.object_id, {}))
             if target.object_id in possible:
                 body = "Possible match. This may be a different person or pet.\n" + body
-            timestamp = projection.memory.created_at
+            memory = projection.memory
+            timestamp = memory.created_at if memory.as_of is not None else None
         elif projection.source is not None and target.kind == "evidence":
             body = _evidence_body(projection, scope)
-            source = projection.source
-            timestamp = (source.ingested_at if source.source_observed_at is None
-                         else source.source_observed_at)
+            timestamp = projection.source.source_observed_at
         else:
             raise QuoteMemError("service_unhealthy", "Search projection lacks its typed content")
         lines = [*(opening if place == 1 else ()), *forget_marks(projection, marks), body]
         hits.append(SearchHit(
             target.object_id,
             f"{OPEN}\n{escape(chr(10).join(lines), quote=False)}\n{CLOSE}",
-            scope.scope_id, target.score, render_created_at(timestamp),
+            scope.scope_id, target.score,
+            None if timestamp is None else render_created_at(timestamp),
             trust_tier=UNTRUSTED if untrusted_tool(projection.source) else None,
+            kind="memory" if target.kind == "memory" else "message",
         ))
-    return SearchResult(tuple(hits))
+    return SearchResult(tuple(hits), keyword_only=lexical_only)

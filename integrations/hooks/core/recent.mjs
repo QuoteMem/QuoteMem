@@ -47,6 +47,10 @@
 // next message.
 // A message whose time is not known is not given, and a reading that takes
 // longer than RECENT_READ_MS gives nothing.
+//
+// Whether something said in another chat still waits to be stored is asked on
+// its own (waitsElsewhere): it reads none of the words, so it is answered also
+// where no message may be given.
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -57,6 +61,7 @@ import { namesIn, stateFolders } from './folders.mjs';
 import { sentences } from './gate.mjs';
 import { pinnedUrl } from './listener.mjs';
 import { readJson, writeFileAtomic } from './lock.mjs';
+import { KEY_STARTS, LABELS, folded, statesSecret } from './redact.mjs';
 import { keepsSecrets, redactFor } from './secrets.mjs';
 
 /** How long ago a message may have been said to be given. */
@@ -112,9 +117,9 @@ const LONG = String.raw`pass(?:word|wd|code|phrase)s?`
   + String.raw`|(?:api|access|secret|private)[ _-]?keys?(?:[ _-]?secrets?)?|client[ _-]?secrets?`
   + String.raw`|(?:access|auth|session|refresh|api|bearer)[ _-]?tokens?`
   + String.raw`|(?:verification|security|confirmation|one[ _-]?time)[ _-]?(?:codes?|passwords?)`;
-const SHORT = String.raw`pins?(?:[ _-]?(?:code|number))?|cvv|otp`;
+const SHORT = String.raw`(?:pins?|cv[vc]2?)(?:[ _-]?(?:code|number))?|otp`;
 const PLAIN = String.raw`tokens?|secrets?|pass`;
-const CODE = String.raw`pins?(?:[ _-]?(?:code|number))?|cvv|otp`
+const CODE = String.raw`${SHORT}`
   + String.raw`|(?:verification|security|confirmation|one[ _-]?time)[ _-]?(?:codes?|passwords?)|(?:door|gate|entry|alarm|garage|lock|access)[ _-]?codes?`;
 // Where a label (in Latin letters) starts and ends: beside a Latin letter or a digit it is
 // part of a longer word. A letter of another script is not: "我的PIN是4821" has no space.
@@ -145,46 +150,24 @@ const NAMED_EN = [
   new RegExp(String.raw`${OPEN}(?:${SHORT}|${PLAIN})${CLOSE}${QUOTE}\s*${SETS}\s*${QUOTE}\s*$`,
     'u'),
 ];
-// The labels the service's own check reads in its other languages (compared
-// lower case, NFKC). One in Latin letters states a value with a separator,
-// or after up to 8 words and a copula of those languages (LATIN_COPULA: "Mi
-// contraseña del banco es …"), a number of 4 to 10 digits, or, for a Turkish
-// label (up to 2 words before) and for "password … hai", a value with a digit
-// or a sign; it announces one at the end of a message. One in another script
-// counts anywhere in a message.
-const SECRET_LABELS = [
-  'contraseña|contrasena|clave de acceso|clave secreta|código de verificación',
-  'codigo de verificacion|código de confirmación|codigo de confirmacion|código otp|codigo otp',
-  'senha|palavra-passe|palavra passe|código de verificação|codigo de verificacao',
-  'código de confirmação|codigo de confirmacao',
-  'mot de passe|mot-de-passe|mdp|code de vérification|code de verification',
-  'code de confirmation|code otp|code à usage unique',
-  "password|parola d'ordine|parola d’ordine|codice di verifica|codice di conferma|codice otp",
-  'passwort|kennwort|bestätigungscode|bestaetigungscode|verifizierungscode|verifikationscode',
-  'einmalcode',
-  'пароль|код подтверждения|код проверки|проверочный код|одноразовый код',
-  'كلمة المرور|كلمة مرور|كلمة السر|كلمه المرور|كلمه مرور|كلمه السر|الرقم السري|الرمز السري',
-  'باسورد|الباسورد|رمز التحقق|رمز التأكيد|رمز التفعيل|كود التحقق|كود التفعيل',
-  'पासवर्ड|पास्वर्ड|ओटीपी|सत्यापन कोड|वेरिफिकेशन कोड',
-  'รหัสผ่าน|พาสเวิร์ด|รหัสยืนยัน|รหัส otp|รหัสotp|โอทีพี',
-  '비밀번호|비밀 번호|비번|패스워드|암호|인증번호|인증 번호|인증코드|인증 코드|확인코드|확인 코드',
-  'パスワード|ﾊﾟｽﾜｰﾄﾞ|暗証番号|パスコード|認証コード|確認コード|認証番号|確認番号',
-  'ワンタイムパスワード|ワンタイムコード',
-  '密码|密碼|口令|验证码|驗證碼|校验码|校驗碼|动态码|動態碼|密钥|密鑰|令牌|门禁码|門禁碼',
-  'şifre|şifrem|şifren|şifresi|şifremiz|şifreniz|parola|parolam|parolan|parolası|parolamız',
-  'parolanız|sifre|sifrem|sifresi|sifreniz|doğrulama kodu|dogrulama kodu|doğrulama kodunuz',
-  'onay kodu|onay kodunuz',
-  'mật khẩu|mat khau|mã xác minh|mã xác thực|mã xác nhận|mã otp|ma xac minh|ma xac thuc',
-  'ma xac nhan|ma otp',
-  'kata sandi|katasandi|kode verifikasi|kode otp|kode konfirmasi',
-].join('|').split('|').map((label) => label.normalize('NFKC').toLowerCase());
+// The labels of the rule's table (redact.mjs), but the English ones in Latin letters, which the
+// forms above read. One in Latin letters states a value with a separator, or after up to 8 words
+// and a copula of those languages (LATIN_COPULA: "Mi contraseña del banco es …"), a number of 4
+// to 10 digits, or, for a Turkish label (up to 2 words before) and for "password … hai", a value
+// with a digit or a sign; it announces one at the end of a message. One in another script counts
+// anywhere in a message, and so does the code of a door in Chinese.
+const small = (words) => words.map((word) => folded(word.normalize('NFKC')));
+const labelsOf = (languages) => small(
+  languages.flatMap((language) => Object.values(LABELS[language]).flat()));
 const IN_LATIN = /^[\p{Script=Latin}\s'’-]+$/u;
-const alternation = (labels) => [...labels].sort((a, b) => b.length - a.length)
+const alternation = (labels) => [...new Set(labels)].sort((a, b) => b.length - a.length)
   .map((label) => label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
-const LATIN = alternation(SECRET_LABELS.filter((label) => IN_LATIN.test(label)));
-const ANYWHERE = SECRET_LABELS.filter((label) => !IN_LATIN.test(label));
-const TURKISH = alternation(SECRET_LABELS.filter((label) => /^(?:şifre|parola|sifre)/u
-  .test(label)));
+const LANGUAGES = Object.keys(LABELS);
+const LATIN = alternation(labelsOf(LANGUAGES.filter((language) => language !== 'en'))
+  .filter((label) => IN_LATIN.test(label)));
+const ANYWHERE = [...new Set(labelsOf(LANGUAGES).filter((label) => !IN_LATIN.test(label))),
+  '门禁码', '門禁碼'];
+const TURKISH = alternation(small(LABELS.tr.password));
 const LATIN_COPULA = String.raw`(?<!\p{L})(?:es|é|est|c['’]est|è|e['’]|ist|lautet|heißt|heisst`
   + String.raw`|là|la|adalah|ialah|yaitu|yakni)(?!\p{L})`;
 const GAP = String.raw`(?:[\s,]+[^\s,:=：＝.!?;]+){0,8}?[\s,]*`;
@@ -200,18 +183,10 @@ const NAMED_LATIN = [
   new RegExp(String.raw`${OPEN}password${CLOSE}\s+${QUOTE}${MARKED}${QUOTE}\s+`
     + String.raw`(?:hai|hain|tha|thi|है|हैं|था|थी)(?![\p{L}\p{M}\p{N}_])`, 'u'),
 ];
-// Keys and tokens of a known form, a little wider than the service's own
-// check: the plugin's redaction removes most of them first.
-const SECRET_FORMS = [
-  /-----BEGIN [A-Z ]*PRIVATE KEY-----/i,
-  /\b(?:sk|rk)[-_][A-Za-z0-9_-]{12,}/,
-  /\b(?:AKIA|ASIA)[A-Z0-9]{12,}/,
-  /\bgh[pousr]_[A-Za-z0-9]{20,}/,
-  /\bgithub_pat_[A-Za-z0-9_]{20,}/,
-  /\bxox[abposr]-[A-Za-z0-9-]{8,}/,
-  /\bbearer\s+\S{6,}/i,
-  /\beyJ[\w-]{6,}\.[\w-]{6,}\.[\w-]{6,}/,
-];
+// A key of a known beginning, 15 characters with it or more, also one too short for the rule: it
+// may be cut, or typed in parts.
+const CUT_KEY = new RegExp(String.raw`(?<![A-Za-z0-9])(?=(?:${alternation(KEY_STARTS)})`
+  + String.raw`[A-Za-z_-]{0,40}\d)[A-Za-z0-9_-]{15,}`, 'u');
 // A run of more than two white-space characters, read as its first two: no
 // label, separator or value above tells a longer run from those two, and a
 // long run is then read in one pass.
@@ -253,10 +228,10 @@ const secretMemo = new Map();
 let secretReads = 0;
 
 function readsSecret(t) {
-  if (SECRET_FORMS.some((re) => re.test(t)) || LONG_MARKS.test(t)) return true;
-  const folded = t.normalize('NFKC').toLowerCase().replace(LONG_SPACE, '$1');
-  return NAMED_EN.some((re) => re.test(folded)) || NAMED_LATIN.some((re) => re.test(folded))
-    || ANYWHERE.some((label) => folded.includes(label));
+  if (LONG_MARKS.test(t) || CUT_KEY.test(t) || statesSecret(t)) return true;
+  const said = folded(t.normalize('NFKC')).replace(LONG_SPACE, '$1');
+  return NAMED_EN.some((re) => re.test(said)) || NAMED_LATIN.some((re) => re.test(said))
+    || ANYWHERE.some((label) => said.includes(label));
 }
 
 export { listStateFolder } from './folders.mjs';
@@ -344,6 +319,34 @@ function noteMessage(m, kept, out) {
   }
 }
 
+// The jobs of `owners` one state folder's queue holds, as {job, owner, at}: `at` when it was
+// queued, as its file's name says.
+function* jobsIn(dir, owners) {
+  for (const name of namesIn(path.join(dir, 'queue')).sort()) {
+    const match = JOB_FILE.exec(name);
+    if (!match || !owners.has(match[4])) continue;
+    const job = readJson(path.join(dir, 'queue', name));
+    yield { job: job && typeof job === 'object' ? job : {}, owner: match[4], at: Number(match[1]) };
+  }
+}
+
+// The chats one state folder holds, as {data, written}: a session's state and when it was written.
+function* chatsIn(dir) {
+  for (const name of namesIn(path.join(dir, 'sessions'))) {
+    if (!/^[0-9a-f]{16}\.json$/.test(name)) continue;
+    const file = path.join(dir, 'sessions', name);
+    let written = 0;
+    try { written = fs.statSync(file).mtimeMs; } catch { continue; }
+    const data = readJson(file);
+    yield { data: data && typeof data === 'object' ? data : {}, written };
+  }
+}
+
+// The messages a chat's turns to send hold, and its turns still open or running.
+const pendingOf = (data) => (Array.isArray(data.capture?.pending) ? data.capture.pending : []);
+const turnsOf = (data) => [...(Array.isArray(data.running) ? data.running : []), data.open];
+const usersOf = (turn) => (Array.isArray(turn?.users) ? turn.users : []);
+
 // The user messages of `owners` (ownersOf) one state folder holds, added to
 // `out` as {text, time, upper, chat, mine, fresh}: `time` as said (NaN when
 // not known), `upper` a time it was surely said by (when its batch was cut or
@@ -353,54 +356,35 @@ function noteMessage(m, kept, out) {
 // its queue, or the reading passed `deadline`. `asking`: the chat whose open
 // turn is the message being asked.
 function readFolder(dir, owner, owners, asking, since, deadline, out) {
-  let names = [];
-  try { names = fs.readdirSync(path.join(dir, 'queue')).sort(); } catch { names = []; }
-  for (const name of names) {
-    const match = JOB_FILE.exec(name);
-    if (!match || !owners.has(match[4])) continue;
+  for (const { job, owner: by, at } of jobsIn(dir, owners)) {
     if (Date.now() > deadline) return false;
-    const job = readJson(path.join(dir, 'queue', name));
-    if (!job || typeof job !== 'object') continue;
     if (job.kind === 'forget') {
       // One with no outcome yet waits, or runs.
-      const results = path.join(dir, 'owners', match[4], 'results');
+      const results = path.join(dir, 'owners', by, 'results');
       const done = typeof job.request_id === 'string'
         && fs.existsSync(path.join(results, `${sha16(job.request_id)}.json`));
       if (!done) return false;
       continue;
     }
-    const stamp = Number(match[1]);
-    const upper = Math.min(stamp, Number(job.created) || stamp);
-    const batch = {
-      upper, chat: job.body?.session_id, mine: match[4] === owner, fresh: stamp >= since,
-    };
+    const upper = Math.min(at, Number(job.created) || at);
+    const batch = { upper, chat: job.body?.session_id, mine: by === owner, fresh: at >= since };
     for (const m of Array.isArray(job.body?.messages) ? job.body.messages : []) {
       noteMessage(m, batch, out);
     }
   }
-  let files = [];
-  try { files = fs.readdirSync(path.join(dir, 'sessions')); } catch { files = []; }
-  for (const name of files.filter((n) => /^[0-9a-f]{16}\.json$/.test(n))) {
+  for (const { data, written: upper } of chatsIn(dir)) {
     if (Date.now() > deadline) return false;
-    const file = path.join(dir, 'sessions', name);
-    let upper = 0;
-    try { upper = fs.statSync(file).mtimeMs; } catch { continue; }
-    const data = readJson(file);
-    if (!data || typeof data !== 'object' || !owners.has(data.user)) continue;
     const chat = data.sessionId;
-    if (typeof chat !== 'string') continue;
+    if (!owners.has(data.user) || typeof chat !== 'string') continue;
     const fresh = upper >= since;
     const kept = { upper, chat, mine: data.user === owner, fresh };
     // A credential named up to RECENT_MAX_AGE_MS before the oldest message
     // that may be given: its value may be the next message.
     const named = Number(data.secretAt) >= since - RECENT_MAX_AGE_MS;
     if (fresh && named) out.push({ secret: true, chat });
-    for (const m of Array.isArray(data.capture?.pending) ? data.capture.pending : []) {
-      noteMessage(m, kept, out);
-    }
-    const running = Array.isArray(data.running) ? data.running : [];
-    for (const turn of [...running, chat === asking ? null : data.open]) {
-      for (const user of Array.isArray(turn?.users) ? turn.users : []) {
+    for (const m of pendingOf(data)) noteMessage(m, kept, out);
+    for (const turn of turnsOf(chat === asking ? { ...data, open: null } : data)) {
+      for (const user of usersOf(turn)) {
         if (typeof user?.text !== 'string') continue;
         out.push({ text: user.text, time: Number(user.time), ...kept });
       }
@@ -575,4 +559,40 @@ function readMessages({ settings, env = process.env, session = null, asked = '',
   } catch {
     return [];
   }
+}
+
+/**
+ * Whether something the user said in another chat is not stored yet: a batch with a message of
+ * theirs in the queue of a state folder of this computer (stateFolders), saved by the service or
+ * not sent yet, or a turn that such a folder's chat holds to send. No with capture off, where
+ * nothing is sent. Read before a search: what is stored after this reading may be missed by it.
+ * Never throws.
+ * @param {object} options
+ * @param {object} options.settings - the hook's settings (stateDir, url, userId, captureEvery).
+ * @param {object} [options.env] - where the other state folders are found.
+ * @param {string|null} [options.session] - the asking chat's session id: its own words are in
+ *   front of the model.
+ */
+export function waitsElsewhere({ settings, env = process.env, session = null }) {
+  if (!(settings.captureEvery > 0)) return false;
+  try {
+    const owners = ownersOf(settings);
+    const said = (m) => m?.role === 'user';
+    for (const dir of stateFolders(path.resolve(settings.stateDir), env)) {
+      // The chats before the queue: a batch is in the queue before its chat lets go of it.
+      for (const { data } of chatsIn(dir)) {
+        if (!owners.has(data.user) || data.sessionId === session) continue;
+        if (pendingOf(data).some(said)) return true;
+        if (turnsOf(data).some((turn) => usersOf(turn).length > 0)) return true;
+      }
+      for (const { job } of jobsIn(dir, owners)) {
+        const messages = job.body?.messages;
+        if (job.body?.session_id === session || !Array.isArray(messages)) continue;
+        if (messages.some(said)) return true;
+      }
+    }
+  } catch {
+    // a folder that cannot be read says nothing
+  }
+  return false;
 }

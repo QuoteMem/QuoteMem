@@ -1,8 +1,7 @@
-"""Whether the tray icon is wanted, and whether this process runs in a desktop session.
+"""Whether this process runs in a desktop session that can show the tray icon.
 
-``QUOTEMEM_TRAY``: ``auto`` (the default: show the icon in a desktop session), ``off``
-(also ``0``, ``false``, ``no``) or ``on`` (also ``1``, ``true``, ``yes``: try even where no
-desktop session is detected). Any other value counts as ``auto``.
+Whether the icon is wanted is a setting (``QUOTEMEM_TRAY``, ``core.settings_table``): ``auto``
+shows it in a desktop session, ``on`` tries even where none is detected.
 
 A desktop session is: on Windows, a process outside session 0 whose window station is
 visible; on macOS, a process under the ``Aqua`` launchd manager (``launchctl
@@ -16,29 +15,9 @@ import os
 import subprocess
 import sys
 from collections.abc import Mapping
-from typing import Literal
 
-type TrayMode = Literal["auto", "on", "off"]
-
-_OFF = frozenset({"off", "0", "false", "no"})
-_ON = frozenset({"on", "1", "true", "yes"})
 _CI_VARIABLES = ("CI", "GITHUB_ACTIONS", "GITLAB_CI", "BUILDKITE", "TF_BUILD", "JENKINS_URL",
                  "TEAMCITY_VERSION", "CIRCLECI")
-
-
-def tray_mode(environ: Mapping[str, str]) -> TrayMode:
-    """``QUOTEMEM_TRAY`` read as ``auto``, ``on`` or ``off``."""
-    value = environ.get("QUOTEMEM_TRAY", "").strip().lower()
-    if value in _OFF:
-        return "off"
-    if value in _ON:
-        return "on"
-    return "auto"
-
-
-def tray_wanted(environ: Mapping[str, str]) -> bool:
-    """Whether ``QUOTEMEM_TRAY`` allows the icon at all (anything but ``off``)."""
-    return tray_mode(environ) != "off"
 
 
 def _windows_session() -> tuple[int, bool] | None:

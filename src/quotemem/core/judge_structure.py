@@ -594,6 +594,13 @@ _PEOPLE: Final[dict[str, tuple[str, bool]]] = {
     **dict.fromkeys(_FEMALE, ("f", False)), **dict.fromkeys(_MALE, ("m", False)),
 }
 """A person noun's gender (``f``, ``m`` or unknown ``u``) and whether it is plural."""
+
+
+def is_person_noun(word: str) -> bool:
+    """Whether a word in small letters says what a person or a pet is ("landlord", "hamsters")."""
+    return word in _PEOPLE or (word.endswith("s") and word[:-1] in _PEOPLE)
+
+
 _ONE_OF: Final = {
     "mom": "mother", "mum": "mother", "mommy": "mother", "mummy": "mother", "mama": "mother",
     "momma": "mother", "mother": "mother", "dad": "father", "daddy": "father",
@@ -1956,12 +1963,12 @@ def content_words(text: str) -> set[str]:
                          and word not in _ENDING_WORDS])
 
 
-def distinctive_words(text: str) -> set[str]:
+def distinctive_words(text: str, *, kinds: bool = False) -> set[str]:
     """The topic stems of an English text that name a value of its own: no generic verb
     (``_GENERIC_VERBS``), category or time word (``_CATEGORY_WORDS``: food, car, sport, club,
-    morning) or ending word (rule 11)."""
+    morning) or ending word (rule 11). With ``kinds`` the category and time words too."""
     return _topic_words([word for word in _tokens(text) if word not in _GENERIC_VERBS
-                         and word not in _ENDING_WORDS and word not in _CATEGORY_WORDS])
+                         and word not in _ENDING_WORDS and (kinds or word not in _CATEGORY_WORDS)])
 
 
 def _replacement(statement: str) -> tuple[str, str] | None:

@@ -30,7 +30,8 @@ class HTTPCredentials:
         if self.mode not in ("token", "bearer", "x-api-key") or not self.secret:
             raise QuoteMemError("schema_invalid", "HTTP authentication configuration is invalid")
         if any(not 0x21 <= ord(character) <= 0x7E for character in self.secret):
-            raise QuoteMemError("schema_invalid", "HTTP authentication configuration is invalid")
+            raise QuoteMemError("schema_invalid",
+                                "The HTTP credential may hold only visible ASCII characters")
 
     def verify(self, headers: Sequence[tuple[bytes, bytes]]) -> None:
         """Admit exactly one matching credential header with constant-time comparison.

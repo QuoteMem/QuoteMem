@@ -1,4 +1,4 @@
-/* QuoteMem memory universe: the real skin's town (imported by the real skin's modules only).
+/* The real skin's town (imported by the real skin's modules only).
 
    The waterfront town round the plaza, made here in code: a street grid that bends a little the
    farther it runs, perimeter blocks of narrow houses on lots along every street (each its own
@@ -30,6 +30,7 @@
 import * as THREE from "./three.js";
 import { LAYER, TILE, LAYERS, townTextureData, railingData } from "./real-town-tex.js";
 import * as G from "./real-town-glsl.js";
+import { lane } from "./real-life.js";
 
 const now = () => (typeof performance !== "undefined" ? performance : Date).now();
 export function townHash(str, salt = 0) {
@@ -47,7 +48,7 @@ const lerp = (a, b, t) => a + (b - a) * t;
 const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
 const smooth = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
 
-/* Palettes (sRGB hex, converted to linear when used) ------------------------------------------ */
+/* Palettes (sRGB hex, converted to linear when used) ---- */
 const STUCCO = [0xd9a35a, 0xc9774a, 0xb8603f, 0xe8d2a6, 0xefcf86, 0xe09a7a, 0xd8a39a, 0xc9bca8,
   0xb9c0a4, 0xb3bfc4, 0xefe6d2, 0xd7b98e, 0xcf8e5c, 0xe3c07a];
 const MODERN = [0xd8d1c4, 0xcfc5b4, 0xc2b9aa, 0xdfd2ba, 0xb8b5ab, 0xc9b49a];
@@ -69,7 +70,7 @@ export const SIGNS = Object.freeze(["CAFÉ", "BAKERY", "BOOKS", "FLOWERS", "WINE
   "SEAFOOD", "TRATTORIA", "PÂTISSERIE", "GALLERY", "NEWSAGENT", "CHEESE", "TEA ROOM", "BICYCLES",
   "RECORDS", "OSTERIA", "BUTCHER", "STATIONERY", "CERAMICS", "LAUNDRY", "COFFEE", "FISHMONGER"]);
 
-/* The plan ------------------------------------------------------------------------------------ */
+/* The plan ---- */
 // the same frame the plaza's place uses (real-env.js): the quay deck's back edge, the park round
 // the plaza, the street grid's cell and its streets
 export function townFrame({ plazaR, quayZ = -(plazaR + 4), block = 44, road = 12 }) {
@@ -344,10 +345,17 @@ export function planTown(opts) {
       }
     }
   }
-  return { frame: F, warp, blocks, lots, far, treeSpots, cityX, cityZ, sidewalk, nearR, midR, seed, ms: now() - t0 };
+  // no tree where a car's body or its clearance comes by: the lanes run round every block
+  const lanes = blocks.map((b) => lane(b.corners)); const spot = { s: 0, off: 0 };
+  const open = treeSpots.filter(({ x, z }) => lanes.every((o) => {
+    if ((x - o.x) ** 2 + (z - o.z) ** 2 > (o.wide + 1) ** 2) { return true; }
+    o.beside(x, z, spot);
+    return spot.off > 0.5;
+  }));
+  return { frame: F, warp, blocks, lots, far, treeSpots: open, cityX, cityZ, sidewalk, nearR, midR, seed, ms: now() - t0 };
 }
 
-/* Geometry builders ----------------------------------------------------------------------------- */
+/* Geometry builders ---- */
 const BASE_ATTRS = { position: 3, normal: 3, aUvM: 2, color: 3, aMat: 4, aAO: 1 };
 class Geo {
   constructor(extra = {}) {
@@ -450,8 +458,8 @@ function profileF(g, f, u0, u1, v0, prof, ao = 1) {
   cap(u0, [-f.ux, 0, -f.uz]); cap(u1, [f.ux, 0, f.uz]);
 }
 
-/* The town's builder -------------------------------------------------------------------------- */
-const SOLID_FLAG = { wall: 3, lamp: 2, stripe: 1, paint: 4, glassy: 6, clean: 7 };
+/* The town's builder ---- */
+const SOLID_FLAG = { wall: 3, lamp: 2, stripe: 1, paint: 4, glassy: 6 };
 
 function buildTown(plan, { signCount = SIGNS.length } = {}) {
   const solid = new Geo();                                   // near geometry, roofs, streets
@@ -463,7 +471,7 @@ function buildTown(plan, { signCount = SIGNS.length } = {}) {
   const Y0 = 0.11; // the pavement's top: houses stand on it
   const setM = (g, layer, metal = 0, grime = 0, flag = 0) => { g.mat = [layer, metal, grime, flag]; };
 
-  /* windows, doors and shop fronts of the near houses ---------------------------------------- */
+  /* windows, doors and shop fronts of the near houses ---- */
   function pane(f, u0, u1, v0, v1, w, o) {
     glass.col = o.bars || [0.9, 0.9, 0.88];
     glass.mat = [LAYER.paint, 0, 0, 0];
@@ -651,7 +659,7 @@ function buildTown(plan, { signCount = SIGNS.length } = {}) {
     boxF(solid, f, u0 - 0.1, u1 + 0.1, -0.11, 0.06, -rd, 0.28, 1 | 4 | 8 | 16, 0.7, 0.9);
   }
 
-  /* one facade of a near house: the wall with its openings and every detail on it ----------- */
+  /* one facade of a near house: the wall with its openings and every detail on it ---- */
   function facadeNear(f, W, L, front, r, opts = {}) {
     const H = L.H; const ops = []; const breaks = [];
     const m = Math.max(0.7, Math.min(1.1, W * 0.1));
@@ -767,7 +775,7 @@ function buildTown(plan, { signCount = SIGNS.length } = {}) {
     profileF(solid, f, u0, u1, H, prof, 0.9);
   }
 
-  /* roofs ---------------------------------------------------------------------------------- */
+  /* roofs ---- */
   // a row house's roof over (0..W) x (-d..0) in its frame f, wall top H; returns the side profile
   function roofRow(f, W, d, L, near, r) {
     const H = L.H;
@@ -911,7 +919,7 @@ function buildTown(plan, { signCount = SIGNS.length } = {}) {
     }
   }
 
-  /* far facades: one flat wall, windows drawn by the shader ---------------------------------- */
+  /* far facades: one flat wall, windows drawn by the shader ---- */
   function facadeFlat(f, W, L, front, { shop = false, back = false } = {}) {
     const H = L.H;
     const m = Math.max(0.7, Math.min(1.1, W * 0.1));
@@ -930,7 +938,7 @@ function buildTown(plan, { signCount = SIGNS.length } = {}) {
     }
   }
 
-  /* the houses ----------------------------------------------------------------------------- */
+  /* the houses ---- */
   for (const lot of plan.lots) {
     counts.lots += 1;
     const L = lot.design; const near = lot.tier === 0;
@@ -1018,7 +1026,7 @@ function buildTown(plan, { signCount = SIGNS.length } = {}) {
     }
   }
 
-  /* streets: asphalt, raised pavements with granite kerbs, crossings and lane marks ----------- */
+  /* streets: asphalt, raised pavements with granite kerbs, crossings and lane marks ---- */
   const { zc, parkX, parkZ, block: B, road: R } = plan.frame;
   const cityX = plan.cityX; const cityZ = plan.cityZ;
   setM(solid, LAYER.asphalt, 0, 0.5, 0); solid.col = [1, 1, 1];
@@ -1111,7 +1119,7 @@ function buildTown(plan, { signCount = SIGNS.length } = {}) {
     }
   }
 
-  /* street furniture positions: lamps along the pavements, bollards on the waterfront ---------- */
+  /* street furniture positions: lamps along the pavements, bollards on the waterfront ---- */
   const lamps = []; const bollards = [];
   for (const blk of plan.blocks) {
     if (blk.tier === 2 || !blk.edges.length) { continue; }
@@ -1149,7 +1157,7 @@ function buildTown(plan, { signCount = SIGNS.length } = {}) {
   }
 
   // cars parked along the kerbs of the near and middle streets (none at the crossings)
-  const cars = [];
+  const cars = [[parkX + 3, (zc + parkZ) / 2, -Math.PI / 2, 0.67]];
   for (const blk of plan.blocks) {
     if (blk.tier === 2 || blk.minD > 330) { continue; }
     const c = blk.corners; const bx = (c[0][0] + c[2][0]) / 2; const bz = (c[0][1] + c[2][1]) / 2;
@@ -1279,7 +1287,7 @@ function wallOpenings(g, f, u0, u1, v0, v1, ops, breaks, aoAt) {
   }
 }
 
-/* The far town: instanced blocks --------------------------------------------------------------- */
+/* The far town: instanced blocks ---- */
 function unitSlab() {
   // four walls and a top, 1 x 1 x 1 with its base at the origin; aUnit: (u, v, which scale u spans)
   const g = new THREE.BufferGeometry();
@@ -1386,7 +1394,7 @@ function unitUmbrella() {
   return g.geometry();
 }
 // a quay bench: wooden slats on two cast-iron ends
-function unitBench() {
+export function unitBench() {
   const g = new Geo(); const f = fr(0, 0, 1, 0, 0);
   g.mat = [LAYER.zinc, 0.6, 0.3, 0]; g.col = [0.09, 0.1, 0.1];
   for (const u of [-0.8, 0.8]) { boxF(g, f, u - 0.03, u + 0.03, 0, 0.45, -0.25, 0.25, 63 ^ 32, 0.7, 0.9); boxF(g, f, u - 0.03, u + 0.03, 0.45, 0.85, 0.2, 0.28, 63 ^ 32, 0.8, 0.9); }
@@ -1424,38 +1432,6 @@ function unitBoat() {
   const f = fr(0, 0, 1, 0, 0);
   for (const x of [-1.6, 0.1]) { boxF(deck, f, x, x + 0.25, 0.0, 0.06, -0.9, 0.9, 63 ^ 32, 0.8, 1); }
   return { hull: hull.geometry(), deck: deck.geometry() };
-}
-
-// a parked car: an extruded body and glasshouse from side profiles, four wheels (body coloured per copy)
-function unitCar() {
-  const g = new Geo();
-  const extrude = (prof, half, layer, col, flag) => {
-    g.mat = [layer, flag === SOLID_FLAG.glassy ? 0.2 : 0.3, 0.3, flag]; g.col = col;
-    const L = prof.map(([x, y]) => [x, y, half]); const R = prof.map(([x, y]) => [x, y, -half]);
-    g.poly(L, prof.map(([x, y]) => [x, y]), 0.95, [0, 0, 1]);
-    g.poly(R, prof.map(([x, y]) => [x, y]), 0.95, [0, 0, -1]);
-    for (let i = 0; i < prof.length; i++) {
-      const a = prof[i]; const b = prof[(i + 1) % prof.length];
-      const out = [b[1] - a[1], -(b[0] - a[0]), 0]; // the profile runs clockwise seen from +z: (dy, -dx) points out
-      g.quad([a[0], a[1], half], [a[0], a[1], -half], [b[0], b[1], -half], [b[0], b[1], half], [0, 0, 1, 0, 1, 1, 0, 1], [0.9, 0.9, 0.9, 0.9], out);
-    }
-  };
-  extrude([[-2.15, 0.32], [-2.18, 0.74], [-1.95, 0.9], [1.45, 0.94], [2.12, 0.74], [2.16, 0.36], [1.75, 0.3], [-1.75, 0.3]].reverse(), 0.88, LAYER.paint, [1, 1, 1], SOLID_FLAG.clean);
-  extrude([[-1.62, 0.92], [-1.2, 1.4], [0.42, 1.44], [1.18, 0.95]].reverse(), 0.74, LAYER.paint, [0.06, 0.07, 0.08], SOLID_FLAG.glassy);
-  g.mat = [LAYER.asphalt, 0, 0.2, 0]; g.col = [0.35, 0.35, 0.36];
-  for (const x of [-1.35, 1.35]) {
-    for (const s of [-1, 1]) {
-      const n = 7; const r = 0.33; const z0 = s * 0.8; const z1 = s * 0.93;
-      for (let i = 0; i < n; i++) {
-        const a = (i / n) * Math.PI * 2; const b = ((i + 1) / n) * Math.PI * 2;
-        const pa = [x + Math.cos(a) * r, 0.33 + Math.sin(a) * r]; const pb = [x + Math.cos(b) * r, 0.33 + Math.sin(b) * r];
-        g.quad([pa[0], pa[1], z0], [pb[0], pb[1], z0], [pb[0], pb[1], z1], [pa[0], pa[1], z1], [0, 0, 1, 0, 1, 1, 0, 1], ONE4, [Math.cos((a + b) / 2), Math.sin((a + b) / 2), 0]);
-      }
-      const rim = []; for (let i = 0; i < n; i++) { const a = (i / n) * Math.PI * 2; rim.push([x + Math.cos(a) * r, 0.33 + Math.sin(a) * r, z1]); }
-      g.poly(rim, rim.map((p) => [p[0], p[1]]), 0.8, [0, 0, s]);
-    }
-  }
-  return g.geometry();
 }
 
 /* The sign atlas: generic shop words on painted boards (a canvas; none without a document) ---- */
@@ -1533,10 +1509,10 @@ function copiesOf(unit, list, { at, place, tint = null, attrs = {} }) {
 }
 
 /* The kit: everything the town is made of, as plain arrays (a worker makes it, so the page never waits
-   for it); the same options make the same kit. ---------------------------------------------------- */
+   for it); the same options make the same kit. ---- */
 const UNIT = {
   "town-far-walls": unitSlab, "town-far-roofs": unitGable, "town-lamps": unitLamp, "town-bollards": unitBollard,
-  "town-cafes": unitCafe, "town-benches": unitBench, "town-umbrellas": unitUmbrella, "town-cars": unitCar,
+  "town-cafes": unitCafe, "town-benches": unitBench, "town-umbrellas": unitUmbrella,
 };
 export function townKit(opts) {
   const o = { cityX: 1800, cityZ: 1500, seed: 1, quality: "high", ...opts };
@@ -1568,7 +1544,7 @@ export function townKit(opts) {
     tint: (k, c) => c.setRGB(k.L.roofTint[0], k.L.roofTint[1], k.L.roofTint[2]),
     attrs: { aMat: [4, ({ L }) => [L.roof === "mansard" ? LAYER.slate : L.roofLayer, 0, 0.6, 0]], aAO: [1, () => [1]] },
   });
-  // lamps, bollards, café sets, benches; umbrellas and parked cars, each its own colour
+  // lamps, bollards, café sets, benches; umbrellas, each its own colour
   const furniture = (name, list, y = 0.11, colours = null) => add(name, list, {
     at: ([x, z]) => [x, z], place: ([x, z, yaw], m4) => m4.compose(p.set(x, y, z), q.setFromAxisAngle(UPV, yaw), s.set(1, 1, 1)),
     tint: colours ? (it, c) => c.set(colours[Math.floor(it[3] * colours.length)]) : null,
@@ -1578,14 +1554,29 @@ export function townKit(opts) {
   furniture("town-cafes", built.cafes);
   furniture("town-benches", built.benches);
   furniture("town-umbrellas", built.umbrellas, 0.11, [0xe9e1cf, 0x9a2b22, 0x2e5c3b, 0xe9e1cf, 0x253b5c, 0xcfb27a]);
-  // silver, white, black, greys, a few colours
-  furniture("town-cars", built.cars, -0.03, [0xb9bcc0, 0xe9e9e6, 0x1d1f22, 0x5d6166, 0x8e9196, 0x24344f, 0x7b1e1e, 0xd9d6cc, 0x3c4a3a, 0xa7a29a]);
   const build = now() - tBuild; const tTex = now();
   const textures = townTextureData({ size: o.quality === "low" ? 128 : 256, seed: o.seed + 10 });
-  return { frame: plan.frame, nearR: plan.nearR, midR: plan.midR, treeSpots: plan.treeSpots, counts: built.counts, boats: built.boats, surfaces, copies, textures, ms: { plan: plan.ms, build, textures: now() - tTex } };
+  // each house's plan, for the area map: a corner house's own outline, or a row house from its front inward
+  const roofs = new Map();
+  for (const l of plan.lots) {
+    const b = plan.blocks[l.block];
+    if (!roofs.has(b)) { roofs.set(b, []); }
+    const at = (u, d) => [l.ox + l.ux * u + l.uz * d, l.oz + l.uz * u - l.ux * d];
+    roofs.get(b).push(l.poly || [at(0, 0), at(l.W, 0), at(l.W, l.d), at(0, l.d)]);
+  }
+  // Keep the actual bent building lines. A square grid alone puts corners in the road.
+  const streets = plan.blocks.filter(b => b.minD < Math.max(plan.frame.parkX, plan.frame.parkZ) * 1.5 + 320)
+    .map(b => ({ corners: b.corners, walls: b.kind === "park" ? null : b.outer || b.corners,
+      yard: b.inner, roofs: roofs.get(b) || [] }));
+  return { streets, frame: plan.frame, nearR: plan.nearR, midR: plan.midR, treeSpots: plan.treeSpots, counts: built.counts, boats: built.boats, cars: built.cars, surfaces, copies, textures, ms: { plan: plan.ms, build, textures: now() - tTex } };
 }
 
-/* Materials -------------------------------------------------------------------------------------- */
+// the scene's lights, the sun's own cut to qmSun by what `code` says of it
+const sunLights = (code) => code + THREE.ShaderChunk.lights_fragment_begin.replace(
+  "getDirectionalLightInfo( directionalLight, directLight );",
+  "getDirectionalLightInfo( directionalLight, directLight );\n\t\tdirectLight.color *= qmSun;");
+
+/* Materials ---- */
 function townMaterial(kind, U, extraIn = {}) {
   const { qmDebug, ...extra } = extraIn;
   const m = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 1, metalness: 0, vertexColors: kind !== "sign" && kind !== "rail", ...extra });
@@ -1606,7 +1597,7 @@ function townMaterial(kind, U, extraIn = {}) {
         .replace("#include <emissivemap_fragment>", "#include <emissivemap_fragment>\n" + (kind === "facade" || kind === "farwall" ? G.FACADE_EMIT : "") + (kind === "glass" ? G.GLASS_EMIT : "") + "if (abs(vMat.w - 2.0) < 0.5) { totalEmissiveRadiance += vec3(1.0, 0.7, 0.4) * 3.0; }")
         .replace("#include <aomap_fragment>", G.AO);
     }
-    fsh = fsh.replace("#include <lights_fragment_begin>", G.SUN + THREE.ShaderChunk.lights_fragment_begin.replace("getDirectionalLightInfo( directionalLight, directLight );", "getDirectionalLightInfo( directionalLight, directLight );\n\t\tdirectLight.color *= qmSun;"));
+    fsh = fsh.replace("#include <lights_fragment_begin>", sunLights(G.SUN));
     if (qmDebug === "sun") { fsh = "#define QM_DEBUG_SUN\n" + fsh.replace("#include <opaque_fragment>", "#ifdef QM_DEBUG_SUN\n  outgoingLight = vec3(qmSun);\n#endif\n#include <opaque_fragment>"); }
     sh.fragmentShader = fsh;
   };
@@ -1614,7 +1605,7 @@ function townMaterial(kind, U, extraIn = {}) {
   return m;
 }
 
-/* The town ------------------------------------------------------------------------------------------ */
+/* The town ---- */
 // the kit's two texture arrays, mipmapped
 function townTextures({ albedo, surface, size, layers }) {
   const arr = (bytes, srgb) => {
@@ -1723,7 +1714,7 @@ export function createTown(opts, kit = townKit(opts)) {
   if (o.site) { o.site.add(group); }
   group.updateMatrixWorld(true);
 
-  /* the sun's shadows, rendered once from the town itself ------------------------------------ */
+  /* the sun's shadows, rendered once from the town itself ---- */
   const shadow = { near: null, wide: null, sun: new THREE.Vector3(), ms: 0, baked: 0, coverage: {} };
   const depthMat = own(new THREE.MeshDepthMaterial({ side: THREE.DoubleSide }));
   function makeMap(region, longSide, sunL) {
@@ -1829,6 +1820,13 @@ export function createTown(opts, kit = townKit(opts)) {
     releaseShadows();
   }
   keep({ dispose });
+  // the houses' shade, for what stands in the street with a material of its own (real-cars.js)
+  const { qmShN, qmShNM, qmShNP, qmShW, qmShWM, qmShWP, qmSunL } = U;
+  const sunlit = {
+    uniforms: { qmShN, qmShNM, qmShNP, qmShW, qmShWM, qmShWP, qmSunL }, code: G.SUN_MAPS,
+    lights: (at, normal) =>
+      sunLights(`{ float seen = qmSunVis(${at}, ${normal}); if (seen >= 0.0) { qmSun = seen; } }\n`),
+  };
   const totalMs = now() - t0;
-  return { group, meshes, builds, treeSpots: kit.treeSpots, frame, bake, stats, digest, releaseShadows, dispose, materials: mats, uniforms: U };
+  return { group, meshes, builds, treeSpots: kit.treeSpots, frame, bake, stats, digest, releaseShadows, dispose, sunlit, materials: mats, uniforms: U };
 }

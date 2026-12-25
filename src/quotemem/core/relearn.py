@@ -34,20 +34,22 @@ nothing. Every member relearned this way still goes to the model judge
 `told` reads one quote of one Evidence part: the part is the user's, it is dated
 (``source_observed_at``), and every sentence the quote meets asserts something (``asserts``,
 supplied by the caller). `restates` then decides, for one forgotten fact, whether that text
-is the user stating it again: it was received after the forget (``ingested_at`` against the
-forget's admission time, both the server's clock), it is dated after the forget too, and the
-user's own words, speaking of whom the fact is about with its polarity, state the forgotten
-fact (its content terms, or the part's vector near the forgotten statement's), or they state
-in full a memory that tells part of it (`retells`).
+is the user stating it again: it came after the forget (`later`), and the user's own words,
+speaking of whom the fact is about with its polarity, state the forgotten fact (its content
+terms, or the part's vector near the forgotten statement's), or they state in full a memory
+that tells part of it (`retells`).
 Review (nomination's tombstone route, settlement's exact tombstone and the commit fence's
 tombstone guard), the in-chat forget's relearn check and the interactive Search's forget
 shadow all read it. The forgotten old Evidence stays withheld.
 Bench modes never call it.
 
-Clocks: the forget's time and ``ingested_at`` are the server's, so "after the forget" never
-depends on a client clock. The part's date is the client's: requiring it after the forget
-keeps a late batch of messages told before the forget out, and a client clock running
-behind the server's only delays relearning by the skew (it never learns too early).
+Clocks (`later`, the one test every reader asks): a fact is forgotten from a time, the
+server's when the forget was admitted, or the date of the message that asked. What came after
+it was received after that time (``ingested_at``, the server's clock) and is dated after it.
+The part's date is the client's: requiring it keeps a late batch of messages told before the
+forget out, and a client clock running behind the server's only delays relearning by the skew
+(it never learns too early). The messages of an imported day share one date with the request
+among them: of that date, what the server received after the forget ran came after it.
 """
 
 from __future__ import annotations
@@ -59,7 +61,16 @@ from typing import Final, Protocol
 
 from quotemem.core.calibration import calibration
 from quotemem.core.forget_match import TIES, exclusion, named_ties, negated, ties
-from quotemem.core.recall_agent import CALENDAR, GENERIC, STOP, content_terms, sentences
+from quotemem.core.readmission import is_readmission
+from quotemem.core.recall_agent import (
+    CALENDAR,
+    CONTRACTED,
+    GENERIC,
+    STOP,
+    content_terms,
+    sentences,
+    single_details,
+)
 from quotemem.core.session_rollup import RESTATED_SHARE
 from quotemem.core.vector_score import cosine, unit_vector
 
@@ -69,8 +80,6 @@ statement's), and at least ``RESTATED_SHARE`` of them (``session_rollup``'s test
 RESTATE_COSINE: Final = 0.6
 """The cosine of the user's Evidence part to the forgotten statement at which it restates
 it in other words or another language (the complete forget's sentence floor)."""
-_SINGLE: Final = re.compile(r"(?<![A-Za-z0-9])[A-Za-z0-9](?![A-Za-z0-9])")
-_CONTRACTED: Final = re.compile(r"(?:['’](?:s|t|m|d|ll|ve|re)|n['’]t)\b", re.IGNORECASE)
 _HAN: Final = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
 _LATIN_WORD: Final = re.compile(r"[A-Za-z0-9]+")
 _BREAK: Final = re.compile(r"\.{2,}|…|—|–|[,;:，；：、!?！？。]|\.")
@@ -78,7 +87,6 @@ _BREAK: Final = re.compile(r"\.{2,}|…|—|–|[,;:，；：、!?！？。]|\."
 end (`_clauses`)."""
 _SENTENCE_BREAK: Final = frozenset("!?！？。")
 _ABBREVIATIONS: Final = frozenset("mr mrs ms dr st jr sr prof vs etc mt no".split())
-_SENTENCE_END: Final = frozenset(".!?。！？")
 _FIRST_PERSON: Final = frozenset({"i", "me", "my", "mine", "myself"})
 _OTHER_PERSON: Final = frozenset(
     "he she they him her hers his their theirs them himself herself themselves we us our "
@@ -284,6 +292,9 @@ class ToldPart(Protocol):
     def role(self) -> str | None: ...
 
     @property
+    def request_id(self) -> str: ...
+
+    @property
     def source_observed_at(self) -> int | None: ...
 
     @property
@@ -321,12 +332,15 @@ class Told:
             server's receipt, so a fast clock does not date words said before a forget
             after it.
         vectors: Each part's vector and its embedding space.
+        readmitted: A part's Add was stored again because a forget overtook it
+            (``core/readmission``): it was received before ``received`` says.
     """
 
     text: str
     received: int
     dated: int
     vectors: tuple[tuple[tuple[float, ...], str], ...] = ()
+    readmitted: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -335,15 +349,18 @@ class Forgotten:
 
     Attributes:
         statement: The forgotten statement (a tombstone's, or the user's forget request).
-        at: When the forget was admitted (the server's clock, epoch milliseconds).
+        at: The time it is forgotten from (epoch milliseconds): when the forget was admitted
+            (the server's clock), or the date of the message that asked.
         vector: The forgotten statement's vector, or empty.
         space: That vector's embedding space.
+        ran: When the forget ran (the server's clock); None when unknown (`later`).
     """
 
     statement: str
     at: int
     vector: tuple[float, ...] = ()
     space: str = ""
+    ran: int | None = None
 
 
 def told(part: ToldPart, byte_start: int, byte_end: int, asserts: Asserts) -> Told | None:
@@ -363,13 +380,7 @@ def told(part: ToldPart, byte_start: int, byte_end: int, asserts: Asserts) -> To
         return None
     vectors = ((tuple(part.embedding), part.embedding_space),) if any(part.embedding) else ()
     return Told(" ".join(met), part.ingested_at, part.source_observed_at - part.clock_ahead_ms,
-                vectors)
-
-
-def part_told(part: ToldPart, asserts: Asserts) -> Told | None:
-    """`told` of a whole part."""
-    return told(part, part.byte_start, part.byte_start + len(part.text.encode("utf-8")),
-                asserts)
+                vectors, is_readmission(part.request_id))
 
 
 def group_told(quotes: Iterable[tuple[ToldPart | None, int, int]],
@@ -386,13 +397,22 @@ def group_told(quotes: Iterable[tuple[ToldPart | None, int, int]],
         return None
     return Told(" ".join(quote.text for quote in found),
                 min(quote.received for quote in found), min(quote.dated for quote in found),
-                tuple(dict.fromkeys(vector for quote in found for vector in quote.vectors)))
+                tuple(dict.fromkeys(vector for quote in found for vector in quote.vectors)),
+                any(quote.readmitted for quote in found))
 
 
-def after(statement: Told, at: int) -> bool:
-    """Whether a statement came after a forget admitted at ``at``: received after it (the
-    server's clock) and dated after it."""
-    return statement.received > at and statement.dated > at
+def later(received: int, dated: int, at: int, ran: int | None) -> bool:
+    """Whether what the user told came after a fact was forgotten from ``at``: received after
+    it (the server's clock) and dated after it, or dated ``at`` too and received after the
+    forget ``ran``. With ``ran`` unknown (None), nothing of that same date came after it."""
+    return received > at and (dated > at or dated == at and ran is not None and received > ran)
+
+
+def after(statement: Told, at: int, ran: int | None) -> bool:
+    """Whether a statement came `later` than a fact was forgotten. The receipt of a readmitted
+    one orders nothing within a date."""
+    return later(statement.received, statement.dated, at,
+                 None if statement.readmitted else ran)
 
 
 def discourse_word(word: str) -> bool:
@@ -425,21 +445,8 @@ def says(statement: Told, fact: str, vector: Sequence[float] = (), space: str = 
 
 
 def _singles(text: str) -> frozenset[str]:
-    """A text's one-character details, which `content_terms` leaves out: each letter or digit
-    standing alone ("type O", "vitamin D", "plan A", "2 cats"), once the endings of
-    contractions and possessives ("'s", "n't", "'d") are cut, but the pronoun "I", a
-    lowercase "a" or "i" and a sentence's opening "A" (an article), and each Han character
-    (whose pairs `content_terms` holds)."""
-    cut = _CONTRACTED.sub(" ", text)
-    found: set[str] = set()
-    for single in _SINGLE.finditer(cut):
-        letter = single.group()
-        before = cut[:single.start()].rstrip()
-        if letter in ("I", "a", "i") or letter == "A" and (
-                not before or before[-1] in _SENTENCE_END):
-            continue
-        found.add(letter.casefold())
-    return frozenset(found) | frozenset(_HAN.findall(text))
+    """A text's `single_details` and each Han character (whose pairs `content_terms` holds)."""
+    return single_details(text) | frozenset(_HAN.findall(text))
 
 
 def _claims(text: str) -> frozenset[str]:
@@ -551,7 +558,7 @@ def _names(text: str, claimed: frozenset[str]) -> list[int]:
     claims. Only right after "in", "at", "to" or "near" is one a place ("in Hangzhou", "to
     Berlin"); after any other word, "from" included, it is a name ("a cat from Alice"):
     when unsure, a name."""
-    words = list(_LATIN_WORD.finditer(_CONTRACTED.sub(" ", text)))
+    words = list(_LATIN_WORD.finditer(CONTRACTED.sub(" ", text)))
     return [word.start() for index, word in enumerate(words)
             if word.group()[0].isupper() and len(word.group()) > 1
             and word.group().casefold() not in _NOT_NAMES and not _terms(word.group()) & claimed
@@ -579,7 +586,7 @@ def _report_tag(own: str, clause: str) -> bool:
         reporter, rest = clause[found.end():], clause[:found.start()]
     else:
         reporter, rest = clause[:found.start()], clause[found.end():]
-    words = {word.casefold() for word in _LATIN_WORD.findall(_CONTRACTED.sub(" ", reporter))}
+    words = {word.casefold() for word in _LATIN_WORD.findall(CONTRACTED.sub(" ", reporter))}
     if words & _SELF_SUBJECT or "我" in reporter:
         return False
     han = _HAN_FILLER.sub("", _HAN_THING.sub("", reporter))
@@ -587,7 +594,7 @@ def _report_tag(own: str, clause: str) -> bool:
                    or _HAN.search(han))
     if according is not None and not reporter.strip():
         someone = True
-    rest_words = {word.casefold() for word in _LATIN_WORD.findall(_CONTRACTED.sub(" ", rest))}
+    rest_words = {word.casefold() for word in _LATIN_WORD.findall(CONTRACTED.sub(" ", rest))}
     return someone and rest_words <= STOP | _FILLER | _PRONOUN and not _HAN.search(
         _HAN_FILLER.sub("", rest))
 
@@ -644,7 +651,7 @@ def _opening(before: str) -> bool:
     and Han time words or a 在 phrase (`_HAN_OPENING`); not a name or a verb ("Alice and I",
     "Alice thinks my", 小王说我)."""
     phrase = False
-    words = _LATIN_WORD.findall(_CONTRACTED.sub(" ", before))
+    words = _LATIN_WORD.findall(CONTRACTED.sub(" ", before))
     for index, word in enumerate(words):
         lowered = word.casefold()
         if lowered in _PLACE:
@@ -668,10 +675,32 @@ def _owns(own: str, clause: str) -> bool:
     return mention is not None and _OWNED_BY.search(clause[:mention]) is not None
 
 
+def by_user(clause: str, at: int, claim: str) -> bool | None:
+    """Whether a clause is about the user, by the words before ``at``, its first one of
+    ``claim``: it is for "I" and 我, and not for a person or an animal the claim does not name
+    ("my husband", "but Jonas", 我老公). None where they name nobody else ("my flat", 我的船) or
+    only who reports it ("the vet said")."""
+    said = CONTRACTED.sub(" ", clause[:at])
+    if any(word.casefold() in _SELF_SUBJECT for word in _LATIN_WORD.findall(said)):
+        return True
+    beings = _beings(said)
+    if (own := clause.find("我", 0, at)) >= 0 and not clause.startswith("的", own + 1) and not (
+            beings and _OWNER.search(said[:beings[0][0]])):
+        return True
+    named = ties(claim)
+    other = not any(found & named for _, _, found in beings) if beings else bool(
+        _names(said, _claims(claim)))
+    return False if other and not _REPORT_VERB.search(said) else None
+
+
 def other_person(head: str, words: Iterable[str]) -> bool:
     """Check the subject and its folded words for another person's pronoun or possession."""
-    return bool(_OTHER_PERSON.intersection(words) or _HAN_PRONOUN.search(head)
-                or _SOMEONES.search(head))
+    return pronoun(head, words) or _SOMEONES.search(head) is not None
+
+
+def pronoun(head: str, words: Iterable[str]) -> bool:
+    """Check a phrase and its folded words for another person's pronoun."""
+    return bool(_OTHER_PERSON.intersection(words) or _HAN_PRONOUN.search(head))
 
 
 def _users(own: str, clause: str) -> bool:
@@ -696,7 +725,7 @@ def _users(own: str, clause: str) -> bool:
             first_name.start() <= min(_claimed_at(clause, claimed), default=len(clause))):
         clause = clause[:first_name.start()] + clause[first_name.end():]
     head = _HAN_DISCOURSE.sub(" ", _head(clause, claimed))
-    cut = _CONTRACTED.sub(" ", head)
+    cut = CONTRACTED.sub(" ", head)
     words = list(_LATIN_WORD.finditer(cut))
     if other_person(head, (word.group().casefold() for word in words)) or any(
             not found & named for _, _, found in _beings(head)):
@@ -893,7 +922,7 @@ def _subjectless(clause: str, claimed: frozenset[str]) -> bool:
     stop, discourse, time or naming words, or Han linking words ("she lives in Paris",
     "she's called Pixel", "is called Pixel", "Pixel", 叫Pixel, 它叫Pixel)."""
     head = _HAN_DISCOURSE.sub(" ", _head(clause, claimed))
-    words = [word.casefold() for word in _LATIN_WORD.findall(_CONTRACTED.sub(" ", head))]
+    words = [word.casefold() for word in _LATIN_WORD.findall(CONTRACTED.sub(" ", head))]
     return all(word in _PRONOUN or word in STOP or word in _DISCOURSE or word in _TIME
                or word in GENERIC or word == "called" for word in words) and not _HAN.search(
         _HAN_LINKING.sub("", _HAN_PRONOUN.sub("", head)))
@@ -981,7 +1010,7 @@ def retells(statement: Told, own: str, fact: str) -> bool:
 def restates(statement: Told | None, forgotten: Forgotten, own: str | None = None) -> bool:
     """Whether the user stated ``forgotten`` again: `after` its forget, and `says` it, or
     `retells` the memory ``own`` (when given) of it."""
-    return statement is not None and after(statement, forgotten.at) and (
+    return statement is not None and after(statement, forgotten.at, forgotten.ran) and (
         says(statement, forgotten.statement, forgotten.vector, forgotten.space)
         or (own is not None and retells(statement, own, forgotten.statement)))
 

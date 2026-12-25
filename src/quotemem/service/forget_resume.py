@@ -64,7 +64,7 @@ def restore_statement_resume(
         The original confirmation, or None for unavailable, applied, expired, or
         unauthenticated payloads. The ledger provides a terminal plan's receipt. An apply
         marker can precede the transaction it records, so the committed apply clears
-        the payload through the kept row's existing cleanup or discard_statement_resume.
+        the payload through the kept row's existing cleanup.
     """
     controls = WriterControls(writer)
     key = kept_key(scope.scope_id, plan_id)
@@ -92,24 +92,6 @@ def restore_statement_resume(
                 or request.user_id != user_id or request.client_session_id != client_session_id):
             return None
         return request
-
-
-def discard_statement_resume(
-    writer: Writer, scope: ScopeV1, plan_id: ContentBindingDigest,
-) -> None:
-    """Clear the sealed confirmation after apply or expiry without opening it.
-
-    Args:
-        writer: The current workspace Writer.
-        scope: The applied or expired plan's scope.
-        plan_id: The applied or expired plan's binding.
-    """
-    controls = WriterControls(writer)
-    key = kept_key(scope.scope_id, plan_id)
-    with writer.write_scope():
-        found = _read_kept(controls, key, plan_id)
-        if found is not None:
-            _discard(controls, key, *found)
 
 
 def _read_kept(

@@ -79,7 +79,7 @@ from quotemem.core.provider_budget import (
     JudgeTimeShortfall,
     SendsSpent,
 )
-from quotemem.core.provider_diagnostics import access_refused, access_refused_sends
+from quotemem.core.provider_diagnostics import access_refused_sends
 from quotemem.core.query import ScopeV1
 from quotemem.core.request_budget import RequestBudget, current_budget, request_budget
 from quotemem.core.resolution import PickV1
@@ -98,8 +98,13 @@ if TYPE_CHECKING:
     from quotemem.providers.auth import PrincipalGrant
     from quotemem.store.writer import PreparedArtifact, RowWrite, Writer, WriteTicket
 
-LOCATOR_PURPOSE = "judge-output-locator"
-"""Binding purpose of a ``judge_output`` key: the binding and member input digests."""
+
+def output_locator_key(writer: Writer, scope_id: str, binding_digest: str,
+                       member_input_digest: str) -> str:
+    """The key of the scope's accepted output for one member input (`JudgeOutputLocatorV1`)."""
+    digest = writer.bind_content("judge-output-locator", [binding_digest, member_input_digest])
+    return f"judge_output:{scope_id}:{digest}"
+
 
 @dataclass(slots=True)
 class _Record:
@@ -523,10 +528,8 @@ class WriterJudgeRecords:
             return self._judgment(reference)
 
     def _locator_key(self, scope_id: str, member_input_digest: str) -> str:
-        digest = self._writer.bind_content(
-            LOCATOR_PURPOSE, [self._binding_digest, member_input_digest],
-        )
-        return f"judge_output:{scope_id}:{digest}"
+        return output_locator_key(self._writer, scope_id, self._binding_digest,
+                                  member_input_digest)
 
     def reusable(self, member: ReviewMemberV1) -> ReusableOutputV1 | None:
         """Return the scope's accepted, unscrubbed output for this input.
@@ -737,13 +740,12 @@ class WriterJudgeRecords:
             return min(deadlines)
 
     def _refund(self, members: Sequence[MemberInputV1], sends: int) -> None:
-        """Release the sends a provider refused for its key's access or quota.
+        """Release the sends of a provider that was out or refused its key.
 
-        The provider answered those sends without evaluating the request, so
-        they reached no judge. Releasing them lets recovery re-run the same
-        phase (``attempt``) instead of settling its members pending, which
-        would complete the Add without its judgment. A send that might have
-        been evaluated (a timeout, a lost acknowledgement, a crash) stays spent.
+        Those sends say nothing of the request. Releasing them lets recovery
+        re-run the same phase (``attempt``) instead of settling its members
+        pending, which would complete the Add without its judgment. A send lost
+        by a crash, or in time while the provider answered others, stays spent.
         """
         from quotemem.store.writer import RowWrite
 
@@ -823,10 +825,11 @@ class WriterJudgeRecords:
                     raise JudgeTimeShortfall
         except ProviderError as error:
             detail = error.diagnostics
-            if access_refused(detail):
-                # The key was refused, not the request: the owner pauses with
-                # this phase unspent and resumes it when the provider works.
-                refused = min(access_refused_sends(detail), len(deadlines))
+            if error.waits:
+                # The provider was out or refused the key, not the request: the owner
+                # pauses with this phase unspent and resumes it when the provider works.
+                refused = len(deadlines) if error.outage else min(
+                    access_refused_sends(detail), len(deadlines))
                 if refused:
                     try:
                         self._refund(members, refused)

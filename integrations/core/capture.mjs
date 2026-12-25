@@ -4,13 +4,14 @@
 // in memory and a short-lived hook process keeps it in a session file. One
 // finished user turn is recorded with `recordTurn`; `cutBatch` turns what is
 // pending into /memory/add jobs with deterministic request ids.
-import { createHash } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 
 import { DEFAULT_PORT, EARLIER_DEFAULT_PORT } from './autostart.mjs';
 import { MAX_ID_CHARS } from './config.mjs';
 import { endsWithQuestion, isCommand, isTrivial } from './gate.mjs';
-import { REDACT_MARGIN, redactText } from './redact.mjs';
-import { keepsSecrets } from './secrets.mjs';
+import { stateKey } from './lock.mjs';
+import { redactText } from './redact.mjs';
+import { keepsSecrets, redactHead } from './secrets.mjs';
 
 const MAX_MESSAGES = 256;
 // How long a session file is kept (hooks.mjs): its pending turns are queued
@@ -34,6 +35,28 @@ export function textOf(content) {
 /** The first 16 hex digits of the SHA-256 of a value's JSON. */
 export function sha16(value) {
   return createHash('sha256').update(JSON.stringify(value)).digest('hex').slice(0, 16);
+}
+
+/** Such a hash under this state folder's own key, so no guess can be tested against it. */
+export function keyedHash(settings, value) {
+  return createHmac('sha256', stateKey(settings.stateDir))
+    .update('quotemem-message\0').update(JSON.stringify(value)).digest('hex').slice(0, 16);
+}
+
+// Whether no string in a value holds privacy data.
+function plain(value) {
+  if (typeof value === 'string') return redactText(value).text === value;
+  return !value || typeof value !== 'object' || Object.values(value).every(plain);
+}
+
+/**
+ * What tells a message again, at every retry and every reading of its chat, so
+ * that it keeps its request id: `sha16`, the same in every state folder. Only
+ * one that holds privacy data gets a hash under this folder's key.
+ * @param {any} [words] - what `value` says, where that is not `value` itself.
+ */
+export function messageHash(settings, value, words = value) {
+  return plain(words) ? sha16(value) : keyedHash(settings, value);
 }
 
 // The service on this computer at the default port and at the earlier
@@ -62,6 +85,9 @@ export function localOffset(ms) {
   return Number.isInteger(offset) && Math.abs(offset) <= 1080 ? offset + 0 : 0;
 }
 
+/** What ends a message cut to `maxMessageChars`; `label` names the plugin, e.g. "DSH plugin". */
+export const cutMark = (label) => `\n[truncated by the QuoteMem ${label}]`;
+
 /**
  * One /memory/add message: redacted, cut to `maxMessageChars`. Null for a slash
  * command, an empty text or a text that is mostly a secret.
@@ -70,23 +96,22 @@ export function localOffset(ms) {
  *   same words give the same message every time. A timed message also
  *   carries this machine's UTC offset at that time (`utc_offset_minutes`,
  *   left out in UTC), so the service reads "tomorrow" on the user's calendar.
- * @param {string} label - names the plugin in the truncation marker, e.g. "DSH plugin".
+ * @param {string} label - names the plugin in the truncation marker (cutMark).
  */
 export function wireMessage(settings, role, text, time, label = 'plugin') {
   if (!text || isCommand(text)) return null;
-  // Cut first, so a huge paste costs no regex time in the turn's path.
-  const cut = text.length > settings.maxMessageChars + REDACT_MARGIN;
-  const said = cut ? text.slice(0, settings.maxMessageChars + REDACT_MARGIN) : text;
-  // Kept as written for a service that keeps secrets: the message remembers it
-  // (`kept`, never sent), so its batch says so even if the service's answer
-  // changes before the batch is cut (buildJobs).
-  const verbatim = keepsSecrets(settings);
-  const redacted = verbatim ? { text: said, secretOnly: false } : redactText(said);
-  if (redacted.secretOnly) return null;
-  let content = redacted.text.trim();
+  // A text the hook already cut (hooks.mjs stored) ends with the mark.
+  const mark = cutMark(label);
+  const before = text.endsWith(mark);
+  const said = redactHead(settings, (before ? text.slice(0, -mark.length) : text).trim(), settings.maxMessageChars);
+  if (said.secretOnly) return null;
+  let content = said.text.trim();
   if (!content) return null;
-  if (cut || content.length > settings.maxMessageChars) content = `${content.slice(0, settings.maxMessageChars)}\n[truncated by the QuoteMem ${label}]`;
-  const kept = verbatim ? { kept: true } : {};
+  if (said.cut || before) content = `${content}${mark}`;
+  // Kept as written for a service that keeps privacy data: the message remembers
+  // it (`kept`, never sent), so its batch says so even if the service's answer
+  // changes before the batch is cut (buildJobs).
+  const kept = said.kept ? { kept: true } : {};
   if (time === null) return { role, content, ...kept };
   const timestamp = timeOf(time);
   const offset = localOffset(timestamp);
@@ -172,14 +197,15 @@ export function buildJobs(settings, sessionId, firstTurn, lastTurn, messages, no
     const verbatim = taken.some((message) => message.kept === true);
     const chunk = verbatim ? taken.map((message) => Object.fromEntries(Object.entries(message).filter(([name]) => name !== 'kept'))) : taken;
     const part = chunks.length > 1 ? `:p${index + 1}` : '';
-    const key = sha16(untimed ? chunk.map(({ role, content }) => [role, content]) : chunk);
+    const key = messageHash(settings,
+      untimed ? chunk.map(({ role, content }) => [role, content]) : chunk);
     const suffix = `:${untimed ? 'x' : 't'}${firstTurn}-${lastTurn}${part}:${key}`;
     const requestId = `${session.slice(0, MAX_ID_CHARS - suffix.length)}${suffix}`;
     return {
       request_id: requestId,
       body: { user_id: settings.userId, session_id: session, request_id: requestId, messages: chunk },
       url: settings.url,
-      // Captured as written for a service that keeps secrets: sent saying so.
+      // Captured as written for a service that keeps privacy data: sent saying so.
       ...(verbatim || declared ? { secrets: 'kept' } : {}),
       created: now,
       attempts: 0,

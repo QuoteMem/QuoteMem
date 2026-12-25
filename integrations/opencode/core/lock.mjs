@@ -31,8 +31,15 @@ const quietFor = (staleMs) => (staleMs > 0 ? staleMs / QUIET_PART : QUIET_MS);
 // cannot be renamed over, created again or read: the call fails with EPERM,
 // EACCES or EBUSY for a few milliseconds. Such a call is tried again there,
 // for at most about 0.3 s; on other systems the first failure is final.
+// A virus scanner can hold one for longer: fileBusy tells that failure from the others,
+// and a process that has time waits it out (whileFilesBusy).
 const WINDOWS_BUSY = new Set(['EPERM', 'EACCES', 'EBUSY']);
 const BUSY_TRIES = 25;
+const BUSY_WAIT_MS = 1000;
+const BUSY_WAIT_MAX_MS = 60_000;
+
+/** Whether a file call failed because another process holds the file. */
+export const fileBusy = (error) => WINDOWS_BUSY.has(error?.code);
 
 /**
  * Run `op`, trying it again while Windows reports the file busy.
@@ -46,6 +53,36 @@ function whileBusy(op, { platform = process.platform, wait = sleepMs } = {}) {
       if (platform !== 'win32' || attempt >= BUSY_TRIES || !WINDOWS_BUSY.has(error?.code)) throw error;
       wait(1 + attempt);
     }
+  }
+}
+
+/**
+ * Run `work` again, after waits from 1 s to 1 min, for as long as it ends because another
+ * process holds one of its files, at most `limitMs`. `held` is called with each such error.
+ * @throws {Error} what `work` threw, when it is another failure or the time is over.
+ */
+export async function whileFilesBusy(work, { signal, held, limitMs = 3_600_000, waitMs = BUSY_WAIT_MS } = {}) {
+  const end = Date.now() + limitMs;
+  for (let wait = waitMs; ; wait = Math.min(BUSY_WAIT_MAX_MS, wait * 2)) {
+    try {
+      return await work();
+    } catch (error) {
+      if (signal?.aborted || !fileBusy(error) || Date.now() + wait > end) throw error;
+      held?.(error);
+    }
+    await sleep(wait);
+  }
+}
+
+/**
+ * Remove a file; one that is gone already is no failure.
+ * @throws {Error} when another process holds it.
+ */
+export function removeFile(file) {
+  try {
+    whileBusy(() => fs.unlinkSync(file));
+  } catch (error) {
+    if (error?.code !== 'ENOENT') throw error;
   }
 }
 
@@ -239,12 +276,15 @@ function replaceStateKey(file) {
  * Read and parse a JSON file; null when missing or unreadable. A read that
  * Windows refuses for a moment (see whileBusy) is tried again: a lock whose
  * owner read it as missing would never be released.
+ * @param {{busyThrows?: boolean}} options - `busyThrows`: a file still held then throws, so
+ *   null says that it is gone or damaged.
  */
-export function readJson(file) {
+export function readJson(file, { busyThrows = false } = {}) {
   let text;
   try {
     text = whileBusy(() => fs.readFileSync(file, 'utf8'));
-  } catch {
+  } catch (error) {
+    if (busyThrows && fileBusy(error)) throw error;
     return null;
   }
   try {
@@ -253,6 +293,10 @@ export function readJson(file) {
     return null;
   }
 }
+
+// The locks this process let go while another process held their files: they stay on disk
+// with a live owner, and are free.
+const unreleased = new Set();
 
 function lockState(file, staleMs, ignoreHost = false) {
   let stat;
@@ -267,7 +311,7 @@ function lockState(file, staleMs, ignoreHost = false) {
     const retryAfterMs = Math.max(1, Math.min(PARTIAL_STALE_MS + 1, Math.ceil(PARTIAL_STALE_MS + 1 - age)));
     return { exists: true, data, stat, stale: age > PARTIAL_STALE_MS, retryAfterMs };
   }
-  const stale = ownerGone(data, data.pid, stat.mtimeMs, { ignoreHost, quietMs: quietFor(staleMs) }) || (staleMs > 0 && age > staleMs);
+  const stale = unreleased.has(data.nonce) || ownerGone(data, data.pid, stat.mtimeMs, { ignoreHost, quietMs: quietFor(staleMs) }) || (staleMs > 0 && age > staleMs);
   return { exists: true, data, stat, stale };
 }
 
@@ -368,14 +412,17 @@ function ownerless(file, ignoreHost) {
     return false; // gone meanwhile
   }
   const data = readJson(file);
+  if (unreleased.has(data?.nonce)) return true;
   if (data && Number.isInteger(data.pid)) return ownerGone(data, data.pid, stat.mtimeMs, { ignoreHost, quietMs: PARTIAL_STALE_MS });
   return Date.now() - stat.mtimeMs > PARTIAL_STALE_MS;
 }
 
-/** Remove a guard file this process made, while it still holds its nonce. */
+/** Remove a lock or guard file this process made, while it still holds its nonce. */
 function releaseOwn(file, nonce) {
-  if (readJson(file)?.nonce === nonce) {
-    try { fs.unlinkSync(file); } catch { /* gone */ }
+  try {
+    if (readJson(file, { busyThrows: true })?.nonce === nonce) removeFile(file);
+  } catch {
+    unreleased.add(nonce);
   }
 }
 
@@ -405,21 +452,34 @@ export function tryLock(file, { staleMs = 0, ignoreHost = false } = {}) {
   return null;
 }
 
+/** tryLock for a caller that cannot wait for a promise: tried again for at most `timeoutMs`. */
+export function waitLock(file, { staleMs = 0, timeoutMs = 500 } = {}) {
+  const end = performance.now() + timeoutMs;
+  for (;;) {
+    const handle = tryLock(file, { staleMs });
+    if (handle || performance.now() >= end) return handle;
+    sleepMs(5);
+  }
+}
+
 /** Whether the lock file still carries this handle's nonce. */
 export function lockOwned(handle) {
   return readJson(handle.file)?.nonce === handle.nonce;
 }
 
-/** Refresh a held lock's time, so it is not taken as stale. False when it is no longer ours. */
+/**
+ * Refresh a held lock's time, so it is not taken as stale. False when it is no longer ours: a
+ * file another process holds for a moment is still ours, and its time is refreshed later.
+ */
 export function touchLock(handle) {
-  const data = readJson(handle.file);
-  if (!data || data.nonce !== handle.nonce) return false;
   try {
+    const data = readJson(handle.file, { busyThrows: true });
+    if (!data || data.nonce !== handle.nonce) return false;
     const now = new Date();
-    fs.utimesSync(handle.file, now, now);
+    whileBusy(() => fs.utimesSync(handle.file, now, now));
     return true;
-  } catch {
-    return false;
+  } catch (error) {
+    return fileBusy(error);
   }
 }
 
@@ -463,11 +523,7 @@ export function adoptLock(file, nonce) {
 
 /** Release a lock if it is still ours. */
 export function releaseLock(handle) {
-  if (!handle) return;
-  const data = readJson(handle.file);
-  if (data && data.nonce === handle.nonce) {
-    try { fs.unlinkSync(handle.file); } catch { /* gone */ }
-  }
+  if (handle) releaseOwn(handle.file, handle.nonce);
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));

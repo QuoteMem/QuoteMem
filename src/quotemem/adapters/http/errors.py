@@ -7,7 +7,9 @@ from typing import Literal, Self
 
 from pydantic import ConfigDict, model_validator
 
+from quotemem.core import service_log
 from quotemem.core.errors import QuoteMemError, RecoveryInProgress
+from quotemem.core.storage_faults import STORAGE_CODES, storage_fault
 from quotemem.store.metadata import StrictModel
 
 HTTPErrorCode = Literal[
@@ -20,6 +22,8 @@ HTTPErrorCode = Literal[
     "index_rebuilding",
     "delivery_busy",
     "erasure_in_progress",
+    "storage_full",
+    "storage_failed",
     "service_unhealthy",
     "operation_conflict",
     "extraction_refused",
@@ -40,6 +44,10 @@ _POLICY: dict[HTTPErrorCode, tuple[int, bool]] = {
     "index_rebuilding": (429, True),
     "delivery_busy": (429, True),
     "erasure_in_progress": (429, True),
+    # The disk of the memories refuses. Nothing is lost, and the service goes on by itself
+    # once it has room again or can be read and written again.
+    "storage_full": (503, True),
+    "storage_failed": (503, True),
     # Genuine unavailability of this service, and every unmapped internal fault.
     "service_unhealthy": (503, True),
     "operation_conflict": (422, False),
@@ -110,6 +118,8 @@ _RETRY_AFTER: dict[HTTPErrorCode, int] = {
     "index_rebuilding": RECOVERY_RETRY_AFTER_SECONDS,
     "delivery_busy": QUEUE_RETRY_AFTER_SECONDS,
     "erasure_in_progress": FORGET_RETRY_AFTER_SECONDS,
+    "storage_full": RECOVERY_RETRY_AFTER_SECONDS,
+    "storage_failed": RECOVERY_RETRY_AFTER_SECONDS,
     "service_unhealthy": RECOVERY_RETRY_AFTER_SECONDS,
 }
 """Retry-After of each retryable public code for an immediate refusal."""
@@ -128,7 +138,7 @@ _FORGET_INTERNAL: dict[str, HTTPErrorCode] = {
 }
 """Internal codes the forget routes, and only they, answer as ``operation_conflict``."""
 
-FORGET_CODES: frozenset[HTTPErrorCode] = frozenset({
+FORGET_CODES: frozenset[HTTPErrorCode] = STORAGE_CODES | frozenset[HTTPErrorCode]({
     "invalid_request", "authentication_failed", "scope_denied", "operation_conflict",
     "revision_changed",
     "erasure_in_progress", "index_rebuilding", "authorization_unavailable", "service_unhealthy",
@@ -248,16 +258,34 @@ def public_error(
         The plan's status and retryability mapping. Internal codes listed in
         ``_INTERNAL`` take their deliberate public code; other internal failures
         and non-HTTP tool codes become service_unhealthy, never a successful empty
-        result. Original exception messages are neither returned nor logged.
-        A ``MappedFailure`` returns its carried mapping unchanged.
+        result. The answer names no reason, so the log keeps the failure's class, code
+        and place (``service_log.hidden``). Original exception messages are neither
+        returned nor logged. A ``MappedFailure`` returns its carried mapping unchanged.
 
     Raises:
         ValueError: If the trusted retry delay is not a positive integer.
     """
     if isinstance(error, MappedFailure):
         return error.mapped
+    return _kept(error, _public(error, retry_after_seconds, waited_seconds))
+
+
+def _kept(error: Exception, mapped: HTTPErrorResponse) -> HTTPErrorResponse:
+    """Give the failure behind an answer to the log."""
+    repeated = (isinstance(error, QuoteMemError) and error.code == "service_unhealthy"
+                and error.__cause__ is None and error.__context__ is None)
+    service_log.hidden(error, status=mapped.status_code,
+                       unnamed=mapped.body.code == "service_unhealthy" and not repeated)
+    return mapped
+
+
+def _public(
+    error: Exception, retry_after_seconds: int | None, waited_seconds: float,
+) -> HTTPErrorResponse:
     code: HTTPErrorCode = "service_unhealthy"
-    if isinstance(error, QuoteMemError):
+    if (fault := storage_fault(error)) is not None:
+        code = fault
+    elif isinstance(error, QuoteMemError):
         code = error.code if error.code in _POLICY else _INTERNAL.get(error.code, code)
     if retry_after_seconds is None:
         retry_after_seconds = _policy_delay(
@@ -327,11 +355,10 @@ def forget_public_error(
         ValueError: If the trusted retry delay is not a positive integer.
     """
     if isinstance(error, QuoteMemError) and error.code in _FORGET_INTERNAL:
-        return _response(_FORGET_INTERNAL[error.code], retry_after_seconds or 1)
-    mapped = public_error(error, retry_after_seconds=retry_after_seconds)
-    if mapped.body.code in (FORGET_STATEMENT_CODES if statement else FORGET_CODES):
-        return mapped
-    return public_error(
-        QuoteMemError("service_unhealthy", "service_unhealthy"),
-        retry_after_seconds=retry_after_seconds,
-    )
+        return _kept(error, _response(_FORGET_INTERNAL[error.code], retry_after_seconds or 1))
+    mapped = (error.mapped if isinstance(error, MappedFailure)
+              else _public(error, retry_after_seconds, 0.0))
+    if mapped.body.code not in (FORGET_STATEMENT_CODES if statement else FORGET_CODES):
+        mapped = _public(QuoteMemError("service_unhealthy", "service_unhealthy"),
+                         retry_after_seconds, 0.0)
+    return mapped if isinstance(error, MappedFailure) else _kept(error, mapped)

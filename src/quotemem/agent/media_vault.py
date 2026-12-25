@@ -12,7 +12,6 @@ import os
 import sqlite3
 import tempfile
 import threading
-import time
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import closing
 from pathlib import Path
@@ -25,8 +24,11 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from quotemem.agent.photo_debt import PhotoDebts
 from quotemem.agent.photo_media import MediaError, clean_image
+from quotemem.core.clock import now_ms
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.platform_files import ensure_private_directory, open_private_file, sqlite_uri
+from quotemem.core.sqlite_transaction import transaction
+from quotemem.core.storage_faults import storage_fault
 
 PHOTOS_FILE: Final = Path("console") / "photos.sqlite3"
 """The photos' file, relative to the data directory."""
@@ -201,7 +203,7 @@ class MediaVault:
     """
 
     def __init__(self, path: Path | None, store_key: Callable[[], bytes], *,
-                 clock_ms: Callable[[], int] = lambda: time.time_ns() // 1_000_000,
+                 clock_ms: Callable[[], int] = now_ms,
                  read_only: bool = False) -> None:
         self._path = path
         self._read_only = read_only
@@ -233,8 +235,9 @@ class MediaVault:
         except sqlite3.OperationalError:
             # A busy or full disk is transient. Never move a live writer's database.
             raise
-        except (sqlite3.DatabaseError, QuoteMemError):
-            if path is None or self._read_only or not path.is_file() or path.is_symlink():
+        except (sqlite3.DatabaseError, QuoteMemError) as error:
+            if path is None or self._read_only or not path.is_file() or path.is_symlink() \
+                    or storage_fault(error) is not None:
                 raise
             ensure_private_directory(path.parent)
             saved = Path(tempfile.mkdtemp(prefix="photos-set-aside-", dir=path.parent))
@@ -275,11 +278,10 @@ class MediaVault:
                 "SELECT name FROM sqlite_master WHERE type = 'table'")}
             version = connection.execute("PRAGMA user_version").fetchone()[0]
             if not known:
-                connection.execute("BEGIN IMMEDIATE")
-                for statement in _SCHEMA:
-                    connection.execute(statement)
-                connection.execute(f"PRAGMA user_version = {FORMAT_VERSION}")
-                connection.execute("COMMIT")
+                with transaction(connection):
+                    for statement in _SCHEMA:
+                        connection.execute(statement)
+                    connection.execute(f"PRAGMA user_version = {FORMAT_VERSION}")
             elif version != FORMAT_VERSION or not set(_TABLES) <= known or connection.execute(
                     "PRAGMA quick_check").fetchone()[0] != _CHECKED:
                 raise sqlite3.DatabaseError("not a photos file of this format")
@@ -306,19 +308,13 @@ class MediaVault:
                 return None
             for attempt in range(3):
                 try:
-                    connection.execute("BEGIN IMMEDIATE")
-                    result = operation(connection)
-                    connection.execute("COMMIT")
+                    with transaction(connection):
+                        result = operation(connection)
                     break
-                except BaseException as error:
-                    # COMMIT can leave the transaction open. SQLITE_FULL may
-                    # already have rolled it back. Never replay a streaming import.
-                    if connection.in_transaction:
-                        connection.execute("ROLLBACK")
-                    if attempt == 2 or not retry or not isinstance(
-                            error, sqlite3.OperationalError) or getattr(
-                                error, "sqlite_errorcode", None) not in {
-                                    sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
+                except sqlite3.OperationalError as error:
+                    # A streaming import is never replayed.
+                    if attempt == 2 or not retry or error.sqlite_errorcode not in {
+                            sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
                         raise
             else:
                 raise AssertionError("Unreachable")
@@ -385,16 +381,10 @@ def _reclaim(db: sqlite3.Connection) -> None:
     """
     while rows := db.execute(
             "SELECT name FROM meta WHERE name GLOB 'purge:*' LIMIT 4").fetchall():
-        try:
-            db.execute("BEGIN IMMEDIATE")
+        with transaction(db):
             for name, in rows:
                 db.execute("DELETE FROM part WHERE photo_id = ?", (name[6:],))
                 db.execute("DELETE FROM meta WHERE name = ?", (name,))
-            db.execute("COMMIT")
-        except BaseException:
-            if db.in_transaction:
-                db.execute("ROLLBACK")
-            raise
 
 
 def shred(connection: sqlite3.Connection, photo_ids: Iterable[str], *,
@@ -434,13 +424,15 @@ def shred_seq(path: Path) -> int:
 def prune_copy(copy: Path, marks: Mapping[str, tuple[int, int, int]], seq: int,
                *, source: Path | None = None) -> int:
     """Keep in a staged copy of the photos file only the photos of users settled at the
-    store's current forget mark and change count (``marks``: user scope id → counters, and
-    ``seq``, both read with the copy of the store), then rewrite the copy so no removed page
-    stays in it. Staging uses the same recoverable key deletion as the vault. The page cache
-    stays bounded even if all the photos must go.
+    forget mark of the store's copy and at or after its change count (``marks``: user scope
+    id → counters, and ``seq``, both read with that copy; a user without a scope has no mark
+    there), then rewrite the copy so no removed page stays in it. Staging uses the same
+    recoverable key deletion as the vault. The page cache stays bounded even if all the photos
+    must go.
 
     A cloud copy taken after a forget, or an Add that took a subject, committed but before
-    the photos were settled therefore never carries a photo of that subject.
+    the photos were settled therefore never carries a photo of that subject. A photo settled
+    at a later count has a subject that is live then.
     """
     from quotemem.core.identity import scope_id
 
@@ -455,8 +447,8 @@ def prune_copy(copy: Path, marks: Mapping[str, tuple[int, int, int]], seq: int,
         debts = PhotoDebts(source or copy)
         pending = {user for user in settled if debts.pending(user)}
         safe = {user for user, (mark, live) in settled.items()
-                if user not in pending and mark is not None
-                and (mark, live) == (mark_text(marks.get(scope_id("user", user))), seq)}
+                if user not in pending and live is not None and live >= seq
+                and mark == mark_text(marks.get(scope_id("user", user)))}
         removed = 0
         for user, in connection.execute("SELECT DISTINCT user_id FROM figure").fetchall():
             if user not in safe:
@@ -467,9 +459,8 @@ def prune_copy(copy: Path, marks: Mapping[str, tuple[int, int, int]], seq: int,
             "SELECT photo_id, user_id, state FROM item")
             if state != SHOWN_STATE or user not in safe]
         for start in range(0, len(stale), 16):
-            connection.execute("BEGIN IMMEDIATE")
-            shred(connection, stale[start:start + 16], counted=False)
-            connection.execute("COMMIT")
+            with transaction(connection):
+                shred(connection, stale[start:start + 16], counted=False)
         _reclaim(connection)
         if stale or removed:
             connection.execute("VACUUM")

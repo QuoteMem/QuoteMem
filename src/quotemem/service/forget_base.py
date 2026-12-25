@@ -46,14 +46,17 @@ if TYPE_CHECKING:
     from quotemem.core.readability import Readability
     from quotemem.core.relearn import Forgotten, Told
     from quotemem.core.technical_types import ContentDigest
+    from quotemem.decide.book import KeptBook
+    from quotemem.decide.typed_call import Send as RetoldSend
     from quotemem.forget.past import PastSupport
+    from quotemem.forget.request_record import LeftV1
     from quotemem.providers.auth import PrincipalGrant
     from quotemem.providers.contracts import StructuredInferenceProvider
     from quotemem.service.forget_after import CarriedOut, Found
     from quotemem.service.forget_chat import _ChatItems
     from quotemem.service.forget_core import ForgetCore
     from quotemem.service.forget_enforce import Enforced
-    from quotemem.service.forget_hooks import ReadRequest, RemainRef
+    from quotemem.service.forget_hooks import AskedWords, ReadRequest, RemainRef
     from quotemem.service.forget_parts import BoundWish
     from quotemem.service.forget_person import PersonRecord, ToldSentence
     from quotemem.service.forget_rows import StoreRows
@@ -61,6 +64,7 @@ if TYPE_CHECKING:
         ChatForgetOutcome,
         ChatForgetRequest,
         MemorySentences,
+        Reading,
         TargetState,
         Within,
         _Asked,
@@ -158,7 +162,8 @@ if TYPE_CHECKING:
         def _heads(self, scope: ScopeV1, memory_ids: Sequence[str]) -> dict[str, MemorySnapshotV2]:
             ...
 
-        def _pick_sender(self, *, once: bool = False) -> Send:
+        def _pick_sender(self, *, once: bool = False,
+                         provider: StructuredInferenceProvider | None = None) -> Send:
             ...
 
         def _kept_plan(
@@ -231,7 +236,7 @@ if TYPE_CHECKING:
             ...
 
         def _person_left(self, scope: ScopeV1, records: Mapping[str, PersonRecord],
-                         whole: Set[str], named: Set[str]) -> bool:
+                         whole: Set[str], named: Set[str]) -> list[LeftV1]:
             ...
 
         def _kind(self, entity: str) -> str | None:
@@ -264,6 +269,12 @@ if TYPE_CHECKING:
         def _commit_seq(self) -> int:
             ...
 
+        def _readings(self) -> KeptBook:
+            ...
+
+        def _retold_sender(self, sender: Send) -> RetoldSend:
+            ...
+
         def _forget_spans(
             self, scope: ScopeV1, grant: PrincipalGrant, session_id: str,
             spans: Sequence[QuoteSpanV1], *, statement: str | None = None,
@@ -273,9 +284,6 @@ if TYPE_CHECKING:
         ) -> ForgetStatementOutcomeV1:
             ...
 
-        def _complete(self) -> bool:
-            ...
-
         def memory_sentences(self, scope: ScopeV1, memory_ids: Sequence[str],
                              chain: Sequence[str] = ()) -> MemorySentences:
             ...
@@ -283,8 +291,8 @@ if TYPE_CHECKING:
         def _memory_plan(self, intent_key: str) -> ContentBindingDigest:
             ...
 
-        def _entries(self, written: Sequence[_Candidate],
-                     parts: Iterable[Mapping[str, object]]) -> list[_Entry]:
+        def _entries(self, written: Sequence[_Candidate], parts: Iterable[Mapping[str, object]], *,
+                     arrived: bool = False, rests: bool = False) -> list[_Entry]:
             ...
 
         def _stored_since(
@@ -295,7 +303,7 @@ if TYPE_CHECKING:
 
         def _swept(
             self, scope: ScopeV1, authorize: Callable[[], PrincipalGrant], *, session_id: str,
-            since: _Since, stones: Sequence[_Stone],
+            since: _Since, stones: Sequence[_Stone], asked_at: int,
             skip: Mapping[str, str] = MappingProxyType({}), own_request: str | None = None,
             by_id_from: int | None = None, request: str | None = None,
             handled: str | None = None,
@@ -326,11 +334,11 @@ if TYPE_CHECKING:
             ...
 
         def _plan_words(self, scope: ScopeV1, request: MemoryForgetStatementRequestV1,
-                        record: _PlanRecord | None) -> ForgetSeedV1 | None:
+                        record: _PlanRecord) -> ForgetSeedV1 | None:
             ...
 
         def _plan_text(self, scope: ScopeV1, request: MemoryForgetStatementRequestV1,
-                       record: _PlanRecord | None) -> str | None:
+                       record: _PlanRecord) -> str | None:
             ...
 
         @staticmethod
@@ -338,8 +346,8 @@ if TYPE_CHECKING:
                          vector: Callable[[], ForgetSeedV1 | None]) -> ForgetSeedV1 | None:
             ...
 
-        @staticmethod
-        def _readable(part: Mapping[str, object]) -> Iterator[tuple[QuoteSpanV1, str]]:
+        @classmethod
+        def _readable(cls, part: Mapping[str, object]) -> Iterator[tuple[QuoteSpanV1, str]]:
             ...
 
         def _rows(self, scope: ScopeV1, memory_ids: Sequence[str]) -> list[_Candidate]:
@@ -419,13 +427,6 @@ if TYPE_CHECKING:
         def _marks(self, scope: ScopeV1) -> tuple[int, int]:
             ...
 
-        def _ask_parts(self, scope: ScopeV1, session: str, texts: Iterable[str],
-                       held: Sequence[_Candidate], *, detail: bool = False) -> None:
-            ...
-
-        def part_labels(self, scope: ScopeV1, session: str, statement: str) -> list[str]:
-            ...
-
         def listed_memories(
             self, scope: ScopeV1, original: str, parsed: str) -> tuple[str, ...]:
             ...
@@ -465,9 +466,8 @@ if TYPE_CHECKING:
 
         def _request_sources(
             self, scope: ScopeV1, session_id: str, request_id: str,
-            parts: Sequence[ForgetAddPartV1], words: Mapping[tuple[int, int], str],
-            selected: Mapping[str, int],
-        ) -> list[tuple[int, QuoteSpanV1]]:
+            parts: Sequence[ForgetAddPartV1], selected: Sequence[AskedWords] | None = None,
+        ) -> list[QuoteSpanV1]:
             ...
 
         def _own_request_spans(
@@ -542,8 +542,7 @@ if TYPE_CHECKING:
             self, scope: ScopeV1, statement: str, candidates: Sequence[_Candidate],
             planned_ids: Set[str], spans: Sequence[QuoteSpanV1], *,
             whole: bool, phrase: _Phrase | None, asks: bool, pick: ForgetPickV1 | None,
-            wordings: Mapping[str, ForgetRewordV1], replacing: bool,
-            unqualified: bool, bound: BoundWish | None,
+            wordings: Mapping[str, ForgetRewordV1], unqualified: bool, bound: BoundWish | None,
             prior: Sequence[ForgetStatementAffectedV1] = (), literal: bool = False,
         ) -> tuple[_ProjectedCut | _DeclinedCut | None, int]:
             ...
@@ -552,7 +551,7 @@ if TYPE_CHECKING:
             self, scope: ScopeV1, statement: str, targets: Mapping[str, _Candidate],
             names: Set[tuple[str, str]], sources: Sequence[str], context: Sequence[str],
             sender: Send, *, ties: bool, detail: DetailRequest | None, own_names: bool,
-            sentences: bool,
+            sentences: bool, still_tells: set[str],
         ) -> tuple[dict[str, ForgetRewordV1], dict[str, list[QuoteSpanV1]], int, int]:
             ...
 
@@ -560,7 +559,7 @@ if TYPE_CHECKING:
             self, scope: ScopeV1, statement: str, rest: Sequence[str], names: Set[tuple[str, str]],
             sources: Sequence[str], context: Sequence[str], sender: Send, *, ties: bool,
             keep: Set[str], detail: DetailRequest | None, own_names: bool,
-            quoted: Sequence[QuoteSpanV1],
+            quoted: Sequence[QuoteSpanV1], still_tells: set[str],
         ) -> tuple[dict[str, ForgetRewordV1], dict[str, list[QuoteSpanV1]], int, int]:
             ...
 
@@ -604,11 +603,6 @@ if TYPE_CHECKING:
             ...
 
         def choices(self, scope: ScopeV1, statement: str) -> list[str]:
-            ...
-
-        def spelling_choices(
-            self, scope: ScopeV1, statement: str,
-        ) -> tuple[tuple[str, str, QuoteSpanV1], ...]:
             ...
 
         def _choice_edit(
@@ -691,6 +685,11 @@ if TYPE_CHECKING:
         def _replaced(self, scope: ScopeV1, rows: Sequence[_Candidate]) -> list[_Candidate]:
             ...
 
+        def _as_they_stand(
+            self, scope: ScopeV1, rows: Sequence[_Candidate],
+        ) -> list[_Candidate]:
+            ...
+
         def _pick_statements(self, scope: ScopeV1, rows: Sequence[_Candidate], *,
                              all_of: str | None = None) -> list[str]:
             ...
@@ -757,7 +756,7 @@ if TYPE_CHECKING:
         def _matched(
             self, scope: ScopeV1, hit_ids: Sequence[str], phrase: _Phrase | None,
             current: Sequence[_Candidate], *, words: str, after: int | None = None,
-            beyond: list[_Candidate] | None = None,
+            beyond: list[_Candidate] | None = None, seen_revisions: frozenset[str] = frozenset(),
         ) -> tuple[list[_Candidate], int, int]:
             ...
 
@@ -842,7 +841,7 @@ if TYPE_CHECKING:
         ) -> ForgetSeedV1:
             ...
 
-        def _asking(self, words: Iterable[str]) -> StatementForgetBase:
+        def _asking(self, asked: Sequence[AskedWords]) -> StatementForgetBase:
             ...
 
         def _chat_forget(
@@ -850,9 +849,7 @@ if TYPE_CHECKING:
             session_id: str, statements: Sequence[str], request_id: str | None = None,
             items: _ChatItems | None = None,
             tags: Sequence[tuple[ContentBindingDigest, ...]] = (),
-            whole_asks: Set[str] = frozenset(), name_asks: Set[str] = frozenset(),
-            attribute_asks: Set[str] = frozenset(),
-            core_records: Mapping[str, str] | None = None, answer_turn: str | None = None,
+            asked: Sequence[AskedWords] = (), answer_turn: str | None = None,
         ) -> ChatForgetOutcome:
             ...
 
@@ -869,12 +866,13 @@ if TYPE_CHECKING:
             self, scope: ScopeV1, statements: Sequence[str], targets: Mapping[str, _Candidate],
             summaries: Set[str], sender: Send, *, phrases: Sequence[_Phrase] = (),
             veto: Callable[[str, str], Exclusion | None] | None = None,
-            skip: Set[tuple[str, int, int]] = frozenset(), after: int | None = None,
+            skip: Mapping[tuple[str, int, int], bool] = ..., after: int | None = None,
             told_after: Forgotten | None = None, memory_picks: bool = True,
             against_request: bool = False,
             partial: dict[str, _Candidate] | None = None,
             dependent: Mapping[str, str] | None = None,
             own: tuple[str | None, Sequence[ForgetAddPartV1]] | None = None,
+            reading: Reading = "on", settled: Sequence[QuoteSpanV1] = (),
         ) -> _Picked:
             ...
 
@@ -914,6 +912,11 @@ if TYPE_CHECKING:
         ) -> None:
             ...
 
+        def went_beside(
+            self, scope: ScopeV1, record_id: str, words: str, *, remembered: bool = ...,
+        ) -> _Stone | None:
+            ...
+
         def _bare_residue(
             self, scope: ScopeV1, current: Sequence[_Candidate], named: Set[str],
             gone: Sequence[str], spans: Sequence[QuoteSpanV1], requests: Sequence[str],
@@ -923,7 +926,7 @@ if TYPE_CHECKING:
         def _verified_sequences(self, plan: ForgetPlanV2, *, plugin: bool = False) -> set[int]:
             ...
 
-        def _tolds(self, row: _Candidate) -> list[Told | None]:
+        def _tolds(self, row: _Candidate, *, arrived: bool = False) -> list[Told | None]:
             ...
 
         def _request_records(self, scope: ScopeV1, statements: Sequence[str]) -> list[_Candidate]:
@@ -987,13 +990,7 @@ if TYPE_CHECKING:
         def _mark(self, scope: ScopeV1, spans: Sequence[QuoteSpanV1]) -> int:
             ...
 
-        def _records_request(
-            self, scope: ScopeV1, quotes: Sequence[QuoteSpanV1], *, complete: bool = False,
-        ) -> bool:
-            ...
-
-        def _sentences(self, scope: ScopeV1, statement: str, hit_ids: Sequence[str]) -> tuple[
-                list[QuoteSpanV1], list[str]]:
+        def _no_requests(self, scope: ScopeV1, rows: Iterable[_Candidate]) -> list[_Candidate]:
             ...
 
         def _candidates(self, scope: ScopeV1, hit_ids: Sequence[str], *, limit: bool = True,
@@ -1003,7 +1000,7 @@ if TYPE_CHECKING:
         def _judge_binding(self) -> InferenceBindingV1:
             ...
 
-        def _sender(self, effort: ReasoningEffort | None = None) -> Send:
+        def _sender(self, effort: ReasoningEffort) -> Send:
             ...
 
         def _asked_records(self, scope: ScopeV1, whole: Set[str],

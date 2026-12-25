@@ -19,7 +19,8 @@ answers each judge-batch-v8 request locally and deterministically:
 - a sensitive member's attribution is ``direct`` (resolution still requires a
   user-supported quote for it);
 - a current memory of the same kind, time and ordered identifiers whose statement is a near copy
-  of the member's (token Jaccard at least ``SAME_JACCARD``) is ``same``;
+  of the member's (token Jaccard at least ``SAME_JACCARD``), its words written with the same
+  signs (``keeps_signs``: "$500" is not "€500"), is ``same``;
 - when the member states an explicit correction (``judge_structure.explicit_correction``:
   the extraction wrote its ``corrects_text``, its statement says "<new>, not <old>",
   or a cited contrast identifies both numbers of a revised field), a
@@ -35,7 +36,9 @@ answers each judge-batch-v8 request locally and deterministically:
   correction left beside its stale value lost knowledge edits to the old value
   (72% of public MQuAKE-Remastered answers);
 - every other target is ``independent``;
-- a tombstone whose statement the member nearly restates (Jaccard at least
+- with a repeat vote, only an identical statement from a later user assertion is
+  ``told_again``. The vote decides which facts to withhold. Without that vote, a
+  tombstone whose statement the member nearly restates (Jaccard at least
   ``RESTATES_JACCARD``, or the member holding ``RESTATES_CONTAINMENT`` of its
   tokens) is ``restates``, which rejects the member;
   any other tombstone is ``other``.
@@ -83,7 +86,7 @@ from quotemem.core.judge_structure import (
     explicit_correction,
     same_field,
 )
-from quotemem.core.statement import folded, token_seq
+from quotemem.core.statement import folded, keeps_signs, token_seq
 from quotemem.core.written_names import name_words
 from quotemem.providers.bindings import LEAN_JUDGE_MODEL
 from quotemem.providers.contracts import InferenceRequest, InferenceResult
@@ -142,16 +145,24 @@ def _same(member: JudgeMemberV8, words: frozenset[str], entry: CatalogEntryV8) -
         isinstance(entry, JudgeMemoryEntryV8) and entry.kind == member.kind
         and entry.time == member.time and _jaccard(words, _tokens(entry.statement)) >= SAME_JACCARD
         and _identifiers(member.statement) == _identifiers(entry.statement)
+        and keeps_signs(member.statement, entry.statement)
+        and keeps_signs(entry.statement, member.statement)
     )
 
 
-def _restates(words: frozenset[str], entry: CatalogEntryV8) -> bool:
-    """Whether the member nearly restates a tombstone's statement."""
-    if not isinstance(entry, JudgeForgottenEntryV8):
-        return False
-    forgotten = _tokens(entry.statement)
-    held = len(words & forgotten) / len(forgotten) if forgotten else 0.0
-    return _jaccard(words, forgotten) >= RESTATES_JACCARD or held >= RESTATES_CONTAINMENT
+def _forgotten(member: JudgeMemberV8, words: frozenset[str], handle: str,
+               entry: CatalogEntryV8, repeat_vote: bool) -> JudgeTombstoneVerdictV8:
+    """An exact new telling can pass the commit fence. Only unvoted review uses overlap."""
+    if isinstance(entry, JudgeForgottenEntryV8):
+        if repeat_vote:
+            if handle in member.told_after and member.statement == entry.statement:
+                return JudgeTombstoneVerdictV8(tombstone=handle, verdict="told_again")
+        else:
+            forgotten = _tokens(entry.statement)
+            held = len(words & forgotten) / len(forgotten) if forgotten else 0.0
+            if _jaccard(words, forgotten) >= RESTATES_JACCARD or held >= RESTATES_CONTAINMENT:
+                return JudgeTombstoneVerdictV8(tombstone=handle, verdict="restates")
+    return JudgeTombstoneVerdictV8(tombstone=handle, verdict="other")
 
 
 def _latest_quote(
@@ -273,7 +284,7 @@ def _entity(anchor: JudgeAnchorV8) -> JudgeEntityVerdictV8:
 
 def lean_verdict(
     member: JudgeMemberV8, catalog: Mapping[str, CatalogEntryV8],
-    constraints: MemberConstraintsV1 = NO_CONSTRAINTS,
+    constraints: MemberConstraintsV1 = NO_CONSTRAINTS, *, repeat_vote: bool = False,
 ) -> JudgeV8:
     """Return the lean local verdict of one member (see the module docstring).
 
@@ -281,6 +292,7 @@ def lean_verdict(
         member: The member as its request lists it.
         catalog: The request's catalog; it holds every handle the member reaches.
         constraints: The values the member's own form excludes.
+        repeat_vote: The owner checks repeats before committing the round.
 
     Returns:
         JudgeV8: A verdict that judge-v8 acceptance accepts for the member.
@@ -295,10 +307,8 @@ def lean_verdict(
         target=handle, relation="same" if handle in same_handles else (
             "update" if handle == updated else "independent"),
     ) for handle in member.targets]
-    tombstones = [JudgeTombstoneVerdictV8(
-        tombstone=handle,
-        verdict="restates" if _restates(words, catalog[handle]) else "other",
-    ) for handle in member.tombstones]
+    tombstones = [_forgotten(member, words, handle, catalog[handle], repeat_vote)
+                  for handle in member.tombstones]
     atomicity = "indivisible" if "atomic" in constraints.atomicity else "atomic"
     attribution = None
     if member.sensitivity_classes:
@@ -317,14 +327,14 @@ def lean_verdict(
     )
 
 
-def lean_reply(request: JudgeBatchRequestV8) -> JudgeBatchOutputV8:
+def lean_reply(request: JudgeBatchRequestV8, *, repeat_vote: bool = False) -> JudgeBatchOutputV8:
     """Answer one judge-batch-v8 request with each member's lean verdict, in order."""
     constraints = request_constraints(request)
     return JudgeBatchOutputV8(items=[JudgeBatchReplyItemV8(
         member_id=item.member_id,
         result=lean_verdict(item.member, request.catalog,
                             constraints.get(item.member_id, NO_CONSTRAINTS),
-                            ).model_dump(mode="json"),
+                            repeat_vote=repeat_vote).model_dump(mode="json"),
     ) for item in request.items])
 
 
@@ -334,6 +344,9 @@ class LeanLocalJudge:
     It accepts only requests of a lean judge binding (``LEAN_JUDGE_MODEL``) and
     makes no network call; the result has zero usage.
     """
+
+    def __init__(self, *, repeat_vote: bool = False) -> None:
+        self._repeat_vote = repeat_vote
 
     def infer(self, request: InferenceRequest) -> InferenceResult:
         """Return the lean reply to one physical judge-batch-v8 request.
@@ -348,6 +361,7 @@ class LeanLocalJudge:
         parsed = JudgeBatchRequestV8.model_validate_json(request.messages[-1].content)
         return InferenceResult(
             resolved_model=LEAN_JUDGE_MODEL, schema_id=JUDGE_BATCH_V8_SCHEMA_ID,
-            output=lean_reply(parsed), usage=ProviderUsage(input_tokens=0, output_tokens=0),
+            output=lean_reply(parsed, repeat_vote=self._repeat_vote),
+            usage=ProviderUsage(input_tokens=0, output_tokens=0),
         )
 

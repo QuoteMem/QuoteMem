@@ -17,15 +17,15 @@ there what it takes of the kept secrets, ``quotemem.agent.admin``).
 
 from __future__ import annotations
 
-import time
 import unicodedata
-from collections.abc import Callable, Iterator, Mapping, Sequence, Set
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence, Set
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from functools import partial
 from itertools import starmap
 from typing import Literal, cast
 
+from quotemem.agent.cut_values import clip
 from quotemem.api.bench_search import bench_ranked
 from quotemem.api.bench_service import SearchOperation
 from quotemem.api.memory_forget import (
@@ -54,14 +54,16 @@ from quotemem.api.memory_many import (
     OfferedEditV1,
     SelectedMemoryV1,
 )
-from quotemem.core import forget_thinking, privacy_epoch
+from quotemem.core import forget_thinking, service_log
 from quotemem.core.bootstrap import InitializedWorkspace
+from quotemem.core.clock import now_ms as _now_ms
 from quotemem.core.entities import USER, MemorySnapshotV2, QuoteSpanV1
 from quotemem.core.errors import QuoteMemError
-from quotemem.core.forget import ForgetReceiptV3
+from quotemem.core.forget import ForgetReceiptV3, TopicSearchV1
 from quotemem.core.forget_consent import PART_WHOLE, ItemRef
-from quotemem.core.forget_outcome import INCOMPLETE, VERIFIED, Outcome, with_losses
+from quotemem.core.forget_outcome import INCOMPLETE, VERIFIED, Finding, Outcome
 from quotemem.core.forget_pick import MAX_FORGET_STATEMENT_CHARS
+from quotemem.core.forget_receipts import StayV1
 from quotemem.core.forget_state import INTENT_TTL_MS, ForgetRewordV1
 from quotemem.core.identity import (
     ArtifactId,
@@ -72,33 +74,39 @@ from quotemem.core.identity import (
     new_ulid,
     scope_id,
 )
-from quotemem.core.privacy import clause_pieces
+from quotemem.core.privacy import clause_pieces, clause_words
 from quotemem.core.query import ScopeV1
 from quotemem.core.recall_agent import request_sentences
 from quotemem.core.run_inputs import MESSAGE_ROLE_ASSISTANT
 from quotemem.decide.typed_call import Send
+from quotemem.forget.account import ASKS, NOTHING, Account
 from quotemem.forget.effect import judge
+from quotemem.forget.footprint import Settled
 from quotemem.forget.guard import bound_spans
 from quotemem.forget.parse import (
     command_range,
     issued_request,
     read_add_requests,
     read_record,
+    request_places,
 )
 from quotemem.forget.request_record import (
+    UNFINISHED,
     AdminFacts,
     ForgetRequestV1,
     IssuedV1,
+    LeftOpen,
     ParsedRequest,
     SaidV1,
+    Unread,
 )
-from quotemem.forget.rules import limits_apart, limits_within
 from quotemem.forget.units import CandidateRow, subtract_spans
 from quotemem.forget_kernel.api import PublicRemainKind, Surface
 from quotemem.forget_kernel.surfaces import one_reading
 from quotemem.ingestion.authorization import check_add_grant
 from quotemem.ingestion.boundary import AddRequestV1
 from quotemem.ingestion.early_parts import known_early
+from quotemem.ingestion.forget_requests import requested
 from quotemem.providers.auth import AuthRequest, PrincipalGrant
 from quotemem.service import forget_hooks
 from quotemem.service.auth import BenchExactUserAuth
@@ -110,7 +118,11 @@ from quotemem.service.forget_answers import (
 )
 from quotemem.service.forget_choice import ForgetChoices
 from quotemem.service.forget_core import At, store_core
-from quotemem.service.forget_evidence import original_evidence, quote_texts, readable_pieces
+from quotemem.service.forget_evidence import (
+    original_evidence,
+    quote_texts,
+    readable_pieces,
+)
 from quotemem.service.forget_hooks import (
     REQUEST_FOUND,
     REQUEST_NOT_FOUND,
@@ -119,24 +131,26 @@ from quotemem.service.forget_hooks import (
     AddReadSource,
     AskedAt,
     AskedWords,
-    LocalInput,
     ReadIdentity,
     ReadRequest,
     Refusal,
     VerdictInput,
     facts_of,
-    local,
     run_of,
     verdict,
 )
+from quotemem.service.forget_kept import ClauseReadings
 from quotemem.service.forget_many import GroupedForget
 from quotemem.service.forget_outcome import (
+    NOT_CHECKED,
     Before,
     answer_remains,
     check_outcome,
     from_selection,
+    places,
     references,
     refused_outcome,
+    told_remains,
 )
 from quotemem.service.forget_parts import applying_parts, cut_offers
 from quotemem.service.forget_preview import (
@@ -164,7 +178,6 @@ from quotemem.service.forget_statement import (
     ChatForgetOutcome,
     ChatForgetRequest,
     StatementForget,
-    _read_once,  # pyright: ignore[reportPrivateUsage]
 )
 from quotemem.service.forget_told import Spot
 from quotemem.service.forget_until_done import ForgetSeries, preparing
@@ -174,11 +187,14 @@ from quotemem.service.request_key import (
     ForgetRemainV1,
     MemoryForgetResponseV3,
     RequestKey,
+    RequestSpan,
     mint,
     prepare_binding,
     turn_context,
 )
-from quotemem.store.add_outcome import read_admitted_add
+from quotemem.service.typed_words import TypedReads, TypedWords
+from quotemem.store.add_outcome import read_admitted_add, waiting_add
+from quotemem.store.add_outcome import request_key as add_key
 from quotemem.store.consent import PlanExceeds
 from quotemem.store.erasure_gate import gate_for, hold_generation
 from quotemem.store.forget_admission import names_replaced, names_value, naming_parts
@@ -194,10 +210,12 @@ from quotemem.store.forget_ledger import (
 )
 from quotemem.store.forget_request import (
     ForgetRequests,
+    awaited,
     echo_sources,
     request_id,
     request_key,
     requests_of,
+    turn_key,
 )
 from quotemem.store.forget_run import ForgetOutcome, ForgetOwner, workspace_embedding
 from quotemem.store.indexed import MAX_PAGE_SIZE
@@ -253,7 +271,7 @@ def _repeat_sources(
     """
     if not text or len(text.encode()) != span.byte_end - span.byte_start:
         return ()
-    if aligned := bound_spans(statement, text, span):
+    if aligned := bound_spans(statement, text, span, told=voted):
         return aligned
     replaced = names_replaced(text, statement, unsure=False) or (
         names_value(text, [statement]) and _replaced_source(writer, scope, statement, span))
@@ -261,49 +279,66 @@ def _repeat_sources(
         return ()
     if voted and not replaced and len(clause_pieces(text)) == 1:
         return (span,)
-    bound = echo_sources(statement, text, span)
+    bound = echo_sources(statement, text, span, voted=voted)
     if not bound and voted and not replaced:
         return voted_clause(statement, text, span)
     return bound
 
 
+def _may_ask(row: ReadRequest) -> bool:
+    """Whether a sentence left unsettled may be told as a request: a reader called it one or
+    doubted it or, where the provider gave no answer, it begins as a request does."""
+    return row.status == REQUEST_UNSURE and (
+        not row.unheard or bool(requested(row.sentence.text, complete=True)))
+
+
 def read_answer[Key: str](
-    text: str, found: Sequence[ReadRequest], key: Callable[[tuple[int, int]], Key],
+    text: str, found: Sequence[ReadRequest], key: Callable[[RequestSpan], Key],
     *, on_settled: Callable[[Key, ReadRequest], None] | None = None,
 ) -> MemoryForgetReadResponseV1:
     """Project the settled requests, and whether a sentence stayed unsettled, to the response.
+    A sentence nobody could read is not told as a request (`_may_ask`): one that the provider
+    refuses to read leaves the answer unsure and names no request.
 
     Every displayed request carries its sentence's byte range in ``text`` and its issued key.
     When the read is unsure, the shown sentences cannot be used to prepare a forget.
     """
     requests: list[dict[str, object]] = []
-    settled = [row for row in found if row.status == REQUEST_FOUND]
-    unsure = [row for row in found if row.status == REQUEST_UNSURE]
+    settled = [row for row in found if row.status == REQUEST_FOUND and row.repeats is None]
+    unsure = [row for row in found if _may_ask(row)]
     byte_length = len(text.encode("utf-8"))
     for row in (settled or unsure)[:MAX_READ_REQUESTS]:
         span = (row.sentence.byte_start, row.sentence.byte_end)
         if not 0 <= span[0] < span[1] <= byte_length:
             raise QuoteMemError("binding_mismatch", "The read lost its original sentence")
-        request_key = key(span)
+        request_key = key(row.span)
         if row.status == REQUEST_FOUND and on_settled is not None:
             on_settled(request_key, row)
         statement = row.statement
         if row.status == REQUEST_UNSURE:
             statement = text.encode("utf-8")[span[0]:row.hold_end].decode("utf-8")
         requests.append({
-            "statement": statement[:MAX_FORGET_STATEMENT_CHARS], "request_key": request_key,
+            "statement": _shown(statement), "request_key": request_key,
             "kind": row.kind if row.status == REQUEST_FOUND else None,
             "sentence": {"start": span[0], "end": span[1]},
             "refers_back": row.refers_back,
             "keeps_rest": row.keeps_rest if row.settled else row.hold_end < span[1]})
-    status = REQUEST_FOUND if settled else REQUEST_UNSURE if unsure else REQUEST_NOT_FOUND
+    unsettled = bool(unsure) or any(row.refused for row in found)
+    status = REQUEST_FOUND if settled else REQUEST_UNSURE if unsettled else REQUEST_NOT_FOUND
     return MemoryForgetReadResponseV1.model_validate(
-        {"status": status, "requests": requests, "unsettled": bool(unsure)})
+        {"status": status, "requests": requests, "unsettled": unsettled})
 
 
-def _now_ms() -> int:
-    return time.time_ns() // 1_000_000
+def _shown(statement: str) -> str:
+    """A read statement as a client gets it and prepares it: within the bound, never cut
+    inside a value (`clip`). What is cut never comes back empty."""
+    return clip(statement, end=MAX_FORGET_STATEMENT_CHARS) or (statement and "…")
 
+
+def _typed_turn(key: ContentBindingDigest) -> str:
+    """The turn of the record that keeps an issued request as typed (``ForgetService._as_typed``),
+    beside the record of the same request with its marks."""
+    return f"typed:{key}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -318,6 +353,8 @@ class _AddForgetRead:
     plan: ForgetPlanV2 | None = None
     before: int | None = None
     spot: Spot | None = None
+    beside: bool = False
+    """Its sentence asks for something else too: its own words name it."""
 
 
 def _unread() -> str | None:
@@ -327,25 +364,6 @@ def _unread() -> str | None:
 
 def _is_user_role(role: str) -> bool:
     return role == "user"
-
-
-def _places(reading: ReadRequest) -> ParsedRequest:
-    """A request's own byte ranges in its message.
-
-    The command omits a replacement on either side. A quote from a previous message describes
-    the target, but cannot authorize withholding bytes in the new message. A qualifier within
-    the words of what is asked says which thing is meant, so it keeps nothing.
-    """
-    told = reading.replacement
-    asked, limits = ([(q.byte_start, q.byte_end) for q in quotes if q.source == "message"]
-                     for quotes in (reading.asked, reading.scope))
-    return ParsedRequest(
-        asked=(command_range(reading),),
-        limits=limits_apart(asked, limits), selects=limits_within(asked, limits),
-        told=(told.byte_start, told.byte_end) if told and told.source == "message" else None,
-        named=tuple((q.byte_start, q.byte_end) for q in reading.asked)
-        if all(q.source == "message" for q in reading.asked) else (),
-        whole=reading.whole or reading.kind == forget_hooks.NAME_READ_KIND)
 
 
 def _has_forget_turn(request: AddRequestV1) -> bool:
@@ -390,18 +408,17 @@ class ForgetService:
         # without sending anything forgotten (``forget_admission.value_near``).
         self._owner.embed_values_with(
             lambda texts: workspace_embedding(ready.writer, ready.providers.embedding, texts))
-        if self._owner.forgets_completely():
-            embedder = ready.providers.embedding
-            # A complete forget's run embeds the readable rest of each part it withholds
-            # bytes of, so Search still finds those bytes (``ForgetRemainderV1``).
-            self._owner.embed_remainders_with(
-                lambda texts: workspace_embedding(ready.writer, embedder, texts))
+        # A forget's run embeds the readable rest of each part it withholds bytes of, so
+        # Search still finds those bytes (``ForgetRemainderV1``).
+        self._owner.embed_remainders_with(
+            lambda texts: workspace_embedding(ready.writer, ready.providers.embedding, texts))
         self._ready = ready
         self._statements: StatementForget | None = None
         self.series = ForgetSeries(self)
         self.grouped = GroupedForget(self)
         self._records = ForgetRequests(self._writer, self._now)
         self._early = EarlyReads(self._now, INTENT_TTL_MS)
+        self._typed = TypedReads(self._writer.withheld_seal, self._now, INTENT_TTL_MS)
         self._core = store_core(
             self._writer, self._owner, self._records, judge=judge, reach=shadow_candidates,
             clock=self._now, after=lambda act: self._statement_forget().after_steps()(act),
@@ -414,13 +431,15 @@ class ForgetService:
                 scope, asked, said),
             before=lambda act: self._statement_forget().look_before(act),
             parts=cut_offers, sentences=self._pick_sentences,
-            stored=lambda scope, statements, message, taken: self._statement_forget(
-                ).stored_readings(scope, statements, message, taken),
+            answer_parts=lambda statements, text: self._statement_forget(
+                ).sentence_pick().answer_parts(statements, text),
+            stored=lambda scope, statements, message, taken, told: self._statement_forget(
+                ).stored_readings(scope, statements, message, taken, told),
             embed=lambda texts: workspace_embedding(
                 ready.writer, ready.providers.embedding, texts))
         self._choices = ForgetChoices(
             self._writer, self._records, now=self._now, authorize=self._scope,
-            statements=self._statement_forget)
+            statements=self._statement_forget, answer=self._read_answer)
 
     def _pick_sentences(
         self, statements: Sequence[str], spans: Sequence[QuoteSpanV1],
@@ -432,7 +451,7 @@ class ForgetService:
     @forget_thinking.explicit_call
     def prepare_many(self, request: MemoryManyPrepareV1) -> MemoryManyPreparedV1:
         """Prepare the ordered direct selection in one authenticated scope."""
-        with self._writer.reading_revisions(), _read_once():
+        with self._writer.reading_revisions():
             return self.grouped.prepare(request)
 
     @forget_thinking.explicit_call
@@ -488,7 +507,7 @@ class ForgetService:
         for _ in range(PREPARE_ATTEMPTS):
             # The generation is the one read when nothing was withheld (`wait_unheld`).
             noted = (self._owner.wait_unheld(scope), self._epoch(scope))
-            with self._writer.reading_revisions(), _read_once():
+            with self._writer.reading_revisions():
                 prepared = self._prepare_memory(scope, grant, request)
             if self._marks(scope) == noted:
                 self._suspend_early(scope, prepared.expires_at,
@@ -508,10 +527,18 @@ class ForgetService:
 
     def _draft_memory(
         self, scope: ScopeV1, grant: PrincipalGrant, request: MemoryForgetPrepareRequestV1,
-        *, selection: Set[str] = frozenset(), unresolved: list[QuoteSpanV1] | None = None,
+        *, unresolved: list[QuoteSpanV1], stays: list[StayV1],
+        searches: list[TopicSearchV1 | None], readings: ClauseReadings,
+        selection: Set[str] = frozenset(),
+        shares: Callable[[], Mapping[str, Sequence[QuoteSpanV1]]] | None = None,
     ) -> tuple[MemoryForgetPreparedV2, tuple[QuoteSpanV1, ...], tuple[ItemRef, ...]]:
         """Read one selected head for a single or grouped preview, the sentences that repeat it
-        and the other memories that tell it. Issue no write intent."""
+        and the other memories that tell it. Issue no write intent.
+
+        ``shares`` are those of the whole selection of a grouped preview (`_shares`).
+        ``unresolved`` gets the sentences nobody could settle, ``stays`` those that tell the head
+        and that another memory needs, ``searches`` how far its readers got.
+        """
         writer = self._writer
         mid, revision = request.memory_id, request.expected_revision_id
         with writer.write_scope():
@@ -529,15 +556,16 @@ class ForgetService:
             key = f"{self._epoch(scope)}:{new_ulid()}"
         # A sentence that repeats the selected fact goes with it. Another memory never does:
         # it stays, and the answer names it.
-        sentences, told = (self._statement_forget().memory_repeats(scope, mid)
-                           if self._owner.checks_result() and not request.local_only
-                           else (None, []))
+        sentences, told = ((None, []) if request.local_only
+                           else self._statement_forget().memory_repeats(scope, mid))
         edits: list[OfferedEditV1] = []
         affected: list[ForgetStatementAffectedV1] = []
         chosen: list[str] = []
         wordings: tuple[ForgetRewordV1, ...] = ()
         spans: Sequence[QuoteSpanV1] = () if sentences is None else sentences.spans
         if sentences is not None:
+            unresolved.extend(sentences.open)
+            searches.append(sentences.search)
             # The selection proves one statement. Echo nominations need an occurrence of
             # that assertion or an independent judgment of that sentence against it.
             snapshot = MemorySnapshotV2.model_validate(head["snapshot"])
@@ -562,7 +590,7 @@ class ForgetService:
                         replaced=partial(_replaced_source, writer, scope, span=span))
                     if bound:
                         originals.append(bound[0])
-                if unresolved is not None and not bound and not approved:
+                if not bound and not approved:
                     # The sentence was nominated as an echo. A missing vote
                     # leaves it readable, even if the post-check misses it.
                     with writer.write_scope():
@@ -589,7 +617,12 @@ class ForgetService:
                         repeats.append(aligned[0])
                         break
             spans = selected_sources(writer, self._owner, scope, {mid}, [*spans, *originals],
-                                     repeats=repeats)
+                                     repeats=repeats).withheld
+            read = self._told_clauses(scope, mid, spans, shares or partial(
+                self._shares, scope, request.reword, {mid}), request.reword, readings)
+            spans = (*spans, *read.withheld)
+            unresolved.extend(read.unread)
+            stays.extend(read.stays)
             sentences = replace(sentences, spans=tuple(spans))
             statements = self._statement_forget()
             offers = statements.memory_edits(scope, mid, told, selection)
@@ -660,24 +693,91 @@ class ForgetService:
             return ()
         return tuple(span for unit in found.units for span in unit.sources)
 
+    def _told_clauses(
+        self, scope: ScopeV1, memory_id: str, voted: Sequence[QuoteSpanV1],
+        shares: Callable[[], Mapping[str, Sequence[QuoteSpanV1]]], reworded: Collection[str],
+        readings: ClauseReadings,
+    ) -> Settled:
+        """What readers find of a selected memory in those of its citations of which neither its
+        words nor the ``voted`` ones hide anything. The memories that go with it need nothing
+        there."""
+        statements = self._statement_forget()
+        head = statements._heads(scope, [memory_id])[memory_id]  # pyright: ignore[reportPrivateUsage]
+        unknown = [quote for quote in head.quote_spans if not within_sources([quote], voted)]
+        if not unknown:
+            return Settled()
+        own = shares()
+        unknown = [quote for quote in unknown if not within_sources([quote], own[memory_id])]
+        heads = self._owner.citing_heads(scope, {quote.evidence_id for quote in unknown})
+        return statements.told_clauses(
+            scope, memory_id, unknown,
+            {key: other for key, other in heads.items() if key not in {*own, *reworded}},
+            list(statements._heads(scope, sorted(own)).values()),  # pyright: ignore[reportPrivateUsage]
+            [*voted, *(span for spans in own.values() for span in spans)], readings)
+
+    def _shares(
+        self, scope: ScopeV1, reworded: Collection[str], selected: Collection[str],
+    ) -> dict[str, tuple[QuoteSpanV1, ...]]:
+        """What the words of each of the ``selected`` memories show that its forget hides."""
+        shares: dict[str, tuple[QuoteSpanV1, ...]] = dict.fromkeys(selected, ())
+        self._selection_cuts(scope, reworded, (), selected, shares)
+        return shares
+
     def _selection_cuts(
-        self, scope: ScopeV1, request: MemoryForgetPrepareRequestV1,
-        repeats: Sequence[QuoteSpanV1],
-    ) -> tuple[QuoteSpanV1, ...]:
-        """Freeze the selection's entire mask once, before showing its preview."""
+        self, scope: ScopeV1, reworded: Collection[str], repeats: Sequence[QuoteSpanV1],
+        selected: Collection[str], by_item: dict[str, tuple[QuoteSpanV1, ...]] | None = None,
+        *, readings: ClauseReadings | None = None,
+    ) -> Settled:
+        """What the forget of the ``selected`` memories hides and leaves, before it is shown.
+        With ``readings``, those made of their clauses, readers are asked about the memories
+        that stay as well."""
+        ids = sorted(selected)
         _, cuts = self._owner.preview_plan(
-            scope, [request.memory_id], allowed=frozenset(), listed=frozenset({request.memory_id}),
-            restating=repeats)
-        return selected_sources(self._writer, self._owner, scope, {request.memory_id}, cuts,
-                                repeats=repeats, edits=request.reword)
+            scope, ids, allowed=frozenset(), listed=frozenset(ids), restating=repeats)
+
+        return selected_sources(
+            self._writer, self._owner, scope, set(ids), cuts, repeats=repeats, edits=reworded,
+            by_item=by_item, review=None if readings is None else partial(
+                self._statement_forget().supported, scope, readings=readings))
+
+    def _left_open(
+        self, scope: ScopeV1, memory_id: str, unresolved: Sequence[QuoteSpanV1],
+        own: Sequence[QuoteSpanV1], settled: Sequence[QuoteSpanV1],
+    ) -> tuple[QuoteSpanV1, ...]:
+        """What the preview of a selected memory leaves readable and the answer names as not
+        checked: the ``unresolved`` sentences, and its citations where nothing of them is among
+        its ``own``. The consumed head no longer names them on a retry.
+
+        Args:
+            scope: The scope of the memory.
+            memory_id: The selected memory.
+            unresolved: The sentences nobody could say tell it.
+            own: The words that go, or stay for another memory, because they tell this one.
+            settled: All words that go or are named as staying.
+        """
+        cover = self._statement_forget()._heads(  # pyright: ignore[reportPrivateUsage]
+            scope, [memory_id])[memory_id].quote_spans
+        places = dict.fromkeys((*(() if within_sources(cover, own) else cover), *unresolved))
+        left = [span for place in places for span in subtract_spans([place], settled)]
+        return tuple(dict.fromkeys(
+            span for span, text in zip(left, quote_texts(self._writer, left), strict=True)
+            if span in places or clause_words(text)))
 
     def _prepare_memory(
         self, scope: ScopeV1, grant: PrincipalGrant, request: MemoryForgetPrepareRequestV1,
     ) -> MemoryForgetPreparedV2:
         unresolved: list[QuoteSpanV1] = []
+        stays: list[StayV1] = []
+        searches: list[TopicSearchV1 | None] = []
+        readings: ClauseReadings = {}
         prepared, sources, tells = self._draft_memory(
-            scope, grant, request, unresolved=unresolved)
-        cuts = self._selection_cuts(scope, request, sources)
+            scope, grant, request, unresolved=unresolved, stays=stays, searches=searches,
+            readings=readings)
+        # The entire mask is fixed once, before the preview shows it.
+        settled = self._selection_cuts(
+            scope, request.reword, sources, {request.memory_id},
+            readings=None if request.local_only else readings)
+        cuts = settled.withheld
         key = self._selection_key(grant, prepared.confirmation)
         with self._writer.write_scope():
             head = self._writer.get_row("revision", request.expected_revision_id)
@@ -689,17 +789,14 @@ class ForgetService:
                      *starmap(ShownRow, self._owner.refuted(scope, [request.memory_id]))]
             shown += [ShownRow(row.memory_id, row.revision_id, row.statement, row.after)
                       for row in prepared.edits if row.memory_id in request.reword]
-            # Remember an unaligned, sole citation for the receipt only. It
-            # cannot be recovered from the consumed head on a retry.
-            unseen: tuple[QuoteSpanV1, ...] = ()
-            if self._owner.checks_result() and not request.local_only:
-                cover, shared = self._statement_forget().memory_cover(scope, request.memory_id)
-                if not shared and len(cover) == 1 and subtract_spans(cover, cuts) == cover:
-                    unseen = cover
-                unseen = tuple(dict.fromkeys((*unseen, *subtract_spans(unresolved, cuts))))
+            stays = [*settled.stays, *stays]
+            named = (*cuts, *(stay.span for stay in stays))
+            unseen = () if request.local_only else self._left_open(
+                scope, request.memory_id, unresolved, named, named)
             Previews(self._writer, self._now).show(
                 scope, grant, key=key, rows=shown, sources=within_sources(sources, cuts),
-                tells=tells, exact=True, unseen=unseen,
+                tells=tells, exact=True, unseen=unseen, stays=stays,
+                supported=settled.supported, search=TopicSearchV1.told(searches),
                 expires=prepared.expires_at)
         return prepared
 
@@ -723,9 +820,9 @@ class ForgetService:
 
     def _accept_memory(
         self, scope: ScopeV1, grant: PrincipalGrant, request: MemoryForgetRequestV1,
-    ) -> tuple[str, str, tuple[ItemRef, ...]]:
-        """Only a confirmation can turn this preview into an owner intent: that intent, the
-        preview's record and the memories it found still telling the fact."""
+    ) -> tuple[str | None, ForgetRequestV1]:
+        """Only a confirmation can turn this preview into an owner intent: that intent and the
+        record of what the preview showed. No intent where the forget has ended on its way."""
         writer = self._writer
         key = self._selection_key(grant, request)
         record = request_id(writer, scope, key, key, ParsedRequest())
@@ -736,8 +833,9 @@ class ForgetService:
                 raise QuoteMemError("operation_conflict", "Confirmation differs from its preview")
             if found.answer is not None:
                 prior = self._prior_intent(scope, grant, request_key(scope.scope_id, record))
-                if prior is not None:
-                    return prior, record, found.mentions
+                if prior is not None or not found.live and found.changed is not None and (
+                        found.changed.anything):
+                    return prior, found
             if found.state == "expired" or (
                     found.expires_at is not None and self._now() >= found.expires_at):
                 raise QuoteMemError("intent_expired", "The forget confirmation expired")
@@ -754,7 +852,7 @@ class ForgetService:
                     span for unit in found.units if unit.item is None for span in unit.sources)),
                 support_only=True, allowed=[], listed=sorted(consent.whole()),
                 local_only=request.local_only, consent=consent, rewordings=wordings)
-            return prepared.intent_key, record, found.mentions
+            return prepared.intent_key, found
 
     def _apply_memory(
         self, scope: ScopeV1, grant: PrincipalGrant, request: MemoryForgetRequestV1,
@@ -762,7 +860,7 @@ class ForgetService:
     ) -> tuple[ForgetOutcome, tuple[QuoteSpanV1, ...], set[str]]:
         """Apply one pinned head and retain the support to check after the cut."""
         cover, shared = (), set[str]()
-        if self._owner.checks_result() and not request.local_only:
+        if not request.local_only:
             cover, shared = self._statement_forget().memory_cover(
                 scope, request.memory_id)
         active_parts.enter_context(applying_parts(before.reading))
@@ -778,27 +876,31 @@ class ForgetService:
     def _sweep_memory(
         self, scope: ScopeV1, request: MemoryForgetRequestV1, before: Before, started: int,
         outcome: ForgetOutcome, cover: tuple[QuoteSpanV1, ...], shared: set[str],
-        *, enforces: int | None = None, admitted: str | None = None,
-    ) -> tuple[Before, set[str], tuple[forget_hooks.SpanRef, ...]]:
-        """Sweep late evidence and read residuals after all selected heads have run."""
+        *, asked_at: int, enforces: int | None = None, admitted: str | None = None,
+        unread: Unread,
+    ) -> tuple[Before, set[str], tuple[forget_hooks.SpanRef, ...], Unread]:
+        """Sweep late evidence and read residuals after all selected heads have run.
+        ``asked_at``: when the preview the person confirmed was shown. ``unread``: what its
+        readers left, returned without what this check read."""
         losses: set[str] = set()
         kept_values: tuple[forget_hooks.SpanRef, ...] = ()
         if request.local_only:
-            forget_hooks.applied(self._statement_forget().local_memory_remains(
-                scope, request.memory_id, outcome))
-        elif self._owner.checks_result():
+            forget_hooks.applied(
+                self._statement_forget().local_memory_remains(scope, outcome))
+        else:
             # What was stored after the prepare read the scope is checked against
             # the forget's tombstones while its plan is still kept.
-            kept_values, before = self._statement_forget().memory_swept(
+            kept_values, before, unread = self._statement_forget().memory_swept(
                 scope, lambda: self._scope(request.user_id)[1],
                 session_id=request.client_session_id,
                 intent_key=admitted or request.intent_key, preview_key=request.intent_key,
-                outcome=outcome, before=before, enforces=enforces)
+                outcome=outcome, before=before, asked_at=asked_at, enforces=enforces,
+                unread=unread)
             # What the prepare judged and kept stays found under the names this
             # forget stamped.
             losses = self._statement_forget().record_memory_plan(
                 scope, request.intent_key, started, cover, shared, accepted_at=enforces)
-        return before, losses, kept_values
+        return before, losses, kept_values, unread
 
     def _judge_memory(
         self, scope: ScopeV1, request: MemoryForgetRequestV1, before: Before,
@@ -848,6 +950,19 @@ class ForgetService:
                 announced=announced, blocked=not veto.clear,
                 linked=[(key, head.statement) for key, head in told.items()])
 
+    def _memory_account(
+        self, scope: ScopeV1, record: str, found: Iterable[Finding | forget_hooks.RemainRef], *,
+        failed: bool = False, receipt: str | None = None, unread: Unread | None = None,
+    ) -> Account:
+        """The account of a selection by ID, closed with what its checks ``found`` and what
+        they left ``unread``. They read the store and no words of a request: the same
+        confirmation sent again makes them again, and its answer stands."""
+        leads = places(self._writer, found)
+        return Previews(self._writer, self._now).settle(
+            scope, record, self._statement_forget()._candidate_rows,  # pyright: ignore[reportPrivateUsage]
+            leads=LeftOpen(leads.left), failed=failed, receipt=receipt, swept=True, unread=unread,
+            checking=leads.stop is not None) or Account.found(leads)
+
     @forget_thinking.explicit_call
     def forget_memory(
         self, request: MemoryForgetRequestV1,
@@ -858,73 +973,86 @@ class ForgetService:
         read the scope was checked against its tombstones (``StatementForget.memory_swept``);
         when the judge cannot answer it raises ``provider_unavailable`` (its route answers
         the retryable ``service_unhealthy``), and the same confirmation sent again checks
-        again."""
+        again. A forget that ended on its way (``store.forget_run.end_refused``) is not run
+        again: the answer names what it took, and is incomplete."""
         scope, grant = self._scope(request.user_id)
         started = self._now()
         self._purge_early(scope)
         digest = integrity_digest(request.model_dump(mode="json"))
-        intent, record, tells = self._accept_memory(scope, grant, request)
+        intent, accepted = self._accept_memory(scope, grant, request)
+        record, tells = accepted.id, accepted.mentions
+        if intent is None:
+            return self._memory_ended(scope, request, record, (NOT_CHECKED,))
         records = self._records
         try:
-            with (self._writer.reading_revisions(), _read_once(),
-                  self._owner.refusing(intent),
+            with (self._writer.reading_revisions(), self._owner.refusing(intent),
                   ExitStack() as active_parts, forget_hooks.applying()):
                 with armed_run(self._writer, self._owner, scope, route="by_id",
                                plan_ref=request.intent_key, clock=self._now):
                     before = from_selection(
                         self._writer, scope, request.intent_key, (request.memory_id,),
                         clock=self._now, by_id=True)
-                    if not request.local_only and self._owner.checks_result():
+                    if not request.local_only:
                         before = replace(before, other_people=self.grouped.other_people(
                             scope, request.memory_id))
                     active_parts.enter_context(self._owner.listing(
                         (request.memory_id, *before.announced)))
-                    ended = self._statement_forget().ended_values(
-                        scope, direct=request.memory_id,
-                    ) if self._owner.checks_result() and not request.local_only else {}
+                    ended = {} if request.local_only else (
+                        self._statement_forget().ended_values(scope, direct=request.memory_id))
                     outcome, cover, shared = self._apply_memory(
                         scope, grant, request, before, intent, active_parts)
-                    records.end(scope, record, "done", (1,), outcome.receipt_ref)
-                    before, losses, kept_values = self._sweep_memory(
-                        scope, request, before, started, outcome, cover, shared, admitted=intent)
-                settled = records.load(scope, record)
+                    before, losses, kept_values, unread = self._sweep_memory(
+                        scope, request, before, started, outcome, cover, shared,
+                        asked_at=accepted.created_at, admitted=intent, unread=Unread(
+                            accepted.unseen, accepted.topic and accepted.topic.search))
                 result = self._judge_memory(
                     scope, request, before, losses, kept_values,
                     self._statement_forget().ended_remains(scope, ended) if ended else (),
-                    tells, settled.unseen if settled else ())
+                    tells, unread.places)
+                account = self._memory_account(scope, record, result.remains,
+                                               receipt=outcome.receipt_ref, unread=unread)
         except (Refusal, PlanExceeds) as refused:
             # A hook refused the forget, or the store found it would change more than the
             # person chose: a final incomplete answer of what it refused, with no receipt
-            # (nothing was erased); its intent expired (`ForgetOwner.refusing`).
-            records.end(scope, record, "failed", (), None)
-            result = refused_outcome(
+            # (it was not carried out); its intent expired (`ForgetOwner.refusing`).
+            return self._memory_ended(scope, request, record, references(refused_outcome(
                 refused if isinstance(refused, Refusal) else Refusal("bundled"),
-                "memory", request.memory_id)
-            return MemoryForgetResponseV3(
-                status=result.status, request_digest=digest,
-                scope_state="maintenance_pending" if self._scope_state(scope) else "ready",
-                remains=answer_remains(references(result.remains)),
-                local=local(LocalInput("by_id", scope.scope_id, request.intent_key)))
-        state = local(LocalInput("by_id", scope.scope_id, request.intent_key))
-        if result.status == VERIFIED:
+                "memory", request.memory_id).remains))
+        except QuoteMemError as error:
+            kept = records.load(scope, record)
+            if error.code != "operation_conflict" or kept is None or kept.changed is None or (
+                    not kept.changed.anything):
+                raise
+            return self._memory_ended(scope, request, record, (NOT_CHECKED,))
+        if account.complete:
             self._lift_early(scope, _memory_plan(request.intent_key))
         receipt_ref = ArtifactId(outcome.receipt_ref)
         scope_state: Literal["ready", "maintenance_pending"] = (
             "maintenance_pending" if self._scope_state(scope) else "ready")
-        if result.status == VERIFIED and state is None:
+        if account.complete:
             return MemoryForgetResponseV2(
                 request_digest=digest, controller_run_id=outcome.controller_run_id,
-                receipt_ref=receipt_ref, receipt=outcome.receipt, scope_state=scope_state)
-        # A hook found something of it left, or gave the answer its local check: the next
-        # response version says so (``service/request_key.py``).
-        remains = answer_remains(references(result.remains))
-        if result.status == INCOMPLETE and not remains:
-            remains = [ForgetRemainV1(surface="memory", row_ref=request.memory_id,
-                                      kind="unchecked")]
+                receipt_ref=receipt_ref, receipt=outcome.receipt, scope_state=scope_state,
+                account=account.public)
+        # Something of it is left: the next response version says so
+        # (``service/request_key.py``).
+        remains = answer_remains(told_remains(account, result.remains))
         return MemoryForgetResponseV3(
-            status=result.status, request_digest=digest,
+            status=INCOMPLETE, request_digest=digest,
             controller_run_id=outcome.controller_run_id, receipt_ref=receipt_ref,
-            receipt=outcome.receipt, scope_state=scope_state, remains=remains, local=state)
+            receipt=outcome.receipt, scope_state=scope_state, remains=remains,
+            account=account.public)
+
+    def _memory_ended(
+        self, scope: ScopeV1, request: MemoryForgetRequestV1, record: str,
+        named: Sequence[forget_hooks.RemainRef],
+    ) -> MemoryForgetResponseV3:
+        """The final answer of a forget by ID that was not carried out to its end."""
+        account = self._memory_account(scope, record, named, failed=True)
+        return MemoryForgetResponseV3(
+            status=INCOMPLETE, request_digest=integrity_digest(request.model_dump(mode="json")),
+            scope_state="maintenance_pending" if self._scope_state(scope) else "ready",
+            remains=answer_remains(named), account=account.public)
 
     @forget_thinking.explicit_call
     def forget_deleted(self, user_id: str, memory_id: str, revision_id: str,
@@ -949,23 +1077,23 @@ class ForgetService:
         scope, grant = self._scope(user_id)
         records = self._records
         candidates = AdminFacts(memory_ids=(memory_id, *page))
-        consent = records.admin_consent(scope, "user", candidates)
-        record = consent.request.removeprefix(request_key(scope.scope_id, ""))
-        # The store proves the scope and withdrawal time of every member. A partial
-        # page must be split by the deletion loop, never silently counted as complete.
-        if consent.whole() != frozenset(candidates.memory_ids):
-            records.end(scope, record, "failed", (), None)
-            raise QuoteMemError("consent_exceeded", "The deletion page changed")
-        self._owner.embed_remainders_with(None)
-        self._owner.embed_values_with(None)
-        prepared = self._owner.prepare(scope, grant, session_id=session_id,
-                                       memory_id=memory_id, expected_revision_id=revision_id,
-                                       support_only=True, deletes=page, consent=consent)
-        result = self._owner.forget(
-            scope, grant, session_id=session_id, memory_id=memory_id,
-            expected_revision_id=revision_id, expected_content_hash=prepared.expected_content_hash,
-            intent=prepared.intent_key)
-        records.end(scope, record, "done", (1,), result.receipt_ref)
+        with records.administering(scope) as listed:
+            consent = listed("user", candidates)
+            # The store proves the scope and withdrawal time of every member. A partial
+            # page must be split by the deletion loop, never silently counted as complete.
+            if consent.whole() != frozenset(candidates.memory_ids):
+                raise QuoteMemError("consent_exceeded", "The deletion page changed")
+            self._owner.embed_remainders_with(None)
+            self._owner.embed_values_with(None)
+            prepared = self._owner.prepare(scope, grant, session_id=session_id,
+                                           memory_id=memory_id, expected_revision_id=revision_id,
+                                           support_only=True, deletes=page, consent=consent)
+            result = self._owner.forget(
+                scope, grant, session_id=session_id, memory_id=memory_id,
+                expected_revision_id=revision_id,
+                expected_content_hash=prepared.expected_content_hash, intent=prepared.intent_key)
+            records.end(scope, consent.request.removeprefix(request_key(scope.scope_id, "")),
+                        "done", (1,), result.receipt_ref)
 
     @forget_thinking.explicit_call
     def prepare_choice_forget(
@@ -1012,7 +1140,7 @@ class ForgetService:
             raise QuoteMemError("invalid_request", "Use the choice preparation for a reply")
         turn_id: str | None = request.request_id if request.request_key is None else None
         start: int | None = None
-        if request.conversation is not None:
+        if request.conversation is not None or request.delete_sources:
             from quotemem.service.forget_conversation import prepare
             return prepare(self, scope, grant, request)
         statements = self._statement_forget()
@@ -1055,11 +1183,21 @@ class ForgetService:
                         result = statements.prepare_direct(scope, grant, request)
                 else:
                     record, turn, read, reading = self._issued(scope, grant, request, key)
-                    turn_id, start = turn.binding, command_range(reading)[0]
+                    turn_id, stated = str(turn.binding), request.statement
+                    issued = record
+                    typed = self._as_typed(scope, grant, request, key, reading)
+                    if typed is not None:
+                        record, turn_id, reading = typed
+                        request = request.model_copy(update={
+                            "statement": _shown(reading.statement)})
+                    start = command_range(reading)[0]
                     with self._writer.reading_revisions(), preparing(self.series):
                         result = statements.prepare_keyed(
                             scope, grant, request, reading=reading, turn=turn, issued=read,
-                            record=record)
+                            record=record, stated=stated)
+                    if record != issued and self._checkpoint(scope, key) is not None:
+                        # The plan of the typed record answers every resend from here on.
+                        self._records.end(scope, issued, "expired", (), None)
                 if isinstance(result, MemoryForgetStatementPreparedV1):
                     prepared = result.model_copy(update={"request_key": key})
                 else:
@@ -1074,10 +1212,7 @@ class ForgetService:
                 request.user_id, request.client_session_id,
                 "plugin" if key and not direct else "direct", turn_id, start=start)
             if offer is not None:
-                ref, choices = offer
-                return MemoryForgetStatementPreparedV1(
-                    status="choose", choices=choices, choose_ref=ref, request_key=key,
-                    confirmation=None, expires_at=None, candidates=[], decision=None)
+                return offer.prepared(key)
         if prepared.status == "confirmation_required" and prepared.expires_at is not None:
             self._suspend_early(scope, prepared.expires_at, _statement_plan(
                 "" if prepared.confirmation is None else prepared.confirmation.plan_binding))
@@ -1138,26 +1273,27 @@ class ForgetService:
         issued = IssuedV1(
             request_key=key, turn_binding=turn, prepare_binding=prepare_binding(
                 self._writer.bind_content, scope_id=scope.scope_id, user_id=user,
-                session_id=session, statement=reading.statement[:MAX_FORGET_STATEMENT_CHARS]))
+                session_id=session, statement=_shown(reading.statement)))
         return self._read_record(
             scope, grant, SaidV1(route="plugin", role="user", evidence=evidence, issued=issued),
-            text, _places(reading), session=session, turn=turn)
+            text, request_places(reading), session=session, turn=turn)
 
     @forget_thinking.in_chat_call
     def open_chat_requests(
         self, request: AddRequestV1, asked: Sequence[AskedWords],
-    ) -> dict[str, str]:
+    ) -> list[AskedWords]:
         """Open the Add's requests. An unsettled sentence goes only to the core's chooser.
 
-        Returns the record of each request by its words. A request no parse placed in its
-        message has none, so nothing can be agreed on for it.
+        Returns each request with its record. A request no parse placed in its message has
+        none, so nothing can be agreed on for it.
         """
         scope, grant = self._scope(request.user_id)
         stored, received = self._choices.stored_add(scope, request)
         answer_turn = self.asking_turn(request) if any(row.unsettled for row in asked) else None
-        found: dict[str, str] = {}
+        opened: list[AskedWords] = []
         for row in asked:
             if row.at is None or row.ordinal is None:
+                opened.append(row)
                 continue
             message = request.messages[row.ordinal]
             said = SaidV1(
@@ -1166,9 +1302,10 @@ class ForgetService:
                           or request.source_metadata_version is not None),
                 told_at=message.timestamp, evidence=(request.session_id, stored, row.ordinal))
             turn = chat_turn(request.request_id, row.ordinal)
-            found[row.words] = self._read_record(
+            record = self._read_record(
                 scope, grant, said, row.at.message, row.at.places, session=request.session_id,
                 turn=turn)
+            opened.append(replace(row, record=record))
             if row.unsettled:
                 statements = self._statement_forget()
                 correction = statements.question_choice(
@@ -1177,8 +1314,33 @@ class ForgetService:
                            statements.choice_ids(scope, row.words)
                            or statements.ended_choices(scope, row.words))
                 self._core.offer(
-                    scope, found[row.words], offered=offered, bind=self._writer.bind_content,
+                    scope, record, offered=offered, bind=self._writer.bind_content,
                     at=At(request.session_id, answer_turn or turn, answer_turn is not None))
+        return opened
+
+    def by_record(
+        self, request: AddRequestV1, asked: Sequence[AskedWords], *, swept: bool = False,
+    ) -> dict[str, ChatForgetRequest]:
+        """What each request of an Add came to, as its own record has it (`open_chat_requests`):
+        by its words, or by the key of a tagged one. It answers where a forget was stopped
+        before its report was kept, and with ``swept`` once the values the requests asked for
+        were taken as well (`Account.swept`). The store is read and nothing is carried out."""
+        scope, _ = self._scope(request.user_id)
+        placed = [(row.words, chat_turn(request.request_id, row.ordinal), row.at.places, False)
+                  for row in asked if row.at is not None and row.ordinal is not None]
+        if _has_forget_turn(request):
+            placed += [(str(row.key), chat_turn(request.request_id, row.ordinal)
+                        if row.turn is None else str(row.turn.binding),
+                        request_places(row.reading), row.turn is not None)
+                       for row in self._add_forget_reads(scope, request, include_staged=False)
+                       if row.reading is not None]
+        found: dict[str, ChatForgetRequest] = {}
+        for name, turn, at, tagged in placed:
+            outcome = self._core.told(scope, request_id(
+                self._writer, scope, request.session_id, turn, at), swept=swept)
+            # The question of a tagged request is its client's to show.
+            if outcome is not None and not (tagged and outcome.account.state == ASKS):
+                found[name] = StatementForget._chat_settled(name, outcome)  # pyright: ignore[reportPrivateUsage]
         return found
 
     @forget_thinking.in_chat_call
@@ -1196,7 +1358,7 @@ class ForgetService:
     ) -> tuple[str, ForgetTurnCoordinate, ForgetTurnRequestsV1, ReadRequest]:
         """Check the key, caller and exact request words before opening the sealed turn."""
         def mismatch() -> QuoteMemError:
-            return QuoteMemError("binding_mismatch", "Prepare requires a matching prior read")
+            return QuoteMemError("operation_conflict", "Prepare requires a matching prior read")
 
         expected = prepare_binding(
             self._writer.bind_content, scope_id=scope.scope_id, user_id=request.user_id,
@@ -1220,8 +1382,7 @@ class ForgetService:
         if read is None:
             raise mismatch()
         entry = next((row for row in read.requests if row.request_key == key), None)
-        if (not entry or not entry.reading
-                or (entry.request_start, entry.reading.end) not in found.asked):
+        if not entry or not entry.reading:
             raise mismatch()
         record = self._records.load(scope, found.id)
         if record is None or not record.words:
@@ -1229,11 +1390,29 @@ class ForgetService:
         original = record.words.encode()[entry.sentence_start:entry.reading.stop].decode()
         reading = issued_request(read, key, scope.scope_id, binding, request.statement,
                                  self._writer.bind_content, original=original)
-        if reading is None:
+        if reading is None or set(request_places(reading).asked).isdisjoint(found.asked):
             raise mismatch()
         turn = ForgetTurnCoordinate(
-            binding=binding, context=read.context, sentence_start=entry.sentence_start)
+            binding=binding, context=read.context, sentence_start=entry.sentence_start,
+            target=entry.target)
         return record.id, turn, read, reading
+
+    def _as_typed(
+        self, scope: ScopeV1, grant: PrincipalGrant, request: MemoryForgetStatementPrepareRequestV1,
+        key: ContentBindingDigest, reading: ReadRequest,
+    ) -> tuple[str, str, ReadRequest] | None:
+        """The issued request as the person typed it, with a record of its own and its turn;
+        None when it names no value the user's stored text still holds (`typed_words`). The
+        issued record keeps the places in the marked message, which the turn's Add finds, and
+        ends once the typed one has its plan: until then the prepare can be tried again."""
+        kept = self._typed.of(scope.scope_id, key)
+        if kept is None:
+            return None
+        words, previous = kept
+        typed, turn = words.reading(reading, previous), _typed_turn(key)
+        return self._core.read(
+            scope, SaidV1(route="plugin", role="user"), words.typed, request_places(typed),
+            principal=grant.principal_id, session=request.client_session_id, turn=turn), turn, typed
 
     def _open_early(
         self, scope: ScopeV1, grant: PrincipalGrant, request: MemoryForgetStatementPrepareRequestV1,
@@ -1277,6 +1456,9 @@ class ForgetService:
     ) -> tuple[str, int] | None:
         """A question attached to a replayed prepare belongs to that key alone."""
         pending = self._records.open_question(scope, request.client_session_id, chat=False)
+        if (pending is not None and pending.principal_id == grant.principal_id and pending.asked
+                and pending.turn == turn_key(self._writer, scope, _typed_turn(key))):
+            return _typed_turn(key), pending.asked[0][0]
         if (pending is None or pending.principal_id != grant.principal_id or not pending.asked
                 or pending.said.issued is None or pending.said.issued.request_key != key):
             return None
@@ -1290,7 +1472,7 @@ class ForgetService:
             session_id=request.client_session_id, statement=request.statement,
         )
         if plan.request_key != request.request_key or plan.request_binding != expected:
-            raise QuoteMemError("binding_mismatch", "Prepare requires a matching prior request")
+            raise QuoteMemError("operation_conflict", "Prepare requires a matching prior request")
 
     def _keyed_prepare_reply(
         self, scope: ScopeV1, request: MemoryForgetStatementPrepareRequestV1, plan: ForgetPlanV2,
@@ -1368,15 +1550,12 @@ class ForgetService:
     @forget_thinking.in_chat_call
     def forget_in_chat(
         self, *, user_id: str, session_id: str, statements: Sequence[str],
-        request_id: str | None = None, whole: Set[str] = frozenset(),
-        names: Set[str] = frozenset(), attributes: Set[str] = frozenset(),
-        before: int | None = None,
-        core_records: Mapping[str, str] | None = None, answer_turn: str | None = None,
+        request_id: str | None = None, asked: Sequence[AskedWords] = (),
+        before: int | None = None, answer_turn: str | None = None,
     ) -> ChatForgetOutcome:
-        """Forget what one Add's in-chat requests ask to forget (``StatementForget.chat_forget``);
-        those of ``whole`` ask for all of who or what they name, those of ``names`` for a name.
-        ``core_records`` names the record of each request, and ``answer_turn`` the turn of the
-        one person who can answer a question here.
+        """Forget what one Add's in-chat requests ask to forget (``StatementForget.chat_forget``).
+        ``asked`` holds what was read of each of them, with its record, in the same order, and
+        ``answer_turn`` names the turn of the one person who can answer a question here.
         """
         # Its erasure takes the scope's erasure turn and changes its forget state, and either
         # hides the scope's unstored parts (``ingestion/early_parts.py``); a check that
@@ -1394,7 +1573,7 @@ class ForgetService:
                 # One operation reads unchanged memories once, as a prepare and a confirmation do.
                 with self._hiding_queries(scope) if statements else nullcontext(), (
                         self._owner.refusing()), forget_hooks.applying(), (
-                        self._writer.reading_revisions()), _read_once():
+                        self._writer.reading_revisions()):
                     with run_of(None):
                         planner = self._statement_forget()
                         if before is not None:
@@ -1404,8 +1583,7 @@ class ForgetService:
                         outcome = planner.chat_forget(
                             scope, lambda: self._scope(user_id)[1], user_id=user_id,
                             session_id=session_id, statements=statements,
-                            request_id=request_id, whole=whole, names=names, attributes=attributes,
-                            core_records=core_records, answer_turn=answer_turn)
+                            request_id=request_id, asked=asked, answer_turn=answer_turn)
                     if not outcome.requests and (outcome.forgotten or outcome.withheld) and \
                             forget_hooks.verdict_wanted("in_chat"):
                         plan_ref = f"chat:{session_id}:{request_id}"
@@ -1421,9 +1599,58 @@ class ForgetService:
                 return ChatForgetOutcome(forgotten=0, changed=0, marked=0, withdrawn=0, calls=0)
         return outcome
 
+    @forget_thinking.in_chat_call
+    def forget_awaited(self, *, user_id: str, session_id: str, request_id: str,
+                       passes: Callable[[Exception], bool]) -> None:
+        """Carry out what the user asked to forget after this Add and before anybody had read
+        it, on what it told, in the order asked (``store.forget_request.awaited``).
+
+        An error that ``passes`` is raised: the request goes on from its stored votes the next
+        time. Any other ends that request as not done.
+        """
+        scope, _ = self._scope(user_id)
+        add = add_key(self._writer, scope, session_id, request_id)
+        waiting, watch = waiting_add(self._writer, scope, add), self._chat_watch
+        for row in () if waiting is None else awaited(
+                self._writer, scope, add, waiting.owner_run_id):
+            record = self._records.load(scope, row.id)
+            if record is None or not record.live:
+                continue
+            outcome = None
+            try:
+                with (watch(user_id, session_id, request_id) if watch is not None
+                      else nullcontext()) as ready:
+                    if ready is False:
+                        raise QuoteMemError("service_unhealthy", "Its values are not hidden yet")
+                    with self._hiding_queries(scope), self._owner.refusing(), (
+                            forget_hooks.applying()), self._writer.reading_revisions(), (
+                            run_of(None)):
+                        outcome = self._statement_forget().carry_awaited(
+                            scope, self._scope(user_id)[1], record, (session_id, request_id))
+                ended = "kept"
+            except Exception as error:
+                if passes(error):
+                    raise
+                service_log.fault(service_log.Place.CHAT_FORGET, error)
+                ended = "failed"
+            self._records.end(scope, record.id, ended, (), None)
+            if outcome is not None and (outcome.removed or outcome.changed):
+                self._purge_early(scope)
+
     @property
     def chat_choices(self) -> ForgetChoices:
         return self._choices
+
+    def _answer_send(self, scope: ScopeV1) -> Send:
+        """How the readers of an answer in words are asked (``ForgetCore.read_answer``)."""
+        sender = WriterStore(self._writer, self._now, scope).judge_send
+        return cast(Send, sender) if sender else lambda _: None
+
+    def _read_answer(self, scope: ScopeV1, record_id: str, turn: str, text: str,
+                     at: At) -> tuple[int, ...] | None:
+        return self._core.read_answer(
+            scope, record_id, turn, text, send=self._answer_send(scope),
+            bind=self._writer.bind_content, at=at)
 
     def _forget_answer(self, request: AddRequestV1) -> ChatForgetOutcome | None:
         """Resolve only the question waiting before this Add. Other words may ask more."""
@@ -1446,11 +1673,9 @@ class ForgetService:
             if ready is False:
                 return ChatForgetOutcome(0, 0, 0, 0, 0)
             with self._hiding_queries(scope), self._owner.refusing(), forget_hooks.applying():
-                sender = WriterStore(self._writer, self._now, scope).judge_send
                 answer = answer_turn(
                     self._core, self._records, scope, lambda: self._scope(request.user_id)[1],
-                    request, received=received,
-                    send=cast(Send, sender) if sender else lambda _: None,
+                    request, received=received, send=self._answer_send(scope),
                     bind=self._writer.bind_content)
         if answer is None or not answer.whole:
             return None
@@ -1513,7 +1738,7 @@ class ForgetService:
                 if checkpoint is None:
                     if row.reading is None:
                         continue
-                    asked = asked[:MAX_FORGET_STATEMENT_CHARS]
+                    asked = _shown(asked)
                     record = self._added_record(scope, grant, request, row, stored)
                     prepared = planner.prepare_keyed(
                         scope, grant, MemoryForgetStatementPrepareRequestV1(
@@ -1564,9 +1789,11 @@ class ForgetService:
             user_id=request.user_id, session_id=request.session_id,
             request_id=request.request_id, statements=(),
         )
-        unmatched = {row.reading.statement for row in reads if row.reading is not None and (
-            plan := ledger.lookup_request(scope.scope_id, row.key, turn=row.turn)) is not None
-            and plan.state in (NOTHING_MATCHED, WHICH_ONE)}
+        unmatched = {(row.ordinal, quote.byte_start) for row in reads if row.reading is not None
+                     and (plan := ledger.lookup_request(
+                         scope.scope_id, row.key, turn=row.turn)) is not None
+                     and plan.state in (NOTHING_MATCHED, WHICH_ONE)
+                     for quote in row.reading.asked if quote.source == "message"}
         if unmatched:
             statements.keep_request_parts(
                 scope, request.session_id, request.request_id, unmatched)
@@ -1577,7 +1804,7 @@ class ForgetService:
         if taken or lost:
             _, kept_taken = statements._record_add(  # pyright: ignore[reportPrivateUsage]
                 scope, request.request_id, [ChatForgetRequest(
-                    statement=row.key, status=with_losses("nothing_matched", tuple(lost)),
+                    statement=row.key, status=INCOMPLETE,
                     lost=tuple(lost), forgotten=0,
                     bundled=len(lost), earlier=False, withheld=0) for row in reads if lost],
                 swept.taken + taken,
@@ -1598,9 +1825,10 @@ class ForgetService:
                 scope, grant, user=request.user_id, session=request.session_id,
                 turn=row.turn.binding, text=text, reading=row.reading, key=row.key,
                 evidence=(request.session_id, stored, row.ordinal))
-        asked = AskedWords(row.reading.statement, ordinal=row.ordinal, at=AskedAt(
-            text, _places(row.reading)))
-        return self.open_chat_requests(request, [asked])[asked.words]
+        opened, = self.open_chat_requests(request, [AskedWords(
+            row.reading.statement, ordinal=row.ordinal,
+            at=AskedAt(text, request_places(row.reading)))])
+        return cast(str, opened.record)
 
     @forget_thinking.in_chat_call
     def add_request_forgets(self, request: AddRequestV1) -> list[dict[str, object]] | None:
@@ -1624,12 +1852,13 @@ class ForgetService:
             scope, request.request_id, [row.key for row in reads])
         for row, result in zip(reads, saved, strict=True):
             checkpoint = row.plan
+            asked = row.reading.statement if row.reading and row.beside else row.statement
             receipt = None if checkpoint is None else project_add_forget_receipt(
                 checkpoint, request_key=row.key, plugin_handled=not checkpoint.from_add,
             )
             if checkpoint is None or receipt is None:
                 reports.append({
-                    "request": row.statement, "request_key": row.key, "status": "pending",
+                    "request": asked, "request_key": row.key, "status": "pending",
                     "forgotten": 0, "withheld_spans": 0, "bundled": 0, "earlier": False,
                 })
                 continue
@@ -1644,17 +1873,28 @@ class ForgetService:
                 receipt.withheld) and (result.status == NOTHING_MATCHED if checkpoint.from_add
                                        else stated is not None and not stated.affected)
             reports.append({
-                "request": row.statement, "request_key": receipt.request_key,
-                "status": NOTHING_MATCHED if words else with_losses(receipt.status, result.lost),
+                "request": asked, "request_key": receipt.request_key,
+                "status": NOTHING_MATCHED if words else (
+                    INCOMPLETE if result.lost else receipt.status),
                 **({"message": WORDS_WITHHELD} if words else {}),
                 "forgotten": receipt.forgotten,
                 "withheld_spans": receipt.withheld, "earlier": receipt.earlier,
                 "bundled": sum(remain.count for remain in (*remains, *extra)
                                if remain.kind == PublicRemainKind.BUNDLED.value),
                 "receipt": receipt.receipt.model_dump(mode="json"),
+                **({} if stated is None or stated.account is None else {
+                    "account": stated.account.model_dump(mode="json")}),
                 "remains": [remain.model_dump(mode="json") for remain in (*remains, *extra)],
             })
             unmatched = receipt.status == NOTHING_MATCHED
+            if unmatched and row.reading is not None and self._statement_forget().went_beside(
+                    scope, request_id(
+                        self._writer, scope, request.session_id,
+                        row.turn.binding if row.turn else chat_turn(
+                            request.request_id, row.ordinal), request_places(row.reading)),
+                    row.reading.statement, remembered=True):
+                reports[-1]["status"] = "forgotten"
+                continue
             if receipt.incomplete is not None or unmatched:
                 with self._writer.mutex:
                     matches = self._statement_forget().readable_spellings(
@@ -1670,9 +1910,7 @@ class ForgetService:
                 request.user_id, request.session_id, "plugin", row.turn.binding,
                 start=command_range(row.reading)[0] if row.reading else row.turn.sentence_start)
             if offer is not None:
-                ref, choices = offer
-                report.update(status="choose", choose_ref=ref,
-                              choices=[c.model_dump(mode="json") for c in choices])
+                report.update(offer.report)
                 break
         return reports
 
@@ -1705,16 +1943,22 @@ class ForgetService:
                 binding = sources[row.message_ordinal].turn_binding
                 turn = None if binding is None else ForgetTurnCoordinate(
                     binding=ContentBindingDigest(binding), context=row.context,
-                    sentence_start=row.entry.sentence_start)
+                    sentence_start=row.entry.sentence_start, target=row.entry.target)
                 ordered.setdefault(row.request_key, _AddForgetRead(
                     row.request_key, row.sentence, turn, row.message_ordinal, row.reading,
                     ledger.lookup_request(scope.scope_id, row.request_key, turn=turn),
                     request.messages[row.message_ordinal].timestamp,
                     None if (reading := row.entry.reading) is None else Spot(
-                        row.message_ordinal, row.entry.request_start, reading.end)))
+                        row.message_ordinal, row.entry.request_start, reading.end), row.beside))
         except LedgerError as error:
             raise QuoteMemError("operation_conflict", str(error)) from error
         return list(ordered.values())
+
+    def _words_of(self, scope: ScopeV1, text: str) -> TypedWords:
+        """A message of the user, and what a stored message says in place of its values."""
+        port = self._writer.forgotten_values
+        return TypedWords(text, () if port is None or not text else port.left_marks(
+            scope.scope_id, text))
 
     @forget_thinking.in_chat_call
     def read_forget_requests(
@@ -1725,15 +1969,27 @@ class ForgetService:
         the text (``request_key.mint``). An empty message asks nothing and calls nothing.
 
         Raises:
-            QuoteMemError: ``provider_unavailable`` when no parse can read it,
-                or ``binding_mismatch`` if erasures keep interrupting the read.
+            QuoteMemError: ``provider_unavailable`` when no parse can read it, as when the
+                provider gives no answer now about a message that does not begin as a
+                request does (its Add reads it later), or ``delivery_busy`` if forgets of
+                the user keep crossing the read.
         """
+        scope, _ = self._scope(request.user_id)
+        said = self._words_of(scope, request.text)
+        before = self._typed.before(scope.scope_id, request.client_session_id, said,
+                                    self._words_of(scope, request.previous))
+        request = request.model_copy(update={"text": said.shown, "previous": before.shown})
         if request.choose_ref is not None:
             if request.progress is not None:
                 raise QuoteMemError("invalid_request", "Choose or check progress separately")
-            answered = self._choices.read(request)
-            if answered is not None:
-                return answered
+            return self._choices.read(
+                request, request.choose_ref, lambda: self._read_alone(request, said, before))
+        return self._read_alone(request, said, before)
+
+    def _read_alone(self, request: MemoryForgetReadRequestV1, said: TypedWords,
+                    before: TypedWords) -> MemoryForgetReadResponseV1:
+        """The requests of a message that answers no question (`read_forget_requests`), ``said``
+        as typed after ``before``."""
         if request.progress is not None and not request.text:
             scope, grant = self._scope(request.user_id)
             progress = self.series.progress(scope, grant, request.progress)
@@ -1741,32 +1997,25 @@ class ForgetService:
                                               progress=progress)
         if not request.text.strip():
             return MemoryForgetReadResponseV1(status=REQUEST_NOT_FOUND, requests=[])
-        # A confirmation running alongside this turn can retire the parser's
-        # cache. Read the same input afresh before recording or issuing anything.
-        identity = ReadIdentity(session_id=request.client_session_id, turn_key=request.turn_key)
-        for _ in range(3):
-            epoch = privacy_epoch.current()
-            scope, grant = self._scope(request.user_id)
-            store = WriterStore(self._writer, self._now)
-            read = forget_hooks.read_requested(
-                scope.scope_kind, scope.scope_id, request.text, request.previous, store,
-                identity=identity)
-            if read is None:
-                if epoch != privacy_epoch.current():
-                    continue
-                raise QuoteMemError("provider_unavailable",
-                                    "The forget requests cannot be read now")
-            text, found = read
-            turn = ContentBindingDigest(forget_turn_binding(
-                store.bind_content, scope.scope_id, request.client_session_id, request.turn_key,
-                text))
-            context = turn_context(store.bind_content, turn, request.previous)
-            if epoch == privacy_epoch.current():
-                break
-        else:
-            raise QuoteMemError("binding_mismatch", "The request read crossed a privacy epoch")
+        scope, grant = self._scope(request.user_id)
+        store = WriterStore(self._writer, self._now)
+        read = forget_hooks.read_requested(
+            scope.scope_kind, scope.scope_id, request.text, request.previous, store,
+            identity=ReadIdentity(
+                session_id=request.client_session_id, turn_key=request.turn_key))
+        if read is None:
+            raise QuoteMemError("provider_unavailable", "The forget requests cannot be read now")
+        text, found = read
+        if any(row.unheard for row in found) and not any(
+                row.status == REQUEST_FOUND or _may_ask(row) or row.refused for row in found):
+            raise QuoteMemError("provider_unavailable",
+                                "No model answers whether the message asks to forget")
+        turn = ContentBindingDigest(forget_turn_binding(
+            store.bind_content, scope.scope_id, request.client_session_id, request.turn_key,
+            text))
+        context = turn_context(store.bind_content, turn, request.previous)
 
-        def key(span: tuple[int, int]) -> RequestKey:
+        def key(span: RequestSpan) -> RequestKey:
             return mint(store.bind_content, scope_id=scope.scope_id,
                         session_id=request.client_session_id, turn_key=request.turn_key,
                         received_text=text, previous=request.previous, span=span)
@@ -1781,11 +2030,13 @@ class ForgetService:
             read = kept if kept.context == context else read
         # A turn its Add read first keeps the keys that reading was kept under.
         first = {} if read is None else {
-            entry.sentence_start: ContentBindingDigest(entry.request_key)
+            (entry.sentence_start, entry.target): ContentBindingDigest(entry.request_key)
             for entry in read.requests}
 
         def keep(request_key: RequestKey, row: ReadRequest) -> None:
             if registered:
+                if said.names_value(row, before):
+                    self._typed.keep(scope.scope_id, request_key, said, before)
                 self._keyed_record(
                     scope, grant, user=request.user_id, session=request.client_session_id,
                     turn=turn, text=text, reading=row, key=ContentBindingDigest(request_key))
@@ -1796,22 +2047,22 @@ class ForgetService:
                     principal_id=grant.principal_id, prepare_binding=prepare_binding(
                         self._writer.bind_content, scope_id=scope.scope_id,
                         user_id=request.user_id, session_id=request.client_session_id,
-                        statement=row.statement[:MAX_FORGET_STATEMENT_CHARS]),
+                        statement=_shown(row.statement)),
                     turn=ForgetTurnCoordinate(binding=turn, context=context,
-                                              sentence_start=row.sentence.byte_start),
+                                              sentence_start=row.sentence.byte_start,
+                                              target=row.target),
                     read=kept, sealed_text=self._writer.withheld_seal().seal_words(
                         scope.scope_id, f"early:{request_key}", text), expires_at=expires_at))
 
-        response = read_answer(text, found, lambda span: first.get(span[0]) or key(span),
-                               on_settled=keep)
-        if response.status == REQUEST_UNSURE and len(found) == 1:
+        response = read_answer(
+            text, found, on_settled=keep, key=lambda span: first.get(
+                (span[0], span[2] if len(span) == 3 else None)) or key(span))
+        if response.status == REQUEST_UNSURE and response.requests and len(found) == 1:
             offer = self._choices.offer(
                 request.user_id, request.client_session_id, "plugin", turn,
                 start=found[0].sentence.byte_start)
             if offer is not None:
-                ref, choices = offer
-                return MemoryForgetReadResponseV1(
-                    status="choose", choices=choices, choose_ref=ref, requests=[])
+                return offer.read
         return response
 
     @forget_thinking.in_chat_call
@@ -1859,7 +2110,8 @@ class ForgetService:
     def _statement_forgotten(
         self, request: MemoryForgetStatementRequestV1, *, recheck: bool,
     ) -> MemoryForgetStatementResponseV1:
-        if request.conversation is None:
+        source_selection = request.conversation is not None or bool(request.delete_sources)
+        if not source_selection:
             plain = request.model_copy(update={"admission": None})
             if not request.admission or request.admission != self._approved(plain).admission:
                 raise QuoteMemError("operation_conflict", "Prepare this statement again")
@@ -1869,10 +2121,10 @@ class ForgetService:
         if request.source_before is not None:
             statements = statements.for_fixed_plan(request.source_before)
             request = request.model_copy(update={"source_before": None})
-        if request.conversation is None and request.plan_binding in self.series.known:
+        if not source_selection and request.plan_binding in self.series.known:
             return self.series.accept(scope, grant, request)
         try:
-            if request.conversation is not None:
+            if source_selection:
                 from quotemem.service.forget_conversation import confirm
                 return confirm(self, scope, grant, request)
             self._purge_early(scope)
@@ -1889,12 +2141,14 @@ class ForgetService:
             # A hook refused the forget's apply: a final incomplete answer of what it said
             # remains, never retried; the intents it prepared expired (`ForgetOwner.refusing`).
             result = refused_outcome(refused, "plan", request.plan_binding)
+            left = places(self._writer, result.remains).left
             return MemoryForgetStatementResponseV1(
                 status=result.status,
                 request_digest=integrity_digest(request.model_dump(mode="json")),
                 outcomes=[], scope_state="maintenance_pending" if self._scope_state(scope)
                 else "ready", earlier=None, affected=[],
-                remains=answer_remains(references(result.remains)))
+                remains=answer_remains(references(result.remains)),
+                account=Account(NOTHING, UNFINISHED, left=left, failed=True).public)
         if add is not None and correction is not None and report.save_replacement:
             from quotemem.service.forget_replacement import originating, replacement_add
 
@@ -1932,6 +2186,7 @@ class ForgetService:
             earlier=statements.earlier(scope, request),
             forgotten=report.forgotten, withheld_spans=report.withheld,
             affected=list(report.affected), remains=[] if verified else answer_remains(left),
+            account=report.told if report.account is None else report.account.public,
         )
 
 

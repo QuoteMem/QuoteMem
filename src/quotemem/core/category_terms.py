@@ -27,9 +27,6 @@ from collections.abc import Iterable, Mapping, Sequence
 from types import MappingProxyType
 from typing import Final
 
-CATEGORY_LEXICON_VERSION: Final = "category-terms-v1"
-"""Names the lexicon below; a change to it changes Search's lexical documents."""
-
 
 def _words(*groups: str) -> tuple[str, ...]:
     return tuple(word for group in groups for word in group.split())
@@ -235,4 +232,4 @@ def category_terms(keywords: Iterable[str]) -> tuple[str, ...]:
     return tuple(found)
 
 
-__all__ = ["CATEGORY_LEXICON_VERSION", "category_terms"]
+__all__ = ["category_terms"]

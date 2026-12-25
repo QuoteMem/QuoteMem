@@ -16,10 +16,11 @@ from functools import partial
 from typing import Any, Protocol, cast, runtime_checkable
 
 from quotemem.api.bench import AddDispatch
-from quotemem.core import privacy_epoch
+from quotemem.core import privacy_epoch, service_log
 from quotemem.core.add_outcome import AddOutcomeV1
 from quotemem.core.admission import split_secret_parent_binding
 from quotemem.core.artifacts import EmbeddingCanaryConfigV1, RequestLedgerV1
+from quotemem.core.clock import now_ms as _clock_ms
 from quotemem.core.controls import (
     CompletedPrefixV2,
     ControlRowV1,
@@ -29,8 +30,8 @@ from quotemem.core.controls import (
 from quotemem.core.early_check import MAX_CHECK_FACTS, MAX_CONTEXT_CHARS, MAX_FACT_CHARS
 from quotemem.core.embedding import embedding_state_token
 from quotemem.core.entities import ForgetRemainderV1
-from quotemem.core.errors import QuoteMemError
-from quotemem.core.forget_remainder import FORGET_REASONS, readable_text, remainder_text
+from quotemem.core.errors import ProviderAway, QuoteMemError
+from quotemem.core.forget_remainder import FORGET_REASONS, readable_text, remainder_text, says
 from quotemem.core.identity import control_id, new_ulid, scope_id, vector_encodings
 from quotemem.core.inference import DEFAULT_PROVIDER_TIMEOUT_MS, default_retry_policy
 from quotemem.core.privacy_persistence import SPLIT_SECRET_INPUT, SplitSecretInputV1
@@ -60,6 +61,7 @@ from quotemem.ingestion.boundary import (
     SecretPreflightResult,
     build_add_admission,
     parse_add_request,
+    received_request,
     secret_preflight,
     source_descriptors,
     split_evidence,
@@ -73,6 +75,8 @@ from quotemem.ingestion.recovery import verify_durable_replay
 from quotemem.ingestion.segment import message_chunk_index
 from quotemem.ingestion.source_security import classify_source_security
 from quotemem.ingestion.tombstone_index import TombstoneIndex
+from quotemem.ingestion.unread import WatchedEmbedder
+from quotemem.providers.adapters import ProviderError
 from quotemem.providers.auth import AuthProvider, AuthRequest, PrincipalGrant
 from quotemem.providers.contracts import EmbeddingProvider, EmbeddingRequest, EmbeddingResult
 from quotemem.store.add_review import offer_review
@@ -80,6 +84,7 @@ from quotemem.store.domain import EvidenceRowV1, SessionTargetRunRowV1
 from quotemem.store.forget_admission import masked_forgotten
 from quotemem.store.indexed import IndexedReader
 from quotemem.store.memory_commit import withheld_row
+from quotemem.store.owed_adds import owed_adds
 from quotemem.store.read_model import StoreReadModel
 from quotemem.store.request_completion import effective_receipt_deadline
 from quotemem.store.writer import RowWrite, Writer
@@ -415,10 +420,6 @@ class _AddDispatch:
             )
 
 
-def _clock_ms() -> int:
-    return time.time_ns() // 1_000_000
-
-
 FINALIZE_FENCE_POLL_SECONDS = 0.025
 """Sleep between lock-free checks of a held finalize lease row."""
 
@@ -480,6 +481,18 @@ def _session_admission(lock: threading.RLock | threading.Lock) -> Iterator[None]
         lock.release()
 
 
+@dataclass(frozen=True)
+class SavedRequest:
+    """An Add that an earlier process of the service did not finish."""
+
+    order: int
+    """Its place among the received Adds."""
+    run_id: str
+    request: AddRequestV1
+    ordered: bool
+    """Whether only its forget work, and what its owner still reads, is left."""
+
+
 class AddService:
     """Coordinate reception and leave semantic extraction to its durable scheduler.
 
@@ -496,6 +509,12 @@ class AddService:
     requires_completion = False
     """The serving adapter retains each ordered Add's next-owner turn."""
 
+    @property
+    def owes_forgets(self) -> bool:
+        """Whether an ordered Add is kept until its forget work is done, for the next start of
+        the service to finish (``store.owed_adds``)."""
+        return False
+
     def __init__(
         self,
         writer: Writer,
@@ -507,7 +526,8 @@ class AddService:
         clock: Callable[[], int] = _clock_ms,
         checkpoint: Callable[[str], None] | None = None,
     ) -> None:
-        self.writer, self.embedding, self.auth, self.publisher = writer, embedding, auth, publisher
+        self.writer, self.auth, self.publisher = writer, auth, publisher
+        self.embedding = WatchedEmbedder(embedding)
         self.profile: Profile = profile
         self.clock, self.checkpoint = clock, checkpoint
         self.reader = IndexedReader(
@@ -529,8 +549,9 @@ class AddService:
         check_request_budget()
         return grant
 
-    def _check_finalize_pending(self, request: AddRequestV1) -> None:
-        """Let a serving adapter report a settled scope refusal before fence waiting."""
+    def _check_finalize_pending(self, request: AddRequestV1, *, saving: bool = False) -> None:
+        """Let a serving adapter report a settled scope refusal before fence waiting, or,
+        while the words are being saved, only one that nothing but a repair ends."""
         return None
 
     def _scope_gate(
@@ -643,7 +664,7 @@ class AddService:
         check_add_grant(grant, scope, self.clock(), binding.admission.principal_id)
         self._scope_gate(scope, request.user_id)
         if self.requires_completion:
-            self._check_finalize_pending(request)
+            self._check_finalize_pending(request, saving=True)
         self.publisher.check_reception(self.writer, witness)
         self.writer.discard_received_add_input(run_id)
         ticket = self._reception_ticket(request)
@@ -669,6 +690,14 @@ class AddService:
             )
             for row in rows
         ]
+
+    def _may_be_saved(self, run_id: str) -> bool:
+        """Whether an Add whose save failed is in the store; one that cannot say so may be."""
+        try:
+            return self.writer.has_received_add_input(run_id)
+        except Exception as error:
+            service_log.hidden(error)
+            return True
 
     @contextmanager
     def _discard_on_rejection(self, run_id: str) -> Iterator[None]:
@@ -843,13 +872,11 @@ class AddService:
     def _source_vectors(
         self, texts: list[str], model: str,
     ) -> dict[str, Sequence[float]]:
-        """Embed each unique source text once; any failure leaves the input saved, unordered.
+        """Embed each unique source text once.
 
-        The request stays received with its original identity, so resending the
-        same request continues it. Transient failures are retryable
-        ``provider_unavailable``; a deterministic provider input refusal keeps
-        its non-retryable ``invalid_request``. Actual provider failures retain
-        their typed errors so transport classifications survive.
+        While the embedder answers nothing, the input stays saved and unordered under its
+        original identity and every Add waits for it (``provider_unavailable``). One text
+        that it does not answer keeps no Add waiting (``ingestion.unread``).
         """
         embedding_request = EmbeddingRequest(
             dimensions=cast(Any, self.writer.dimension),
@@ -873,11 +900,10 @@ class AddService:
                     "provider_error", "Embedding model differs from the frozen workspace baseline"
                 )
         except QuoteMemError as error:
-            if error.code not in {"provider_error", "schema_invalid"}:
+            if not isinstance(error, ProviderError) and error.code != "provider_error":
                 raise
-            raise QuoteMemError(
-                "provider_unavailable", "Source vectors failed before ordering",
-            ) from None
+            raise ProviderAway(
+                "Source vectors failed before ordering", "provider_unavailable") from error
         finally:
             del embedding_request
         return dict(zip(texts, result.vectors, strict=True))
@@ -894,24 +920,17 @@ class AddService:
     def early_saved(self, run_id: str) -> SavedAdd | None:
         """A saved Add as its early parts are prepared from it; None once it is ordered.
 
-        Its user messages are read by the request finder as this service's in-chat forget
-        reads them (``early_parts.asks_forget``).
+        Its user messages are read by the request finder as the in-chat forget reads them
+        (``early_parts.asks_forget``).
         """
         saved = self._early_input(run_id)
-        if saved is None:
+        run = None if saved is None else self.writer.get_row("run", run_id)
+        if saved is None or run is None:
             return None
-        run = self.writer.get_row("run", run_id)
-        raw = None if run is None else self.writer.get_control(f"scope:{run['scope_id']}")
-        registration = None if raw is None else ControlRowV1.model_validate(raw).value
-        if run is None or not isinstance(registration, ScopeRegistrationV1) or (
-            registration.scope_kind != "user" or saved.request_payload.profile != self.profile
-            or scope_id("user", registration.raw_external_id) != run["scope_id"]
-        ):
+        try:
+            request = self._saved_request(run["scope_id"], saved)
+        except QuoteMemError:
             return None
-        request = parse_add_request({
-            "user_id": registration.raw_external_id,
-            **saved.request_payload.model_dump(mode="json", exclude={"profile"}),
-        })
         received = saved.received_at or run["created_at"]
         times = [message.timestamp for message in request.messages]
         known = [value for value in times if value is not None]
@@ -929,11 +948,11 @@ class AddService:
             messages = [msg.model_copy(update={
                 "content": readable_text(msg.content, 0, hidden[i])}) if i in hidden else msg
                 for i, msg in enumerate(request.messages)]
-            if any(not any(map(str.isalnum, messages[i].content)) for i in hidden):
+            if any(not says(messages[i].content) for i in hidden):
                 return None
             request = request.model_copy(update={"messages": tuple(messages)})
         return SavedAdd(request, request.session_id, received, order,
-                        asks_forget(request.messages, self.early_forget_rule()),
+                        asks_forget(request.messages),
                         projected=bool(hidden))
 
     def _early_input(self, run_id: str) -> SessionAdmissionRunInputV1 | None:
@@ -957,11 +976,6 @@ class AddService:
         if len(saved) > 1:
             raise QuoteMemError("binding_mismatch", "Received Add has ambiguous source inputs")
         return saved[0] if saved else None
-
-    def early_forget_rule(self) -> str | None:
-        """The in-chat forget rule that carries out a saved Add's forget requests; None when
-        this service carries out none (``early_parts.asks_forget``)."""
-        return None
 
     def early_embedding(self) -> tuple[dict[str, Any], str] | None:
         """The store's embedding Control and its state token (``early_parts``)."""
@@ -1014,7 +1028,7 @@ class AddService:
             text = remainder_text(part.text, part.byte_start, spans) if spans else part.text
             # A fully blanked assertion can leave just its punctuation.
             # Token embedders return a zero vector for that input.
-            texts.append(WITHHELD_MARKER if spans and not any(map(str.isalnum, text)) else text)
+            texts.append(WITHHELD_MARKER if spans and not says(text) else text)
         unique = list(dict.fromkeys(texts))
         baseline = cast(EmbeddingCanaryConfigV1, self.writer.read_logical(
             embedding["value"]["canary_baseline_ref"], "policy_config",
@@ -1093,7 +1107,7 @@ class AddService:
             index = TombstoneIndex.load(
                 writer.indexed_reader(), ScopeV1(scope_kind="user", scope_id=scope_id),
                 sequence=partial(writer.get_counter, f"tombstone_seq:{scope_id}"), check=check,
-                seal=writer.withheld_seal(),
+                seal=writer.withheld_seal(), runs=partial(writer.get_rows, "run"),
             )
         except Exception:  # noqa: BLE001 - unreadable statements hold the scope
             return None
@@ -1102,15 +1116,18 @@ class AddService:
                 return None
             rows = sorted(index.tombstones(), key=lambda row: (row.tombstone_seq, row.object_id))
             opened: dict[str, str] = {}
+            things: set[str] = set()
             for row in rows:
                 opened.setdefault(row.statement_digest, row.statement)
+                if row.thing:
+                    things.add(row.statement)
         except Exception:  # noqa: BLE001
             return None
         finally:
             index.close()
         if len(opened) > MAX_CHECK_FACTS:
             return ForgottenSet(over=True)
-        statements = tuple(masked_forgotten(text, others=opened.values())
+        statements = tuple(masked_forgotten(text, others=opened.values(), thing=text in things)
                            for text in opened.values())
         if sum(map(len, statements)) > MAX_FACT_CHARS:
             return ForgottenSet(over=True)
@@ -1234,35 +1251,53 @@ class AddService:
         saved = self.writer.read_received_add_input(run_id)
         if saved is None:
             return None
-        # A save acknowledgement can be lost after durable bookkeeping revoked
-        # the read root. Rebuild through the existing complete catalog/privacy
-        # publication proof before resuming this independently proved input.
-        try:
-            _ = self.publisher.current
-        except QuoteMemError as error:
-            if error.code != "service_unhealthy":
-                raise
-            self.writer.recover_catalog()
-            self.publisher.recover_privacy(self.writer)
+        self.publisher.recover_if_needed()
         run = self.writer.get_row("run", run_id)
         if run is None:
             raise QuoteMemError("binding_mismatch", "Saved Add lost its original Run")
-        raw = self.writer.get_control(f"scope:{run['scope_id']}")
-        registration = None if raw is None else ControlRowV1.model_validate(raw).value
-        if not isinstance(registration, ScopeRegistrationV1) or (
-            registration.scope_kind != "user" or saved.request_payload.profile != self.profile
-            or scope_id("user", registration.raw_external_id) != run["scope_id"]
-        ):
-            raise QuoteMemError("binding_mismatch", "Saved Add lost its external scope binding")
-        request = parse_add_request({
-            "user_id": registration.raw_external_id,
-            **saved.request_payload.model_dump(mode="json", exclude={"profile"}),
-        })
+        request = self._saved_request(run["scope_id"], saved)
         with vector_encodings():
             result = self._add(request, block_admission=False)
         if isinstance(result, AddReceipt) and result.run_id != run_id:
             raise QuoteMemError("binding_mismatch", "Saved Add resumed another original request")
         return result if isinstance(result, AddReceipt) else None
+
+    def _saved_request(self, owner: str, saved: SessionAdmissionRunInputV1) -> AddRequestV1:
+        """A saved Add of the scope ``owner`` as it first arrived.
+
+        Raises:
+            QuoteMemError: ``binding_mismatch`` when it is not proved whose Add it is.
+        """
+        raw = self.writer.get_control(f"scope:{owner}")
+        registration = None if raw is None else ControlRowV1.model_validate(raw).value
+        if not isinstance(registration, ScopeRegistrationV1) or (
+            registration.scope_kind != "user" or saved.request_payload.profile != self.profile
+            or scope_id("user", registration.raw_external_id) != owner
+        ):
+            raise QuoteMemError("binding_mismatch", "Saved Add lost its external scope binding")
+        return received_request(registration.raw_external_id, saved)
+
+    def saved_requests(self) -> list[SavedRequest]:
+        """Every Add that is not finished, as it first arrived, in the order of their reception:
+        the saved, unordered ones, and the ordered ones whose forget work is not done
+        (``store.owed_adds``).
+
+        One that cannot be read is left out: the scheduler that orders it says why.
+        """
+        found = [SavedRequest(owed.reception_sequence, owed.run_id, request, ordered=True)
+                 for owed, request in owed_adds(self.writer)]
+        after: str | None = None
+        while page := self.reader.inputless_adds(after=after):
+            after = str(page[-1]["object_id"])
+            for run in page:
+                try:
+                    if (saved := self._early_input(run["object_id"])) is not None:
+                        found.append(SavedRequest(
+                            saved.reception_sequence or 0, run["object_id"],
+                            self._saved_request(run["scope_id"], saved), ordered=False))
+                except QuoteMemError:
+                    continue
+        return sorted(found, key=lambda each: (each.order, each.run_id))
 
     @contextmanager
     def add_reception(self, request: AddRequestV1) -> Iterator[AddDispatch]:
@@ -1462,13 +1497,7 @@ class AddService:
                     "finalize_pending",
                 }:
                     raise
-                try:
-                    _ = self.publisher.current
-                except QuoteMemError as publication_error:
-                    if publication_error.code != "service_unhealthy":
-                        raise
-                    self.writer.recover_catalog()
-                    self.publisher.recover_privacy(self.writer)
+                self.publisher.recover_if_needed()
                 if error.code == "finalize_pending":
                     self._check_finalize_pending(request)
                     if not block_admission:
@@ -1543,7 +1572,8 @@ class AddService:
                 return self._replay_receipt(request, scope, binding, hit, grant)
             if existing is not None and existing["admission_digest"] != binding.admission_digest:
                 check_add_grant(grant, scope, self.clock(), binding.admission.principal_id)
-                raise QuoteMemError("operation_conflict", "Request family binds another input")
+                existing = self.writer.rebind_unsaved_add(
+                    existing["object_id"], binding.admission_digest, self.clock())
             if existing is not None and (
                 existing["status"] == "failed" and existing["failure_code"] == "policy_reject"
             ):
@@ -1576,7 +1606,7 @@ class AddService:
                                     "Credential-bearing source cannot be accepted")
             self._scope_gate(scope, request.user_id)
             if self.requires_completion:
-                self._check_finalize_pending(request)
+                self._check_finalize_pending(request, saving=True)
             embedding = self.writer.get_control("policy:embedding_space")
             lease = self.writer.get_control("lease:writer")
             if embedding is None or lease is None:
@@ -1640,18 +1670,10 @@ class AddService:
             )
             if not self._scope_registered(scope, request.user_id):
                 # Only a user's first Add registers; the block re-reads the
-                # registration under the mutex and keeps its fail-closed path.
+                # registration under the mutex.
                 with self.writer.mutex:
-                    registration_generation = self.writer.n_reserved_writes
-                    try:
-                        self.writer.register_scope("user", scope.scope_id, request.user_id, now)
-                        self.publisher.publish_scope_registration(
-                            self.writer, scope, request.user_id
-                        )
-                    except BaseException:
-                        if self.writer.n_reserved_writes != registration_generation:
-                            self.publisher.fail_closed()
-                        raise
+                    self.writer.register_scope("user", scope.scope_id, request.user_id, now)
+                    self.publisher.publish_scope_registration(self.writer, scope, request.user_id)
             if existing is None:
                 root = SessionTargetRunRowV1.model_validate(
                     {
@@ -1716,13 +1738,11 @@ class AddService:
                 )
             with self._discard_on_rejection(run_id):
                 with self.writer.mutex:
-                    before_save = self.writer.n_reserved_writes
                     try:
-                        self.writer.receive_add_input(ticket, binding, grant, clock=self.clock)
+                        self.writer.receive_add_input(ticket, binding, grant, clock=self.clock,
+                                                      privacy_data=request.privacy_data)
                     except BaseException:
-                        if reception_ticket is not None and (
-                            self.writer.n_reserved_writes != before_save
-                        ):
+                        if reception_ticket is not None and self._may_be_saved(run_id):
                             self.writer.add_admission.retain(reception_ticket)
                         raise
                 if received is not None:
@@ -1814,6 +1834,7 @@ class AddService:
                             publish=publish,
                             checkpoint=self.checkpoint,
                             completion_required=self.requires_completion,
+                            owed=self.owes_forgets,
                         )
                     except QuoteMemError as error:
                         if error.code == "delivery_busy":

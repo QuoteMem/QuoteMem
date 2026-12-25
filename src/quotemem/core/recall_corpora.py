@@ -1127,6 +1127,21 @@ class MemoryCorpus:
         """The estimated bytes the corpus retains, typicality included."""
 
     @cached_property
+    def told_with(self) -> Mapping[str, tuple[MemorySnapshotV2, ...]]:
+        """Each Evidence id's versions dated by words of their own source text: the readable
+        heads, and the versions a ``revise`` replaced that their history still tells. A head
+        told more later may quote only the later message. Readers apply ``p_ver`` at their pin."""
+        found: dict[str, list[MemorySnapshotV2]] = {}
+        for memory_id in self._readable:
+            document = self._documents[memory_id]
+            for snapshot in (document.snapshot, *(
+                    decoded_snapshot(entry.snapshot_json) for entry in document.row.replaced)):
+                if snapshot.anchored_from.kind == "absolute_source_text":
+                    for evidence_id in {span.evidence_id for span in snapshot.quote_spans}:
+                        found.setdefault(evidence_id, []).append(snapshot)
+        return MappingProxyType({key: tuple(value) for key, value in found.items()})
+
+    @cached_property
     def typicality(self) -> Mapping[str, float]:
         """Each readable head's `centroid_typicality` among the readable heads.
 
@@ -1840,15 +1855,19 @@ def memory_corpus(root: RecallSnapshot, scope_id: str) -> MemoryCorpus:
     return built_corpus("memory", root, scope_id, MemoryCorpus.build)
 
 
-def drop_built_corpora(scope_id: str | None = None) -> None:
+def drop_built_corpora(
+    scope_id: str | None = None, *, published: RecallSnapshot | None = None,
+) -> None:
     """Drop the kept oversized corpora of one scope, or of every scope when None.
 
     A build of that scope in flight keeps nothing it returns. The scope's kept Evidence
     parts go too: each holds its row's text and embedding, and privacy erase leaves none of
-    them behind privacy quiescence.
+    them behind privacy quiescence. Only the parts whose very row the ``published`` root still
+    holds stay: they keep nothing the root does not.
 
     Args:
         scope_id (str | None): The scope whose corpora privacy quiescence drops.
+        published: The root published for the scope now; None when no root holds its rows.
     """
     with _oversized_lock:
         _oversized_drops[scope_id] = _oversized_drops.get(scope_id, 0) + 1
@@ -1860,7 +1879,8 @@ def drop_built_corpora(scope_id: str | None = None) -> None:
     if scope_id is None:
         _evidence_parts.clear()
     else:
-        _evidence_parts.discard(lambda row: row.scope_id == scope_id)
+        _evidence_parts.discard(lambda row: row.scope_id == scope_id and (
+            published is None or published.get_source(row.object_id) is not row))
 
 
 def _unchecked() -> None:
@@ -2027,18 +2047,19 @@ class SnapshotRecallCache:
         with self._condition:
             return self._readings.setdefault(scope_id, {})
 
-    def drop(self, scope_id: str) -> None:
+    def drop(self, scope_id: str, *, published: RecallSnapshot | None = None) -> None:
         """Drop every corpus of one scope, and keep none a build in flight returns.
 
         Args:
             scope_id (str): The scope whose corpora privacy quiescence drops.
+            published: As for `drop_built_corpora`.
         """
         with self._condition:
             self._scope_generations[scope_id] = self._scope_generations.get(scope_id, 0) + 1
             for key in [key for key in self._entries if key[1] == scope_id]:
                 self._weight -= self._entries.pop(key).weight
             self._readings.pop(scope_id, None)
-        drop_built_corpora(scope_id)
+        drop_built_corpora(scope_id, published=published)
 
     def clear(self) -> None:
         """Drop every corpus, and keep none a build in flight returns."""

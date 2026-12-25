@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left
+from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Final, Literal
 
 from quotemem.core.entities import USER
 from quotemem.core.forget_left import (
+    _MODIFIERS,  # pyright: ignore[reportPrivateUsage]
     ask_clause,
     currency_anchors,
     date_or_amount,
@@ -36,7 +39,7 @@ from quotemem.core.forget_reword import (
     listed_values,
 )
 from quotemem.core.privacy import support_words
-from quotemem.core.recall_agent import ASKING, content_terms, request_sentences
+from quotemem.core.recall_agent import ASKING, GENERIC, content_terms, request_sentences
 from quotemem.core.session_rollup import restates_forgotten, rollup_entries
 from quotemem.core.statement import token_contained, token_seq, token_spans
 
@@ -47,6 +50,14 @@ INCOMPLETE: Final = "incomplete"
 BUNDLED: Final = "bundled"
 EVIDENCE: Final = "evidence"
 REVISION: Final = "revision"
+MEMORY_HEAD: Final = "memory_head"
+_GAP: Final = "\x00"
+"""Stands where words are withheld."""
+_STORED: Final = frozenset({EVIDENCE, REVISION, MEMORY_HEAD})
+_MAX_RUNS: Final = 32
+
+type PartAt = tuple[int, str, int]
+"""Where a part begins in a message's text (its character offset), its id and its byte there."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,6 +69,59 @@ class Finding:
     kind: str
     count: int = 1
     part_id: str | None = None
+    spans: tuple[tuple[int, int], ...] = ()
+    """The bytes of the message that show it. Empty: somewhere in it."""
+
+
+def parts_between(text: str, parts: Sequence[PartAt], start: int,
+                  end: int) -> tuple[PartAt, ...]:
+    """The parts that the characters ``start`` to ``end`` of a message stand in, for a text of
+    those characters alone."""
+    found: list[PartAt] = []
+    for index, (at, ref, byte) in enumerate(parts):
+        stop = parts[index + 1][0] if index + 1 < len(parts) else len(text)
+        low = max(at, start)
+        if low < min(stop, end):
+            found.append((low - start, ref, byte + len(text[at:low].encode())))
+    return tuple(found)
+
+
+def bytes_between(text: str, parts: Sequence[PartAt], start: int,
+                  end: int) -> Iterator[tuple[str, int, int]]:
+    """Each part that the characters ``start`` to ``end`` of a message stand in, with their
+    bytes in it."""
+    cut = text[start:end]
+    inside = parts_between(text, parts, start, end)
+    for index, (at, ref, byte) in enumerate(inside):
+        stop = inside[index + 1][0] if index + 1 < len(inside) else len(cut)
+        yield ref, byte, byte + len(cut[at:stop].encode())
+
+
+def showing(text: str, reads: Callable[[str], bool]) -> list[tuple[int, int]]:
+    """Every shortest run of ``text``, by its characters, that ``reads`` accepts. Empty when
+    they are not all that it accepts."""
+    tokens = token_spans(text, original=True)
+    known: list[tuple[int, int]] = []
+
+    def shows(start: int, end: int) -> bool:
+        """Whether the characters ``start`` to ``end`` are accepted without the known runs."""
+        seen, at = "", start
+        for low, high in sorted(known):
+            if at < high and low < end:
+                seen, at = f"{seen}{text[at:max(at, low)]}{_GAP}", high
+        return reads(seen + text[at:end])
+
+    while tokens and shows(0, len(text)):
+        last = bisect_left(range(len(tokens)), True, key=lambda at: shows(0, tokens[at][2]))
+        if last == len(tokens) or len(known) == _MAX_RUNS:
+            return []
+        first = last - bisect_left(range(last), True, key=lambda back, last=last: (
+            shows(tokens[last - back][1], tokens[last][2])))
+        # Part of a longer code ("609142" of "609142-7") is no run of its own.
+        if not shows(tokens[max(first - 1, 0)][1], tokens[min(last + 1, len(tokens) - 1)][2]):
+            return []
+        known.append((tokens[first][1], tokens[last][2]))
+    return known
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,6 +135,22 @@ class Reading:
     relation: str | None = field(default=None, repr=False)
     byte_start: int | None = None
     time: str | None = field(default=None, repr=False)
+    parts: tuple[PartAt, ...] = ()
+    """Where the text stands in the parts of its message, when it is one."""
+
+    def finds(self, words: Collection[str], part_id: str | None = None) -> list[Finding]:
+        """That this text shows one of ``words``, with the bytes of each where the text is a
+        message's."""
+        parts = self.parts or (
+            () if self.byte_start is None else ((0, self.row_ref, self.byte_start),))
+        places: dict[str, set[tuple[int, int]]] = {}
+        for start, end in showing(self.text, lambda text: any(
+                _shows(word, text) for word in words)) if parts else ():
+            for ref, low, high in bytes_between(self.text, parts, start, end):
+                places.setdefault(ref, set()).add((low, high))
+        return [Finding(self.surface, ref, "readable", part_id=part_id, spans=tuple(sorted(spans)))
+                for ref, spans in places.items()] or [
+                    Finding(self.surface, self.row_ref, "readable", part_id=part_id)]
 
     def supports(self, part: Part) -> bool:
         """Require the original occurrence, not an equal word elsewhere in a message."""
@@ -111,11 +191,27 @@ def _shows(value: str, text: str) -> bool:
         return True
     if (any(c.isdigit() for c in value) and date_or_amount(value)
             and any(currency_anchors(value))):
-        return any(value_shown(value, piece) for piece in text.split("\x00"))
+        return any(value_shown(value, piece) for piece in text.split(_GAP))
     if is_code(value):
         return bool(code_forms(value, text))
     # A withheld gap is never a join, even for tokenized matching.
-    return any(token_contained(value, piece) for piece in text.split("\x00"))
+    return any(token_contained(value, piece) for piece in text.split(_GAP))
+
+
+type _Shown = tuple[Reading, str | None, Collection[str]]
+"""A reading, the part it shows, and the words that show it."""
+
+
+def _found(readings: Iterable[Reading], shown: Sequence[_Shown]) -> Iterator[Finding]:
+    """The findings of what some of ``readings`` have ``shown``. What a label or a search shows
+    of a row, or of the words a memory quotes, is found where that text itself is read."""
+    heads = {read.row_ref for read in readings if read.surface == MEMORY_HEAD}
+    stored = {(at, part_id) for read, part_id, _ in shown if read.surface in _STORED
+              for at in (read.row_ref, read.surface)}
+    for read, part_id, words in shown:
+        if read.surface in _STORED or not ((read.row_ref, part_id) in stored or (
+                read.row_ref in heads and (EVIDENCE, part_id) in stored)):
+            yield from read.finds(words, part_id)
 
 
 def stored_status(state: str | None, recheck: bool | None) -> Status:
@@ -158,16 +254,18 @@ def _unmatched_value(value: str, row: Parts, read: Reading, kept: frozenset[str]
 
 
 def _hit(target: Target, selected: tuple[tuple[Parts, Part], ...],
-         read: Reading, kept: frozenset[str]) -> str | None:
-    """Return the selected part witnessed here. An unknown bearer is not an exemption."""
+         read: Reading, kept: frozenset[str]) -> tuple[str, tuple[str, ...]] | None:
+    """Return the selected part witnessed here, with the words that show it. An unknown bearer
+    is not an exemption."""
     if read.bearer is not None and read.bearer != target.bearer:
         return None
     for row, part in selected:
+        words = (part.value, part.quoted_value)
         if target.whole and (read.surface == "memory_head" and read.row_ref == row.memory_id
                              or read.surface == REVISION and read.row_ref == row.revision_id
                              or read.supports(part) and part.kind == WHOLE
                              or _shows(row.statement, read.text)):
-            return part.id
+            return part.id, (row.statement, part.quoted)
         if _different_fact(row, read):
             continue
         if part.kind in (WHOLE, BEARER):
@@ -176,7 +274,7 @@ def _hit(target: Target, selected: tuple[tuple[Parts, Part], ...],
             if _visible(part, read.text) and (read.supports(part) or (
                     read.bearer == row.bearer and not any(
                         other.kind not in (BEARER, RELATION) for other in row.parts))):
-                return part.id
+                return part.id, words
             continue
         if not _visible(part, read.text):
             continue
@@ -187,7 +285,7 @@ def _hit(target: Target, selected: tuple[tuple[Parts, Part], ...],
                 or relation is not None and _visible(relation, read.text)
                 or any(is_code(value) and value in (part.value, part.quoted_value)
                        for value in target.values)):
-            return part.id
+            return part.id, words
     # Explicit requests survive a missed nomination. A grounded part above
     # also carries its relation, so do not discard that qualification here.
     for value in target.values:
@@ -196,7 +294,7 @@ def _hit(target: Target, selected: tuple[tuple[Parts, Part], ...],
             for row, part in selected:
                 if not _different_fact(row, read) and (
                         target.whole or _unmatched_value(value, row, read, kept)):
-                    return part.id
+                    return part.id, (value,)
     return None
 
 
@@ -212,18 +310,6 @@ def rollup_repeat(statement: str, rollup: str, source: str, citation: str) -> bo
         return False
     terms = support_words(statement)
     return bool(terms and support_words(text) == terms == support_words(source))
-
-
-def field_correction(request: str, statement: str) -> bool:
-    """Two simple values of the one requested field carry no second assertion."""
-    contrast = contrast_tail(statement)
-    if not contrast:
-        return False
-    current, prior = contrast
-    field, sep, value = current.removeprefix("The user's ").partition(" is ")
-    return bool(sep and statement.startswith("The user's ")
-                and token_seq(request) == token_seq("my " + field)
-                and len(token_seq(value)) == len(token_seq(prior)) == 1)
 
 
 def _request_ref(request: str, value: str) -> str | None:
@@ -334,8 +420,10 @@ class Requested:
     def _overlap(self, read: Reading, piece: str, selected: str | None) -> str | None:
         """Read from the surviving slot back into the request, even without a list.
 
-        A common word alone proves nothing. Require the same personal field in
-        the request and in this continuous piece, then compare its contents.
+        The request names a value of its field when it says every word of it, but for one like
+        "now", or lists a value that this one says every word of. A word they share proves
+        nothing: "my sister is a nurse in Leeds" does not name the value of "My sister is moving
+        to Leeds." What a value replaced is no part of it.
         """
         label, sep, detail = piece.casefold().partition(" is ")
         if not sep:
@@ -356,7 +444,11 @@ class Requested:
         field_terms = content_terms(label)
         if not field_terms:
             return None
-        shared = content_terms(detail) & (content_terms(self.positive) - field_terms)
+        current, _ = contrast_tail(detail) or (detail, "")
+        value = content_terms(current) - field_terms - GENERIC - _MODIFIERS
+        shared = value if value <= content_terms(self.positive) else frozenset[str]().union(*(
+            terms for terms in map(content_terms, self.listing.values) if terms <= value
+        ) if self.listing and self.listing.label == label else ())
         if shared and selected and self._identifies_subject(piece, label, selected):
             return None
         return next((word for word in sorted(shared) if _shows(word, detail)), None)
@@ -365,23 +457,22 @@ class Requested:
         self, readings: tuple[Reading, ...], *, selected: str | None = None,
     ) -> list[Finding]:
         """A single named value on its own field suffices even if no vote picked it."""
-        found: list[Finding] = []
+        shown: list[_Shown] = []
         checks = [(value, ValueList(self.listing.label, frozenset((value,))))
                   for value in sorted(self.listing.values)] if self.listing else []
         for read in readings:
             if read.bearer not in (None, USER):
                 continue
-            for piece in read.text.split("\x00"):
+            for piece in read.text.split(_GAP):
                 if not piece:
                     continue
                 values = [value for value, check in checks
                           if _shows(value, piece) and check.visible(piece, self.fields)]
                 if not values and (shared := self._overlap(read, piece, selected)):
                     values.append(shared)
-                for value in values:
-                    ref = _request_ref(self.sentence, value)
-                    found.append(Finding(read.surface, read.row_ref, "readable", part_id=ref))
-        return found
+                shown.extend((read, _request_ref(self.sentence, value), (value,))
+                             for value in values)
+        return list(_found(readings, shown))
 
 
 def judge_outcome(wish: Wish, rows: tuple[Parts, ...], observed: Observed, *,
@@ -433,10 +524,9 @@ def judge_outcome(wish: Wish, rows: tuple[Parts, ...], observed: Observed, *,
             selected = ((row, detail),)
             target = replace(target, whole=False, part_ids=(detail.id,))
             keep.extend(p.id for p in row.parts if p != detail and p.kind != BEARER)
-        for read in observed.readings:
-            key = _hit(target, selected, read, kept)
-            if key is not None:
-                found.append(Finding(read.surface, read.row_ref, "readable", part_id=key or None))
+        found.extend(_found(observed.readings, [
+            (read, hit[0] or None, hit[1]) for read in observed.readings
+            if (hit := _hit(target, selected, read, kept)) is not None]))
     if keep:
         heads: dict[str, Reading] = {}
         sources: dict[str, list[Reading]] = {}
@@ -480,11 +570,3 @@ def _decision(found: list[Finding], announced: frozenset[str]) -> Outcome:
 
 
 type ChatStatus = Literal["forgotten", "nothing_matched", "pending", "incomplete", "which_one"]
-
-
-def with_losses(prior: ChatStatus, losses: tuple[str, ...]) -> ChatStatus:
-    """Project a stored result after a later sweep has reported additional losses."""
-    if not losses:
-        return prior
-    decision = _decision([Finding("memory_head", key, BUNDLED) for key in losses], frozenset())
-    return decision.status if decision.status == INCOMPLETE else prior

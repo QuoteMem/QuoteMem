@@ -15,7 +15,7 @@
   var QM = window.QM;
   var ORIGIN = window.location.origin;
   var bus = {};
-  QM.state = { user: null, section: "universe", memoryCache: {} };
+  QM.state = { user: null, section: "universe", memoryCache: {}, memoryGen: 0 };
   QM.on = function (name, fn) { (bus[name] = bus[name] || []).push(fn); };
   QM.emit = function (name, detail) { (bus[name] || []).forEach(function (fn) { fn(detail); }); };
 
@@ -59,12 +59,12 @@
     if (data.type === "assist-shape") { document.body.classList.toggle("is-float", data.floating === true); return; }
     if (data.type === "assist-close") { if (QM.assist) { QM.assist.close(); } return; }
     if (data.type === "assist-context") {
-      if (text(data.user, 128) === QM.state.user) { QM.assistSelect(selectionOf(data)); }
+      if (data.user === QM.state.user) { QM.assistSelect(selectionOf(data)); }
       return;
     }
     if (data.type !== "assist-open") { return; }
     setLang(data.lang);
-    var user = text(data.user, 128);
+    var user = typeof data.user === "string" ? data.user : null; // whole: a part of it names somebody else
     if (user && user !== QM.state.user) {
       QM.state.user = user;
       QM.emit("user", user);
@@ -77,9 +77,9 @@
 
   document.addEventListener("DOMContentLoaded", function () {
     var saved = null;
-    try { saved = window.localStorage.getItem("quotemem.console.lang"); } catch (e) { saved = null; }
+    try { saved = QMPrefs.getItem("quotemem.console.lang"); } catch (e) { saved = null; }
     try {
-      var theme = window.localStorage.getItem("quotemem.console.theme");
+      var theme = QMPrefs.getItem("quotemem.console.theme");
       if (theme === "light" || theme === "dark") { document.documentElement.setAttribute("data-theme", theme); }
     } catch (e) { /* follow the system theme */ }
     QM.i18n.init(saved);

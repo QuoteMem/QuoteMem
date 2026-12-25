@@ -30,16 +30,20 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { autostartState, keptFolders, setAutostart, transientPath, uninstallDesktop, uninstallTarget } from './desktop.mjs';
+import { nodePath } from '../codex/install.mjs';
 import { desktopEntry, detectApps, install } from './install.mjs';
+import { downloadWait, modelDownload } from './local-model.mjs';
 import { appWindowCommand, canShowWindow, cmdOpen, cmdStart, launchDetached, openerCommand } from './open.mjs';
 import {
-  CHAT_REASONING, DASHSCOPE_URL, DEFAULT_REVIEW, MANAGED, MODEL_STUDIO_CONSOLE, PRESETS, REVIEWS,
-  fitsStore, useLocal, checkFailure, lastReport, presetOf, reviewOf, serialize, validUrl, writeServiceEnv,
+  CHAT_REASONING, DASHSCOPE_URL, DEFAULT_REVIEW, MODEL_STUDIO_CONSOLE, PRESETS, REVIEWS,
+  addressOf, dropModels, fitsStore, keptLines, losesBudget, needsKey, nonKeys, useLocal, checkFailure, lastReport, presetOf, reviewOf, sameHost,
+  savedKey, serialize, serviceSays, storeReview, validUrl, writeServiceEnv,
 } from './service.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const core = (name) => import(pathToFileURL(path.join(here, '..', 'core', name)).href);
 const auto = await core('autostart.mjs');
+const { resolveSettings } = await core('config.mjs');
 const { powershellEnv, powershellPath } = await core('proc.mjs');
 
 const ASSETS = path.join(here, 'setup-ui');
@@ -50,10 +54,12 @@ const STATIC = {
 };
 /** The page stops after this long without a request, counted from the last answer. */
 export const IDLE_MS = 15 * 60_000;
-/** How long a key check may take (the first one starts the bundled Python). */
+/**
+ * How long a key check may take (the first one starts the bundled Python). While it downloads the
+ * local model this counts anew, and a start with a local model has as long to load it.
+ */
 export const CHECK_MS = 180_000;
-// The first check or start may download both Qwen and the server.
-const LOCAL_WAIT_MS = 30 * 60_000;
+const LOOK_MS = 1000;
 /** How long a check that was told to end, or whose output stays open, is waited for. */
 const END_WAIT_MS = 2000;
 const SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP'];
@@ -65,7 +71,6 @@ const HEADER = 'x-quotemem-setup';
 const WRITABLE = new Set(['workbuddy', 'claude-desktop', 'cursor']);
 const REASONING = { high: CHAT_REASONING.high, off: CHAT_REASONING.off, default: CHAT_REASONING.none };
 const STRUCTURED = new Set(['json_schema', 'json_object']);
-const KEYS = new Set(['QUOTEMEM_CHAT_API_KEY', 'QUOTEMEM_EMBED_API_KEY']);
 
 export const SETUP_UI_USAGE = `usage: quotemem setup --ui [--no-open]
 
@@ -85,27 +90,9 @@ terminal, it exits 4 at once and prints no link.
 
 const printable = (value) => /^[\x20-\x7e]+$/.test(value) && value.trim() === value;
 const text = (value) => (typeof value === 'string' ? value.trim() : '');
-const sameHost = (a, b) => {
-  try {
-    return new URL(a).host === new URL(b).host;
-  } catch {
-    return false;
-  }
-};
-const embedUrlOf = (values) => values.QUOTEMEM_EMBED_BASE_URL ?? values.QUOTEMEM_CHAT_BASE_URL;
-const nonKeys = (values) => Object.fromEntries(MANAGED.filter((name) => !KEYS.has(name) && values[name]).map((name) => [name, values[name]]));
 
-/** The saved key of `name` when the saved settings send it to the same URL as `values`. */
-function savedKey(previous, values, name) {
-  const url = name === 'QUOTEMEM_CHAT_API_KEY' ? (v) => v.QUOTEMEM_CHAT_BASE_URL : embedUrlOf;
-  return previous[name] && url(previous) === url(values) ? previous[name] : '';
-}
-
-/** Whether the service's memory store exists (its review is then fixed). */
-function storeExists(env, previous, paths) {
-  const dataDir = auto.dataDirOf(auto.serviceEnvironment(env, previous), paths.dir);
-  return fs.existsSync(path.join(dataDir, 'workspace'));
-}
+/** The data folder of the service that the saved settings start. */
+const storeDir = (env, previous, paths) => auto.dataDirOf(auto.serviceEnvironment(env, previous), paths.dir);
 
 /**
  * The service.env values a page form gives, over the saved ones: {values}
@@ -114,7 +101,7 @@ function storeExists(env, previous, paths) {
  * @param {object} form - {preset, key, chatUrl, chatModel, structured,
  *   reasoning, embedUrl, embedModel, chatKey, embedKey, review}.
  */
-export function formValues(form, previous, { storeReview = null } = {}) {
+export function formValues(form, previous, { fixedReview = null } = {}) {
   const problems = [];
   const bad = (field, code) => problems.push({ field, code });
   const preset = text(form?.preset);
@@ -122,7 +109,7 @@ export function formValues(form, previous, { storeReview = null } = {}) {
   let values;
   if (PRESETS[preset]) {
     values = { ...PRESETS[preset].values };
-    const key = text(form.key) || savedKey(previous, values, 'QUOTEMEM_CHAT_API_KEY');
+    const key = text(form.key) || savedKey(previous, values, 'CHAT');
     if (!key) bad('key', 'missing');
     else if (!printable(key) || /\s/.test(key)) bad('key', 'invalid');
     values.QUOTEMEM_CHAT_API_KEY = key;
@@ -158,13 +145,14 @@ export function formValues(form, previous, { storeReview = null } = {}) {
     if (previous.QUOTEMEM_CHAT_MODEL_PATTERN && previous.QUOTEMEM_CHAT_MODEL === values.QUOTEMEM_CHAT_MODEL && previous.QUOTEMEM_CHAT_BASE_URL === values.QUOTEMEM_CHAT_BASE_URL) {
       values.QUOTEMEM_CHAT_MODEL_PATTERN = previous.QUOTEMEM_CHAT_MODEL_PATTERN;
     }
-    const chatKey = text(form.chatKey) || savedKey(previous, values, 'QUOTEMEM_CHAT_API_KEY');
-    const ownEmbedKey = text(form.embedKey) || savedKey(previous, values, 'QUOTEMEM_EMBED_API_KEY');
+    const chatKey = text(form.chatKey) || savedKey(previous, values, 'CHAT');
+    const ownEmbedKey = text(form.embedKey) || savedKey(previous, values, 'EMBED');
     // The chat key serves both on one host: what is wrong with it is said once, at the chat key.
-    const shared = !ownEmbedKey && (!text(form.embedUrl) || sameHost(embedUrlOf(values), values.QUOTEMEM_CHAT_BASE_URL));
+    const shared = !ownEmbedKey && (!text(form.embedUrl) || sameHost(addressOf(values, 'EMBED'), values.QUOTEMEM_CHAT_BASE_URL));
     const embedKey = shared ? chatKey : ownEmbedKey;
     for (const [field, key, variable] of [['chatKey', chatKey, 'QUOTEMEM_CHAT_API_KEY'], ['embedKey', embedKey, 'QUOTEMEM_EMBED_API_KEY']]) {
       if (local && field === 'embedKey') continue;
+      if (!key && !needsKey(field === 'embedKey' ? addressOf(values, 'EMBED') : values.QUOTEMEM_CHAT_BASE_URL)) continue;
       const wrong = !key ? 'missing' : !printable(key) || /\s/.test(key) ? 'invalid' : null;
       if (wrong && field === 'embedKey' && shared) continue;
       if (wrong) bad(field, wrong);
@@ -175,20 +163,20 @@ export function formValues(form, previous, { storeReview = null } = {}) {
     return { problems };
   }
   if (local) useLocal(values);
-  const review = text(form.review).toLowerCase() || reviewOf(previous).value || DEFAULT_REVIEW;
+  const review = text(form.review).toLowerCase() || fixedReview || reviewOf(previous) || DEFAULT_REVIEW;
   if (!Object.hasOwn(REVIEWS, review)) bad('review', 'invalid');
-  else if (storeReview && review !== storeReview) bad('review', 'fixed');
+  else if (fixedReview && review !== fixedReview) bad('review', 'fixed');
   else values.QUOTEMEM_REVIEW = review;
   return problems.length > 0 ? { problems } : { values };
 }
 
 /** What the page shows when it opens: the saved settings without keys, apps, autostart. */
-export function pageState(env, { release, node = process.execPath, autostart = {} } = {}) {
+export function pageState(env, { release, node = nodePath(), autostart = {} } = {}) {
   const paths = auto.servicePaths(env);
   const previous = auto.readServiceEnv(env) ?? {};
   const saved = nonKeys(previous);
   const savedPreset = Object.keys(saved).length === 0 ? null : presetOf(saved) ?? 'custom';
-  const store = storeExists(env, previous, paths);
+  const fixedReview = storeReview(storeDir(env, previous, paths));
   const apps = detectApps({ node }).apps.map((app) => ({
     tool: app.tool, name: app.name, file: app.file, dir: app.dir, action: WRITABLE.has(app.tool) ? app.action : 'snippet',
     connected: app.connected, replaces: app.replaces, problem: app.problem, problemCode: app.code ?? null, rule: app.rule ?? null,
@@ -203,7 +191,7 @@ export function pageState(env, { release, node = process.execPath, autostart = {
       snippet: JSON.stringify({ mcpServers: { quotemem: desktopEntry(node, { type: true }) } }, null, 2),
     });
   }
-  const reasoning = Object.entries(REASONING).find(([, value]) => value === (previous.QUOTEMEM_CHAT_REASONING || CHAT_REASONING.none))?.[0] ?? 'default';
+  const reasoning = Object.entries(REASONING).find(([, value]) => value === (saved.QUOTEMEM_CHAT_REASONING || CHAT_REASONING.none))?.[0] ?? 'default';
   return {
     version: release,
     platform: process.platform,
@@ -211,17 +199,17 @@ export function pageState(env, { release, node = process.execPath, autostart = {
     configured: auto.serviceConfigured(previous),
     saved: {
       preset: savedPreset,
-      local: previous.QUOTEMEM_EMBED_PROVIDER === 'local',
-      review: reviewOf(previous).value ?? DEFAULT_REVIEW,
-      reviewFixed: store,
+      local: saved.QUOTEMEM_EMBED_PROVIDER === 'local',
+      review: fixedReview ?? reviewOf(previous) ?? DEFAULT_REVIEW,
+      reviewFixed: fixedReview !== null,
       hasKey: Boolean(previous.QUOTEMEM_CHAT_API_KEY),
       hasEmbedKey: Boolean(previous.QUOTEMEM_EMBED_API_KEY),
       chatUrl: previous.QUOTEMEM_CHAT_BASE_URL ?? '',
       chatModel: previous.QUOTEMEM_CHAT_MODEL ?? '',
-      structured: previous.QUOTEMEM_CHAT_STRUCTURED_OUTPUT ?? 'json_schema',
+      structured: saved.QUOTEMEM_CHAT_STRUCTURED_OUTPUT ?? 'json_schema',
       reasoning,
       embedUrl: previous.QUOTEMEM_EMBED_BASE_URL ?? '',
-      embedModel: previous.QUOTEMEM_EMBED_MODEL ?? '',
+      embedModel: saved.QUOTEMEM_EMBED_PROVIDER === 'local' ? '' : previous.QUOTEMEM_EMBED_MODEL ?? '',
     },
     presets: Object.fromEntries(Object.entries(PRESETS).map(([name, preset]) => [name, {
       chatModel: preset.values.QUOTEMEM_CHAT_MODEL, embedModel: preset.values.QUOTEMEM_EMBED_MODEL, reasoning: preset.values.QUOTEMEM_CHAT_REASONING,
@@ -260,10 +248,10 @@ function uninstallState(env, node, { launcher, platform } = {}) {
  * (settings refused), unavailable (a model not reached or not downloaded),
  * runtime (nothing to run the check with), other.
  */
-export function checkOutcome(report, code, preset) {
+export function checkOutcome(report, code, preset, said = '') {
   if (code === 0) return { ok: true };
   const model = report?.role === 'embedding' ? 'embedding' : report?.role === 'chat' ? 'chat' : null;
-  const detail = checkFailure(report, code, preset).join(' ');
+  const detail = checkFailure(report, code, preset, said).join(' ');
   const plain = (value) => (typeof value === 'string' && /^[A-Za-z0-9_.-]{1,64}$/.test(value) ? value : null);
   const http = /^http_([0-9]{3})$/.exec(plain(report?.code) ?? '')?.[1];
   const providerCode = plain(report?.provider_code);
@@ -331,18 +319,18 @@ function endCheck(child, from) {
 
 /**
  * Run `quotemem check` with `values` (not saved) through what runs the
- * service; the keys are only in the check's environment. It answers by
- * `timeoutMs` at the latest, and at once when `signal` aborts; then the
- * check ends, with every process it started (uvx leaves the work to a
- * Python of its own, which would keep the output open).
+ * service; the keys are only in the check's environment, and with the settings
+ * locked they count before a choice made on the memory console. It answers
+ * `timeoutMs` after the start, or after the last news of a download, at the
+ * latest, and at once when `signal` aborts; then the check ends, with every
+ * process it started (uvx leaves the work to a Python of its own, which would
+ * keep the output open).
  */
 export function runCheck(values, {
-  env = process.env, release, timeoutMs = values.QUOTEMEM_EMBED_PROVIDER === 'local' ? LOCAL_WAIT_MS : CHECK_MS,
-  launcherOptions = {}, launcher: given, signal,
+  env = process.env, release, timeoutMs = CHECK_MS, launcherOptions = {}, launcher: given, signal,
 } = {}) {
   const previous = auto.readServiceEnv(env) ?? {};
-  const kept = Object.fromEntries(Object.entries(previous).filter(([name]) => !MANAGED.includes(name)));
-  const runEnv = auto.serviceEnvironment(env, { ...kept, ...values });
+  const runEnv = { ...auto.serviceEnvironment(env, { ...keptLines(previous, values), ...values }), QUOTEMEM_LOCK_SETTINGS: 'on' };
   delete runEnv.QUOTEMEM_FLUSHER_SETTINGS;
   const launcher = given ?? auto.serviceLauncher(runEnv, { release, ...launcherOptions });
   const preset = presetOf(nonKeys(values));
@@ -372,13 +360,13 @@ export function runCheck(values, {
     const answer = (result) => {
       if (answered) return;
       answered = true;
-      clearTimeout(timer);
+      clearInterval(timer);
       signal?.removeEventListener('abort', stop);
       for (const name of SIGNALS) process.removeListener(name, interrupted);
       for (const stream of ['stdout', 'stderr']) child[stream].destroy();
       resolve(result);
     };
-    const outcome = (exit) => checkOutcome(lastReport(read.stdout) ?? lastReport(read.stderr), exit, preset);
+    const outcome = (exit) => checkOutcome(lastReport(read.stdout) ?? lastReport(read.stderr), exit, preset, read.stderr);
     function stop() {
       if (answered) return;
       answer({ ...outcome(1), what: 'timeout' });
@@ -389,7 +377,8 @@ export function runCheck(values, {
       stop();
       process.kill(process.pid, name);
     }
-    timer = setTimeout(stop, timeoutMs);
+    const wait = downloadWait(runEnv, timeoutMs);
+    timer = setInterval(() => { if (wait.over()) stop(); }, Math.min(LOOK_MS, timeoutMs));
     if (posix) for (const name of SIGNALS) process.once(name, interrupted);
     signal?.addEventListener('abort', stop, { once: true });
     if (signal?.aborted) stop();
@@ -409,18 +398,21 @@ function collector() {
 
 /**
  * Save the page's form: service.env, the apps, the start at sign-in, then
- * start (or restart, when the settings changed) the memory service.
+ * start the memory service. One that runs is started again when the settings
+ * changed or it uses models chosen on the memory console: setup is the later
+ * word, so that choice is dropped (`drop`).
  * @param {{form: object, apps?: object, autostart?: boolean}} body - apps:
  *   {tool: {on: boolean, rule?: boolean}} for the detected apps.
  */
-export async function saveSetup(body, { env = process.env, release, node = process.execPath, autostart = {}, start = cmdStart } = {}) {
+export async function saveSetup(body, { env = process.env, release, node = nodePath(), autostart = {}, start = cmdStart, drop = dropModels } = {}) {
   if (transientPath(node, { env })) return { ok: false, transient: true };
   const paths = auto.servicePaths(env);
   const previous = auto.readServiceEnv(env) ?? {};
-  const store = storeExists(env, previous, paths);
-  const result = formValues(body?.form ?? {}, previous, { storeReview: store ? reviewOf(previous).value : null });
+  const dataDir = storeDir(env, previous, paths);
+  const store = fs.existsSync(path.join(dataDir, 'workspace'));
+  const result = formValues(body?.form ?? {}, previous, { fixedReview: storeReview(dataDir) });
   if (result.problems) return { ok: false, problems: result.problems };
-  if (!fitsStore(auto.dataDirOf(auto.serviceEnvironment(env, previous), paths.dir), result.values, previous)) {
+  if (!fitsStore(dataDir, result.values, previous)) {
     return { ok: false, problems: [{ field: 'preset', code: 'localBinding' }] };
   }
   const before = (() => {
@@ -451,11 +443,13 @@ export async function saveSetup(body, { env = process.env, release, node = proce
     if (state.error || body.autostart !== state.current || (!body.autostart && state.on)) autostartResult = setAutostart(body.autostart, { env, ...autostart });
   }
 
-  // A running service keeps the settings it started with: restart it.
-  if (changed && auto.serviceState(env).running) await auto.stopService(env);
+  const { running } = auto.serviceState(env);
+  const again = running && (changed || await choseModels(env));
+  if (again) await auto.stopService(env);
+  const dropped = store && (again || !running) ? await drop(env, { release }) : { stay: false, budget: false };
   const out = collector();
   const err = collector();
-  const waitMs = result.values.QUOTEMEM_EMBED_PROVIDER === 'local' ? LOCAL_WAIT_MS : undefined;
+  const waitMs = result.values.QUOTEMEM_EMBED_PROVIDER === 'local' ? CHECK_MS : undefined;
   let reason = null; // why it did not start: a code the page has words for, and its facts
   const code = await start(env, { release, out, err, waitMs, report: (given) => { reason = given; } });
   return {
@@ -464,7 +458,16 @@ export async function saveSetup(body, { env = process.env, release, node = proce
     apps,
     autostart: autostartResult,
     service: { code, reason, message: (code === 0 ? out.text() : err.text()) || out.text() },
+    modelsStay: dropped.stay,
+    budgetGone: dropped.budget || losesBudget(previous, result.values),
   };
+}
+
+/** Whether the running service uses models chosen on the memory console, or does not say. */
+async function choseModels(env) {
+  const { status } = await serviceSays(resolveSettings({}, env), env);
+  const models = status?.settings?.items?.find((item) => item.name === 'models');
+  return !models || models.source === 'chosen';
 }
 
 /** Constant-time comparison of the page's code. */
@@ -490,7 +493,7 @@ const SECURITY_HEADERS = {
  *   (on Windows: started Uninstall QuoteMem.exe).
  */
 export async function startSetupServer({
-  env = process.env, release, node = process.execPath, idleMs = IDLE_MS, port: wantedPort = 0, autostart = {},
+  env = process.env, release, node = nodePath(), idleMs = IDLE_MS, port: wantedPort = 0, autostart = {},
   open = cmdOpen, start = cmdStart, check = runCheck, uninstall = uninstallDesktop, launch = launchDetached,
 } = {}) {
   const code = crypto.randomBytes(32).toString('hex');
@@ -549,18 +552,18 @@ export async function startSetupServer({
   server.on('request', async (req, res) => {
     const origin = `http://127.0.0.1:${port}`;
     if (req.headers.host !== `127.0.0.1:${port}`) return send(res, 421, { error: 'host' });
-    const url = new URL(req.url, origin);
-    if (req.method === 'GET' && Object.hasOwn(STATIC, url.pathname)) {
-      const [file, type] = STATIC[url.pathname];
+    const [pathname] = req.url.split('?', 1); // compared as sent: any other target is not found
+    if (req.method === 'GET' && Object.hasOwn(STATIC, pathname)) {
+      const [file, type] = STATIC[pathname];
       try {
         return send(res, 200, fs.readFileSync(path.join(ASSETS, file)), type);
       } catch {
         return send(res, 500, { error: 'asset' });
       }
     }
-    if (!url.pathname.startsWith('/api/')) return send(res, 404, { error: 'not found' });
+    if (!pathname.startsWith('/api/')) return send(res, 404, { error: 'not found' });
     const given = req.headers[HEADER];
-    const isState = req.method === 'GET' && url.pathname === '/api/state';
+    const isState = req.method === 'GET' && pathname === '/api/state';
     const byCode = isState && !codeUsed && sameCode(given, code);
     if (!byCode && !sameCode(given, session)) return send(res, 403, { error: 'code' });
     if (byCode) codeUsed = true;
@@ -571,8 +574,9 @@ export async function startSetupServer({
     touch();
     try {
       if (isState) return send(res, 200, { ...pageState(env, { release, node, autostart }), session });
+      if (req.method === 'GET' && pathname === '/api/progress') return send(res, 200, { download: modelDownload(env) }); // whatever runs
       if (req.method !== 'POST') return send(res, 405, { error: 'method' });
-      if (url.pathname === '/api/close') { // whatever runs
+      if (pathname === '/api/close') { // whatever runs
         await readBody(req);
         send(res, 200, { ok: true });
         setImmediate(close);
@@ -583,18 +587,18 @@ export async function startSetupServer({
       touch();
       try {
         const body = await readBody(req);
-        if (url.pathname === '/api/check') {
+        if (pathname === '/api/check') {
           const previous = auto.readServiceEnv(env) ?? {};
           const result = formValues(body?.form ?? {}, previous);
           if (result.problems) return send(res, 200, { ok: false, problems: result.problems });
           return send(res, 200, await check(result.values, { env, release, signal: closing.signal }));
         }
-        if (url.pathname === '/api/save') {
+        if (pathname === '/api/save') {
           const result = await saveSetup(body, { env, release, node, autostart, start });
           if (result.ok) saved = true;
           return send(res, 200, result);
         }
-        if (url.pathname === '/api/open') {
+        if (pathname === '/api/open') {
           const out = collector();
           const err = collector();
           let reason = null;
@@ -605,7 +609,7 @@ export async function startSetupServer({
           if (opened) setImmediate(close);
           return undefined;
         }
-        if (url.pathname === '/api/uninstall') {
+        if (pathname === '/api/uninstall') {
           if (body?.confirm !== true) return send(res, 400, { error: 'confirm' });
           // What to uninstall is worked out here, never taken from the page.
           const target = uninstallTarget({ env, platform: autostart.platform, launcher: autostart.launcher, node });
@@ -659,6 +663,11 @@ export async function cmdSetupUi(argv, { env = process.env, release, out = proce
   if (unknown.length > 0) {
     err.write(`quotemem setup --ui: unknown option ${unknown[0]}\n${SETUP_UI_USAGE}`);
     return 2;
+  }
+  const unread = auto.serviceEnvProblem(env);
+  if (unread) {
+    err.write(`quotemem setup --ui: ${unread}\n`);
+    return 1;
   }
   const { hostEnv } = await import(pathToFileURL(path.join(here, '..', 'hooks', 'env.mjs')).href);
   const full = hostEnv(env).env;

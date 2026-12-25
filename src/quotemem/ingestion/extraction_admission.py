@@ -36,7 +36,8 @@ type without the name (``name_unlocated``): its facts stay admitted
 about an unnamed new entity, and the unlocated text never becomes a name.
 
 An admitted fact carries every field the program derives: validity
-from its time expression and source time, origin and trust tier from its cited
+from its time expression and source time, or from the date its expression only points
+back at (`_refer_back`), origin and trust tier from its cited
 Evidence, and security and sensitivity. Its importance inputs come from
 the owner's frozen policy when its ``ProposalV2`` is built (``core/proposal.py``).
 """
@@ -51,9 +52,12 @@ from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import Final, Literal, cast, get_args
 
+from quotemem.agent.cut_values import clip
 from quotemem.core import forget_parts
 from quotemem.core.add_read_view import EvidenceRecord
+from quotemem.core.back_reference import QuotedTime, referred_time, refers_back
 from quotemem.core.descriptor_repair import descriptor_change, exact_name_spans, qualified_role
+from quotemem.core.ended_parts import EMAIL_VALUE
 from quotemem.core.entities import (
     DESCRIPTIVE,
     FORMER,
@@ -111,10 +115,19 @@ from quotemem.core.extraction_records import (
 )
 from quotemem.core.extraction_template_agent import NOT_SUBJECT_TYPES, OWNED_ONLY_TYPES
 from quotemem.core.extraction_template_v50 import WORKFLOW_EXTRACTION_TEMPLATE_V50
-from quotemem.core.forget_left import late_ask, told_after
+from quotemem.core.forget_left import (
+    has_separate_clause,
+    late_ask,
+    told_after,
+    user_verb,
+    verb_stem,
+)
 from quotemem.core.forget_match import (
+    asked_fact,
+    asking_words,
     clauses,
     command_body,
+    denials,
     direct_user_tie,
     negated,
     opposite,
@@ -163,10 +176,27 @@ from quotemem.core.name_check import (
 from quotemem.core.name_forms import name_located, name_pattern
 from quotemem.core.naming_syntax import NEUTRAL_KINDS
 from quotemem.core.own_name import naming_statement, own_quote, own_statement
-from quotemem.core.privacy import clause_words, naming_value
+from quotemem.core.privacy import (
+    HAN_USER,
+    clause_pieces,
+    clause_words,
+    fact_terms,
+    naming_value,
+    shown_terms,
+    without_user,
+)
 from quotemem.core.proposal import Concern
 from quotemem.core.quote_location import locate_quote
-from quotemem.core.recall_agent import change_cue, name_units, request_sentences, sentences
+from quotemem.core.recall_agent import (
+    FACT_TERMS,
+    HAN_STOP,
+    change_cue,
+    content_terms,
+    name_units,
+    request_sentences,
+    sentences,
+    states_fact,
+)
 from quotemem.core.recall_corpora import sparse_terms
 from quotemem.core.run_inputs import MESSAGE_ROLE_ASSISTANT, MESSAGE_ROLE_TOOL, InputMessageV1
 from quotemem.core.semantic import (
@@ -211,9 +241,11 @@ from quotemem.core.statement import (
     entity_handle_spans,
     is_name,
     name_norm,
+    own_token,
     statement_digest,
     token_contained,
     token_seq,
+    token_spans,
 )
 from quotemem.core.written_names import (
     fold,
@@ -221,10 +253,10 @@ from quotemem.core.written_names import (
     name_words,
     near_either,
     near_name,
-    store_as_written,
     writes_near,
     written_name,
 )
+from quotemem.forget_kernel.views import hanfold_text
 from quotemem.ingestion.agent_provenance import (
     about_agent,
     coding_host,
@@ -376,7 +408,7 @@ TRANSLATED_USER_FORMS: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType({
     "th": ("ผู้ใช้",),
     "ko": ("사용자",),
     "ja": ("ユーザー", "ユーザ", "利用者"),
-    "zh": ("用户", "用戶", "使用者"),
+    "zh": HAN_USER,
     "tr": ("kullanıcı", "kullanıcının", "kullanıcıya", "kullanıcıyı", "kullanıcıda",
            "kullanıcıdan", "kullanıcıyla"),
     "vi": ("người dùng",),
@@ -396,8 +428,8 @@ translates "user" in a statement of that language, written as the extractor writ
 it there, and is matched as a token run, never as a prefix: German and Turkish
 forms are listed whole, while a Russian or Arabic word is also matched in its closed
 case endings and proclitics (``пользователя``, ``للمستخدم``), the forms under which name location
-locates a name (`quotemem.core.name_forms`). The table covers the credential lexicon's
-sixteen languages or variants and attested Bengali, Tamil, Lao, Khmer and Burmese
+locates a name (`quotemem.core.name_forms`). The table covers the privacy rule's sixteen
+languages or variants (``core.privacy_words``) and attested Bengali, Tamil, Lao, Khmer and Burmese
 forms. Hinglish lists Romanized Hindi words; bare English "user" is not added, so
 English wording keeps the template's "the user" rule. A word for "user" elsewhere
 in a statement errs toward refusing, never toward storing. The table also adds German
@@ -708,7 +740,7 @@ def _mention(text: str | None) -> str | None:
     """Return a mention cut to its bound, or None when nothing is left."""
     if text is None:
         return None
-    cut = text.strip()[:MAX_MENTION_CHARS].strip()
+    cut = clip(text.strip(), end=MAX_MENTION_CHARS).strip()
     return cut or None
 
 
@@ -1074,6 +1106,8 @@ class _Group:
     index: int
     quotes: tuple[_Quote, ...]
     with_request: bool = False
+    cut: bool = False
+    """The clauses of a quote that ask to forget were taken out of it (`_beside`)."""
 
     @property
     def spans(self) -> tuple[QuoteSpanV1, ...]:
@@ -1549,11 +1583,10 @@ def _reported(quote: _Quote) -> bool:
         part.kind in _REPORTED_KINDS for part in quote.source.run.parts)
 
 
-_EMAIL_VALUE = r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+"
 _YEARS = r"(?!(?:19|20)\d\d\s*[-–]\s*(?:19|20)?\d\d(?!\d))"
 """No span of years ("2019 - 2020", "2021-2023", "2019-20"): two years joined by a dash."""
 _VALUE = (
-    rf"(?:(?<![\w.+-]){_EMAIL_VALUE}"
+    rf"(?:(?<![\w.+-]){EMAIL_VALUE.pattern}"
     r"|(?<![\w-])(?=[\w-]*[A-Za-z])(?=(?:[A-Za-z-]*\d){3})[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*"
     rf"|(?<![\w-]){_YEARS}\d[\d -]{{3,}}\d|\b(?:pin|code|number)\s+\d{{4}}\b)")
 """A value an ask names: an e-mail address, read from where its run of address characters
@@ -1575,7 +1608,7 @@ phone", "my old code") asks only with its value (`_OWN_VALUE`: "my old account 4
 2290")."""
 _OWN_VALUE = (
     rf"(?:(?:my|our)\s++{_LATER}(?:{_OLD_KIND}|[^,;:]*?{_VALUE})"
-    rf"|{_LATER}(?:e-?mail\s++(?:address\s++)?)?{_EMAIL_VALUE})")
+    rf"|{_LATER}(?:e-?mail\s++(?:address\s++)?)?{EMAIL_VALUE.pattern})")
 """What a plain ask to delete names as the user's own: an old thing of theirs by its kind
 (`_OLD_KIND`), a value of theirs (`_VALUE`), or an e-mail address; never with a word saying
 when to do it (`_LATER`)."""
@@ -1815,6 +1848,65 @@ def _past_request(quote: _Quote, parsed: _Ranges | None = None) -> _Quote:
     return quote
 
 
+def _asks_again(clause: str) -> bool:
+    """Whether a clause is a command that names nothing, so it asks for what the rest of the
+    message names: "don't remember it", "不用再记着"."""
+    words = hanfold_text(clause)
+    command = asking_words(words)
+    return bool(command) and not clause_words(words[len(command):])
+
+
+def _is_command(clause: str) -> bool:
+    """Whether a clause beside a request is a command of its own, whichever end its verb stands
+    at: "forget everything else about Lin", "其他关于小林的事都忘掉". One that ends in such a verb
+    after a subject of its own reports what was done: "我把旧账号删掉了"."""
+    if _message_asks(clause) or command_body(clause) or _asks_again(clause):
+        return True
+    words = hanfold_text(clause)
+    return not has_separate_clause(clause) and any(
+        not clause_words(words[start + len(asking_words(words[start:])):])
+        for start, _ in _commands(words))
+
+
+def _tells(clause: str, *, follows: bool = False) -> bool:
+    """Whether a clause beside a request says something of its own: it asks for nothing, and
+    says more than "please" or "thanks". One that ``follows`` a clause that tells something
+    needs no more: "a rug" of "I bought a lamp, and a rug" is an item of its list."""
+    return states_fact(clause) and not _is_command(clause) and (
+        follows or has_separate_clause(clause) or len(content_terms(clause)) >= FACT_TERMS)
+
+
+def _clause_ranges(text: str, start: int, end: int) -> list[tuple[int, int]]:
+    """The clauses of a part of a source, sentence by sentence, as character ranges."""
+    raw = text.encode("utf-8")
+    return [(len(raw[:low].decode("utf-8")), len(raw[:high].decode("utf-8")))
+            for first, last in request_sentences(text) if first < end and start < last
+            for low, high in clause_pieces(text, max(first, start), min(last, end))]
+
+
+def _beside(quote: _Quote, barred: Sequence[tuple[int, int]]) -> tuple[_Quote, ...]:
+    """What a quote tells beside the ``barred`` words of a request, clause by clause: "I
+    adopted a grey cat" of "I adopted a grey cat, so please forget my locker code.". Empty when
+    no other clause tells anything."""
+    runs: list[tuple[int, int]] = []
+    joined = False
+    for low, high in _clause_ranges(quote.source.text, quote.char_start, quote.char_end):
+        if any(low < b and a < high for a, b in barred) or not _tells(
+                quote.source.text[low:high], follows=joined):
+            joined = False
+            continue
+        if joined:
+            low = runs.pop()[0]
+        runs.append((low, high))
+        joined = True
+    found: list[_Quote] = []
+    for low, high in runs:
+        spans = quote.source.masked.spans(low, high)
+        if spans is not None:
+            found.append(_Quote(quote.source, quote.source.text[low:high], spans, low, high))
+    return tuple(found)
+
+
 def _told_with_request(quote: _Quote) -> bool:
     """Whether a quote meets a forget-request sentence: the request, or what the user told
     with it ("I moved to 27 Birch Lane" of "Forget my old address since I moved to 27 Birch
@@ -1846,15 +1938,107 @@ type _Ranges = Mapping[str, tuple[tuple[int, int], ...]]
 """By source id, character ranges unavailable to memory proposals."""
 
 
+def _asking_part(text: str, reading: SentenceParse) -> tuple[int, int]:
+    """Where a settled request that points at another sentence asks: from its command up to
+    where something else is told ("forget that" of "I moved to Leeds, so forget that.").
+    Its whole part of the message where no rule tells them apart."""
+    low, high = reading.start, reading.end
+    late = late_ask(text[low:high])
+    if late is not None:
+        return low + late[0], low + late[1]
+    start = next((first for first, last in _clause_ranges(text, low, high)
+                  if command_body(text[first:last])), low)
+    told = told_after(text[start:high])
+    return start, high if told is None else start + told
+
+
+def _marked(reading: SentenceParse) -> list[tuple[int, int]]:
+    """What a settled request says to forget in its own part of the message."""
+    return [(max(reading.start, a), min(reading.end, b)) for a, b in reading.asked
+            if a < reading.end and reading.start < b]
+
+
+def _command_words(text: str, reading: SentenceParse) -> list[tuple[int, int]]:
+    """The words of a settled request that tell nothing, or none when they cannot be told from
+    the rest: what it says to forget, or how it asks for what another sentence says, and each
+    clause that is one more command (`_is_command`): a second target the reading did not mark
+    is told by its command as little as the first."""
+    found = _marked(reading)
+    part = _asking_part(text, reading)
+    if not found and reading.asked and part != (reading.start, reading.end):
+        found = [part]
+    return found and [*found, *(
+        (low, high) for low, high in _clause_ranges(text, reading.start, reading.end)
+        if _is_command(text[low:high]) and not any(a < high and low < b for a, b in found))]
+
+
+def _news(text: str, reading: SentenceParse) -> list[tuple[int, int]]:
+    """The clauses beside a settled request, in its part of the message, that tell something."""
+    marks = _marked(reading)
+    ask = _asking_part(text, reading)
+    found: list[tuple[int, int]] = []
+    follows = False
+    for low, high in _clause_ranges(text, reading.start, reading.end):
+        last = max((b for a, b in marks if a < high and low < b), default=None)
+        if last is not None:
+            # "Forget my locker (I left the gym)": what follows the words it asks for.
+            rest = text[last:high].lstrip(_CUT_LEAD + "(（")
+            if has_separate_clause(rest):
+                found.append((high - len(rest), high))
+        elif _tells(text[low:high], follows=follows) and (
+                marks or not (ask[0] < high and low < ask[1])):
+            found.append((low, high))
+        follows = bool(found) and found[-1][1] == high
+    return found
+
+
+type _Ask = tuple[frozenset[str], bool]
+"""What a request asks to have done (`_terms`), and whether it asks to keep no longer."""
+
+
+def _terms(text: str) -> frozenset[str]:
+    """The words of a text, each verb by its stem, and its adjacent pairs of Han characters."""
+    return frozenset((
+        *(verb_stem(word) for word in token_seq(text)
+          if not own_token(word) and clause_words(word)),
+        *(term for term in sparse_terms(text) if len(term) > 1 and own_token(term[0]))))
+
+
+def _commands(text: str) -> list[tuple[int, _Ask]]:
+    """Where a text commands what to remember, and the verb of each command: ("forget", False)
+    of "please forget about", ("记着", True) of "请不要再记着"."""
+    found: dict[int, tuple[int, _Ask]] = {}
+    for _, start, _ in token_spans(text, original=True):
+        if command := asking_words(text[start:]):
+            words = [word for word in token_seq(command) if own_token(word) or clause_words(word)]
+            verb = "".join(words[-2:]) if own_token(words[-1]) else words[-1]
+            found[start + len(command)] = start, (_terms(verb), asked_fact(command) != command)
+    return sorted(found.values(), key=lambda command: command[0])
+
+
+def _asks_with(text: str, reading: SentenceParse) -> list[_Ask]:
+    """How a settled request asks, without the clauses beside it that tell something (`_news`)
+    and without what it says to forget: the commands it gives, or all it says where no command
+    is read."""
+    pieces: list[str] = []
+    end = reading.start
+    for low, high in sorted((*_news(text, reading), *_marked(reading))):
+        pieces.append(text[end:max(end, low)])
+        end = max(end, high)
+    words = hanfold_text(" ".join((*pieces, text[end:reading.end])))
+    return [ask for _, ask in _commands(words)] or [
+        (_terms(_undenied(words)), bool(denials(words)))]
+
+
 def _support_ranges(
-    text: str, readings: tuple[SentenceParse, ...], statement: str = "",
+    text: str, readings: tuple[SentenceParse, ...], statement: str | None = None,
 ) -> tuple[tuple[int, int], ...]:
     """A target or replacement quote alone does not assert a fact.
 
-    Keep a separately asserted correction on either side of a command. Otherwise
-    the whole request sentence is unavailable, including a trailing value the
-    reader mistakenly called a replacement. A screened instruction can be
-    insufficient to delete anything and still be no evidence of a fact.
+    Read the full command to identify a replaced name or value. For a proposed statement,
+    exclude just what the settled request says to forget (`_command_words`) and an unproved
+    replacement; the whole command where its words do not show that. Whether a fact told
+    beside those words is the one to forget is the vote's to say (``repeat_check``).
     """
     ranges: list[tuple[int, int]] = []
     for reading in readings:
@@ -1870,6 +2054,7 @@ def _support_ranges(
             reach = request_reach(text[low:high])
             if reach is not None:
                 high = low + reach
+        stop = high
         for start, end in request_sentences(text):
             if start <= low < high < end:
                 # A verbatim assertion independently accounts for the whole
@@ -1891,11 +2076,14 @@ def _support_ranges(
                 if not any(cut is not None and start + cut <= high for cut in cuts):
                     high = end
                 break
-        ranges.append((low, high))
+        words = _command_words(text, reading) if statement is not None and reading.refuses else []
+        ranges.extend(words or [(low, high)])
+        if words and stop < high:
+            ranges.append((stop, high))
     return tuple(ranges)
 
 
-def _parse_requests(context: ExtractionContext, statement: str = "") -> _Ranges:
+def _parse_requests(context: ExtractionContext, statement: str | None = None) -> _Ranges:
     """Read both current and earlier messages from the unit's frozen reading."""
     return {source.source_id: _support_ranges(source.text, readings, statement)
             for source in context.sources
@@ -1922,7 +2110,7 @@ def _numbers(text: str) -> set[str]:
 
 
 _ASKED_VALUE = re.compile(
-    rf"{_EMAIL_VALUE}"
+    rf"{EMAIL_VALUE.pattern}"
     r"|(?<![0-9A-Za-z-])(?=[0-9A-Za-z-]*[A-Za-z])(?=(?:[A-Za-z-]*\d){3})[A-Za-z0-9]+"
     r"(?:-[A-Za-z0-9]+)*"
     rf"|(?<![0-9A-Za-z-]){_YEARS}\d[\d -]{{3,}}\d|(?:\b(?:pin|code|number)\s+|码)\d{{4}}(?!\d)",
@@ -2267,12 +2455,23 @@ def _without_asked_values(fact: FactV12, asked: Set[str], names: Set[str] = froz
     return fact.model_copy(update={"statement": statement, "keywords": keywords})
 
 
-def _unanswered(groups: Sequence[_Group], context: ExtractionContext) -> bool:
-    """Whether every quote cites a sentence its readers settled as no request."""
-    return all(any(reading.start <= q.char_start and q.char_end <= reading.end
-                   and not reading.refuses and not reading.hidden
-                   for reading in context.request_parses.get(q.source.source_id, ()))
-               for group in groups for q in group.quotes)
+def _lost_beside(groups: Sequence[_Group], context: ExtractionContext) -> bool:
+    """Whether a fact that may not rest on its quotes is named in the Add's report.
+
+    A fact that records only a request is no memory, and no item refused: its quotes lie in
+    the request's own part of the message and tell nothing beside it (`_news`). A command that
+    no reader called a request has no forget to answer it, so what quotes it is named.
+    """
+    for quote in (quote for group in groups for quote in group.quotes
+                  if quote.source.fresh and quote.source.attribution.authenticated_self):
+        rows = context.request_parses.get(quote.source.source_id, ())
+        within = [row for row in rows if (row.refuses or row.hidden)
+                  and row.start <= quote.char_start and quote.char_end <= row.end]
+        if (rows and not within) or any(
+                low < quote.char_end and quote.char_start < high
+                for row in within if row.refuses for low, high in _news(quote.source.text, row)):
+            return True
+    return False
 
 
 def _outside_target(
@@ -2285,15 +2484,21 @@ def _outside_target(
         text = quote.source.text
         start, end = quote.char_start, quote.char_end
         if quote.source.attribution.authenticated_self:
-            for low, high in sorted(span for row in readings.get(quote.source.source_id, ())
-                                    for span in row.asked):
+            rows = readings.get(quote.source.source_id, ())
+            # A direct command's opening verb alone asserts nothing about its object.
+            for row in rows:
+                if row.refuses and row.start <= start < end <= row.end:
+                    body = command_body(text[row.start:row.end])
+                    if body:
+                        start = max(start, text.rindex(body, row.start, row.end))
+            for low, high in sorted(span for row in rows for span in row.asked):
                 if low < end and start < high:
                     outside.append(text[start:low])
                     targets.append(text[max(start, low):min(end, high)])
                     start = high
         outside.append(text[start:end])
     if not targets:
-        return outside
+        return [piece for piece in outside if piece.strip()]
     rest = clause_words(" ".join(outside))
     if not rest and len(group.quotes) == 1 and token_seq(group.quotes[0].text) == token_seq(
             statement):
@@ -2393,27 +2598,80 @@ def _separate_change(
     return False
 
 
-def _claim_supported(claim: str, evidence: Sequence[str], requested: frozenset[str]) -> bool:
+type _Said = Literal["yes", "no", "unread"]
+"""Whether the quotes' own words show a claim; ``unread`` when only a reader can tell."""
+
+
+def _undenied(claim: str) -> str:
+    """A claim without the words that deny it ("no longer", "不")."""
+    for start, end in reversed(denials(claim)):
+        claim = claim[:start] + " " + claim[end:]
+    return claim
+
+
+def _own_verb(part: str) -> frozenset[str]:
+    """What a part of a statement says the user does: "want" of "the user no longer wants a
+    dog", "希望" of "用户希望买一辆车". A part without a subject goes on about the user."""
+    words = token_seq(_undenied(without_user(part)))
+    first = next((index for index, word in enumerate(words) if clause_words(word)), len(words))
+    if words[first:] and own_token(words[first]):
+        return _terms("".join(words[first:first + 2]))
+    return _terms(user_verb(part) or user_verb("the user " + part) or "")
+
+
+def _told_back(claim: str, asks: Sequence[_Ask], given: frozenset[str]) -> bool:
+    """Whether a part of a statement is the request told back: it speaks of what the request
+    asks to have done, denied as there, and shows nothing the person told (``given``). "Wants
+    this no longer remembered" is "please stop remembering" told back; "has trouble remembering
+    names" denies nothing. What the user does himself is no request either: "often forgets
+    names" beside "please forget"."""
+    part = hanfold_text(claim)
+    told = _terms(_undenied(part)) - _own_verb(part)
+    commands, denied = _commands(part), denials(part)
+    kept_no_longer = commands[0][1][1] if commands and not (
+        denied and denied[0][0] < commands[0][0]) else bool(denied)
+    return not told & given and any(
+        act and against == kept_no_longer and 2 * len(told & act) >= len(act)
+        for act, against in asks)
+
+
+def _claim_supported(claim: str, evidence: Sequence[str], requested: frozenset[str]) -> _Said:
     """A request cannot supply a denial, a change of state or a report of itself."""
     words = clause_words(claim)
     if not words:
-        return True
+        return "yes"
     if _reports_question(claim) and not any(map(_reports_question, evidence)):
-        return False
+        return "no"
     text = "; ".join(evidence)
     translated = other_script(claim, text)
     if not translated and words <= requested:
-        return False
+        return "no"
     # An ending can be expressed as a negation or a change of state. Bind it
     # to the same assertion: a denial elsewhere in the quote proves nothing.
     if not (negated(claim) or ended_parts(claim)):
-        return translated or not opposite(claim, text)
+        return "no" if not translated and opposite(claim, text) else "yes"
     subject = {word for word in words if not negated(word)}
+    if not translated and subject & requested:
+        return "no"
     shared = subject & clause_words(text)
-    if not translated and (not shared or subject & requested):
-        return False
-    return any((negated(piece) or ended_parts(piece))
-               and (translated or shared <= clause_words(piece)) for piece in evidence)
+    ended = [piece for piece in evidence if negated(piece) or ended_parts(piece)]
+    if any(translated or shared and shared <= clause_words(piece) for piece in ended):
+        return "yes"
+    if translated:
+        return "unread"
+    # That something ended can be told without a word for it ("the car is gone"). A clause
+    # tells the opposite when it says no more than what the claim calls ended ("I use the
+    # basement" of "The user stopped using the basement."), or says all of it of the person
+    # ("why assume I own a boat" of "The user does not own a boat."). A part too short to be
+    # a fact ("Ben" of "Ben and I split up") says neither.
+    known = set(map(verb_stem, words))
+    lasting = set(map(verb_stem, clause_words(_undenied(claim))))
+    for piece in evidence:
+        said = set(map(verb_stem, clause_words(piece)))
+        if piece not in ended and said and clauses(piece) and (
+                said <= known or _FIRST_PERSON.search(piece) and lasting <= said):
+            return "no"
+    return "unread"
 
 
 def _independent_claim(
@@ -2424,10 +2682,15 @@ def _independent_claim(
 
     A request can name its target in another sentence. A proposed fact that repeats
     that target needs support for the rest of its claim outside the request. The part only
-    the instruction supports goes, wherever it stands. A last part neither of them
-    gives in its words ("but has asked that this be dropped") is
-    the instruction told back. When a part that stays is said in other words or another
-    language, the support judge reads the remainder against its own quotes alone.
+    the instruction supports goes: it shows what the request says to forget and nothing the
+    person told. A last part that is the request told back (`_told_back`), or that neither of
+    them gives in its words ("but has asked that this be dropped"), goes too. Between other
+    parts such words can be news in a paraphrase, and a cut there is reported nowhere: a
+    request told back refuses the fact, which the Add reports, and what the request names is
+    read in adjacent pairs of Han characters (`fact_terms`), since a single one meets other
+    words by chance ("养宠物" beside "忘掉我的储物柜"). When a part that stays is said in other
+    words or another language, or is a change of state that no word of the quotes shows, the
+    support judge reads the remainder against its own quotes alone.
 
     Returns:
         The fact and whether the support judge must read it; None when no clean cut exists.
@@ -2444,37 +2707,67 @@ def _independent_claim(
     quotes = " ".join(support)
     words = clause_words(quotes)
     told = [clause_words(claim) for claim in claims]
-    asked = clause_words(" ".join(requests)) - words
-    gone = {index for index, found in enumerate(told)
-            if cited and found & asked and not found & words}
-    if cited and len(told) > 1 and not gone and 2 * len(told[-1] & words) < len(told[-1]):
+    names = " ".join(text for text in requests if not _asks_again(text))
+    asked, shown = clause_words(names) - words, fact_terms(names) - shown_terms(quotes)
+    readings = [(text, row) for key, text in sources.items()
+                for row in context.request_parses.get(key, ())]
+    targets = " ".join(text[low:high] for text, row in readings for low, high in row.asked)
+    said = _terms(hanfold_text(quotes))
+    given = said - _terms(hanfold_text(targets)) - HAN_STOP
+    asks = [(act - said, against) for text, row in readings if row.refuses
+            for act, against in _asks_with(text, row)]
+    asking = frozenset[str]().union(*(act for act, _ in asks))
+    back = {index for index, claim in enumerate(claims) if _told_back(claim, asks, given)}
+    named = {index for index, found in enumerate(told) if found & asked and not found & words
+             and (index in (0, len(told) - 1) or shown & shown_terms(claims[index]))}
+    gone = named | back if cited else set[int]()
+    # A request cannot support a trailing denial. Drop it as a unit only when
+    # each clause names a target and a separate assertion supports the head.
+    contrast = (cited and not fact.naming and len(claims) > 1 and negated(claims[1])
+                and all(found & asked for found in told[1:])
+                and bool(told[0]) and not negated(claims[0]) and not ended_parts(claims[0])
+                and not any(negated(piece) or ended_parts(piece) for piece in support)
+                and any(told[0] <= clause_words(piece) and not is_question(piece)
+                        and len(clauses(piece, min_terms=0)) == 1
+                        and user_verb(claims[0]) == user_verb(piece)
+                        for piece in support))
+    if contrast:
+        gone.update(range(1, len(claims)))
+        fact = fact.model_copy(update={"revises": [], "corrects_text": None})
+    if cited and any(told[:-1]) and not gone and 2 * len(told[-1] & words) < len(told[-1]):
         gone.add(len(told) - 1)
-    if gone and (fact.naming or 0 in gone or denied_list(body) is not None):
+    if gone and (fact.naming or 0 in gone or not any(
+            found for index, found in enumerate(told) if index not in gone)):
+        return None
+    if gone and not contrast and (denied_list(body) is not None
+                                  or min(gone - named, default=len(told)) < len(told) - 1):
         return None
     evidence = [piece for text in support for start, stop in request_sentences(text)
                 for piece in clauses(text[start:stop], min_terms=0)]
     prior = context.memory(fact.revises[0]) if cited and len(fact.revises) == 1 else None
     separate = (not cited and any(found & asked for found in told)
                 and _separate_change(body, evidence, requests, context))
+    unread = False
     kept_text, end = "", 0
     for index, claim in enumerate(claims):
         start, end = end, body.index(claim, end) + len(claim)
         if index not in gone:
             if prior is not None and prior.of_handle is None:
                 claim = _current_assertion(claim, prior.version.snapshot.statement, asked, evidence)
-            if not separate and not _claim_supported(claim, evidence, asked):
+            said = "yes" if separate else _claim_supported(claim, evidence, asked)
+            if said == "no":
                 return None
+            unread = unread or said == "unread"
             kept_text += body[start:end]
-    targets = [text[low:high] for key, text in sources.items()
-               for row in context.request_parses.get(key, ()) for low, high in row.asked]
-    excluded = asked | (clause_words(" ".join(targets)) - words)
+    excluded = asked | (clause_words(targets) - words)
     return fact.model_copy(update={
         "statement": kept_text + fact.statement[len(body):],
         "keywords": [word for word in fact.keywords
                      if not clause_words(word) & excluded and (not gone or
                          token_contained(word, kept_text) or token_contained(word, quotes))],
-    }), not separate and any(
-        (cited and len(told) > 1 and not found <= words) or bool(found & asked)
+    }), unread or not separate and any(
+        (cited and not found <= words)
+        or bool(found & asked or _terms(_undenied(hanfold_text(claims[index]))) & asking)
         for index, found in enumerate(told) if index not in gone)
 
 
@@ -2522,7 +2815,7 @@ def _quotes_prior_request(quote: _Quote) -> bool:
 
 def _request_grounded(
     position: int, fact: FactV12, groups: list[_Group], notes: _Notes, *, asking: bool,
-    requested: bool, parsed: _Ranges | None = None,
+    requested: bool, commands: _Ranges, parsed: _Ranges | None = None,
     replayed: frozenset[tuple[int, int]] = frozenset(),
 ) -> list[_Group]:
     """``no-question-support-v1``: an Add asking to forget (``asking``) states no memory by
@@ -2534,9 +2827,7 @@ def _request_grounded(
     memory.", or a correction read off "forget that I lived in Shanghai", would keep or
     change what the user asked to forget. A group quoting a tool result or a document, or a
     user sentence that states something, stands, and so does the assistant's reply to a turn
-    whose asks only `_asks` reads, for which the service runs no forget of its own. A fact
-    left with no group records only the request: `admit` drops it without refusing it, so
-    the Add reports nothing rejected.
+    whose asks only `_asks` reads, for which the service runs no forget of its own.
 
     A request, unsettled sentence or answer excludes every intersecting quote, whatever the
     proposed fact's type. An independent assertion can stand on its own. A replay
@@ -2556,11 +2847,18 @@ def _request_grounded(
         if not asking:
             kept.append(group)
             continue
-        # What the user told after a request in its sentence is quoted without the request
-        # (`_past_request`), so the memory reads as that fact, never as the request.
-        group = _Group(group.index, tuple(
-            _past_request(quote, parsed) if quote.source.attribution.authenticated_self
-            else quote for quote in group.quotes))
+        # Only the end of the command can start a separate assertion. Cutting at a
+        # target inside it could ground a paraphrase on the command's last words.
+        quotes = tuple(
+            _past_request(quote, commands) if quote.source.attribution.authenticated_self
+            else quote for quote in group.quotes)
+        apart = [_beside(quote, parsed.get(quote.source.source_id, ()))
+                 if parsed and quote.source.attribution.authenticated_self
+                 and _parse_requested(quote, parsed) else () for quote in quotes]
+        cut = tuple(part for quote, parts in zip(quotes, apart, strict=True)
+                    for part in parts or (quote,))
+        group = _Group(group.index, cut, with_request=True, cut=True) if (
+            any(apart) and len(cut) <= MAX_GROUP_QUOTES) else _Group(group.index, quotes)
         if parsed and len(group.quotes) > 1:
             group = _asserted_support(group, parsed)
         # Reapply the fresh-source invariant after stripping instructions.
@@ -2954,13 +3252,46 @@ def _user_states(quote: _Quote) -> bool:
     return False
 
 
-def _agent_report(quote: _Quote) -> bool:
-    """Whether a quote is an AI agent's or a tool's own report: the assistant's or a tool's
-    words, or a tool result or a document, that ask nothing."""
+def _agents_words(quote: _Quote) -> bool:
+    """Whether a quote in an AI agent's session is the agent's or a tool's: the assistant's or
+    a tool's words, or a tool result or a document."""
     return (not quote.source.attribution.authenticated_self
             and (quote.source.role in (MESSAGE_ROLE_ASSISTANT, MESSAGE_ROLE_TOOL)
-                 or _reported(quote))
-            and not is_question(quote.text))
+                 or _reported(quote)))
+
+
+def _cut(texts: Iterable[str]) -> tuple[list[str], list[str]]:
+    """The sentences of some quotes that are questions, and the others."""
+    asked: list[str] = []
+    stated: list[str] = []
+    for text in texts:
+        for start, end in sentences(text):
+            (asked if is_question(text[start:end]) else stated).append(text[start:end])
+    return asked, stated
+
+
+def _rests_on_agent(group: _Group, statement: str) -> bool:
+    """Whether a memory rests on what an AI agent or a tool said (`_agents_words`) rather than
+    on the question that somebody's words answer.
+
+    The agent's words alone carry nothing, not even as a question ("Did you know Max moved to
+    Porto?"). Beside other words, a quote that ends in a question may state something before it:
+    the memory rests on that when it takes a word from there that neither the questions nor the
+    other words hold. "Max moved to Porto. Shall I look for flats?" and "Yes, please." tell
+    nothing of Max; "Congratulations! Which city are you moving to?" and "Porto." tell of the
+    move. A quote that only reports carries nothing either, so there what the user states
+    (`_user_states`) must hold every word of the memory by itself."""
+    agent = [quote for quote in group.quotes if _agents_words(quote)]
+    others = [quote for quote in group.quotes if not _agents_words(quote)]
+    if not agent or not others:
+        return bool(agent)
+    told = clause_words(statement)
+    if not all(is_question(quote.text) for quote in agent):
+        own = _cut([quote.text for quote in others if _user_states(quote)])[1]
+        return not told or not told <= clause_words(" ".join(own))
+    asked, stated = _cut([quote.text for quote in agent])
+    return bool((told & clause_words(" ".join(stated))) - clause_words(
+        " ".join([*asked, *(quote.text for quote in others)])))
 
 
 def _personal_anchors(fact: FactV12, context: ExtractionContext,
@@ -2997,15 +3328,17 @@ def _personal_anchors(fact: FactV12, context: ExtractionContext,
 
 
 def _unsupported_name(statement: str, groups: Sequence[_Group], context: ExtractionContext,
-                      parsed: _Ranges) -> bool:
-    """Whether a fact fills a gap like "there" with a name known only from a forgotten fact.
+                      parsed: _Ranges) -> _Said:
+    """Whether a fact fills a gap like "there" with a name known only from a forgotten fact
+    ("no"). A name in the other script than the quotes ("Hangzhou" of a Chinese message) is
+    "unread": their words cannot show whether they give it.
 
     A whole name counts, never a fragment shared with another place, and no date or word
     that merely opens a sentence. What the extractor could read supports it: the quotes, this
     unit's messages outside a request, the names of the catalog and the selected memories.
     """
     if not context.forgotten:
-        return False
+        return "yes"
 
     def named(text: str) -> set[frozenset[str]]:
         given = {fold(word) for word in name_words(text)}
@@ -3013,10 +3346,10 @@ def _unsupported_name(statement: str, groups: Sequence[_Group], context: Extract
 
     names = named(statement)
     if not names:
-        return False
+        return "yes"
     names &= {unit for text in context.forgotten for unit in named(text)}
     if not names:
-        return False
+        return "yes"
     readable = [q.text for group in groups for q in group.quotes]
     for source in context.sources:
         if source.fresh and source.role not in (MESSAGE_ROLE_ASSISTANT, MESSAGE_ROLE_TOOL):
@@ -3029,7 +3362,11 @@ def _unsupported_name(statement: str, groups: Sequence[_Group], context: Extract
         readable.extend((*entry.speaker_names, *(row.name for row in entry.names + entry.labels)))
     readable.extend(memory.version.snapshot.statement for memory in context.memories)
     words = [set(sparse_terms(text)) for text in readable]
-    return any(not any(name <= found for found in words) for name in names)
+    lacking = [name for name in names if not any(name <= found for found in words)]
+    quoted = " ".join(q.text for group in groups for q in group.quotes)
+    if not lacking:
+        return "yes"
+    return "unread" if all(other_script(" ".join(name), quoted) for name in lacking) else "no"
 
 
 def _agent_grounded(
@@ -3037,8 +3374,8 @@ def _agent_grounded(
     declarations: _Declarations, notes: _Notes,
 ) -> list[_Group]:
     """``agent-provenance-v1`` (`quotemem.ingestion.agent_provenance`): in an AI agent's
-    session (``<host>:<session>``), drop each group that rests on the agent's or a tool's
-    report (`_agent_report`); the agent's question beside the user's answer still stands.
+    session (``<host>:<session>``), drop each group that rests on what the agent or a tool
+    said (`_rests_on_agent`); the agent's question beside the user's answer still stands.
 
     In a coding host's session the talk is about the work: a fact stands only when its own
     anchors make it personal (`_personal_anchors`), and each group also needs a user quote
@@ -3055,7 +3392,7 @@ def _agent_grounded(
                        or not _personal_anchors(fact, context, declarations))
     kept: list[_Group] = []
     for group in groups:
-        if work or any(_agent_report(quote) for quote in group.quotes) or (coding and not any(
+        if work or _rests_on_agent(group, fact.statement) or (coding and not any(
                 quote.source.attribution.authenticated_self and _user_states(quote)
                 for quote in group.quotes)):
             notes.groups.append(GroupNoteV1(position=position, group=group.index,
@@ -3179,11 +3516,11 @@ def _anchors(
 ) -> _Anchors:
     """Resolve the fact's anchors (anchor rows, identity checks).
 
-    Under `store_as_written` (every mode), an unresolved primary whose
-    mention writes a name (`written_name`: "Jhon", "Bela", "jhon"; no pronoun, description or
-    Han name) that one of its candidates bears, or spells a letter or two off (`_held_apart`),
-    is kept as written (reason ``as_written``, anchor note ``as_written``): review stores the
-    fact on an entity of its own, never on a stored one with a similar name.
+    An unresolved primary whose mention writes a name (`written_name`: "Jhon", "Bela", "jhon";
+    no pronoun, description or Han name) that one of its candidates bears, or spells a letter
+    or two off (`_held_apart`), is kept as written (reason ``as_written``, anchor note
+    ``as_written``): review stores the fact on an entity of its own, never on a stored one with
+    a similar name.
     """
     seen: set[str] = set()
     slots: list[tuple[int, str]] = []
@@ -3250,8 +3587,7 @@ def _anchors(
         elif handle in declarations.unresolved:
             choice = declarations.unresolved[handle]
             rule = None if primary else "secondary_unresolved"
-            if primary and store_as_written() and (
-                    written := _written_apart(choice, context)) is not None:
+            if primary and (written := _written_apart(choice, context)) is not None:
                 # The mention keeps only the name when its first name word is another
                 # ("meine Katze Maxx": "Maxx", not the noun "Katze"), so every later reading of
                 # it (``written_names.written_name``) finds that name.
@@ -3433,6 +3769,77 @@ def _time(
     return AdmittedTime(
         expression, valid_from, valid_to, window.granularity, window.anchored_from,
     ), False
+
+
+def _refer_back(
+    admitted: Sequence[AdmittedFact], facts: Sequence[FactV12],
+    located: Mapping[int, Sequence[_Group]], sources: Sequence[RenderedSource],
+    pipeline_version: str,
+) -> list[AdmittedFact]:
+    """Date the facts whose time words only point back at another fact's (`referred_time`).
+
+    The expression stays as the model gave it. Every fact of the reply has its own time
+    first, so their order does not matter. A time the reply gives a fact that is not
+    admitted, or that was masked, counts as read (`QuotedTime.shown`): it can only leave
+    the reference unanchored. So does a reference quoted from several sources.
+
+    Args:
+        admitted: The admitted facts.
+        facts: Every fact of the reply, by position.
+        located: Each position's support groups: the admitted ones of an admitted fact, the
+            located ones of any other.
+        sources: The context's sources.
+        pipeline_version: As for `resolve_time`.
+    """
+    def undated(fact: AdmittedFact) -> bool:
+        return fact.time.granularity == "unanchored" and refers_back(fact.time.expression)
+
+    if not any(undated(fact) for fact in admitted):
+        return list(admitted)
+    shown = {fact.position: fact.time.expression for fact in admitted}
+    read: dict[str, list[QuotedTime]] = {}
+    own: dict[int, list[tuple[RenderedSource, QuotedTime]]] = {}
+    for position, fact in enumerate(facts):
+        expression = shown.get(position)
+        recorded = isinstance(expression, SourceTimeExpressionV1)
+        if not isinstance(expression, SourceTimeExpressionV1):
+            text = (fact.time.text or "").strip()
+            if not 0 < len(text) <= MAX_TIME_TEXT_CHARS:
+                continue
+            expression = SourceTimeExpressionV1(
+                kind="absolute" if fact.time.kind == "absolute" else "relative", text=text)
+        ranges: dict[str, list[tuple[int, int]]] = {}
+        for quote in (quote for group in located.get(position, ()) for quote in group.quotes):
+            ranges.setdefault(quote.source.source_id, []).append(
+                (quote.char_start, quote.char_end))
+        for source in sources:
+            if ranges and source.source_id not in ranges:
+                continue
+            time = QuotedTime(expression, tuple(ranges.get(source.source_id, [])), recorded)
+            read.setdefault(source.source_id, []).append(time)
+            own.setdefault(position, []).append((source, time))
+    dated: list[AdmittedFact] = []
+    for fact in admitted:
+        if undated(fact):
+            quoted = own.get(fact.position, ())
+            window = None
+            if len(quoted) == 1:
+                (source, time), = quoted
+                window = referred_time(
+                    time, read[source.source_id], source.text,
+                    [(part.rendered_char_start, part.rendered_char_end)
+                     for part in source.masked.segments],
+                    source_observed_at=source.observed_at, pipeline_version=pipeline_version,
+                    utc_offset_minutes=source.utc_offset_minutes,
+                )
+            fact = replace(fact, time=replace(
+                fact.time, anchored_from=AnchorV1(kind="unanchored", reference_undated=True),
+            ) if window is None else AdmittedTime(
+                fact.time.expression, *window.validity(fact.kind), window.granularity,
+                window.anchored_from,
+            ))
+        dated.append(fact)
+    return dated
 
 
 def _own_words(name: str, statement: str, groups: Sequence[_Group]) -> bool:
@@ -3751,7 +4158,7 @@ def _said(groups: Sequence[_Group]) -> tuple[tuple[str, ...], tuple[str, ...]]:
         texts: list[str] = []
         left = limit
         for source_id, low, high in list(keys)[:count]:
-            piece = by_source[source_id][0].text[low:high][:left]
+            piece = clip(by_source[source_id][0].text[low:high], end=left)
             if not piece:
                 break
             texts.append(piece)
@@ -3860,16 +4267,15 @@ def _offered(statement: str, anchors: _Anchors, groups: Sequence[_Group],
 
     The extraction may write a stored one's name a letter or two off and anchor the fact to the
     user alone ("Mjke lent the user his drill." beside the friend Mike), so no check ever reads
-    the spelling and the fact is tied to no one. With storing as written on, a fact whose
-    anchors are all the user and whose statement writes a capitalised name word
-    (`name_words`) that the user's own quoted sentences write too, that is no word of any name
-    the catalog lists (a stored one's names, the name words its memories write, a speaker's
-    names) and that spells the names of exactly one stored catalog entity a letter or two off
-    (``written_names.near_either``), offers that entity as a further anchor. The name check
-    then reads the spelling as for any anchor (`_check_items`), and `_kept_offer` keeps or drops
-    the offer by its answer. A statement that states nothing but the spelling as a name
-    (`names_only`) offers nothing."""
-    if not store_as_written() or not anchors.handles or any(
+    the spelling and the fact is tied to no one. A fact whose anchors are all the user and whose
+    statement writes a capitalised name word (`name_words`) that the user's own quoted sentences
+    write too, that is no word of any name the catalog lists (a stored one's names, the name
+    words its memories write, a speaker's names) and that spells the names of exactly one stored
+    catalog entity a letter or two off (``written_names.near_either``), offers that entity as a
+    further anchor. The name check then reads the spelling as for any anchor (`_check_items`),
+    and `_kept_offer` keeps or drops the offer by its answer. A statement that states nothing but
+    the spelling as a name (`names_only`) offers nothing."""
+    if not anchors.handles or any(
             handle != USER for handle in anchors.handles) or len(anchors.handles) >= MAX_ANCHORS:
         return None
     quoted = [quote.text for group in groups for quote in group.quotes
@@ -3972,10 +4378,9 @@ def _name_checks(
     on a certain ``also_called`` and as a former name on a certain ``past_name``; every other one
     is dropped (``naming_spelling``), so a spelling renames no one and never becomes a former
     name the check did not read as one. A slot that stays bound while one of its checked
-    annotations is dropped, or while no check binds it (storing as written off, or a fact that
-    names that one as stored, below), also drops the annotations giving as a former name a name
-    its entity bears now (``naming_spelling``): without a new name they would end the name it
-    has.
+    annotations is dropped, or while no check binds it (a fact that names that one as stored,
+    below), also drops the annotations giving as a former name a name its entity bears now
+    (``naming_spelling``): without a new name they would end the name it has.
     A slot no check binds is never kept, whichever of the fact's anchors it is. A fact that
     states nothing but the checked name of that very one (`names_only`) is refused when its
     check is certain the user gave the name as no name that one has or had
@@ -3990,11 +4395,9 @@ def _name_checks(
     stored, and whose checks of the slot all read their spellings as no name of theirs
     (``other`` or ``mention``, certain or not) stays bound without the spellings' annotations,
     unless the extraction gives one of those spellings to that one as a name or a nickname.
-    Any other fact is stored under `store_as_written` on an entity of its own, held apart from the
-    stored one (an unresolved mention kept ``as_written`` whose one candidate is that entity, as
-    written; its slot's annotations are dropped). With storing as written off, a fact that
-    states nothing but the name is refused unless it binds, with the same exceptions, and any
-    other stays bound without the checked names."""
+    Any other fact is stored on an entity of its own, held apart from the stored one (an
+    unresolved mention kept ``as_written`` whose one candidate is that entity, as written; its
+    slot's annotations are dropped)."""
     if not items:
         return anchors, tuple(admitted for _index, admitted in naming)
     by_spelling = {(item.slot, fold(item.spelling)): item for item in items}
@@ -4041,7 +4444,7 @@ def _name_checks(
         if confidence == "high" and (verdict == "past_name" or (
                 verdict == "other" and _owned_elsewhere(statement, item.spelling))):
             return False
-        return refuses(verdict, confidence) or not store_as_written()
+        return refuses(verdict, confidence)
 
     def named_as_stored(slot: int) -> bool:
         # The fact writes one of the stored one's current names as it is stored, and every
@@ -4068,7 +4471,6 @@ def _name_checks(
             return None
     staying = {slot for slot in slots - bound if named_as_stored(slot)}
     apart = sorted(slots - bound - staying)
-    keep_apart = store_as_written()
     kept: list[tuple[int, AdmittedNaming]] = []
     dropped: set[int] = set()
     for index, admitted in naming:
@@ -4101,14 +4503,13 @@ def _name_checks(
                 notes.note_field(position, "naming", index, "naming_spelling")
                 dropped.add(admitted.anchor_index)
             continue
-        if keep_apart and admitted.anchor_index in apart:
+        if admitted.anchor_index in apart:
             # The entity of its own the slot becomes has no name.
             notes.note_field(position, "naming", index, "naming_not_anchor")
             continue
         kept.append((index, admitted))
-    held = set(apart) if keep_apart else set[int]()
     bearing = {slot: {row.name_norm for row in entry.names if row.name_kind in GIVEN_KINDS}
-               for slot in (dropped | staying | set(apart)) - held
+               for slot in (dropped | staying) - set(apart)
                if (entry := _stored_slot(anchors, slot, context)) is not None}
     for index, admitted in list(kept):
         if admitted.name_kind == FORMER and name_norm(admitted.name) in bearing.get(
@@ -4117,7 +4518,7 @@ def _name_checks(
             # the stored one has with nothing in its place.
             notes.note_field(position, "naming", index, "naming_spelling")
             kept.remove((index, admitted))
-    if not keep_apart or not apart:
+    if not apart:
         return anchors, tuple(admitted for _index, admitted in kept)
     choices = list(anchors.choices)
     for slot in apart:
@@ -4594,10 +4995,9 @@ def admit(
             whether the fact stays with that stored one, is refused, or is kept apart from
             them (`_name_checks`); a check the reply records no answer for is
             ``unavailable``, and records that are not exactly the checks the reply needs set
-            ``check_mismatch``. Under ``written_names.store_as_written`` an unresolved primary
-            that writes a name one of its candidates bears, or spells a letter or two off, is
-            kept as written (`_anchors`, `_held_apart`). Issued handles in text are
-            resolved under either policy.
+            ``check_mismatch``. An unresolved primary that writes a name one of its candidates
+            bears, or spells a letter or two off, is kept as written (`_anchors`,
+            `_held_apart`). Issued handles in text are resolved under either policy.
         replayed_requests (frozenset[tuple[int, int]]): The (position, group) pairs a stored
             record dropped as a request, which a replay drops again: the request parse that
             dropped them (``ExtractionContext.request_parses``) is not asked again.
@@ -4622,6 +5022,7 @@ def admit(
               if names_rules and declarations.called.get(handle)
               and declarations.raw_new[handle].name_type == PROPER}
     evidence = _evidence(context)
+    located: dict[int, Sequence[_Group]] = {}
     supports: dict[int, Sequence[_Group]] = {}
     admitted: list[AdmittedFact] = []
     refused: list[RefusedFact] = []
@@ -4664,7 +5065,7 @@ def admit(
     starts = {position: split.start for split in reply.clause_groups
               for position in range(split.start, split.stop)}
     for position, fact in enumerate(reply.facts):
-        groups = _groups(position, fact, context, notes)
+        groups = located[position] = _groups(position, fact, context, notes)
         if question_support_rule:
             fact = _dated_change(fact, groups, context, pipeline_version)
             fact = _leading_change(fact, groups, context)
@@ -4672,16 +5073,13 @@ def admit(
         if not fact.statement.strip():
             refuse(position, "statement_invalid")
             continue
+        ranges = _parse_requests(context, fact.statement) if parse_asking else parsed
         if question_support_rule or parse_asking:
-            ranges = _parse_requests(context, fact.statement) if parse_asking else parsed
             grounded = _request_grounded(position, fact, groups, notes,
                                          asking=asking or parse_asking, requested=requested,
-                                         parsed=ranges, replayed=replayed_requests)
+                                         commands=parsed, parsed=ranges, replayed=replayed_requests)
             if groups and not grounded:
-                # It records only the request: no memory, and no item refused (the Add
-                # stored what it was asked to). A command every reader called no request
-                # gets no forget to answer it, so the Add reports what it did not do.
-                if _unanswered(groups, context):
+                if _lost_beside(groups, context):
                     refuse(position, "no_valid_group")
                 continue
             if grounded and ranges:
@@ -4697,9 +5095,14 @@ def admit(
                                                         rule="quote_request"))
                 grounded = independent
                 if not grounded:
-                    refuse(position, "no_valid_group")
+                    if _lost_beside(groups, context):
+                        refuse(position, "no_valid_group")
                     continue
                 claim = _independent_claim(fact, groups, support, ranges, context)
+                if claim is not None and any(group.cut for group in grounded) and not (
+                        clause_words(claim[0].statement) <= clause_words(" ".join(support))):
+                    # Only a reader can tell that the words left of its quote give the fact.
+                    claim = claim[0], True
                 if claim is None or (claim[1] and not question_support_rule):
                     # What the person told is not saved, and the Add says so. Its sentence
                     # stays readable. Only the agent policy sends a claim to the judge.
@@ -4725,10 +5128,14 @@ def admit(
             refuse(position, "statement_invalid")
             continue
         fact = rendered
-        if _unsupported_name(fact.statement, groups, context, parsed):
+        named = _unsupported_name(fact.statement, groups, context, ranges)
+        if named == "no" or (named == "unread" and not question_support_rule):
             notes.groups.extend(GroupNoteV1(position=position, group=group.index,
                                             rule="quote_unstated") for group in groups)
+            refuse(position, "no_valid_group")
             continue
+        if named == "unread":
+            starts.setdefault(position, position)
         try:
             statement = canonical_statement(fact.statement)
         except ValueError:
@@ -4900,6 +5307,8 @@ def admit(
             duplicate_of=None,
             referents=anchors.referents, clause_start=starts.get(position),
         ))
+    admitted = _refer_back(admitted, reply.facts, {**located, **supports}, context.sources,
+                           pipeline_version)
     fresh = {part.object_id for source in context.sources if source.fresh
              for part in source.run.parts}
     if names_rules:

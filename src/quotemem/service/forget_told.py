@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from typing import Any
 
 from quotemem.core.entities import QuoteSpanV1
@@ -45,8 +45,10 @@ class Reach:
     """Later parts no user wrote: only a user can tell a fact again."""
     commands: frozenset[tuple[str, int, int]] = frozenset()
     """The bytes of the Add's own commands, which tell nothing."""
+    about: frozenset[str] | None = None
+    """The sources one of which a memory must rest on, when the request asks about them alone."""
     _own: tuple[_Part, ...] = ()
-    _spots: Mapping[str, Spot] = field(default_factory=dict[str, Spot], repr=False)
+    _spots: Sequence[Spot] = ()
 
     @classmethod
     def of_late_add(cls, rows: Iterable[Mapping[str, Any]], before: int) -> Reach:
@@ -57,19 +59,24 @@ class Reach:
 
     @classmethod
     def of_request(cls, rows: Iterable[Mapping[str, Any]], before: int,
-                   add: tuple[str, str] | None, spots: Mapping[str, Spot]) -> Reach:
+                   add: tuple[str, str] | None, spots: Sequence[Spot],
+                   about: tuple[str, str] | None = None) -> Reach:
         """What the Add ``add`` (session, request), dated ``before``, reaches.
 
         Args:
             rows: The scope's Evidence.
             before: The date of the message that asks.
             add: The Add that asks; None for one without stored messages.
-            spots: Where it asks, by each request's asked words.
+            spots: Where it asks.
+            about: The one Add it is carried out on; None for all of them.
         """
         own: list[_Part] = []
+        only: set[str] = set()
         others: list[Mapping[str, Any]] = []
         received: int | None = None
         for row in rows:
+            if (row["session_id"], row["request_id"]) == about:
+                only.add(row["object_id"])
             if add is None or (row["session_id"], row["request_id"]) != add:
                 others.append(row)
                 continue
@@ -88,19 +95,19 @@ class Reach:
                 replies.add(row["object_id"])
         commands = frozenset(
             (part.evidence_id, max(part.start, spot.start), min(part.end, spot.end))
-            for spot in spots.values() for part in own
+            for spot in spots for part in own
             if part.ordinal == spot.ordinal and part.start < spot.end and spot.start < part.end)
-        return cls(told, frozenset(replies), commands, tuple(own), spots).asking(())
+        return cls(told, frozenset(replies), commands, None if about is None else frozenset(only),
+                   tuple(own), spots).asking(lambda _: False)
 
-    def asking(self, words: Iterable[str]) -> Reach:
-        """The reach of the Add's requests of these asked words, or of its first request.
+    def asking(self, mine: Callable[[Spot], bool]) -> Reach:
+        """The reach of the Add's requests made at these spots, or of its first request.
 
         A joint plan reaches only the common past of its requests.
         """
         if not self._own:
             return self
-        named = [spot for text in words if (spot := self._spots.get(text)) is not None]
-        spots = named or list(self._spots.values())
+        spots = [spot for spot in self._spots if mine(spot)] or self._spots
         # A request nobody located is its Add's first user message as a whole.
         ordinal, end = min(((spot.ordinal, spot.end) for spot in spots), default=min(
             ((part.ordinal, part.end) for part in self._own if part.by_user), default=(0, 0)))
@@ -128,7 +135,9 @@ class Reach:
 
     def eligible(self, quotes: Sequence[QuoteSpanV1]) -> bool:
         """Whether a memory can be meant: told before the request, and not again after it."""
-        return any(map(self.before, quotes)) and all(map(self.allows, quotes))
+        return all(map(self.allows, quotes)) and any(
+            self.before(span) for span in quotes
+            if self.about is None or span.evidence_id in self.about)
 
     def with_commands(self, spans: Iterable[QuoteSpanV1]) -> Reach:
         return replace(self, commands=self.commands | {

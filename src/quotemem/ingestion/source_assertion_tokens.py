@@ -49,19 +49,3 @@ def assertion_tokens(text: object) -> tuple[SourceAssertionToken, ...]:
         result.append(SourceAssertionToken(len(result), start, end, raw))
         char_cursor, byte_cursor = match.end(), end
     return tuple(result)
-
-
-def locate_assertion_tokens(text: str, start_token: int, end_token: int) -> tuple[int, int]:
-    """Resolve an inclusive issued-token range to one exact half-open byte span.
-
-    Whitespace between selected tokens stays inside the resulting interval.
-    Boolean, non-integer, negative, reversed and unissued indices are refused.
-    A valid interval does not itself assert that its contents are a supported fact.
-    """
-    tokens = assertion_tokens(text)
-    if type(start_token) is not int or type(end_token) is not int or not (
-        0 <= start_token <= end_token < len(tokens)
-    ):
-        raise QuoteMemError("binding_mismatch",
-                            "Assertion token range must name issued source tokens")
-    return tokens[start_token].byte_start, tokens[end_token].byte_end

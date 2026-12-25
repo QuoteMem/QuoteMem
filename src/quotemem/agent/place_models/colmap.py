@@ -16,10 +16,7 @@ die with QuoteMem. They read the job's photos from disk and send nothing anywher
 
 from __future__ import annotations
 
-import collections
 import ctypes
-import functools
-import hashlib
 import json
 import os
 import shutil
@@ -30,7 +27,6 @@ import threading
 import time
 import zipfile
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
 from enum import StrEnum
 from io import BytesIO
 from pathlib import Path, PureWindowsPath
@@ -38,6 +34,8 @@ from typing import IO, Any, Final, cast
 
 import httpx
 
+from quotemem.agent import computer, downloads
+from quotemem.agent.downloads import Download, DownloadError, Problem, Source
 from quotemem.agent.place_models.engines import (
     INSTALL_ERROR_KINDS,
     RUN_SECONDS,
@@ -51,7 +49,6 @@ from quotemem.agent.place_models.engines import (
     Stage,
 )
 from quotemem.agent.place_models.kinds import EngineStatus, HelperEvent, InstallError
-from quotemem.agent.proxy import provider_options
 from quotemem.core.platform_files import ensure_private_directory, open_private_file
 
 ENGINE_ID: Final = "colmap_openmvs"
@@ -64,13 +61,6 @@ _UNPACK: Final = 600 * 1024**2  # Room to unpack after a download.
 _MAX_GLB: Final = 40 * 1024**2
 _MIN_GLIBC: Final = (2, 38)
 _WORKER: Final = Path(__file__).with_name("_colmap_worker.py")
-_REDIRECTS: Final = frozenset({"release-assets.githubusercontent.com",
-                               "objects.githubusercontent.com"})
-
-
-_STALL_SECONDS: Final = 30.0
-_STALL_BYTES: Final = 64 * 1024
-"""A source that delivers less than this in `_STALL_SECONDS` is left for the next one."""
 _PYPI_MIRRORS: Final = (
     "https://files.pythonhosted.org/packages/",
     "https://mirrors.aliyun.com/pypi/packages/",
@@ -81,29 +71,14 @@ _PYPI_MIRRORS: Final = (
 acceptable: only the pinned size and SHA-256 decide."""
 
 
-@dataclass(frozen=True, slots=True)
-class Artifact:
-    """One immutable upstream file, at its official URL and any mirrors of it."""
-
-    name: str
-    url: str
-    size: int
-    sha256: str
-    mirrors: tuple[str, ...] = ()
-
-    @property
-    def source(self) -> str:
-        return httpx.URL(self.url).host
-
-    @property
-    def urls(self) -> tuple[str, ...]:
-        return (self.url, *self.mirrors)
-
-
-def _wheel(tag: str, platform_tag: str, path: str, size: int, digest: str) -> Artifact:
+def _wheel(tag: str, platform_tag: str, path: str, size: int, digest: str) -> Download:
     name = f"pycolmap-4.2.1-{tag}-{tag}-{platform_tag}.whl"
-    official, *mirrors = (f"{base}{path}/{name}" for base in _PYPI_MIRRORS)
-    return Artifact(name, official, size, digest, tuple(mirrors))
+    return Download(name, size, digest, tuple(
+        Source(httpx.URL(base).host, f"{base}{path}/{name}") for base in _PYPI_MIRRORS))
+
+
+def _openmvs(name: str, size: int, digest: str) -> Download:
+    return Download(name, size, digest, (downloads.github(_OPENMVS_RELEASE + name),))
 
 
 _PYCOLMAP: Final = {
@@ -134,11 +109,9 @@ _PYCOLMAP: Final = {
 }
 _OPENMVS_RELEASE: Final = "https://github.com/cdcseacave/openMVS/releases/download/v2.4.0/"
 _OPENMVS: Final = {
-    "linux": Artifact("OpenMVS_Ubuntu_x64.zip", _OPENMVS_RELEASE + "OpenMVS_Ubuntu_x64.zip",
-                      165398013,
+    "linux": _openmvs("OpenMVS_Ubuntu_x64.zip", 165398013,
                       "7104ae1ddd6ca38fbca9e0e4a70b20af59e21e0b497eb7181c864fbf38ca8d00"),
-    "win32": Artifact("OpenMVS_Windows_x64.zip", _OPENMVS_RELEASE + "OpenMVS_Windows_x64.zip",
-                      22363227,
+    "win32": _openmvs("OpenMVS_Windows_x64.zip", 22363227,
                       "0c31660c15c9ebc4c106873cf67564d9570d404aef7a6403451da1b6178b2167"),
 }
 _WINDOWS: Final = Path("C:/Windows")
@@ -196,27 +169,6 @@ _STEPS: Final = {step: (stage, low, high) for step, stage, low, high in _SPANS}
 
 
 # This computer -----------------------------------------------------------------------------
-@functools.cache
-def _machine() -> str:
-    import platform
-
-    machine = platform.machine().lower()
-    return {"amd64": "x86_64", "x64": "x86_64"}.get(machine, machine)
-
-
-@functools.cache
-def _glibc() -> tuple[int, ...] | None:
-    try:
-        named = os.confstr("CS_GNU_LIBC_VERSION") or ""
-    except (ValueError, OSError, AttributeError):
-        return None
-    _, _, number = named.partition(" ")
-    try:
-        return tuple(map(int, number.split(".")[:2]))
-    except ValueError:
-        return None
-
-
 def _memory() -> tuple[int, int] | None:
     """Physical memory as (total, available) bytes, or None when unknown."""
     if sys.platform == "win32":
@@ -243,10 +195,10 @@ def _memory() -> tuple[int, int] | None:
         return None
 
 
-def artifacts() -> tuple[Artifact, Artifact] | None:
+def artifacts() -> tuple[Download, Download] | None:
     """The two files for this computer and Python, or None when it has no build."""
     wheel = _PYCOLMAP.get((sys.platform, sys.version_info[:2]))
-    if wheel is None or _machine() != "x86_64":
+    if wheel is None or computer.machine() != "x86_64":
         return None
     return wheel, _OPENMVS[sys.platform]
 
@@ -261,7 +213,7 @@ def _unsupported() -> str | None:
     if artifacts() is None:
         return "unsupported_platform"
     if sys.platform.startswith("linux"):
-        version = _glibc()
+        version = computer.glibc()
         if version is None or version < _MIN_GLIBC:
             return "glibc_too_old"
     if sys.platform == "win32" and _runtime_missing():
@@ -270,83 +222,6 @@ def _unsupported() -> str | None:
     if memory is not None and memory[0] < MIN_MEMORY:
         return "insufficient_memory"
     return None
-
-
-# Downloads ---------------------------------------------------------------------------------
-def _digest(path: Path, artifact: Artifact) -> bool:
-    try:
-        with os.fdopen(open_private_file(path, os.O_RDONLY), "rb") as stream:
-            return (os.fstat(stream.fileno()).st_size == artifact.size
-                    and hashlib.file_digest(stream, "sha256").hexdigest() == artifact.sha256)
-    except FileNotFoundError:
-        return False
-
-
-def _part(path: Path) -> Path:
-    return path.with_name(path.name + ".part")
-
-
-def _held(path: Path) -> int:
-    try:
-        return path.stat().st_size
-    except FileNotFoundError:
-        return 0
-
-
-def _fetch(client: httpx.Client, source: str, artifact: Artifact, stream: IO[bytes],
-           cancel: threading.Event, moved: Callable[[int], None]) -> None:
-    """Resume at the kept length from one source. Follow only GitHub's own asset redirects.
-
-    A source that stalls (`_STALL_BYTES` in `_STALL_SECONDS`) fails with ``network``.
-    """
-    done = stream.seek(0, os.SEEK_END)
-    if done > artifact.size:
-        done = stream.seek(0)
-        stream.truncate()
-    if done == artifact.size:
-        return
-    headers = {"Accept-Encoding": "identity"}
-    if done:
-        headers["Range"] = f"bytes={done}-"
-    first = url = httpx.URL(source)
-    for _ in range(5):
-        response = client.send(httpx.Request("GET", url, headers=headers), stream=True,
-                               follow_redirects=False)
-        try:
-            if response.has_redirect_location:
-                url = url.join(response.headers["location"])
-                if (url.scheme != first.scheme or url.host not in _REDIRECTS
-                        or url.port is not None or url.userinfo):
-                    raise EngineError(InstallError.NETWORK, "The download was redirected elsewhere")
-                continue
-            if response.status_code == 200:
-                done = stream.seek(0)
-                stream.truncate()
-            elif not (response.status_code == 206 and response.headers.get("content-range")
-                      == f"bytes {done}-{artifact.size - 1}/{artifact.size}"):
-                raise EngineError(InstallError.NETWORK, f"The download server answered "
-                                  f"{response.status_code}")
-            window, window_bytes = time.monotonic(), 0
-            for chunk in response.iter_raw(64 * 1024):
-                window_bytes += len(chunk)
-                if time.monotonic() - window > _STALL_SECONDS:
-                    if window_bytes < _STALL_BYTES:
-                        raise EngineError(InstallError.NETWORK, "The download is too slow")
-                    window, window_bytes = time.monotonic(), 0
-                if cancel.is_set():
-                    raise EngineError(InstallError.CANCELLED, "Cancelled")
-                if len(chunk) > artifact.size - done:
-                    raise EngineError(InstallError.CHECKSUM, "The download is larger than expected")
-                stream.write(chunk)
-                done += len(chunk)
-                moved(len(chunk))
-            stream.flush()
-            if done != artifact.size:
-                raise EngineError(InstallError.NETWORK, "The download stopped early. Retry")
-            return
-        finally:
-            response.close()
-    raise EngineError(InstallError.NETWORK, "Too many redirects")
 
 
 # Unpacking and the finished model ----------------------------------------------------------
@@ -574,8 +449,7 @@ class ColmapOpenMVS:
         self._lock = threading.Lock()
         self._installing: tuple[str, float] | None = None
         self._failed: str | None = None
-        self._received = 0
-        self._samples: collections.deque[tuple[float, int]] = collections.deque(maxlen=64)
+        self._fetching: dict[str, Any] = {}
 
     def _ensure_root(self) -> None:
         ensure_private_directory(self.data_dir / "engines")
@@ -589,31 +463,21 @@ class ColmapOpenMVS:
         reason = _unsupported()
         if reason is not None:
             return EngineState(state=EngineStatus.UNSUPPORTED, reason=reason, **common)
-        files = cast(tuple[Artifact, Artifact], artifacts())
+        files = cast(tuple[Download, Download], artifacts())
         missing = tuple(
-            DownloadItem(item.name, item.size - min(_held(_part(self.root / item.name)),
-                                                    item.size), item.source, url=item.url)
-            for item in files if _held(self.root / item.name) != item.size)
+            _shown(item, downloads.missing(self.root / item.name, item)) for item in files
+            if not _complete(self.root / item.name, item))
         with self._lock:
-            installing, failed = self._installing, self._failed
+            installing, failed, fetching = self._installing, self._failed, self._fetching
         if installing is not None:
-            return EngineState(state=installing[0], percent=installing[1], download=missing,
-                               **common, **self._speed())
+            shown: dict[str, Any] = {"download": missing, **fetching}
+            return EngineState(state=installing[0], percent=installing[1], **common, **shown)
         if not missing:
             return EngineState(state=EngineStatus.READY, **common)
         if failed is not None:
             return EngineState(state=EngineStatus.DOWNLOAD_FAILED, reason=failed, download=missing,
                                **common)
         return EngineState(state=EngineStatus.NEEDS_DOWNLOAD, download=missing, **common)
-
-    def _speed(self) -> dict[str, Any]:
-        """Bytes on disk so far and the rate over the last few seconds."""
-        with self._lock:
-            received, samples = self._received, list(self._samples)
-        rate = None
-        if len(samples) > 1 and samples[-1][0] > samples[0][0]:
-            rate = (samples[-1][1] - samples[0][1]) / (samples[-1][0] - samples[0][0])
-        return {"received_bytes": received, "bytes_per_second": rate}
 
     def add_file(self, path: Path) -> str:
         """Take a file the user downloaded by hand: copied in only if it matches a pin.
@@ -626,16 +490,16 @@ class ColmapOpenMVS:
         if _unsupported() is not None:
             raise EngineError("engine_not_ready", "This computer cannot run the engine")
         size = path.stat().st_size
-        for item in cast(tuple[Artifact, Artifact], artifacts()):
+        for item in cast(tuple[Download, Download], artifacts()):
             if item.size != size:
                 continue
             self._ensure_root()
-            part = _part(self.root / item.name)
+            part = downloads.partial(self.root / item.name)
             part.unlink(missing_ok=True)
             with open(path, "rb") as source, os.fdopen(
                     open_private_file(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL), "wb") as sink:
                 shutil.copyfileobj(source, sink, 1024 * 1024)
-            if _digest(part, item):
+            if downloads.matches(part, item):
                 os.replace(part, self.root / item.name)
                 with self._lock:
                     self._failed = None
@@ -647,19 +511,18 @@ class ColmapOpenMVS:
         """Download what is missing, resume partial files, then check both pins."""
         if _unsupported() is not None:
             raise EngineError("engine_not_ready", "This computer cannot run the engine")
-        files = cast(tuple[Artifact, Artifact], artifacts())
+        files = cast(tuple[Download, Download], artifacts())
         with self._lock:
             if self._installing is not None:
                 raise EngineError("engine_not_ready", "The download is already running")
             self._installing, self._failed = (EngineStatus.DOWNLOADING, 0.0), None
+            self._fetching = {}
         try:
             try:
                 self._install(files, progress, cancel)
             except OSError as error:
                 raise _install_error(InstallError.DISK_FULL if _full(error)
                                      else InstallError.NETWORK) from None
-            except httpx.HTTPError:
-                raise _install_error(InstallError.NETWORK) from None
         except EngineError as error:
             with self._lock:
                 self._failed = (error.code if error.code in INSTALL_ERROR_KINDS
@@ -669,59 +532,47 @@ class ColmapOpenMVS:
             with self._lock:
                 self._installing = None
 
-    def _report(self, progress: Callable[[str, float], None], state: str,
-                percent: float) -> None:
-        with self._lock:
-            self._installing = (state, percent)
-        progress(state, percent)
-
-    def _install(self, files: tuple[Artifact, Artifact], progress: Callable[[str, float], None],
+    def _install(self, files: tuple[Download, Download], progress: Callable[[str, float], None],
                  cancel: threading.Event) -> None:
+        """Each file is fetched whatever becomes of the other, so a retry has less to do."""
         self._ensure_root()
-        wanted = [item for item in files if not _digest(self.root / item.name, item)]
+        wanted = [item for item in files if not downloads.matches(self.root / item.name, item)]
         for item in wanted:  # A complete file that fails its pin is fetched again.
             (self.root / item.name).unlink(missing_ok=True)
-        remaining = sum(item.size - min(_held(_part(self.root / item.name)), item.size)
-                        for item in wanted)
-        if shutil.disk_usage(self.root).free < remaining + _UNPACK:
+        kept = {item.name: item.size - downloads.missing(self.root / item.name, item)
+                for item in wanted}
+        total = sum(item.size for item in wanted)
+        if shutil.disk_usage(self.root).free < total - sum(kept.values()) + _UNPACK:
             raise _install_error(InstallError.DISK_FULL)
-        moved = [0]
-        with self._lock:
-            self._received = sum(min(_held(_part(self.root / item.name)), item.size)
-                                 for item in wanted)
-            self._samples.clear()
 
-        def advance(count: int) -> None:
-            moved[0] += count
+        def report(now: downloads.Progress | None = None) -> None:
+            if now is not None:
+                kept[now.name] = now.received
+            state = (EngineStatus.VERIFYING if now is not None and now.received == now.size
+                     else EngineStatus.DOWNLOADING)
+            received = sum(kept.values())
+            percent = 100.0 * received / max(1, total)
             with self._lock:
-                self._received += count
-                self._samples.append((time.monotonic(), self._received))
-                while self._samples and self._samples[0][0] < time.monotonic() - 5:
-                    self._samples.popleft()
-            self._report(progress, EngineStatus.DOWNLOADING,
-                         100.0 * moved[0] / max(1, remaining))
+                self._installing = (state, percent)
+                self._fetching = {
+                    "download": tuple(_shown(item, item.size) for item in wanted),
+                    "received_bytes": received,
+                    "bytes_per_second": None if now is None else now.rate,
+                    "retry_in": None if now is None else now.retry_in}
+            progress(state, percent)
 
-        self._report(progress, EngineStatus.DOWNLOADING, 0.0)
-        timeout = httpx.Timeout(_STALL_SECONDS, connect=15.0)
-        with httpx.Client(**provider_options({"timeout": timeout})) as client:
-            for item in wanted:
-                part = _part(self.root / item.name)
-                with os.fdopen(open_private_file(part, os.O_RDWR | os.O_CREAT), "r+b") as stream:
-                    _fetch_any(client, item, stream, cancel, advance)
-                if _digest(part, item):  # Done, whatever becomes of the next one.
-                    os.replace(part, self.root / item.name)
-        damaged = False
-        for index, item in enumerate(wanted):
-            if cancel.is_set():
-                raise _install_error(InstallError.CANCELLED)
-            self._report(progress, EngineStatus.VERIFYING, 100.0 * index / len(wanted))
-            if not _digest(self.root / item.name, item):
-                # Never resumed: the next attempt fetches it from the start.
-                _part(self.root / item.name).unlink(missing_ok=True)
-                damaged = True
-        if damaged:
-            raise _install_error(InstallError.CHECKSUM)
-        self._report(progress, EngineStatus.VERIFYING, 100.0)
+        report()
+        problems: list[Problem] = []
+        for item in wanted:
+            try:
+                downloads.fetch(item, self.root / item.name, report=report,
+                                cancelled=cancel.is_set)
+            except DownloadError as error:
+                problems.append(error.problem)
+                if error.problem is Problem.CANCELLED:
+                    break
+        if problems:
+            raise _install_error(InstallError(problems[-1]))
 
     def run(self, photos: Sequence[Path], work: Path, detail: Detail, progress: Progress,
             cancel: threading.Event, notes: Notes | None = None) -> Path:
@@ -736,10 +587,10 @@ class ColmapOpenMVS:
             raise EngineError("insufficient_memory", "Not enough free memory for this detail")
         if shutil.disk_usage(work).free < _RUN_DISK:
             raise EngineError("disk_full", "Not enough free disk space")
-        wheel, openmvs = cast(tuple[Artifact, Artifact], artifacts())
+        wheel, openmvs = cast(tuple[Download, Download], artifacts())
         progress(Stage.PREPARING, 0.0, None)
         for item in (wheel, openmvs):  # Both pins, every run, before anything executes.
-            if not _digest(self.root / item.name, item):
+            if not downloads.matches(self.root / item.name, item):
                 (self.root / item.name).unlink(missing_ok=True)
                 raise EngineError("engine_not_ready", "The engine download is missing or "
                                   "damaged. Download it again")
@@ -961,21 +812,18 @@ def _span(event: dict[str, object]) -> tuple[Stage, float, float] | None:
         return None
 
 
-def _fetch_any(client: httpx.Client, artifact: Artifact, stream: IO[bytes],
-               cancel: threading.Event, moved: Callable[[int], None]) -> None:
-    """Try each source in turn, keeping what earlier ones delivered (same bytes, same pin)."""
-    failure: EngineError | None = None
-    for source in artifact.urls:
-        try:
-            _fetch(client, source, artifact, stream, cancel, moved)
-            return
-        except EngineError as error:
-            if error.code != InstallError.NETWORK:
-                raise
-            failure = error
-        except httpx.HTTPError:
-            failure = _install_error(InstallError.NETWORK)
-    raise failure or _install_error(InstallError.NETWORK)
+def _shown(item: Download, size: int) -> DownloadItem:
+    """``size`` bytes of a file, with its official address."""
+    url = item.sources[0].url
+    return DownloadItem(item.name, size, httpx.URL(url).host, url=url)
+
+
+def _complete(path: Path, item: Download) -> bool:
+    """Whether the file has its full size. ``run`` checks its bytes."""
+    try:
+        return path.stat().st_size == item.size
+    except FileNotFoundError:
+        return False
 
 
 def _install_error(code: InstallError) -> EngineError:

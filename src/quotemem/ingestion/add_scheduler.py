@@ -29,12 +29,11 @@ A Writer transaction it had begun finishes or rolls back as a whole.
 
 from __future__ import annotations
 
-import logging
 import random
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Never, Protocol
@@ -56,12 +55,11 @@ from quotemem.api.completion_recovery import (
     CompletionRecoveryResponseV3,
     CompletionResumeRequestV2,
     CompletionResumeRequestV3,
-    QuarantineSkipRequestV1,
-    QuarantineSkipResponseV1,
 )
-from quotemem.core.add_outcome import AddOutcomeV1
-from quotemem.core.artifacts import SessionProviderFailureResultIndexV1
+from quotemem.core import service_log
+from quotemem.core.add_outcome import AddOutcomeV1, AddWaitingV1
 from quotemem.core.bootstrap import InitializedWorkspace
+from quotemem.core.clock import now_ms
 from quotemem.core.controls import (
     ControlRowV1,
     FinalizeBudgetRefusalV4,
@@ -85,6 +83,7 @@ from quotemem.core.request_budget import (
     request_budget,
 )
 from quotemem.core.run_inputs import MessagesRequestPayloadV1
+from quotemem.core.storage_faults import is_passing, storage_fault
 from quotemem.core.timing import FinalizeCompletion
 from quotemem.ingestion.add_owner import OwnerExecutor, OwnerStalled, OwnerStopped, StopCause
 from quotemem.ingestion.authorization import check_add_grant
@@ -97,6 +96,7 @@ from quotemem.ingestion.service import (
     current_completion_wait_deadline,
     reconcile_add_admission,
 )
+from quotemem.providers.adapters import ProviderError
 from quotemem.providers.auth import AuthRequest, PrincipalGrant
 from quotemem.service.auth import BenchExactUserAuth
 from quotemem.service.bench_workers import (
@@ -107,22 +107,35 @@ from quotemem.service.bench_workers import (
     RetiredOwnerJoined,
     WorkCancellation,
 )
-from quotemem.service.forget_hooks import unattended_server
 from quotemem.service.request_measurement import (
     MeasurementCollector,
     observe_add_completion,
     observe_add_result,
 )
 from quotemem.service.resource_observer import ResourceCycle, ResourceObserver
-from quotemem.store.add_outcome import read_add_outcome, read_completed_add
+from quotemem.store.add_outcome import (
+    is_read_again,
+    left_unread,
+    read_add_outcome,
+    read_completed_add,
+    retried_add,
+    waiting_of,
+    waiting_value,
+    words_left,
+)
 from quotemem.store.domain import DOMAIN_ADAPTERS
 from quotemem.store.failures import is_runtime_failure
 from quotemem.store.finalize_privacy import held_ticket, privacy_rebase_scope
 from quotemem.store.finalize_ticket import FinalizeLeaseTicket
+from quotemem.store.forget_request import awaited, end_awaited
 from quotemem.store.indexed import IndexedReader
 from quotemem.store.owner_lease import bind_finalize_pool, pause_finalize, resume_finalize
-from quotemem.store.owner_pause import PauseKind, paused_index, provider_outage
-from quotemem.store.quarantine_skip import skip_quarantined_cycle
+from quotemem.store.owner_pause import (
+    current_pause,
+    paused_index,
+    provider_outage,
+    stored_since,
+)
 from quotemem.store.read_model import StoreReadModel
 from quotemem.store.request_completion import (
     completed_prefix,
@@ -132,6 +145,7 @@ from quotemem.store.request_completion import (
     read_budget,
     resume_budget,
 )
+from quotemem.store.set_aside import reread_checked, set_aside_cycle
 
 SCOPED_REFUSALS = frozenset({
     "index_rebuilding", "scope_denied", "erasure_in_progress", "lease_lost",
@@ -156,6 +170,17 @@ non-QuoteMem exception is an unknown defect and is isolated as ``internal_error`
 ``quotemem.store.failures``) that no component parked is quarantined the same way:
 its bounded automatic resumes replay it, and every other scope keeps running.
 """
+
+
+def head_at_fault(error: BaseException) -> bool:
+    """Whether a saved Add cannot be ordered for a reason of its own: its text, its record or
+    a defect. A provider that answers nobody, a disk and privacy work hold everybody."""
+    if is_runtime_failure(error) or is_passing(error):
+        return False
+    if isinstance(error, ProviderError):
+        return not error.outage
+    return not isinstance(error, QuoteMemError) or error.code in INTEGRITY_FAILURES
+
 
 DISCOVERY_SKIP = SCOPED_REFUSALS | frozenset({
     "unsupported_variant", "reception_stale", "finalize_pending", "repair_required",
@@ -235,7 +260,7 @@ RECOVERY_JOIN_SECONDS = 2.0
 """Longest wait of a request for a concurrent automatic recovery to finish."""
 
 ACCESS_RESUME_FIRST_SECONDS = 15
-"""Initial wait after a key refusal or a temporary statement embedding failure."""
+"""Initial wait before a resume that uses up none of the owner's (``provider_outage``)."""
 
 ACCESS_RESUME_MAX_SECONDS = 60
 """Longest wait between provider outage retries: AMLB's longest honored Retry-After.
@@ -246,29 +271,11 @@ The wait doubles from ``ACCESS_RESUME_FIRST_SECONDS`` up to this cap, so the
 """
 
 
-_EXTRACTION_KIND: PauseKind = "extract"
-"""Provider stage to which the shorter unattended recovery limit applies."""
-
-_EXTRACTION_RESUMES = 3
-"""Counted automatic retries for an unanswered extraction on an unattended server."""
-
-
-def _extraction_limit(pause: SessionProviderFailureResultIndexV1) -> int | None:
-    """Limit automatic extraction retries while preserving explicit repair and access waits."""
-    if (pause.provider_call_kind != _EXTRACTION_KIND
-            or provider_outage(pause) or not unattended_server()):
-        return None
-    failure = pause.provider_failure
-    if failure is not None and failure.error_class == "client_error":
-        return 0
-    return _EXTRACTION_RESUMES
-
-
 def access_resume_delay_ms(recovery_count: int) -> int:
-    """The quiet time before retrying a key refusal or a statement embedding outage.
+    """The quiet time before the resume of a pause that uses up none (``provider_outage``).
 
     Args:
-        recovery_count: Counted resumes, or the attempt number for an embedding outage.
+        recovery_count: The owner's attempt number.
 
     Returns:
         int: Milliseconds to wait before retrying the same provider.
@@ -276,20 +283,37 @@ def access_resume_delay_ms(recovery_count: int) -> int:
     seconds = ACCESS_RESUME_FIRST_SECONDS * 2 ** min(recovery_count, 8)
     return min(ACCESS_RESUME_MAX_SECONDS, seconds) * 1000
 
+
+STALLED_RESUMES = 3
+"""Resumes after which a stopped owner that got no further since the last one is set aside
+(``store.set_aside``)."""
+
+REREAD_FIRST_SECONDS = 15 * 60
+"""Wait before the messages of a request set aside are read again while the service runs on."""
+
+REREAD_MAX_SECONDS = 24 * 3600
+"""Longest such wait: it doubles with every try."""
+
+
+REREAD_YIELD_SECONDS = 15.0
+"""The longest an Add waits behind a message that is being read again: time enough for a
+healthy provider, so a user who saves often has such messages read too."""
+
+UNREAD_IN_A_ROW = 2
+"""New Adds in a row that could not be read, after which one that is read tells that the models
+answer again, and not only that its own message is another one."""
+
+
+def reread_due(waiting: AddWaitingV1, now: int, changed_at: int) -> bool:
+    """Whether a request's waiting messages may be read again: at once after a start (a new
+    version, a provider that is back) or a change of the models, later after ever longer
+    waits. A clock that went back counts as time gone by."""
+    wait = min(REREAD_FIRST_SECONDS * 2 ** min(waiting.tries - 1, 16), REREAD_MAX_SECONDS)
+    return waiting.tried_at < changed_at or not (
+        waiting.tried_at <= now < waiting.tried_at + wait * 1000)
+
+
 _PAGE = 128
-
-
-def _trace(reason: FailureReason) -> str:
-    """Render a failure's whole retained causal trace as ``file:line:function`` chains.
-
-    Every part is code-owned (file names, lines, functions, exception types and
-    codes), so the rendering stays content-free like `describe`.
-    """
-    return " <- ".join(
-        f"{entry.relation} {entry.code or entry.exception_type} ["
-        + " > ".join(f"{name}:{line}:{function}" for name, line, function in entry.frames)
-        + "]" for entry in reason.trace
-    )
 
 
 @dataclass
@@ -337,6 +361,17 @@ class RetryBackoff:
         return ceiling * (1.0 + self.jitter()) / 2.0
 
 
+@dataclass(slots=True)
+class _Check:
+    """What the runs of one check left to the next (``AddController._execute_check``)."""
+
+    learned_by: str | None = None
+    """The owner whose memories were checked."""
+    failed: int = 0
+    due: float = 0.0
+    """The monotonic time of the next run."""
+
+
 class OwnerScheduling:
     """The pool fences explicit recovery uses; it grants no durable authority by itself.
 
@@ -355,10 +390,6 @@ class OwnerScheduling:
     def issue_join_proof(self, work: BenchWork) -> RetiredOwnerJoined:
         """Issue proof that the retired owner's callbacks actually joined."""
         return self._controller.pool.retired_owner_join(work)
-
-    def check_join_proof(self, joined: RetiredOwnerJoined) -> None:
-        """Validate an issued join proof against the current pool inventory."""
-        self._controller.pool.validate_retired_owner_join(joined)
 
     def resume(self, joined: RetiredOwnerJoined) -> None:
         """Release the fence after the Writer committed the durable resume, then resubmit."""
@@ -425,7 +456,7 @@ class AddController:
         reserved: int = DEFAULT_BENCH_WORK_CAPACITY.reserved,
         per_user: int = DEFAULT_BENCH_WORK_CAPACITY.per_user,
         pending: int = DEFAULT_BENCH_WORK_CAPACITY.pending,
-        clock: Callable[[], int] = lambda: time.time_ns() // 1_000_000,
+        clock: Callable[[], int] = now_ms,
         measurement: MeasurementCollector | None = None,
         completion_work_budget_ms: int | None = None,
     ) -> None:
@@ -450,6 +481,8 @@ class AddController:
         self._reception_changed = threading.Event()
         ready.writer.add_admission.set_change_callback(self._reception_changed.set)
         self._reception: AddService | None = None
+        self.after_reread: Callable[[str, str, str], None] | None = None
+        """What follows an Add read again: ``(user_id, session_id, request_id)``."""
         self._progress = 0
         self._activity: dict[str, _ScopeActivity] = {}
         # Bounded optimizations; a miss always revalidates durable state.
@@ -457,8 +490,18 @@ class AddController:
         self._cache_limit = pending
         self._owner_budgets: OrderedDict[tuple[str, int], RequestBudget] = OrderedDict()
         self._retry_backoff = RetryBackoff()
+        self._check_backoff = RetryBackoff(cap_seconds=REREAD_FIRST_SECONDS)
         self._retries: OrderedDict[str, int] = OrderedDict()
-        self._resumed: set[str] = set()
+        self._changed_at = clock()
+        self._unread_in_a_row = 0
+        # The owners of messages that are read again: since when an Add waits behind each, and
+        # which of them end for it (`_give_way`).
+        self._behind: dict[str, float] = {}
+        self._giving_way: set[str] = set()
+        # The checks that are not over, by the part their record names (`_submit_checks`).
+        self._checks: dict[str, _Check] = {}
+        # The privacy epochs of a user at which every waiting record had words left.
+        self._words_left: dict[str, tuple[object, ...]] = {}
         self._failure = threading.Event()
         self._failure_reason: FailureReason | None = None
         self._refusal_reason: FailureReason | None = None
@@ -485,8 +528,9 @@ class AddController:
             ready.runtime.workspace, ready.writer.entities, tenant_id=ready.writer.tenant_id,
         )
         self._pool = BenchWorkPool(
-            self._execute, on_failure=self._fail, workers=workers, reserved=reserved,
-            per_user=per_user, pending=pending,
+            self._execute, on_failure=self._fail,
+            asked_by=lambda work: ready.writer.add_admission.asked_by(work.run_id),
+            workers=workers, reserved=reserved, per_user=per_user, pending=pending,
         )
         bind_finalize_pool(ready.writer, self._pool)
         self._recovery = recovery(OwnerScheduling(self))
@@ -612,16 +656,17 @@ class AddController:
             self._pool.cancel_scope(scope.scope_id)
             # The quarantined scope's failure must not keep every other scope's
             # Search and health refused behind a closed read model.
-            self._restore_reads()
+            try:
+                self._publisher.recover_if_needed()
+            except Exception as reads_error:
+                if not is_passing(reads_error):
+                    raise
         except Exception as settlement_error:
             raise QuoteMemError(
                 "service_unhealthy", "Scope failure could not be durably isolated",
             ) from settlement_error
         self._record_refusal("scope", error)
-        reason = failure_reason("scope", error)
-        logging.getLogger(__name__).warning(
-            "Scope operation refused%s; trace: %s", describe(reason), _trace(reason),
-        )
+        service_log.fault(service_log.Place.SCOPE, error)
 
     # Owner invocations ---------------------------------------------------------------------
 
@@ -642,13 +687,33 @@ class AddController:
 
         An invocation a process stop cancelled (`interrupt`) settles nothing, however it
         ended: its owner stays as durable as a crash would leave it, for the next start.
+
+        A disk that fails is nobody's work: whatever it interrupted is invoked again after
+        the same delay, for as long as the disk stays full or broken.
         """
-        if work.kind == "reception":
-            return self._execute_reception(work, cancellation)
+        try:
+            self._publisher.recover_if_needed()
+            if work.kind == "reception":
+                return self._execute_reception(work, cancellation)
+            if work.kind == "check":
+                return self._execute_check(work)
+            return self._execute_finalize(work, cancellation)
+        except BaseException as error:
+            if self._halt.cancelled:
+                return BenchWorkOutcome("retry_later")
+            if is_passing(error):
+                return self._retry_later("execute", error, work, None, cancellation)
+            return BenchWorkOutcome("fatal", failure_reason("execute", error))
+
+    def _execute_finalize(
+        self, work: BenchWork, cancellation: WorkCancellation,
+    ) -> BenchWorkOutcome:
+        """Invoke one finalize owner; a disk's fault propagates to ``_execute``."""
         scope = ScopeV1(scope_kind="user", scope_id=work.scope_id)
         budget: RequestBudget | None = None
         deadline_at: int | None = None
         try:
+            again = retried_add(self._ready.writer, scope, work.run_id) is not None
             selected = read_budget(self._ready.writer, scope, work.run_id)
             if selected is not None and isinstance(selected.value, FinalizeBudgetRefusalV4):
                 self._pool.retire_owner(work)
@@ -663,7 +728,7 @@ class AddController:
                 budget = self._owner_budget(work.run_id, selected.version, deadline_at)
             # Worker ownership is independent of every HTTP waiter. Repeated
             # invocations keep the same persisted allowance and clock mapping.
-            with self._invocation_budget(budget):
+            with self._invocation_budget(work, budget, cancellation):
                 self._execute_owned(work, cancellation)
             with self._condition:
                 self._retries.pop(work.run_id, None)
@@ -674,6 +739,8 @@ class AddController:
             if (current["scope_kind"], current["scope_id"]) != ("user", work.scope_id):
                 raise QuoteMemError("binding_mismatch", "Drained work changed its exact scope")
             if current["status"] == "succeeded":
+                if not again:
+                    self._note_read(not left_unread(self._ready.writer, scope, work.run_id))
                 return BenchWorkOutcome("ok")
             if self._halt.cancelled:
                 return BenchWorkOutcome("retry_later")
@@ -690,11 +757,13 @@ class AddController:
                 # ``delivery_busy``, a refused checkpoint, a submission the closed pool
                 # refused), the next start redoes it; the stop decides nothing here.
                 return BenchWorkOutcome("retry_later")
+            if storage_fault(error) is not None:
+                raise
             if is_runtime_failure(error):
                 return BenchWorkOutcome("fatal", failure_reason("execute", error))
-            if self._cancelled(work.run_id):
-                # A forget cancelled this owner while it ran: its
-                # refused action is that cancellation, never a scope fault.
+            if self._called_off(work.run_id):
+                # A forget or a deletion cancelled this owner while it ran, or it ends for the
+                # Adds behind it: its refused action is that, never a scope fault.
                 return BenchWorkOutcome("settled_failure", failure_reason("execute", error))
             if budget is not None and isinstance(error, QuoteMemError) and (
                 error.code in _BUDGET_REFUSALS
@@ -707,14 +776,16 @@ class AddController:
                     if budget.cancelled or self._is_allowance_ended(scope, work.run_id):
                         return self._settle_ended_allowance(scope, work.run_id)
                 except BaseException as settlement_error:
+                    if storage_fault(settlement_error) is not None:
+                        raise
                     return BenchWorkOutcome("fatal", failure_reason("budget", settlement_error))
             if isinstance(error, QuoteMemError) and error.code not in INTEGRITY_FAILURES:
-                self._record_refusal("scope", error)
-                self._back_off(work.run_id, deadline_at, cancellation)
-                return BenchWorkOutcome("retry_later", failure_reason("execute", error))
+                return self._retry_later("execute", error, work, deadline_at, cancellation)
             try:
                 self._quarantine_error(scope, error, owner_run_id=work.run_id)
             except BaseException as settlement_error:
+                if storage_fault(settlement_error) is not None:
+                    raise
                 return BenchWorkOutcome("fatal", failure_reason("quarantine", settlement_error))
             return BenchWorkOutcome("settled_failure", failure_reason("execute", error))
 
@@ -746,41 +817,44 @@ class AddController:
             if self._halt.cancelled:
                 # A process stop: the saved head is indexed after the next start.
                 return BenchWorkOutcome("retry_later")
-            if is_runtime_failure(error):
+            if is_runtime_failure(error) and storage_fault(error) is None:
                 return BenchWorkOutcome("fatal", failure_reason("reception", error))
             # Any other refusal, an integrity failure or a defect included, belongs
             # to this one scope's saved head: it is retried at the owner backoff's
             # spaced times, never by withdrawing every other user of the workspace.
-            # The retry's ``resume_received`` rebuilds a read model its failed save
-            # left closed before it reads anything.
             self._record_refusal("reception", error)
-            self._back_off(work.run_id, None, cancellation)
+            queue = self._ready.writer.add_admission
+            at_fault = head_at_fault(error)
+            if isinstance(error, ProviderError):
+                detail = error.diagnostics
+                queue.refused(work.scope_id, work.run_id, error.error_class,
+                              None if detail is None else detail.attempts[-1].status_code)
+            elif at_fault:
+                queue.refused(work.scope_id, work.run_id, None, None)
+            if self._back_off(work.run_id, None, cancellation) >= STALLED_RESUMES and at_fault:
+                queue.defer(work.scope_id, work.run_id)
             return BenchWorkOutcome("retry_later", failure_reason("reception", error))
 
-    def _restore_reads(self) -> None:
-        """Rebuild the shared read model after a quarantined scope failure failed it closed.
-
-        A scoped write that reached storage and then failed leaves the read model
-        closed for every scope (``Writer.write_scope``): every Search and the
-        health check would refuse until something rebuilt it. Once the failure
-        is durably quarantined, its worker rebuilds it here, outside the Writer
-        mutex and every read callback, from durable state. Ordinary retryable
-        refusals never rebuild: a privacy operation owns its own closed window.
-        A healthy read model costs one generation read.
-
-        Raises:
-            QuoteMemError: ``service_unhealthy`` when the read model is closed, was
-                withdrawn by a repeated publication failure or cannot be rebuilt:
-                that is a runtime failure.
-        """
-        self._publisher.recover_if_needed()
+    def _retry_later(
+        self, site: str, error: BaseException, work: BenchWork, deadline_at: int | None,
+        cancellation: WorkCancellation,
+    ) -> BenchWorkOutcome:
+        """Return work for another invocation after the owner's next backoff delay."""
+        self._record_refusal("scope", error)
+        self._back_off(work.run_id, deadline_at, cancellation)
+        return BenchWorkOutcome("retry_later", failure_reason(site, error))
 
     def _cancelled(self, owner_run_id: str) -> bool:
-        """Whether a forget cancelled the owner: its Run failed ``erase_fenced``."""
+        """Whether a forget or a deletion of the user cancelled the owner: its Run failed
+        ``erase_fenced`` or ``consent_fenced``."""
         owner = self._ready.writer.get_row("run", owner_run_id)
-        return owner is not None and (owner["status"], owner["failure_code"]) == (
-            "failed", "erase_fenced",
-        )
+        return owner is not None and owner["status"] == "failed" and (
+            owner["failure_code"] in {"erase_fenced", "consent_fenced"})
+
+    def _called_off(self, owner_run_id: str) -> bool:
+        """Whether the owner's work is not wanted any more: a forget or a deletion cancelled
+        it, or it ends for the Adds behind it (`_give_way`)."""
+        return owner_run_id in self._giving_way or self._cancelled(owner_run_id)
 
     def _owner_budget(self, owner_run_id: str, version: int, deadline_at: int) -> RequestBudget:
         """Map one durable allowance version to the cooperative budget of its invocations."""
@@ -800,14 +874,18 @@ class AddController:
             return budget
 
     @contextmanager
-    def _invocation_budget(self, budget: RequestBudget | None) -> Iterator[None]:
+    def _invocation_budget(
+        self, work: BenchWork, budget: RequestBudget | None, cancellation: WorkCancellation,
+    ) -> Iterator[None]:
         """Run one invocation under a budget of its own: the owner's allowance, and the stop.
 
         The owner's allowance budget is shared by all of its invocations, and its
         cancellation means the allowance ended, so a stop must never cancel it. The
         invocation's own budget ends at the same deadline, with the allowance's
-        cancellation and with a process stop (``_halt``). Every model call binds its
-        send budget under the current one, so a stop closes the calls in flight.
+        cancellation, with a process stop (``_halt``) and with the owner itself, once it is
+        called off: its replies are never stored, and an erasure or the Adds behind it
+        wait for whoever still reads the scope. Every model call binds its send budget
+        under the current one, so each of these closes the calls in flight.
         An owner without an allowance (no ``finalize_budget``) keeps none.
         """
         if budget is None:
@@ -816,8 +894,13 @@ class AddController:
             return
         budget.check()
         own = RequestBudget(max(budget.until_deadline(), _MIN_INVOCATION_SECONDS))
+
+        def ended() -> None:
+            if self._called_off(work.run_id):
+                own.cancel()
+
         with budget.on_cancel(own.cancel), self._halt.on_cancel(own.cancel), \
-                request_budget(own):
+                cancellation.on_cancel(ended), request_budget(own):
             own.check()
             yield
 
@@ -917,7 +1000,7 @@ class AddController:
 
     def _back_off(
         self, run_id: str, deadline_at: int | None, cancellation: WorkCancellation,
-    ) -> None:
+    ) -> int:
         """Hold a retryable refusal's invocation for the owner's next backoff delay.
 
         The invocation stays active meanwhile, so neither a waiting Add nor
@@ -927,6 +1010,9 @@ class AddController:
         the next invocation retires the owner as exhausted. Cancellation,
         withdrawal, drain and a failed runtime end it early. An invocation that
         returns without a refusal forgets the owner's count.
+
+        Returns:
+            How often the work was refused in a row before this time.
         """
         with self._condition:
             retry = self._retries.pop(run_id, -1) + 1
@@ -944,8 +1030,9 @@ class AddController:
             ):
                 remaining = until - time.monotonic()
                 if remaining <= 0:
-                    return
+                    break
                 self._condition.wait(remaining)
+        return retry
 
     # Allowance -----------------------------------------------------------------------------
 
@@ -1094,13 +1181,20 @@ class AddController:
     # Synchronous Add -----------------------------------------------------------------------
 
     def _automatic_resume_owner(self, scope: ScopeV1, owner_run_id: str) -> bool:
-        """Resume an eligible stopped owner through the existing recovery proofs.
+        """Resume a stopped owner through the recovery proofs, or set its cycle aside.
 
-        True means this owner may continue automatically, including a callback
+        An owner that waits for its provider is resumed without an end: nobody could go
+        on. Any other is resumed while that brings it further. One that got no further
+        since its last resume, after ``STALLED_RESUMES`` of them or a whole allowance, one
+        whose output was refused as a whole, and one at the shared resume bound is set
+        aside (``store.set_aside``), so that the Adds behind it go on. So is one that reads a
+        message again, as soon as it stops while an Add waits (`_gives_way`).
+
+        True means the scope goes on by itself, including a callback
         still joining or a concurrently changed selection. The HTTP caller must
         answer retryable delivery_busy, retaining the Add's original queue turn.
-        False leaves a live owner alone or requires explicit repair: the shared
-        resume bound, privacy, parity and corrupt recovery proofs never yield to
+        False leaves a live owner alone or requires explicit repair: privacy, parity and
+        corrupt recovery proofs never yield to
         automatic retries. This method never waits for an active owner to join.
         """
         if not self._recovery_lock.acquire(blocking=False):
@@ -1127,36 +1221,20 @@ class AddController:
             ended = isinstance(value, FinalizeBudgetRefusalV4) or (
                 value.state == "exhausted" or self._clock() >= value.deadline_at
             )
-            if not quarantined and not provider_paused and not ended:
+            stopped = quarantined or provider_paused or ended
+            yields = self._gives_way(scope, owner_run_id, stopped=stopped)
+            if not stopped and not yields:
                 return False
             pause = (
                 paused_index(writer, owner_run_id) if provider_paused and not quarantined else None
             )
             outage = pause is not None and provider_outage(pause[1])
-            if not quarantined and not outage and unattended_server():
-                # A malformed output already used the adapter's regenerations. Allow
-                # one fresh window, then leave the original owner for explicit repair.
-                if isinstance(value, FinalizeBudgetRefusalV4) and value.recovery_count:
-                    return False
-                if pause is not None and (limit := _extraction_limit(pause[1])) is not None:
-                    if value.recovery_count >= limit:
-                        return False
-                    if self._clock() < owner["updated_at"] + access_resume_delay_ms(
-                        value.recovery_count,
-                    ):
-                        return True
-            if value.recovery_count >= MAX_AUTOMATIC_RESUMES and not outage:
-                # The release that runs now may get past what stopped an earlier one: an
-                # owner this process has not resumed yet is tried once more.
-                if not quarantined or owner_run_id in self._resumed:
-                    return False
-            self._resumed.add(owner_run_id)
             # Pace uncounted pauses by the durable attempt, including after restart.
-            if outage and self._clock() < owner["updated_at"] + access_resume_delay_ms(
-                owner["attempt"],
+            if outage and not yields and self._clock() < owner["updated_at"] + (
+                access_resume_delay_ms(owner["attempt"])
             ):
                 return True
-            if (value.erase_epoch, value.consent_epoch) != (
+            if not yields and (value.erase_epoch, value.consent_epoch) != (
                 writer.get_counter(f"erase_epoch:{scope.scope_id}"),
                 writer.get_counter(f"consent_epoch:{scope.scope_id}"),
             ):
@@ -1192,7 +1270,12 @@ class AddController:
                 )
 
             try:
-                if quarantined:
+                if yields or not outage and self._gets_no_further(
+                    owner_run_id, value, ended=ended,
+                ):
+                    if not self._set_aside(scope, owner_run_id):
+                        return True
+                elif quarantined:
                     # This path proves the original quarantine cycle and
                     # rejects parity failures and any active privacy fence.
                     self._recovery.repair_quarantine(scope, resume_request(selected))
@@ -1211,8 +1294,6 @@ class AddController:
                         owner_attempt=observed.owner_attempt,
                         child_attempt=observed.child_attempt,
                     ))
-                elif isinstance(value, FinalizeBudgetRefusalV4):
-                    self._recovery.resume_refused(scope, resume_request(selected))
                 else:
                     if not self._retire_exhausted_budget(scope, owner_run_id):
                         return True
@@ -1241,6 +1322,52 @@ class AddController:
             raise
         finally:
             self._recovery_lock.release()
+
+    def _gets_no_further(
+        self, owner_run_id: str, value: FinalizeBudgetV2 | FinalizeBudgetRefusalV4, *,
+        ended: bool,
+    ) -> bool:
+        """Whether another resume of a stopped owner has nothing to hope for: its output was
+        refused as a whole, its resumes are used up, or it stored nothing (``stored_since``)
+        since the last of ``STALLED_RESUMES`` resumes, or in a whole resumed allowance (the
+        first one can end while the computer sleeps)."""
+        if isinstance(value, FinalizeBudgetRefusalV4) or (
+            value.recovery_count >= MAX_AUTOMATIC_RESUMES
+        ):
+            return True
+        if value.recovery_count < (1 if ended else STALLED_RESUMES):
+            return False
+        return not stored_since(self._ready.writer, owner_run_id, value.admitted_at)
+
+    def _set_aside(self, scope: ScopeV1, owner_run_id: str) -> bool:
+        """Set a stopped owner's cycle aside; False while its worker has not joined."""
+        writer = self._ready.writer
+        work = BenchWork(scope.scope_id, owner_run_id, "finalize")
+        with writer.mutex:
+            if not self._pool.retire_owner(work):
+                return False
+            joined = self._pool.retired_owner_join(work)
+            again = retried_add(writer, scope, owner_run_id) is not None
+            done = set_aside_cycle(writer, scope, owner_run_id, now=self._clock())
+            self._pool.resume_retired_owner(joined)
+        if done.waiting and not again:
+            self._note_read(False)
+        pause = done.pause
+        service_log.add_set_aside(
+            requests=done.requests, waiting=done.waiting,
+            stage=None if pause is None else pause.stage,
+            provider_error=None if pause is None else pause.error_class,
+            provider_status=None if pause is None else pause.status)
+        return True
+
+    def _note_read(self, read: bool) -> None:
+        """Note whether a new Add could be read. After several in a row that could not, one
+        that could tells that the models answer again: what waits is due at once."""
+        with self._condition:
+            unread = self._unread_in_a_row
+            self._unread_in_a_row = 0 if read else unread + 1
+        if read and unread >= UNREAD_IN_A_ROW:
+            self.read_waiting_again()
 
     def _refuse_quarantined_scope(self, scope: ScopeV1) -> Never:
         """Recheck the actual quarantine cycle before requiring explicit repair."""
@@ -1396,7 +1523,7 @@ class AddController:
         )
         completed = read_add_outcome(writer, scope, receipt, grant=grant, clock=self._clock)
         if completed is None:
-            if prefix is not None:
+            if prefix is not None and not is_read_again(writer, scope, receipt):
                 raise QuoteMemError(
                     "incomplete_coverage", "Completed Add has no attributable request result",
                 )
@@ -1420,10 +1547,10 @@ class AddController:
 
         ``receipt`` is None for an Add the fence keeps outside reception, which
         can only follow the owner's frozen prefix. The original owner alone
-        receives a counted fresh allowance after callback join. Its first 32
-        resumptions answer delivery_busy, except an exhaustion resume that left
-        the owner live, which the caller waits for again; the durable bound
-        leaves explicit repair, without discarding this Add or its queue position.
+        receives a counted fresh allowance after callback join. A resume answers
+        delivery_busy, except an exhaustion resume that left the owner live, which
+        the caller waits for again. An owner that gets no further is set aside and
+        the order goes on; only one that may never be resumed answers repair_required.
 
         Returns:
             True when the owner settled successfully while its expired allowance
@@ -1444,6 +1571,8 @@ class AddController:
         )
         if isinstance(value, FinalizeBudgetRefusalV4):
             if self._automatic_resume_owner(scope, owner_run_id):
+                if not self._finalize_active(scope):
+                    return True
                 raise RecoveryInProgress("The stopped Add owner is recovering; retry")
             if read_budget(self._ready.writer, scope, owner_run_id) != selected:
                 return True
@@ -1458,9 +1587,9 @@ class AddController:
         ):
             return True
         if self._automatic_resume_owner(scope, owner_run_id):
-            if self._allowance_renewed(scope, owner_run_id):
-                # The same owner continues on a fresh allowance: this request
-                # keeps waiting for it within its own budget.
+            if self._allowance_renewed(scope, owner_run_id) or not self._finalize_active(scope):
+                # The same owner continues on a fresh allowance, or was set aside: this
+                # request keeps waiting within its own budget.
                 return True
             raise RecoveryInProgress("The exhausted Add owner is recovering; retry")
         if read_budget(self._ready.writer, scope, owner_run_id) != exhausted:
@@ -1488,7 +1617,9 @@ class AddController:
             self._ready.writer.is_scope_quarantined(scope.scope_id)
         )
 
-    def refuse_fenced_add(self, request: AddRequestV1, budget: RequestBudget) -> None:
+    def refuse_fenced_add(
+        self, request: AddRequestV1, budget: RequestBudget, *, saving: bool = False,
+    ) -> None:
         """Recover or refuse a proved stopped owner before this Add waits behind its fence.
 
         An owner holds its input fence until release, so a new Add cannot be
@@ -1496,7 +1627,9 @@ class AddController:
         response allowance. A stopped owner receives at most 32 counted
         automatic resumes. Temporary embedding failures use the same recovery
         proofs without spending that allowance. A retry during recovery gets
-        delivery_busy. A failed proof requires explicit repair.
+        delivery_busy, but not while its words are being saved (``saving``): it then
+        waits saved behind the owner, which goes on by itself. A failed proof
+        requires explicit repair.
         """
         budget.check()
         scope = ScopeV1(scope_kind="user", scope_id=scope_id("user", request.user_id))
@@ -1520,7 +1653,11 @@ class AddController:
                 "manual_attention", "parity_mismatch",
             ):
                 raise QuoteMemError("repair_required", "A preceding owner failed its parity check")
-        self._refuse_blocked_owner(scope, budget, None)
+        try:
+            self._refuse_blocked_owner(scope, budget, None)
+        except RecoveryInProgress:
+            if not saving:
+                raise
 
     def _refuse_blocked_owner(
         self, scope: ScopeV1, budget: RequestBudget, receipt: AddReceipt | None,
@@ -1547,7 +1684,10 @@ class AddController:
             stopped = self._read_stop_cause(lease.owner_run_id)
             selected = read_budget(writer, scope, lease.owner_run_id)
         if stopped == "provider":
+            self._tell_pause(lease.owner_run_id)
             if self._automatic_resume_owner(scope, lease.owner_run_id):
+                if not self._finalize_active(scope):
+                    return True
                 raise RecoveryInProgress("The paused Add owner is recovering; retry")
             with writer.mutex:
                 if self._read_stop_cause(lease.owner_run_id) != stopped or read_budget(
@@ -1557,6 +1697,18 @@ class AddController:
             raise QuoteMemError("repair_required",
                                 "A paused owner needs explicit provider recovery")
         return False
+
+    def _tell_pause(self, owner_run_id: str) -> None:
+        """Let the log say of the Add served now why it waits for the paused owner."""
+        if service_log.served() is None:
+            return
+        try:
+            pause = current_pause(self._ready.writer, owner_run_id)
+        except QuoteMemError:
+            return  # The recovery reads the same proof and answers for it.
+        if pause is not None:
+            service_log.add_paused(pause.stage, provider_error=pause.error_class,
+                                   provider_status=pause.status)
 
     def after_add(self, request: AddRequestV1, receipt: AddReceipt) -> None:
         """Refresh the scope's live activity after an actual Add, so no idle owner is due.
@@ -1672,8 +1824,7 @@ class AddController:
         owner its receipt names, whatever its allowance. Each resume grants
         a fresh allowance of at most 1,740 seconds, counts against the owner's
         shared cap and may follow the original deadline. A provider pause
-        uses its stored failure proof after expiry or at the automatic limit,
-        even if the last allowance still has time left.
+        uses its stored failure proof after expiry.
 
         Raises:
             QuoteMemError: ``operation_conflict`` when the observed budget is no longer
@@ -1684,16 +1835,10 @@ class AddController:
         cause = observed.failure_cause if isinstance(
             observed, CompletionRecoveryResponseV3) else None
         quarantined, paused = cause == "integrity", cause == "provider"
-        limit = MAX_AUTOMATIC_RESUMES
-        if paused and unattended_server():
-            pause = paused_index(self._ready.writer, request.owner_run_id)
-            if pause is not None and (bound := _extraction_limit(pause[1])) is not None:
-                limit = bound
         if budget is None or (
             budget.owner_run_id, observed.budget_version, budget.recovery_count,
         ) != (request.owner_run_id, request.budget_version, request.recovery_count) or (
             not quarantined and budget.state == "active"
-            and not (paused and budget.recovery_count >= limit)
         ):
             raise QuoteMemError("operation_conflict",
                                 "Observed completion budget is no longer current")
@@ -1714,54 +1859,6 @@ class AddController:
         if type(resumed) is not type(observed):
             raise QuoteMemError("binding_mismatch", "Completion resume changed its public contract")
         return resumed
-
-    def skip_quarantined_cycle(self, request: QuarantineSkipRequestV1) -> QuarantineSkipResponseV1:
-        """Skip one user's quarantined cycle on an operator's explicit request only.
-
-        Nothing calls this automatically. Under the same exclusion as every
-        explicit recovery, the owner's submission is retired and its callbacks
-        are proved joined; the Writer then skips the cycle
-        (``store.quarantine_skip``): the owner fails ``input_abandoned``, the
-        requests it froze complete as skipped, the quarantine is lifted and the
-        outputs of units that settled nothing are dropped. The pool fence is then
-        released without resubmitting the ended owner, and waiting Adds wake:
-        each skipped request answers its skipped result, and the next Add admits
-        a new cycle.
-
-        Raises:
-            QuoteMemError: ``operation_conflict`` for a scope that is not quarantined
-                or a cycle that moved since it was observed; ``extraction_busy``
-                while the owner's worker has not joined; the Writer's refusals.
-        """
-        self.require_ready()
-        scope = ScopeV1(scope_kind="user", scope_id=scope_id("user", request.user_id))
-        grant = self._auth.resolve(AuthRequest(requested_scope=scope, now_ms=self._clock()))
-        writer = self._ready.writer
-        work = BenchWork(scope.scope_id, request.owner_run_id, "finalize")
-        with self._recovery_lock, writer.mutex:
-            check_add_grant(grant, scope, self._clock())
-            if not writer.is_scope_quarantined(scope.scope_id):
-                raise QuoteMemError("operation_conflict", "Only a quarantined scope can be skipped")
-            owner = writer.get_row("run", request.owner_run_id)
-            if owner is None:
-                raise QuoteMemError("operation_conflict", "The observed owner no longer exists")
-            check_add_grant(grant, scope, self._clock(), owner["principal_id"])
-            if not self._pool.retire_owner(work):
-                raise QuoteMemError("extraction_busy", "The quarantined owner cannot retire yet")
-            joined = self._pool.retired_owner_join(work)
-            skipped = skip_quarantined_cycle(
-                writer, scope, request.owner_run_id, budget_version=request.budget_version,
-                recovery_count=request.recovery_count, now=self._clock(),
-            )
-            self._pool.resume_retired_owner(joined)
-        with self._condition:
-            self._retries.pop(request.owner_run_id, None)
-            self._blocked_cycles.pop(request.owner_run_id, None)
-        self.wake_waiters()
-        return QuarantineSkipResponseV1(
-            owner_run_id=skipped.owner_run_id, skipped_requests=skipped.skipped_requests,
-            dropped_records=skipped.dropped_records,
-        )
 
     def _resume_exhausted_owner(
         self, scope: ScopeV1, request: CompletionResumeRequestV2 | CompletionResumeRequestV3,
@@ -2034,6 +2131,144 @@ class AddController:
             BenchWork(scope.scope_id, ticket.owner_run_id, "finalize"), urgent=True,
         )
 
+    def read_waiting_again(self) -> None:
+        """Make every message set aside due now, as a start does, and what is left to check of
+        those read again: other models answer."""
+        with self._condition:
+            self._changed_at = self._clock()
+            for check in self._checks.values():
+                check.failed, check.due = 0, 0.0
+
+    def _gives_way(self, scope: ScopeV1, owner_run_id: str, *, stopped: bool) -> bool:
+        """Whether an owner that reads a message again ends for the Adds behind it: a stopped
+        one as soon as an Add waits, a running one once `_give_way` said so."""
+        writer = self._ready.writer
+        return owner_run_id in self._giving_way or (
+            stopped and not writer.add_admission.idle(scope.scope_id)
+            and retried_add(writer, scope, owner_run_id) is not None)
+
+    def _give_way(self, scope: ScopeV1, reading: set[str]) -> None:
+        """End what the owners in ``reading`` do, of messages of the user that are read again,
+        when an Add waited ``REREAD_YIELD_SECONDS`` behind them. The next pass sets such an
+        owner aside (`_automatic_resume_owner`): its message waits as before."""
+        now = time.monotonic()
+        idle = self._ready.writer.add_admission.idle(scope.scope_id)
+        for owner_run_id in reading - self._giving_way:
+            if idle:
+                self._behind.pop(owner_run_id, None)
+            elif now - self._behind.setdefault(owner_run_id, now) >= REREAD_YIELD_SECONDS:
+                self._giving_way.add(owner_run_id)
+                self._pool.retire_owner(BenchWork(scope.scope_id, owner_run_id, "finalize"))
+
+    def _read_waiting(self) -> None:
+        """Admit an owner for one request set aside of each user nothing else waits for, and
+        let the Adds that came meanwhile go first (`_give_way`)."""
+        writer = self._ready.writer
+        now = self._clock()
+        due: dict[str, AddWaitingV1] = {}
+        unchecked: list[BenchWork] = []
+        reading: dict[str, set[str]] = {}
+        epochs: dict[str, tuple[object, ...]] = {}
+        taken: set[str] = set()
+        after: str | None = None
+        while rows := self._reader.waiting_adds(after=after):
+            for raw in rows:
+                waiting, owner_scope = waiting_value(raw), raw["key"].split(":")[1]
+                owner = None if waiting.owner_run_id is None else (
+                    writer.get_row("run", waiting.owner_run_id))
+                if owner is not None and owner["status"] not in {"succeeded", "failed"}:
+                    reading.setdefault(owner_scope, set()).add(owner["object_id"])
+                    continue
+                if waiting.unchecked is not None:
+                    unchecked.append(BenchWork(owner_scope, waiting.unchecked, "check"))
+                    continue
+                if owner_scope not in epochs:
+                    epochs[owner_scope] = tuple(
+                        None if (row := writer.get_control(f"{name}:{owner_scope}")) is None
+                        else row["version"] for name in ("erase_epoch", "consent_epoch"))
+                # What a deletion or a forget took whole is due too: its owner asks no model
+                # and ends the record.
+                gone = self._words_left.get(owner_scope) != epochs[owner_scope] and (
+                    not words_left(writer, waiting))
+                if gone:
+                    taken.add(owner_scope)
+                if (gone or reread_due(waiting, now, self._changed_at) or owner is not None
+                        and self._cancelled(owner["object_id"])) and (
+                        owner_scope not in due
+                        or waiting.tried_at < due[owner_scope].tried_at):
+                    due[owner_scope] = waiting
+            after = rows[-1]["key"]
+        self._words_left = {scope: at for scope, at in epochs.items() if scope not in taken}
+        active = set[str]().union(*reading.values())
+        self._giving_way &= active
+        self._behind = {run: since for run, since in self._behind.items() if run in active}
+        self._submit_checks(unchecked)
+        for selected, owners in reading.items():
+            self._give_way(ScopeV1(scope_kind="user", scope_id=selected), owners)
+        for selected, waiting in due.items():
+            scope = ScopeV1(scope_kind="user", scope_id=selected)
+            if not writer.add_admission.idle(selected) or self._finalize_active(scope) or (
+                self._scope_unavailable(scope)
+            ):
+                continue
+            try:
+                ticket = writer.admit_finalize(
+                    scope=scope, grant=self._grant(scope), clock=self._clock,
+                    resources=self._resources(), admission_trigger="idle",
+                    completion_policy=self._completion_policy, waiting=waiting,
+                )
+            except QuoteMemError as error:
+                if error.code not in DISCOVERY_SKIP | {"operation_conflict"}:
+                    raise
+                continue
+            self._pool.submit(BenchWork(selected, ticket.owner_run_id, "finalize"))
+
+    def _submit_checks(self, unchecked: Sequence[BenchWork]) -> None:
+        """Check what was read again, each at once and after a failure at its next time."""
+        waits = {work.run_id for work in unchecked}
+        with self._condition:
+            self._checks = {key: self._checks.get(key, _Check()) for key in waits}
+            ready = [work for work in unchecked
+                     if time.monotonic() >= self._checks[work.run_id].due]
+        for work in ready:
+            if not self._scope_unavailable(ScopeV1(scope_kind="user", scope_id=work.scope_id)):
+                self._pool.submit(work)
+
+    def _execute_check(self, work: BenchWork) -> BenchWorkOutcome:
+        """Hand an Add read again to what follows every completed Add (``after_reread``), and
+        again when a request to forget ended meanwhile. Until all is done its record says so
+        (``AddWaitingV1.unchecked``), also over a restart."""
+        writer = self._ready.writer
+        scope = ScopeV1(scope_kind="user", scope_id=work.scope_id)
+        waiting = next((
+            item for item in waiting_of(writer, scope) if item.unchecked == work.run_id), None)
+        if waiting is None:
+            return BenchWorkOutcome("ok")
+        with self._condition:
+            check = self._checks.setdefault(work.run_id, _Check())
+            changed_at = self._changed_at
+        said = writer.get_row("evidence", work.run_id)
+        registration = writer.get_control(f"scope:{scope.scope_id}")
+        try:
+            if said is None or registration is None:
+                end_awaited(writer, scope, waiting.request_key, now=self._clock())
+            elif self.after_reread is not None and (
+                    check.learned_by != waiting.owner_run_id
+                    or awaited(writer, scope, waiting.request_key, waiting.owner_run_id)):
+                self.after_reread(registration["value"]["raw_external_id"], said["session_id"],
+                                  said["request_id"])
+                check.learned_by = waiting.owner_run_id
+            if reread_checked(writer, scope, waiting, now=self._clock()):
+                return BenchWorkOutcome("ok")
+        except QuoteMemError as error:
+            self._record_refusal("scope", error)
+            with self._condition:
+                # Other models that began to answer meanwhile are asked at once.
+                if changed_at == self._changed_at:
+                    check.due = time.monotonic() + self._check_backoff.delay(check.failed)
+                    check.failed += 1
+        return BenchWorkOutcome("retry_later")
+
     def _discover_scope(self, scope: ScopeV1) -> None:
         """Drive a reserved completion first, otherwise apply the ordinary idle wait."""
         try:
@@ -2230,6 +2465,7 @@ class AddController:
             self._refill_due = now + REFILL_INTERVAL_SECONDS
             self._refill_received()
         self._dispatch_pending_receptions()
+        self._read_waiting()
         after: str | None = None
         while True:
             rows = self._reader.bench_scope_activity(self._ready.writer.tenant_id, after=after)
@@ -2269,9 +2505,9 @@ class AddController:
                     else:
                         self._dispatch_pending_receptions()
                 except Exception as error:
-                    if not isinstance(error, QuoteMemError) or error.code not in {
-                        "index_rebuilding", "reception_stale",
-                    }:
+                    if not is_passing(error) and not (
+                        isinstance(error, QuoteMemError) and error.code == "reception_stale"
+                    ):
                         raise
                     # Scope-level errors are already quarantined. An enumeration
                     # conflict is retained for this pass; repeating it does not
@@ -2297,9 +2533,9 @@ class AddController:
                 try:
                     self._heartbeat_page_pass()
                 except Exception as error:
-                    if not isinstance(error, QuoteMemError) or error.code not in {
-                        "index_rebuilding", "reception_stale",
-                    }:
+                    if not is_passing(error) and not (
+                        isinstance(error, QuoteMemError) and error.code == "reception_stale"
+                    ):
                         raise
                     self._record_refusal("heartbeat", error)
                 finally:

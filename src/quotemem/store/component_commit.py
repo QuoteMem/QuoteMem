@@ -137,8 +137,6 @@ from quotemem.core.written_names import fold, name_words, spelled_apart, written
 from quotemem.identity.ownership import resolve_ownership
 from quotemem.identity.records import AMBIGUOUS, IdentityFieldsV1
 from quotemem.ingestion.reentry import ReentryTouchV1
-from quotemem.service.forget_hooks import HOOKS, CandidateSlots, component_slots
-from quotemem.service.forget_switches import switches
 from quotemem.store.commit_fence import (
     ComponentFence,
     FenceCause,
@@ -1932,9 +1930,6 @@ def identity_fields(writer: Writer, build: _Build) -> None:
                 if kind == _ENTITY_ROW}
     names = {identity: row for (kind, identity), row in txn.written.items()
              if kind == _NAME_ROW}
-    admit_ownership = not switches().structure
-    if not entities and not names and not admit_ownership:
-        return
     try:
         positions: list[WrittenPositionV1] = []
         spellings: dict[str, list[str]] = {}
@@ -1952,8 +1947,7 @@ def identity_fields(writer: Writer, build: _Build) -> None:
             if not isinstance(proposal, ProposalV2):
                 continue
             resolved = tuple(build.entity(key, mint=False) for key in member.resolution.anchors)
-            if admit_ownership:
-                _record_quote_ownership(txn, disposition.revision_id, proposal, resolved,
+            _record_quote_ownership(txn, disposition.revision_id, proposal, resolved,
                                     member.authenticated_quotes)
             for annotation in proposal.naming:
                 slot = annotation.anchor_index
@@ -2106,6 +2100,7 @@ def commit_component(
     produced: Mapping[str, frozenset[PositionKey]], updated_at: int, publish: Publish,
     groups_of: GroupsOf, policy_release_ref: str, clock: Clock,
     observe: ComponentObserver | None = None,
+    journaled: Callable[[], set[PositionKey]] | None = None, forgotten_names: bool = False,
 ) -> ComponentResultV1:
     """Fence and commit one formal component.
 
@@ -2131,6 +2126,10 @@ def commit_component(
             right before the write.
         observe: Sees the component's fence and outcome once its commit has
             ended, a refusal included, for the recorded replay; None for none.
+        journaled: The positions the round's component journals already hold; None reads
+            them for this component alone.
+        forgotten_names: The owner's settlement cut positions around forgotten names
+            (`commit_round`).
 
     Returns:
         The component's result: a target change with its cause, a replay, or the commit.
@@ -2142,23 +2141,6 @@ def commit_component(
             refusal of `Writer.commit_rows` other than its head CAS, and of
             its sizing other than the capacity refusal.
     """
-    return _observed_component(
-        writer, ticket, owner_run_id=owner_run_id, round_no=round_no, members=members,
-        mints=mints, read=read, produced=produced, updated_at=updated_at, publish=publish,
-        groups_of=groups_of, policy_release_ref=policy_release_ref, clock=clock,
-        observe=observe,
-    )
-
-
-def _observed_component(
-    writer: Writer, ticket: WriteTicket, *, owner_run_id: str, round_no: RoundNo,
-    members: Sequence[ComponentMemberV1], mints: Mapping[str, MintV1], read: ReadAt,
-    produced: Mapping[str, frozenset[PositionKey]], updated_at: int, publish: Publish,
-    groups_of: GroupsOf, policy_release_ref: str, clock: Clock,
-    observe: ComponentObserver | None,
-    journaled: Callable[[], set[PositionKey]] | None = None, forgotten_names: bool = False,
-) -> ComponentResultV1:
-    """Keep one component's observation around its independent or round-local journal read."""
     trace = _Trace()
     positions = sorted(member.position.position_key for member in members)
     try:
@@ -2236,11 +2218,10 @@ def _commit_component(
             journal = _component_journal(writer, build, owner_run_id, round_no, positions,
                                          members)
             owner_budget(writer, owner_run_id, clock)
-            with component_slots(_slots(build, members) if HOOKS.commit_fields else ()):
-                committed = writer.commit_rows(
-                    ticket, build.txn.row_writes(), deletes=build.txn.row_deletes(),
-                    journal=journal, updated_at=updated_at, publish=publish,
-                )
+            committed = writer.commit_rows(
+                ticket, build.txn.row_writes(), deletes=build.txn.row_deletes(),
+                journal=journal, updated_at=updated_at, publish=publish,
+            )
         return ComponentResultV1(cause=cause, committed=committed, codes={
             key: disposition.code for key, disposition in build.final.items()})
 
@@ -2277,14 +2258,13 @@ def _commit_component(
         while True:
             refused = False
             try:
-                with component_slots(_slots(build, members) if HOOKS.commit_fields else ()):
-                    written = writer.commit_rows_within(
-                        ticket, build.txn.row_writes(), deletes=build.txn.row_deletes(),
-                        heads=expected_heads, journal=journal, updated_at=updated_at,
-                        publish=publish,
-                        before_write=lambda: owner_budget(writer, owner_run_id, clock),
-                        limit=limit, capacity_refusal=limit is not None,
-                    )
+                written = writer.commit_rows_within(
+                    ticket, build.txn.row_writes(), deletes=build.txn.row_deletes(),
+                    heads=expected_heads, journal=journal, updated_at=updated_at,
+                    publish=publish,
+                    before_write=lambda: owner_budget(writer, owner_run_id, clock),
+                    limit=limit, capacity_refusal=limit is not None,
+                )
             except QuoteMemError as error:
                 if error.code == "storage_conflict" and limit is not None:
                     trace.conflict = refused = True
@@ -2460,7 +2440,7 @@ def commit_round(
     # component's budget check, then extend it only after a committed component returns.
     # An interrupted invocation discards this set and reloads the journals on recovery.
     for component in plan.components:
-        done = _observed_component(
+        done = commit_component(
             writer, ticket, owner_run_id=owner_run_id, round_no=round_no,
             members=[members[key] for key in component], mints=mints, read=read,
             produced=produced, updated_at=updated_at, publish=publish, groups_of=groups_of,
@@ -2483,15 +2463,3 @@ def commit_round(
         raise QuoteMemError("binding_mismatch", "A position enters the next round once")
     result.round2 = sorted(entries, key=lambda entry: entry.position_key)
     return result
-
-
-def _slots(build: _Build, members: Sequence[ComponentMemberV1]) -> tuple[CandidateSlots, ...]:
-    """The component's written candidates with the entity of each anchor slot, in slot order
-    (``commit_fields``)."""
-    return tuple(CandidateSlots(
-        position_key=(str(member.position.position_key[0]), member.position.position_key[1],
-                      member.position.position_key[2]),
-        extraction_ref=member.position.extraction_ref,
-        position=member.position.position_key[2],
-        anchors=tuple(build.entity(key, mint=False) for key in member.resolution.anchors))
-        for member in members if member.resolution.write is not None)

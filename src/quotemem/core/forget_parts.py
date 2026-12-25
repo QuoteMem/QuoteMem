@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import unicodedata
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -21,6 +22,7 @@ from pydantic import (
 
 from quotemem.core.entities import QuoteSpanV1
 from quotemem.core.privacy import clause_words
+from quotemem.core.statement import token_spans
 from quotemem.store.metadata import OpaqueIdSpec, StrictModel
 
 type PartKind = Literal[
@@ -235,10 +237,16 @@ def has_content(text: str) -> bool:
 
 
 def _unique(text: str, phrase: str) -> int | None:
-    start = text.find(phrase)
-    if start < 0 or not has_content(phrase) or text.find(phrase, start + 1) >= 0:
+    """Where a phrase stands, if it stands there once. The same letters inside a longer word
+    are no second place: "I" of "I speak Italian"."""
+    if not has_content(phrase):
         return None
-    return start
+    found = [match.start() for match in re.finditer(rf"(?={re.escape(phrase)})", text)]
+    if len(found) > 1:
+        words = [(start, end) for _, start, end in token_spans(text, original=True)]
+        found = [at for at in found if not any(
+            start < edge < end for start, end in words for edge in (at, at + len(phrase)))]
+    return found[0] if len(found) == 1 else None
 
 
 def _anchor(source: Source, piece: PhraseV1) -> QuoteSpanV1 | None:

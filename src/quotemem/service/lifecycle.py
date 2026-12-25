@@ -9,9 +9,15 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import Literal
 
+from quotemem.core.storage_faults import is_passing
+
 
 class ServiceUnavailable(RuntimeError):
     """The service has not activated or has permanently withdrawn admission."""
+
+
+class StartEnded(RuntimeError):
+    """A stop ended a start that waited for its provider."""
 
 
 class ServiceLifetime:
@@ -19,7 +25,11 @@ class ServiceLifetime:
 
     Args:
         verifier: Required current owner/publisher/runtime readiness check. It
-            must raise on unsafe state and must not close service resources.
+            must raise on unsafe state and must not close service resources. A
+            failure that passes (``core.storage_faults.is_passing``) refuses the caller
+            and leaves the service running; any other one ends its admission.
+        verifier_waits: Whether the verifier would now have to repair or wait before it
+            answers; an event loop then admits in a thread (``adapters.http._ownership``).
 
     Construction performs no verification. The caller completes actual boot,
     recovery and projection before activate. Shutdown withdraws admission, stops
@@ -27,10 +37,13 @@ class ServiceLifetime:
     and the workspace owner outside this object. No threads or I/O are owned here.
     """
 
-    def __init__(self, verifier: Callable[[], None]) -> None:
+    def __init__(
+        self, verifier: Callable[[], None], *, verifier_waits: Callable[[], bool] = lambda: False,
+    ) -> None:
         if not callable(verifier):
             raise TypeError("A service readiness verifier is required")
         self._verifier = verifier
+        self.verifier_waits = verifier_waits
         self._condition = threading.Condition()
         self._state: Literal[
             "unavailable", "activating", "running", "stopping", "failed", "closed"
@@ -40,7 +53,9 @@ class ServiceLifetime:
     def _verify(self) -> None:
         try:
             self._verifier()
-        except BaseException:
+        except BaseException as error:
+            if is_passing(error):
+                raise
             with self._condition:
                 self._state = "failed"
                 self._condition.notify_all()
@@ -81,8 +96,8 @@ class ServiceLifetime:
     def admission(self) -> Iterator[None]:
         """Reserve in-flight ownership before checking readiness and doing work.
 
-        Work admitted before withdrawal may finish. A verifier failure withdraws
-        all future admission; ordinary user-work exceptions only release this
+        Work admitted before withdrawal may finish. A verifier failure that does not
+        pass withdraws all future admission; ordinary user-work exceptions only release this
         reservation. Every exit, including cancellation, decrements the count.
 
         Raises:
@@ -102,9 +117,10 @@ class ServiceLifetime:
     def healthy(self) -> bool:
         """Verify health under admission protection and observe any withdrawal.
 
-        Ordinary verifier exceptions return false after permanently withdrawing
-        service. Process-control exceptions still propagate after releasing the
-        reservation. A health observation creates no future admission guarantee.
+        Ordinary verifier exceptions return false, after permanently withdrawing
+        the service unless the failure passes. Process-control exceptions still
+        propagate after releasing the reservation. A health observation creates no
+        future admission guarantee.
         """
         try:
             with self.admission():

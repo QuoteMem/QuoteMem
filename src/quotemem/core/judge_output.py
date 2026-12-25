@@ -78,9 +78,13 @@ from quotemem.core.judge_structure import (
     whole_report,
 )
 from quotemem.core.judge_template_v8 import MEMORY_JUDGE_PROMPT_V8
+from quotemem.core.model_values import Message, shows, values_in
+from quotemem.core.privacy_rule import find, written
+from quotemem.core.privacy_words import MARKS
 from quotemem.core.semantic import TimeGranularity
 from quotemem.core.sensitivity import SensitivityClass
 from quotemem.core.statement import folded, token_seq
+from quotemem.core.time_zone import calendar_time
 from quotemem.store.metadata import OpaqueIdSpec, OpaquePayloadSpec, StrictModel
 
 JUDGE_BATCH_V8_SCHEMA_ID = "judge-batch-v8"
@@ -183,14 +187,15 @@ def render_said_at(value: int, utc_offset_minutes: int | None = None) -> str:
         value: Epoch milliseconds of a system time.
         utc_offset_minutes: The clock to show it on, the member's sender's; None or 0
             is UTC. One member shows every ``said_at`` on one clock, so they order as
-            text.
+            text. A time that clock has no date for shows the nearest one it has.
 
     Returns:
         str: RFC 3339 with milliseconds: ``2024-05-08T13:56:00.000Z`` in UTC, or
             ``2024-05-08T21:56:00.000+08:00`` on a clock 8 hours ahead.
     """
     zone = timezone(timedelta(minutes=utc_offset_minutes)) if utc_offset_minutes else UTC
-    moment = (_EPOCH + timedelta(milliseconds=value)).astimezone(zone)
+    shown = calendar_time(value, utc_offset_minutes)
+    moment = (_EPOCH + timedelta(milliseconds=shown)).astimezone(zone)
     return moment.isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
@@ -1202,6 +1207,20 @@ def _quoted_activity(
                     for target in member.targets))
 
 
+def _reason_as_shown(member: JudgeMemberV8, reason: str) -> str:
+    """``reason`` with a mark in place of each value of privacy data that neither the member's
+    statement nor a quote of it, as it is shown with privacy data off, holds: an address that the
+    judge spells out of a spoken one, or repeats from another memory."""
+    if not find(reason):
+        return reason
+    said = [Message(text) for text in (
+        member.statement, *(quote.text for quote in member.quotes))]
+    shown = [member.statement, *(one.shown for one in said)]
+    return written(reason, [one for one in values_in(reason, said)
+                            if not shows(shown, reason[one.start:one.end])],
+                   lambda one: MARKS[one.group])
+
+
 def _settled(
     member: JudgeMemberV8, catalog: Mapping[str, CatalogEntryV8], verdict: JudgeV8,
     carries: Callable[[str, str], bool] | None = None,
@@ -1222,7 +1241,8 @@ def _settled(
     (``unrelated``). A ``compound`` for one attribute whose subject only has an
     identifying relational descriptor, or for a member whose own annotations rename an anchor
     (`renames_itself`: "named Clare, formerly Clara", which was rejected ``not_atomic`` and
-    lost the rename), is stored as ``atomic`` (``identified_attribute``).
+    lost the rename), is stored as ``atomic`` (``identified_attribute``). The reason says no
+    value of privacy data that the member itself does not show (`_reason_as_shown`).
     Any other verdict is returned as it is, so its stored bytes do not change.
     """
     relations: list[JudgeRelationV8] = []
@@ -1241,6 +1261,9 @@ def _settled(
         relations.append(relation if settled == relation.relation
                          else relation.model_copy(update={"relation": settled}))
     changes: dict[str, object] = {}
+    reason = _reason_as_shown(member, verdict.reason)
+    if reason != verdict.reason:
+        changes["reason"] = reason
     quotes = _user_quotes(member, catalog)
     if verdict.atomicity == _COMPOUND and (
         identified_attribute(member.statement) or renames_itself(member.naming)

@@ -2,26 +2,24 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping, Sequence, Set
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence, Set
 from typing import TYPE_CHECKING
 
 from quotemem.core.ended_parts import replaced_part, replaced_text
 from quotemem.core.entities import USER, MemorySnapshotV2, QuoteSpanV1
 from quotemem.core.forget_consent import PART_REWORD, PART_VERSIONS, PART_WHOLE, ConsentV1
-from quotemem.core.forget_match import direct_user_tie, ties
 from quotemem.core.forget_parts import has_content
 from quotemem.core.forget_reword import contrast_tail, linked_projection
 from quotemem.core.forget_state import ErasureFenceV1, ForgetRewordV1
-from quotemem.core.forgotten_names import occurrences, tie_of, user_tie
 from quotemem.core.inference import StoredInferenceOutput
 from quotemem.core.judge_output import JudgeV8
 from quotemem.core.judge_records import JudgeResultIndexV8
-from quotemem.core.judge_structure import reports_about
 from quotemem.core.neighbor_snapshot import NeighborSnapshotV1
-from quotemem.core.privacy import clause_separator, support_words
+from quotemem.core.privacy import clause_separator
 from quotemem.core.query import ScopeV1
-from quotemem.core.statement import name_norm, statement_digest, token_seq, token_spans
-from quotemem.forget.guard import bound_spans, same_statement, translated_cut, valid_edit
+from quotemem.core.statement import statement_digest, token_seq
+from quotemem.forget.footprint import needed_words
+from quotemem.forget.guard import bound_spans, translated_cut, valid_edit
 from quotemem.store.guard_add import within_mask
 from quotemem.store.readable_effect import (
     EVIDENCE,
@@ -123,218 +121,17 @@ def crosses_quote(
     return not text or has_content(text)
 
 
-def attribute_support(
-    snapshot: MemorySnapshotV2, text: str, quote: QuoteSpanV1,
-    selected: Mapping[tuple[str, int, int], set[str]],
-) -> tuple[QuoteSpanV1, ...]:
-    """Split a complete first-person predicate with a separate terminal attribute.
-
-    Require both a selected predicate matching its literal citation and the
-    retained name or copular attribute at the same boundary.
-    """
-    from quotemem.core.forget_detail import (
-        _FIRST_PERSON,  # pyright: ignore[reportPrivateUsage]
-        _MEMORY,  # pyright: ignore[reportPrivateUsage]
-    )
-    from quotemem.core.judge_structure import (
-        _COPULAS,  # pyright: ignore[reportPrivateUsage]
-        _PREPOSITIONS,  # pyright: ignore[reportPrivateUsage]
-        _SINGLE_ATTRIBUTE,  # pyright: ignore[reportPrivateUsage]
-    )
-
-    subject, _, predicate = text.removesuffix(".").partition(" ")
-    if (not _FIRST_PERSON.fullmatch(subject) or USER not in snapshot.anchors
-            or len(text.encode()) != quote.byte_end - quote.byte_start):
-        return ()
-    words = predicate.rsplit(" ", 3)
-    if len(words) != 4 or words[1] not in _PREPOSITIONS:
-        return ()
-    base, link, article, noun = words
-    if (not _SINGLE_ATTRIBUTE.fullmatch(base) or not _SINGLE_ATTRIBUTE.fullmatch(
-            " ".join((base.partition(" ")[0], link, article, noun)))):
-        return ()
-    first = subject + " " + base
-    end = quote.byte_start + len(first.encode())
-    earlier = selected.get((quote.evidence_id, quote.byte_start, end), ())
-    whole = selected.get((quote.evidence_id, quote.byte_start, quote.byte_end), ())
-    naming = tie_of(snapshot.statement)
-    if (naming and len(snapshot.naming) == 1 and naming[0] == snapshot.naming[0].name
-            and base.endswith(" " + naming[0])
-            and any(same_statement(claim, text) for claim in whole)):
-        return (quote.model_copy(update={"byte_end": end}),)
-    lead = _MEMORY.match(snapshot.statement)
-    if lead and any(same_statement(claim, first) for claim in earlier):
-        claim = snapshot.statement[lead.end():].strip().removesuffix(".")
-        verb, _, value = claim.partition(" ")
-        if verb in _COPULAS and value == article + " " + noun:
-            return (quote.model_copy(update={"byte_start": end + 1}),)
-    return ()
-
-
-def identity_support(
-    snapshot: MemorySnapshotV2, text: str, quote: QuoteSpanV1,
-) -> tuple[QuoteSpanV1, ...]:
-    """Locate a pure name or an attributed relationship within a broader citation.
-
-    These bounds apply only to protection. Being named in somebody else's wider
-    statement gives no authority to erase the name or the remainder of that statement.
-    """
-    from quotemem.store.forget_admission import KeeperGroup, bare_name_spans
-
-    if len(snapshot.anchors) == 1 and snapshot.naming:
-        return bare_name_spans(KeeperGroup(
-            frozenset((entry.entity_id, name_norm(entry.name)) for entry in snapshot.naming),
-            (quote,), bare=snapshot.anchors[0], statement=snapshot.statement,
-            anchors=snapshot.anchors, quoted=(text,)))
-    roles = ties(snapshot.statement)
-    if not roles:
-        return ()
-    terms = support_words(snapshot.statement)
-    for _, start, end in token_spans(text, original=True)[:len(token_seq(snapshot.statement))]:
-        prefix = text[:end]
-        if support_words(prefix) != terms or not terms.isdisjoint(support_words(text[end:])):
-            continue
-        if direct_user_tie(prefix + " ") == roles or direct_user_tie(text[:start]) == roles:
-            return (quote.model_copy(update={
-                "byte_end": quote.byte_start + len(prefix.encode())}),)
-    return ()
-
-
-def independent_statement(snapshot: MemorySnapshotV2, sentence: str) -> bool:
-    """Recognize a complete retained assertion in the user's own separate sentence."""
-    from quotemem.core.forget_detail import _EN_LEAD  # pyright: ignore[reportPrivateUsage]
-    from quotemem.core.forgotten_names import USER_TIE_PREFIX
-
-    if same_statement(snapshot.statement, sentence):
-        return True
-    # A first-person possessive identifies the speaker without needing
-    # the other sentence. Every word after it must be present verbatim.
-    owner, space, rest = sentence.removesuffix(".").partition(" ")
-    return bool("user" in snapshot.anchors and rest and _EN_LEAD.fullmatch(owner + space)
-                and snapshot.statement == USER_TIE_PREFIX.capitalize() + rest + ".")
-
-
-def referent_support(
-    snapshot: MemorySnapshotV2, text: str, quote: QuoteSpanV1, row: Row,
-    proposed: Sequence[QuoteSpanV1], *, exact: bool = False, named: Sequence[str] = (),
-) -> tuple[QuoteSpanV1, ...]:
-    """Protect the exact antecedent of an intact predicate in the same group."""
-    if (len(snapshot.support_groups) != 1 or row["byte_start"]
-            or row["withheld_spans"] or row.get("speaker_entity") or row.get("role") != "user"):
-        return ()
-    group, = snapshot.support_groups
-    if len(group) != 2 or snapshot.quote_spans[group[0]] != quote:
-        return ()
-    other = snapshot.quote_spans[group[1]]
-    if (other.evidence_id != quote.evidence_id or other.byte_start < quote.byte_end
-            or any(s.byte_start < other.byte_end and other.byte_start < s.byte_end
-                   for s in proposed)):
-        return ()
-    sentence = surface(row, other)
-    prior = surface(row, quote.model_copy(update={"byte_end": other.byte_start}))
-    if (not sentence or not prior or "\n" in prior
-            or reports_about(snapshot.statement, sentence, reporter=None)):
-        return ()
-    words = token_spans(sentence, original=True)
-    if len(words) < 2:
-        return ()
-    tail = sentence[words[0][2]:]
-    terms = support_words(snapshot.statement)
-    # A separately recorded name at this same occurrence can supply
-    # the subject without the introducing relationship. Check the
-    # predicate verbatim, including any negation or qualification.
-    for name in named:
-        if (name and text.endswith(name) and direct_user_tie(text[:-len(name)])
-                and support_words(text[:-len(name)]).isdisjoint(terms)
-                and same_statement(snapshot.statement, name + tail)
-                and reports_about(snapshot.statement, sentence, reporter=None, context=text + " ")):
-            return (quote.model_copy(update={"byte_start": quote.byte_end - len(name.encode())}),)
-    if quote.byte_start or prior.rstrip() != text.rstrip():
-        return ()
-    attributed = reports_about(snapshot.statement, sentence, reporter=None, context=prior)
-    for _, _, end in token_spans(text, original=True)[:len(token_seq(snapshot.statement))]:
-        prefix = text[:end]
-        if not same_statement(snapshot.statement, prefix + tail):
-            continue
-        if attributed or (exact and direct_user_tie(prefix + " ")
-                          and support_words(text[end:]).isdisjoint(terms)
-                          and reports_about(snapshot.statement, sentence, reporter=None,
-                                            context=prefix + " ")):
-            return (quote.model_copy(update={"byte_end": len(prefix.encode())}),)
-    return ()
-
-
-def selected_names(
-    edits: Iterable[MemorySnapshotV2], proposed: Mapping[str, Sequence[QuoteSpanV1]],
-    originals: Mapping[str, Row],
-) -> dict[str, set[tuple[str, str]]]:
-    """Bind an exact name selected in a naming edit to its entity and relationship."""
-    names: dict[str, set[tuple[str, str]]] = {}
-    for head in edits:
-        if len(head.naming) != 1:
-            continue
-        entry, = head.naming
-        pair = tie_of(head.statement)
-        if pair is None or not user_tie(pair) or entry.name != pair[0]:
-            continue
-        if any(quote.byte_start <= span.byte_start and span.byte_end <= quote.byte_end
-               and surface(originals[span.evidence_id], span) == entry.name
-               for quote in head.quote_spans for span in proposed.get(quote.evidence_id, ())):
-            names.setdefault(entry.name, set()).add((entry.entity_id, pair[1]))
-    return names
-
-
-def role_support(
-    snapshot: MemorySnapshotV2, text: str, quote: QuoteSpanV1,
-    names: Mapping[str, set[tuple[str, str]]], proposed: Sequence[QuoteSpanV1],
-) -> tuple[QuoteSpanV1, ...]:
-    """Keep a citation's entire assertion when its subject is recorded by relationship.
-
-    Only a separately selected occurrence of the same entity's name can go.
-    Substituting the recorded relationship must recover the complete statement.
-    """
-    if snapshot.naming:
-        return ()
-    for name, bindings in names.items():
-        if len(bindings) != 1 or occurrences(name, snapshot.statement):
-            continue
-        (entity, role), = bindings
-        if set(snapshot.anchors) - {"user"} != {entity}:
-            continue
-        hits = occurrences(name, text)
-        if len(hits) != 1:
-            continue
-        (start, end), = hits
-        if text[start:end] != name or not same_statement(
-                snapshot.statement, text[:start] + role + text[end:]):
-            continue
-        low = quote.byte_start + len(text[:start].encode())
-        high = low + len(name.encode())
-        if any((s.byte_start, s.byte_end) == (low, high) for s in proposed):
-            return tuple(quote.model_copy(update={"byte_start": left, "byte_end": right})
-                         for left, right in remaining(
-                             [(quote.byte_start, quote.byte_end)], [(low, high)]))
-    return ()
-
-
-def shared_words(
-    statement: str, text: str, quote: QuoteSpanV1,
-) -> tuple[QuoteSpanV1, ...]:
-    """Keep every shared token in a verbatim assertion with independent remaining support.
-
-    The retained statement can mention the same participants in a different order.
-    Protect every occurrence, including inflections, without requiring an ordered match.
-    """
-    words, stems = set(token_seq(statement)), support_words(statement)
-    tokens = token_spans(text, original=True)
-    separate = [(start, end) for word, start, end in tokens
-                if word not in words and support_words(word).isdisjoint(stems)]
-    if not separate or len(separate) == len(tokens):
-        return (quote,)
-    return tuple(quote.model_copy(update={
-        "byte_start": quote.byte_start + len(text[:start].encode()),
-        "byte_end": quote.byte_start + len(text[:end].encode()),
-    }) for start, end in remaining([(0, len(text))], separate))
+def kept_words(
+    snapshot: MemorySnapshotV2, quote: QuoteSpanV1, read: Callable[[QuoteSpanV1], str | None],
+    leaving: Collection[str], *, apart: bool, worded: Collection[str] = (),
+) -> tuple[QuoteSpanV1, ...] | None:
+    """`footprint.needed_words` of a version of a memory, with the original text of its
+    citations as ``read`` gives it."""
+    spans = snapshot.quote_spans
+    return needed_words(
+        snapshot.statement, quote, {span: text for span in spans if (text := read(span))},
+        [[spans[at] for at in group] for group in snapshot.support_groups], leaving,
+        apart=apart, worded=worded, single=len(snapshot.anchors) == 1)
 
 
 def grounded(

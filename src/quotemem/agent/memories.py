@@ -28,19 +28,20 @@ the service kept, read-only.
 
 from __future__ import annotations
 
+import errno
 import html
 import json
 import os
-import time
-import unicodedata
+import stat
 import uuid
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Final, cast
+from typing import TYPE_CHECKING, Any, Final, cast
 
 import httpx
+from pydantic import ValidationError
 
 from quotemem.agent.console.clients import UNKNOWN_CLIENT
 from quotemem.api.memory_list import (
@@ -52,10 +53,16 @@ from quotemem.api.memory_list import (
     StatusCountsV1,
     listing_page,
 )
+from quotemem.core.clock import now_ms
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.platform_files import open_private_file
 from quotemem.core.query import ScopeV1
+from quotemem.core.terminal import notice, printable
 from quotemem.core.time_zone import wall_clock
+from quotemem.core.tool_names import OTHER_TOOL, NameCheck, shown_tool
+
+if TYPE_CHECKING:
+    from quotemem.agent.privacy import Rules
 
 QUOTES_SHOWN: Final = 3
 STATUS_LABELS: Final[Mapping[str, str]] = {
@@ -65,7 +72,7 @@ SOURCE_VERBS: Final[Mapping[str, str]] = {
     "added": "saved", "corrected": "corrected", "supplemented": "supported",
     "unchanged": "restated",
 }
-"""How a memory's ``source`` reads: "saved by claude-code 0.4.0" (as the tool named itself)."""
+"""How a memory's ``source`` reads: "saved by claude-code 0.4.0"."""
 
 
 def collect(
@@ -107,11 +114,13 @@ def fetch_online(
     """A page function over the running service's ``/memory/list``.
 
     With ``client`` (the `ListenerClient` the listener check went on) every page goes on
-    it; else each page on a client of its own.
+    it; else each page on a client of its own. The service may run another version than this
+    command: of its answer the fields known here are read, and any other is left out.
 
     Raises (from the page function):
         httpx.ConnectError: When no service answers at ``url``.
-        QuoteMemError: With the service's error code for any answer but 200.
+        QuoteMemError: With the service's error code for any answer but 200;
+            ``service_unhealthy`` for a listing that cannot be read.
     """
     from quotemem.agent.client import CLIENT_HEADER, cli_client
 
@@ -135,7 +144,11 @@ def fetch_online(
                 code = None
             raise QuoteMemError(code if isinstance(code, str) else "service_unhealthy",
                                 f"The service answered {response.status_code}")
-        return MemoryListV1.model_validate_json(response.content)
+        try:
+            return MemoryListV1.model_validate_json(response.content, extra="ignore")
+        except ValidationError:
+            raise QuoteMemError("service_unhealthy",
+                                "The service sent an unreadable answer") from None
 
     return page
 
@@ -155,16 +168,14 @@ def read_offline(data_dir: Path) -> Iterator[Callable[[MemoryListRequestV1], Mem
             by a crash (start the service once to recover it); ``index_rebuilding``
             while a forget or erasure of the user is unfinished.
     """
-    from quotemem.agent.settings import AGENT_JOB_ID
+    from quotemem.agent.settings import AGENT_JOB_ID, no_store
     from quotemem.core.existing_job import open_existing_job
     from quotemem.providers.keyring import LocalKeyring
     from quotemem.service.ownership import OwnershipError, WorkspaceOwner
 
     workspace = data_dir.expanduser() / "workspace"
     if not (workspace / "memory.db").is_file():
-        raise QuoteMemError("reference_missing", "No QuoteMem store is in this data directory; "
-                            "pass the service's --url (or set QUOTEMEM_URL), or the store's "
-                            "--data-dir (or set QUOTEMEM_DATA_DIR)")
+        raise no_store(data_dir)
     selected = workspace.resolve(strict=True)
     with ExitStack() as stack:
         try:
@@ -180,9 +191,25 @@ def read_offline(data_dir: Path) -> Iterator[Callable[[MemoryListRequestV1], Mem
         roots: dict[str, Any] = {}
 
         def page(request: MemoryListRequestV1) -> MemoryListV1:
-            return _offline_page(resources.store, keyring.digest, request, roots)
+            return with_sources(_offline_page(resources.store, keyring.digest, request, roots),
+                                data_dir, request.user_id,
+                                _offline_mark(resources.store, request.scope.scope_id))
 
         yield page
+
+
+def _offline_mark(store: Any, scope_id: str) -> tuple[int, int, int] | None:
+    """The user's forget mark (``AgentStore.forget_mark``) in a stopped store."""
+    from quotemem.core.controls import parse_control_value
+
+    counters: list[int] = []
+    for name in ("erase_epoch", "tombstone_seq", "consent_epoch"):
+        key = f"{name}:{scope_id}"
+        if (row := store.get_control(key)) is None:
+            return None
+        counters.append(cast(Any, parse_control_value(key, row["value"])).seq)
+    erased, tombstones, consent = counters
+    return erased, tombstones, consent
 
 
 def _offline_page(
@@ -196,10 +223,11 @@ def _offline_page(
     if store.get_control(f"scope:{scope.scope_id}") is None:
         return MemoryListV1(memories=[], next_cursor=None, counts=StatusCountsV1())
     if store.controls(f"erasure:{scope.scope_id}:") or store.controls(
-            f"maintenance:{scope.scope_id}:"):
+            f"maintenance:{scope.scope_id}:") or store.get_control(
+            f"user_deletion:{scope.scope_id}") is not None:
         raise QuoteMemError("index_rebuilding",
                             "A forget or erasure of this user is unfinished; start the service")
-    now = time.time_ns() // 1_000_000
+    now = now_ms()
     root = roots.get(scope.scope_id)
     if root is None:
         root = roots[scope.scope_id] = offline_root(store, scope, bind)
@@ -280,50 +308,32 @@ def _who(quote: Mapping[str, Any]) -> str:
         or "unknown"
 
 
-_ESCAPED_CATEGORIES: Final = frozenset({"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"})
-"""Characters a terminal may act on or that break a line: control and format characters
-(escape sequences, bidirectional overrides), surrogates, private and unassigned code
-points, and line or paragraph separators."""
-_NAMED_ESCAPES: Final[Mapping[str, str]] = {"\n": "\\n", "\r": "\\r", "\t": "\\t"}
-
-
-def printable(text: str) -> str:
-    """``text`` with every character of `_ESCAPED_CATEGORIES` written as an escape.
-
-    Stored text is untrusted: a user turn can carry terminal escape sequences (an OSC 52
-    clipboard write, hidden text) or newlines that forge listing lines. Spaces of every
-    script stay as they are.
-    """
-    if all(unicodedata.category(character) not in _ESCAPED_CATEGORIES for character in text):
-        return text
-    return "".join(
-        character if unicodedata.category(character) not in _ESCAPED_CATEGORIES
-        else _NAMED_ESCAPES.get(character) or (
-            f"\\x{ord(character):02x}" if ord(character) < 0x100
-            else f"\\u{ord(character):04x}" if ord(character) < 0x10000
-            else f"\\U{ord(character):08x}")
-        for character in text)
+_UNNAMED: Final[Mapping[str, str]] = {
+    UNKNOWN_CLIENT: "an unknown tool", OTHER_TOOL: "another tool"}
+"""How a tool without a name to show reads."""
 
 
 def saved_by(memory: ListedMemoryV1) -> str | None:
-    """Which tool saved a memory, as the tool named itself (``source``; "an unknown tool" for
-    an Add that named none); None without a record."""
+    """Which tool saved a memory, by the name the service shows it by (``source``); None
+    without a record."""
     source = memory.source
     if source is None:
         return None
-    if source.client == UNKNOWN_CLIENT:
-        tool = "an unknown tool"
+    if source.client in _UNNAMED:
+        tool = _UNNAMED[source.client]
     else:
         tool = source.client if source.version is None else f"{source.client} {source.version}"
     return f"{SOURCE_VERBS[source.action]} by {tool}"
 
 
-def with_sources(document: MemoryListV1, data_dir: Path, user_id: str) -> MemoryListV1:
-    """A stopped store's listing with the ``source`` rows its service kept, read only."""
+def with_sources(document: MemoryListV1, data_dir: Path, user_id: str,
+                 mark: tuple[int, int, int] | None) -> MemoryListV1:
+    """A store's listing with the ``source`` rows its service kept, read only; ``mark`` is the
+    user's forget mark in that store (`read_sources`). `as_served` applies the privacy setting."""
     from quotemem.agent.sources import read_sources
 
     found = read_sources(data_dir.expanduser(), user_id,
-                         [memory.memory_id for memory in document.memories])
+                         [memory.memory_id for memory in document.memories], mark)
     if not found:
         return document
     return document.model_copy(update={"memories": [
@@ -332,49 +342,30 @@ def with_sources(document: MemoryListV1, data_dir: Path, user_id: str) -> Memory
         for memory in document.memories]})
 
 
-def as_served(document: MemoryListV1, data_dir: Path, user_id: str,
-              environment: Mapping[str, str]) -> MemoryListV1:
+def as_served(document: MemoryListV1, rules: Rules, user_id: str) -> MemoryListV1:
     """A stopped store's listing as its service shows it: the answers' one projection
-    (``privacy_projection``, stored text) under a snapshot read from the folder without
-    writing. The privacy-data setting is the one a start of the service would resolve
-    (``QUOTEMEM_PRIVACY_DATA`` in ``environment``, else the saved one): with it off, every
-    email address and phone number is hidden and, in a folder that kept privacy data, every
-    value the folder registered (forgotten ones too, ``secret_registry.recorded_matchers``)
-    and every value the detector finds; whatever the setting, the values whose forget is not
-    settled (``secret_registry.marked_values``).
+    (``privacy_projection``, stored text) under the rules of the stopped store
+    (``agent.privacy.Privacy.of_folder``), and each tool's name as the service shows it under
+    them (``core.tool_names.shown_tool``).
 
     Raises:
-        QuoteMemError: The setting file's refusals (`resolve_setting`) and the registry key's
-            (`recorded_matchers`).
+        QuoteMemError: The registry key's refusals (`secret_registry.recorded_matchers`).
     """
-    from quotemem.agent.privacy_projection import (
-        EGRESS,
-        PII_ONLY,
-        PrivacySnapshot,
-        project_document,
-    )
-    from quotemem.agent.secret_registry import marked_values, recorded_matchers
-    from quotemem.agent.secrets import SecretMatcher, resolve_setting
+    from quotemem.agent.privacy_projection import EGRESS, project_document
 
-    folder = data_dir.expanduser()
-    setting = resolve_setting(None, environment, folder, write=False)
-    if setting.kept_store:
-        workspace = folder / "workspace"
-        stored = recorded_matchers(folder, workspace) if setting.hidden else None
-        marked = marked_values(folder, workspace)
-
-        def withheld(user: str | None) -> SecretMatcher | None:
-            exact = None if user is None else marked(user)
-            return None if exact is None else SecretMatcher(exact=exact, detect=False)
-
-        snapshot = PrivacySnapshot(
-            keep=setting.keep, hidden=setting.hidden, withheld=withheld, pii=not setting.keep,
-            stored=lambda user: None if stored is None or user is None else stored(user))
-    else:
-        snapshot = PII_ONLY
-    raw = document.model_dump(mode="json")
+    snapshot = rules.leaving()
+    names = snapshot.shows_label(user_id)
+    named = document.model_copy(update={"memories": [
+        memory if memory.source is None else memory.model_copy(update={
+            "source": _shown_source(memory.source, names)}) for memory in document.memories]})
+    raw = named.model_dump(mode="json")
     shown = project_document(raw, EGRESS["/memory/list"], snapshot, user_id)
-    return document if shown == raw else MemoryListV1.model_validate(shown)
+    return named if shown == raw else MemoryListV1.model_validate(shown)
+
+
+def _shown_source(source: ListedSourceV1, names: NameCheck) -> ListedSourceV1:
+    client, version = shown_tool(source.client, source.version, names)
+    return source.model_copy(update={"client": client, "version": version})
 
 
 def render_text(document: MemoryListV1) -> str:
@@ -395,7 +386,8 @@ def render_text(document: MemoryListV1) -> str:
         blocks.append("\n".join(lines))
     counts = document.counts
     total = counts.current + counts.past + counts.possibly_outdated
-    tail = (f"{total} memories: {counts.current} current, {counts.past} past, "
+    tail = (f"{total} {'memory' if total == 1 else 'memories'}: {counts.current} current, "
+            f"{counts.past} past, "
             f"{counts.possibly_outdated} possibly outdated")
     if document.pending_forget:
         tail += "\nSome memories are hidden while a forget request is pending."
@@ -483,19 +475,27 @@ def render_html(document: MemoryListV1, *, user_id: str, generated_at_ms: int) -
     )
 
 
-def write_private(path: Path, text: str) -> None:
-    """Write ``text`` to ``path``, readable only by this user (a file there is replaced).
+def write_private(path: Path, content: str | bytes) -> None:
+    """Write a file a command gives its user to ``path``, readable only by this user (a file
+    there is replaced; a text is UTF-8).
 
-    POSIX gives the file mode 0600. Windows has no ``fchmod``: the text goes to a new
-    file with this user's private ACL beside ``path``, which then replaces ``path``.
+    POSIX gives the file mode 0600 before it changes a byte of it, follows a link as every
+    program does, and only writes to a pipe, a terminal or a device: those have a reader of
+    their own. What another user put there, in a folder where everybody may write, is
+    refused. Windows has no ``fchmod``: the content goes to a new file with this user's
+    private ACL beside ``path``, which then replaces ``path``.
+
+    Raises:
+        OSError: The file cannot be written. Another user's file is left as it was.
     """
+    data = content.encode("utf-8") if isinstance(content, str) else content
     if os.name == "nt":
         staged = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
         descriptor = open_private_file(staged, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         try:
             with os.fdopen(descriptor, "wb") as stream:
                 descriptor = -1
-                stream.write(text.encode("utf-8"))
+                stream.write(data)
             os.replace(staged, path)
         except BaseException:
             if descriptor >= 0:
@@ -503,13 +503,20 @@ def write_private(path: Path, text: str) -> None:
             staged.unlink(missing_ok=True)
             raise
         return
-    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(
-        os, "O_NOFOLLOW", 0), 0o600)
+    there = path.lstat() if os.path.lexists(path) else None
+    if there is not None and there.st_uid != os.geteuid() \
+            and path.parent.stat().st_mode & stat.S_IWOTH:
+        raise PermissionError(errno.EPERM, os.strerror(errno.EPERM), str(path))
+    # A link that appears after this look is not followed.
+    follow = 0 if there is not None and stat.S_ISLNK(there.st_mode) else os.O_NOFOLLOW
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | follow, 0o600)
     try:
-        os.fchmod(descriptor, 0o600)
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+        if stat.S_ISREG(os.fstat(descriptor).st_mode):
+            os.fchmod(descriptor, 0o600)
+            os.ftruncate(descriptor, 0)
+        with os.fdopen(descriptor, "wb") as stream:
             descriptor = -1
-            stream.write(text)
+            stream.write(data)
     finally:
         if descriptor >= 0:
             os.close(descriptor)
@@ -552,6 +559,7 @@ def list_memories(
         unreachable,
         verify_listener,
     )
+    from quotemem.agent.privacy import Privacy
 
     local = is_local(url)
     try:
@@ -574,7 +582,7 @@ def list_memories(
             try:
                 # The token goes only to a listener that holds it (another user may have the port),
                 # and the listing only on the connection the check proved.
-                target = verify_listener(url, token, client=client)
+                target = verify_listener(url, token, folder=data_dir, client=client)
             except (httpx.ConnectError, httpx.ConnectTimeout):
                 if not local:
                     raise unreachable(url) from None
@@ -615,8 +623,7 @@ def list_memories(
                 raise refused from None
             raise
         listed = collect(page, user_id=user_id, status=status, limit=limit)
-        return (as_served(with_sources(listed, data_dir, user_id), data_dir, user_id,
-                          environment),
+        return (as_served(listed, Privacy.of_folder(data_dir, environment), user_id),
                 "store" if refused is None else "store_not_served")
 
 
@@ -637,14 +644,13 @@ def run_memories(
            else f"the service at {printable(url)} does not hold it")
     if html_path is not None:
         write_private(html_path, render_html(document, user_id=user_id,
-                                             generated_at_ms=time.time_ns() // 1_000_000))
+                                             generated_at_ms=now_ms()))
         print(json.dumps({"status": "written", "html": str(html_path),
                           "memories": len(document.memories), "source": origin},
                          sort_keys=True))
         return 0
     if as_json:
-        print(json.dumps({**document.model_dump(mode="json"), "source": origin},
-                         ensure_ascii=False, separators=(",", ":")))
+        notice({**document.model_dump(mode="json"), "source": origin})
     else:
         print(render_text(document), end="")
         print("source: " + (f"the service at {printable(url)}" if source == "service" else

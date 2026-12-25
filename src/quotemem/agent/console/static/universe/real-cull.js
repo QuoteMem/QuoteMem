@@ -1,4 +1,4 @@
-/* QuoteMem memory universe: instanced copies out of view cost nothing (the real skin's plants, lamps
+/* Instanced copies out of view cost nothing (the real skin's plants, lamps
    and benches).
 
    three.js draws every copy of an instanced mesh or none. createCuller(camera) keeps the copies in view

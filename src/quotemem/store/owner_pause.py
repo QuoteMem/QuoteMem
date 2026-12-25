@@ -22,18 +22,21 @@ owner only changes state.
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Literal
+from typing import Literal, NamedTuple
 
 from quotemem.core.artifacts import SessionProviderFailureResultIndexV1
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.identity import ArtifactId
-from quotemem.core.provider_diagnostics import ProviderFailureDetailV1, access_refused
+from quotemem.core.provider_diagnostics import (
+    ProviderErrorClass,
+    ProviderFailureDetailV1,
+    access_refused,
+)
+from quotemem.decide.book import DECISION_FAMILY
 from quotemem.providers.adapters import ProviderError
 from quotemem.store.finalize_ticket import FinalizeLeaseTicket
+from quotemem.store.source_labels import read_source_labels_failure
 from quotemem.store.writer import Writer
-
-type OwnerStageKind = Literal["extract", "embedding", "judge"]
-"""The stages the owner calls itself, whose provider failure the owner Run records."""
 
 type PauseKind = Literal["extract", "embedding", "source_labels", "judge"]
 """Every stage whose provider failure pauses the owner; a child stage holds its own index."""
@@ -42,23 +45,17 @@ PROVIDER_PAUSE_FAILURE_CODE: Literal["provider_error"] = "provider_error"
 """The paused owner's failure code; the scheduler and the Add owner read exactly this."""
 
 
-def embedding_outage(index: SessionProviderFailureResultIndexV1) -> bool:
-    """Whether a statement embedding stopped for a temporary provider failure."""
-    detail = index.provider_failure
-    return (
-        index.provider_call_kind == "embedding"
-        and detail is not None
-        and (
-            detail.error_class in {"rate_limited", "server_error", "timeout", "unavailable"}
-            or access_refused(detail)
-        )
-    )
+def unread_call(index: SessionProviderFailureResultIndexV1) -> bool:
+    """Whether the failed label call may have a child that still runs: the provider was out
+    (``ingestion.unread``) or refused the key."""
+    return index.outage or access_refused(index.provider_failure)
 
 
 def provider_outage(index: SessionProviderFailureResultIndexV1) -> bool:
-    """Whether the owner waits for its provider: a temporary failure of an embedding, or a key
-    refused at any stage. Nothing was read of the request, so no resume is used up by it."""
-    return embedding_outage(index) or access_refused(index.provider_failure)
+    """Whether the pause uses up none of the owner's resumes: the owner waits for a provider
+    that answers nobody (``ingestion.unread``), or an extraction unit has tries of its own
+    (``UNREAD_TRIES``)."""
+    return index.outage or index.provider_call_kind == "extract"
 
 
 def pause_owner(
@@ -109,7 +106,7 @@ def pause_owner(
                     provider_failure=(diagnostics if isinstance(diagnostics,
                                                                 ProviderFailureDetailV1)
                                       else None),
-                    provider_call_kind=kind,
+                    provider_call_kind=kind, outage=error.waits,
                 ), created_at=now,
             )
         current = writer.get_row("run", ticket.owner_run_id)
@@ -125,16 +122,41 @@ def pause_owner(
         return reference
 
 
+def pauses(
+    writer: Writer, owner_run_id: str,
+) -> list[tuple[ArtifactId, SessionProviderFailureResultIndexV1]]:
+    """Read the owner's own ``result_index:provider_failure`` rows for its selected input.
+
+    Only an index bound to the owner's current ``input_ref`` counts. They are ordered by
+    ``paused_at``: an index's address is its content's digest, so the listing order says
+    nothing of which pause came last. Indices of one millisecond (no real pause and resume
+    fit in one) are ordered by address, so the order is stable.
+
+    Args:
+        writer: The sole Writer.
+        owner_run_id: The owner Run.
+
+    Returns:
+        Every index and its address, the latest pause last.
+    """
+    run = writer.get_row("run", owner_run_id)
+    if run is None or run["input_ref"] is None:
+        return []
+    return sorted((
+        (reference, body)
+        for reference, body in writer.find_logical_candidates(owner_run_id, "result_index")
+        if isinstance(body, SessionProviderFailureResultIndexV1)
+        and body.input_ref == run["input_ref"]
+    ), key=lambda found: (found[1].paused_at, found[0]))
+
+
 def paused_index(
     writer: Writer, owner_run_id: str,
 ) -> tuple[ArtifactId, SessionProviderFailureResultIndexV1] | None:
-    """Read the owner's own latest ``result_index:provider_failure`` for its selected input.
+    """Read the index of the owner's latest pause (``pauses``).
 
     The reader side of the seam for ``RecoveryStore.paused_failure`` and the
-    scheduler's V3 ``failure_cause``. Only an index bound to the owner's current
-    ``input_ref`` counts, and of those the one with the latest ``paused_at``: an
-    index's address is its content's digest, so the listing order says nothing of
-    which pause came last, and an earlier stage's index (an extraction pause before a
+    scheduler's V3 ``failure_cause``: an earlier stage's index (an extraction pause before a
     judge pause) would otherwise select another stage's recovery. Whether the pause
     is still current is decided from the owner Run (``owner_recovery.provider_failure``).
 
@@ -143,18 +165,75 @@ def paused_index(
         owner_run_id: The owner Run.
 
     Returns:
-        The index and its address, or None. Indices of one millisecond (no real
-        pause and resume fit in one) are ordered by address, so the choice is stable.
+        The index and its address, or None.
     """
-    run = writer.get_row("run", owner_run_id)
-    if run is None or run["input_ref"] is None:
+    return next(reversed(pauses(writer, owner_run_id)), None)
+
+
+class OwnerPause(NamedTuple):
+    """Why an owner is paused: the stage whose provider call failed, how it failed, the
+    status the provider answered, and whether it answered nobody then (``ingestion.unread``).
+    What the store does not hold is None."""
+
+    stage: PauseKind
+    error_class: ProviderErrorClass | None
+    status: int | None
+    outage: bool = False
+
+
+def stored_since(writer: Writer, owner_run_id: str, since: int) -> bool:
+    """Whether the owner stored a reply or a commit at ``since`` or later, or a vote of its
+    user on a forgotten fact got a reading or used up one of its own tries
+    (``decide.book.KeptBook``), which end by themselves."""
+    made = [reference for kind in ("llm_output", "write_set")
+            for reference in writer.find_logical_candidate_refs(owner_run_id, kind)]
+    if any(row is not None and row["created_at"] >= since
+           for row in writer.get_rows("artifact", made)):
+        return True
+    owner = writer.get_row("run", owner_run_id)
+    after: str | None = None
+    while owner is not None and (page := writer.indexed_reader().scope_family_controls(
+            DECISION_FAMILY, owner["scope_id"], after=after)):
+        if any(row["updated_at"] >= since for row in page):
+            return True
+        after = page[-1]["key"]
+    return False
+
+
+def current_pause(writer: Writer, owner_run_id: str) -> OwnerPause | None:
+    """Read why the owner does not get on: the pause it is in, or its latest one while it
+    tries again and has stored nothing since.
+
+    The pause stamps its index and the owner Run with one time, so an index of another time
+    belongs to an earlier pause: this one is then that of the failed label child, which holds
+    no more than whether the model's answer could be used.
+
+    Args:
+        writer: The sole Writer.
+        owner_run_id: The owner Run.
+
+    Returns:
+        The pause, or None for an owner that no provider's failure holds.
+    """
+    owner = writer.get_row("run", owner_run_id)
+    if owner is None:
         return None
-    found: tuple[ArtifactId, SessionProviderFailureResultIndexV1] | None = None
-    for reference, body in writer.find_logical_candidates(owner_run_id, "result_index"):
-        if not isinstance(body, SessionProviderFailureResultIndexV1) or (
-            body.input_ref != run["input_ref"]
-        ):
-            continue
-        if found is None or (body.paused_at, reference) > (found[1].paused_at, found[0]):
-            found = reference, body
-    return found
+    if owner["status"] == "running":
+        found = paused_index(writer, owner_run_id)
+        if found is None or stored_since(writer, owner_run_id, found[1].paused_at):
+            return None
+    elif (owner["status"], owner["failure_code"]) != (
+        "manual_attention", PROVIDER_PAUSE_FAILURE_CODE,
+    ):
+        return None
+    else:
+        found = paused_index(writer, owner_run_id)
+        if found is None or found[1].paused_at != owner["updated_at"]:
+            child = read_source_labels_failure(writer, owner_run_id)
+            unusable = child is not None and child.failure_code == "schema_invalid"
+            return OwnerPause("source_labels", "schema_invalid" if unusable else None, None)
+    index = found[1]
+    detail = index.provider_failure
+    return OwnerPause(index.provider_call_kind or "extract",
+                      None if detail is None else detail.error_class,
+                      None if detail is None else detail.attempts[-1].status_code, index.outage)

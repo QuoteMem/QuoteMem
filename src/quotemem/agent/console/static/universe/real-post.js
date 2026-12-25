@@ -1,4 +1,4 @@
-/* QuoteMem memory universe: the real skin's frame after the scene (imported by real-env.js only).
+/* The real skin's frame after the scene (imported by real-env.js only).
 
    One pass in the stage's composer draws the whole frame:
    1. the scene, once, into one multisampled target within the tier's pixels (real-budget.js), resolved

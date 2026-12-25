@@ -100,7 +100,7 @@
   function receiptLines(receipt) {
     var lines = [];
     if (Array.isArray(receipt.users) && receipt.users.length) {
-      lines.push(t("cloud.receipt.users", { users: receipt.users.map(String).join(", ") }));
+      lines.push(t("cloud.receipt.users", { users: receipt.users.map(QM.userName).join(", ") }));
     }
     if (typeof receipt.purged_at_ms === "number") {
       lines.push(t("cloud.receipt.purged", { when: QM.absTime ? QM.absTime(receipt.purged_at_ms) : String(receipt.purged_at_ms) }));
@@ -328,7 +328,7 @@
     if (state !== "replaced" && !running) {
       lines.appendChild(el("p.cloud-status-sub",
         el("span.muted", { text: t("cloud.last") + " " }),
-        typeof status.last_success_ms === "number" ? QM.timeEl(status.last_success_ms)
+        typeof status.last_success_ms === "number" ? QM.timeEl(status.last_success_ms, "computer")
           : el("span", { text: t("cloud.last_none") })));
     }
     if (status.attention && state !== "replaced") { lines.appendChild(attentionNote(acts.attention)); }
@@ -361,7 +361,7 @@
     var user = QM.state.user || QM.state.defaultUser;
     if (!user) { QM.toast("warn", t("cloud.web.user")); return; }
     var dlg = QM.dialog({ title: t("cloud.web.open"), icon: "cloud" });
-    dlg.body.appendChild(el("p", { text: t("cloud.web.check", { user: user }) }));
+    dlg.body.appendChild(el("p", { text: QM.tUser("cloud.web.check", user) }));
     var list = el("div.cloud-grid");
     dlg.body.appendChild(list);
     dlg.footer.appendChild(button("btn-secondary", null, "common.cancel", dlg.close));

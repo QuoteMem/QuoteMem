@@ -11,8 +11,9 @@
 
   view.mount = function (root) {
     dom.root = root;
-    QM.on("overview", function () { if (!root.hidden) { render(); } });
-    QM.on("lang", function () { if (!root.hidden) { render(); } });
+    ["overview", "users", "lang"].forEach(function (name) {
+      QM.on(name, function () { if (!root.hidden) { render(); } });
+    });
   };
   var lastSig = null;
   view.show = function () { lastSig = null; render(); };
@@ -26,6 +27,10 @@
       "/agent/admin/delete-user": "admin", "/agent/admin/repair": "admin", "/health": "status" };
     var kind = map[route] || "other";
     return t("kind." + kind);
+  }
+
+  function usersOf(c) {
+    return (Array.isArray(c.users) ? c.users : []).filter(function (u) { return typeof u === "string"; }).map(QM.userName);
   }
 
   function card(c) {
@@ -42,7 +47,7 @@
         el("div.count-num", { text: QM.number(today), title: t("agents.today") }),
         el("div.count-total", { text: t("agents.total", { n: QM.number(total) }) })));
     });
-    var users = Array.isArray(c.users) ? c.users.filter(function (u) { return typeof u === "string"; }) : [];
+    var users = usersOf(c);
     var facts = el("div.agent-facts",
       el("span", icon("history"), el("span", { text: tn("agents.sessions", c.sessions_recent || 0) })),
       users.length ? el("span", { title: users.join(", ") }, icon("user"), el("span", { text: users.slice(0, 3).join(", ") + (users.length > 3 ? " +" + (users.length - 3) : "") })) : null,
@@ -54,6 +59,7 @@
           el("div.agent-name", { text: QM.agentName(c.id) }),
           el("div.agent-id", { text: (c.version ? "v" + c.version + " · " : "") + c.id })),
         stateNode),
+      c.id === "unknown" ? el("p.muted.small", { text: t("agents.unnamed") }) : null,
       facts,
       counts,
       el("div.agent-last",
@@ -65,7 +71,8 @@
 
   function render() {
     var data = QM.state.clients;
-    var sig = QM.i18n.lang + JSON.stringify(data && data.clients);
+    var clients = ((data && Array.isArray(data.clients)) ? data.clients : []).filter(function (c) { return c && typeof c.id === "string"; });
+    var sig = QM.i18n.lang + JSON.stringify([clients, clients.map(usersOf)]);
     if (data && sig === lastSig) { return; }
     lastSig = data ? sig : null;
     var root = QM.clear(dom.root);
@@ -75,14 +82,12 @@
       root.appendChild(g);
       return;
     }
-    var clients = (Array.isArray(data.clients) ? data.clients : []).filter(function (c) { return c && typeof c.id === "string"; });
-    function manual(c) { return c.id === "console" || c.id === "quotemem-diary"; }
     clients.sort(function (a, b) {
-      var oa = manual(a) ? 3 : ORDER[a.state] === undefined ? 2 : ORDER[a.state];
-      var ob = manual(b) ? 3 : ORDER[b.state] === undefined ? 2 : ORDER[b.state];
+      var oa = a.own ? 3 : ORDER[a.state] === undefined ? 2 : ORDER[a.state];
+      var ob = b.own ? 3 : ORDER[b.state] === undefined ? 2 : ORDER[b.state];
       return oa - ob || (b.last_seen_ms || 0) - (a.last_seen_ms || 0);
     });
-    var outside = clients.filter(function (c) { return !manual(c); });
+    var outside = clients.filter(function (c) { return !c.own; });
     if (!outside.length) {
       root.appendChild(el("div.card", QM.emptyState("agents", t("agents.empty"), t("agents.empty_line"))));
     } else {
@@ -96,17 +101,17 @@
     var seen = {};
     clients.forEach(function (c) { seen[String(c.tool || c.id).split(":")[0]] = true; });
     var missing = Object.keys(QM.TOOLS).filter(function (id) { return !seen[id]; });
-    if (missing.length) {
-      var list = el("div.connect-list");
-      missing.forEach(function (id) {
-        var cmd = "quotemem install " + QM.TOOLS[id][3];
-        list.appendChild(el("div.connect-item", QM.avatar(id, true), el("span.connect-name", { text: QM.TOOLS[id][0] }),
-          el("code.cmd", { text: cmd, title: cmd }), QM.copyButton(cmd)));
-      });
-      root.appendChild(el("section.card.connect",
-        el("div.card-head", el("h2.card-title", icon("link"), el("span", { text: t("agents.connect") }))),
-        el("p.card-sub", { text: t("agents.connect_line") }),
-        el("div.section-gap", list)));
+    var list = el("div.connect-list");
+    function connect(id, name, line) {
+      list.appendChild(el("div.connect-item", QM.avatar(id, true), el("span.connect-name", { text: name }),
+        el("code.cmd", { text: line, title: line }), QM.copyButton(line)));
     }
+    missing.forEach(function (id) { connect(id, QM.TOOLS[id][0], "quotemem install " + QM.TOOLS[id][3]); });
+    // No tool has to be known: one without a plugin names itself.
+    connect("my-tool", t("agents.connect_own"), "x-quotemem-client: my-tool");
+    root.appendChild(el("section.card.connect",
+      el("div.card-head", el("h2.card-title", icon("link"), el("span", { text: t("agents.connect") }))),
+      el("p.card-sub", { text: t("agents.connect_line") }),
+      el("div.section-gap", list)));
   }
 })();

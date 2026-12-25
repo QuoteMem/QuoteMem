@@ -2,14 +2,22 @@
 
 from __future__ import annotations
 
+import re
+from collections.abc import Iterator, Sequence, Set
 from dataclasses import dataclass, field, replace
 from itertools import groupby
 from typing import Final
 
-from quotemem.core.ended_parts import replaced_part
+from quotemem.core.ended_parts import (
+    _QUALIFIERS,  # pyright: ignore[reportPrivateUsage]
+    replaced_part,
+)
 from quotemem.core.entities import USER, QuoteSpanV1
-from quotemem.core.forget_left import user_verb
-from quotemem.core.forget_match import negated
+from quotemem.core.forget_left import (
+    _PLACE_BEFORE,  # pyright: ignore[reportPrivateUsage]
+    user_verb,
+)
+from quotemem.core.forget_match import denials, negated
 from quotemem.core.forget_parts import (
     BEARER,
     COMPANION,
@@ -32,16 +40,26 @@ from quotemem.core.forget_reword import (
     _DANGLING,  # pyright: ignore[reportPrivateUsage]
     _REMOVABLE,  # pyright: ignore[reportPrivateUsage]
     _STARTS,  # pyright: ignore[reportPrivateUsage]
+    LIST_JOINS,
     Projection,
     code_ranges,
     listed_values,
     reworded_statement,
 )
 from quotemem.core.forgotten_names import written_form
+from quotemem.core.judge_structure import (
+    _DETERMINERS,  # pyright: ignore[reportPrivateUsage]
+    _POSSESSIVES,  # pyright: ignore[reportPrivateUsage]
+)
 from quotemem.core.recall_agent import content_terms, sentences
 from quotemem.core.statement import canonical_statement, token_contained, token_seq, token_spans
 
 _SEPARATORS = ",，、"
+_OWN_WORDS: Final = _STARTS | _DETERMINERS | _POSSESSIVES - {"s"}
+_OWNER: Final = re.compile(
+    rf"(?:(?:{'|'.join(sorted(_STARTS))})\s+)?\w+['’]s\s+"
+    rf"|(?:{'|'.join(sorted(_POSSESSIVES - {'s'}))})\s+", re.IGNORECASE)
+"""Whose a thing is: "the user's", "Ana's", "my"."""
 _CARRIED: Final = frozenset(
     word for word in _REMOVABLE if _DANGLING.fullmatch(word)) - _STARTS - {"and"}
 """The connectors a value's phrase takes with it ("at the mill", "from Leeds") that also leave
@@ -349,17 +367,6 @@ def _shared_cut(row: Parts, selected: set[str]) -> Cut | None:
                support, (removed,), ())
 
 
-def shared_preview(row: Parts, wish: Wish) -> str | None:
-    """Show the exact surviving excerpts. The ellipsis is display punctuation only."""
-    edit = _shared_cut(row, {key for target in wish.targets for key in target.part_ids})
-    if not edit:
-        return None
-    span, text = row.sources[0]
-    raw = text.encode()
-    return " … ".join(raw[q.byte_start - span.byte_start:q.byte_end - span.byte_start]
-                      .decode().strip() for q in edit.support)
-
-
 def _parallel_cut(row: Parts, selected: set[str]) -> Cut | None:
     if len(row.sources) != 1 or [p.kind for p in row.parts] != [BEARER, RELATION, VALUE, VALUE]:
         return None
@@ -447,15 +454,20 @@ def _before_object(row: Parts, part: Part) -> bool:
             and not row.statement.encode()[part.end:following.start].strip())
 
 
-def _detachable(row: Parts, selected: set[str]) -> bool:
+def _detachable(row: Parts, selected: set[str], lists: Sequence[Enumeration]) -> bool:
     """Refuse a detail packed with an argument the model did not separate.
 
     A bare complement immediately following a predicate can leave a dangling
     preposition or verb. Only a distinct connector or an independently kept
     object witnesses the boundary there. Use the existing fallback on doubt.
+    What is left of a list stands where the list stood, and a list that goes is one object.
     """
+    placed = {part.id for listed in lists
+              for part in listed.parts[1 if listed.leaves_all(selected) else 0:]}
     previous: Part | None = None
     for part in row.parts:
+        if part.id in placed and part.id in selected:
+            continue
         if part.id not in selected:
             # A time adjunct cannot supply a missing argument of the relation.
             if part.kind != TIME:
@@ -513,14 +525,21 @@ def _prefixes(parts: list[Part], selected: set[str], *, source: bool) -> set[str
 
 
 def _ranges(
-    parts: list[Part], selected: set[str], *, source: bool,
+    parts: list[Part], selected: set[str], lists: Sequence[Enumeration], *, source: bool,
 ) -> list[tuple[int, int, bool]] | None:
-    """Partition the exact phrase spans on one track into kept and removed intervals."""
+    """Partition the exact phrase spans on one track into kept and removed intervals. The
+    members of a list share its separators, so a list is cut in one piece."""
     prefixes = _prefixes(parts, selected, source=source)
     if prefixes is None:
         return None
+    joined = {part.id: listed for listed in lists if listed.cited or not source
+              for part in listed.parts}
     result: list[tuple[int, int, bool]] = []
     for index, part in enumerate(parts):
+        if (listed := joined.get(part.id)) is not None:
+            if part.id == listed.parts[0].id:
+                result.extend(listed.pieces(selected, source=source))
+            continue
         if source:
             assert part.quote is not None
             start, end = part.quote.byte_start, part.quote.byte_end
@@ -565,24 +584,319 @@ def _statement(row: Parts, ranges: list[tuple[int, int, bool]]) -> str:
     return canonical_statement(raw.decode())
 
 
-def _joined(row: Parts) -> tuple[Part, Part, int] | None:
-    """When losing either member, remove only the connector between complete list members."""
-    values = [at for at, part in enumerate(row.parts) if part.kind == VALUE]
-    if len(values) != 2 or values[1] != values[0] + 1:
+@dataclass(frozen=True, slots=True)
+class ListBounds:
+    """The ordered members and their character offsets, excluding shared separators."""
+
+    text: str
+    words: tuple[str, ...]
+    spans: tuple[tuple[int, int], ...]
+
+    def without(self, gone: Set[int]) -> tuple[tuple[int, int], ...]:
+        """The ranges that leave with the chosen members. A leading group takes its next
+        separator. Every other member takes the preceding one."""
+        spans, size = self.spans, len(self.spans)
+        lead = next((at for at in range(size) if at not in gone), size)
+        found = [(spans[0][0], spans[lead][0] if lead < size else spans[-1][1])] if lead else []
+        for at in sorted(at for at in gone if at > lead):
+            low, high = spans[at - 1][1], spans[at][1]
+            if at - 1 in gone:
+                low = found.pop()[0]
+            found.append((low, high))
+        return tuple(found)
+
+    def lends_noun(self, gone: Set[int]) -> bool:
+        """Whether the last member may take a noun with it that a remaining one needs ("red
+        and green socks"). A remaining member needs none when it is as long, ends in the same
+        word, or has an article, a preposition or a number of its own. Nor does a last member
+        that is a name lend one ("Boston and New York")."""
+        last = len(self.words) - 1
+        if last not in gone or len(gone) > last:
+            return False
+        low, high = self.spans[last]
+        tail = token_spans(self.text[low:high], original=True)
+        if all(word.isdecimal() or self.text[low + at].isupper() for word, at, _ in tail):
+            return False
+        words = _bare_words(self.words[last])
+        for at, word in enumerate(self.words):
+            kept = _bare_words(word)
+            if (at not in gone and kept == token_seq(word) and kept[-1] != words[-1]
+                    and len(kept) < len(words)
+                    and not (len(kept) > 1 and (kept[0].isdecimal() or kept[0] in _QUALIFIERS))):
+                return True
+        return False
+
+
+def _bare_words(text: str) -> list[str]:
+    """The words of a phrase without the article, owner or count it opens with ("car" of "the
+    user's car" and of "my car")."""
+    words = token_seq(text)
+    while len(words) > 1 and words[0] in _OWN_WORDS:
+        words = words[1:]
+    return words[2:] if len(words) > 2 and words[1] == "s" else words
+
+
+def list_bounds(text: str) -> ListBounds | None:
+    """Locate each distinct member of a positive enumeration in source order."""
+    parsed = listed_values(text, require_personal_label=False)
+    if not parsed or parsed.label or denials(text):
         return None
-    first, second = (row.parts[at] for at in values)
-    text = row.statement.encode()[first.start:second.end].decode()
-    listing = listed_values(text, require_personal_label=False)
-    last = second.text.strip().rstrip(".。").casefold()
-    if not listing or len(listing.values) != 2 or last not in listing.values:
+    spans: list[tuple[int, int]] = []
+    words: list[str] = []
+    tokens = token_spans(text, original=True)
+    at = 0
+    candidates = sorted(parsed.values, key=len, reverse=True)
+    for _ in candidates:
+        if at >= len(tokens):
+            return None
+        start = tokens[at][1]
+        word = next((w for w in candidates if text[start:start + len(w)].casefold() == w
+                     and token_contained(w, text[start:])), None)
+        if not word or word in words:
+            return None
+        end = start + len(word)
+        words.append(word)
+        spans.append((start, end))
+        at += len(token_seq(word))
+        if len(words) == len(parsed.values) - 1:
+            if at >= len(tokens) or tokens[at][0] not in LIST_JOINS:
+                return None
+            at += 1
+    if at != len(tokens):
         return None
-    member, = listing.values - {last}
-    if not token_contained(first.value, member):
+    return ListBounds(text, tuple(words), tuple(spans))
+
+
+def strands_member(statement: str, after: str) -> bool:
+    """Whether the end that leaves a statement is the last of a list, with a noun that what
+    stays of the list needs (`ListBounds.lends_noun`)."""
+    told, left = token_spans(statement, original=True), token_seq(after)
+    if not 0 < len(left) < len(told) or [word for word, _, _ in told[:len(left)]] != list(left):
+        return False
+    text = statement.rstrip(".。")
+    for _, start, _ in reversed(told[:len(left)]):
+        if bounds := list_bounds(text[start:]):
+            return bounds.lends_noun({at for at, (_, end) in enumerate(bounds.spans)
+                                      if start + end > told[len(left)][1]})
+    return False
+
+
+_Phrase = tuple[int, int, str, str]
+"""A part on one track: its first and last byte, its words and the value in them."""
+
+
+@dataclass(frozen=True, slots=True)
+class _Track:
+    """The bytes of a list on the statement or in a quote. An introducer that only the first
+    member has stands before the list and is of all of them ("in" of "in Rome and Oslo")."""
+
+    start: int
+    first: int
+    end: int
+    bounds: ListBounds
+
+    def gone(self, members: Set[int]) -> tuple[tuple[int, int], ...]:
+        """The byte ranges that leave with these members, by their order in the list."""
+        if len(members) == len(self.bounds.words):
+            return (self.start, self.end),
+        text = self.bounds.text
+        return tuple((self.first + len(text[:low].encode()), self.first + len(text[:high].encode()))
+                     for low, high in self.bounds.without(members))
+
+
+def introducer(kind: PartKind, phrase: str) -> int:
+    """The length of what a member opens with that can hold for the ones after it as well: a
+    preposition or an owner, with the space after it ("in Rome and Oslo", "my car and bike")."""
+    words = phrase.lstrip(_SEPARATORS + " ")
+    if (join := next((j for j in LIST_JOINS if words.startswith(f"{j} ")), None)) is not None:
+        words = words[len(join):].lstrip()
+    word, space, rest = words.partition(" ")
+    if space and rest and word.casefold() in _QUALIFIERS:
+        return len(phrase) - len(rest.lstrip())
+    if (owner := _OWNER.match(words)) and owner.end() < len(words):
+        return len(phrase) - len(words) + owner.end()
+    found = re.match(_PLACE_BEFORE, words) if kind == PLACE and not words.isascii() else None
+    return len(phrase) - len(words) + found.end() if found and found.end() < len(words) else 0
+
+
+def _track(raw: bytes, kind: PartKind, phrases: Sequence[_Phrase]) -> _Track | None:
+    """Each member occupies its own phrase. Only an article, an owner, a count, a preposition
+    or a prefix that all of them share may precede its value."""
+    start, end = phrases[0][0], phrases[-1][1]
+    previous = start
+    for low, high, phrase, _ in phrases:
+        if not 0 <= previous <= low < high <= len(raw) or raw[low:high] != phrase.encode():
+            return None
+        previous = high
+    own = [introducer(kind, phrase) for _, _, phrase, _ in phrases]
+    if own[0] and any(own[1:]) and not all(own):
         return None
-    for _, _, end in token_spans(first.text, original=True):
-        if first.text[:end].strip().casefold() == member and token_seq(first.text[end:]):
-            return first, second, first.start + len(first.text[:end].encode())
-    return None
+    first = start + (0 if any(own[1:]) else len(phrases[0][2][:own[0]].encode()))
+    text = raw[first:end].decode()
+    bounds = list_bounds(text)
+    if not bounds or len(bounds.words) != len(phrases):
+        return None
+    prefixes: set[str] = set()
+    for (low, high, _, value), (a, b) in zip(phrases, bounds.spans, strict=True):
+        if low > first + len(text[:a].encode()) or first + len(text[:b].encode()) > high:
+            return None
+        member = text[a:b]
+        if value in member and token_contained(value, member):
+            prefix = _bare_words(member.partition(value)[0] + "x")[:-1]
+        elif token_contained(member, value):
+            prefix = []
+        else:
+            return None
+        prefixes.add("" if set(prefix) <= _QUALIFIERS else " ".join(prefix))
+    return _Track(start, first, end, bounds) if len(prefixes) == 1 else None
+
+
+@dataclass(frozen=True, slots=True)
+class Enumeration:
+    """Neighbouring parts that are the members of one list, on the statement and, where the
+    quote lists them too, in the quote."""
+
+    parts: tuple[Part, ...]
+    said: _Track
+    cited: _Track | None
+    source: QuoteSpanV1 | None
+    object_stays: bool
+
+    def members(self, selected: Set[str]) -> frozenset[int]:
+        """The chosen members, by their order in the list."""
+        return frozenset(at for at, part in enumerate(self.parts) if part.id in selected)
+
+    def leaves_all(self, selected: Set[str]) -> bool:
+        """Whether the whole list goes and nothing stands in its place."""
+        return not self.object_stays and len(self.members(selected)) == len(self.parts)
+
+    def lends_noun(self, selected: Set[str]) -> bool:
+        """Whether a remaining member may lose the noun it shares (`ListBounds.lends_noun`)."""
+        return not self.object_stays and self.said.bounds.lends_noun(self.members(selected))
+
+    def loses_noun(self, row: Parts, selected: Set[str]) -> bool:
+        """A shared noun may also be a separate phrase after the last member."""
+        if self.lends_noun(selected):
+            return True
+        if self.leaves_all(selected) or self.object_stays:
+            return False
+        following = next((part for part in row.parts if part.start >= self.said.end), None)
+        if (not following or following.id not in selected or following.kind not in (NAME, VALUE)
+                or following.text != following.value or introducer(PLACE, following.text)):
+            return False
+        raw = row.statement.encode()
+        if raw[self.said.end:following.start].strip():
+            return False
+        together = list_bounds(raw[self.said.first:following.end].decode())
+        return bool(together and len(together.words) == len(self.parts)
+                    and together.lends_noun({len(self.parts) - 1}))
+
+    def pieces(self, selected: Set[str], *, source: bool) -> list[tuple[int, int, bool]]:
+        """The list in kept and removed intervals, on the statement or in the quote."""
+        track = self.cited if source and self.cited else self.said
+        gone = self.members(selected)
+        found: list[tuple[int, int, bool]] = []
+        at = track.start
+        for low, high in track.gone(gone) if gone else ():
+            if at < low:
+                found.append((at, low, False))
+            found.append((low, high, True))
+            at = high
+        if at < track.end:
+            found.append((at, track.end, False))
+        return found
+
+    @property
+    def place(self) -> QuoteSpanV1 | None:
+        """Where the quote gives the whole list."""
+        return self.source and self.cited and self.source.model_copy(update={
+            "byte_start": self.cited.start, "byte_end": self.cited.end})
+
+    def withheld(self, selected: Set[str]) -> tuple[QuoteSpanV1, ...]:
+        """What leaves the quoted list with the chosen members."""
+        if self.source is None or not self.members(selected):
+            return ()
+        return tuple(self.source.model_copy(update={"byte_start": low, "byte_end": high})
+                     for low, high, gone in self.pieces(selected, source=True) if gone)
+
+
+def _same_members(said: ListBounds, cited: ListBounds) -> bool:
+    """Whether a quote gives the members in the order of the statement. Its words for one of
+    them can differ, as the reading bound them, but none may stand in another member there."""
+    ours, theirs = ([set(_bare_words(word)) for word in side.words] for side in (said, cited))
+    return len(ours) == len(theirs) and not any(
+        (one - other) & word for mine, given in ((ours, theirs), (theirs, ours))
+        for at, (one, other) in enumerate(zip(mine, given, strict=True))
+        for word in (*given[:at], *given[at + 1:]))
+
+
+def _listed(row: Parts, parts: tuple[Part, ...], *, object_stays: bool) -> Enumeration | None:
+    """The list these neighbouring parts make up, or None."""
+    kind = parts[0].kind
+    said = _track(row.statement.encode(), kind, [(p.start, p.end, p.text, p.value) for p in parts])
+    if said is None:
+        return None
+    if not row.sources:
+        return Enumeration(parts, said, None, None, object_stays)
+    held = [next((at for at, (span, _) in enumerate(row.sources)
+                  if part.quote and part.quote.evidence_id == span.evidence_id
+                  and span.byte_start <= part.quote.byte_start
+                  and part.quote.byte_end <= span.byte_end), -1) for part in parts]
+    if -1 in held:
+        return None
+    if len(set(held)) > 1:
+        # Each quote tells its own members, and no list there joins them.
+        return Enumeration(parts, said, None, None, object_stays)
+    span, text = row.sources[held[0]]
+    raw = text.encode()
+    if len(raw) != span.byte_end - span.byte_start:
+        return None
+    cited = _track(raw, kind, [(p.quote.byte_start - span.byte_start,
+                                p.quote.byte_end - span.byte_start, p.quoted, p.quoted_value)
+                               for p in parts if p.quote])
+    if cited is not None and _same_members(said.bounds, cited.bounds):
+        low = span.byte_start
+        return Enumeration(parts, said, replace(cited, start=cited.start + low,
+                                                first=cited.first + low, end=cited.end + low),
+                           span, object_stays)
+    translated = all(p.value.isascii() != p.quoted_value.isascii() for p in parts)
+    return Enumeration(parts, said, None, None, object_stays) if translated else None
+
+
+def enumerations(row: Parts) -> tuple[Enumeration, ...]:
+    """The lists among the parts of a memory: neighbours of one kind that the statement, and
+    the one quote they stand in, enumerate. A noun after the list that the memory cannot lose
+    is no member of it ("Greek and Thai" of "Greek and Thai restaurants")."""
+    found: list[Enumeration] = []
+    for kind, group in groupby(row.parts, key=lambda part: part.kind):
+        parts = tuple(group)
+        if kind not in (VALUE, NAME, PLACE, TIME) or len(parts) < 2:
+            continue
+        listed = _listed(row, parts, object_stays=False)
+        if listed is None and len(parts) > 2 and parts[-1].id in row.required and (
+                parts[-2].end < parts[-1].start):
+            listed = _listed(row, parts[:-1], object_stays=True)
+        if listed is not None:
+            found.append(listed)
+    return tuple(found)
+
+
+def _strands_join(row: Parts, selected: set[str], lists: Sequence[Enumeration]) -> bool:
+    """Whether a cut puts a conjunction behind something it does not join ("sees the dentist
+    and June 7"). Lists and companions pass theirs on."""
+    listed = {part.id for one in lists for part in one.parts if one.members(selected)}
+    before: Part | None = None
+    cut_here = False
+    for part in row.parts:
+        if part.id in selected:
+            cut_here = True
+            continue
+        if (cut_here and before is not None and before.kind != part.kind
+                and part.kind != COMPANION and part.id not in listed
+                and token_seq(part.text)[:1] and token_seq(part.text)[0] in LIST_JOINS):
+            return True
+        before, cut_here = part, False
+    return False
 
 
 def statement_without(row: Parts, selected: set[str]) -> str | None:
@@ -591,20 +905,40 @@ def statement_without(row: Parts, selected: set[str]) -> str | None:
     remaining = {p.kind for p in row.parts if p.id not in selected}
     if not selected or not {BEARER, RELATION} <= remaining or selected.intersection(row.required):
         return None
-    pair = _joined(row)
-    if pair is not None and len(selected & {pair[0].id, pair[1].id}) == 1:
-        # The word that joins two objects goes with either of them.
-        first, second, kept = pair
-        raw = row.statement.encode()
-        if len(selected) > 1:
-            return None
-        if first.id in selected:
-            return canonical_statement((raw[:first.start] + raw[second.start:]).decode())
-        return canonical_statement((raw[:kept] + raw[second.end:]).decode())
-    ranges = _ranges(list(row.parts), selected, source=False)
-    if ranges is None or not _detachable(row, selected):
+    lists = enumerations(row)
+    ranges = _ranges(list(row.parts), selected, lists, source=False)
+    if (ranges is None or not _detachable(row, selected, lists)
+            or _strands_join(row, selected, lists)
+            or any(listed.loses_noun(row, selected) for listed in lists)):
         return None
     return _statement(row, ranges)
+
+
+def bound_lists(
+    row: Parts, selected: Set[str],
+) -> Iterator[tuple[str, tuple[QuoteSpanV1, ...], tuple[tuple[Part, str], ...]]]:
+    """What a memory says without members of one list and the other chosen phrases, the bytes
+    the members take from the quote, and each other phrase with what the memory says without
+    it alone. The kinds of the phrases are unknown: every run of neighbours that is one list
+    on both sides is read, the longest first."""
+
+    def left(gone: set[str], listed: Enumeration) -> str:
+        ranges = _ranges(list(row.parts), gone, (listed,), source=False)
+        return _statement(row, ranges) if ranges else row.statement
+
+    size = len(row.parts)
+    for length in range(size, 1, -1):
+        for low in range(size - length + 1):
+            run = row.parts[low:low + length]
+            for kind in (VALUE, PLACE) if any(part.id in selected for part in run) else ():
+                listed = _listed(row, tuple(replace(p, kind=kind) for p in run), object_stays=False)
+                if (listed is None or listed.leaves_all(selected)
+                        or listed.loses_noun(row, selected)):
+                    continue
+                if taken := listed.withheld(selected):
+                    yield left(set(selected), listed), taken, tuple(
+                        (part, left({part.id}, listed)) for part in row.parts
+                        if part.id in selected and part not in run)
 
 
 def denied(statement: str, before: str) -> bool:
@@ -618,7 +952,8 @@ def optional_details(row: Parts) -> tuple[Parts, tuple[Part, ...]]:
     """The details a statement can lose one by one and still read as a sentence.
 
     A detail that names its connector ("at" of "at the mill") leaves by itself. One that
-    does not, right after the predicate, can leave a required object in place. Otherwise
+    does not, right after the predicate, can leave a required object in place, or the rest of
+    the list it is a member of (`enumerations`). Otherwise
     the renderer must take out the same words. Beside a value the
     statement calls replaced ("in Leeds now, not in York"), only what stands after it is a
     detail: the rest belongs to the contrast. Nothing behind a denial is one (`denied`).
@@ -634,13 +969,13 @@ def optional_details(row: Parts) -> tuple[Parts, tuple[Part, ...]]:
     told = replaced_part(row.statement)
     start = 0 if told is None else len(row.statement[:row.statement.find(told[1])
                                                      + len(told[1])].encode())
-    pair = joined[:2] if (joined := _joined(row)) else ()
+    members = {part.id for listed in enumerations(row) for part in listed.parts}
     found: list[Part] = []
     for part in row.parts:
         after = statement_without(row, {part.id})
         before = row.statement.encode()[:part.start].decode()
         if (after is None or after == row.statement or part.start < start
-                or denied(row.statement, before) or part not in pair
+                or denied(row.statement, before) or part.id not in members
                 and not _before_object(row, part)
                 and (_DANGLING.search(before) or not _apart(row, part))):
             continue
@@ -775,11 +1110,12 @@ def _preview(row: Parts, selected: set[str]) -> Cut | None:
             return None
     kept: list[QuoteSpanV1] = []
     removed: list[QuoteSpanV1] = []
+    lists = enumerations(row)
     sources = sorted((p.quote.evidence_id, p.quote.byte_start, p)
                      for p in row.parts if p.quote is not None)
     for evidence_id, group in groupby(sources, key=lambda t: t[0]):
         parts = [p for _, _, p in group]
-        spans = _ranges(parts, selected, source=True)
+        spans = _ranges(parts, selected, lists, source=True)
         if spans is None:
             return None
         for start, end, remove in spans:

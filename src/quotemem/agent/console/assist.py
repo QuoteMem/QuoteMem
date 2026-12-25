@@ -15,14 +15,21 @@ subjects from the listing itself, never from the page, so a stale page cannot se
 forgotten fact, and a selection the listing does not show is left out. Tools read only
 through the console's forget-respecting routes, for the user the page names; no tool takes
 a user. The host passes each read's answer through the service's one projection
-(``privacy_projection.ASSIST_PROVIDER``) before it reaches a tool, so no value an answer
+(``privacy_projection.provider_read``) before it reaches a tool, so no value an answer
 must hide reaches the model or the panel.
 
+The model provider never sees a password, a key, an ID or card number, an email address or a
+phone number that is recognized or registered. Each has one placeholder in all of a question
+(`Conversation`): in the question, the turns before it and every read, before a tool or SQL can
+cut a value or write it another way. On this computer the value goes back into the request of a
+read and into what the page shows: the steps, the memories and, by placeholder (``values``), the
+answer's text, where the page puts it in after it has read the Markdown. What the setting or a
+forget hides is a marker in the reads, and is hidden again when the answer is delivered.
+
 The model is the console's configured chat provider, called through the service's own
-routed client (``quotemem.agent.routing``: the configured endpoint, key and model, PII and
-secret scrubbing, the spend cap) and the provider egress guard (`JsonTransport` masks every
-armed forgotten value); one send per call, no fallback model and no retry. A secret
-placeholder in a reply is never put back. A question makes
+routed client (``quotemem.agent.routing``: the configured endpoint, key and model, the question's
+placeholders, the spend cap) and the provider egress guard (`JsonTransport` masks every
+armed forgotten value); one send per call, no fallback model and no retry. A question makes
 at most `MAX_ROUNDS` tool rounds and one more call that must answer. The forget mark is read
 at the start, before every chat call, before each round's tools run and at the end: a forget
 that lands meanwhile fails the question (``memories_changed``), so no tool result read before
@@ -31,9 +38,8 @@ used only when the page names the mark they were made under and it is still the 
 (``forget_mark``); otherwise they are left out and the answer says so (``history_dropped``),
 so an old answer cannot carry a forgotten fact back to the model.
 
-Nothing here stores or logs a question, an answer or a tool result: the receipt (the
-``assist`` log line and the Activity event) holds the time, the model, the tool names and
-the call counts.
+Nothing here stores or logs a question, an answer or a tool result: the request's line in the
+log has the numbers of chat and tool calls.
 """
 
 from __future__ import annotations
@@ -44,9 +50,10 @@ import secrets
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Final, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, cast
 from urllib.parse import urlsplit
 
+from quotemem.agent.console.assist_sql import said_ms
 from quotemem.agent.console.assist_tools import (
     MEMORY_ID_PATTERN,
     NAMES,
@@ -62,16 +69,22 @@ from quotemem.agent.console.assist_tools import (
     zone,
 )
 from quotemem.agent.console.clients import CONSOLE_CLIENT
-from quotemem.agent.routing import KEEP_SECRET_PLACEHOLDERS_EXTENSION
+from quotemem.agent.cut_values import clip
+from quotemem.agent.routing import CONVERSATION_EXTENSION, Conversation
 from quotemem.agent.settings import CANONICAL_CHAT_BASE_URL, ROUTED_KEYS
+from quotemem.agent.spend import REFUSAL_CODE
+from quotemem.agent.users import MAX_USER_ID_CHARS
+from quotemem.core import service_log
 from quotemem.core.errors import QuoteMemError
-from quotemem.core.forget_choice import parse_choice
+from quotemem.core.identity import scope_id
 from quotemem.core.inference import RetryPolicyV1
-from quotemem.core.model_identity import ChatModelProfile
+from quotemem.core.model_identity import ChatModelProfile, on_this_computer
+from quotemem.core.provider_diagnostics import ProviderSchemaReason
 from quotemem.core.time_zone import valid_utc_offset
 from quotemem.ingestion.extraction_admission import only_questions
 from quotemem.ingestion.relearn import asserts
-from quotemem.providers.adapters import JsonTransport, ProviderError
+from quotemem.providers.adapters import JsonTransport, ProviderError, observe_provider
+from quotemem.providers.egress_guard import texts_of
 
 if TYPE_CHECKING:
     import httpx
@@ -146,9 +159,14 @@ do it; you may mention it.
 A memory's status is current (still holds), past (replaced, retracted or ended) or
 possibly_outdated (a newer memory or message may contradict it).
 
-A value shown as [redacted credential], [redacted email], [redacted phone] or [secret-N] is
-hidden from you, not lost: the owner's privacy rules keep it from the model. Say it is hidden
-from the assistant and that opening the memory shows it; never guess or rebuild it.
+A value shown as [redacted credential], [redacted email] or [redacted phone] is hidden from
+you, not lost: the owner's privacy rules keep it from the model. Say it is hidden from the
+assistant; never guess or rebuild it.
+
+A placeholder [secret-N], [pii-email-N] or [pii-phone-N], where N is a number, stands for one
+value that you do not see, but the owner reads the value itself in its place. Write the
+placeholder unchanged, in your answer and in a tool's arguments; the same one always stands for
+the same value.
 
 Answering:
 - Answer concisely in the language of the owner's latest question (English for an English
@@ -229,8 +247,9 @@ def parse_question(body: Mapping[str, object]) -> Question:
     if extra:
         raise AssistFailure("invalid_request", f"Unknown field {extra[0]}", 400)
     user, text = body.get("user_id"), body.get("question")
-    if not isinstance(user, str) or not user:
-        raise AssistFailure("invalid_request", "user_id is required", 400)
+    if not isinstance(user, str) or not 0 < len(user) <= MAX_USER_ID_CHARS:
+        raise AssistFailure("invalid_request",
+                            f"user_id is 1 to {MAX_USER_ID_CHARS} characters", 400)
     if not isinstance(text, str) or not text.strip() or len(text) > MAX_QUESTION_CHARS:
         raise AssistFailure("invalid_request",
                             f"question is 1 to {MAX_QUESTION_CHARS} characters", 400)
@@ -241,8 +260,7 @@ def parse_question(body: Mapping[str, object]) -> Question:
     for item in cast(list[object], raw):
         turn = cast(dict[str, object], item) if isinstance(item, dict) else {}
         role, content = turn.get("role"), turn.get("content")
-        if role not in ("user", "assistant") or not isinstance(content, str) or len(
-                content) > MAX_TURN_CHARS:
+        if role not in ("user", "assistant") or not isinstance(content, str):
             raise AssistFailure("invalid_request",
                                 "Each turn is {role: user|assistant, content}", 400)
         turns.append((cast(str, role), content))
@@ -262,7 +280,7 @@ def parse_question(body: Mapping[str, object]) -> Question:
     subjects, view = _subject_ids(fields.get("subject_ids")), fields.get("view")
     offset = fields.get("utc_offset_minutes")
     offset = 0 if offset is None else offset
-    if unknown or page not in PAGES or subjects is None or not (
+    if unknown or not isinstance(page, str) or page not in PAGES or subjects is None or not (
             memory is None
             or isinstance(memory, str) and MEMORY_ID_PATTERN.fullmatch(memory)) or not (
             view is None or isinstance(view, str) and view.isalnum() and len(view) <= 32) or (
@@ -271,7 +289,9 @@ def parse_question(body: Mapping[str, object]) -> Question:
             "invalid_request",
             "context is {page, view, memory_id, subject_ids, utc_offset_minutes} with the "
             "page's own values", 400)
-    return Question(user, text.strip(), tuple(turns[-MAX_HISTORY_TURNS:]), cast(str, page),
+    last = tuple((role, clip(content, end=MAX_TURN_CHARS))
+                 for role, content in turns[-MAX_HISTORY_TURNS:])
+    return Question(user, text.strip(), last, page,
                     memory if isinstance(memory, str) else None,
                     subjects,
                     view if isinstance(view, str) else None,
@@ -279,22 +299,39 @@ def parse_question(body: Mapping[str, object]) -> Question:
                     choice if isinstance(choice, str) else None)
 
 
-async def _forget_read(question: Question, reads: Reads) -> dict[str, object] | None:
-    """Let the service interpret this turn. Never take a request from history or model output."""
+async def _forget_read(
+    question: Question, reads: Reads,
+) -> tuple[dict[str, object] | None, Literal["choice_over", "choice_waits"] | None]:
+    """Let the service interpret this turn. Never take a request from history or model output.
+
+    Returns:
+        What the page does with the turn, None for one the model answers; and what came of the
+        list the turn came after: over, as the turn is about something else, or still waiting,
+        as no model answered what the turn means.
+    """
     if not question.choose_ref and (only_questions([question.text]) or asserts(question.text)):
-        return None
+        return None, None
     body: dict[str, object] = {
         "schema_version": 1, "user_id": question.user_id, "client_session_id": CONSOLE_CLIENT,
         "turn_key": f"console-{secrets.token_hex(12)}", "text": question.text}
     if question.choose_ref:
         body["choose_ref"] = question.choose_ref
     status, document = await reads("/memory/forget/read", body)
-    if status != 200 or not isinstance(document, dict):
+    result = cast(dict[str, object], document) if isinstance(document, dict) else {}
+    if result.get("code") in {"provider_unavailable", REFUSAL_CODE}:
+        # No model answers: the answer below says so.
+        return None, "choice_waits" if question.choose_ref else None
+    if status != 200 or not result:
         raise AssistFailure("service_unhealthy", "Could not read the forget request", 503)
-    result = cast(dict[str, object], document)
+    return _forget_action(question, result), (
+        "choice_over" if result.get("pick") == "other" else None)
+
+
+def _forget_action(question: Question, result: Mapping[str, object]) -> dict[str, object] | None:
     match result:
         case {"status": "choose", "choices": rows, "choose_ref": str(ref)}:
-            return {"status": "choose", "choices": rows, "choose_ref": ref}
+            return {"status": "choose", "choices": rows, "choose_ref": ref, **{
+                name: result[name] for name in ("account", "still_mentions") if name in result}}
         case {"status": "yes", "requests": [{"statement": str(text), "request_key": str(key)}]}:
             preview: dict[str, object] = {"status": "yes", "statement": text, "request_key": key}
             issued = items(result["requests"])[0].get("choose_ref")
@@ -305,13 +342,11 @@ async def _forget_read(question: Question, reads: Reads) -> dict[str, object] | 
             return preview
         case {"status": "yes"} if len(items(result.get("requests"))) > 1:
             return {"status": "several"}  # The page prepares one request at a time, and says so.
-        case {"status": "no"} if question.choose_ref:
-            # A reply that is wholly a pick of the shown list (numbers, "all", "none"), by the
-            # service's own reading, changed nothing: the pick of "nothing" or of a choice that
-            # expired. The page says so; the model never reads a pick as a question.
-            if parse_choice(question.text, 5) is not None:
-                return {"status": "no"}
-            return None  # An unrelated question still gets its normal answer.
+        case {"status": "no", "pick": "none" | "expired" as pick}:
+            # A pick of the shown list that changed nothing, by the service's own reading. The
+            # page says so; the model never reads a pick as a question. An unrelated question
+            # still gets its normal answer.
+            return {"status": "no" if pick == "none" else "expired"}
         case _:
             return None
 
@@ -354,7 +389,7 @@ async def screen_context(session: Session, question: Question) -> str:
         session.note(identity, row)
         subjects = session.subjects(graph, row)
         lines.append(f"- selected memory `{identity}` ({row.get('status')}, said "
-                     f"{local(row.get('told_at_ms'), offset) or 'unknown'}): "
+                     f"{local(said_ms(row), offset) or 'unknown'}): "
                      f"{json.dumps(row.get('statement'), ensure_ascii=False)}")
         quotes = [json.dumps(quote.get("text"), ensure_ascii=False)
                   for quote in items(row.get("quotes"))[:3]]
@@ -370,7 +405,7 @@ async def screen_context(session: Session, question: Question) -> str:
             lines.append(f"- selected subject: {graph.names[subject]} "
                          f"({graph.types.get(subject)}, id {subject}, {count} listed memories)")
     lines.append(f"- today: {local_day(round(time.time() * 1000), offset)}")
-    return "\n".join(lines)[:MAX_CONTEXT_CHARS]
+    return clip("\n".join(lines), end=MAX_CONTEXT_CHARS)
 
 
 class Assistant:
@@ -378,13 +413,10 @@ class Assistant:
 
     Args:
         routes: The service's provider routes (the configured chat endpoint); None without.
-        log: Writes one receipt line (``AgentGateway.log``).
     """
 
-    def __init__(self, routes: ProviderRoutes | None,
-                 log: Callable[[dict[str, object]], None] = lambda _line: None) -> None:
+    def __init__(self, routes: ProviderRoutes | None) -> None:
         self.routes = routes
-        self.log = log
         self.client: httpx.Client | None = None
 
     def bind(self, client: httpx.Client) -> None:
@@ -394,22 +426,28 @@ class Assistant:
     def status(self) -> dict[str, object]:
         """Whether questions can be asked, and the model that answers them."""
         chat = None if self.routes is None else self.routes.chat
-        configured = chat is not None and (chat.managed or bool(chat.api_key)) and bool(
-            chat.base_url)
+        configured = chat is not None and bool(chat.base_url) and (
+            bool(chat.api_key) or on_this_computer(chat.base_url))
         reason = None if configured and self.client is not None else (
             "no_provider" if not configured else "starting")
         return {"available": reason is None, "model": None if chat is None else chat.model,
                 "host": None if chat is None else urlsplit(chat.base_url).hostname,
                 "reason": reason}
 
-    async def answer(self, question: Question, reads: Reads,
-                     step: Step | None = None) -> dict[str, object]:
+    def conversation(self) -> Conversation:
+        """The placeholders of a new question, for its reads and for `answer`."""
+        return Conversation(None if self.routes is None else self.routes.secrets)
+
+    async def answer(self, question: Question, reads: Reads, step: Step | None = None,
+                     talk: Conversation | None = None) -> dict[str, object]:
         """Answer one question.
 
         Args:
             question: The question (`parse_question`).
             reads: The forget-respecting reads, as the console.
-            step: Told each finished tool call (``{"type": "step", ...}``), for the stream.
+            step: Told each finished tool call (``{"type": "step", ...}``), for the stream, and
+                before them that the shown list is over (``{"type": "choice_over"}``).
+            talk: The placeholders ``reads`` writes (`conversation`).
 
         Raises:
             AssistFailure: The question could not be answered; nothing partial is returned.
@@ -418,21 +456,30 @@ class Assistant:
             raise AssistFailure("assistant_unavailable",
                                 "Configure a chat provider in Settings first", 409)
         session = Session(question.user_id, reads, question.utc_offset_minutes)
+        talk = talk or self.conversation()
+        for text in (question.text, *(content for _, content in question.history)):
+            talk.heard(text)
         try:
-            return await self._answer(question, session, step)
+            with texts_of(scope_id("user", question.user_id)):
+                return await self._answer(question, session, step, talk)
         except ReadFailure as failure:
             raise AssistFailure(failure.code, failure.message, failure.status) from None
         finally:
             session.close()
 
-    async def _answer(self, question: Question, session: Session,
-                      step: Step | None) -> dict[str, object]:
+    async def _answer(self, question: Question, session: Session, step: Step | None,
+                      talk: Conversation) -> dict[str, object]:
         started = time.monotonic()
         mark = await self._mark(session)
-        action = await _forget_read(question, session.reads)
+        action, came = await _forget_read(question, session.reads)
+        shown: dict[str, object] = {came: True} if came else {}
+        if came == "choice_over" and step is not None:
+            # Told at once: the list stays over when the answer below fails.
+            await step({"type": "choice_over"})
         if action is not None:
             await self._unchanged(session, mark)
-            return {"answer": "", "forget_mark": mark, **action}
+            return {"answer": "", "forget_mark": mark, **shown,
+                    **cast(dict[str, object], talk.restored(action))}
         # Turns made under another mark may hold what a forget since removed.
         history = question.history if question.forget_mark == mark else ()
         language = (
@@ -447,7 +494,6 @@ class Assistant:
             {"role": "user", "content": question.text},
         ]
         steps: list[dict[str, object]] = []
-        tools: dict[str, int] = {}
         calls = 0
         model: str | None = None
         text: str | None = None
@@ -457,7 +503,7 @@ class Assistant:
                 # Before every send: a forget that landed after the screen context or the
                 # last round's tools read fails the question, so nothing it removed is sent.
                 await self._unchanged(session, mark)
-                reply = await asyncio.to_thread(self._send, messages, final)
+                reply = await asyncio.to_thread(self._send, messages, final, talk)
                 calls += 1
                 reported = reply.get("model")
                 model = reported if isinstance(reported, str) else model
@@ -474,15 +520,13 @@ class Assistant:
                     record = await self._call(session, call, position)
                     messages.append({"role": "tool", "tool_call_id": str(call.get("id", "")),
                                      "content": record.pop("content")})
+                    record = cast(dict[str, object], talk.restored(record))
                     steps.append(record)
-                    tool = cast(str, record["tool"])
-                    tools[tool] = tools.get(tool, 0) + 1
                     if step is not None:
                         await step({"type": "step", **record})
         finally:
-            self.log({"event": "assist", "ok": text is not None, "model": model,
-                      "chat_calls": calls, "tools": tools,
-                      "ms": round((time.monotonic() - started) * 1000)})
+            if (request := service_log.served()) is not None:
+                request.counts.update(chat_calls=calls, tool_calls=len(steps))
         if text is None:
             raise AssistFailure("assistant_no_answer",
                                 f"The model did not answer within {MAX_ROUNDS} tool rounds")
@@ -490,12 +534,13 @@ class Assistant:
         answer = limit_tables(text.strip())
         cited = [identity for identity in dict.fromkeys(MEMORY_ID_PATTERN.findall(answer))
                  if identity in session.shown]
-        return {"answer": answer, "model": model,
-                "calls": {"chat": calls, "tools": sum(tools.values())},
+        return {"answer": answer, "values": talk.values_in(answer), "model": model,
+                "calls": {"chat": calls, "tools": len(steps)},
                 "steps": steps,
                 "elapsed_ms": round((time.monotonic() - started) * 1000),
-                "memories": {identity: session.shown[identity] for identity in cited},
-                "forget_mark": mark,
+                "memories": talk.restored(
+                    {identity: session.shown[identity] for identity in cited}),
+                "forget_mark": mark, **shown,
                 "history_dropped": bool(question.history) and not history}
 
     async def _call(self, session: Session, call: Mapping[str, object],
@@ -514,7 +559,7 @@ class Assistant:
         record: dict[str, object] = {
             "tool": name if name in NAMES else "other", "ok": "error" not in result,
             "rows": _rows(result), "ms": round((time.monotonic() - begun) * 1000),
-            "content": cap_result(result)}
+            "content": await asyncio.to_thread(cap_result, result)}
         shown = _DETAIL.get(cast(str, name))
         if shown is not None and isinstance(arguments, dict):
             detail = cast(dict[str, object], arguments).get(shown)
@@ -537,11 +582,12 @@ class Assistant:
             raise AssistFailure("memories_changed",
                                 "Memories changed while answering; ask again", 409)
 
-    def _send(self, messages: list[dict[str, object]], final: bool) -> dict[str, Any]:
+    def _send(self, messages: list[dict[str, object]], final: bool,
+              talk: Conversation) -> dict[str, Any]:
         """One chat call through the routed client and the egress guard; one send.
 
-        The reply keeps every secret placeholder the scrubbing issued
-        (`KEEP_SECRET_PLACEHOLDERS_EXTENSION`): an answer names no value its reads hid.
+        The route reads the messages as words and writes every value left in them as its
+        placeholder in ``talk``; the reply keeps the placeholders (`CONVERSATION_EXTENSION`).
         """
         client, routes = self.client, self.routes
         assert client is not None and routes is not None
@@ -550,11 +596,20 @@ class Assistant:
             "max_tokens": MAX_OUTPUT_TOKENS, "thinking": {"type": "disabled"},
             "tools": TOOLS, "tool_choice": "none" if final else "auto",
         }
+        chat = routes.chat
         try:
-            reply = JsonTransport(client, CANONICAL_CHAT_BASE_URL,
-                                  ROUTED_KEYS["OPENAI_API_KEY"]).post(
-                "/chat/completions", payload, CHAT_TIMEOUT_MS, _ONE_SEND,
-                request_extensions={KEEP_SECRET_PLACEHOLDERS_EXTENSION: True})
+            with observe_provider("assistant", "assistant", chat.model) as observation:
+                reply = JsonTransport(client, CANONICAL_CHAT_BASE_URL,
+                                      ROUTED_KEYS["OPENAI_API_KEY"]).post(
+                    "/chat/completions", payload, CHAT_TIMEOUT_MS, _ONE_SEND,
+                    observation=observation,
+                    request_extensions={CONVERSATION_EXTENSION: talk})
+                observation.response(reply, generation=True)
+                if not ChatModelProfile(chat.model, chat.model_pattern).admits(
+                        reply.get("model")):
+                    raise AssistFailure("assistant_provider_failed",
+                                        "The provider answered as another model")
+                observation.call.unusable(_flaw(reply))
         except ProviderError as error:
             failure: str = error.error_class
             raise AssistFailure("assistant_provider_failed",
@@ -562,11 +617,22 @@ class Assistant:
         except QuoteMemError as error:
             raise AssistFailure("assistant_provider_failed",
                                 f"The chat provider call failed ({error.code})") from None
-        chat = routes.chat
-        if not ChatModelProfile(chat.model, chat.model_pattern).admits(reply.get("model")):
-            raise AssistFailure("assistant_provider_failed",
-                                "The provider answered as another model")
         return reply
+
+
+def _flaw(reply: Mapping[str, object]) -> ProviderSchemaReason | None:
+    """Why the reply is no whole answer, for the log alone: a cut one is shown as far as it
+    goes, and one without a message fails the question (`_message`)."""
+    choices = items(reply.get("choices"))
+    message = choices[0].get("message") if choices else None
+    if not isinstance(message, dict):
+        return "response_shape"
+    if choices[0].get("finish_reason") in ("length", "content_filter"):
+        return "truncated"
+    said = cast(dict[str, object], message)
+    if said.get("refusal"):
+        return "message_refusal"
+    return None if said.get("content") or items(said.get("tool_calls")) else "response_shape"
 
 
 def _message(reply: Mapping[str, object]) -> dict[str, object]:

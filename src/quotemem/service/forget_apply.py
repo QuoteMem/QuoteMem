@@ -149,8 +149,7 @@ class StatementApply(StatementForgetBase):
         # need not be current: its own forget checks its head as every target's does. Any
         # other memory the plan read must still be current. Every mode's plan keeps which were
         # past; one without a record has none.
-        planned = self._planned(scope, request.plan_binding)
-        past, record = planned.past, planned if self._complete() else None
+        record = self._planned(scope, request.plan_binding)
         with writer.write_scope():
             epoch = writer.get_counter(f"erase_epoch:{scope.scope_id}")
             moved = epoch != request.erase_epoch
@@ -165,7 +164,7 @@ class StatementApply(StatementForgetBase):
                 if item is None and moved and row.memory_id not in acted:
                     continue
                 if item is None or item["current_revision_id"] != row.revision_id or (
-                        item["lifecycle_state"] != "active" and row.memory_id not in past):
+                        item["lifecycle_state"] != "active" and row.memory_id not in record.past):
                     raise QuoteMemError("operation_conflict", "The scope changed since the plan")
 
     def _read_at_least(self, request: MemoryForgetStatementRequestV1) -> int:
@@ -178,14 +177,13 @@ class StatementApply(StatementForgetBase):
         return max((int(row["commit_seq"]) for row in rows if row is not None), default=0)
 
     def _plan_stands(self, scope: ScopeV1, request: MemoryForgetStatementRequestV1,
-                     record: _PlanRecord | None) -> bool:
+                     record: _PlanRecord) -> bool:
         """Whether a plan read at an older ``erase_epoch`` is still exact (`_check_unchanged`).
 
-        A complete workspace's plan stands only with its prepare's record (``held``), so the
-        memories the prepare listed are compared too; the targets' heads are compared with
-        the plan's expected heads.
+        It stands only with its prepare's record (``held``), so the memories the prepare listed
+        are compared too; the targets' heads are compared with the plan's expected heads.
         """
-        if self._complete() and (record is None or not record.held):
+        if not record.held:
             return False
         writer = self._writer
         for target in request.targets:
@@ -208,9 +206,8 @@ class StatementApply(StatementForgetBase):
                     entities.add(item["entity_id"])
         # The read point: the plan's ledger row (its tombstone point was read after the read
         # point, so it stands only if no forget moved the epoch between the two). A plan the
-        # ledger does not hold (a workspace that does not forget completely) is read from no
-        # later than the newest revision it read: anything changed after its true read point
-        # is changed after that too.
+        # ledger does not hold is read from no later than the newest revision it read:
+        # anything changed after its true read point is changed after that too.
         plan = ledger_of(writer, self._clock).plan(scope.scope_id, str(request.plan_binding))
         if plan is not None:
             read_seq = plan.read_seq
@@ -239,10 +236,7 @@ from quotemem.service.forget_statement import (
 )
 
 
-def _acted_on(request: MemoryForgetStatementRequestV1, record: _PlanRecord | None) -> set[str]:
+def _acted_on(request: MemoryForgetStatementRequestV1, record: _PlanRecord) -> set[str]:
     """The memories a statement plan forgets, lists, allows, keeps as residue or rewords."""
-    acted = {row.memory_id for row in request.targets}
-    if record is not None:
-        acted.update(record.listed, record.allowed, record.residue,
-                     (plan.memory_id for plan in record.rewordings))
-    return acted
+    return {*(row.memory_id for row in request.targets), *record.listed, *record.allowed,
+            *record.residue, *(plan.memory_id for plan in record.rewordings)}

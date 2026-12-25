@@ -1,4 +1,4 @@
-/* QuoteMem memory universe: the street trees of a real place, grown in code (imported by the real
+/* The street trees of a real place, grown in code (imported by the real
    skin's worker and by real-twin-trees.js only). Plain JavaScript with no DOM and no three.js, so Node
    runs and tests it.
 
@@ -32,7 +32,7 @@ const norm = (v) => { const l = Math.hypot(v[0], v[1], v[2]) || 1; return [v[0] 
 const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
 const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 
-/* Kinds ----------------------------------------------------------------------------------------- */
+/* Kinds ---- */
 // metres. height and width of the whole tree; base: where the crown begins and lead: how high the stem goes
 // on (both a share of the height); shape: the outline; clump: a clump's radius; cards: cards on a clump; card: a twig's length; bays: the share of
 // clumps missing; trunk: the radius at breast height; uneven: how far the outline strays; apart: how loosely the clumps are packed; twigs: its cells in the atlas; tint: its green.
@@ -70,13 +70,13 @@ export function outline(shape, h) {
   return Math.pow(Math.sin(Math.PI * Math.pow(h, 1.05)), 0.46);
 }
 
-/* The sun's directions -------------------------------------------------------------------------- */
+/* The sun's directions ---- */
 export const SUN_LOW = 8; export const SUN_MID = 6; export const LOW_EL = 0.2; export const MID_EL = 0.78;
 const ring = (n, el) => Array.from({ length: n }, (_, i) => { const a = (i / n) * TAU; return [Math.cos(el) * Math.cos(a), Math.sin(el), Math.cos(el) * Math.sin(a)]; });
 const SUNS = [...ring(SUN_LOW, LOW_EL), ...ring(SUN_MID, MID_EL), [0, 1, 0]];
 const SKIES = [[0, 1, 0], ...ring(4, 0.95), ...ring(6, 0.4)];
 
-/* Growing ----------------------------------------------------------------------------------------- */
+/* Growing ---- */
 export function growCrown(kind, seed) {
   const sp = CROWNS[kind];
   if (!sp) { throw new Error("unknown tree: " + kind); }
@@ -181,7 +181,7 @@ export function growCrown(kind, seed) {
   return { height: H, width: sp.width, crown: { x: c0[0], y: (y0 + H) / 2, z: c0[1], rx: rx * 1.14, ry: ((H - y0) / 2) * 1.1 }, lods };
 }
 
-/* Light through the crown ------------------------------------------------------------------------- */
+/* Light through the crown ---- */
 function lightOf({ X, Y, Z, P, R, cards, sp }) {
   let lo = [Infinity, Infinity, Infinity]; let hi = [-Infinity, -Infinity, -Infinity];
   const see = (x, y, z) => { lo = [Math.min(lo[0], x), Math.min(lo[1], y), Math.min(lo[2], z)]; hi = [Math.max(hi[0], x), Math.max(hi[1], y), Math.max(hi[2], z)]; };
@@ -206,7 +206,7 @@ function lightOf({ X, Y, Z, P, R, cards, sp }) {
   };
 }
 
-/* Meshes ------------------------------------------------------------------------------------------ */
+/* Meshes ---- */
 const BARK_TILE = { plane: [0.9, 1.1], lime: [0.6, 1.0], maple: [0.6, 1.0] };
 const LOD = [
   { minR: 0.0084, sides: (r) => clamp(Math.round(3 + r * 34), 3, 12), step: (r) => (r > 0.05 ? 1 : 2), share: 1, grow: 1, rows: 3 },
@@ -274,7 +274,7 @@ function build(tree, light, lod) {
   return { bark: pack(pos, nor, uv, wind, lit, idx, null), leaves: pack(lp, ln, lu, lw, ll, li, lc), stats: { cards: lp.length / 3 / (T.rows * 2), clumps: tree.live.length, barkTris: idx.length / 3, leafTris: li.length / 3 } };
 }
 
-/* The twigs' picture -------------------------------------------------------------------------------- */
+/* The twigs' picture ---- */
 export const TWIG_COLS = 4; export const TWIG_ROWS = 2;
 const CELL = 512;
 // per kind: the leaf's own drawing (real-veg-tex.js), its length as a share of the twig, how many, how many side

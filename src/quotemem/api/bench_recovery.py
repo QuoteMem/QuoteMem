@@ -7,7 +7,7 @@ acknowledges the durable transition, not the later provider call or publication.
 
 from __future__ import annotations
 
-from typing import Annotated, Final, Literal, Protocol, Self, cast, get_args
+from typing import Annotated, Final, Literal, Protocol, Self
 
 from pydantic import ConfigDict, Field, ValidationError, field_validator, model_validator
 
@@ -19,11 +19,7 @@ from quotemem.api.completion_recovery import (
     CompletionRecoveryResponseV3,
     CompletionResumeRequestV2,
     CompletionResumeRequestV3,
-    QuarantineSkipOperations,
-    QuarantineSkipRequestV1,
-    QuarantineSkipResponseV1,
     parse_completion_request,
-    parse_skip_request,
 )
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.identity import ULID
@@ -68,10 +64,6 @@ They are the call kinds of the owner's ``result_index:provider_failure``.
 members' ``evaluate:judgment`` children, so its failure is the owner's own and
 the owner Run records it.
 """
-
-PROVIDER_FAILURE_KINDS: Final[tuple[ProviderFailureKind, ...]] = cast(
-    "tuple[ProviderFailureKind, ...]", get_args(ProviderFailureKind.__value__),
-)
 
 
 class ProviderFailureV1(StrictModel):
@@ -223,13 +215,3 @@ class BenchRecoveryService:
                 )
         except ServiceUnavailable:
             raise QuoteMemError("service_unhealthy", "Completion recovery is unavailable") from None
-
-    def skip_quarantined_cycle(self, request: QuarantineSkipRequestV1) -> QuarantineSkipResponseV1:
-        """Skip only the explicitly selected quarantined cycle (``store.quarantine_skip``)."""
-        try:
-            with self._lifetime.admission():
-                if not isinstance(self._operations, QuarantineSkipOperations):
-                    raise QuoteMemError("service_unhealthy", "Quarantine skip is unavailable")
-                return self._operations.skip_quarantined_cycle(parse_skip_request(request))
-        except ServiceUnavailable:
-            raise QuoteMemError("service_unhealthy", "Quarantine skip is unavailable") from None

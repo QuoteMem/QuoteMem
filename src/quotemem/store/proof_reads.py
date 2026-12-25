@@ -12,17 +12,28 @@ scope's write retires none of them, so the proof stays valid; a write that did
 is an overtaken read, retried with ``reception_stale``. A fence still rechecks
 the rows its proof binds first and keeps its own integrity code for a real
 change of those.
+
+A proof that also reads sets no key names stays fenced on the generation. ``proved`` reads
+it beside the writes of others and, once they overtook it often enough, while its caller
+holds the Writer, so that a busy store cannot keep it from its end.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Final, Protocol
 
 from quotemem.core.errors import QuoteMemError
 from quotemem.store.row_cache import MEMBERSHIP_ANY, recording_reads
+
+PROOFS_BESIDE_WRITES: Final = 2
+"""How often ``proved`` reads a proof while others may write, before it keeps them out.
+
+A proof takes some milliseconds. When twenty users came back at once after a restart, somebody
+wrote during most of them: an Add's reception was proved 1,400 times in vain for 340 times that
+counted, and single requests went on so for 60 s."""
 
 
 class ProofLedger(Protocol):
@@ -35,6 +46,16 @@ class ProofLedger(Protocol):
     def storage_epoch(self) -> int: ...
 
     def is_borrow_unchanged(self, keys: Iterable[tuple[str, str]], token: int) -> bool: ...
+
+
+class ProofWriter(Protocol):
+    """The Writer's generation and the mutex under which it moves."""
+
+    @property
+    def ref_generation(self) -> int: ...
+
+    @property
+    def mutex(self) -> AbstractContextManager[object]: ...
 
 
 @dataclass(frozen=True)
@@ -120,3 +141,41 @@ def require_proof_reads(writer: ProofLedger, reads: ProofReads, message: str) ->
     """
     if not proof_reads_unchanged(writer, reads):
         raise QuoteMemError("reception_stale", message)
+
+
+@contextmanager
+def proved[T](
+    writer: ProofWriter, section: Callable[[], AbstractContextManager[object]],
+    prove: Callable[[], T],
+) -> Iterator[T]:
+    """Enter ``section`` with a proof that no reference-bearing write has overtaken.
+
+    ``prove`` runs outside the Writer, ``PROOFS_BESIDE_WRITES`` times at most; what it finds,
+    a refusal too, counts only if nobody wrote meanwhile. After that it runs inside
+    ``section``, where nobody else can.
+
+    Args:
+        writer: The sole Writer whose generation fences the proof.
+        section: The Writer's mutex or its write scope.
+        prove: The proof's reads; it may run several times and must write nothing.
+
+    Yields:
+        What ``prove`` returned, true while the section lasts.
+    """
+    for _ in range(PROOFS_BESIDE_WRITES):
+        with writer.mutex:
+            generation = writer.ref_generation
+        try:
+            found = prove()
+        except Exception:
+            with writer.mutex:
+                overtaken = writer.ref_generation != generation
+            if not overtaken:
+                raise
+            continue
+        with section():
+            if writer.ref_generation == generation:
+                yield found
+                return
+    with section():
+        yield prove()

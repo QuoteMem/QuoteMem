@@ -1,4 +1,4 @@
-/* QuoteMem memory universe: the real skin's loading, so that the page never stops (imported by
+/* The real skin's loading, so that the page never stops (imported by
    real-env.js, real.js and the worker).
 
    createGrower(count, open, jobs) → grower: run(job, ...args) → Promise of the job's plain data (real-grow-jobs.js, or `jobs`),

@@ -11,13 +11,11 @@ read such a spelling, all pure and Latin-only (a Han, kana or Hangul name is nev
   from the one who bears the name.
 - `written_name` reads the name an unresolved mention writes. Such a fact is stored on an entity
   of its own, minted under `as_written_key` and shared by the unit's facts held apart from the
-  same stored ones under one spelling, never bound to a stored one with a similar name
-  (`STORE_AS_WRITTEN`).
+  same stored ones under one spelling, never bound to a stored one with a similar name.
 """
 
 from __future__ import annotations
 
-import functools
 import hashlib
 import re
 from collections.abc import Iterable, Mapping
@@ -27,19 +25,6 @@ from unicodedata import combining, normalize
 from quotemem.core.entities import EntityChoiceV1, UnresolvedChoiceV1
 from quotemem.core.identity import canonical_json
 from quotemem.core.statement import own_token, token_contained, token_seq
-
-STORE_AS_WRITTEN: bool = True
-"""Whether an ``agent`` Add keeps a fact whose written name it cannot place, or whose person
-review is unsure of while the fact writes another spelling of that person's name, on an entity
-of its own (``ingestion/extraction_admission``, ``ingestion/review_round``,
-``ingestion/judge``). False refuses such a fact ``identity_unresolved``, as the other Add modes
-do. A forget takes what an Add stored so either way."""
-
-
-def store_as_written() -> bool:
-    """`STORE_AS_WRITTEN` as it is when called."""
-    return STORE_AS_WRITTEN
-
 
 _LATIN: Final = re.compile(r"^[a-zß-ɏ]+$")
 _WORD: Final = re.compile(r"[^\W\d_]+")
@@ -354,33 +339,11 @@ def as_written_key(owner_run_id: str, unit_no: int, held: Iterable[str], first: 
     the unit that writes the spelling (`first_writing`). Every fact of the unit held apart from
     the same stored ones under one spelling is stored on that one entity ("Jhon called me." and
     "Jhon got a new job." beside a brother John), and a fact under another spelling on another
-    one ("Jonh got a new job."); the commit that stores the first mints it. A reader recognises
-    such an entity by recomputing the keys a position that stored a fact on it may have used
-    (`written_keys`) from its candidate row and its proposal, and comparing them with the
-    entity's ``mint_key``.
+    one ("Jonh got a new job."); the commit that stores the first mints it.
     """
     data = canonical_json(["aml-mint-as-written-v3", owner_run_id, unit_no, sorted(set(held)),
                            first])
     return hashlib.sha256(data.encode("utf-8")).hexdigest()
-
-
-def position_written_key(owner_run_id: str, unit_no: int, position: int, slot: int) -> str:
-    """The content-free key an entity held as written was minted under for one position and
-    slot (``sha256(canonical_json(["aml-mint-as-written-v1", owner_run_id, unit_no, position,
-    slot]))``); a reader still recognises such an entity by it."""
-    data = canonical_json(["aml-mint-as-written-v1", owner_run_id, unit_no, position, slot])
-    return hashlib.sha256(data.encode("utf-8")).hexdigest()
-
-
-@functools.lru_cache(maxsize=4096)
-def written_keys(owner_run_id: str, unit_no: int, position: int, slot: int,
-                 held: tuple[str, ...]) -> frozenset[str]:
-    """Every key a slot of one position may have stored its fact apart from the stored
-    entities ``held`` under: the `as_written_key` of each first position up to its own, and
-    the position's own key (`position_written_key`)."""
-    return frozenset((*(as_written_key(owner_run_id, unit_no, held, first)
-                        for first in range(position + 1)),
-                      position_written_key(owner_run_id, unit_no, position, slot)))
 
 
 def position_spellings(statement: str, anchors: Iterable[EntityChoiceV1]) -> frozenset[str]:

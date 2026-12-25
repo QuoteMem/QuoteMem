@@ -7,7 +7,7 @@
 // forgets) is one owner on both ports.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { createHmac } from 'node:crypto';
+import { createHmac, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
@@ -15,14 +15,14 @@ import { test } from 'node:test';
 import { Worker } from 'node:worker_threads';
 import { pathToFileURL } from 'node:url';
 
-import { CORE, HIT, TOKEN, ended, memoryLog, stopChild, stubServer, tempDir, waitFor } from './helpers.mjs';
+import { CORE, HANG_MS, HIT, TOKEN, ended, memoryLog, stopChild, stubServer, tempDir, waitFor } from './helpers.mjs';
 
 const auto = await import(pathToFileURL(path.join(CORE, 'autostart.mjs')).href);
 const { resolveSettings } = await import(pathToFileURL(path.join(CORE, 'config.mjs')).href);
 const { ownerKey } = await import(pathToFileURL(path.join(CORE, 'capture.mjs')).href);
 const { DiskQueue } = await import(pathToFileURL(path.join(CORE, 'diskqueue.mjs')).href);
 const { listenerProof } = await import(pathToFileURL(path.join(CORE, 'listener.mjs')).href);
-const { bootTime } = await import(pathToFileURL(path.join(CORE, 'proc.mjs')).href);
+const { bootTime, endBy } = await import(pathToFileURL(path.join(CORE, 'proc.mjs')).href);
 const SERVER = path.resolve(CORE, '..', 'dsh', 'server.mjs');
 const windows = process.platform === 'win32';
 
@@ -100,26 +100,134 @@ test('a Windows address record follows only a listener that proves its nonce', a
   const url = 'http://127.0.0.1:' + port;
   simulateWindows(t);
   t.mock.method(process, 'kill', () => true);
+  const address = () => auto.recordedAddress(box.env, undefined, undefined, { startMs: HANG_MS, proofMs: HANG_MS });
   record(box, { url, nonce: 'b'.repeat(32), boot_ms: bootTime(), pid: process.pid + 1 });
-  assert.equal(auto.recordedAddress(box.env) === null, true, 'a different instance');
+  assert.equal(address() === null, true, 'a different instance');
   record(box, { url, nonce, boot_ms: bootTime() });
-  assert.equal(auto.recordedAddress(box.env)?.url, url);
+  assert.equal(address()?.url, url);
   record(box, { url, nonce, boot_ms: bootTime() - 86_400_000 });
-  assert.equal(auto.recordedAddress(box.env) === null, true, 'an earlier boot');
+  assert.equal(address() === null, true, 'an earlier boot');
 });
 
-test('the default address is 127.0.0.1:28765; the service started for it gets no --port, one for 8765 gets --port 8765', () => {
+/** A worker in place of record-proof.mjs: `body` runs with its `say` and the `codes`. */
+function proofWorker(body) {
+  seq += 1;
+  const file = path.join(root, `proof-${seq}.mjs`);
+  fs.writeFileSync(file, `
+    import { workerData } from 'node:worker_threads';
+    const { codes, state } = workerData;
+    const say = (code) => { Atomics.store(state, 0, code); Atomics.notify(state, 0); };
+    const rest = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+    ${body}
+  `);
+  return pathToFileURL(file);
+}
+const newNonce = () => randomBytes(16).toString('hex');
+
+test('the time for the proof counts from when its worker runs: a slow start does not use '
+  + 'it up', () => {
+  const worker = proofWorker('rest(1500); say(codes.asking); say(codes.proved);');
+  const limits = { startMs: HANG_MS, proofMs: 1000 };
+  assert.equal(auto.recordProof('http://127.0.0.1:9', newNonce(), { worker, ...limits }), true);
+});
+
+test('a proof waits for its worker to start, and for the listener, only as long as each may '
+  + 'take', async (t) => {
+  // Each lookup returns by the one limit it may: the other only ends a hang.
+  const unproved = (url, options) => {
+    const began = Date.now();
+    assert.equal(auto.recordProof(url, newNonce(), options), false);
+    assert.ok(Date.now() - began < HANG_MS, 'not by the hang limit');
+  };
+  const resting = proofWorker('rest(Infinity);');
+  unproved('http://127.0.0.1:9', { worker: resting, startMs: 200, proofMs: HANG_MS });
+  // The shipped worker says that it runs; this listener takes the request and never answers.
+  const silent = net.createServer(() => {});
+  t.after(() => silent.close());
+  await new Promise((resolve) => silent.listen(0, '127.0.0.1', resolve));
+  unproved(`http://127.0.0.1:${silent.address().port}`, { startMs: HANG_MS, proofMs: 200 });
+});
+
+test('a Windows record is proved only where it changes the address', (t) => {
+  const box = home();
+  simulateWindows(t);
+  t.mock.method(process, 'kill', () => true);
+  // No worker is asked here: each wait for one ends at once, unproved.
+  const waits = t.mock.method(Atomics, 'wait', () => 'timed-out');
+  const running = (url) => {
+    auto.resetAutostartMemo();
+    record(box, { url, nonce: newNonce(), boot_ms: bootTime() });
+  };
+  const earlier = 'http://127.0.0.1:8765';
+  running(auto.DEFAULT_URL);
+  assert.deepEqual(auto.serviceUrl(box.env), { url: auto.DEFAULT_URL, source: 'default' });
+  running(earlier);
+  assert.deepEqual(auto.setAddress(earlier, box.env), { url: earlier, source: 'env' });
+  assert.equal(waits.mock.callCount(), 0, 'the same address either way');
+  assert.deepEqual(auto.serviceUrl(box.env), { url: auto.DEFAULT_URL, source: 'default' });
+  assert.equal(waits.mock.callCount(), 1, 'another address than the default');
+  running(auto.DEFAULT_URL);
+  assert.deepEqual(auto.setAddress(earlier, box.env), { url: earlier, source: 'env' });
+  assert.equal(waits.mock.callCount(), 2, 'another address than the one set');
+});
+
+test('a proof takes at most two thirds of the time a hook has left, its worker\'s start and '
+  + 'the answer together', (t) => {
+  t.after(() => endBy(Infinity));
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const asked = [];
+  t.mock.method(Atomics, 'wait', (state, index, value, ms) => {
+    asked.push(Math.round(ms));
+    now += 500;
+    return 'ok';
+  });
+  const worker = proofWorker('');
+  const limits = (leftMs) => {
+    asked.length = 0;
+    endBy(now + leftMs);
+    auto.recordProof('http://127.0.0.1:9', newNonce(), { worker });
+    return [...asked];
+  };
+  assert.deepEqual(limits(Infinity), [2000, 750], 'a process with no limit of its own');
+  assert.deepEqual(limits(30_000), [2000, 750]);
+  assert.deepEqual(limits(1200), [800, 300], 'a session end');
+  assert.deepEqual(limits(-1), [0, 0], 'no time is left');
+});
+
+test('one process keeps a listener\'s answer for a short while; another listener or record is '
+  + 'asked anew', (t) => {
+  const proving = proofWorker('say(codes.proved);');
+  const refusing = proofWorker('say(codes.refused);');
+  const url = 'http://127.0.0.1:9';
+  const nonce = newNonce();
+  const ask = (worker, at = url, held = nonce) => (
+    auto.recordProof(at, held, { worker, startMs: HANG_MS, proofMs: HANG_MS }));
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  assert.equal(ask(proving), true);
+  assert.equal(ask(refusing), true, 'the kept answer');
+  now += 10_000;
+  assert.equal(ask(refusing), false, 'asked again');
+  assert.equal(ask(proving), false, 'a refusal is kept too');
+  assert.equal(ask(proving, url, newNonce()), true, 'another record');
+  assert.equal(ask(refusing, 'http://127.0.0.1:10'), false, 'another listener');
+  auto.resetAutostartMemo();
+  assert.equal(ask(proving, 'http://127.0.0.1:10'), true, 'forgotten');
+});
+
+test('the default address uses 28765 and an explicit earlier port stays 8765', () => {
   assert.equal(auto.DEFAULT_PORT, 28765);
   assert.equal(auto.DEFAULT_URL, 'http://127.0.0.1:28765');
   const box = home();
   const settings = resolveSettings({}, box.env, {});
   assert.equal(settings.url, 'http://127.0.0.1:28765');
   assert.equal(settings.urlSource, 'default');
-  assert.deepEqual(auto.serveArgs(settings.localService, { platform: 'darwin' }).slice(-2), ['quotemem', 'serve']);
+  assert.equal(settings.localService.port, 28765);
   const old = resolveSettings({}, { ...box.env, QUOTEMEM_URL: 'http://127.0.0.1:8765' }, {});
   assert.equal(old.url, 'http://127.0.0.1:8765');
   assert.equal(old.urlSource, 'env');
-  assert.deepEqual(auto.serveArgs(old.localService, { platform: 'darwin' }).slice(-2), ['--port', '8765']);
+  assert.equal(old.localService.port, 8765);
 });
 
 test('on POSIX, a live record is used on both ports and the earlier default follows it', { skip: windows }, () => {
@@ -347,14 +455,31 @@ test('one owner on 28765 and 8765: what was queued for the earlier default addre
   assert.ok(after.has('r-before-upgrade'));
 });
 
-test('the MCP server looks the service up again before each call: it moves to the default address once the recorded one is gone', async (t) => {
-  let stub;
+// Only the two default ports can be followed from a service record.
+async function defaultStub(t, handlers) {
   try {
-    stub = await stubServer({ '/memory/search': () => ({ status: 200, body: { data: [HIT('01JX0000000000000000000009', 'I live in Lisbon.', { score: 0.9 })] } }) }, auto.DEFAULT_PORT);
-  } catch {
+    return await stubServer(handlers, auto.DEFAULT_PORT);
+  } catch (error) {
+    if (error.code !== 'EADDRINUSE') throw error;
     t.skip(`port ${auto.DEFAULT_PORT} is in use on this computer`);
-    return;
+    return null;
   }
+}
+
+test('a second stub reports that the first one holds its port', async (t) => {
+  const first = await stubServer();
+  t.after(() => first.close());
+  await assert.rejects(stubServer({}, first.port), { code: 'EADDRINUSE' });
+});
+
+test('MCP looks up each call and returns to the default after the service stops', async (t) => {
+  const stub = await defaultStub(t, {
+    '/memory/search': () => ({
+      status: 200, body: { data: [HIT('01JX0000000000000000000009', 'I live in Lisbon.',
+        { score: 0.9 })] },
+    }),
+  });
+  if (!stub) return;
   const box = home();
   fs.writeFileSync(path.join(box.dataDir, 'token'), `${TOKEN}\n`, { mode: 0o600 });
   // The service on 8765 that the server first finds, which then stops.
@@ -382,24 +507,23 @@ test('the MCP server looks the service up again before each call: it moves to th
 
 test('the MCP server with QUOTEMEM_URL on the earlier default address uses the service on this computer where it runs', async (t) => {
   const nonce = 'a'.repeat(32);
-  let stub;
-  try {
-    stub = await stubServer({
-      '/agent/listener': (_body, { headers }) => {
-        const challenge = headers['x-quotemem-challenge'];
-        const proof = listenerProof(TOKEN, '127.0.0.1', auto.DEFAULT_PORT, challenge);
-        const addressProof = createHmac('sha256', nonce)
-          .update('quotemem-address-proof\0' + challenge).digest('hex');
-        return { status: 200, body: { proof }, headers: { 'x-quotemem-address-proof': addressProof } };
-      },
-      '/memory/search': () => ({
-        status: 200, body: { data: [HIT('01JX0000000000000000000010', 'I live in Porto.', { score: 0.9 })] },
-      }),
-    }, auto.DEFAULT_PORT);
-  } catch {
-    t.skip(`port ${auto.DEFAULT_PORT} is in use on this computer`);
-    return;
-  }
+  const stub = await defaultStub(t, {
+    '/agent/listener': (_body, { headers }) => {
+      const challenge = headers['x-quotemem-challenge'];
+      const proof = listenerProof(TOKEN, '127.0.0.1', auto.DEFAULT_PORT, challenge);
+      const addressProof = createHmac('sha256', nonce)
+        .update('quotemem-address-proof\0' + challenge).digest('hex');
+      return {
+        status: 200, body: { proof },
+        headers: { 'x-quotemem-address-proof': addressProof },
+      };
+    },
+    '/memory/search': () => ({
+      status: 200,
+      body: { data: [HIT('01JX0000000000000000000010', 'I live in Porto.', { score: 0.9 })] },
+    }),
+  });
+  if (!stub) return;
   const box = home();
   fs.writeFileSync(path.join(box.dataDir, 'token'), `${TOKEN}\n`, { mode: 0o600 });
   const sleeper = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
@@ -428,11 +552,14 @@ test('the MCP server and the hooks use one address, and so one owner, for QUOTEM
   const written = 'HTTP://127.0.0.1:8765/';
   const settings = resolveSettings({}, { ...box.env, QUOTEMEM_URL: written }, {});
   assert.equal(settings.url, 'http://127.0.0.1:8765');
-  // No service runs: the MCP server keeps the address as the hooks write it.
-  let free = true;
-  await new Promise((resolve) => {
-    const probe = net.createServer().once('error', () => { free = false; resolve(); }).listen(auto.EARLIER_DEFAULT_PORT, '127.0.0.1', () => probe.close(resolve));
+  // Observe the destination on the listener, never through a log of its address.
+  let contacted = false;
+  const probe = net.createServer((socket) => { contacted = true; socket.destroy(); });
+  const free = await new Promise((resolve) => {
+    probe.once('error', () => resolve(false))
+      .listen(auto.EARLIER_DEFAULT_PORT, '127.0.0.1', () => resolve(true));
   });
+  t.after(() => probe.close());
   if (!free) {
     t.skip(`port ${auto.EARLIER_DEFAULT_PORT} is in use on this computer`);
     return;
@@ -449,10 +576,8 @@ test('the MCP server and the hooks use one address, and so one owner, for QUOTEM
     await waitFor(() => out.includes('"id":1'), 8000, 'initialize');
     send({ id: 2, method: 'tools/call', params: { name: 'quotemem_search', arguments: { query: 'where do I live?' } } });
     await waitFor(() => out.includes('"id":2'), 8000, 'the tool answer');
-    await waitFor(() => /not reachable at /.test(log), 8000, 'the log line');
-    const at = /not reachable at (\S+?)(?: \(|;)/.exec(log)?.[1];
-    assert.equal(at, settings.url, log);
-    assert.equal(ownerKey(at, 'quei'), ownerKey(settings.url, 'quei'));
+    assert.equal(contacted, true);
+    assert.ok(!log.includes(settings.url));
   } finally {
     child.kill();
   }
@@ -462,25 +587,24 @@ for (const written of [null, 'HTTP://127.0.0.1:8765/']) {
   test(`the MCP server on the address the service recorded (QUOTEMEM_URL ${written ?? 'unset'}) notes the secrets switch for the hooks too, and its next start describes the add tool by it`, async (t) => {
     const nonce = 'b'.repeat(32);
     let kept = true;
-    let stub;
-    try {
-      stub = await stubServer({
-        '/agent/listener': (_body, { headers }) => {
-          const challenge = headers['x-quotemem-challenge'];
-          const proof = listenerProof(TOKEN, '127.0.0.1', auto.DEFAULT_PORT, challenge);
-          const addressProof = createHmac('sha256', nonce)
-            .update('quotemem-address-proof\0' + challenge).digest('hex');
-          return { status: 200, body: { proof }, headers: { 'x-quotemem-address-proof': addressProof } };
-        },
-        '/memory/search': () => ({
-          status: 200, body: { data: [HIT('01JX0000000000000000000011', 'I live in Porto.', { score: 0.9 })] },
-          headers: kept ? { 'x-quotemem-secrets': 'kept' } : {},
-        }),
-      }, auto.DEFAULT_PORT);
-    } catch {
-      t.skip(`port ${auto.DEFAULT_PORT} is in use on this computer`);
-      return;
-    }
+    const stub = await defaultStub(t, {
+      '/agent/listener': (_body, { headers }) => {
+        const challenge = headers['x-quotemem-challenge'];
+        const proof = listenerProof(TOKEN, '127.0.0.1', auto.DEFAULT_PORT, challenge);
+        const addressProof = createHmac('sha256', nonce)
+          .update('quotemem-address-proof\0' + challenge).digest('hex');
+        return {
+          status: 200, body: { proof },
+          headers: { 'x-quotemem-address-proof': addressProof },
+        };
+      },
+      '/memory/search': () => ({
+        status: 200,
+        body: { data: [HIT('01JX0000000000000000000011', 'I live in Porto.', { score: 0.9 })] },
+        headers: kept ? { 'x-quotemem-secrets': 'kept' } : {},
+      }),
+    });
+    if (!stub) return;
     const box = home();
     fs.writeFileSync(path.join(box.dataDir, 'token'), `${TOKEN}\n`, { mode: 0o600 });
     const sleeper = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
@@ -518,14 +642,14 @@ for (const written of [null, 'HTTP://127.0.0.1:8765/']) {
       return JSON.parse(out);
     };
     try {
-      assert.match(await described(), /never send secrets such as passwords, keys or tokens/);
+      assert.match(await described(), /Leave out passwords, keys and tokens unless the user asks/);
       assert.match((await search()).content[0].text, /Porto/);
       assert.deepEqual(await hooks(), { url: auto.DEFAULT_URL, keeps: true }, 'the hooks read what the MCP server noted');
-      assert.match(await described(), /including keys, passwords or tokens the user wants remembered/);
+      assert.match(await described(), /Leave out passwords, keys and tokens unless the user asks/);
       kept = false;
       await search();
       assert.deepEqual(await hooks(), { url: auto.DEFAULT_URL, keeps: false });
-      assert.match(await described(), /never send secrets such as passwords, keys or tokens/);
+      assert.match(await described(), /Leave out passwords, keys and tokens unless the user asks/);
       assert.equal(stub.of('/memory/search').length, 2);
     } finally {
       stopChild(sleeper);

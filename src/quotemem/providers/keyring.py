@@ -11,7 +11,7 @@ from typing import Annotated, Literal, Protocol, cast
 
 from pydantic import BaseModel, Field, JsonValue, TypeAdapter, ValidationError
 
-from quotemem.core.errors import QuoteMemError
+from quotemem.core.errors import QuoteMemError, in_words
 from quotemem.core.identity import (
     ULID,
     ContentBindingDigest,
@@ -19,7 +19,7 @@ from quotemem.core.identity import (
     base64url,
     canonical_json,
 )
-from quotemem.core.platform_files import open_private_file, sync_directory
+from quotemem.core.platform_files import open_private_file, replace_private
 from quotemem.core.query import AsOfV1, ScopeV1
 from quotemem.store.metadata import OpaquePayloadSpec, StrictModel
 
@@ -135,22 +135,14 @@ class LocalKeyring:
 
     @classmethod
     def create(cls, path: Path) -> LocalKeyring:
-        """Create a new private key once and durably flush it.
+        """Create a new private key once and durably flush it: the whole key or no file.
 
-        The caller owns creation of the private tenant directory. An existing
-        file is never replaced, repaired, or silently regenerated.
+        The caller owns the private tenant directory. An existing file is never
+        replaced, repaired, or silently regenerated.
         """
-        key = os.urandom(32)
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-        try:
-            descriptor = open_private_file(path, flags)
-        except OSError as error:
-            raise QuoteMemError("keyring_invalid", "Cannot create tenant HMAC key") from error
-        with os.fdopen(descriptor, "wb") as stream:
-            stream.write(key)
-            stream.flush()
-            os.fsync(stream.fileno())
-        sync_directory(path.parent)
+        if path.exists() or path.is_symlink():
+            raise QuoteMemError("keyring_invalid", "Cannot create tenant HMAC key")
+        replace_private(path, os.urandom(32))
         return cls.load(path)
 
     @classmethod
@@ -165,7 +157,8 @@ class LocalKeyring:
                 raise QuoteMemError("keyring_unavailable",
                                     "Tenant HMAC key is unavailable") from error
             raise QuoteMemError(
-                "keyring_invalid", "Tenant HMAC key must be a private regular 0600/owner-ACL file"
+                "keyring_invalid",
+                f"The key of the store must be a private regular file. {in_words(error)}",
             ) from error
         with os.fdopen(descriptor, "rb") as stream:
             key = stream.read(33)

@@ -15,11 +15,13 @@ import string
 import unicodedata
 from collections.abc import Callable, Iterable, Sequence, Set
 from dataclasses import dataclass, field, replace
-from itertools import groupby
+from itertools import chain, groupby, pairwise
+from operator import itemgetter
 from typing import Final, Literal
 
 from quotemem.core import privacy_epoch
 from quotemem.core.calibration import calibration
+from quotemem.core.early_check import letter_scripts
 from quotemem.core.ended_parts import replaced_text
 from quotemem.core.entities import USER, LinkType, MemorySnapshotV2, QuoteSpanV1, SupersedeRelation
 from quotemem.core.errors import QuoteMemError
@@ -44,6 +46,7 @@ from quotemem.core.privacy import (
     fact_terms,
     foreign_rest,
     kept_beside,
+    leads,
     modifier_rest,
     naming_value,
     own_clauses,
@@ -53,6 +56,7 @@ from quotemem.core.privacy import (
     unshown_names,
     word_runs,
 )
+from quotemem.core.privacy_words import FORGOTTEN
 from quotemem.core.recall_agent import request_sentences
 from quotemem.core.sensitivity_rules import classify
 from quotemem.core.shared_clause import shared_clauses, spoken_clauses
@@ -62,6 +66,7 @@ from quotemem.core.statement import (
     own_token,
     token_contained,
     token_seq,
+    token_spans,
 )
 from quotemem.store.domain import MemoryRow, RevisionRowV2
 
@@ -204,12 +209,35 @@ def _names_replaced(statement: str, target: str, unsure: bool) -> bool:
         for clause in _CLAUSE_CUT.split(text))
 
 
+def ended_words(statement: str) -> frozenset[str]:
+    """The words and terms of what a statement tells as replaced, ended or denied.
+
+    `names_replaced`, asked without failing closed (``unsure=False``), is true only of a target
+    one of whose `naming_words` is among them: each of its tests needs such a word first.
+    """
+    _, text, parts = _statement_reading(statement)
+    found = {word for part in parts for word in distinctive_words(part) | shown_terms(part)}
+    for clause in _CLAUSE_CUT.split(text):
+        if any(mark in clause for mark in _ENDED_MARKS):
+            found |= shown_terms(clause)
+        for left in _HAN_LEFT.finditer(clause):
+            found |= shown_terms(left["left"])
+    return frozenset(found)
+
+
+def naming_words(target: str) -> frozenset[str]:
+    """The words and terms by which a statement can name the value of ``target``
+    (`ended_words`)."""
+    _, _, terms, value, core = _target_reading(target)
+    return terms | value | core
+
+
 DENSE_FLOOR = 0.6
 """The cosine to the statement's vector (or to a tombstone's) at which a memory or an
 Evidence part is a candidate in another language than the request (complete forgets): the
 judge still decides; the floor only bounds what it reads. A member read beside a tombstone in
 another script carries its value at it too (``judge_batch.ForgottenReads.close``)."""
-FORGOTTEN_VALUE: Final = "[value]"
+FORGOTTEN_VALUE: Final = FORGOTTEN
 """What a forgotten statement sent to a provider after its forget shows of its value
 (`masked_forgotten`)."""
 
@@ -219,8 +247,17 @@ def _normalized(text: str) -> str:
     return unicodedata.normalize("NFKC", text)
 
 
+def _spelled(text: str) -> str:
+    """A text as its Latin words are compared with another's: accents aside ("Zurich" is
+    "Zürich"), and each a word of its own inside a sentence written without spaces ("KTV" of
+    "我周末去KTV唱歌")."""
+    apart = " ".join("".join(run) for _, run in groupby(text, own_token))
+    return "".join(letter for letter in unicodedata.normalize("NFKD", apart)
+                   if not unicodedata.combining(letter))
+
+
 def masked_forgotten(statement: str, shown: Sequence[str] = (),
-                     others: Iterable[str] = ()) -> str:
+                     others: Iterable[str] = (), *, thing: bool = False) -> str:
     """A forgotten statement as a judge may read it after its forget, beside the texts of the
     request (``shown``): every word it states after its verb, digits too
     (`_forgotten_words`; in Han, Kana or Hangul, the terms of `value_terms`), and every word
@@ -230,37 +267,84 @@ def masked_forgotten(statement: str, shown: Sequence[str] = (),
     forgotten "The user's cat is named Max."), that none of those texts shows, as
     ``FORGOTTEN_VALUE``. A word the request shows is sent with it anyway, so nothing
     forgotten leaves the process after the forget answers; the judge reads the rest of the
-    fact, and the process decides what the hidden words stand for (`carries_forgotten`)."""
+    fact, and the process decides what the hidden words stand for (`carries_forgotten`).
+    Of a ``thing`` that a request only named ("the burglary at our old flat", "my job") every
+    word that says something may be what was forgotten: each that none of the texts shows is
+    hidden."""
     text = _normalized(statement)
     told = _normalized(" ".join(shown))
     named = _given(text).union(*(_given(other) for other in others))
     if _own_script(text):
-        for term in sorted(value_terms(text), key=len, reverse=True):
-            if term not in told:
-                text = text.replace(term, FORGOTTEN_VALUE)
-        for name in sorted(named, key=len, reverse=True):
-            if not occurrences(name, told):
-                for start, end in reversed(occurrences(name, text)):
-                    text = text[:start] + FORGOTTEN_VALUE + text[end:]
-        # Terms can overlap or omit a place, a Latin word or a number.
-        # Project the remaining runs as units. A single shared character
-        # cannot clear the rest of the run, nor may a marker clear itself.
-        pieces: list[str] = []
-        for piece in text.split(FORGOTTEN_VALUE):
-            runs: list[str] = []
-            for lexical, letters in groupby(piece, str.isalnum):
-                run = "".join(letters)
-                # A light subject may be separated from its predicate
-                # by a modifier. The rest must still occur intact.
-                shown_run = run in told or (own_token(run[0]) and not clause_words(run[0])
-                                            and run[0] in told and run[1:] in told)
-                runs.append(FORGOTTEN_VALUE if lexical and not shown_run else run)
-            pieces.append("".join(runs))
-        return FORGOTTEN_VALUE.join(pieces)
-    hidden = (_forgotten_words(text) | {
-        stem for name in named for stem in distinctive_words(name)}) - distinctive_words(told)
-    return " ".join(FORGOTTEN_VALUE if distinctive_words(word) & hidden else word
-                    for word in text.split(" "))
+        return _masked_run(text, told, named)
+    hidden = (_forgotten_words(_spelled(text)) | {
+        stem for name in named for stem in distinctive_words(_spelled(name))
+    }) - distinctive_words(_spelled(told))
+    words = text.split(" ")
+    unsaid = [bool(distinctive_words(_spelled(word)) & hidden) for word in words]
+    if thing:
+        spoken = clause_words(_spelled(told))
+        unsaid = [gone or not clause_words(_spelled(word)) <= spoken
+                  for gone, word in zip(unsaid, words, strict=True)]
+    return " ".join(FORGOTTEN_VALUE if gone else word
+                    for gone, word in zip(unsaid, words, strict=True))
+
+
+def claims_nothing(thing: bool, words: str) -> bool:
+    """Whether forgotten ``words`` only name a ``thing``, and keep no answer about it ("my dog's
+    name — Rex"). A text can leave nothing of them out and put nothing else in its place, so
+    what the readers find decides alone, for a message and for the memory made of it."""
+    return thing and " — " not in words
+
+
+def told_in_both(statement: str, shown: Sequence[str], others: Iterable[str] = (), *,
+                 thing: bool = False) -> str:
+    """What a forgotten statement says that ``shown`` says too: `masked_forgotten` with no mark
+    for a hidden word. Before a mark a reader takes the text's own word for the forgotten one
+    ("I live in Turin." for "The user lives in [value]"). Empty when these words tell
+    nothing: of a statement they must say some of what it states ("Alice" and "The user lives in"
+    do not)."""
+    both = " ".join(filter(None, (
+        word.replace(FORGOTTEN_VALUE, "")
+        for word in masked_forgotten(statement, shown, others, thing=thing).split(" "))))
+    tells = clause_words(both) if thing or _own_script(statement) else any(
+        value & _spelled_stems(both) for value in _fact_values(statement))
+    return both if tells else ""
+
+
+def _masked_run(text: str, told: str, named: Set[str]) -> str:
+    """`masked_forgotten` of a text written without spaces between its words. A character stays
+    when ``told`` shows it beside the same neighbour, or shows it at all where it stands alone
+    between light ones (``privacy.leads``), which tell nothing. A Latin word or a number stays
+    as a whole."""
+    spoken = frozenset(token_seq(told))
+    # The word for the person tells nothing either.
+    tokens = token_spans(text.replace("用户", "我我"), original=True)
+    shown, joined = set[int](), set[int]()
+    for (one, start, middle), (other, at, end) in pairwise(tokens):
+        if middle != at or not (own_token(one) and own_token(other)):
+            continue
+        if text[start:end] in told:
+            shown |= {start, at}
+        if not (leads(one) or leads(other)):
+            joined |= {start, at}
+    hidden = [False] * len(text)
+    for token, start, end in tokens:
+        stays = (leads(token) or start in shown or start not in joined and token in told
+                 ) if own_token(token) else token in spoken
+        hidden[start:end] = [not stays] * (end - start)
+    unsaid = [(at, at + len(term)) for term in value_terms(text)
+              if own_token(term[0]) and term not in told
+              for at in range(len(text)) if text.startswith(term, at)]
+    for start, end in unsaid:
+        if not any(hidden[start:end]):
+            hidden[start:end] = [True] * (end - start)
+    for name in named:
+        if not occurrences(name, told):
+            for start, end in occurrences(name, text):
+                hidden[start:end] = [True] * (end - start)
+    return "".join(
+        FORGOTTEN_VALUE if gone else "".join(letter for letter, _ in letters)
+        for gone, letters in groupby(zip(text, hidden, strict=True), itemgetter(1)))
 
 
 @privacy_epoch.memo(maxsize=8_192)
@@ -276,20 +360,33 @@ def cites_value(statement: str, text: str) -> bool:
     A topic fragment alone can warrant checking a possible repetition
     (``carries_forgotten``), but does not warrant taking another memory by ID.
     """
-    if text == statement:
-        return True
-    if _own_script(text) != _own_script(statement):
-        return False
-    if _own_script(statement):
-        terms = shown_terms(text)
-        return any((value := _whole_value(part)) and value <= terms
-                   for part in clauses(statement))
-    words = distinctive_words(text)
-    return any((given := _valued(part)) and given <= words for part in clauses(statement))
+    return text == statement or bool(clauses(statement)) and (
+        _own_script(text) == _own_script(statement) and shows_value(statement, text))
+
+
+def shows_value(statement: str, text: str) -> bool:
+    """Whether a text in any script shows the value of one of a forgotten statement's facts as
+    the statement writes it."""
+    shown = shown_terms(text) if _own_script(statement) else _spelled_stems(text)
+    return any(value and value <= shown for value in _fact_values(statement))
+
+
+@privacy_epoch.memo(maxsize=8_192)
+def _fact_values(statement: str) -> tuple[frozenset[str], ...]:
+    """The words that show the value of each fact of a forgotten statement. What names only one
+    thing ("KTV", "酒") is one fact, its own words the value."""
+    value = _whole_value if _own_script(statement) else _valued
+    return tuple(frozenset(value(fact)) for fact in clauses(statement) or (statement,))
+
+
+@privacy_epoch.memo(maxsize=8_192)
+def _spelled_stems(text: str) -> frozenset[str]:
+    """The topic words a text spells, as `_valued` gives them."""
+    return frozenset(distinctive_words(_spelled(text)))
 
 
 def carries_forgotten(statement: str, shown: Sequence[str], text: str, *, close: bool,
-                      near: Callable[[str], bool] | None = None) -> bool:
+                      near: Callable[[str], bool] | None = None, cut: bool = False) -> bool:
     """Whether a judge's finding that ``text``, one of the request's texts (``shown``), states a
     forgotten statement it read beside them (`masked_forgotten`) stands.
 
@@ -297,32 +394,51 @@ def carries_forgotten(statement: str, shown: Sequence[str], text: str, *, close:
     facts (`forget_match.clauses`) has its value (`_valued`) shown by the request (in Han,
     Kana or Hangul, every one of that fact's value terms, `_whole_value`: "我对海鲜过敏" shows
     "敏" of a forgotten "用户对花生过敏" but not 花生, and is another fact); when ``text`` says
-    nothing the statement does not (its topic words are the statement's: "The user has a
-    cat." of a forgotten "The user has a tabby cat."); by ``close`` when the value words it
-    does not show are in another script than Latin (`_unspellable`); or when what it says instead
-    (`beyond_forgotten`: "The user is a cellist." of a forgotten "The user plays the cello.")
-    is ``near`` one of the values its tombstone keeps (the caller's `value_near`). "allergic to
-    shellfish" stands for none beside a forgotten "allergic to peanuts": the judge read no
-    value, "shellfish" is not forgotten, and it lies far from "allergic to peanuts".
-    A request in another script is read by ``close``: its vector within the relearn floor of
+    nothing the statement does not (`_adds_nothing`: "The user has a cat." of a forgotten "The
+    user has a tabby cat.", but not "The user bought a book for 58 yuan." of a forgotten "The
+    user bought a lamp for 58 yuan."); by ``close`` when the value words it does not show are in
+    another script than Latin (`_unspellable`); or when what it says instead (`beyond_forgotten`:
+    "The user is a cellist." of a forgotten "The user plays the cello.") is ``near`` one of the
+    values its tombstone keeps (the caller's `value_near`).
+    "allergic to shellfish" stands for none beside a forgotten "allergic to peanuts": the judge
+    read no value, "shellfish" is not forgotten, and it lies far from "allergic to peanuts".
+    A ``text`` in another script is read by ``close``: its vector within the relearn floor of
     the statement's stored one (the caller's), as the forget never sends the value to be
-    embedded.
+    embedded, unless the request shows the value as the statement writes it ("KTV" of
+    "我周末去KTV唱歌"). A memory in the statement's own script is read by its words, whatever
+    the script of the message it was made of: "The user works in Wuxi." lies near "The user
+    works in Suzhou." for all it says beside the value.
+    What names only one thing ("the abortion", "赌博") is one fact, its own words the value.
+
+    With ``cut`` some words of ``text`` are hidden already, and it is the rest. That the rest
+    says nothing the statement does not is then no sign that it shows what was forgotten.
     """
     told = _normalized(" ".join(shown))
     # A serialized judge request contains Latin field names. They cannot
     # change the script of an exact restatement, even for a short identifier.
     if statement == text and statement in told:
         return True
-    if _own_script(told) != _own_script(statement):
-        return close
+    if (not _own_script(told) if _own_script(statement) else _own_script(text)) or (
+            written := letter_scripts(text).keys()) and written.isdisjoint(
+            letter_scripts(statement)):
+        return close or shows_value(statement, told)
+    facts = clauses(statement) or (statement,)
     if _own_script(statement):
-        return any(all(term in told for term in _whole_value(clause))
-                   for clause in clauses(statement))
-    stems = distinctive_words(told)
+        return any(_says_value(clause, told) for clause in facts)
+    stems = distinctive_words(_spelled(told))
     return any(_valued(clause) <= stems or close and _unspellable(clause, stems)
-               for clause in clauses(statement)) or (
-        distinctive_words(text) <= distinctive_words(statement)) or (
+               for clause in facts) or not cut and _adds_nothing(statement, text) or (
         near is not None and near(beyond_forgotten(statement, text)))
+
+
+def _adds_nothing(statement: str, text: str) -> bool:
+    """Whether an English text names nothing that a forgotten statement does not. A kind of thing
+    ("book") is one more thing where the statement names no kind ("a lamp for 58 yuan"). Where it
+    names one, the two can be words for the same ("film", "movie")."""
+    own, stated = distinctive_words(_spelled(text)), distinctive_words(_spelled(statement))
+    return own <= stated and (
+        distinctive_words(_spelled(text), kinds=True) == own
+        or distinctive_words(_spelled(statement), kinds=True) != stated)
 
 
 def _unspellable(clause: str, shown: Set[str]) -> bool:
@@ -333,7 +449,8 @@ def _unspellable(clause: str, shown: Set[str]) -> bool:
     is, by ``close``. A Latin value word it does not show either ("Lisbon" beside "Maya lives in
     Berlin.", "married" beside "Rowan is the user's spouse.") keeps it unread."""
     hidden = _valued(clause) - shown
-    latin = {stem for word in clause.split(" ") if _latin(word) for stem in distinctive_words(word)}
+    latin = {stem for word in clause.split(" ") if _latin(word)
+             for stem in distinctive_words(_spelled(word))}
     return bool(hidden) and not hidden & latin
 
 
@@ -372,7 +489,8 @@ def value_phrases(statement: str) -> tuple[str, ...]:
     phrases: list[str] = []
     for clause in clauses(statement):
         valued, words = _valued(clause), clause.split(" ")
-        at = [index for index, word in enumerate(words) if distinctive_words(word) & valued]
+        at = [index for index, word in enumerate(words)
+              if distinctive_words(_spelled(word)) & valued]
         if at:
             phrases.append(" ".join(words[at[0]:at[-1] + 1]).rstrip(string.punctuation))
     return tuple(dict.fromkeys(phrase for phrase in phrases if phrase))
@@ -385,9 +503,9 @@ def beyond_forgotten(statement: str, text: str) -> str:
     thing." of "The user's cat Luna is deaf." is "can't hear a thing."). Empty when nothing
     is left with a topic of its own. The user's own words: embedding them sends nothing
     forgotten (`value_near`)."""
-    used = distinctive_words(statement)
+    used = distinctive_words(_spelled(statement))
     kept = [word for word in text.split(" ")
-            if not (stems := distinctive_words(word)) or not stems <= used]
+            if not (stems := distinctive_words(_spelled(word))) or not stems <= used]
     return " ".join(kept) if any(distinctive_words(word) for word in kept) else ""
 
 
@@ -443,12 +561,26 @@ def _whole_value(clause: str) -> frozenset[str]:
     return longer - first or longer or terms
 
 
+def _says_value(clause: str, told: str) -> bool:
+    """Whether a text says every term of a forgotten fact's `_whole_value`. A pair that only
+    joins two words ("租每" of "房租每月3200元") is said where both words are, in any order,
+    with every number and Latin word of the fact ("每月3200元的房租")."""
+    value = _whole_value(clause)
+    if all(term in told for term in value):
+        return True
+    said = {letter for term in value_terms(clause) if len(term) > 1 and term in told
+            for letter in term}
+    return said.issuperset(chain.from_iterable(value)) and {
+        word for word in clause_words(clause) if not own_token(word)} <= clause_words(told)
+
+
 def _valued(clause: str) -> set[str]:
     """The words a judge must read of a forgotten fact to have read its value: the name it gives
     when it gives one (`forgotten_names.names_of`: "Pixel" of "The user's cat is named Pixel.",
-    whatever naming verb a restatement uses), else every word it states after its verb."""
-    named = {stem for name in names_of(clause) for stem in distinctive_words(name)}
-    return named or _forgotten_words(clause)
+    whatever naming verb a restatement uses), else every word it states after its verb, as
+    `_spelled` writes them."""
+    named = {stem for name in names_of(clause) for stem in distinctive_words(_spelled(name))}
+    return named or _forgotten_words(_spelled(clause))
 
 
 def _forgotten_words(statement: str) -> set[str]:
@@ -458,6 +590,7 @@ def _forgotten_words(statement: str) -> set[str]:
         distinctive_words(statement) - distinctive_words(" ".join(_tokens_of(statement))))
 
 
+@privacy_epoch.derived
 @privacy_epoch.memo(maxsize=8_192)
 def _statement_reading(statement: str) -> tuple[bool, str, tuple[str, ...]]:
     """What `_names_replaced` reads of a statement, whatever the target: its script, its NFKC
@@ -2918,6 +3051,15 @@ def plan_stating(
         stays readable on that group, whole or requoted on its kept parts (a forget's
         preview reads them, ``ForgetOwner.preview``).
     """
+    if quoted is not None:
+        read, texts = quoted, dict[QuoteSpanV1, str | None]()
+
+        def read_once(span: QuoteSpanV1) -> str | None:
+            if span not in texts:
+                texts[span] = read(span)
+            return texts[span]
+
+        quoted = read_once
     # A naming forgotten over a quote listing several names withholds its own name alone.
     others = {name for keeper in keepers for _, name in keeper.names}
     named = [_named_alone(version, others, quoted) for version in cited]
@@ -2935,59 +3077,62 @@ def plan_stating(
                  for version in cited if id(version) not in alone} if (
         quoted and any_script and not sensitive_forget) else {}
     cited_spans = [span for version in cited for group in version.groups for span in group]
+
+    def leaves(at: int, index: int, own_clauses: bool) -> tuple[Sequence[QuoteSpanV1], bool | None]:
+        """What a version leaves of a keeper, the same in every round, and whether that is its
+        whole quotes (True), parts of them (False) or nothing by any path (None).
+        ``own_clauses``: a keeper of whole quotes that withheld a group whole keeps its own
+        clauses only (`clause_spans`)."""
+        version, keeper = cited[at], keepers[index]
+        if _tells_the_name(version, keeper):
+            return (), None
+        if not own_clauses:
+            if not sensitive_forget and _participant(version, keeper, withdrawn):
+                return keeper.spans, True
+            if keeper.reworded:
+                kept = (not keeper.sensitive and not sensitive_forget
+                        and version.names.isdisjoint(withdrawn) and bool(keeper.spans))
+                return (keeper.spans, True) if kept else ((), None)
+            own = _own_names(version, keeper, sensitive_forget)
+            names_its_own = bool(own) and own.isdisjoint(forgotten_names)
+            if names_its_own and keeper.bare is not None:
+                return bare_name_spans(keeper), False
+            spans = keeper.spans if names_its_own else referent_spans(
+                version, keeper, forgotten_names)
+            if not spans and any_script and not sensitive_forget:
+                spans = _school_kinship_spans(version, keeper, withdrawn, quoted)
+                if (not spans and not forgotten_names and not withdrawn
+                        and _separate_sentence(version, keeper, quoted)):
+                    spans = keeper.spans
+            if spans:
+                return spans, True
+        if sensitive_forget or own_clauses and keeper.uncut:
+            return (), None
+        spans = clause_spans(version, keeper, forgotten_names, any_script=any_script,
+                             quoted=quoted)
+        return _outside(spans, version) if id(version) in alone else spans, False
+
+    left: dict[tuple[int, int, bool], tuple[Sequence[QuoteSpanV1], bool | None]] = {}
     live = set(range(len(keepers)))
     demoted: set[int] = set()
     while True:
         withheld: dict[str, set[_Range]] = {}
         parts: dict[int, list[QuoteSpanV1]] = {}
         whole_keepers: set[int] = set()
-        for version in cited:
+        for at, version in enumerate(cited):
             kept: dict[str, list[_Range]] = {}
             owners = paired.get((version.entity_id, version.statement), set())
             shared = [keepers[i].spans[0] for i in owners & live]
             separated: set[int] = set()
             for index in sorted(live):
-                keeper = keepers[index]
-                if _tells_the_name(version, keeper):
-                    continue
-                if index in demoted:
-                    # A keeper of whole quotes that withheld a group whole keeps its own
-                    # clauses only (`clause_spans`).
-                    spans = () if sensitive_forget or keeper.uncut else clause_spans(
-                        version, keeper, forgotten_names, any_script=any_script, quoted=quoted)
-                    if id(version) in alone:
-                        spans = _outside(spans, version)
-                    parts.setdefault(index, []).extend(spans)
-                elif not sensitive_forget and _participant(version, keeper, withdrawn):
-                    spans: Sequence[QuoteSpanV1] = keeper.spans
+                pair = at, index, index in demoted
+                if pair not in left:
+                    left[pair] = leaves(*pair)
+                spans, whole_quotes = left[pair]
+                if whole_quotes:
                     whole_keepers.add(index)
-                elif keeper.reworded:
-                    spans = keeper.spans if (
-                        not keeper.sensitive and not sensitive_forget
-                        and version.names.isdisjoint(withdrawn)) else ()
-                    if spans:
-                        whole_keepers.add(index)
-                else:
-                    own = _own_names(version, keeper, sensitive_forget)
-                    if own and own.isdisjoint(forgotten_names) and keeper.bare is not None:
-                        spans = bare_name_spans(keeper)
-                        parts.setdefault(index, []).extend(spans)
-                    else:
-                        spans = (keeper.spans if own and own.isdisjoint(forgotten_names)
-                                 else referent_spans(version, keeper, forgotten_names))
-                        if not spans and any_script and not sensitive_forget:
-                            spans = _school_kinship_spans(version, keeper, withdrawn, quoted)
-                            if (not spans and not forgotten_names and not withdrawn
-                                    and _separate_sentence(version, keeper, quoted)):
-                                spans = keeper.spans
-                        if spans:
-                            whole_keepers.add(index)
-                        elif not sensitive_forget:
-                            spans = clause_spans(version, keeper, forgotten_names,
-                                                 any_script=any_script, quoted=quoted)
-                            if id(version) in alone:
-                                spans = _outside(spans, version)
-                            parts.setdefault(index, []).extend(spans)
+                elif whole_quotes is not None:
+                    parts.setdefault(index, []).extend(spans)
                 if spans:
                     separated.add(index)
                 for span in spans:

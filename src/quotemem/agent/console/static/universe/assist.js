@@ -147,7 +147,8 @@ function room() {
   const phone = window.innerWidth <= PHONE;
   const gap = phone ? 10 : 16;
   // each view has its own; the one being left or built ahead may still have a size
-  const controls = document.querySelector(`#view-${document.body.dataset.view} .u-controls`);
+  const controls = document.querySelector(
+    `#view-${document.body.dataset.view} :is(.u-controls, .transit-legend)`);
   // On phones the card has its own Ask button. Keep the floating one parked for when it returns.
   const at = controls && controls.offsetHeight ? controls.getBoundingClientRect().top : window.innerHeight - 68;
   return { left: gap, right: Math.max(gap, cardRoom() + gap), top: 72, bottom: Math.max(gap, window.innerHeight - at + 12) };
@@ -394,6 +395,14 @@ export function showKeptResult(title) {
   } catch (e) { kept = null; }
   if (!kept || !host || kept.user !== host.user() || !(Date.now() - kept.at < KEPT_MS)) { return; }
   openAssistant({ as: kept.as, title, forgot: kept.forgot });
+}
+
+/* Whether a dialog in which the viewer confirmed a forget (views-memories.js, data-confirmed) stands
+   in the panel and would be lost with it: its answer is due, or it shows an error, a changed plan
+   or how far the forget is. How a forget ended is not lost (keepResult). */
+export function assistantAtWork() {
+  const asked = opened && frame?.contentDocument?.querySelector("#overlays .backdrop:not(.out) [data-confirmed]");
+  return Boolean(asked && !asked.querySelector("[data-forgot]"));
 }
 
 /* The page is clearing itself (a forget may have run, or the store changed): the frame goes with

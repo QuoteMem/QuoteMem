@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
 from operator import attrgetter
@@ -15,6 +16,15 @@ from quotemem.core.timing import measure
 
 DELIVERY_HANDOFF_SECONDS = 0.25
 """Longest deferral of other contenders while a reserved FIFO head finishes one attempt."""
+
+TURN_SECONDS = 0.05
+"""How long a blocking contender may be overtaken; then the mutex is its as soon as it is free.
+
+A thread that leaves and enters again at once keeps a woken contender out: it still runs when the
+mutex comes free, and the contender must first get the interpreter. Four such threads kept
+thirty requests out for as long as they had work. Below this time they may: the mutex is never
+left unused between their short sections while a contender wakes.
+"""
 
 
 class ProgressCancellation(Protocol):
@@ -37,14 +47,31 @@ class ProgressCancellation(Protocol):
         ...
 
 
+class _Contender:
+    """A thread that waits for the mutex: since when, and the notice that wakes only it."""
+
+    __slots__ = ("ident", "notice", "since")
+
+    def __init__(self, bookkeeping: CheckedLock) -> None:
+        self.ident = threading.get_ident()
+        self.since = time.monotonic()
+        self.notice = threading.Condition(cast(Any, bookkeeping))
+
+
 class WriterMutex:
     """Wrap one RLock with release notifications and conservative Writer priority.
 
     Every blocking first acquisition takes priority over new ordinary nonblocking
     delivery attempts. This includes read-only holders; no caller-supplied role
     decides priority. Recursive entry never waits behind another thread.
-    Ordering between blocking contenders remains unspecified, as with RLock.
     The application's separate queue owns FIFO delivery admission.
+
+    A mutex that comes free wakes the blocking contender that has waited longest, since only
+    one can take it (``_offer``). A thread that arrives meanwhile may take it first, until
+    that contender has waited ``TURN_SECONDS``: then every other one waits behind it. So no
+    contender waits for longer than the sections of those that came before it and that time
+    for each. A contender that leaves without the mutex wakes the next, so a free mutex never
+    has only sleeping contenders.
 
     The application's ready FIFO head may hold one thread-bound delivery
     reservation for exactly one guarded attempt (ticket priority: an
@@ -75,8 +102,10 @@ class WriterMutex:
         self._is_owned = cast(Callable[[], bool], attrgetter("_is_owned")(self._lock))
         # Condition takes any lock with acquire, release and _is_owned; its stub
         # names only the stdlib lock types.
-        self._condition = threading.Condition(cast(Any, CheckedLock()))
-        self._waiting = 0
+        self._bookkeeping = CheckedLock()
+        self._condition = threading.Condition(cast(Any, self._bookkeeping))
+        self._contenders: deque[_Contender] = deque()
+        """The threads in a blocking first acquisition, the longest waiting one first."""
         self._generation = 0
         self._sequence = 0
         self._reserved: int | None = None
@@ -84,6 +113,7 @@ class WriterMutex:
         # Recursion depth of the owning thread; changed only under the condition.
         self._depth = 0
         self._outer_release: Callable[[bool], None] | None = None
+        self._interrupted = False
         self._before_contend: Callable[[], None] | None = None
 
     @property
@@ -119,12 +149,27 @@ class WriterMutex:
         with self._condition:
             return self._reserved is not None
 
+    def _offer(self) -> None:
+        """Wake, under the condition, the contender whose turn a mutex that came free is.
+
+        That is the reserved head if it waits here, and else the one that has waited longest,
+        which waits out a handoff window by itself.
+        """
+        if self._contenders:
+            head = (each for each in self._contenders if each.ident == self._reserved)
+            next(head, self._contenders[0]).notice.notify()
+
     def _deferred(self, ident: int, now: float) -> bool:
         """Report whether another thread's acquisition must yield to the reserved head."""
         return (
             self._reserved is not None and self._reserved != ident
             and self._handoff_until is not None and now < self._handoff_until
         )
+
+    def _overtakes(self, ident: int, now: float) -> bool:
+        """Report whether an acquisition would pass a contender whose turn has come."""
+        first = self._contenders[0]
+        return ident not in (first.ident, self._reserved) and now - first.since >= TURN_SECONDS
 
     def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
         """Acquire exclusion, prioritizing blocking contenders over new delivery.
@@ -161,16 +206,17 @@ class WriterMutex:
             if not blocking:
                 if self._reserved == ident:
                     return self._take()
-                if self._waiting or self._deferred(ident, time.monotonic()):
+                if self._contenders or self._deferred(ident, time.monotonic()):
                     return False
                 return self._take()
-            self._waiting += 1
+            contender = _Contender(self._bookkeeping)
+            self._contenders.append(contender)
             acquired = False
             try:
                 while True:
                     now = time.monotonic()
                     deferred = self._deferred(ident, now)
-                    if not deferred and self._take():
+                    if not deferred and not self._overtakes(ident, now) and self._take():
                         acquired = True
                         return True
                     remaining = None if deadline is None else deadline - now
@@ -181,12 +227,14 @@ class WriterMutex:
                         window = self._handoff_until - now
                         wait = window if wait is None else min(wait, window)
                     with measure("queue"):
-                        self._condition.wait(None if wait is None else max(0.0, wait))
+                        contender.notice.wait(None if wait is None else max(0.0, wait))
             finally:
-                self._waiting -= 1
-                if not acquired and not self._waiting:
-                    self._generation += 1
-                    self._condition.notify_all()
+                self._contenders.remove(contender)
+                if not acquired:
+                    self._offer()
+                    if not self._contenders:
+                        self._generation += 1
+                        self._condition.notify_all()
 
     def release(self) -> None:
         """Release one level and notify progress only after outermost release.
@@ -206,10 +254,12 @@ class WriterMutex:
                 self._lock.release()
                 self._depth -= 1
                 if not self._is_owned():
+                    self._interrupted = False
                     self._generation += 1
                     self._sequence += 1
                     if self._reserved is not None and self._reserved != threading.get_ident():
                         self._handoff_until = time.monotonic() + DELIVERY_HANDOFF_SECONDS
+                    self._offer()
                     self._condition.notify_all()
 
     def locked(self) -> bool:
@@ -225,6 +275,11 @@ class WriterMutex:
             bool: Whether the mutex is owned, by this thread or another.
         """
         return self._sequence % 2 == 1
+
+    @property
+    def interrupted(self) -> bool:
+        """Whether an error left the current section or a block of it; its owner asks."""
+        return self._interrupted
 
     def on_outermost_release(self, hook: Callable[[bool], None] | None) -> None:
         """Run ``hook`` at the end of every critical section, before its release.
@@ -256,7 +311,7 @@ class WriterMutex:
         the mutex. Entry opens the bounded handoff window at once, so a mutex
         that is free or is released during the attempt is not taken by a newly
         arriving ordinary contender before the head's nonblocking attempt. Exit
-        always clears the reservation and wakes deferred contenders. The head
+        always clears the reservation and wakes a deferred contender. The head
         must still release its reader guard and content before waiting for
         progress or for its turn after the attempt.
 
@@ -281,14 +336,16 @@ class WriterMutex:
             with self._condition:
                 self._reserved = None
                 self._handoff_until = None
-                self._condition.notify_all()
+                self._offer()
 
     def __enter__(self) -> bool:
         """Acquire with the same blocking semantics as RLock context entry."""
         return self.acquire()
 
-    def __exit__(self, *_: object) -> None:
-        """Release even when the protected operation raises."""
+    def __exit__(self, error_type: object = None, *_: object) -> None:
+        """Release even when the protected operation raises, and note that it did."""
+        if error_type is not None:
+            self._interrupted = True
         self.release()
 
     def _release_save(self) -> object:
@@ -302,6 +359,7 @@ class WriterMutex:
             depth, self._depth = self._depth, 0
             self._generation += 1
             self._sequence += 1
+            self._offer()
             self._condition.notify_all()
             return state, depth
 

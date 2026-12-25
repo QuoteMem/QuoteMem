@@ -106,7 +106,8 @@ A move, a correction and a change of mind:
 | "Sorry, my cat is called Max, not Bob." | The name becomes Max. The earlier version stays in the history. |
 | "Please forget that I have a dentist appointment." | The appointment leaves Search. Other facts from the same message stay. |
 
-Forget in chat. QuoteMem shows the plan first, then withholds only those words.
+Forget with the memory assistant. It shows the plan first, then withholds only
+those words. In your agent's chat, a clear request is carried out at once.
 
 <p align="center">
   <sub>Ask QuoteMem to forget a detail. It shows the plan first.</sub>
@@ -167,8 +168,9 @@ Run `quotemem open`, or click the QuoteMem icon in the taskbar or menu bar.
 
 ## Quick start
 
-**Upgrading?** From 0.6.1 or 0.6.2, keep your folder. From 0.6.0 or
-earlier, [start with an empty folder](https://github.com/QuoteMem/QuoteMem/blob/main/docs/service.md#start-fresh)
+**Upgrading?** From 0.6.1 or later, keep your folder:
+[four commands](https://github.com/QuoteMem/QuoteMem/blob/main/docs/agents.md#update-quotemem).
+From 0.6.0 or earlier, [start with an empty folder](https://github.com/QuoteMem/QuoteMem/blob/main/docs/service.md#start-fresh)
 and [import your chats](https://github.com/QuoteMem/QuoteMem/blob/main/docs/service.md#import-past-conversations).
 
 You need Node.js 20.3 or later and [uv](https://docs.astral.sh/uv/) on
@@ -209,8 +211,8 @@ configure the models and run `quotemem serve`. See [Run the memory service](http
 ## FAQ
 
 **Is my data sent anywhere?** Your store lives on your computer. QuoteMem
-sends relevant text to the model providers you choose, and by default masks
-recognised secrets, email addresses and phone numbers first.
+sends relevant text to the model providers you choose, with the secrets, email
+addresses and phone numbers it recognises masked first.
 [Privacy data](https://github.com/QuoteMem/QuoteMem/blob/main/docs/configuration.md#privacy-data).
 
 **Which models can I use?** DeepSeek and Qwen by default, or any

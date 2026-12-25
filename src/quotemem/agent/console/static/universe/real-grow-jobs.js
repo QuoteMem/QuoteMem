@@ -1,9 +1,10 @@
-/* QuoteMem memory universe: what the real skin makes in code at load, as named jobs that take and
+/* What the real skin makes in code at load, as named jobs that take and
    give plain data (real-grow.js runs them in a worker, or on the page where there is none). */
 
 import { leafAtlas, barkTexture } from "./real-veg-tex.js";
 import { growTree, buildTree, rng } from "./real-veg-grow.js";
 import { townKit } from "./real-town.js";
+import { carKit } from "./real-cars.js";
 
 // the water's normal map: many small crossing waves with whole wave numbers, so it tiles
 export function waterWaves(seed, waves = 48, sharp = 1) {
@@ -74,6 +75,7 @@ export const JOBS = Object.freeze({
   crown: async (kind, seed) => (await import("./real-twin-crown.js")).growCrown(kind, seed),
   twigs: async (seed) => (await import("./real-twin-crown.js")).twigAtlas(seed),
   town: (opts) => townKit(opts),
+  cars: () => carKit(),
   waves: (...args) => waterWaves(...args),
   grade: (n, own) => gradeTable(n, own),
 });

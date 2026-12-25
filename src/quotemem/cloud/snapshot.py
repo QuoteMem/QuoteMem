@@ -18,6 +18,11 @@ snapshot in one step while the Writer commits (a page copy: page numbers are kep
 unchanged page groups deduplicate between copies). Each staged copy then has its unused
 database bytes cleared. Privacy conditions are never forced. Nothing here writes to the
 store, checkpoints its log or vacuums it.
+
+Right after the mutex is released the photos are checked against the store and copied. A
+check at a state after the copied one is good enough for a copy (``prune_copy``), so a commit
+between the two leaves no photo out. They come before the store's own pages, because every
+later check moves their links on with the store.
 """
 
 from __future__ import annotations
@@ -28,7 +33,8 @@ import json
 import os
 import shutil
 import sqlite3
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, cast
@@ -36,6 +42,7 @@ from typing import Any, Final, cast
 from quotemem.agent.photos import prune_copy, shred_seq
 from quotemem.cloud.formats import COPIED_FILES, IDENTITY_FILES, REQUIRED_IDENTITY, CloudError
 from quotemem.cloud.sqlite_pages import ScrubResult, scrub_database
+from quotemem.core.errors import QuoteMemError
 from quotemem.core.platform_files import ensure_private_directory, open_private_file, sqlite_uri
 from quotemem.store.erasure_gate import known_gate
 from quotemem.store.records_scrub import compacted_at, queued_scopes, scrub_seq
@@ -44,8 +51,8 @@ QUIET_FORCE_SECONDS: Final = 1800
 """How long a copy waits for Adds in flight before it proceeds without a quiet point."""
 STAGING_MARGIN: Final = 16 * 1_048_576
 MAIN_DATABASES: Final = ("workspace/memory.db", "workspace/hb-system.db")
-SIDE_DATABASES: Final = ("secret-values.sqlite", "console/sources.sqlite3",
-                          "console/photos.sqlite3")
+PHOTOS: Final = "console/photos.sqlite3"
+SIDE_DATABASES: Final = ("secret-values.sqlite", "console/sources.sqlite3", PHOTOS)
 FINGERPRINT_FILES: Final = (*MAIN_DATABASES, "workspace/memory.db-wal",
                             "workspace/hb-system.db-wal", *SIDE_DATABASES, *IDENTITY_FILES)
 _PAGE: Final = 128
@@ -138,17 +145,24 @@ def user_of(writer: Any, scope_id: str) -> str | None:
     return raw if isinstance(raw, str) else None
 
 
-def fingerprint(data_dir: Path, commit_seq: int) -> str:
-    """``commit_seq`` with the size and change time of every file a copy reads: some writes
-    (leases, scrub Controls) do not advance ``commit_seq``."""
-    stats: list[object] = [commit_seq]
-    for name in FINGERPRINT_FILES:
-        try:
-            found = (data_dir / name).stat()
-            stats.append([name, found.st_size, found.st_mtime_ns])
-        except OSError:
-            stats.append([name, None])
-    return hashlib.sha256(json.dumps(stats).encode("utf-8")).hexdigest()[:32]
+def _file_change(path: Path) -> list[int] | None:
+    """A file's size and change time; None without it."""
+    try:
+        found = path.stat()
+    except OSError:
+        return None
+    return [found.st_size, found.st_mtime_ns]
+
+
+def file_changes(data_dir: Path) -> dict[str, list[int] | None]:
+    """The size and change time of every file a copy reads."""
+    return {name: _file_change(data_dir / name) for name in FINGERPRINT_FILES}
+
+
+def fingerprint(commit_seq: int, changes: Mapping[str, list[int] | None]) -> str:
+    """``commit_seq`` with `file_changes`: some writes (leases, scrub Controls) do not advance
+    ``commit_seq``."""
+    return hashlib.sha256(json.dumps([commit_seq, changes]).encode("utf-8")).hexdigest()[:32]
 
 
 def quiet_reason(writer: Any, deleting: Callable[[], bool], *, now: int) -> str | None:
@@ -183,7 +197,7 @@ def _read_private(path: Path) -> bytes:
         return stream.read()
 
 
-def binding(data_dir: Path, writer: Any) -> dict[str, object]:
+def binding(data_dir: Path, writer: Any, main_user: str | None = None) -> dict[str, object]:
     """What the copy's store is bound to (restore messages; checked after a restore)."""
     workspace = _json_file(data_dir / "workspace" / "workspace.json")
     providers = cast(dict[str, Any], workspace.get("providers") or {})
@@ -195,7 +209,8 @@ def binding(data_dir: Path, writer: Any) -> dict[str, object]:
             "tenant_digest": value.get("tenant_digest"), "job_id": agent.get("job_id"),
             "embedding_model": agent.get("embedding_model"),
             "embedding_dimensions": agent.get("embedding_dimensions"),
-            "add_mode": providers.get("add_mode"), "review": providers.get("review")}
+            "add_mode": providers.get("add_mode"), "review": providers.get("review"),
+            "main_user": main_user}
 
 
 def _digest(path: Path) -> str:
@@ -220,6 +235,10 @@ def _backup(source: sqlite3.Connection, staged: Path) -> ScrubResult:
     return scrub_database(staged)
 
 
+def _staged_file(name: str, staged: Path) -> StagedFile:
+    return StagedFile(name, staged, staged.stat().st_size, _digest(staged))
+
+
 def _uri(path: Path) -> str:
     return sqlite_uri(path, "mode=ro")
 
@@ -231,7 +250,8 @@ def staging_bytes(data_dir: Path) -> int:
 
 
 def take(capture: CloudCapture, *, data_dir: Path, staging: Path,
-         add_wait_since_ms: int | None) -> Snapshot | Waiting:
+         add_wait_since_ms: int | None, main_user: str | None = None,
+         settle_photos: Callable[[], object] | None = None) -> Snapshot | Waiting:
     """Snapshot the store into ``staging`` (an empty private folder), or say why it waits.
 
     Args:
@@ -239,6 +259,8 @@ def take(capture: CloudCapture, *, data_dir: Path, staging: Path,
         data_dir: The data folder.
         staging: Where the database copies go.
         add_wait_since_ms: When the current wait for Adds in flight began, if one did.
+        main_user: The one user of the service; None with several.
+        settle_photos: Checks the photos against the store (``SubjectPhotos.sweep``).
 
     Raises:
         CloudError: ``storage_full`` when the staging disk lacks the databases' sizes and
@@ -260,8 +282,8 @@ def take(capture: CloudCapture, *, data_dir: Path, staging: Path,
             commit_seq = cast(int, writer.get_counter("commit_seq"))
             compacted = compacted_at(capture.root)
             scrubbed = scrub_seq(writer)
-            print_ = fingerprint(data_dir, commit_seq)
-            bound = binding(data_dir, writer)
+            changes = file_changes(data_dir)
+            bound = binding(data_dir, writer, main_user)
             for name in MAIN_DATABASES:
                 connection = sqlite3.connect(_uri(data_dir / name), uri=True,
                                              isolation_level=None, check_same_thread=False)
@@ -274,39 +296,49 @@ def take(capture: CloudCapture, *, data_dir: Path, staging: Path,
             raise CloudError("storage_full", needed_bytes=needed,
                              free_bytes=shutil.disk_usage(staging).free)
         files: list[StagedFile] = []
-        for number, (name, connection) in enumerate(held):
-            staged = staging / str(number)
+
+        def stage(name: str, connection: sqlite3.Connection) -> Path:
+            staged = staging / str(COPIED_FILES.index(name))
             if _backup(connection, staged).needs_repair:
                 repair_files.append(name)
+            return staged
+
+        def stage_side(name: str) -> Path | None:
+            path = data_dir / name
+            if not path.is_file():
+                return None
+            with closing(sqlite3.connect(_uri(path), uri=True, timeout=5.0)) as connection:
+                return stage(name, connection)
+
+        if settle_photos is not None:
+            with contextlib.suppress(OSError, RuntimeError, sqlite3.Error, QuoteMemError):
+                settle_photos()
+            changes[PHOTOS] = _file_change(data_dir / PHOTOS)  # The check is no news to copy.
+        photos = stage_side(PHOTOS)
+        for name, connection in held:
+            files.append(_staged_file(name, stage(name, connection)))
             connection.execute("COMMIT")
-            files.append(StagedFile(name, staged, staged.stat().st_size, _digest(staged)))
     finally:
         for _, connection in held:
             with contextlib.suppress(sqlite3.Error):
                 connection.close()
-    for number, name in enumerate(SIDE_DATABASES, start=len(files)):
-        path = data_dir / name
-        if not path.is_file():
+    for name in SIDE_DATABASES:
+        staged = photos if name == PHOTOS else stage_side(name)
+        if staged is None:
             continue
-        connection = sqlite3.connect(_uri(path), uri=True, timeout=5.0)
-        try:
-            staged = staging / str(number)
-            if _backup(connection, staged).needs_repair:
-                repair_files.append(name)
-        finally:
-            connection.close()
-        if name == SIDE_DATABASES[-1]:
+        if name == PHOTOS:
             # The copy's own count of shreds joins the store's (``agent.photos.shred_seq``),
-            # then only photos settled at the marks and the change count read with the store
-            # stay in it.
+            # then only photos settled at the marks and at or after the change count read with
+            # the store stay in it.
             scrubbed += shred_seq(staged)
-            prune_copy(staged, marks, commit_seq, source=path)
-        files.append(StagedFile(name, staged, staged.stat().st_size, _digest(staged)))
+            prune_copy(staged, marks, commit_seq, source=data_dir / name)
+        files.append(_staged_file(name, staged))
     identity: dict[str, bytes] = {}
     for name in IDENTITY_FILES:
         path = data_dir / name
         if name in REQUIRED_IDENTITY or path.exists():
             identity[name] = _read_private(path)
     assert {item.path for item in files} <= set(COPIED_FILES)
-    return Snapshot(tuple(files), identity, marks, commit_seq, compacted, scrubbed, print_,
-                    reason is None, bound, now, tuple(repair_files))
+    return Snapshot(tuple(files), identity, marks, commit_seq, compacted, scrubbed,
+                    fingerprint(commit_seq, changes), reason is None, bound, now,
+                    tuple(repair_files))

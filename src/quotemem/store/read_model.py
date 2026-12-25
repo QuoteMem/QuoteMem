@@ -13,6 +13,7 @@ import weakref
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
+from functools import partial
 from operator import attrgetter
 from pathlib import Path
 from traceback import extract_tb
@@ -20,7 +21,7 @@ from typing import Any, Literal, Self, cast
 
 from pydantic import ValidationError
 
-from quotemem.core import privacy_epoch
+from quotemem.core import privacy_epoch, service_log
 from quotemem.core.add_read_view import AddReadView, TombstoneRecord, TombstoneSource
 from quotemem.core.admission import admission_identity, finalize_admission
 from quotemem.core.controls import (
@@ -64,6 +65,7 @@ from quotemem.core.recall_snapshot import (
     FinalizeBarrier,
     FinalizedMarker,
     FinalizePhase,
+    MemoryRowV2,
     RecallPolicySelection,
     RecallSnapshot,
     ScopeFence,
@@ -74,9 +76,9 @@ from quotemem.core.recall_snapshot import (
 from quotemem.core.retained_policy import read_released_recall_config
 from quotemem.core.run_inputs import FinalizeOwnerRunInputV1, SessionDurableRunInputV1
 from quotemem.core.semantic import ScopeKind
-from quotemem.core.snapshot_memo import keeping_published
+from quotemem.core.snapshot_memo import decoded_snapshot, keeping_published
+from quotemem.core.storage_faults import storage_fault
 from quotemem.providers.auth import PrincipalGrant
-from quotemem.service.forget_hooks import HOOKS, published
 from quotemem.store.domain import (
     DOMAIN_ADAPTERS,
     EvidenceRowV1,
@@ -92,8 +94,9 @@ from quotemem.store.erasure_gate import (
 from quotemem.store.failures import is_runtime_failure
 from quotemem.store.finalize_ticket import FinalizeLeaseTicket
 from quotemem.store.indexed import IndexedReader
-from quotemem.store.scope_evidence import is_active_evidence, memoize_evidence_binding
-from quotemem.store.snapshot_rows import ColdRevisions, cold_projections, commit_delta
+from quotemem.store.scope_evidence import memoize_evidence_binding
+from quotemem.store.settlement import Attempted
+from quotemem.store.snapshot_rows import ColdRows, cold_projections, commit_delta
 from quotemem.store.withheld_bytes import restored_row
 from quotemem.store.writer import CommittedRows, Writer
 
@@ -252,12 +255,11 @@ def _require_outside_writer(writer: Writer) -> None:
         raise QuoteMemError("reader_busy", "Reader drain cannot wait under the Writer mutex")
 
 
-def _source_projection(evidence: EvidenceRowV1, writer: Writer) -> SourceRowV2:
+def _source_projection(evidence: Mapping[str, Any], writer: Writer) -> SourceRowV2:
     """Project one committed Evidence row as the root holds it (``SourceRowV2``): with the
     bytes a forget filled put back from their seal (``store.withheld_bytes``), as every
     reader of the root masks withheld bytes itself."""
-    return SourceRowV2.from_evidence(
-        restored_row(writer.withheld_seal(), evidence.model_dump(mode="json")))
+    return SourceRowV2.from_evidence(restored_row(writer.withheld_seal(), evidence))
 
 
 def _check_scope(
@@ -314,13 +316,13 @@ class _ReaderState:
 class _FinalizeBaseline:
     """One held cycle's retained input view: its own scope only (``RecallSnapshot.scope_view``).
 
-    The owner's input borrow and the scope's held Searches read ``root``;
+    The owner's input borrow and the reads of the held scope take ``root``;
     ``corpora`` is the held Searches' shared corpus cache of that root.
     """
 
     barrier: FinalizeBarrier
     root: RecallSnapshot
-    phase: Literal["captured", "held", "failed", "marked"] = "captured"
+    phase: Literal["captured", "held", "failed"] = "captured"
     corpora: SnapshotRecallCache | None = None
 
 
@@ -679,7 +681,7 @@ class SnapshotReadGuard:
 
     @property
     def reads_baseline(self) -> bool:
-        """Whether this Search guard reads a frozen view rather than the live root.
+        """Whether this guard reads a frozen view rather than the live root.
 
         A held cycle's retained baseline and a quarantined scope's committed view
         (``StoreReadModel._quarantine_search_root``) are both frozen: no commit
@@ -701,6 +703,18 @@ class SnapshotReadGuard:
             None.
         """
         return self._state.cancellation.is_set()
+
+    def is_stale(self, error: QuoteMemError) -> bool:
+        """Whether ``error`` only says that this guard's view is no longer current, so that
+        the same read at a fresh pin answers.
+
+        A Search reads its own scope's view, so another scope's drain never revokes it. What
+        does revoke it is an embedding change, a failed publication or a finalize phase change
+        of its own scope; a scope whose own fence refuses reads refuses the fresh pin too, with
+        ``index_rebuilding``.
+        """
+        return error.code == "delivery_stale" or (
+            error.code == "index_rebuilding" and self.is_cancelled)
 
     def wait_cancelled(self, timeout: float) -> bool:
         """Wait for revocation or release without exposing a mutable event.
@@ -784,6 +798,15 @@ class SnapshotReadGuard:
                     if owned is buffer:
                         self._state.buffers.pop(index)
                         break
+
+    def memory_row(self, scope: ScopeV1, memory_id: str) -> MemoryRowV2 | None:
+        """One memory as this guard's root holds it, or None when it holds none: what a read of
+        stored rows takes for a memory that an Add holding the scope may have changed since."""
+        with self._readers.condition:
+            root = self._live_root(scope)
+            if threading.get_ident() not in self._state.executing:
+                raise QuoteMemError("reader_busy", "A memory row requires an executing callback")
+            return root.get_memory(memory_id)
 
     def possible_heads(self, scope: ScopeV1, anchors: Sequence[str]) -> tuple[str, ...]:
         """Return candidate ids only. History rechecks each head with its own read predicates."""
@@ -983,7 +1006,10 @@ class SnapshotReadGuard:
         published root still holds every shown byte. A commit whose publication
         has not yet run is not seen: the Search is ordered before it. A privacy
         commit cancels this guard when it publishes and then joins it, so its
-        response always follows this delivery. ``speakers`` are the labels the
+        response always follows this delivery. An owner that takes the scope cancels
+        this guard too, and one that releases it ends the cycle a held Search is
+        rechecked against, so no review of the scope ends unseen between the pin and
+        the delivery. ``speakers`` are the labels the
         Search rendered with at its pin; the scope fence check proves the scope
         unchanged since. A knowledge read (``as_of`` mode ``knowledge``) checks the
         Writer's storage generation and keeps ``check_search_delivery``.
@@ -997,7 +1023,10 @@ class SnapshotReadGuard:
             speakers: The speaker decisions the projections were rendered with.
             as_of: Original explicit world instant.
             enqueue: Nonblocking enqueue of the response; it must not reenter
-                this read model or take the Writer mutex.
+                this read model, take the Writer mutex or read the store: a commit
+                publishes from inside its write section, so whoever holds this
+                condition and waits for the workspace waits for a thread that waits
+                for this condition.
 
         Raises:
             QuoteMemError: For revoked, foreign, expired, changed or stale authority/content.
@@ -1196,7 +1225,7 @@ class SnapshotReadGuard:
             # from: two registrations once died here under different
             # codes and the origin each carried was never read.
             failure = QuoteMemError(
-                error.code if isinstance(error, QuoteMemError) else (
+                error.code if isinstance(error, QuoteMemError) else storage_fault(error) or (
                     "service_unhealthy" if is_runtime_failure(error) else "internal_error"
                 ),
                 "Snapshot callback did not complete" + (
@@ -1280,6 +1309,9 @@ class SnapshotReadGuard:
         self.release()
 
 
+_AWAITS_RECOVERY = "Durable visibility awaits complete root recovery"
+
+
 class StoreReadModel:
     """Maintain one current root with fail-closed publication after durable writes.
 
@@ -1287,9 +1319,11 @@ class StoreReadModel:
         writer: The sole initialized owner; cold reconstruction occurs before consumers start.
     """
 
-    _audited: ColdRevisions | None = None
+    _audited: ColdRows | None = None
     _closed: bool = False
     _withdrawn: bool = False
+    _rebuilding: threading.Lock
+    """Held while one caller rebuilds the root from the whole store."""
     _failed_at: tuple[int | None] | None = None
     _publisher: SnapshotPublisher | None
     _corpora: SnapshotRecallCache | None = None
@@ -1302,7 +1336,7 @@ class StoreReadModel:
             raise QuoteMemError("service_unhealthy", "Snapshot publisher is permanently closed")
         if self._withdrawn:
             raise QuoteMemError(
-                "service_unhealthy", "A repeated publication failure withdrew the read view",
+                "service_unhealthy", "The store cannot be read rightly: the read view is withdrawn",
             )
         publisher = self._publisher
         if publisher is None:
@@ -1333,6 +1367,7 @@ class StoreReadModel:
         self._quiesced: dict[str, int] = {}
         self._session_recovery = session_recovery
         self._cold_reconstruction = not session_recovery
+        self._rebuilding = threading.Lock()
         self._unhealthy = False
         with _PUBLISHERS_LOCK:
             previous = _PUBLISHERS.get(writer)
@@ -1421,7 +1456,7 @@ class StoreReadModel:
 
     @classmethod
     def build_cold_root(
-        cls, writer: Writer, *, retain: bool = False, audited: ColdRevisions | None = None,
+        cls, writer: Writer, *, retain: bool = False, audited: ColdRows | None = None,
     ) -> RecallSnapshot:
         """Build a complete root from committed rows without registering a publisher.
 
@@ -1505,8 +1540,7 @@ class StoreReadModel:
             raise QuoteMemError("binding_mismatch",
                                 "Finalize projection has another registered owner")
         writer.validate_storage_owner()
-        if self._unhealthy:
-            raise QuoteMemError("service_unhealthy", "Finalize projection requires a healthy root")
+        self._need_healthy()
         root = self._live_publisher().current
         # Also strictly validate the caller's content-free identity before any lookup.
         FinalizeBarrier(owner_run_id, lease_generation, writer_epoch,
@@ -1636,7 +1670,7 @@ class StoreReadModel:
                         replace(fence, finalize_phase=phase),
                     )), (scope.scope_id,))
         except Exception:
-            self._fail()
+            self._interrupted(scope.scope_id)
             raise
 
     def publish_finalize_failure(
@@ -1652,9 +1686,10 @@ class StoreReadModel:
         try:
             if not writer.mutex._is_owned():  # pyright: ignore[reportPrivateUsage]
                 raise QuoteMemError("reader_busy", "Finalize failure requires Writer exclusion")
-            if writer is not self.writer or self.get(writer) is not self or self._unhealthy:
+            if writer is not self.writer or self.get(writer) is not self:
                 raise QuoteMemError("service_unhealthy",
                                     "Finalize failure lost its registered root")
+            self._need_healthy()
             writer.validate_storage_owner()
             with self._readers.condition:
                 root = self._live_publisher().current
@@ -1693,7 +1728,7 @@ class StoreReadModel:
                 self._publish(root.apply(generation=root.generation, scope_changes=(fence,)),
                               (scope.scope_id,))
         except Exception:
-            self._fail()
+            self._interrupted(scope.scope_id)
             raise
 
     def publish_finalize_cancelled(
@@ -1711,9 +1746,10 @@ class StoreReadModel:
         try:
             if not writer.mutex._is_owned():  # pyright: ignore[reportPrivateUsage]
                 raise QuoteMemError("reader_busy", "A cancelled cycle requires Writer exclusion")
-            if writer is not self.writer or self.get(writer) is not self or self._unhealthy:
+            if writer is not self.writer or self.get(writer) is not self:
                 raise QuoteMemError("service_unhealthy",
                                     "A cancelled cycle lost its registered root")
+            self._need_healthy()
             writer.validate_storage_owner()
             with self._readers.condition:
                 root = self._live_publisher().current
@@ -1730,7 +1766,7 @@ class StoreReadModel:
                 self._publish(root.apply(generation=root.generation, scope_changes=(fence,)),
                               (scope.scope_id,))
         except Exception:
-            self._fail()
+            self._interrupted(scope.scope_id)
             raise
 
     def prepare_finalize_baseline(self, scope_id: str) -> None:
@@ -1849,29 +1885,35 @@ class StoreReadModel:
         every Add's finalize restricts the root again: a BEAM-1M user's 8,000
         Evidence rows, each dumped and its vector formatted, every Add. The row
         digests the last view of the scope used are carried to the next
-        (``CarriedRows``), under the scope's erasure and consent epochs: a
-        change of either drops them, and a row that left the scope or changed is
-        dropped by the next view. At most ``_CARRIED_SCOPES`` scopes are carried;
-        a carrier is taken while in use.
+        (``CarriedRows``). A row that left the scope or changed is dropped by the
+        next view, and by a privacy change at once (``quiesce_privacy``), which
+        leaves the rows that stand: what a view of an earlier root used is not
+        carried past it. At most ``_CARRIED_SCOPES``
+        scopes are carried; a carrier is taken while in use.
         """
         fence = root.scope_fence(scope_id)
         epochs = fence.erase_epoch, fence.consent_epoch
-        carriers = self._carriers()
-        entry = carriers.pop(scope_id, None)
-        carried = entry[1] if entry is not None and entry[0] == epochs else CarriedRows()
+        with self._readers.condition:
+            carried = self._carriers().pop(scope_id, None) or CarriedRows()
         with vector_encodings(), carried_rows(carried):
             view = root.scope_view(scope_id)
-        while len(carriers) >= _CARRIED_SCOPES:
-            carriers.pop(next(iter(carriers)), None)
-        carriers[scope_id] = epochs, carried
+        with self._readers.condition:
+            now = self._live_publisher().current.scope_fence(scope_id)
+            if (now.erase_epoch, now.consent_epoch) == epochs and not any(
+                    at.tomb or at.active_erasure or at.maintenance for at in (fence, now)):
+                carriers = self._carriers()
+                while len(carriers) >= _CARRIED_SCOPES:
+                    carriers.pop(next(iter(carriers)))
+                carriers[scope_id] = carried
         return view
 
-    def _carriers(self) -> dict[str, tuple[tuple[int, int], CarriedRows]]:
-        """The row digests carried between scope views, by scope, least recent first."""
+    def _carriers(self) -> dict[str, CarriedRows]:
+        """The row digests carried between scope views, by scope, least recent first; the
+        caller holds the readers' condition."""
         carriers = self.__dict__.get("_carried_vectors")
         if carriers is None:
             carriers = self.__dict__.setdefault("_carried_vectors", {})
-        return cast(dict[str, tuple[tuple[int, int], CarriedRows]], carriers)
+        return cast(dict[str, CarriedRows], carriers)
 
     @contextmanager
     def hold_finalize_baseline(self, scope_id: str, *, prepare: bool) -> Iterator[None]:
@@ -1936,16 +1978,16 @@ class StoreReadModel:
                         else self._scope_view(root, scope.scope_id))
                 barrier = FinalizeBarrier(owner_run_id, lease_generation, writer_epoch,
                                           view.generation, view.root_identity)
-                if existing is not None:
-                    if existing.barrier != barrier or existing.phase != "captured":
-                        raise QuoteMemError("lease_lost", "Finalize baseline cannot be replaced")
-                else:
+                if existing is not None and existing.phase != "captured":
+                    raise QuoteMemError("lease_lost", "Finalize baseline cannot be replaced")
+                if existing is None or existing.barrier != barrier:
+                    # A captured one bound no lease: its hold never reached the store.
                     self._readers.finalize_baselines[scope.scope_id] = _FinalizeBaseline(
                         barrier, view,
                     )
                 return SnapshotMetadata(view.generation, view.root_identity)
         except Exception:
-            self._fail()
+            self._interrupted(scope.scope_id)
             raise
 
     def capture_cold_finalize_baseline(
@@ -1989,7 +2031,7 @@ class StoreReadModel:
                 )), (scope.scope_id,))
                 return SnapshotMetadata(opened.generation, opened.root_identity)
         except Exception:
-            self._fail()
+            self._interrupted(scope.scope_id)
             raise
 
     def publish_finalize_held(
@@ -2008,9 +2050,6 @@ class StoreReadModel:
                 baseline = self._finalize_baseline(
                     scope, owner_run_id, lease_generation, writer_epoch, lease.value,
                 )
-                if baseline.phase == "marked":
-                    raise QuoteMemError("lease_lost",
-                                        "A finalized cycle cannot reinstall its barrier")
                 baseline.phase = "held"
                 phase = FinalizePhase("held", owner_run_id, lease_generation, writer_epoch)
                 if fence.finalize_barrier != baseline.barrier or fence.finalize_phase != phase:
@@ -2018,7 +2057,7 @@ class StoreReadModel:
                         replace(fence, finalize_barrier=baseline.barrier, finalize_phase=phase),
                     )), (scope.scope_id,))
         except Exception:
-            self._fail()
+            self._interrupted(scope.scope_id)
             raise
 
     def rebase_finalize_baseline(
@@ -2065,7 +2104,7 @@ class StoreReadModel:
                         barrier, view,
                     )
         except Exception:
-            self._fail()
+            self._interrupted(scope.scope_id)
             raise
 
     def baseline_view(self, writer: Writer, scope: ScopeV1) -> SnapshotMetadata:
@@ -2109,7 +2148,7 @@ class StoreReadModel:
                 if baseline.phase != "held" or fence.finalize_barrier != baseline.barrier:
                     raise QuoteMemError("lease_lost", "Finalize freeze lost its published baseline")
         except Exception:
-            self._fail()
+            self._interrupted(scope.scope_id)
             raise
 
     def validate_finalize_publication_guard(
@@ -2264,15 +2303,16 @@ class StoreReadModel:
                                 "Finalize marker differs from selected owner input")
         return FinalizedMarker(**value.model_dump(mode="python"))
 
-    def publish_finalize_marker(
+    def publish_finalize_release(
         self, writer: Writer, scope: ScopeV1, owner_run_id: str,
         lease_generation: int, writer_epoch: int,
     ) -> None:
-        """Read the actual marker and remove the same-cycle barrier atomically.
+        """Publish a stored release: the cycle's marker in place of its barrier.
 
-        The sole Writer proves complete heads and effects before its marker
-        write. This adapter verifies the selected durable poststate; it neither
+        The sole Writer proves complete heads and effects before its release
+        transaction. This adapter verifies the stored poststate; it neither
         accepts a caller-issued marker proof nor creates finalization authority.
+        The cycle's retained input view leaves with its barrier.
         """
         try:
             with self._readers.condition:
@@ -2280,57 +2320,23 @@ class StoreReadModel:
                     writer, scope, owner_run_id, lease_generation, writer_epoch,
                     holds_released=True,
                 )
-                if not isinstance(lease.value, HeldFinalizeLeaseV1) or owner["status"] != "running":
-                    raise QuoteMemError("lease_lost", "Finalize marker requires its held cycle")
+                if not isinstance(lease.value, ReleasedFinalizeLeaseV1) or (
+                    owner["status"] != "succeeded"
+                ):
+                    raise QuoteMemError("lease_lost", "Finalize release requires its stored end")
                 baseline = self._finalize_baseline(
                     scope, owner_run_id, lease_generation, writer_epoch, lease.value,
                 )
+                if baseline.phase != "held":
+                    raise QuoteMemError("lease_lost",
+                                        "Finalize release lacks its published barrier")
                 marker = self._finalize_marker(scope, owner, lease_generation)
-                if baseline.phase not in {"held", "marked"}:
-                    raise QuoteMemError("lease_lost", "Finalize marker lacks its published barrier")
-                baseline.phase = "marked"
-                if fence.finalize_barrier is not None or fence.finalized != marker or (
-                    root.scope_fence(scope.scope_id).held_evidence != fence.held_evidence
-                ):
-                    self._publish(root.apply(generation=root.generation, scope_changes=(
-                        replace(
-                            fence, finalize_barrier=None, finalize_phase=None, finalized=marker,
-                        ),
-                    )), (scope.scope_id,))
+                del self._readers.finalize_baselines[scope.scope_id]
+                self._publish(root.apply(generation=root.generation, scope_changes=(
+                    replace(fence, finalize_barrier=None, finalize_phase=None, finalized=marker),
+                )), (scope.scope_id,))
         except Exception:
-            self._fail()
-            raise
-
-    def release_finalize_baseline(
-        self, writer: Writer, scope: ScopeV1, owner_run_id: str,
-        lease_generation: int, writer_epoch: int,
-    ) -> None:
-        """Drop the process pin after the matching durable lease release CAS."""
-        try:
-            with self._readers.condition:
-                _, fence, lease, owner = self._finalize_state(
-                    writer, scope, owner_run_id, lease_generation, writer_epoch,
-                )
-                if not isinstance(lease.value, ReleasedFinalizeLeaseV1):
-                    raise QuoteMemError(
-                        "lease_lost", "Baseline release requires the actual released lease",
-                    )
-                marker = self._finalize_marker(scope, owner, lease_generation)
-                if fence.finalize_barrier is not None or fence.effective_finalized != marker:
-                    raise QuoteMemError(
-                        "parity_mismatch", "Released cycle lacks its published exact marker",
-                    )
-                if scope.scope_id in self._readers.finalize_baselines:
-                    baseline = self._finalize_baseline(
-                        scope, owner_run_id, lease_generation, writer_epoch, lease.value,
-                    )
-                    if baseline.phase != "marked":
-                        raise QuoteMemError(
-                            "parity_mismatch", "Released baseline did not publish its marker",
-                        )
-                    del self._readers.finalize_baselines[scope.scope_id]
-        except Exception:
-            self._fail()
+            self._interrupted(scope.scope_id)
             raise
 
     def _await_erasure(self, scope_ids: Sequence[str]) -> None:
@@ -2450,7 +2456,7 @@ class StoreReadModel:
     def _held_search_baseline(
         self, current: RecallSnapshot, scope: ScopeV1,
     ) -> _FinalizeBaseline | None:
-        """The retained baseline a Search of a held scope reads, or None when not held.
+        """The retained baseline a read of a held scope reads, or None when not held.
 
         The caller holds the readers' condition. A cycle that boot adopted has
         no baseline until its owner holds again in this process, which a stopped
@@ -2628,9 +2634,9 @@ class StoreReadModel:
 
     def _search_scope_present(self, scope: ScopeV1) -> bool:
         """Distinguish a missing fence from an existing denied or held scope."""
-        if self._unhealthy or self.get(self.writer) is not self:
-            raise QuoteMemError("service_unhealthy",
-                                "Search requires its registered healthy publisher")
+        if self.get(self.writer) is not self:
+            raise QuoteMemError("service_unhealthy", "Search requires its registered publisher")
+        self._need_healthy()
         try:
             self._live_publisher().current.scope_fence(scope.scope_id)
         except QuoteMemError as error:
@@ -2653,18 +2659,11 @@ class StoreReadModel:
                     return
             # A registration delta cannot cover a pre-existing data publication gap.
             _ = self.current
-            generation = writer.ref_generation
-            try:
-                writer.register_scope(
-                    scope.scope_kind, scope.scope_id, raw_user_id, clock(),
-                    grant=grant, clock=clock,
-                )
-                _search_time_grant(grant, clock())
-                self.publish_scope_registration(writer, scope, raw_user_id)
-            except BaseException:
-                if writer.ref_generation != generation:
-                    self._fail()
-                raise
+            writer.register_scope(
+                scope.scope_kind, scope.scope_id, raw_user_id, clock(), grant=grant, clock=clock,
+            )
+            _search_time_grant(grant, clock())
+            self.publish_scope_registration(writer, scope, raw_user_id)
 
     def publish_scope_registration(
         self, writer: Writer, scope: ScopeV1, raw_external_id: str,
@@ -2707,7 +2706,7 @@ class StoreReadModel:
                     generation=root.generation, scope_changes=(fence,),
                 ), (scope.scope_id,))
         except BaseException:
-            self._fail()
+            self._interrupted(scope.scope_id)
             raise
 
     def is_scope_published(self, scope: ScopeV1) -> bool:
@@ -2726,9 +2725,10 @@ class StoreReadModel:
             requested kind; ``False`` when no fence exists yet.
 
         Raises:
-            QuoteMemError: ``service_unhealthy`` if this publisher is unhealthy or is
-                not the Writer's registered owner; ``binding_mismatch`` if the
-                published scope kind differs from the request.
+            QuoteMemError: ``service_unhealthy`` if this publisher is closed or not the
+                Writer's registered owner; ``index_rebuilding`` while its root is not
+                settled; ``binding_mismatch`` if the published scope kind differs from
+                the request.
         """
         with self._readers.condition:
             if not self._search_scope_present(scope):
@@ -2743,6 +2743,12 @@ class StoreReadModel:
         self, scopes: Sequence[ScopeV1], *, completions: bool = False,
     ) -> SnapshotReadGuard:
         """Atomically register a reader without waiting for the Writer mutex.
+
+        A scope an Add owner holds is read, alone, as a Search reads it: from the
+        cycle's retained baseline (``_held_search_baseline``), the scope before that
+        Add, whatever the owner publishes meanwhile. The guard then
+        ``reads_baseline``, and a reader of stored rows leaves out what was committed
+        after its ``metadata.generation``.
 
         A completion read (``completions``, the add-items) reads only the
         completion records and the rows they name, never the root's content, so
@@ -2767,15 +2773,21 @@ class StoreReadModel:
         if not completions:
             self._await_erasure([scope.scope_id for scope in frozen])
         with self._readers.condition:
-            if self._unhealthy:
-                raise QuoteMemError("service_unhealthy", "Snapshot publication requires recovery")
+            self._need_healthy()
             root = self._live_publisher().current
+            read_through = completions or len(frozen) == 1
             for scope in frozen:
                 _check_scope(root, scope, finalize=root.scope_fence(
                     scope.scope_id,
-                ).finalize_barrier if completions else None)
-            guard = SnapshotReadGuard(self._readers, root, frozen)
+                ).finalize_barrier if read_through else None)
+            baseline = None if completions else self._held_search_baseline(root, frozen[0])
+            guard = SnapshotReadGuard(
+                self._readers, root if baseline is None else baseline.root, frozen)
             guard._state.completions = completions  # pyright: ignore[reportPrivateUsage]
+            if baseline is not None:
+                guard._state.finalize_search = (  # pyright: ignore[reportPrivateUsage]
+                    frozen[0].scope_id, baseline.barrier,
+                )
             return guard
 
     def recall_corpora(self, root: RecallSnapshot) -> SnapshotRecallCache:
@@ -2902,7 +2914,7 @@ class StoreReadModel:
                 # The previous root's cache keeps no corpus of a privacy-changed
                 # scope; the next carries only corpora whose inputs did not change.
                 for scope_id in {*privacy_scopes, *privacy_changed}:
-                    corpora.drop(scope_id)
+                    corpora.drop(scope_id, published=following)
                 self._corpora = corpora.advance(following)
             blocked: set[str] = set()
             finalizing: dict[str, FinalizeBarrier] = {}
@@ -2961,15 +2973,155 @@ class StoreReadModel:
                     self._readers.drop(guard)
             self._readers.condition.notify_all()
 
+    def _need_healthy(self) -> None:
+        """Refuse a root that awaits its settlement or its rebuild; a later call finds one."""
+        self._live_publisher()
+        if self._unhealthy:
+            raise QuoteMemError("index_rebuilding", _AWAITS_RECOVERY)
+
+    def _interrupted(self, scope_id: str | None = None) -> None:
+        """Note that a publication did not end well: the store is asked for the scope's state.
+
+        It runs at the end of the critical section (``settle``). The publication may belong
+        to a write of an earlier section, which its own record no longer names.
+        """
+        attempted = self.writer.attempted
+        attempted.open = True
+        if scope_id is not None:
+            attempted.scopes.add(scope_id)
+            attempted.cycles.add(scope_id)
+
+    def settle(self) -> None:
+        """Bring the published root to what the store holds after a write that did not end well.
+
+        The store is the truth: each of its transactions is whole, so it holds a write or it
+        does not. What the Writer tried to write since both last agreed is on record
+        (``settlement.Attempted``): those rows and users are read again, and what differs is
+        published as one change. The other users' readers go on, and a write that
+        never reached the store changes nothing at all.
+
+        It runs at the end of a critical section that an error left, before the next one
+        writes (``Writer._section_end``, ``Writer.write_scope``) and before a caller relies on
+        the root (``current``). The caller holds the Writer mutex.
+
+        Raises:
+            QuoteMemError: ``index_rebuilding`` when only the whole store can answer
+                (``recover_if_needed``); ``service_unhealthy`` when the read view is closed
+                or withdrawn, or the store has another owner.
+            Exception: The storage fault that kept the store from answering. The root
+                then answers nobody until a later call reads the store.
+        """
+        attempted = self.writer.attempted
+        root = self._live_publisher().current
+        if not self._unhealthy and not attempted.open and attempted.generation in {
+            None, root.generation,
+        }:
+            return
+        self._need_trusted_store()
+        try:
+            generation = self.writer.get_counter("commit_seq")
+            if not self.accounts_for(generation):
+                attempted.complete = False
+            if attempted.complete:
+                self._publish_attempted(root, attempted, generation)
+            else:
+                self._fail()
+        except Exception as error:
+            attempted.open = True
+            if storage_fault(error) is not None:
+                self._fail()
+                raise
+            attempted.complete = False
+            self._publication_failed()
+            raise QuoteMemError("index_rebuilding", _AWAITS_RECOVERY) from error
+        if not attempted.complete:
+            raise QuoteMemError("index_rebuilding", _AWAITS_RECOVERY)
+        attempted.clear()
+        with self._readers.condition:
+            self._unhealthy = False
+
+    def accounts_for(self, generation: int) -> bool:
+        """Whether the store can hold this commit sequence: the root's own, or one of those
+        written since that are on record."""
+        published = self._live_publisher().current.generation
+        return published <= generation <= max(
+            published, self.writer.attempted.generation or 0)
+
+    def _need_trusted_store(self) -> None:
+        """Refuse to ask a store that is damaged or not this owner's any more."""
+        if self.writer.attempted.damaged:
+            with self._readers.condition:
+                self._withdrawn = True
+                self._fail()
+            self._live_publisher()
+        try:
+            self.writer.validate_storage_owner()
+        except Exception as error:
+            if storage_fault(error) is not None:
+                raise
+            raise QuoteMemError("service_unhealthy",
+                                "Durable visibility lost its storage owner") from error
+
+    def _publish_attempted(
+        self, root: RecallSnapshot, attempted: Attempted, generation: int,
+    ) -> None:
+        """Publish how the store differs from the root in what a record names."""
+        writer = self.writer
+        delta = None
+        if generation != root.generation:
+            written, deleted = attempted.changes(writer, root)
+            delta = commit_delta(writer, root, CommittedRows(generation, "", "", written, deleted))
+        fences: list[ScopeFence] = []
+        private: list[str] = []
+        for scope_id in sorted(attempted.scopes):
+            registration = writer.get_control(f"scope:{scope_id}")
+            if registration is None:
+                continue  # Its registration never reached the store.
+            scope = ScopeV1(scope_kind=registration["value"]["scope_kind"], scope_id=scope_id)
+            fence = self._scope(scope.scope_kind, scope_id)
+            known = root.scope_fence(scope_id) if root.holds_scope(scope_id) else None
+            if scope_id in attempted.cycles or fence.quarantined and fence != known:
+                fence = self._proved_fence(scope, fence)
+            if fence == known:
+                continue
+            fences.append(fence)
+            barred = fence.tomb or fence.active_erasure or fence.maintenance
+            if known is None:
+                continue
+            was_barred = known.tomb or known.active_erasure or known.maintenance
+            if was_barred and not barred and not self._is_drained(scope_id):
+                raise QuoteMemError("service_unhealthy",
+                                    "Privacy barrier cannot clear before reader drain")
+            if barred or was_barred or (known.erase_epoch, known.consent_epoch) != (
+                fence.erase_epoch, fence.consent_epoch,
+            ):
+                private.append(scope_id)
+        if delta is None and not fences:
+            return
+        following = root.apply(
+            generation=generation,
+            source_changes=() if delta is None else delta.sources,
+            memory_changes=() if delta is None else delta.memories,
+            entity_changes=() if delta is None else delta.entities,
+            name_changes=() if delta is None else delta.names,
+            held_changes=() if delta is None else delta.held,
+            scope_changes=fences,
+        )
+        changed = [fence.scope_id for fence in fences]
+        if private:
+            self._publish_private(following, private, changed)
+        else:
+            self._publish(following, changed)
+
     def _publication_failed(self) -> None:
-        """Fail closed after a failed data publication or rebuild.
+        """Fail closed after a settlement or a rebuild that the store's own rows refused.
 
         The first failure at a ``commit_seq`` leaves the read view to its
         recovery rebuild. A second failure at the same ``commit_seq``, the
         rebuild's included, withdraws the runtime instead: every later
         publication and recovery refuses ``service_unhealthy``. A
         closed or withdrawn read view has nothing left to recover, so its
-        refusal reads no storage.
+        refusal reads no storage. A disk that could not be read is no such failure.
         """
         if self._closed or self._withdrawn:
             self._fail()
@@ -2978,6 +3130,7 @@ class StoreReadModel:
             generation: int | None = self.writer.get_counter("commit_seq")
         except Exception:
             generation = None
+        self.writer.attempted.complete = False
         with self._readers.condition:
             if self._failed_at == (generation,):
                 self._withdrawn = True
@@ -2985,10 +3138,11 @@ class StoreReadModel:
             self._fail()
 
     def fail_closed(self, *, discard_finalize_baselines: bool = False) -> None:
-        """Revoke content access after an owner detects an unpublished durable batch.
+        """Revoke content access for a reason that no record of writes explains.
 
-        Cancellation is nonblocking: executing callbacks drain later outside the
-        Writer mutex through recover_privacy or their guard release.
+        Only the whole store restores the root then (``recover_if_needed``). Cancellation is
+        nonblocking: executing callbacks drain later outside the Writer mutex through
+        recover_privacy or their guard release.
 
         Args:
             discard_finalize_baselines: Discard retained content on privacy or
@@ -3006,6 +3160,7 @@ class StoreReadModel:
                 self._readers.finalize_baselines.clear()
                 self._readers.quarantine_views.clear()
             self._fail()
+        self.writer.attempted.complete = False
 
     def close(self, *, timeout: float = 30.0) -> None:
         """Permanently revoke, drain and release this publisher's content owners.
@@ -3177,7 +3332,7 @@ class StoreReadModel:
                     fence, finalized=None, finalize_phase=phase, finalize_barrier=barrier,
                 ),)), (scope.scope_id,))
         except BaseException:
-            self._fail()
+            self._interrupted(scope.scope_id)
             raise
 
     def publish_privacy(
@@ -3257,6 +3412,26 @@ class StoreReadModel:
             return None
         return row.current_revision_id, row.content_hash, row.snapshot_json
 
+    def published_source(self, evidence_id: str) -> SourceRowV2 | None:
+        """The Evidence part the published root carries, for a reader of the vector of a stored
+        part with the same content hash: no write changes the vector of an active part. None
+        when the root holds no such part or no root is published."""
+        publisher = self._publisher
+        if publisher is None or self._closed or self._withdrawn:
+            return None
+        return publisher.current.get_source(evidence_id)
+
+    def active_statements(self, scope: ScopeV1, may: Callable[[str], bool]) -> Iterator[str]:
+        """The statement of each active memory of a registered ``scope`` in the published root
+        whose stored JSON ``may`` holds of, also while a fence bars readers; none when no root
+        is published."""
+        publisher = self._publisher
+        if publisher is None or self._closed or self._withdrawn:
+            return
+        for row in publisher.current.memory_rows(scope.scope_id):
+            if row.lifecycle_state == "active" and may(row.snapshot_json):
+                yield decoded_snapshot(row.snapshot_json).statement
+
     def publish_erasure(
         self,
         writer: Writer,
@@ -3302,9 +3477,9 @@ class StoreReadModel:
         with writer.mutex:
             try:
                 current = self._live_publisher().current
+                self._need_healthy()
                 if (
                     writer is not self.writer
-                    or self._unhealthy
                     or generation != writer.get_counter("commit_seq")
                     or generation not in {current.generation, current.generation + 1}
                 ):
@@ -3323,12 +3498,7 @@ class StoreReadModel:
                     raise QuoteMemError(
                         "service_unhealthy", "Privacy effects require an existing barrier"
                     )
-                if (
-                    not barrier_active
-                    and old_active
-                    and self._quiesced.get(scope.scope_id)
-                    != self._privacy_cutoff.get(scope.scope_id, -1)
-                ):
+                if not barrier_active and old_active and not self._is_drained(scope.scope_id):
                     raise QuoteMemError(
                         "service_unhealthy", "Privacy barrier cannot clear before reader drain"
                     )
@@ -3355,19 +3525,32 @@ class StoreReadModel:
                     name_changes=() if delta is None else delta.names,
                     held_changes=() if delta is None else delta.held,
                     scope_changes=[fence],
-                ).compact()
-                self._publish(following, [scope.scope_id])
-                # The epoch change drops what was decoded from any text this root no longer
-                # carries, and keeps the decodings of the memories the publish left alone.
-                with keeping_published(following.snapshot_texts):
-                    privacy_epoch.advance()
-                self._privacy_cutoff[scope.scope_id] = self._readers.publication
-                self._quiesced.pop(scope.scope_id, None)
+                )
+                self._publish_private(following, [scope.scope_id])
             except Exception:
                 with self._readers.condition:
-                    self._readers.finalize_baselines.clear()
-                self._publication_failed()
+                    # Its input may hold what the privacy change removes.
+                    self._readers.finalize_baselines.pop(scope.scope_id, None)
+                self._interrupted(scope.scope_id)
                 raise
+
+    def _is_drained(self, scope_id: str) -> bool:
+        """Whether the readers of a scope's published barrier were drained since it rose."""
+        return self._quiesced.get(scope_id) == self._privacy_cutoff.get(scope_id, -1)
+
+    def _publish_private(
+        self, following: RecallSnapshot, private: Sequence[str], changed: Sequence[str] = (),
+    ) -> None:
+        """Publish a root that a privacy change of ``private`` scopes made, among ``changed``."""
+        following = following.compact()
+        self._publish(following, changed or private)
+        # The epoch change drops what was decoded from any text this root no longer
+        # carries, and keeps the decodings of the memories the publish left alone.
+        with keeping_published(following.snapshot_texts):
+            privacy_epoch.advance(private)
+        for scope_id in private:
+            self._privacy_cutoff[scope_id] = self._readers.publication
+            self._quiesced.pop(scope_id, None)
 
     def quiesce_privacy(self, scope: ScopeV1) -> None:
         """Drain every reader retaining an older root that holds the scope while it stays fenced.
@@ -3419,31 +3602,65 @@ class StoreReadModel:
             self._quiesced[scope.scope_id] = cutoff
             self._readers.search_views.pop(scope.scope_id, None)
             self._readers.quarantine_views.pop(scope.scope_id, None)
+            carried = self._carriers().get(scope.scope_id)
+            if carried is not None:
+                carried.keep(root.scope_rows(scope.scope_id))
             if self._corpora is not None:
                 # No corpus of the drained scope survives quiescence.
-                self._corpora.drop(scope.scope_id)
+                self._corpora.drop(scope.scope_id, published=root)
             self._readers.condition.notify_all()
 
+    @property
+    def needs_recovery(self) -> bool:
+        """Whether a write that failed left the root in doubt, asked without the Writer."""
+        return self._unhealthy or self.writer.attempted.open
+
     def recover_if_needed(self) -> None:
-        """Repair a failed owned Catalog/root before starting a new content borrow.
+        """Answer for a healthy root before a new content borrow, or say why there is none.
+
+        Every request asks this first, so a healthy root never waits for the Writer: while
+        another thread writes, the root that its last section published is the answer, and that
+        thread settles its own section.
+
+        The one recovery of a service that runs: what a failed write left open is settled
+        (``settle``), and only a root that the record cannot explain is built again from the
+        whole store. That takes as long as the store is large and holds the Writer, so while one
+        caller does it the others are refused at once instead of waiting.
 
         The application must authorize its requested action first and call this
         outside all read callbacks. The recovery never changes selected domain
         commits, issues grants, or invokes a model provider.
+
+        Raises:
+            QuoteMemError: ``index_rebuilding`` while another caller rebuilds the root;
+                ``service_unhealthy`` when no rebuild can restore it.
+            Exception: The fault of a disk that cannot be read now. The next caller
+                asks it again.
         """
-        if self._closed:
-            raise QuoteMemError("service_unhealthy", "Closed publisher cannot recover")
+        self._live_publisher()
+        if self._rebuilding.locked():
+            raise QuoteMemError("index_rebuilding", "The read view is being rebuilt")
+        mutex = self.writer.mutex
+        if not mutex.acquire(blocking=False):
+            self.writer.probe_storage_owner()
+            if not self.needs_recovery:
+                return
+            mutex.acquire()
         try:
+            self.writer.validate_storage_owner()
             _ = self.current
+            return
         except QuoteMemError as error:
-            if error.code != "service_unhealthy":
+            if error.code != "index_rebuilding":
                 raise
-            with self.writer.mutex:
-                if self._closed:
-                    raise QuoteMemError("service_unhealthy",
-                                        "Closed publisher cannot recover") from None
-                self.writer.recover_catalog()
+        finally:
+            mutex.release()
+        if not self._rebuilding.acquire(blocking=False):
+            raise QuoteMemError("index_rebuilding", "The read view is being rebuilt")
+        try:
             self.recover_privacy(self.writer)
+        finally:
+            self._rebuilding.release()
 
     def recover_privacy(self, writer: Writer) -> None:
         """Rebuild durable privacy state before returning the owner to healthy service.
@@ -3489,8 +3706,10 @@ class StoreReadModel:
                     self._privacy_cutoff.clear()
                     self._quiesced.clear()
                     self._unhealthy = False
-            except Exception:
-                self._publication_failed()
+                writer.attempted.clear()
+            except Exception as error:
+                if storage_fault(error) is None:
+                    self._publication_failed()
                 raise
 
     def _verification_root(self, scope: ScopeV1) -> RecallSnapshot:
@@ -3500,7 +3719,7 @@ class StoreReadModel:
             self._unhealthy
             or fence.scope_kind != scope.scope_kind
             or not (fence.maintenance or fence.active_erasure or fence.visibility_barrier)
-            or self._quiesced.get(scope.scope_id) != self._privacy_cutoff.get(scope.scope_id, -1)
+            or not self._is_drained(scope.scope_id)
         ):
             raise QuoteMemError(
                 "service_unhealthy", "Privacy verification requires a drained barrier root"
@@ -3738,17 +3957,20 @@ class StoreReadModel:
     ) -> ScopeFence:
         """Keep a live cycle's original baseline across durable root repair.
 
-        A cold root can hold only a cycle that boot step 14 adopted:
-        its baseline died with its process, so the lease's barrier stays closed
-        until its owner's next hold binds a fresh one
-        (``capture_cold_finalize_baseline``). Any other held cycle fails closed.
+        A cold root can hold only a cycle that boot step 14 adopted. Its baseline died with
+        its process, and a scope's own privacy change or quarantine drops one that lives:
+        without a baseline the lease's barrier stays closed. An adopted owner's next hold binds
+        a fresh one (``capture_cold_finalize_baseline``); any other owner's is refused
+        ``lease_lost``, which settles that one user.
         """
-        if self._cold_reconstruction or self._session_recovery:
-            from quotemem.store.owner_lease import adopted_cycle
+        identity = (value.owner_run_id, value.lease_generation, value.writer_epoch)
+        cold = self._cold_reconstruction or self._session_recovery
+        if cold or scope.scope_id not in self._readers.finalize_baselines:
+            if cold:
+                from quotemem.store.owner_lease import adopted_cycle
 
-            identity = (value.owner_run_id, value.lease_generation, value.writer_epoch)
-            if adopted_cycle(self.writer, scope.scope_id) != identity:
-                raise QuoteMemError("lease_lost", "Finalize has no pending cold reconstruction")
+                if adopted_cycle(self.writer, scope.scope_id) != identity:
+                    raise QuoteMemError("lease_lost", "Finalize has no pending cold reconstruction")
             self._finalize_cycle(scope, *identity, fence, allow_stopped=True)
             if fence.tomb or fence.maintenance or fence.active_erasure or fence.visibility_barrier:
                 raise QuoteMemError("lease_lost", "An adopted cycle lost its scope authority")
@@ -3771,6 +3993,8 @@ class StoreReadModel:
         baseline = self._finalize_baseline(
             scope, value.owner_run_id, value.lease_generation, value.writer_epoch, value,
         )
+        if baseline.phase == "captured":
+            baseline.phase = "held"  # Its hold is in the store; only the publication was missing.
         if baseline.phase not in {"held", "failed"} or (
             owner["status"] != ("manual_attention" if baseline.phase == "failed" else "running")
             or fence.tomb or fence.maintenance or fence.active_erasure
@@ -3809,6 +4033,88 @@ class StoreReadModel:
                     removed.add(scope_id)
         return removed
 
+    def _proved_fence(self, scope: ScopeV1, fence: ScopeFence) -> ScopeFence:
+        """Complete a scope's fence with its cycle; a cycle nothing proves bars its one user.
+
+        Every other user's rows are proved without that cycle, so their root does not wait for
+        it. The barred user's owner meets the same records at its next step or heartbeat,
+        which quarantines and repairs that user. Before a service runs, boot step 14 has settled
+        such cycles: a cold root that still meets one is refused.
+        """
+        try:
+            return self._cycle_fence(scope, fence)
+        except Exception as error:
+            if self._cold_reconstruction or self._session_recovery or is_runtime_failure(error):
+                raise
+            service_log.fault(service_log.Place.SCOPE, error)
+            return replace(fence, finalized=None, finalize_phase=None, finalize_barrier=None,
+                           visibility_barrier=True)
+
+    def _cycle_fence(self, scope: ScopeV1, fence: ScopeFence) -> ScopeFence:
+        """Complete a scope's durable fence with its finalize cycle, from the stored lease alone.
+
+        ``fence`` is ``_scope``'s answer. The lease names the cycle's state: a preparing
+        phase, a held barrier, a released cycle's marker or none of them.
+        """
+        writer = self.writer
+        none = replace(fence, finalized=None, finalize_phase=None, finalize_barrier=None)
+        if fence.quarantined:
+            return none
+        raw_lease = writer.get_control(f"lease:finalize:{scope.scope_id}")
+        if raw_lease is None:
+            if writer.get_control(f"finalized:{scope.scope_id}"):
+                # Fails closed: a marker without its lease is unproved.
+                raise QuoteMemError(
+                    "service_unhealthy", "Released finalize history cannot be verified",
+                )
+            return none
+        lease = ControlRowV1.model_validate(raw_lease)
+        value = lease.value
+        if isinstance(value, PreparingFinalizeLeaseV1 | HeldFinalizeLeaseV1):
+            if self._unadopted_barred:
+                # Boot step 13: step 14 adopts this cycle later (``for_forget_recovery``).
+                return replace(none, visibility_barrier=True)
+            if self._rebase_pending(scope, value, fence):
+                # A privacy erase or consent change left the live owner behind:
+                # its next invocation rebases it and republishes its
+                # barrier. Until then the scope has none, as the erase's own
+                # publication left it, so a failed erase can recover its root.
+                return none
+        if isinstance(value, PreparingFinalizeLeaseV1):
+            _, owner = self._finalize_cycle(
+                scope, value.owner_run_id, value.lease_generation,
+                value.writer_epoch, fence, allow_manual=True,
+            )
+            failed = owner["status"] == "manual_attention"
+            if owner["stage"] != "lease" or (
+                owner["status"] != "running" and not failed
+            ) or (failed and value.drain_state != "closed"):
+                raise QuoteMemError("lease_lost", "Preparing cold root lacks its running owner")
+            return replace(
+                none,
+                visibility_barrier=fence.visibility_barrier or failed or self._session_recovery,
+                finalize_phase=FinalizePhase(
+                    "preparing", value.owner_run_id, value.lease_generation, value.writer_epoch,
+                ),
+            )
+        if isinstance(value, HeldFinalizeLeaseV1):
+            return self._rebuild_held_fence(scope, fence, value)
+        if isinstance(value, ReleasedFinalizeLeaseV1):
+            # A released cycle rebuilds from its own proved records;
+            # its marker may lag the scope sequence, which leaves it dirty.
+            from quotemem.store.released_history import prove_released_history
+
+            proved = prove_released_history(writer, scope, lease)
+            self._readers.finalize_baselines.pop(scope.scope_id, None)
+            return replace(none, finalized=FinalizedMarker(**proved.model_dump(mode="python")))
+        if isinstance(value, CancelledFinalizeLeaseV1):
+            # A forget cancelled the cycle: no owner holds the
+            # scope and no marker of it exists; the next admission proves
+            # the cancellation settled (``owner_lease.cancelled_settled``).
+            self._readers.finalize_baselines.pop(scope.scope_id, None)
+            return none
+        raise QuoteMemError("service_unhealthy", "Released finalize history cannot be verified")
+
     def _rebuild(self, *, evidence_token: int | None = None) -> RecallSnapshot:
         writer = self.writer
         policy = writer.get_control("policy:recall")
@@ -3839,117 +4145,32 @@ class StoreReadModel:
                                         "Finalize Control lost its registered scope")
             if row["key"].startswith("scope:"):
                 scope = ScopeV1(scope_kind=row["value"]["scope_kind"], scope_id=row["key"][6:])
-                fence = fences[scope.scope_id]
-                if fence.quarantined:
-                    scopes.append(replace(
-                        fence, finalized=None, finalize_phase=None, finalize_barrier=None,
-                    ))
-                    continue
-                raw_lease = writer.get_control(f"lease:finalize:{scope.scope_id}")
-                lease = None if raw_lease is None else ControlRowV1.model_validate(raw_lease)
-                if self._unadopted_barred and lease is not None and isinstance(
-                    lease.value, PreparingFinalizeLeaseV1 | HeldFinalizeLeaseV1,
-                ):
-                    # Boot step 13: step 14 adopts this cycle later (``for_forget_recovery``).
-                    scopes.append(replace(
-                        fence, finalized=None, finalize_barrier=None, finalize_phase=None,
-                        visibility_barrier=True,
-                    ))
-                    continue
-                if lease is not None and isinstance(
-                    lease.value, PreparingFinalizeLeaseV1 | HeldFinalizeLeaseV1,
-                ) and self._rebase_pending(scope, lease.value, fence):
-                    # A privacy erase or consent change left the live owner behind:
-                    # its next invocation rebases it and republishes its
-                    # barrier. Until then the scope has none, as the erase's own
-                    # publication left it, so a failed erase can recover its root.
-                    scopes.append(replace(
-                        fence, finalized=None, finalize_barrier=None, finalize_phase=None,
-                    ))
-                    continue
-                if lease is not None and isinstance(lease.value, PreparingFinalizeLeaseV1):
-                    value = lease.value
-                    _, owner = self._finalize_cycle(
-                        scope, value.owner_run_id, value.lease_generation,
-                        value.writer_epoch, fence, allow_manual=True,
-                    )
-                    failed = owner["status"] == "manual_attention"
-                    if owner["stage"] != "lease" or (
-                        owner["status"] != "running" and not failed
-                    ) or (failed and value.drain_state != "closed"):
-                        raise QuoteMemError("lease_lost",
-                                            "Preparing cold root lacks its running owner")
-                    scopes.append(replace(
-                        fence, finalized=None, finalize_barrier=None,
-                        visibility_barrier=(
-                            fence.visibility_barrier or failed or self._session_recovery
-                        ),
-                        finalize_phase=FinalizePhase(
-                            "preparing", value.owner_run_id, value.lease_generation,
-                            value.writer_epoch,
-                        ),
-                    ))
-                    continue
-                if lease is not None and isinstance(lease.value, HeldFinalizeLeaseV1):
-                    scopes.append(self._rebuild_held_fence(scope, fence, lease.value))
-                    continue
-                if lease is not None and isinstance(lease.value, ReleasedFinalizeLeaseV1):
-                    # A released cycle rebuilds from its own proved records;
-                    # its marker may lag the scope sequence, which leaves it dirty.
-                    from quotemem.store.released_history import prove_released_history
-
-                    proved = prove_released_history(writer, scope, lease)
-                    scopes.append(replace(
-                        fence, finalized=FinalizedMarker(**proved.model_dump(mode="python")),
-                        finalize_barrier=None, finalize_phase=None,
-                    ))
-                    continue
-                if lease is not None and isinstance(lease.value, CancelledFinalizeLeaseV1):
-                    # A forget cancelled the cycle: no owner holds the
-                    # scope and no marker of it exists; the next admission proves
-                    # the cancellation settled (``owner_lease.cancelled_settled``).
-                    scopes.append(replace(
-                        fence, finalized=None, finalize_barrier=None, finalize_phase=None,
-                    ))
-                    continue
-                if raw_lease is not None or writer.get_control(f"finalized:{scope.scope_id}"):
-                    # Fails closed: a marker without its lease is unproved.
-                    raise QuoteMemError(
-                        "service_unhealthy", "Released finalize history cannot be verified",
-                    )
-                scopes.append(replace(
-                    fence, finalized=None, finalize_barrier=None, finalize_phase=None,
-                ))
+                scopes.append(self._proved_fence(scope, fences[scope.scope_id]))
         sources: list[SourceRowV2] = []
-        epoch = writer.storage_epoch
         leaves = CarriedRows()
-        for raw in writer.iter_rows("evidence"):
-            evidence = EvidenceRowV1.model_validate(raw)
-            if (
-                evidence.tenant_id != writer.tenant_id
-                or len(evidence.embedding) != writer.dimension
-            ):
+        for raw in writer.indexed_reader().cold_rows("evidence"):
+            # The reader restored the row's strict image, which its model has just validated.
+            if raw["tenant_id"] != writer.tenant_id or len(raw["embedding"]) != writer.dimension:
                 raise QuoteMemError(
                     "service_unhealthy", "Cold source projection crosses workspace binding"
                 )
-            source = _source_projection(evidence, writer)
-            if evidence_token is not None and is_active_evidence(evidence):
+            source = _source_projection(raw, writer)
+            if evidence_token is not None and raw["state"] == "active":
                 # Bind the stored row and the restored projection independently.
                 # Share the vector encoding for this row only, then carry just
                 # the projection leaf into the root built from these same objects.
                 with vector_encodings():
                     memoize_evidence_binding(
-                        writer, writer.binding_memo(), evidence_token, evidence,
+                        writer, writer.binding_memo(), evidence_token, source.object_id,
+                        partial(dict[str, Any], raw),
                     )
                     leaves.leaf(source.object_id, source)
             sources.append(source)
-            writer.cover_evidence(epoch, raw)
-        audited = self._audited
-        if audited is None or not audited.current(writer):
-            audited = ColdRevisions(writer)
-            for raw in writer.indexed_reader().cold_revisions():
-                audited.record(raw)
-        projected = cold_projections(writer.iter_rows, audited)
+        cold = self._audited
+        if cold is None or not cold.current(writer):
+            cold = ColdRows(writer)
+            cold.revisions()
+        projected = cold_projections(cold.read, cold)
         with carried_rows(leaves) if evidence_token is not None else nullcontext():
             return RecallSnapshot.rebuild(
                 generation=writer.get_counter("commit_seq"),
@@ -3978,16 +4199,12 @@ class StoreReadModel:
 
         Raises:
             QuoteMemError: If durable visibility requires explicit owner recovery.
+            Exception: The fault of a disk that cannot be read now.
         """
         with self.writer.mutex:
-            if self._unhealthy or self._live_publisher(
-                ).current.generation != self.writer.get_counter(
-                "commit_seq"
-            ):
-                self._fail()
-                raise QuoteMemError(
-                    "service_unhealthy", "Durable visibility awaits complete root recovery"
-                )
+            if self._live_publisher().current.generation != self.writer.get_counter("commit_seq"):
+                self._interrupted()
+            self.settle()
             root = self._live_publisher().current
             return SnapshotMetadata(root.generation, root.root_identity)
 
@@ -4038,14 +4255,13 @@ class StoreReadModel:
         """
         with writer.mutex:
             try:
-                self._live_publisher()
+                self._need_healthy()
                 receipt = type(receipt).model_validate(receipt.model_dump(mode="json"))
                 evidence = tuple(
                     EvidenceRowV1.model_validate(row.model_dump(mode="json")) for row in evidence
                 )
                 if (
                     writer is not self.writer
-                    or self._unhealthy
                     or (
                         writer.get_counter("commit_seq") != receipt.visibility_commit_seq
                         or self._live_publisher().current.generation + 1
@@ -4066,13 +4282,14 @@ class StoreReadModel:
                 following = self._live_publisher().current.apply(
                     generation=receipt.visibility_commit_seq,
                     source_changes=[
-                        _source_projection(row, writer) for row in evidence
+                        _source_projection(row.model_dump(mode="json"), writer)
+                        for row in evidence
                     ],
                     scope_changes=[self._scope(kind, scope) for kind, scope in sorted(scopes)],
                 )
                 self._publish(following, tuple(scope for _, scope in sorted(scopes)))
             except Exception:
-                self._publication_failed()
+                self._interrupted()
                 raise
 
     def publish_commit(self, writer: Writer, commit: CommittedRows) -> None:
@@ -4089,15 +4306,15 @@ class StoreReadModel:
         Raises:
             QuoteMemError: ``service_unhealthy`` when the root is not exactly one
                 generation behind the commit, or ``parity_mismatch`` when
-                storage differs from the committed rows. Any failure fails the
-                read view closed; a second at the same ``commit_seq`` withdraws it.
+                storage differs from the committed rows. Any failure leaves the
+                section to be settled (``settle``).
         """
         with writer.mutex:
             try:
                 root = self._live_publisher().current
+                self._need_healthy()
                 if (
                     writer is not self.writer
-                    or self._unhealthy
                     or commit.commit_seq != writer.get_counter("commit_seq")
                     or commit.commit_seq != root.generation + 1
                 ):
@@ -4116,10 +4333,8 @@ class StoreReadModel:
                 )
                 self._publish(following, (commit.scope_id,))
             except Exception:
-                self._publication_failed()
+                self._interrupted(commit.scope_id)
                 raise
-        if HOOKS.published_listeners:
-            published(commit)
 
     def check_reception(self, writer: Writer, receipt: SessionDurableRunInputV1) -> None:
         """Verify current publication for replay without reconstructing historical sources.

@@ -195,7 +195,7 @@ def declared_another_beside(text: str, name: ForgottenName, bearer: Kind) -> boo
 _GIVING: Final = (
     r"(?:\b(?:is|was|are|were|be|been|being|got|get|gets|\w+['’]s)\s+(?:also\s+|now\s+|still\s+)?"
     r"(?:called|named)|\b(?:(?:re|nick)?named(?:\s+(?:her|him|it|them))?|known\s+as"
-    r"|goes\s+by|go\s+by|went\s+by)"
+    r"|goes\s+by|go\s+by|went\s+by|by\s+the\s+name\s+of)"
     r"|\b(?:a|an|the|my|our|his|her|their)\s+[A-Za-z]+(?:\s+[A-Za-z]+)?\s+called"
     r"|\bcalls?\s+(?:her|him|it|them)|\bcalled\s+(?:her|him|it|them)"
     r"|\bname(?:['’]s|\s+is|\s+was|\s+will\s+be)|叫做|叫|名字(?:是|叫)?|取名(?:为|叫)?|起名(?:为|叫)?"
@@ -467,7 +467,9 @@ def written_form(name: str, text: str, *, folded: bool | None = None) -> list[tu
     return [(match.start(), match.end()) for match in pattern.finditer(text)]
 
 
-_LEAD: Final = r"(?:the user['\u2019]s|the(?! user\b)|an?|their|his|her|its|my|our|your)"
+_OWNED: Final = r"(?:the user['\u2019]s|their|his|her|its|my|our|your)"
+"""What opens a noun phrase that says whose one is."""
+_LEAD: Final = rf"(?:{_OWNED}|the(?! user\b)|an?)"
 """What opens a noun phrase that may name someone: an article or a possessive, never the
 subject "the user" ("The user took cat Bob ..." holds no phrase "The user took cat")."""
 _PHRASE: Final = rf"{_LEAD}(?: [A-Za-z-]+){{1,3}}"
@@ -509,27 +511,35 @@ def bare(phrase: str, name: str) -> str:
     return found
 
 
-def _naming_noun(phrase: str, name: ForgottenName) -> bool:
+def _naming_noun(phrase: str, name: ForgottenName, who: Sequence[str]) -> bool:
     """Whether a phrase's last word names someone or something's sort: a tie word ("cat",
-    "colleague"), a word for an animal or a person, or the forgotten one's own tie word."""
-    word = phrase.split()[-1].casefold()
-    return bool(tie_words(word)) or word in _ANIMAL_WORDS or word in _PERSON_WORDS or (
-        word == name.tie.split()[-1].casefold())
+    "colleague"), a word for an animal or a person, or the forgotten one's own tie word. Or
+    the phrase ends as a description in ``who`` does ("her new yoga instructor" as "the user's
+    yoga instructor")."""
+    words = phrase.casefold().split()
+    return bool(tie_words(words[-1])) or words[-1] in _ANIMAL_WORDS or (
+        words[-1] in _PERSON_WORDS) or words[-1] == name.tie.split()[-1].casefold() or any(
+        noun and words[-len(noun):] == noun
+        for noun in (_NO_NOUN.sub("", said.casefold(), 1).split() for said in who))
 
 
-def _apposed(statement: str, name: ForgottenName) -> list[tuple[int, int, str]]:
+def _apposed(statement: str, name: ForgottenName,
+             who: Sequence[str] = ()) -> list[tuple[int, int, str]]:
     """Each occurrence of the name beside a noun phrase naming the one bearing it, as the
     character range to replace and what to put there: "the user's cat bob" and "the user's
-    new colleague, Bob," keep the phrase, as does "bob, the user's cat," ."""
+    new colleague, Bob," keep the phrase, as does "bob, the user's cat," . ``who`` describes
+    those who bear the name in the statement. Right after an article and a noun the name can
+    open a clause ("the plumber Bob recommended"), so there it says nothing."""
     names = _names(name)
     found: list[tuple[int, int, str]] = []
-    for match in re.finditer(rf"({_PHRASE})\s*,?\s*(?:{names})(?![0-9A-Za-z])(?:\s*,(?=\s))?",
+    for match in re.finditer(rf"({_PHRASE})\s*(,?)\s*(?:{names})(?![0-9A-Za-z])(?:\s*,(?=\s))?",
                              statement, re.IGNORECASE):
-        if _naming_noun(match[1], name):
+        beside = match[2] or re.match(_OWNED, match[1], re.IGNORECASE)
+        if _naming_noun(match[1], name, who if beside else ()):
             found.append((match.start(), match.end(), match[1]))
     for match in re.finditer(rf"(?<![0-9A-Za-z])(?:{names})\s*,\s*({_PHRASE})\s*,",
                              statement, re.IGNORECASE):
-        if _naming_noun(match[1], name) and not any(
+        if _naming_noun(match[1], name, who) and not any(
                 start < match.end() and match.start() < end for start, end, _ in found):
             found.append((match.start(), match.end(), match[1]))
     return sorted(found)
@@ -563,7 +573,7 @@ def ties(statement: str, name: ForgottenName) -> bool:
 
 
 def reword(statement: str, name: ForgottenName, tie: str, *,
-           read_as_tie: bool = False) -> str | None:
+           read_as_tie: bool = False, who: Sequence[str] = ()) -> str | None:
     """``statement`` with ``name`` in no form: a noun phrase beside the name naming its sort
     keeps the phrase alone ("the user's cat bob" -> "the user's cat", "the user's new
     colleague, Bob," -> "the user's new colleague", "bob, the user's cat," -> "the user's
@@ -575,6 +585,9 @@ def reword(statement: str, name: ForgottenName, tie: str, *,
     ``statement_settlement.name_placeholders``), so a noun phrase beside the name or named by
     it that lacks the tie's last word says the tie instead ("Bob, a pet," and "a pet named
     Bob" -> "the user's cat"): the statement keeps what the judge reads.
+
+    ``who`` describes those the message says bear the name, so a phrase that ends as one of
+    them does is one beside the name too ("The user's yoga instructor Bob plays jazz.").
 
     Returns:
         The canonical statement; None when it would still show the name, would be empty, or
@@ -589,7 +602,7 @@ def reword(statement: str, name: ForgottenName, tie: str, *,
         return tie if read_as_tie and head not in phrase.casefold().split() else phrase
 
     text = statement
-    for start, end, phrase in reversed(_apposed(statement, name)):
+    for start, end, phrase in reversed(_apposed(statement, name, who)):
         text = text[:start] + kept(phrase) + text[end:]
     if read_as_tie:
         for match in reversed(list(re.finditer(

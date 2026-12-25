@@ -11,14 +11,11 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import wraps
-from typing import TYPE_CHECKING, Literal, get_args
+from typing import Literal, get_args
 
 from pydantic import TypeAdapter, ValidationError
 
 from quotemem.core.identity import ULID, ScopeId
-
-if TYPE_CHECKING:
-    from quotemem.service.resource_observer import ProviderInvocation, ResourceSnapshot
 
 OwnerPhase = Literal[
     "labels", "extraction", "embedding", "judge_round_1", "judge_round_2", "commit",
@@ -30,9 +27,9 @@ ResourcePhase = Literal[
 ]
 """A request phase (``add``, ``search``) or one of the owner's phases."""
 CostOperation = Literal[
-    "phase", "proof.finalize_sources", "storage.indexed_read", "storage.decode",
-    "storage.row_copy", "cache.row_lookup", "cache.scan_lookup", "provider.extract",
-    "provider.judge", "provider.embedding", "provider.backoff", "wait.owner",
+    "phase", "storage.indexed_read", "storage.decode", "storage.row_copy",
+    "cache.row_lookup", "cache.scan_lookup", "provider.extract", "provider.judge",
+    "provider.embedding", "provider.backoff", "wait.owner",
 ]
 CostCounter = Literal[
     "storage.rows_decoded", "cache.row_hit", "cache.row_absent", "cache.scan_hit",
@@ -682,72 +679,4 @@ def summarize_costs(snapshot: CostSnapshot) -> dict[str, object]:
         "capture_complete": snapshot.ended_at_ns is not None and not snapshot.invalid_reasons,
         "invalid_reasons": list(snapshot.invalid_reasons), "groups": result,
         "note": "Inclusive and exclusive sums are work attribution, not cohort wall time.",
-    }
-
-
-def summarize_judge_calls(
-    snapshot: ResourceSnapshot, costs: CostSnapshot | None = None,
-) -> dict[str, object]:
-    """Count actual judge-batch-v8 attempts per owner phase (judge diagnostics).
-
-    The adapter names the real output schema in ``provider_snapshot``; every
-    judge request is a judge-batch-v8 batch, reported under the phase it ran in
-    (``judge_round_1`` or ``judge_round_2``). Each physical attempt counts once.
-    Logical calls use the existing provider cost links; absent or incomplete
-    links leave them unknown rather than counting one logical call per retry.
-    Members per request come from the owner's call manifests, not from here.
-    These counts grant no semantic or billing authority, and a reused verdict
-    performs no new observed physical attempt.
-    """
-    from quotemem.core.judge_output import JUDGE_BATCH_V8_SCHEMA_ID
-
-    phases: dict[str, list[ProviderInvocation]] = {}
-    for call in snapshot.provider_calls:
-        endpoint, separator, schema = call.provider_snapshot.rpartition(":")
-        if separator and endpoint.endswith(":chat/completions") and (
-            schema == JUDGE_BATCH_V8_SCHEMA_ID
-        ):
-            phases.setdefault(call.phase, []).append(call)
-    complete = snapshot.provider_history_complete
-    links = {} if costs is None else {
-        link.call_number: link.span_number for link in costs.provider_links
-    }
-    spans = {} if costs is None else {span.number: span for span in costs.spans}
-    result: dict[str, object] = {}
-    for phase, calls in sorted(phases.items()):
-        logical: set[int] = set()
-        logical_complete = complete and costs is not None and (
-            costs.ended_at_ns is not None and not costs.invalid_reasons
-        )
-        for call in calls:
-            number = links.get(call.number)
-            span = None if number is None else spans.get(number)
-            if span is None or span.operation != "provider.judge" or (
-                span.logical_request_sha256 is None or span.finished_at_ns is None
-            ):
-                logical_complete = False
-            elif number is not None:
-                logical.add(number)
-        input_tokens = [
-            call.usage.input_tokens if call.usage is not None else None for call in calls
-        ]
-        output_tokens = [
-            call.usage.output_tokens if call.usage is not None else None for call in calls
-        ]
-        result[phase] = {
-            "observed_physical_attempts": len(calls),
-            "physical_attempts": len(calls) if complete else None,
-            "logical_calls": len(logical) if logical_complete else None,
-            "succeeded": sum(call.outcome == "succeeded" for call in calls),
-            "failed": sum(call.outcome == "failed" for call in calls),
-            "cancelled": sum(call.outcome == "cancelled" for call in calls),
-            "unfinished": sum(call.outcome is None for call in calls),
-            "input_tokens": sum(value for value in input_tokens if value is not None)
-            if complete and all(value is not None for value in input_tokens) else None,
-            "output_tokens": sum(value for value in output_tokens if value is not None)
-            if complete and all(value is not None for value in output_tokens) else None,
-        }
-    return {
-        "schema_version": 2, "call_trace_complete": complete, "phases": result,
-        "note": "Actual attempt counts only; no measured live cost or quality is implied.",
     }

@@ -377,8 +377,13 @@ class TombstoneRecord:
     embedding_space: str
     tombstone_seq: int
     created_at: int = 0
-    """When the forget that wrote it was admitted (epoch milliseconds): the ``agent`` mode
-    learns again what the user states after it (``ingestion/relearn.py``)."""
+    """The time the fact is forgotten from (epoch milliseconds): the ``agent`` mode learns
+    again what the user states after it (``ingestion/relearn.py``)."""
+    ran: int | None = None
+    """When the forget that wrote it ran (``core/relearn.later``); None when it was not read."""
+    thing: bool = False
+    """Whether its statement only names what a request asked to forget (``relearn.only_names``);
+    False when the forget was not read."""
 
 
 @runtime_checkable

@@ -31,6 +31,8 @@ import httpx
 
 from quotemem.agent.proxy import provider_options
 from quotemem.core import platform_files as fs
+from quotemem.core import service_log
+from quotemem.core.arguments import path_word
 from quotemem.core.errors import QuoteMemError
 
 from . import (
@@ -45,7 +47,7 @@ from . import (
     retry_sharing,
     try_lock,
 )
-from .archive import MAX_BYTES, Pack, Refusal, asset, places_directory
+from .archive import MAX_BYTES, Pack, PlaceRefusal, asset, places_directory
 
 VERSION = "2-local.1"
 AUTO_BEARING = "auto"
@@ -79,6 +81,19 @@ type Operator = tuple[str, str]
 type Fetch = Callable[[str | None, str, float], bytes]
 
 
+class BuildPhase(StrEnum):
+    """Only public milestones, never coordinates, labels or map content."""
+
+    MAP = "map"
+    LAYOUT = "layout"
+    GROUND = "ground"
+    BUILDINGS = "buildings"
+    LIGHTING = "lighting"
+    PACKING = "packing"
+    VERIFY = "verify"
+    READY = "ready"
+
+
 class Provider(StrEnum):
     GEOFABRIK = "geofabrik"
     VK = "vk"
@@ -96,7 +111,7 @@ def _operator(value: str, overpass: str | None = None) -> tuple[str, str]:
     """Only the command can specify an HTTPS Overpass interpreter."""
     if overpass is None:
         if value not in Provider:
-            raise Refusal("unknown_operator")
+            raise PlaceRefusal("unknown_operator")
         return OPERATOR_ENDPOINTS[Provider(value)]
     value = overpass
     if value in (COFFEE, VK_MAPS):
@@ -117,7 +132,7 @@ def _operator(value: str, overpass: str | None = None) -> tuple[str, str]:
         )
         and value == f"https://{url.hostname}/api/interpreter"
     ):
-        raise Refusal("invalid_overpass")
+        raise PlaceRefusal("invalid_overpass")
     return url.hostname, value
 
 
@@ -148,7 +163,7 @@ def add_build(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--bearing", help="Degrees clockwise from north (default: landmark or north)"
     )
-    parser.add_argument("--data-dir", type=Path)
+    parser.add_argument("--data-dir", type=path_word)
 
 
 def build_args(args: list[str]) -> list[str]:
@@ -254,7 +269,7 @@ def _query(box: str | None, endpoint: str) -> httpx.Request:
     return httpx.Request("POST", endpoint, data={"data": query}, headers=headers)
 
 
-class _Retry(Refusal):
+class _Retry(PlaceRefusal):
     """The chosen operator returned an unusable map or a temporary gateway error."""
 
     def __init__(self) -> None:
@@ -268,7 +283,7 @@ class _Map:
         if response.status_code in (502, 503, 504):
             raise _Retry()
         if response.status_code != 200:
-            raise Refusal("rate_limited" if response.status_code == 429 else Failure.NETWORK)
+            raise PlaceRefusal("rate_limited" if response.status_code == 429 else Failure.NETWORK)
         self.data = bytearray()
         self.end = end
         self.gzip = (
@@ -282,25 +297,25 @@ class _Map:
     def add(self, chunk: bytes) -> None:
         self.received += len(chunk)
         if self.received > MAX_RESPONSE:
-            raise Refusal(Failure.NETWORK)
+            raise PlaceRefusal(Failure.NETWORK)
         if self.gzip:
             chunk = self.gzip.decompress(chunk, MAX_RESPONSE + 1 - len(self.data))
         if time.monotonic() >= self.end:
-            raise Refusal("timeout")
+            raise PlaceRefusal("timeout")
         if len(self.data) + len(chunk) > MAX_RESPONSE:
-            raise Refusal(Failure.NETWORK)
+            raise PlaceRefusal(Failure.NETWORK)
         self.data.extend(chunk)
 
     def finish(self) -> bytes:
         if self.gzip and (not self.gzip.eof or self.gzip.unused_data):
-            raise Refusal(Failure.NETWORK)
+            raise PlaceRefusal(Failure.NETWORK)
         return bytes(self.data)
 
 
 def _options(end: float, *, asynchronous: bool = False) -> dict[str, Any]:
     timeout = min(45, end - time.monotonic())
     if timeout <= 0:
-        raise Refusal("timeout")
+        raise PlaceRefusal("timeout")
     return provider_options(
         dict(timeout=httpx.Timeout(timeout, connect=min(6, timeout)), follow_redirects=False),
         asynchronous=asynchronous,
@@ -322,7 +337,7 @@ def _input(value: str, prompt: str) -> str:
         return (getpass.getpass(prompt) if value == "-" else value).strip()
 
 
-class _Invalid(Refusal):
+class _Invalid(PlaceRefusal):
     def __init__(self, field: str) -> None:
         super().__init__(Failure.REFUSED)
         self.field = field
@@ -421,14 +436,14 @@ def _confirm(operators: tuple[Operator, ...], yes: bool) -> None:
             return
     except (EOFError, KeyboardInterrupt, OSError):
         pass
-    raise Refusal(Failure.CANCELLED)
+    raise PlaceRefusal(Failure.CANCELLED)
 
 
 def _existing(root: Path, site: dict[str, Any]) -> Pack | None:
     for existing in local_packs(root):
         try:
             current = json.loads(asset(root, existing, "pack.json")[0])["site"]
-        except (Refusal, FileNotFoundError):
+        except (PlaceRefusal, FileNotFoundError):
             continue
         if all(current.get(k) == v for k, v in site.items()):
             return existing
@@ -466,7 +481,7 @@ def _parse(raw: bytes, *, geojson: bool = False) -> tuple[dict[str, Any], str]:
     if geojson:
         try:
             source = postpass.convert(source)
-        except Refusal:
+        except PlaceRefusal:
             raise _Retry() from None
     if type(source.get("elements")) is not list:
         raise _Retry()
@@ -484,7 +499,7 @@ def _probe(fetch: Fetch, endpoint: str, end: float) -> None:
     deadline = min(end, time.monotonic() + PROBE_SECONDS)
     raw = fetch(None, endpoint, deadline)
     if time.monotonic() >= deadline:
-        raise Refusal(TIMEOUT)
+        raise PlaceRefusal(TIMEOUT)
     if endpoint == COFFEE:
         _parse(raw)
 
@@ -546,11 +561,11 @@ class _Request:
             with os.fdopen(fs.open_private_file(self.cache, flags), "rb") as saved:
                 raw = saved.read(MAX_RESPONSE + 1)
             if len(raw) > MAX_RESPONSE:
-                raise Refusal("invalid_map")
+                raise PlaceRefusal("invalid_map")
             return _parse(raw, geojson=True)
         automatic = len(self.operators) > 1
         if automatic and automatic_yes is None:
-            raise Refusal("consent_required")
+            raise PlaceRefusal("consent_required")
         attempts, delay = (2, REQUEST_INTERVAL) if self.cache else (MAX_ATTEMPTS, RETRY_SECONDS)
         route = self.operators if automatic else self.operators * attempts
         for index, operator in enumerate(route):
@@ -558,7 +573,7 @@ class _Request:
             endpoint = operator[1]
             geojson = endpoint == GEOFABRIK
             if time.monotonic() >= end:
-                raise Refusal(TIMEOUT)
+                raise PlaceRefusal(TIMEOUT)
             limit = end
             try:
                 if automatic:
@@ -578,8 +593,8 @@ class _Request:
                 raw = fetch(self.box, endpoint, limit)
                 result = _parse(raw, geojson=geojson)
                 if time.monotonic() >= limit:
-                    raise Refusal(TIMEOUT)
-            except (Refusal, httpx.HTTPError, zlib.error) as error:
+                    raise PlaceRefusal(TIMEOUT)
+            except (PlaceRefusal, httpx.HTTPError, zlib.error) as error:
                 if automatic:
                     code = _error(error)
                     if code not in (UNREACHABLE, BUSY_SERVICE, TIMEOUT):
@@ -592,7 +607,7 @@ class _Request:
                     if not isinstance(error, _Retry) or index + 1 == len(route):
                         raise
                     if time.monotonic() + delay >= end:
-                        raise Refusal(TIMEOUT) from None
+                        raise PlaceRefusal(TIMEOUT) from None
                     pause(delay)
                 continue
             if geojson and self.cache:
@@ -604,7 +619,7 @@ class _Request:
                         output.write(self.provider.encode("ascii"))
                         output.truncate()
             return result
-        raise Refusal(BUSY_SERVICE)
+        raise PlaceRefusal(BUSY_SERVICE)
 
 
 def _problem(name: str, code: str) -> str:
@@ -643,27 +658,25 @@ def _suggest(request: _Request, code: str) -> None:
 def _install(
     root: Path, site: dict[str, Any], source: dict[str, Any], source_digest: str, path: Path,
     operator: tuple[str, str],
-    check: Callable[[], None] | None = None,
+    progress: Callable[[BuildPhase], None] | None = None,
 ) -> dict[str, object]:
     from .scene import Square, render
 
     site["name"] = name = PREFIX + secrets.token_hex(16)
     square = Square(site)
     square.collect(source["elements"])
-    if check:
-        check()
-    elif square.sparse:
+    if not progress and square.sparse:
         print(
             "The map has few buildings here; the square will look bare.",
             file=sys.stderr,
             flush=True,
         )
-    files = render(square, source, source_digest, operator)
-    if check:
-        check()
+    files = render(square, source, source_digest, operator, progress)
+    if progress:
+        progress(BuildPhase.PACKING)
     total = sum(map(len, files.values()))
     if total > MAX_BYTES:
-        raise Refusal(Failure.REFUSED)
+        raise PlaceRefusal(Failure.REFUSED)
     with private_file(path) as output:
         with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
             for leaf, data in files.items():
@@ -684,10 +697,10 @@ def _install(
         hashlib.sha256(files["pack.json"]).hexdigest(),
         CREDIT,
     )
-    if check:
-        check()
+    if progress:
+        progress(BuildPhase.VERIFY)
     row = Place(root, pack).change(Action.INSTALL, local=path)
-    if check:
+    if progress:
         row["sparse"] = square.sparse
     return row
 
@@ -700,7 +713,7 @@ def _exclusive(root: Path) -> Iterator[Path]:
     fs.ensure_private_directory(folder)
     with private_file(folder / ".build") as lock:
         if not try_lock(lock):
-            raise Refusal("busy")
+            raise PlaceRefusal("busy")
         yield folder
 
 
@@ -709,7 +722,7 @@ def install(place: Place) -> tuple[int, dict[str, object]]:
     try:
         with _exclusive(place.root):
             return 202, place.change(Action.INSTALL, background=True)
-    except Refusal:
+    except PlaceRefusal:
         return 409, dict(code="busy")
     except (OSError, ValueError, QuoteMemError) as error:
         return 500, dict(code=failure_code(error))
@@ -734,13 +747,13 @@ def build(root: Path, options: argparse.Namespace) -> dict[str, object]:
                     return Place(root, existing).view()
                 request = _Request(folder, box, operator, fallback)
                 if request.reserve(options.yes):
-                    raise Refusal("rate_limited")
+                    raise PlaceRefusal("rate_limited")
                 end = time.monotonic() + BUILD_SECONDS
                 try:
                     source, digest = request.load(
                         end, _fetch, time.sleep, automatic_yes=options.yes
                     )
-                except (Refusal, httpx.HTTPError, zlib.error) as error:
+                except (PlaceRefusal, httpx.HTTPError, zlib.error) as error:
                     code = _error(error)
                     if code in (UNREACHABLE, BUSY_SERVICE, TIMEOUT):
                         _suggest(request, code)
@@ -750,7 +763,7 @@ def build(root: Path, options: argparse.Namespace) -> dict[str, object]:
                 return _install(root, site, source, digest, path, request.operator)
             finally:
                 path.unlink(missing_ok=True)
-    except Refusal as error:
+    except PlaceRefusal as error:
         return dict(state=State.FAILED, error=str(error))
     except (
         OSError,
@@ -812,7 +825,7 @@ def _error(error: Exception) -> str:
         return "timeout"
     if isinstance(error, zlib.error):
         return BUSY_SERVICE
-    if isinstance(error, Refusal):
+    if isinstance(error, PlaceRefusal):
         return {
             BUSY_SERVICE: BUSY_SERVICE,
             "timeout": "timeout",
@@ -821,7 +834,7 @@ def _error(error: Exception) -> str:
             Failure.CANCELLED: Failure.CANCELLED,
             Failure.NETWORK: BUSY_SERVICE,
             "too_dense": "too_dense",
-            "no_clear_view": "too_dense",
+            "no_clear_view": "no_clear_view",
             "no_buildings": "nothing_there",
             Failure.DISK_FULL: Failure.DISK_FULL,
         }.get(str(error), Failure.REFUSED)
@@ -888,10 +901,12 @@ class Builds:
             self._cancel.set()
             return 200, dict(build=self._state.copy())
 
-    def _check(self) -> None:
+    def _check(self, phase: BuildPhase | None = None) -> None:
         with self._gate:
-            if not self._running():
-                raise Refusal(Failure.CANCELLED)
+            if not self._running() or not self._state:
+                raise PlaceRefusal(Failure.CANCELLED)
+            if phase:
+                self._state["phase"] = phase
 
     def _pause(self, delay: float) -> None:
         self._cancel.wait(delay)
@@ -906,7 +921,7 @@ class Builds:
                 await asyncio.wait([task], timeout=0.1)
                 self._check()
                 if time.monotonic() >= end:
-                    raise Refusal(TIMEOUT)
+                    raise PlaceRefusal(TIMEOUT)
             return task.result()
         finally:
             task.cancel()
@@ -914,13 +929,14 @@ class Builds:
 
     def _worker(
         self, request: _Request, site: dict[str, Any],
-        existing: Pack | None, owned: ExitStack,
+        existing: Pack | None, owned: ExitStack, asked: service_log.LogId | None,
     ) -> None:
         folder = request.folder
         stage = folder / STAGING
-        with owned:
+        with owned, service_log.working(asked):
             try:
                 if existing:
+                    self._check(BuildPhase.VERIFY)
                     source = json.loads(asset(folder.parent, existing, "SOURCES.json")[0])
                     sparse = "Sparse building coverage." in source["estimates"]
                     name = existing.name
@@ -933,14 +949,14 @@ class Builds:
                     with self._gate:
                         self._pending = None
                         self._failed.clear()
-                    self._check()
+                    self._check(BuildPhase.LAYOUT)
                     fs.ensure_private_directory(stage)
                     row = _install(
                         stage, site, source, digest, stage / ".local.zip", request.operator,
                         self._check,
                     )
                     if row["state"] != State.READY:
-                        raise Refusal(row["error"])
+                        raise PlaceRefusal(str(row["error"]))
                     name, sparse = str(row["id"]), row["sparse"]
 
                 def publish() -> None:
@@ -949,13 +965,16 @@ class Builds:
                         if self._running() and self._state:
                             if not existing:
                                 (stage / "places" / name).rename(folder / name)
-                            self._state.update(state=State.READY, place=name, sparse=sparse)
+                            self._state.update(
+                                state=State.READY, phase=BuildPhase.READY, place=name, sparse=sparse
+                            )
 
                 retry_sharing(publish)
             except Exception as error:
                 with self._gate:
                     if self._running() and self._state:
                         self._fail(_error(error))
+                        service_log.fault(service_log.Place.PLACES, error, told=True)
             finally:
                 with suppress(OSError, ValueError, QuoteMemError):
                     _discard(folder)
@@ -1017,20 +1036,20 @@ class Builds:
                     self._end = time.monotonic() + BUILD_SECONDS
                     self._state = dict(
                         state=RUNNING, started_at_ms=int(time.time() * 1000),
-                        error=None, place=None, sparse=False,
+                        error=None, place=None, sparse=False, phase=BuildPhase.MAP,
                     )
                     locks = owned.pop_all()
                     try:
                         threading.Thread(
                             target=self._worker, name="place-build", daemon=False,
-                            args=(plan, site, existing, locks),
+                            args=(plan, site, existing, locks, service_log.asking()),
                         ).start()
                     except RuntimeError:
                         locks.close()
                         self._state.update(state=State.FAILED, error=Failure.REFUSED)
                         raise
                     return 202, dict(build=self._state.copy())
-        except Refusal:
+        except PlaceRefusal:
             return 409, dict(code="busy")
         except Exception as error:
             return 500, dict(code=_error(error))

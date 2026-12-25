@@ -50,9 +50,10 @@ One plugin directory serves both OpenCode lines:
    works for OpenCode 2.x, which runs as a background service, and for the
    desktop app. A variable set in the environment wins over the file. Do not
    export the token itself: OpenCode's shell tool inherits that environment,
-   so the model could print it. `QUOTEMEM_USER_ID` (default: your OS user
-   name) selects whose memory it is. Every QuoteMem adapter uses the same
-   default, so Claude Code, Codex, DSH and OpenCode share one memory.
+   so the model could print it. `QUOTEMEM_USER_ID` (default: the setup name,
+   else your OS user name) selects whose memory it is. Every QuoteMem adapter
+   uses the same default, so Claude Code, Codex, DSH and OpenCode share one
+   memory.
 
 3. Check your OpenCode line with `opencode --version`. Then merge the
    matching snippet into `~/.config/opencode/opencode.jsonc`, or into a
@@ -64,7 +65,7 @@ One plugin directory serves both OpenCode lines:
      (`"plugins"` and `"mcp": {"servers": {"quotemem": …}}`).
 
 4. Restart OpenCode (2.x: `opencode service restart`). `opencode mcp list`
-   shows `quotemem`. Tell OpenCode a few facts about yourself, start a new
+   shows `quotemem` (2.x: a few seconds after the first request). Tell OpenCode a few facts about yourself, start a new
    session, and ask what it remembers.
 
 With the npm package installed (`npm install -g quotemem`),
@@ -84,7 +85,7 @@ starts without any external plugin.
 | What | OpenCode 1.x | OpenCode 2.x |
 |---|---|---|
 | The user's message | `chat.message` (non-synthetic text parts) | `session.hook("prompt")` (read only) |
-| Recall or forget note into the request | `experimental.chat.messages.transform`: a synthetic part on that user message, never stored. Fallback: `experimental.chat.system.transform` | `session.hook("context")`: one `system` part |
+| Recall or forget note into the request | `experimental.chat.messages.transform`: a synthetic part on that user message, never stored | `session.hook("context")`: one `system` part |
 | The final reply | `experimental.text.complete` and `message.part.updated`. Fallback: `client.session.messages` | `session.text.ended` events. Fallback: `session.context` |
 | The turn ends | `session.idle`. An aborted turn (`session.error`, an assistant `error`) keeps the user's words only. | `session.execution.succeeded`, `failed` or `interrupted`, and `session.idle` |
 | Slash commands | `command.execute.before`: the expanded prompt is not captured | not detected |
@@ -135,7 +136,7 @@ same memory. The behaviour settings may also come from the plugin options:
 | `QUOTEMEM_RECALL_GATE` | `recallGate` | `questions` | `questions` ignores plain statements such as "I prefer Rust"; `broad` searches on them too |
 | `QUOTEMEM_RECALL_TIMEOUT_MS` | `recallTimeoutMs` | `3000` | Search deadline |
 | `QUOTEMEM_TOP_K`, `QUOTEMEM_MAX_INJECT_CHARS`, `QUOTEMEM_RECALL_MIN_SCORE` | `topK`, `maxInjectChars`, `recallMinScore` | `5`, `4000`, none (`0.3` with `always`) | Recall limits |
-| `QUOTEMEM_FORGET` | `forget` | `auto` | `auto` (silent forget) or `off` (the explicit tools only) |
+| `QUOTEMEM_FORGET` | `forget` | `auto` | `auto` (silent forget) or `off` (the plugin starts none; the service still does what a saved chat asks) |
 | `QUOTEMEM_FORGET_TIMEOUT_MS` | `forgetTimeoutMs` | `1800` | How long a forget turn waits for the outcome (200 to 2500) |
 | `QUOTEMEM_INCLUDE_SUBAGENTS` | `includeSubagents` | off | Also recall and capture in subagent sessions |
 | `QUOTEMEM_STATE_DIR` | `stateDir` | `~/.quotemem/opencode` | Queue, session files and `quotemem.log` |
@@ -148,14 +149,8 @@ codes and request ids, never message text or the token.
 ## See what is remembered
 
 Ask the agent, for example "what do you remember about me?": it lists the
-memories with the `quotemem_memories` tool. In a terminal,
-`quotemem memories` (or `npx quotemem memories`) prints each memory's status,
-statement, dates and quotes; `--json` prints the same list as JSON, and
-`--status current|past|possibly_outdated|all` and `--user` choose what to list.
-`quotemem memories --html memories.html` writes one local, read-only page
-with a search box: it holds no token, loads nothing from the network and only
-you can read it. These only read the memory, from the running service or,
-when it is stopped, from its data folder. Forgotten memories never appear.
+memories with the `quotemem_memories` tool. In a terminal, run
+[`quotemem memories`](https://github.com/QuoteMem/QuoteMem/blob/main/docs/cli.md#see-what-is-remembered).
 
 ## Tests
 
@@ -185,7 +180,4 @@ shapes against a stub QuoteMem. Each test uses a temporary state folder and
 - **Steered and queued prompts (2.x).** A message sent while a turn is still
   running closes the earlier turn with the user's words.
 - **Slash commands (2.x)** are captured with their expanded text.
-- **Recall in 1.x without the messages hook.** In the system-prompt
-  fallback, the block goes into the system prompt of the turn's requests,
-  including a title request made at the start of a turn.
 - **Forgotten text and search.** Search follows the service's forget rules.

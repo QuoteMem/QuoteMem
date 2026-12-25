@@ -139,10 +139,10 @@ export async function runHook(event, input, env = process.env) {
     const { settings, log, memory } = ctx;
     if (memory) idleArm = () => memory.armIdle();
     if (!memory) {
-      if (name === 'SessionStart') log.warn(`automatic memory is off: ${settings.problem}`);
+      if (name === 'SessionStart') log.warn('problem', { code: settings.problemCode });
       return '';
     }
-    for (const warning of name === 'SessionStart' ? settings.warnings : []) log.warn(warning);
+    for (const warning of name === 'SessionStart' ? settings.warnings : []) log.warn('settings');
     const session = typeof payload.session_id === 'string' && payload.session_id ? payload.session_id : null;
     // Hooks that fire inside a subagent carry its agent_id.
     const subagent = typeof payload.agent_id === 'string' && payload.agent_id.length > 0;
@@ -156,6 +156,7 @@ export async function runHook(event, input, env = process.env) {
 
     switch (name) {
       case 'SessionStart':
+        if (session && payload.source === 'compact') await memory.compacted({ session });
         await memory.sweep();
         await memory.sessionStarted({ session });
         return captureStatus();
@@ -196,7 +197,7 @@ export async function runHook(event, input, env = process.env) {
         return '';
     }
   } catch (error) {
-    ctx?.log?.warnOnce?.(`hook:${errKind(error)}`, `hook skipped (${errKind(error)})`);
+    ctx?.log?.warnOnce?.('hook', { code: errKind(error) });
     return '';
   }
 }

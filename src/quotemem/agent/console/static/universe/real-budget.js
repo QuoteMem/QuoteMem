@@ -1,4 +1,4 @@
-/* QuoteMem memory universe: what the real skin may spend on a frame (real-post.js, real-env.js,
+/* What the real skin may spend on a frame (real-post.js, real-env.js,
    web-kit.js); plain data and arithmetic, no three.js, so it is tested in Node.
 
    PIXELS[tier]: the most pixels the scene is drawn with, whatever the window's size: [for a small

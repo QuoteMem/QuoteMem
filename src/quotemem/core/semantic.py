@@ -10,6 +10,7 @@ expression and anchor of a fact, source spans and support-group validation.
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from typing import Annotated, Final, Literal, Self
 
 from pydantic import (
@@ -18,8 +19,7 @@ from pydantic import (
     model_validator,
 )
 
-from quotemem.core.identity import ULID
-from quotemem.store.metadata import RefSpec, StrictModel
+from quotemem.store.metadata import StrictModel
 
 ScopeKind = Literal["user", "project", "agent", "organization"]
 TimeGranularity = Literal["HOUR", "DAY", "MONTH", "YEAR", "unanchored"]
@@ -56,6 +56,12 @@ def validate_vector(vector: list[float]) -> list[float]:
     return vector
 
 
+def has_direction(vector: Sequence[float]) -> bool:
+    """Whether a vector can be scaled to unit length (``core.vector_score.unit_vector``): every
+    value is finite and their squares add up to a finite number above zero."""
+    return 0 < sum(value * value for value in vector) < math.inf
+
+
 EmbeddingVector = Annotated[list[float], AfterValidator(validate_vector)]
 
 
@@ -84,6 +90,9 @@ class AnchorV1(StrictModel):
     in, when the message stated a nonzero one; without it the window was read in
     UTC. A DAY, MONTH or YEAR window stands for the sender's dates in that offset
     (`quotemem.core.time_zone.window_instant`); an HOUR window is an instant.
+    ``reference_undated`` marks an expression that points back at a date
+    (`quotemem.core.back_reference`) and to which admission could give none: no read
+    gives it one.
     """
 
     kind: Literal["source_observed_at", "absolute_source_text", "unanchored", "not_applicable"]
@@ -91,6 +100,7 @@ class AnchorV1(StrictModel):
     utc_offset_minutes: UtcOffsetMinutes | None = Field(
         default=None, exclude_if=lambda value: value is None,
     )
+    reference_undated: bool = Field(default=False, exclude_if=lambda value: not value)
 
     @model_validator(mode="after")
     def check_source_time(self) -> Self:
@@ -102,21 +112,8 @@ class AnchorV1(StrictModel):
             or self.utc_offset_minutes == 0
         ):
             raise ValueError("A nonzero utc_offset_minutes belongs to an anchored window")
-        return self
-
-
-class SourceSpanV1(StrictModel):
-    """An original UTF-8 half-open span; the only semantic Evidence reference."""
-
-    evidence_id: Annotated[ULID, RefSpec("evidence")]
-    byte_start: Annotated[int, Field(ge=0)]
-    byte_end: Annotated[int, Field(gt=0)]
-
-    @model_validator(mode="after")
-    def check_range(self) -> Self:
-        """Require a nonempty half-open interval."""
-        if self.byte_end <= self.byte_start:
-            raise ValueError("Source span must be nonempty")
+        if self.reference_undated and self.kind != "unanchored":
+            raise ValueError("An anchored window is no undated reference")
         return self
 
 

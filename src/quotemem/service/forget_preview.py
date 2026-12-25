@@ -14,9 +14,9 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Collection, Iterable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import batched
-from typing import TYPE_CHECKING, Final, Literal
+from typing import TYPE_CHECKING, Final
 
 from quotemem.core.early_check import letter_scripts
 from quotemem.core.ended_parts import (
@@ -24,6 +24,7 @@ from quotemem.core.ended_parts import (
 )
 from quotemem.core.entities import USER
 from quotemem.core.errors import QuoteMemError
+from quotemem.core.forget import TopicSearchV1
 from quotemem.core.forget_consent import (
     MAX_CONSENT_ITEMS,
     PART_REWORD,
@@ -65,25 +66,31 @@ from quotemem.core.judge_structure import (
     _SINGLE_ATTRIBUTE,  # pyright: ignore[reportPrivateUsage]
     ended_parts,
 )
+from quotemem.core.placement import place
 from quotemem.core.privacy import clause_pieces, clause_separator, clause_words
 from quotemem.core.recall_agent import request_sentences, states_change
 from quotemem.core.run_inputs import MESSAGE_ROLE_ASSISTANT, MESSAGE_ROLE_USER
-from quotemem.core.shared_clause import own_stretches, shared_clauses, spoken_clauses
 from quotemem.core.statement import own_token, statement_digest, token_seq, token_spans
+from quotemem.forget.account import NOTHING, Account, View, carried, close
+from quotemem.forget.footprint import Settled, Support
 from quotemem.forget.guard import bound_spans, same_statement
 from quotemem.forget.request_record import (
     DONE,
     FAILED,
+    KEPT,
+    NOTHING_OPEN,
     READ,
     SENTENCE_ONLY,
-    AdminFacts,
     ForgetRequestV1,
+    LeftOpen,
     ParsedRequest,
     QuestionV1,
     SaidV1,
+    SupportedV1,
     UnitV1,
+    Unread,
+    searched,
 )
-from quotemem.forget.told_beside import told_beside
 from quotemem.forget.units import subtract_spans
 from quotemem.ingestion.forget_requests import points_back
 from quotemem.service.forget_evidence import original_evidence, quote_texts
@@ -95,10 +102,17 @@ from quotemem.store.forget_admission import (
     value_terms,
 )
 from quotemem.store.forget_guard import accepted_group
-from quotemem.store.forget_request import ForgetRequests, drawn, own_words, still_shown
+from quotemem.store.forget_request import (
+    ForgetRequests,
+    drawn,
+    own_words,
+    request_id,
+    still_shown,
+)
 
 if TYPE_CHECKING:
     from quotemem.core.entities import MemorySnapshotV2, QuoteSpanV1
+    from quotemem.core.forget_receipts import StayV1
     from quotemem.core.query import ScopeV1
     from quotemem.providers.auth import PrincipalGrant
     from quotemem.store.forget_run import ForgetOwner
@@ -225,15 +239,13 @@ def _shared_selection(
         return own
     if len(clause_pieces(text)) != 1:
         return _beside_naming(statement, quote, text, kept)
-    shared = shared_clauses(text, statement, kept)
-    if len(shared) != 1 or not all(shared[0].told):
-        return ()
-    spoken = spoken_clauses(text, [statement], [(other, [(0, size)]) for other in kept])
-    if spoken.missing:
+    placed = place(text, statement, [(other, [(0, size)]) for other in kept])
+    if placed.missing or not all(
+            place(text, other, [(statement, [(0, size)])]).own for other in kept):
         return ()
     return tuple(quote.model_copy(update={
         "byte_start": quote.byte_start + start, "byte_end": quote.byte_start + end,
-    }) for start, end in spoken.own)
+    }) for start, end in placed.own)
 
 
 def _pair(text: str) -> tuple[str, str, str] | None:
@@ -612,7 +624,7 @@ def _named_relation(
         return ()
     start = len(text[:text.index(phrase)].encode())
     stop = start + len(phrase.encode())
-    if (start, stop) not in own_stretches(text, statement):
+    if (start, stop) not in place(text, statement).told:
         return ()
     return (quote.model_copy(update={
         "byte_start": quote.byte_start + start, "byte_end": quote.byte_start + stop}),)
@@ -738,15 +750,17 @@ def selected_sources(
     writer: Writer, owner: ForgetOwner, scope: ScopeV1, selected: Collection[str],
     spans: Sequence[QuoteSpanV1], *, repeats: Sequence[QuoteSpanV1] = (),
     edits: Collection[str] = (), by_item: dict[str, tuple[QuoteSpanV1, ...]] | None = None,
-) -> tuple[QuoteSpanV1, ...]:
+    review: Callable[[Sequence[Support]], tuple[SupportedV1, ...]] | None = None,
+) -> Settled:
     """A selection names assertions, so trim the proposed union to their source words.
 
     Repeats and the exact cuts of checked edits were established separately. A surviving
     citation protects its assertion, or its entire overlap when alignment is uncertain.
-    A grouped selection records each head's own contribution in ``by_item``.
+    A grouped selection records each head's own contribution in ``by_item``. ``review`` gives
+    what readers find of the memories that stay in the words the cut leaves of their citations.
     """
     if not spans:
-        return ()
+        return Settled()
     heads = owner.citing_heads(scope, {span.evidence_id for span in spans})
     positive = list(repeats)
     protected: list[QuoteSpanV1] = []
@@ -762,6 +776,8 @@ def selected_sources(
         if key not in selected:
             continue
         quotes = head.quote_spans
+        # What the votes found inside its own quotes divides them from a memory that stays.
+        shared.extend(within_sources(repeats, quotes))
         own = list(_corrected_pair(writer, key, head, spans))
         support = quote_texts(writer, quotes)
         for quote, text in zip(quotes, support, strict=True):
@@ -794,11 +810,17 @@ def selected_sources(
         if by_item is not None:
             by_item[key] = tuple(own)
     selected_spans = subtract_spans(within_sources(spans, positive), protected)
+    agreed = within_sources(shared, selected_spans)
     cuts = owner.surviving_sources(scope, selected_spans, set(selected), set(edits),
-                                    shared=within_sources(shared, selected_spans))
+                                   shared=agreed, supported=None)
+    if review is not None and cuts.pending:
+        found = review(cuts.pending)
+        cuts = replace(owner.surviving_sources(
+            scope, selected_spans, set(selected), set(edits), shared=agreed,
+            supported=found), supported=found)
     if by_item is not None:
         for key in selected:
-            by_item[key] = within_sources(by_item.get(key, ()), cuts)
+            by_item[key] = within_sources(by_item.get(key, ()), cuts.withheld)
     return cuts
 
 
@@ -823,6 +845,16 @@ class ShownRow:
             now=self.statement, after=self.after, statement_digest=statement_digest(self.statement))
 
 
+def _all_needed(record: ForgetRequestV1, view: View) -> bool:
+    """Whether a confirmed list took nothing because memories that stay need all its words."""
+    numbers = () if record.answer is None else record.answer.numbers
+    chosen = [unit for unit in record.units if unit.n in numbers]
+    stays = [] if record.changed is None else [stay.span for stay in record.changed.stays]
+    return bool(chosen) and all(unit.item is None and not any(
+        token_seq(text) for _, text in view.said(subtract_spans(unit.sources, stays)))
+        for unit in chosen)
+
+
 class Previews:
     """The records of the previews of one workspace."""
 
@@ -834,13 +866,17 @@ class Previews:
         self, scope: ScopeV1, grant: PrincipalGrant, *, key: str, rows: Sequence[ShownRow],
         sources: Sequence[QuoteSpanV1], expires: int, tells: Iterable[ItemRef] = (),
         exact: bool = False, unseen: Sequence[QuoteSpanV1] = (),
+        stays: Sequence[StayV1] = (), supported: Sequence[SupportedV1] = (),
+        search: TopicSearchV1 | None = None,
     ) -> str:
         """Record what one preview shows; the record's id.
 
         ``key`` names the selection: it stands for both the conversation and the turn of the
         record, so a preview never ends a question that waits in a chat, and preparing the
         same selection again finds the same record. ``tells`` are the memories that stay and
-        still tell what goes; the answer names them.
+        still tell what goes; the answer names them. ``unseen`` are places nobody could read,
+        ``stays`` the words the selection tells and a memory that stays needs, ``supported``
+        what readers found of the memories that stay, and ``search`` how far its readers got.
 
         Raises:
             QuoteMemError: ``budget_exceeded`` for more rows than one list can name.
@@ -861,7 +897,10 @@ class Previews:
         found = self._records.load(scope, record)
         if found is not None and found.state != READ:
             return record
-        self._records.close_units(scope, record, units, tuple(tells), unseen=unseen)
+        self._records.close_units(scope, record, units, tuple(tells), LeftOpen(
+            stays=tuple(stays)), unseen=unseen, topic=searched(None, search))
+        if supported:
+            self._records.keep_supported(scope, record, supported)
         self._records.ask(scope, record, QuestionV1(
             ref=self._writer.bind_content(_REF_PURPOSE, [scope.scope_id, key]), turn=key,
             shown=(tuple(unit.n for unit in units),), asked_at=self._clock(),
@@ -889,6 +928,13 @@ class Previews:
                 and found.answer.numbers):
             return  # The person picked the line itself: that answer is the confirmation.
         self._records.confirm(scope, record, turn, until=self._clock() + ACCEPTED_MS)
+
+    def confirmed(self, scope: ScopeV1, record: str | None, *, key: str) -> str:
+        """The list a person confirmed earlier: ``record``, else the one `show` made for the
+        selection ``key``; "" where none was confirmed."""
+        record = record or str(request_id(self._writer, scope, key, key, ParsedRequest()))
+        found = self._records.load(scope, record)
+        return "" if found is None or found.answer is None else record
 
     def consent(self, scope: ScopeV1, record: str,
                 memory_ids: Collection[str] | None = None) -> ConsentV1:
@@ -933,51 +979,79 @@ class Previews:
         found = self._records.load(scope, record)
         return () if found is None else drawn(found)
 
-    def asked_beside(self, scope: ScopeV1, record: str) -> tuple[UnitV1, ...]:
-        """What the request reached and the confirmed list does not hold (`told_beside`): it
-        stays, so the answer has to name it."""
-        found = self._records.load(scope, record)
-        if found is None or found.answer is None:
-            return ()
-        return told_beside(found.units, set(found.answer.numbers))
-
     def own_words(self, scope: ScopeV1, record: str) -> tuple[QuoteSpanV1, ...]:
         """Where a stored message asks for what the preview takes: these bytes go with it."""
         found = self._records.load(scope, record)
         return () if found is None else own_words(self._writer, found)
 
-    def changes_by(self, scope: ScopeV1, record: str) -> tuple[tuple[str, ...], list[QuoteSpanV1]]:
-        """The memories the request reworded and sentences it withheld, apart from its own words."""
+    def changes_by(self, scope: ScopeV1, record: str,
+                   ) -> tuple[tuple[str, ...], tuple[str, ...], list[QuoteSpanV1]]:
+        """The memories the request took and reworded, and the sentences it withheld apart from
+        its own words."""
         found = self._records.load(scope, record)
         if found is None or found.changed is None:
-            return (), []
+            return (), (), []
         own = own_words(self._writer, found)
-        return found.changed.reworded, [span for span in found.changed.withheld if not any(
-            span.evidence_id == words.evidence_id and words.byte_start <= span.byte_start
-            and span.byte_end <= words.byte_end for words in own)]
+        return found.changed.taken, found.changed.reworded, [
+            span for span in found.changed.withheld if not any(
+                span.evidence_id == words.evidence_id and words.byte_start <= span.byte_start
+                and span.byte_end <= words.byte_end for words in own)]
 
     def voted(self, scope: ScopeV1, record: str) -> ForgetRequestV1 | None:
         """The record of a list, while it still holds its units and their votes."""
         found = self._records.load(scope, record)
         return found if found is not None and found.live else None
 
-    def administer(self, scope: ScopeV1, kind: Literal["conversation"],
-                   facts: Iterable[AdminFacts]) -> list[ConsentV1]:
-        """The store's own lists for an administration, one per page of candidates.
 
-        Raises:
-            QuoteMemError: ``operation_conflict`` when rows do not prove everything a page
-                names: the caller showed more than the store would take.
-        """
-        lists: list[ConsentV1] = []
-        for page in facts:
-            made = self._records.admin_consent(scope, kind, page)
-            if (set(made.whole()) != set(page.memory_ids)
-                    or not page.memory_ids and set(page.spans) != set(made.sources)):
-                self.close(scope, [made.request.rsplit(":", 1)[1]], done=False)
-                raise QuoteMemError("operation_conflict", "Prepare the selection again")
-            lists.append(made)
-        return lists
+    def settle(self, scope: ScopeV1, record: str, view: View, *,
+               leads: LeftOpen = NOTHING_OPEN, failed: bool = False,
+               receipt: str | None = None, swept: bool = False, values: bool = False,
+               checking: bool = False, unread: Unread | None = None) -> Account | None:
+        """Close the account of a confirmed list with what the checks found (``leads``) and end
+        its record. A list that ended says what its record keeps, or, when a later sweep was
+        checked (``swept``), what is left after it; None without a list. ``values``: that sweep
+        took the values the list asked for (`Account.swept`). ``checking``: the check of the
+        whole store gave no answer. ``unread``: what a check after the preview left of the
+        places that its readers did not read."""
+        found = self._records.load(scope, record)
+        if found is None:
+            return None
+        if not found.live:
+            account = Account.of(found)
+            return account.swept(leads, view, scope, checking=checking) if values else (
+                account.again(leads, view, scope, checking=checking) if swept else account)
+        if unread is not None:
+            found = found.model_copy(update={
+                "unseen": unread.places, "topic": searched(None, unread.search)})
+        taken = carried(found, view, scope)
+        failed = failed and not taken and not _all_needed(found, view)
+        account = close(found, leads.left, view, scope, taken=taken, stop=leads.stop,
+                        own=self._records.own_words(scope, found), failed=failed,
+                        given=leads.given, ruled_out=leads.ruled_out, checking=checking)
+        self._records.keep_account(scope, record, account)
+        self._records.end(scope, record, KEPT if account.state == NOTHING and not failed
+                          else FAILED if account.state == NOTHING else DONE,
+                          sorted(taken), receipt)
+        return account
+
+    def settle_all(self, scope: ScopeV1, records: Iterable[str], view: View, *,
+                   leads: LeftOpen) -> Account:
+        """`settle` for a selection confirmed in several lists, as one account. One that ended
+        before its account was closed gives what it changed: the lists made after it, and the
+        checks, answer for the rest."""
+        settled: list[Account] = []
+        own: list[QuoteSpanV1] = []
+        for record in records:
+            found = self._records.load(scope, record)
+            if found is None:
+                continue
+            own.extend(own_words(self._writer, found))
+            if not (found.live or found.reply or found.stop):
+                if found.changed is not None:
+                    settled.append(replace(Account.found(leads), changed=found.changed))
+            elif (account := self.settle(scope, record, view, leads=leads)) is not None:
+                settled.append(account)
+        return Account.joined(settled or [Account.found(leads)], own)
 
     def close(self, scope: ScopeV1, records: Iterable[str], *, done: bool) -> None:
         """End the records: what they held of any text goes. Each keeps how many of its rows

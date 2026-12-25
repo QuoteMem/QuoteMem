@@ -21,6 +21,7 @@ from heavenbase.utils.registry.codec import _RegistryCodec  # pyright: ignore[re
 
 from quotemem.cloud.formats import CloudError
 from quotemem.core.platform_files import local_uri, sqlite_uri
+from quotemem.core.sqlite_transaction import transaction
 
 REGISTRY_ID: Final = "system-workspaces"
 MAX_REGISTRY_BYTES: Final = 4_194_304
@@ -97,8 +98,7 @@ def relocate(workspace: Path, workspace_id: object) -> bool:
                                state.group_names)
         revision = cast(int, row["revision"]) + 1
         stored: object = encoded.decode("utf-8") if isinstance(row["payload"], str) else encoded
-        connection.execute("BEGIN IMMEDIATE")
-        try:
+        with transaction(connection):
             changed = connection.execute(
                 "UPDATE sys_registry_state SET payload = ?, digest = ?, revision = ? "
                 "WHERE object_id = ? AND revision = ?",
@@ -106,11 +106,6 @@ def relocate(workspace: Path, workspace_id: object) -> bool:
                  row["revision"])).rowcount
             if changed != 1:
                 raise CloudError("cloud_copy_damaged", "The registry changed while it moved")
-            connection.execute("COMMIT")
-        except BaseException:
-            with contextlib.suppress(sqlite3.Error):
-                connection.execute("ROLLBACK")
-            raise
         connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
     finally:
         connection.close()

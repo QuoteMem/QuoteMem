@@ -30,7 +30,7 @@ from typing import Annotated, Final, Literal, Self, cast
 
 from pydantic import BeforeValidator, ConfigDict, Field, model_validator
 
-from quotemem.core.entities import EntityRef, QuoteSpanV1, SealedBytesV1
+from quotemem.core.entities import EntityRef, QuoteSpanV1, SealedBytesV1, WholeCut
 from quotemem.core.forget import MAX_FORGET_SOURCES, MAX_FORGET_TOMBSTONES, ForgetCountsV1
 from quotemem.core.forget_consent import ConsentV1
 from quotemem.core.forget_receipts import ForgetChangedV1
@@ -115,10 +115,20 @@ class ForgetSeedV1(StrictModel):
     ] = "user"
     """The tombstone's primary entity: the user's for a forget of sentences, the bundling
     head's for a bundled memory; left out when the user's."""
+    left: Annotated[str | None, Field(min_length=1, max_length=MAX_STATEMENT_CHARS,
+                                      exclude_if=lambda value: value is None)] = None
+    """What the tombstone says where it may not say ``statement``: the words with a mark in
+    place of each value of privacy data (``ForgetOwner._as_left``). The forget itself works
+    with ``statement`` until it ends. Fixed when its intent is issued; left out otherwise."""
+
+    @property
+    def stone(self) -> str:
+        """The statement of the seed's tombstone."""
+        return self.left or self.statement
 
     @model_validator(mode="after")
     def canonical(self) -> Self:
-        if canonical_statement(self.statement) != self.statement:
+        if any(canonical_statement(text) != text for text in (self.statement, self.stone)):
             raise ValueError("A forget seed keeps a canonical statement")
         return self
 
@@ -248,8 +258,8 @@ class ForgetIntentV1(StrictModel):
         BeforeValidator(_optional_array)] = None
     """What a complete forget may take besides the base links: the memories the forget
     judge confirmed state or presuppose the forgotten fact (``forget_pick.tells``), among
-    those a word rule nominated; None, and left out, for a forget that is not complete, whose
-    chain is the base one."""
+    those a word rule nominated; None, and left out, for a forget whose chain is the base
+    one."""
     listed: Annotated[tuple[_Local, ...] | None, Field(
         max_length=MAX_FORGET_KEPT_LISTED, exclude_if=lambda value: value is None),
         BeforeValidator(_optional_array)] = None
@@ -307,6 +317,9 @@ class ForgetIntentV1(StrictModel):
     every other forget."""
 
     conversation: ContentDigest | None = Field(default=None, exclude_if=lambda v: v is None)
+    single_messages: Annotated[bool, Field(exclude_if=lambda value: not value)] = False
+    """The cut takes messages the person deleted one by one, not the whole ``conversation``
+    they lie in. Left out when False."""
     seed_only: Annotated[bool, Field(exclude_if=lambda value: not value)] = False
     """A forget of no sentence and no memory that writes its seed's tombstone alone (a complete
     confirmation's tombstone of a fact whose target another forget took first,
@@ -327,6 +340,8 @@ class ForgetIntentV1(StrictModel):
         if self.conversation is not None and (
                 self.memory_id or self.seed or self.seed_only or self.rewordings or self.naming):
             raise ValueError("A conversation cut takes only whole message parts")
+        if self.single_messages and self.conversation is None:
+            raise ValueError("Deleted messages name their conversation")
         if (self.memory_id is None) != (self.expected_revision_id is None) or (
                 self.memory_id is None and bool(self.restating_spans) == self.seed_only) or (
                 self.memory_id is None and self.state == "active" and self.seed is None
@@ -568,6 +583,9 @@ class ErasureFenceV1(StrictModel):
     """``ForgetIntentV1.asked``, which the rewording reads (``ForgetOwner._kept_names``);
     left out when empty."""
     conversation: ContentDigest | None = Field(default=None, exclude_if=lambda v: v is None)
+    single_messages: Annotated[bool, Field(exclude_if=lambda value: not value)] = False
+    """``ForgetIntentV1.single_messages``, which a resumed forget marks its parts by; left out
+    when False."""
     seed_only: Annotated[bool, Field(exclude_if=lambda value: not value)] = False
     """``ForgetIntentV1.seed_only``: a forget writing its seed's tombstone alone, with no
     sentence and no memory; left out when False."""
@@ -596,12 +614,15 @@ class ErasureFenceV1(StrictModel):
                 self.seed is None or self.chain_ids or self.reworded_ids
                 or not self.tombstone_ids or (self.seed_only and self.rewordings)
                 or (not (self.consent is not None and self.consent.versions()) and (
-                    bool(self.spans) == self.seed_only
+                    bool(self.spans) == self.seed_only and not self.rewordings
                     or len(self.tombstone_ids) > 1 + len(self.rewordings)))):
             # Its tombstones are the seed and the present wordings of what it rewords; a seed
             # alone withholds nothing and writes its one tombstone. A forget of earlier
             # versions tombstones each wording, and may find no byte of them left to withhold.
+            # Nor may a forget that rewords a memory: another one can need the words it loses.
             raise ValueError("A forget of sentences withholds them under its one seed")
+        if self.single_messages and self.conversation is None:
+            raise ValueError("Deleted messages name their conversation")
         if bool(self.sources) != self.seed_only:
             raise ValueError("Only a seed alone cites its sources apart from its sentences")
         if not set(self.created_tombstone_ids) <= set(self.tombstone_ids):
@@ -638,6 +659,13 @@ class ErasureFenceV1(StrictModel):
         ):
             raise ValueError("Only a receipted fence names its receipt pair")
         return self
+
+    @property
+    def whole(self) -> WholeCut | None:
+        """What its message parts go with; None for a forget of memories or sentences."""
+        if self.conversation is None:
+            return None
+        return "message" if self.single_messages else "conversation"
 
     @property
     def evidence_ids(self) -> frozenset[str]:

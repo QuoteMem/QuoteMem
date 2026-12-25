@@ -39,6 +39,7 @@ def erased_extraction_record(
     """
     replies: list[ErasedReplyV1] = []
     proposals: list[ErasedProposalV1] = []
+    seal = writer.withheld_seal()
     for reference, body in writer.find_logical_candidates(owner_run_id, "llm_output"):
         if reference not in references or not isinstance(body, StoredInferenceOutput) or (
             body.purpose != "extract"
@@ -59,7 +60,7 @@ def erased_extraction_record(
             extraction_ref=body.extraction_ref,
             quote_spans=[ErasedQuoteSpanV1.model_validate(span.model_dump())
                          for span in body.quote_spans],
-            statement_digest=body.statement_digest, entity_id=entity_id,
+            statement_digest=seal.forgotten_key(body.statement_digest), entity_id=entity_id,
         ))
     return ErasedExtractionV1(
         owner_run_id=owner_run_id,
@@ -101,7 +102,8 @@ def erased_extraction_records(
                         raise QuoteMemError("binding_mismatch",
                                             "Erasure metadata changed a stored call")
                 for proposal in body.proposals:
-                    if proposals.setdefault(proposal.position_key, proposal) != proposal:
+                    if not _agree(writer, proposals.setdefault(proposal.position_key, proposal),
+                                  proposal):
                         raise QuoteMemError("binding_mismatch",
                                             "Erasure metadata changed a stored position")
         if len(page) < MAX_PAGE_SIZE:
@@ -117,12 +119,17 @@ def erased_extraction_records(
             if replies.setdefault((reply.input_digest, reply.call_no), reply) != reply:
                 raise QuoteMemError("binding_mismatch", "Erasure metadata changed a stored call")
         for proposal in found.proposals:
-            known = proposals.setdefault(proposal.position_key, proposal)
-            if known != proposal and known.model_copy(update={
-                    "statement_digest": proposal.statement_digest}) != proposal:
+            if not _agree(writer, proposals.setdefault(proposal.position_key, proposal), proposal):
                 raise QuoteMemError("binding_mismatch",
                                     "Erasure metadata changed a stored position")
     return replies, proposals
+
+
+def _agree(writer: Writer, one: ErasedProposalV1, other: ErasedProposalV1) -> bool:
+    """Whether two records of one position say the same, each with its digest plain or keyed."""
+    return one == other or (
+        one.model_copy(update={"statement_digest": other.statement_digest}) == other
+        and same_statement(writer, one.statement_digest, other.statement_digest))
 
 
 def same_statement(writer: Writer, plain: str, stored: str) -> bool:

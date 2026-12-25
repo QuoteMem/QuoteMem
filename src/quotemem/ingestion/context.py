@@ -28,7 +28,7 @@ overview or the assistant's work, ``core/extraction_supplement.py``), ``implied_
 (``core/session_rollup.py``) is never selected, so the extraction call reads what it
 would read without the supplement; the supplement call sends the same user message and
 sees none either. Only the rollup call reads the newest rollup of the unit's session
-(`session_rollup_of`).
+(`_newest_rollup`).
 """
 
 from __future__ import annotations
@@ -206,7 +206,7 @@ class ExtractionContext:
             order, then their earlier versions in handle order.
         record (ExtractContextV2): The persisted context.
         rollup (PriorRollup | None): The newest rollup of the unit's session at the
-            pin (`session_rollup_of`), which only the rollup call reads. The record keeps
+            pin (`_newest_rollup`), which only the rollup call reads. The record keeps
             its reference (``ExtractContextV2.rollup``), so a reconstructed context reads
             the same revision by id (`_recorded_rollup`) without selecting again.
         forgotten (tuple[str, ...]): The scope's forgotten statements (its tombstones at
@@ -342,7 +342,7 @@ def _ranks(
 def _newest_rollup(
     view: AddReadView, unit: Unit, withdrawn: frozenset[str],
 ) -> VersionRecord | None:
-    """The head of the newest rollup of the unit's session at the pin (`session_rollup_of`)."""
+    """The head of the newest rollup of the unit's session at the pin."""
     session = unit.parts[0].session_id
 
     def parts(head: VersionRecord) -> list[EvidenceRecord]:
@@ -359,29 +359,6 @@ def _newest_rollup(
         ),
     ).get(session)
     return None if newest is None or newest.memory_id in withdrawn else newest
-
-
-def session_rollup_of(
-    view: AddReadView, unit: Unit, withdrawn: frozenset[str] = frozenset(),
-) -> PriorRollup | None:
-    """The newest rollup of the unit's session at the pin, or None before its first.
-
-    A rollup belongs to the session of the parts it quotes; the newest is the one whose
-    quoted parts were ingested last, then the one committed last, the same rule by which
-    Search delivers one rollup per session (``core/recall.py``). A newest rollup that an
-    in-chat forget withdrew is no prior: an older one may state the forgotten fact too, so
-    the session's rollup starts again.
-
-    Args:
-        view: The owner pin's read view.
-        unit: The unit.
-        withdrawn: The scope's withdrawn summary-only memories (``forget_withdrawn:{s}``).
-
-    Returns:
-        The rollup's statement and its span's first day, or None.
-    """
-    newest = _newest_rollup(view, unit, withdrawn)
-    return None if newest is None else prior_rollup(newest.snapshot.statement)
 
 
 def _recorded_rollup(
@@ -825,7 +802,7 @@ def build_context(
         tail_words (int): The policy's ``tail_words`` (600).
         previous_words (int): The policy's ``previous_batch_words`` (16,000).
         withdrawn (frozenset[str]): The scope's withdrawn summary-only memories
-            (`session_rollup_of`).
+            (`_newest_rollup`).
         hidden (Hidden | None): What an accepted forget withholds now
             (`select_memories`).
 

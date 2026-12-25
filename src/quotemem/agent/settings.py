@@ -14,42 +14,46 @@ stay bound: vectors of another model would share no space with the stored ones.
 
 from __future__ import annotations
 
-import json
-import math
 import os
 import re
 import secrets
-import time
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Final, Literal, cast, get_args
+from typing import Final, Literal, cast
 
 import httpx
 from pydantic import ValidationError
 
 from quotemem.agent.local_embedding import EmbeddingCommand, LocalModel
-from quotemem.agent.model_cache import LOCAL_MODEL, LOCAL_PROVIDER, ModelSource
+from quotemem.agent.model_cache import LOCAL_PROVIDER, LocalFiles
 from quotemem.core.bootstrap import WorkspaceConfiguration
+from quotemem.core.clock import now_ms
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.extraction_policy import AddMode, ReviewMode
 from quotemem.core.model_identity import (
     LOOPBACK_HOSTS,
     ROLES,
+    VARIABLES,
     ResolvedRole,
     Role,
     endpoint_url,
     model_name,
     model_pattern,
+    provider_key,
     resolve_role,
     variable,
 )
 from quotemem.core.platform_files import (
+    WorkspaceUnsafe,
     ensure_private_directory,
+    exclusive_owner,
     open_private_file,
+    replace_private,
     storage_path,
     validate_private_path,
 )
+from quotemem.core.settings_table import TABLE, given_value, read_start, start_value
 from quotemem.providers.config import DEFAULT_ADD_MODE, ProviderConfig
 from quotemem.store.metadata import StrictModel
 
@@ -67,10 +71,8 @@ ROUTED_KEYS: Final[Mapping[str, str]] = {
 type StructuredOutput = Literal["json_schema", "json_object"]
 type ReasoningParameters = Literal["off", "high", "none", "effort", "passthrough"]
 
-_STRUCTURED_OUTPUTS = frozenset(get_args(StructuredOutput.__value__))
-_REASONING = frozenset(get_args(ReasoningParameters.__value__))
-DEFAULT_REASONING_TOKENS: Final = 24_576
-"""The reasoning tokens ``high`` adds to every chat call's output bound
+DEFAULT_REASONING_TOKENS: Final = int(TABLE["chat_reasoning_tokens"].default)
+"""The reasoning tokens ``high`` adds to the output bound of a chat call that thinks
 (``quotemem.agent.routing``).
 
 DeepSeek v4.1 flash (1017) on DashScope at high effort, over one test conversation, a
@@ -81,7 +83,7 @@ tokens. A one-member judge reply bounded at 4,096 answer tokens then has 28,672 
 benchmark modes' four-member bound. At the 181 tokens a second measured, 24,576 reasoning
 tokens take about 136 s, so ``DEFAULT_REASONING_SECONDS`` usually ends a long reasoning
 reply first; the bound stops a faster runaway."""
-DEFAULT_REASONING_SECONDS: Final = 120.0
+DEFAULT_REASONING_SECONDS: Final = float(TABLE["chat_reasoning_seconds"].default)
 """How long ``high`` waits for one reasoning reply before asking again without thinking.
 
 In the same run 86 of 88 calls answered within it (extraction at most 108 s); two judge
@@ -90,17 +92,18 @@ thinking and answered in about 5 s. A call thus waits at most this long plus its
 without thinking. A call with a shorter time limit waits at most half of it, and at most
 that limit less 30 s, so the resend without thinking keeps time to answer
 (``quotemem.agent.routing``)."""
-_REASONING_TOKENS = (1_024, 131_072)
-_REASONING_SECONDS = (10.0, 900.0)
-_ADD_MODES = frozenset(get_args(AddMode))
+_CHAT_OPTIONS: Final = ("chat_structured_output", "chat_reasoning", "chat_reasoning_tokens",
+                        "chat_reasoning_seconds")
+_EMBED_OPTIONS: Final = ("embed_provider", "embed_timeout_seconds", "embed_send_dimensions",
+                         "embed_shorten")
+_COMMAND_SECONDS: Final = 30.0
+_LOCAL_SECONDS: Final = 120.0
+"""How long one batch of an embedding command, and of the local model, may take."""
 AGENT_ADD_MODE: Final[AddMode] = "agent"
 """The Add mode a new agent store is created with: long-lived memory from live chat.
 
 A store created before this default stored no mode and keeps ``DEFAULT_ADD_MODE``
 (``lean-local``); a store's frozen mode is never rewritten."""
-REVIEW_VARIABLE: Final = "QUOTEMEM_REVIEW"
-"""The variable selecting a new store's review (``ReviewMode``); ``--review`` overrides it."""
-_REVIEWS = frozenset(get_args(ReviewMode))
 
 
 @dataclass(frozen=True)
@@ -115,8 +118,8 @@ class ChatEndpoint:
             sends JSON mode and states the schema in a system message.
         reasoning: ``off`` (the default) asks for no extended thinking on every call
             (``thinking: {"type": "disabled"}``, no ``reasoning_effort``) and sends nothing
-            once the provider refuses that parameter; ``high`` asks every call for
-            thinking (``thinking: {"type": "enabled"}``) and requests
+            once the provider refuses that parameter; ``high`` asks every call that the core
+            does not send without it for thinking (``thinking: {"type": "enabled"}``) and requests
             ``reasoning_effort: "high"`` (accepted by DashScope; no effect of the effort was
             measurable there), adds ``reasoning_room`` to the call's output
             bound and asks again without thinking when the reasoning reply is cut off or
@@ -154,7 +157,9 @@ class EmbeddingEndpoint:
         send_dimensions: Send the store's dimension; models without that parameter
             return their native size, which is zero-padded when smaller.
         model_pattern: As for chat.
-        command: A local executable in place of HTTP, with exact model and dimensions.
+        command: A model on this computer in place of HTTP.
+        shorten: Keep the first numbers of a longer vector, as many as the store holds. Right
+            only for a model trained so that they stand alone (Matryoshka).
     """
 
     base_url: str
@@ -163,6 +168,7 @@ class EmbeddingEndpoint:
     send_dimensions: bool = True
     model_pattern: re.Pattern[str] | None = None
     command: EmbeddingCommand | LocalModel | None = None
+    shorten: bool = False
 
 
 class RoutedEnvironment(Mapping[str, str]):
@@ -206,42 +212,6 @@ class RoutedEnvironment(Mapping[str, str]):
         return len(self._values())
 
 
-def _value(environment: Mapping[str, str], *names: str) -> tuple[str, str] | None:
-    """The first nonblank variable among ``names``, with its name."""
-    for name in names:
-        value = environment.get(name, "").strip()
-        if value:
-            return name, value
-    return None
-
-
-def _choice[T: str](
-    environment: Mapping[str, str], name: str, allowed: frozenset[str], default: T,
-) -> T:
-    value = environment.get(name, "").strip()
-    if not value:
-        return default
-    if value not in allowed:
-        raise QuoteMemError("schema_invalid", f"{name} is one of {', '.join(sorted(allowed))}")
-    return cast(T, value)
-
-
-def _bounded(environment: Mapping[str, str], name: str, bounds: tuple[float, float],
-             default: float) -> float:
-    """A number variable within ``bounds``, else ``default`` when unset."""
-    value = environment.get(name, "").strip()
-    if not value:
-        return default
-    try:
-        number = float(value)
-    except ValueError:
-        number = math.nan
-    if not bounds[0] <= number <= bounds[1]:
-        raise QuoteMemError("schema_invalid",
-                            f"{name} is a number from {bounds[0]:g} to {bounds[1]:g}")
-    return number
-
-
 EMBED_ROLE_NAME: Final[Role] = "embed"
 HOST_SETTINGS: Final = frozenset({
     "QUOTEMEM_HOST_BASE_URL", "QUOTEMEM_HOST_MODEL", "QUOTEMEM_HOST_TOKEN",
@@ -256,15 +226,17 @@ def host_managed(environment: Mapping[str, str]) -> bool:
 
 def _role(environment: Mapping[str, str], role: Role) -> ResolvedRole:
     """Keep launch credentials separate from the normal cross-role key defaults."""
-    command = role == EMBED_ROLE_NAME and "QUOTEMEM_EMBED_COMMAND" in environment
+    command = role == EMBED_ROLE_NAME and given_value("embed_command", environment) is not None
     selector = "QUOTEMEM_EMBED_PROVIDER"
-    if role == EMBED_ROLE_NAME and environment.get(selector, "").strip() == LOCAL_PROVIDER:
+    if role == EMBED_ROLE_NAME and start_value("embed_provider", environment) == LOCAL_PROVIDER:
         if command or environment.get("QUOTEMEM_EMBED_BASE_URL", "").strip():
             raise QuoteMemError("schema_invalid", "Local embeddings cannot use an embedding "
                                 "command or URL. Remove that setting and retry")
-        if environment.get("QUOTEMEM_EMBED_MODEL", "").strip() not in ("", LOCAL_MODEL):
-            raise QuoteMemError("schema_invalid", f"Local embeddings require {LOCAL_MODEL}")
-        return ResolvedRole(role, LOCAL_PROVIDER, LOCAL_MODEL, "local://127.0.0.1", None, None,
+        model = LocalFiles.from_environment(environment).model
+        if environment.get("QUOTEMEM_EMBED_MODEL", "").strip() not in ("", model):
+            raise QuoteMemError("schema_invalid", f"The local embedding model is {model}. Remove "
+                                "QUOTEMEM_EMBED_MODEL or set it to this name")
+        return ResolvedRole(role, LOCAL_PROVIDER, model, "local://127.0.0.1", None, None,
                             None, {"model": selector, "base_url": selector})
     if not command and not host_managed(environment):
         return resolve_role(environment, role)
@@ -293,10 +265,8 @@ def _role(environment: Mapping[str, str], role: Role) -> ResolvedRole:
             raise QuoteMemError("schema_invalid", f"{url} must use loopback")
         sources["base_url"] = url
         auth = "QUOTEMEM_HOST_TOKEN" if host else "QUOTEMEM_EMBED_API_KEY"
-        key = environment.get(auth) or None
-        if key:
-            if not _visible_ascii(key):
-                raise QuoteMemError("schema_invalid", f"{auth} must be visible ASCII")
+        if environment.get(auth):
+            key = provider_key(environment[auth], auth)
             sources["api_key"] = auth
         elif not host and target.host not in LOOPBACK_HOSTS:
             raise QuoteMemError("provider_unavailable", f"Set {auth} for remote embeddings")
@@ -307,36 +277,38 @@ def _role(environment: Mapping[str, str], role: Role) -> ResolvedRole:
     return ResolvedRole(role, "custom", model, base, key, pattern, None, sources)
 
 
-def describe_endpoints(environment: Mapping[str, str]) -> dict[str, object]:
+def resolve_roles(environment: Mapping[str, str]) -> dict[Role, ResolvedRole]:
+    """Each role as this service resolves it."""
+    return {role: _role(environment, role) for role in ROLES}
+
+
+def describe_endpoints(environment: Mapping[str, str]) -> dict[Role, dict[str, object]]:
     """The resolved service roles without credentials or command arguments."""
-    return {role: _role(environment, role).describe() for role in ROLES}
+    return {role: found.describe() for role, found in resolve_roles(environment).items()}
 
 
 def _keyed(resolved: ResolvedRole) -> str:
+    """The key a role is asked with. A server on this computer may have none."""
+    if resolved.keyless:
+        return ""
     if resolved.api_key is None:
         raise QuoteMemError("provider_unavailable",
-                            f"Set {variable(resolved.role, 'API_KEY')} or the provider's key")
+                            f"Set {variable(resolved.role, 'API_KEY')} or the provider's key, or "
+                            "save your keys with `quotemem setup`")
     return resolved.api_key
 
 
 def _chat_endpoint(environment: Mapping[str, str], resolved: ResolvedRole) -> ChatEndpoint:
     managed = host_managed(environment)
+    options = read_start({}, environment, only=_CHAT_OPTIONS)
     return ChatEndpoint(
         base_url=resolved.base_url, model=resolved.model, managed=managed,
         api_key=(resolved.api_key or "") if managed else _keyed(resolved),
-        structured_output=_choice(
-            environment, "QUOTEMEM_CHAT_STRUCTURED_OUTPUT", _STRUCTURED_OUTPUTS,
-            cast(StructuredOutput, "json_schema"),
-        ),
-        reasoning=_choice(
-            environment, "QUOTEMEM_CHAT_REASONING", _REASONING,
-            cast(ReasoningParameters, "off"),
-        ),
+        structured_output=cast(StructuredOutput, options["chat_structured_output"]),
+        reasoning=cast(ReasoningParameters, options["chat_reasoning"]),
         model_pattern=resolved.pattern,
-        reasoning_room=int(_bounded(environment, "QUOTEMEM_CHAT_REASONING_TOKENS",
-                                    _REASONING_TOKENS, DEFAULT_REASONING_TOKENS)),
-        reasoning_wait=_bounded(environment, "QUOTEMEM_CHAT_REASONING_SECONDS",
-                                _REASONING_SECONDS, DEFAULT_REASONING_SECONDS),
+        reasoning_room=int(options["chat_reasoning_tokens"]),
+        reasoning_wait=float(options["chat_reasoning_seconds"]),
     )
 
 
@@ -346,7 +318,7 @@ def resolve_endpoints(environment: Mapping[str, str]) -> tuple[ChatEndpoint, Emb
     Each role resolves its preset, model and provider (``core/model_identity.resolve_role``):
     DeepSeek v4.1 flash and ``qwen3.7-text-embedding`` on Model Studio unless configured.
     The structured-output and reasoning settings (``QUOTEMEM_CHAT_*``) apply to chat and the
-    judge; ``QUOTEMEM_EMBED_SEND_DIMENSIONS`` to embeddings.
+    judge; ``QUOTEMEM_EMBED_SEND_DIMENSIONS`` and ``QUOTEMEM_EMBED_SHORTEN`` to embeddings.
 
     Raises:
         QuoteMemError: ``provider_unavailable`` naming a missing key, or ``schema_invalid``
@@ -354,22 +326,15 @@ def resolve_endpoints(environment: Mapping[str, str]) -> tuple[ChatEndpoint, Emb
     """
     chat = _chat_endpoint(environment, _role(environment, "chat"))
     embed = _role(environment, EMBED_ROLE_NAME)
+    options = read_start({}, environment, only=_EMBED_OPTIONS)
+    timeout = options.amount("embed_timeout_seconds")
     command: EmbeddingCommand | LocalModel | None = None
     if embed.provider == LOCAL_PROVIDER:
-        timeout = _bounded(environment, "QUOTEMEM_EMBED_TIMEOUT_SECONDS", (0.01, 900), 120)
-        source = environment.get("QUOTEMEM_LOCAL_MODEL_SOURCE", "").strip()
-        try:
-            command = LocalModel(timeout, ModelSource(source or ModelSource.HUGGING_FACE))
-        except ValueError:
-            raise QuoteMemError("schema_invalid", "QUOTEMEM_LOCAL_MODEL_SOURCE must be "
-                                "huggingface or modelscope") from None
-    elif "QUOTEMEM_EMBED_COMMAND" in environment:
-        timeout = _bounded(environment, "QUOTEMEM_EMBED_TIMEOUT_SECONDS", (0.01, 900), 30)
-        command = EmbeddingCommand.from_environment(environment, embed.model, timeout)
-    send = environment.get("QUOTEMEM_EMBED_SEND_DIMENSIONS", "").strip().lower()
-    if send not in {"", "true", "false", "1", "0"}:
-        raise QuoteMemError("schema_invalid", "QUOTEMEM_EMBED_SEND_DIMENSIONS is true or false")
-    send_dimensions = send not in {"false", "0"}
+        command = LocalModel(timeout or _LOCAL_SECONDS, LocalFiles.from_environment(environment))
+    elif given_value("embed_command", environment) is not None:
+        command = EmbeddingCommand.from_environment(environment, embed.model,
+                                                    timeout or _COMMAND_SECONDS)
+    send_dimensions = options.on("embed_send_dimensions")
     if command and not send_dimensions:
         setting = ("QUOTEMEM_EMBED_COMMAND" if isinstance(command, EmbeddingCommand)
                    else "QUOTEMEM_EMBED_PROVIDER=local")
@@ -378,6 +343,7 @@ def resolve_endpoints(environment: Mapping[str, str]) -> tuple[ChatEndpoint, Emb
         base_url=embed.base_url, model=embed.model, command=command,
         api_key=(embed.api_key or "") if command or chat.managed else _keyed(embed),
         send_dimensions=send_dimensions, model_pattern=embed.pattern,
+        shorten=options.on("embed_shorten"),
     )
     return chat, embedding
 
@@ -389,57 +355,50 @@ def resolve_judge(environment: Mapping[str, str]) -> ChatEndpoint | None:
     Raises:
         QuoteMemError: As ``resolve_endpoints``.
     """
-    if host_managed(environment):
-        return None
-    if not any(environment.get(variable("judge", setting), "").strip()
-               for setting in ("PROVIDER", "MODEL", "BASE_URL", "API_KEY", "MODEL_PATTERN")):
-        return None
-    return _chat_endpoint(environment, resolve_role(environment, "judge"))
+    return _chat_endpoint(environment, resolve_role(environment, "judge")) if (
+        judge_apart(environment)) else None
 
 
-def resolve_review(
-    requested: ReviewMode | None, environment: Mapping[str, str],
-) -> ReviewMode | None:
-    """The review a start asks for: ``--review``, else ``QUOTEMEM_REVIEW``, else None.
+def judge_apart(environment: Mapping[str, str]) -> bool:
+    """Whether the judge has a setting of its own; without one it follows chat."""
+    return not host_managed(environment) and any(
+        environment.get(name, "").strip() for name in VARIABLES["judge"].values())
 
-    None keeps an existing store's review and gives a new store ``standard``.
 
-    Raises:
-        QuoteMemError: ``schema_invalid`` naming the values when either is not a review.
-    """
-    if requested is not None:
-        if requested not in _REVIEWS:
-            raise QuoteMemError("schema_invalid", "--review is one of fast, standard or full")
-        return requested
-    value = environment.get(REVIEW_VARIABLE, "").strip().lower()
-    if not value:
-        return None
-    if value not in _REVIEWS:
-        raise QuoteMemError("schema_invalid", f"{REVIEW_VARIABLE} is one of fast, standard or full")
-    return cast(ReviewMode, value)
+def embeds_here(environment: Mapping[str, str]) -> bool:
+    """Whether a program on this computer makes the vectors: the local model or a command."""
+    return given_value("embed_command", environment) is not None or (
+        start_value("embed_provider", environment) == LOCAL_PROVIDER)
 
 
 def default_data_dir(environment: Mapping[str, str]) -> Path:
     """``QUOTEMEM_DATA_DIR``, else ``$XDG_DATA_HOME/quotemem``, else ~/.local/share/quotemem."""
-    configured = environment.get("QUOTEMEM_DATA_DIR", "").strip()
+    configured = start_value("data_dir", environment)
     if configured:
         return storage_path(Path(configured).expanduser())
     base = environment.get("XDG_DATA_HOME", "").strip()
     return storage_path((Path(base) if base else Path.home() / ".local" / "share") / "quotemem")
 
 
-def prepare_data_dir(data_dir: Path) -> Path:
+RESTORING: Final = "restoring"
+"""A file in a data folder while ``quotemem cloud restore`` fills it; the last thing to go."""
+
+
+def prepare_data_dir(data_dir: Path, *, restoring: bool = False) -> Path:
     """Create the private data directory and its workspace directory.
 
     Args:
         data_dir: The agent data directory; its parents are created as needed.
+        restoring: For the restore itself, which may find its own mark (`RESTORING`).
 
     Returns:
         The private workspace directory inside it.
 
     Raises:
-        QuoteMemError: ``workspace_unsafe`` when an existing directory is not private to
-            this user; it is never repaired.
+        QuoteMemError: ``workspace_unsafe`` (`WorkspaceUnsafe`) for a folder that cannot hold
+            memories; one of QuoteMem's that other accounts may open is closed to them.
+            ``cloud_restore_unfinished`` for a folder that a restore fills, or was filling when
+            it was cut off.
     """
     data_dir = storage_path(data_dir.expanduser())
     workspace = data_dir / "workspace"
@@ -453,28 +412,30 @@ def prepare_data_dir(data_dir: Path) -> Path:
         code = getattr(error, "winerror", None)
         if code == 206 or (code in (3, 123) and any(
                 len(part.encode("utf-16-le")) > 2 * 255 for part in data_dir.parts)):
-            raise QuoteMemError(
-                "workspace_unsafe",
+            raise WorkspaceUnsafe(
+                "path_too_long",
                 "Windows refused the length of the data folder name. "
                 "Choose a shorter path with --data-dir or QUOTEMEM_DATA_DIR and try again.",
             ) from error
         raise
+    if not restoring and (data_dir / RESTORING).exists():
+        raise QuoteMemError(
+            "cloud_restore_unfinished",
+            "A restore from the cloud copy into this folder is still running or was cut off. "
+            "Let it end, run the same quotemem cloud restore again, or name another folder with "
+            "--data-dir")
     return workspace
 
 
-def _visible_ascii(value: str) -> bool:
-    return bool(value) and all(0x21 <= ord(character) <= 0x7E for character in value)
-
-
-MIN_TOKEN_LENGTH = 24
-
-
-def _validate_listener_token(token: str, source: str) -> None:
-    if len(token) < MIN_TOKEN_LENGTH or not _visible_ascii(token):
+def _token_in(path: Path) -> str:
+    """The token the private file ``path`` holds."""
+    descriptor = open_private_file(path, os.O_RDONLY)
+    with os.fdopen(descriptor, "r", encoding="ascii") as stream:
+        token = TABLE["token"].read(stream.read())
+    if token is None:
         raise QuoteMemError(
-            "schema_invalid", f"{source} must be at least {MIN_TOKEN_LENGTH} visible ASCII "
-            "characters. Use a randomly generated token",
-        )
+            "schema_invalid", f"The token in {path} is not {TABLE['token'].words}")
+    return token
 
 
 def load_token(data_dir: Path, environment: Mapping[str, str]) -> tuple[str, str]:
@@ -487,22 +448,20 @@ def load_token(data_dir: Path, environment: Mapping[str, str]) -> tuple[str, str
         (token, source), the source being the variable name or ``file``.
 
     Raises:
-        QuoteMemError: ``schema_invalid`` when a token is too short or is not visible ASCII.
+        QuoteMemError: ``schema_invalid`` for a token that the setting does not take,
+            ``workspace_locked`` when another process holds the store of a folder without one.
+        OSError: When the file cannot be written; then there is none.
     """
-    configured = _value(environment, "QUOTEMEM_TOKEN", "QUOTEMEM_HTTP_AUTH_SECRET")
+    configured = given_value("token", environment)
     if configured is not None:
-        _validate_listener_token(configured[1], configured[0])
-        return configured[1], configured[0]
+        return configured.value, configured.said
     path = data_dir / "token"
     if not (path.exists() or path.is_symlink()):
-        descriptor = open_private_file(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        with os.fdopen(descriptor, "w", encoding="ascii") as stream:
-            stream.write(secrets.token_urlsafe(32) + "\n")
-    descriptor = open_private_file(path, os.O_RDONLY)
-    with os.fdopen(descriptor, "r", encoding="ascii") as stream:
-        token = stream.read().strip()
-    _validate_listener_token(token, "The token file's token")
-    return token, "file"
+        # Under the store's lock: of two first starts at the same time one makes the token.
+        with exclusive_owner(data_dir / "workspace"):
+            if not (path.exists() or path.is_symlink()):
+                replace_private(path, secrets.token_urlsafe(32).encode("ascii") + b"\n")
+    return _token_in(path), "file"
 
 
 def token_source(data_dir: Path, environment: Mapping[str, str]) -> str:
@@ -513,18 +472,15 @@ def token_source(data_dir: Path, environment: Mapping[str, str]) -> str:
         when the first ``quotemem serve`` would create it.
 
     Raises:
-        QuoteMemError: ``schema_invalid`` when a token is too short or is not visible ASCII.
+        QuoteMemError: ``schema_invalid`` for a token that the setting does not take.
     """
-    configured = _value(environment, "QUOTEMEM_TOKEN", "QUOTEMEM_HTTP_AUTH_SECRET")
+    configured = given_value("token", environment)
     if configured is not None:
-        _validate_listener_token(configured[1], configured[0])
-        return configured[0]
+        return configured.said
     path = data_dir / "token"
     if not (path.exists() or path.is_symlink()):
         return "generate"
-    descriptor = open_private_file(path, os.O_RDONLY)
-    with os.fdopen(descriptor, "r", encoding="ascii") as stream:
-        _validate_listener_token(stream.read().strip(), "The token file's token")
+    _token_in(path)
     return "file"
 
 
@@ -538,26 +494,39 @@ def read_token(data_dir: Path, environment: Mapping[str, str]) -> str:
     if source == "generate":
         raise QuoteMemError(
             "authentication_failed",
-            "No token: pass the service's --data-dir (or set QUOTEMEM_DATA_DIR), or set "
-            "QUOTEMEM_TOKEN_FILE to a file holding the service's token",
+            f"No token is in {data_dir}: the memory service makes it when it first starts, so "
+            "start it once (`quotemem start`, or `quotemem serve`). If yours keeps its data in "
+            "another folder, name that folder with --data-dir (or set QUOTEMEM_DATA_DIR), or a "
+            "file that holds its token with QUOTEMEM_TOKEN_FILE",
         )
     return load_token(data_dir, environment)[0]
+
+
+def no_store(data_dir: Path) -> QuoteMemError:
+    """``reference_missing`` for a data directory that holds no store, with what to do."""
+    return QuoteMemError(
+        "reference_missing",
+        f"No QuoteMem store is in {data_dir}: the memory service makes it when it first "
+        "starts, so start it once (`quotemem start`, or `quotemem serve`), or name the store's "
+        "folder with --data-dir (or set QUOTEMEM_DATA_DIR)",
+    )
 
 
 def inspect_store(
     data_dir: Path, *, embedding_model: str, dimensions: Literal[1024, 2048] | None,
     add_mode: AddMode | None, review: ReviewMode | None = None,
 ) -> tuple[dict[str, object], Literal[1024, 2048]]:
-    """Check an agent data directory as ``quotemem serve`` would open it, read-only.
+    """Check an agent data directory as ``quotemem serve`` would open it.
 
     Nothing is created, bound or written: an absent directory, binding or
-    workspace is reported as what the first serve would create.
+    workspace is reported as what the first serve would create. A folder that other
+    accounts may open is closed to them, as the start does.
 
     Returns:
         (the report, the vector dimension the store has or would be created with).
 
     Raises:
-        QuoteMemError: ``workspace_unsafe`` for a directory that is not private,
+        QuoteMemError: ``workspace_unsafe`` for a directory that cannot hold memories,
             ``workspace_binding_mismatch`` for a store bound to another embedding
             model, dimension, Add mode or review, ``schema_invalid`` for a malformed file
             or a review the Add mode cannot take.
@@ -581,7 +550,7 @@ def inspect_store(
     if binding is not None:
         check_binding(binding, embedding_model=embedding_model,
                       dimensions=config.embedding_dimensions)
-        report["binding"] = describe_binding(binding)
+        report["binding"] = binding.model_dump()
     report["state"] = "existing" if stored_provider_config(workspace) is not None else "unopened"
     report.update(dimensions=config.embedding_dimensions,
                   add_mode=config.add_mode or DEFAULT_ADD_MODE, review=config.review_mode)
@@ -611,15 +580,7 @@ class AgentBindingV1(StrictModel):
 
 
 def _write_binding(path: Path, binding: AgentBindingV1) -> None:
-    staged = path.with_name(path.name + ".tmp")
-    if staged.exists():
-        staged.unlink()
-    descriptor = open_private_file(staged, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-    with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-        stream.write(binding.model_dump_json(indent=2) + "\n")
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.replace(staged, path)
+    replace_private(path, (binding.model_dump_json(indent=2) + "\n").encode("utf-8"))
 
 
 def read_binding(data_dir: Path) -> AgentBindingV1 | None:
@@ -672,7 +633,7 @@ def bind_store(
             another embedding model or dimension; ``schema_invalid`` for a
             malformed file.
     """
-    now = time.time_ns() // 1_000_000 if clock_ms is None else clock_ms
+    now = now_ms() if clock_ms is None else clock_ms
     path = data_dir / "agent.json"
     binding = read_binding(data_dir)
     if binding is None:
@@ -689,6 +650,22 @@ def bind_store(
     return binding
 
 
+def _stored(workspace: Path) -> WorkspaceConfiguration | None:
+    path = workspace / "workspace.json"
+    if not (path.exists() or path.is_symlink()):
+        return None
+    descriptor = open_private_file(path, os.O_RDONLY)
+    with os.fdopen(descriptor, "rb") as stream:
+        return WorkspaceConfiguration.model_validate_json(stream.read())
+
+
+def stored_identity(workspace: Path) -> str | None:
+    """What tells the store of ``workspace`` from every other one, else None when new. A copy of
+    the folder has the same."""
+    configuration = _stored(workspace)
+    return None if configuration is None else configuration.db_uuid
+
+
 def stored_provider_config(workspace: Path) -> ProviderConfig | None:
     """The provider configuration of an existing agent workspace, else None when new.
 
@@ -696,12 +673,10 @@ def stored_provider_config(workspace: Path) -> ProviderConfig | None:
         QuoteMemError: ``workspace_binding_mismatch`` when the workspace was not made by
             the agent profile.
     """
-    path = workspace / "workspace.json"
-    if not (path.exists() or path.is_symlink()):
+    configuration = _stored(workspace)
+    if configuration is None:
         return None
-    descriptor = open_private_file(path, os.O_RDONLY)
-    with os.fdopen(descriptor, "rb") as stream:
-        stored = WorkspaceConfiguration.model_validate_json(stream.read()).providers
+    stored = configuration.providers
     if (stored.openai_base_url, stored.model_studio_base_url) != (
         CANONICAL_CHAT_BASE_URL, CANONICAL_EMBEDDING_BASE_URL,
     ):
@@ -722,13 +697,9 @@ def agent_provider_config(
     the ``standard`` review, which is stored as None.
 
     Raises:
-        QuoteMemError: ``schema_invalid`` for an unknown Add mode or review, or for a review
-            other than the one the ``full`` or ``lean-local`` Add mode carries out.
+        QuoteMemError: ``schema_invalid`` for a review other than the one the ``full`` or
+            ``lean-local`` Add mode carries out.
     """
-    if add_mode is not None and add_mode not in _ADD_MODES:
-        raise QuoteMemError("schema_invalid", "The Add mode is invalid")
-    if review is not None and review not in _REVIEWS:
-        raise QuoteMemError("schema_invalid", f"{REVIEW_VARIABLE} is one of fast, standard or full")
     mode = add_mode or AGENT_ADD_MODE
     config = ProviderConfig(
         profile="bench", embedding_dimensions=dimensions,
@@ -740,7 +711,7 @@ def agent_provider_config(
         raise QuoteMemError(
             "schema_invalid",
             f"The {mode} Add mode always reviews {config.review_mode}; --review and "
-            f"{REVIEW_VARIABLE} choose the review of the agent Add mode",
+            "QUOTEMEM_REVIEW choose the review of the agent Add mode",
         )
     return config
 
@@ -760,8 +731,7 @@ def store_provider_config(
         dimensions: A requested dimension; None takes the store's (1024 when new).
         add_mode: A requested Add mode; None takes the store's (``AGENT_ADD_MODE`` when
             new; ``DEFAULT_ADD_MODE`` for an existing store that stored none).
-        review: A requested review (``resolve_review``); None takes the store's
-            (``standard`` when new).
+        review: A requested review; None takes the store's (``standard`` when new).
 
     Raises:
         QuoteMemError: ``workspace_binding_mismatch`` when a request differs from an
@@ -781,14 +751,10 @@ def store_provider_config(
         raise QuoteMemError(
             "workspace_binding_mismatch",
             f"This store was created with review {stored.review_mode}, which is fixed for "
-            f"the store; unset {REVIEW_VARIABLE} and --review (or set {stored.review_mode}) "
-            f"to keep it. Within the same release, switch with "
+            f"the store; unset QUOTEMEM_REVIEW and --review (or set {stored.review_mode}) "
+            f"to keep it. To switch, rebuild it with this release: "
             f"`quotemem rebuild --from <this data dir> --to "
-            f"<new data dir> --review {review}`",
+            f"<new data dir> --review {review}"
+            f"{'' if stored.add_mode == AGENT_ADD_MODE else f' --add-mode {AGENT_ADD_MODE}'}`",
         )
     return stored
-
-
-def describe_binding(binding: AgentBindingV1) -> dict[str, object]:
-    """A JSON-ready view of the binding."""
-    return cast(dict[str, object], json.loads(binding.model_dump_json()))

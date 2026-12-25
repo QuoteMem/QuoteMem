@@ -9,8 +9,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 
-import { CONVERSATION_MAX_BYTES, alignTurns, conversationTurns, cursorStampTime, lastAssistantReply, lastAssistantText, promptHead, readConversation, replyFromLines, replyFromSteps, turnReply, turnsFromLines } from '../index.mjs';
-import { tempDir } from './helpers.mjs';
+import {
+  CONVERSATION_MAX_BYTES, HookMemory, alignTurns, conversationTurns, cursorStampTime,
+  lastAssistantReply, lastAssistantText, promptHead, readConversation, replyFromLines,
+  replyFromSteps, sha16, turnReply, turnsFromLines,
+} from '../index.mjs';
+import { DOWN_URL, memoryLog, tempDir, testSettings } from './helpers.mjs';
 
 const root = tempDir('qm-transcript-');
 let seq = 0;
@@ -230,7 +234,7 @@ test('alignTurns: the longest in-order match, the earliest where several fit', (
 
 test('the time markers follow QUOTEMEM_STATE_DIR when it is set, and ~/.quotemem keeps them too', async () => {
   const { forgottenFile, forgottenFiles } = await import('../forget.mjs');
-  const owner = { url: 'http://127.0.0.1:9', userId: 'quei' };
+  const owner = { url: DOWN_URL, userId: 'quei' };
   const u = path.resolve('/home/u');
   const at = (extra = {}) => ({ HOME: u, USERPROFILE: u, ...extra });
   const dirs = (env) => forgottenFiles(env, owner).map((file) => path.dirname(file));
@@ -265,7 +269,7 @@ test('legacy replay data is discarded while recent messages stay protected', asy
   const { forgottenFile, pruneForgotten } = await import('../forget.mjs');
   const home = tempDir('qm-replay-');
   const env = { HOME: home, USERPROFILE: home };
-  const owner = { url: 'http://127.0.0.1:9', userId: 'quei' };
+  const owner = { url: DOWN_URL, userId: 'quei' };
   const file = forgottenFile(env, owner);
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const at = Date.now();
@@ -274,4 +278,41 @@ test('legacy replay data is discarded while recent messages stay protected', asy
   assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).items, [{ at }]);
   pruneForgotten(env, owner, at + 8 * 86400000);
   assert.equal(fs.existsSync(file), false);
+});
+
+// ------------------------------------ a whole chat read again (HookMemory.catchUp)
+
+test('a chat read again keeps its request ids, also in a new state folder', async () => {
+  const chat = file(jsonl([
+    user('I prefer tabs over spaces.'), assistant('Noted, "tabs".'),
+    user('My dog is called Rex.\nHe is old.'), assistant('Nice name.'),
+  ]), 'again.jsonl');
+  const read = async (stateDir, before = null) => {
+    const settings = await testSettings(DOWN_URL, stateDir, {
+      captureEvery: 1, recall: 'off',
+    });
+    const memory = new HookMemory({
+      settings, log: memoryLog(), host: 'test', env: { HOME: stateDir },
+    });
+    memory.flush = () => {};
+    if (before) before(memory.fileOf('test:c'));
+    const queued = await memory.catchUp({ session: 'c', file: chat, completed: true });
+    const ids = memory.queue.entries()
+      .map((entry) => JSON.parse(fs.readFileSync(entry.file, 'utf8')).request_id);
+    return { queued, ids, state: fs.readFileSync(memory.fileOf('test:c'), 'utf8') };
+  };
+  const first = await read(tempDir('qm-again-'));
+  assert.equal(first.queued, 2);
+  // What an earlier release made of the first turn.
+  const turn = [['user', 'I prefer tabs over spaces.'], ['assistant', 'Noted, "tabs".']];
+  assert.equal(first.ids[0], `test:c:x1-1:${sha16(turn)}`);
+  // The state folder is lost: every turn is sent again under its own id.
+  assert.deepEqual((await read(tempDir('qm-again-'))).ids, first.ids);
+  // Only its key is lost: the place in the chat still holds, and nothing is sent.
+  const again = await read(tempDir('qm-again-'), (to) => {
+    fs.mkdirSync(path.dirname(to), { recursive: true });
+    fs.writeFileSync(to, first.state);
+  });
+  assert.equal(again.queued, 0);
+  assert.deepEqual(again.ids, []);
 });

@@ -10,7 +10,7 @@ content-free cause.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any, Final, Literal
 
 from quotemem.core.add_outcome import AddCompletionRecordV1
@@ -26,7 +26,6 @@ from quotemem.core.controls import (
     RequestCompletionPolicyV2,
 )
 from quotemem.core.errors import QuoteMemError
-from quotemem.core.extraction_bounds import ExtractionRefusalDetailV1
 from quotemem.core.identity import integrity_digest
 from quotemem.core.query import ScopeV1
 from quotemem.core.request_budget import (
@@ -46,7 +45,6 @@ from quotemem.store.domain import DOMAIN_ADAPTERS
 if TYPE_CHECKING:
     from quotemem.ingestion.service import AddReceipt
     from quotemem.service.bench_workers import RetiredOwnerJoined
-    from quotemem.store.finalize_ticket import FinalizeLeaseTicket
     from quotemem.store.read_model import StoreReadModel
     from quotemem.store.writer import RowWrite, Writer
 
@@ -360,7 +358,8 @@ def completed_prefix(
 
 
 def read_budget(writer: Writer, scope: ScopeV1, owner_run_id: str) -> ControlRowV1 | None:
-    """Read an exact current owner budget; waiter joins never change it."""
+    """Read an exact current owner budget; waiter joins never change it. An owner whose cycle
+    was set aside (``store.set_aside``) has none any more."""
     with writer.mutex:
         row = _control(writer, f"finalize_budget:{scope.scope_id}")
         if row is None or not isinstance(row.value, FinalizeBudgetV2 | FinalizeBudgetRefusalV4) or (
@@ -385,6 +384,8 @@ def read_budget(writer: Writer, scope: ScopeV1, owner_run_id: str) -> ControlRow
         ):
             raise QuoteMemError("binding_mismatch",
                                 "Finalize budget changed admitted privacy epochs")
+        if (owner["status"], owner["failure_code"]) == ("failed", "input_abandoned"):
+            return None
         if isinstance(value, FinalizeBudgetRefusalV4) and (
             owner["status"], owner["failure_code"], owner["attempt"],
         ) != ("manual_attention", REFUSED_OWNER_FAILURE_CODE, value.owner_attempt):
@@ -511,27 +512,6 @@ def failure_cause(
     return None
 
 
-def owner_failure_cause(writer: Writer, scope: ScopeV1, owner_run_id: str) -> FailureCause | None:
-    """Read the owner's durable stop record and map it with ``failure_cause``.
-
-    The caller reports the result (V3 inspection); no second copy is stored.
-    """
-    with writer.mutex:
-        row = read_budget(writer, scope, owner_run_id)
-        owner = writer.get_row("run", owner_run_id)
-        if owner is None or (owner["scope_kind"], owner["scope_id"]) != (
-            scope.scope_kind, scope.scope_id,
-        ):
-            raise QuoteMemError("binding_mismatch", "Failure cause lost its scoped owner")
-        return failure_cause(
-            quarantined=writer.is_scope_quarantined(scope.scope_id),
-            budget_state=None if row is None else row.value.model_dump(mode="json")["state"],
-            provider_paused=(owner["status"], owner["failure_code"]) == (
-                "manual_attention", "provider_error",
-            ),
-        )
-
-
 def _recovery_allowance(writer: Writer, scope: ScopeV1, work_budget_ms: int | None) -> int:
     """Select one explicit recovery's allowance without changing the frozen policy.
 
@@ -543,6 +523,13 @@ def _recovery_allowance(writer: Writer, scope: ScopeV1, work_budget_ms: int | No
     return policy.value.work_budget_ms if work_budget_ms is None else (
         RequestCompletionPolicyV2(work_budget_ms=work_budget_ms).work_budget_ms
     )
+
+
+def next_attempt(owner: Mapping[str, Any]) -> int:
+    """The attempt a stopped owner goes on with. An attempt counts the executions over the
+    input the owner froze, so an owner that stopped before it froze one goes on as the first,
+    whatever its row counted (every later attempt must hold its frozen input)."""
+    return 0 if owner["input_ref"] is None else owner["attempt"] + 1
 
 
 def resume_refused_budget_row(
@@ -589,7 +576,7 @@ def resume_refused_budget_row(
         raise QuoteMemError("operation_conflict", "Refusal recovery changed privacy authority")
     active = FinalizeBudgetV2.model_validate({
         **value.model_dump(mode="json", include=set(FinalizeBudgetV2.model_fields)),
-        "contract_version": 2, "state": "active", "owner_attempt": owner["attempt"] + 1,
+        "contract_version": 2, "state": "active", "owner_attempt": next_attempt(owner),
         "recovery_count": value.recovery_count + 1, "admitted_at": now,
         "deadline_at": now + _recovery_allowance(writer, scope, work_budget_ms),
     })
@@ -643,70 +630,6 @@ def exhaust_budget(
             [RowWrite("control", updated)], None,
         )
         writer.write_plan(plan)
-
-
-def refuse_budget(
-    writer: Writer, ticket: FinalizeLeaseTicket, *, unit_no: int,
-    refusal: ExtractionRefusalDetailV1, clock: Callable[[], int],
-) -> ControlRowV1:
-    """Stop the held owner on a unit's whole-output fault.
-
-    Under one Writer scope the owner's active allowance becomes its refused
-    record (``FinalizeBudgetRefusalV4``: the allowance's fields, the refused
-    ``unit_no`` and its content-free detail) and the owner Run moves to
-    ``manual_attention`` with ``REFUSED_OWNER_FAILURE_CODE``. The lease stays
-    held and nothing in the prefix commits; the refused owner's requests get 422
-    ``extraction_refused`` and its successors 409 ``repair_required`` until an
-    explicit V3 resume (``resume_refused_budget_row``). The stopped owner's
-    cycle no longer passes the Writer's fence, so it cannot refuse again.
-
-    Args:
-        writer: The sole Writer.
-        ticket: The held owner's issued cycle.
-        unit_no: The refused unit within the owner.
-        refusal: That unit's whole-output fault.
-        clock: Trusted millisecond action clock.
-
-    Returns:
-        The refused budget Control.
-
-    Raises:
-        QuoteMemError: ``operation_conflict`` when the owner's allowance already ended
-            (exhausted or past its deadline) or the owner is not running;
-            ``binding_mismatch`` without the owner's budget or with a refused one;
-            ``lease_lost`` for a lost or stopped cycle.
-    """
-    from quotemem.store.writer import RowWrite
-
-    with writer.write_scope():
-        run, _, _ = writer.read_finalize_fences(ticket)
-        scope = ScopeV1(scope_kind=run["scope_kind"], scope_id=run["scope_id"])
-        row = read_budget(writer, scope, ticket.owner_run_id)
-        if row is None:
-            raise QuoteMemError("binding_mismatch", "Refusal requires the owner's budget")
-        value = row.value
-        if not isinstance(value, FinalizeBudgetV2):
-            raise QuoteMemError("binding_mismatch", "Owner budget changed its contract")
-        now = clock()
-        if value.state != "active" or now >= value.deadline_at or run["status"] != "running":
-            raise QuoteMemError("operation_conflict", "Refusal requires the owner's live allowance")
-        refused = FinalizeBudgetRefusalV4.model_validate({
-            **value.model_dump(mode="json", exclude={"contract_version", "state"}),
-            "unit_no": unit_no, "refusal": refusal.model_dump(mode="json"),
-        })
-        name = f"finalize_budget:{scope.scope_id}"
-        updated = writer.materialize_control(
-            name, refused.model_dump(mode="json"), row.version + 1, now, ticket.owner_run_id,
-        )
-        run.update(
-            status="manual_attention", failure_code=REFUSED_OWNER_FAILURE_CODE,
-            updated_at=now, finished_at=None,
-        )
-        stopped = writer.parse_row("run", run)
-        rows = [RowWrite("control", updated), RowWrite("run", stopped)]
-        _, plan = writer.plan_rows(rows, None)
-        writer.write_plan(plan)
-        return ControlRowV1.model_validate(updated.model_dump(mode="json"))
 
 
 def resume_budget(
@@ -769,7 +692,7 @@ def resume_budget(
         if not frozen and owner["attempt"] != 0:
             raise QuoteMemError("binding_mismatch",
                                 "An unfrozen owner cannot have resumed execution")
-        attempt = owner["attempt"] + int(frozen)
+        attempt = next_attempt(owner)
         renewed = writer.materialize_control(lease.key, {
             **lease.value.model_dump(mode="json"), "heartbeat_at": now,
         }, lease.version + 1, now, value.owner_run_id)
@@ -791,4 +714,3 @@ def resume_budget(
             rows, None,
         )
         writer.write_plan(plan)
-

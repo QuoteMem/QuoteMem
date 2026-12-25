@@ -63,7 +63,7 @@ from quotemem.store.row_proofs import activation_mode
 
 if TYPE_CHECKING:
     from quotemem.core.forget_state import ForgetRewordV1
-    from quotemem.store.snapshot_rows import ColdRevisions
+    from quotemem.store.snapshot_rows import ColdRows
     from quotemem.store.writer import RowDelete, RowWrite, Writer
 
 Row = dict[str, Any]
@@ -98,10 +98,6 @@ class TxnRows:
     run_id: str
     written: dict[tuple[str, str], Row] = field(default_factory=dict[tuple[str, str], Row])
     deleted: dict[tuple[str, str], Row] = field(default_factory=dict[tuple[str, str], Row])
-    reseals: list[tuple[str, str]] = field(default_factory=list[tuple[str, str]])
-    """The stored rows to keep sealed (``store.sealed_rows``), in order: not written rows, so
-    not validated, stamped, published or read back by `get` and `merged`, which keep returning
-    the logical rows. ``Writer.commit_reseals`` stores them."""
     _names_apart: bool | None = field(default=None, init=False, repr=False)
     """`names_apart`, once asked."""
     add_masks: dict[str, tuple[tuple[int, int], ...]] = field(
@@ -134,11 +130,6 @@ class TxnRows:
             self.deleted[key] = stored
         elif not written:
             raise QuoteMemError("reference_missing", "A deleted row does not exist")
-
-    def reseal(self, kind: str, object_id: str) -> None:
-        """Keep a stored row sealed (`reseals`); its logical row is unchanged."""
-        if (kind, object_id) not in self.reseals:
-            self.reseals.append((kind, object_id))
 
     def heads(self, items: Iterable[Row], *,
               sources: bool = False) -> Iterator[tuple[Row, Row | None]]:
@@ -361,40 +352,43 @@ def _name_key(row: Mapping[str, Any]) -> tuple[Any, ...]:
             row["scope_id"])
 
 
-def audit_entity_names(writer: Writer, *, collect: ColdRevisions | None = None) -> None:
+def audit_entity_names(writer: Writer, *, collect: ColdRows | None = None) -> None:
     """Rebuild every ``entity_name`` row from the heads and compare.
+
+    Every stored revision's digest is proven on the way, a memory's earlier versions and a
+    revision no memory names included.
 
     Args:
         writer: The single Writer, before readers open.
-        collect: The boot projection to populate during the same scan.
+        collect: The boot's rows, which the cold projection reads next.
 
     Raises:
         QuoteMemError: ``parity_mismatch`` when a stored name differs from the
             derivation, one is missing or one is extra; fail closed.
     """
+    from quotemem.store.snapshot_rows import ColdRows
+
+    cold = ColdRows(writer) if collect is None else collect
     # Keep only the owner fields needed for names. An empty list marks a
     # head already seen, so a duplicate cannot cover for a missing head.
     heads: dict[str, list[tuple[str, str, str]]] = {}
-    for item in writer.iter_rows("item"):
+    for item in cold.read("item"):
         if item["lifecycle_state"] == _ACTIVE:
             heads.setdefault(item["current_revision_id"], []).append((
                 item["object_id"], item["scope_kind"], item["scope_id"],
             ))
     expected: set[tuple[Any, ...]] = set()
-    for revision in writer.indexed_reader().cold_revisions():
-        if collect is not None:
-            collect.record(revision)
-        owners = heads.get(revision["object_id"])
+    for revision_id, snapshot in cold.revisions():
+        owners = heads.get(revision_id)
         if owners is None:
             continue
         if not owners:
             raise QuoteMemError("parity_mismatch", "An Item head revision was repeated")
-        snapshot = revision["snapshot"]
         if snapshot["statement"]:
             for index, annotation in enumerate(snapshot["naming"]):
                 for memory_id, kind, scope_id in owners:
                     expected.add(_name_key({
-                        "naming_revision_id": revision["object_id"], "annotation_index": index,
+                        "naming_revision_id": revision_id, "annotation_index": index,
                         "entity_id": annotation["entity_id"], "name": annotation["name"],
                         "name_norm": name_norm(annotation["name"]),
                         "name_kind": annotation["name_kind"], "naming_memory_id": memory_id,
@@ -403,15 +397,14 @@ def audit_entity_names(writer: Writer, *, collect: ColdRevisions | None = None) 
         owners.clear()
     if any(heads.values()):
         raise QuoteMemError("parity_mismatch", "An Item lost its head revision")
-    for row in writer.iter_rows("entity_name"):
+    for row in cold.read("entity_name"):
         key = _name_key(row)
         if key not in expected:
             raise QuoteMemError("parity_mismatch", "Unexpected or duplicate stored entity name")
         expected.remove(key)
     if expected:
         raise QuoteMemError("parity_mismatch", "Stored entity names differ from their derivation")
-    if collect is not None:
-        collect.complete = True
+    cold.complete = True
 
 
 # Entities --------------------------------------------------------------------------

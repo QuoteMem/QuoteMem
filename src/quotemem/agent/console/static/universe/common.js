@@ -3,18 +3,12 @@
    Vocabulary:
    - planet    an entity, the ONLY solid body: a planet (the user is a star) with a fresnel
                atmosphere, slow surface noise and a faint emissive core, sized by how much is
-               remembered about it (planetRadius). createPlanet.
+               remembered about it. createPlanet.
    - arc       a memory about one entity: a band of light on an inclined orbit around its
                planet, a segment of its ring system, like an aurora band. createArcField.
    - filament  a memory shared by two or more entities: a luminous filament of stardust between
-               their planets; three or more branch through a soft junction. createFilamentField.
-   - trace     an entity's path through time: a comet-like trail with a bright head, a tapered
-               tail, shed particles and light flowing forward along it. createTrace.
-   - stream    the galactic light stream: GPU particles drifting along the time axis. createLightStream.
-   - nebula    only a level of detail: from afar, dense arcs and filaments blur into a glow
-               (ribbons conserve their light below 1.6 px; nebulaMix + createSpriteField).
-   - space     deep teal-black space: parallax starfield with twinkle (createStarfield) and a
-               faint galaxy band and nebula backdrop (createBackdrop).
+               their planets (web-kit.js); from afar, dense arcs and filaments blur into a glow.
+   - space     deep teal-black space: parallax starfield with twinkle (createStarfield).
    - hud       hover feedback: a thin reticle around the hovered body, a monospace label with a
                leader line; the hovered arc or filament carries a travelling light pulse. createHud.
    Memories are light, never balls.
@@ -51,7 +45,7 @@ const {
 /* The pixel skin's drawing (pixel.js) likewise, only when that skin is on; every use sits behind PIXEL. */
 const {
   installPixelPass, ensurePixelStyles, pixelFrame, pixelArt, pixelHead, createPixelPlanet, createPixelSky, createPixelStars,
-  PIXEL_TYPE, PIXEL_ARC_FRAG, PIXEL_FILAMENT_FRAG, PIXEL_STRAND_FRAG, pixelRibbon, PIXEL_HAZE_FRAG, pixelRibVert, PIXEL_U,
+  PIXEL_TYPE, PIXEL_ARC_FRAG, PIXEL_STRAND_FRAG, pixelRibbon, PIXEL_HAZE_FRAG, pixelRibVert, PIXEL_U,
 } = PIXEL ? await import("./pixel.js") : {};
 
 /* The Cloud Isles skin's subject colours (isles-skin.js), only when that skin is on. */
@@ -95,15 +89,6 @@ export const PICK_MAX = 4;
 
 export function typeColor(type) {
   return new THREE.Color(PALETTE.type[type] || PALETTE.type.other);
-}
-
-/* The light of a memory: its planet's colour lifted toward starlight, then toward the
-   status colour. Returns a new THREE.Color. */
-export function memoryColor(baseColor, status) {
-  const c = new THREE.Color(baseColor).lerp(new THREE.Color(PALETTE.paper), 0.22);
-  if (status === "past") { c.lerp(new THREE.Color(PALETTE.past), 0.55); }
-  if (status === "possibly_outdated") { c.lerp(new THREE.Color(PALETTE.hazy), 0.45); }
-  return c;
 }
 
 /* The light of a memory as both views draw it: warm paper-white with a breath of its planet's
@@ -218,23 +203,6 @@ export function arcLook(st, out = {}) {
   return out;
 }
 
-export function filamentLook(st) {
-  const s = st.value;
-  const past = st.status === "past";
-  const hazy = st.status === "possibly_outdated";
-  return {
-    width: (0.035 + 0.09 * s) * (past ? 0.6 : 1),
-    brightness: (0.12 + 0.6 * s) * (past ? 0.45 : hazy ? 0.75 : 1),
-    haze: hazy ? 1 : past ? 0.3 : 0,
-    bow: past ? 1.6 : 1,                                     // past filaments bow outward
-  };
-}
-
-/* mass = Σ strength of the memories about the entity at t. */
-export function planetRadius(mass) {
-  return Math.min(2.6, 0.35 + 0.17 * Math.sqrt(Math.max(0, mass)));
-}
-
 /* Deterministic layout helpers ---------------------------------------------- */
 
 export function hash01(text, salt = 0) {
@@ -245,36 +213,6 @@ export function hash01(text, salt = 0) {
   }
   h ^= h >>> 13; h = Math.imul(h, 0x5bd1e995); h ^= h >>> 15;
   return (h >>> 0) / 4294967296;
-}
-
-/* The plane of an entity's ring system: two unit axes, tilted 12-38° from the ecliptic
-   (the x-z plane), turned by a hash of the entity id. */
-export function ringPlane(entityId) {
-  const tilt = THREE.MathUtils.degToRad(12 + 26 * hash01(entityId, 1));
-  const turn = 2 * Math.PI * hash01(entityId, 2);
-  const q = new THREE.Quaternion().setFromEuler(new THREE.Euler(tilt, turn, 0, "YXZ"));
-  return {
-    axisX: new THREE.Vector3(1, 0, 0).applyQuaternion(q),
-    axisY: new THREE.Vector3(0, 0, 1).applyQuaternion(q),
-  };
-}
-
-/* One arc's orbit around a planet of radius R: one of seven lanes, a start angle and a
-   small inclination of its own, all from the memory id; past arcs drift outward. */
-export function arcOrbit(memoryId, entityId, planetR, look, lanes = 7) {
-  const plane = ringPlane(entityId);
-  const lane = Math.floor(hash01(memoryId, 3) * lanes);
-  const pitch = (0.16 + 0.07 * planetR) * Math.sqrt(7 / lanes); // more lanes: the same ring width, finer spacing
-  const radius = (planetR * 1.55 + 0.35 + lane * pitch) * look.drift;
-  const incline = THREE.MathUtils.degToRad((hash01(memoryId, 4) - 0.5) * 10);
-  const q = new THREE.Quaternion().setFromAxisAngle(plane.axisX, incline);
-  return {
-    radius,
-    theta0: 2 * Math.PI * hash01(memoryId, 5),
-    sweep: look.sweep,
-    axisX: plane.axisX.clone(),
-    axisY: plane.axisY.clone().applyQuaternion(q),
-  };
 }
 
 /* GLSL ----------------------------------------------------------------------- */
@@ -324,32 +262,6 @@ export function glowTexture() {
     grad.addColorStop(0.65, "rgba(255,255,255,0.04)");
     grad.addColorStop(1, "rgba(255,255,255,0)");
     g.fillStyle = grad;
-    g.fillRect(0, 0, n, n);
-  });
-}
-
-/* A lumpy, wispy cloud for the nebula level of detail (deterministic). */
-export function nebulaTexture() {
-  return canvasTexture("nebula", 256, (g, n) => {
-    let seed = 7;
-    const rnd = () => { seed = (seed * 16807) % 2147483647; return seed / 2147483647; };
-    for (let i = 0; i < 110; i++) {
-      const a = rnd() * Math.PI * 2;
-      const r = Math.pow(rnd(), 0.8) * n * 0.3;
-      const x = n / 2 + Math.cos(a) * r;
-      const y = n / 2 + Math.sin(a) * r * 0.7;
-      const s = n * (0.05 + rnd() * 0.15);
-      const grad = g.createRadialGradient(x, y, 0, x, y, s);
-      grad.addColorStop(0, "rgba(255,255,255,0.12)");
-      grad.addColorStop(1, "rgba(255,255,255,0)");
-      g.fillStyle = grad;
-      g.fillRect(x - s, y - s, 2 * s, 2 * s);
-    }
-    g.globalCompositeOperation = "destination-in";
-    const fade = g.createRadialGradient(n / 2, n / 2, n * 0.08, n / 2, n / 2, n / 2);
-    fade.addColorStop(0, "rgba(255,255,255,1)");
-    fade.addColorStop(1, "rgba(255,255,255,0)");
-    g.fillStyle = fade;
     g.fillRect(0, 0, n, n);
   });
 }
@@ -855,60 +767,6 @@ export function createStarfield(stage, { seed = 11, layers, twinkle = true } = {
   };
 }
 
-/* Backdrop: a faint distant galaxy band and nebula clouds on the sky sphere -------
-   createBackdrop(stage) → {object, dispose()}; follows the camera; off in the low tier. */
-export function createBackdrop(stage, { seed = 3.7 } = {}) {
-  const mat = new THREE.ShaderMaterial({
-    uniforms: {
-      uSeed: { value: seed },
-      uInk: { value: new THREE.Color(PALETTE.ink) },
-      uTeal: { value: new THREE.Color(PALETTE.inkLight) },
-      uPaper: { value: new THREE.Color(PALETTE.paper) },
-      uAmber: { value: new THREE.Color(PALETTE.amber) },
-      uBand: { value: new THREE.Vector3(0, 1, 0).applyAxisAngle(new THREE.Vector3(1, 0, 0.3).normalize(), 0.42).normalize() },
-      uGalaxy: { value: new THREE.Vector3(-0.62, 0.38, -0.69).normalize() },
-      uGain: { value: 3.5 },
-    },
-    vertexShader: `
-      varying vec3 vDir;
-      void main() {
-        vDir = normalize(position);
-        vec4 p = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-        gl_Position = p.xyww;
-      }`,
-    fragmentShader: `
-      uniform float uSeed; uniform vec3 uInk; uniform vec3 uTeal; uniform vec3 uPaper; uniform vec3 uAmber;
-      uniform vec3 uBand; uniform vec3 uGalaxy; uniform float uGain;
-      varying vec3 vDir;
-      ${NOISE_GLSL}
-      void main() {
-        vec3 d = normalize(vDir);
-        float lat = dot(d, uBand);
-        float band = exp(-lat * lat / 0.045);
-        float clouds = qmFbm(d * 3.2 + uSeed);
-        float wisps = qmFbm(d * 7.0 - uSeed * 1.3);
-        float dust = smoothstep(0.45, 0.75, qmFbm(d * 5.0 + 11.0));
-        vec3 col = uInk * band * (0.16 + 0.34 * clouds);
-        col += uTeal * band * pow(clouds, 3.0) * 0.16;
-        col += uPaper * exp(-lat * lat / 0.006) * 0.035 * (0.5 + wisps);
-        col *= 1.0 - dust * band * 0.55;
-        col += uTeal * pow(max(qmFbm(d * 2.2 + 5.0) - 0.35, 0.0), 2.0) * 0.12;
-        gl_FragColor = vec4(col * uGain, 1.0);
-      }`,
-    side: THREE.BackSide, depthWrite: false, depthTest: false,
-  });
-  const mesh = new THREE.Mesh(new THREE.SphereGeometry(1000, 48, 24), mat);
-  mesh.frustumCulled = false;
-  mesh.renderOrder = -20;
-  const offF = stage.onFrame(() => mesh.position.copy(stage.camera.position));
-  const offQ = stage.onQuality((q) => { mesh.visible = q.backdrop; });
-  return {
-    object: mesh,
-    setGain(g) { mat.uniforms.uGain.value = g; },
-    dispose() { offF(); offQ(); mesh.geometry.dispose(); mat.dispose(); },
-  };
-}
-
 /* Planet: the only solid body -------------------------------------------------
    createPlanet(stage, {color, radius, star, seed}) → planet
    planet.object (Group at the planet's position) · radius · setRadius(r) · setColor(c)
@@ -1072,7 +930,7 @@ export function createPlanet(stage, { color = PALETTE.type.other, radius = 1, st
   };
 }
 
-/* Ribbons: shared by arcs, filaments and traces ---------------------------------
+/* Ribbons: shared by arcs and filaments ---------------------------------
    A ribbon is a camera-facing band of light. Its width never drops below MIN_PX on screen;
    when the true width is thinner, the band keeps MIN_PX and dims in proportion, so its light
    is conserved: from afar, dense arcs and filaments blur into a nebula-like glow instead of
@@ -1183,8 +1041,8 @@ function distToSegment(px, py, ax, ay, bx, by) {
    createArcField(stage, capacity) → field
    field.set(i, {center, orbit, look, color, highlight, id, birth})
        center     Vector3, the planet's position (field.setCenter moves one arc cheaply)
-       orbit      {radius, theta0, sweep, axisX, axisY} from arcOrbit()
-       look       {width, brightness, haze} from arcLook(); color: memoryColor()
+       orbit      {radius, theta0, sweep, axisX, axisY}
+       look       {width, brightness, haze} from arcLook(); color: THREE.Color
        highlight  0 none · 1 hover (a light pulse runs along it) · 2 selected (amber)
    field.setHighlight(i, h) · setCount(n) · commit() (after a batch of changes)
    field.pick(x, y, tolPx = 7) → index or -1; field.pickedU is where along it (0..1)
@@ -1341,560 +1199,6 @@ export function createArcField(stage, capacity = 512, { crisp = 0, white = 0.06 
     dispose() { offFrame(); geo.dispose(); material.dispose(); },
   };
   return field;
-}
-
-/* Filament bonds: memories shared by two or more entities ----------------------------
-   createFilamentField(stage, capacity) → field
-   field.setBond(i, {ends: [Vector3, …], colors: [Color, …], look, highlight, id, junction, birth})
-       ends    the planets' positions (2 or more); three or more branch through a junction
-       colors  each planet's colour: each branch blends from its planet's colour into starlight
-       look    filamentLook(); highlight as for arcs; id seeds the braid and is returned by pick
-       birth     stage time it appeared: the filament draws itself out from its planets (default: always there)
-       junction  optional Vector3: where the branches meet (default for three or more: their centroid
-                 nudged by a hash of the id; two ends without one make a single curve). The Web view passes one per anchor set so they bundle
-   field.setCount(n) · commit() · pick(x, y, tol) → bond index or -1 (field.pickedPoint is where)
-   field.junctionOf(i) → Vector3 | null · field.midpointOf(i, out) · field.idOf(i) · dispose()
-   Each branch is a quadratic Bezier whose control point is pushed sideways by a hash of the
-   memory id, so the bonds between two planets braid into a bundle. The shader: a thin bright
-   core inside a wide, grainy halo of stardust, a slow shimmer, light flowing along it, and the
-   hover pulse. Junctions are drawn by the field itself as soft knots of light. */
-export function createFilamentField(stage, capacity = 512) {
-  const SEG = 48;
-  const maxSegments = capacity * 3;
-  const geo = new THREE.InstancedBufferGeometry();
-  geo.setIndex(stripIndex(SEG));
-  geo.setAttribute("position", new THREE.BufferAttribute(new Float32Array((SEG + 1) * 2 * 3), 3));
-  geo.setAttribute("aUV", new THREE.BufferAttribute(stripUV(SEG), 2));
-  const attr = (name, size) => {
-    const a = new THREE.InstancedBufferAttribute(new Float32Array(maxSegments * size), size);
-    a.setUsage(THREE.DynamicDrawUsage);
-    geo.setAttribute(name, a);
-    return a;
-  };
-  const iP0 = attr("iP0", 3);
-  const iP1 = attr("iP1", 3);
-  const iP2 = attr("iP2", 3);
-  const iColA = attr("iColA", 3);
-  const iColB = attr("iColB", 3);
-  const iLook = attr("iLook", 4); // width, brightness, haze, highlight
-  const iEnds = attr("iEnds", 2); // fade at the start (planet), fade at the end (1 planet, 0 junction)
-  const iSeed = attr("iSeed", 2); // seed, reach (1 full; below 1 a stub that fades out by that fraction)
-  const iBirth = attr("iBirth", 1); // materialize shimmer, as for arcs
-  iBirth.array.fill(-1e6);
-  geo.instanceCount = 0;
-
-  const uniforms = ribbonUniforms(stage, { maxPx: 26, nearFade: 3.0 });
-  const material = new THREE.ShaderMaterial({
-    uniforms,
-    vertexShader: `
-      attribute vec2 aUV;
-      attribute vec3 iP0; attribute vec3 iP1; attribute vec3 iP2;
-      attribute vec3 iColA; attribute vec3 iColB; attribute vec4 iLook; attribute vec2 iEnds;
-      attribute vec2 iSeed; attribute float iBirth;
-      varying vec2 vUV; varying vec3 vColor; varying float vAlpha; varying float vHaze;
-      varying float vHi; varying float vSeed; varying float vLen; varying vec2 vEnds; varying float vBirth;
-      varying float vReach;
-      ${RIBBON_GLSL}
-      void main() {
-        vBirth = iBirth;
-        float t = aUV.x; float s = 1.0 - t;
-        vec3 p = s * s * iP0 + 2.0 * s * t * iP1 + t * t * iP2;
-        vec3 tangent = 2.0 * s * (iP1 - iP0) + 2.0 * t * (iP2 - iP1);
-        vec4 mv = modelViewMatrix * vec4(p, 1.0);
-        vec3 tv = normalize((modelViewMatrix * vec4(tangent, 0.0)).xyz);
-        float energy;
-        // Tapered like a tidal bridge: widest at its planets, waisted between them; a branch
-        // narrows into its junction.
-        float taper = iEnds.y > 0.5 ? 0.5 + 0.5 * pow(abs(2.0 * t - 1.0), 1.4) : 1.0 - 0.45 * t;
-        float width = iLook.x * (5.0 + iLook.z * 2.0) * taper;
-        mv.xyz += ribbonOffset(mv, tv, aUV.y, width, energy);
-        gl_Position = projectionMatrix * mv;
-        vUV = aUV; vHaze = iLook.z; vHi = iLook.w; vSeed = iSeed.x; vReach = iSeed.y; vEnds = iEnds;
-        vColor = mix(iColA, iColB, smoothstep(0.0, 1.0, t));
-        vAlpha = iLook.y * energy;
-        vLen = length(iP2 - iP0);
-      }`,
-    fragmentShader: `
-      uniform float uTime; uniform vec3 uAmber;
-      varying vec2 vUV; varying vec3 vColor; varying float vAlpha; varying float vHaze;
-      varying float vHi; varying float vSeed; varying float vLen; varying vec2 vEnds; varying float vBirth;
-      varying float vReach;
-      ${NOISE_GLSL}
-      ${BIRTH_GLSL}
-      float hash2(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
-      void main() {
-        float v = vUV.y;
-        float along = vUV.x * vLen;
-        // Stardust, not a wire: a dim, broken core of fine grains inside a clumpy halo of specks.
-        float grain = qmNoise(vec3(along * 3.2 - uTime * 0.25 + vSeed * 9.0, v * 3.0, vSeed));
-        float core = exp(-v * v * mix(60.0, 14.0, vHaze)) * (0.35 + 0.95 * grain * grain);
-        float dust = exp(-v * v * 2.4);
-        vec2 cellUV = vec2(along * 18.0 - uTime * 0.35, v * 7.0 + vSeed * 13.0);
-        vec2 inCell = fract(cellUV) - 0.5;   // a soft dot per cell, so specks never read as squares up close
-        float speck = smoothstep(0.86, 1.0, hash2(floor(cellUV) + vSeed)) * exp(-dot(inCell, inCell) * 16.0);
-        float cloud = qmNoise(vec3(along * 0.7 + vSeed * 7.0, v * 2.0, uTime * 0.1));
-        float clump = smoothstep(0.25, 0.85, cloud);
-        float startFade = mix(1.0, smoothstep(0.0, 0.12, vUV.x), vEnds.x);
-        float endFade = mix(1.0, smoothstep(1.0, 0.88, vUV.x), vEnds.y);
-        // Into a junction the core dissolves first, so branches meet in a soft knot, never a corner.
-        float knotFade = mix(smoothstep(1.0, 0.78, vUV.x), 1.0, vEnds.y);
-        float stub = vReach > 0.999 ? 1.0 : 1.0 - smoothstep(vReach * 0.35, vReach, vUV.x);
-        float flow = pow(fract(along * 0.12 - uTime * 0.09 + vSeed), 9.0);
-        float pulse = step(0.5, vHi) * (1.0 - step(1.5, vHi)) * pow(fract(vUV.x - uTime * 0.5), 14.0) * 3.5;
-        float flare;
-        float drawn = birthMask(vUV.x, uTime - vBirth, vSeed, uTime, flare);
-        float a = vAlpha * startFade * endFade * stub *
-          (drawn * (core * knotFade * (0.6 + flow * 1.1 + pulse) + dust * (0.05 + 0.22 * clump + 0.85 * speck)) + core * flare);
-        vec3 c = mix(vColor, uAmber, step(0.5, vHi) * 0.45 + step(1.5, vHi) * 0.4);
-        c += vec3(core * 0.2);
-        gl_FragColor = vec4(c * a, a);
-      }`,
-    transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
-  });
-  const mesh = new THREE.Mesh(geo, material);
-  mesh.frustumCulled = false;
-  mesh.renderOrder = 1;
-  const group = new THREE.Group();
-  group.add(mesh);
-  const knots = createSpriteField(stage, capacity, { renderOrder: 1 });
-  group.add(knots.object);
-  const offFrame = trackPxScale(stage, uniforms);
-
-  const bonds = new Array(capacity);
-  let count = 0;
-  let segCount = 0;
-  const paper = new THREE.Color(PALETTE.paper);
-
-  function bendFor(a, b, id, k, bow) {
-    const mid = a.clone().add(b).multiplyScalar(0.5);
-    const axis = b.clone().sub(a);
-    const len = axis.length() || 1;
-    axis.normalize();
-    const ref = Math.abs(axis.y) < 0.9 ? new THREE.Vector3(0, 1, 0) : new THREE.Vector3(1, 0, 0);
-    const u = new THREE.Vector3().crossVectors(axis, ref).normalize();
-    const w = new THREE.Vector3().crossVectors(axis, u).normalize();
-    const angle = 2 * Math.PI * hash01(String(id), 21 + k);
-    const amount = len * (0.04 + 0.12 * hash01(String(id), 31 + k)) * bow;
-    return mid.addScaledVector(u, Math.cos(angle) * amount).addScaledVector(w, Math.sin(angle) * amount);
-  }
-
-  function rebuild() {
-    segCount = 0;
-    let knotCount = 0;
-    for (let i = 0; i < count; i++) {
-      const b = bonds[i];
-      if (!b) { continue; }
-      b.segments = [];
-      const push = (p0, p1, p2, colA, colB, endsA, endsB) => {
-        const j = segCount++;
-        iP0.setXYZ(j, p0.x, p0.y, p0.z);
-        iP1.setXYZ(j, p1.x, p1.y, p1.z);
-        iP2.setXYZ(j, p2.x, p2.y, p2.z);
-        iColA.setXYZ(j, colA.r, colA.g, colA.b);
-        iColB.setXYZ(j, colB.r, colB.g, colB.b);
-        iLook.setXYZW(j, b.look.width, b.look.brightness, b.look.haze, b.highlight);
-        iEnds.setXY(j, endsA, endsB);
-        iSeed.setXY(j, hash01(String(b.id), 41 + (j % 7)), b.look.reach ?? 1);
-        iBirth.setX(j, b.birth);
-        b.segments.push([p0, p1, p2]);
-      };
-      if (b.ends.length === 2 && !b.junctionAt) {
-        const [a, c] = b.ends;
-        push(a, bendFor(a, c, b.id, 0, b.look.bow || 1), c,
-          b.colors[0].clone().lerp(paper, 0.3), b.colors[1].clone().lerp(paper, 0.3), 1, 1);
-        b.junction = null;
-      } else {
-        const j = new THREE.Vector3();
-        b.ends.forEach((p) => j.add(p));
-        j.multiplyScalar(1 / b.ends.length);
-        const spread = b.ends.reduce((m, p) => Math.max(m, p.distanceTo(j)), 0);
-        if (b.junctionAt) {
-          j.copy(b.junctionAt);
-        } else {
-          j.add(new THREE.Vector3(hash01(String(b.id), 51) - 0.5, hash01(String(b.id), 52) - 0.5,
-            hash01(String(b.id), 53) - 0.5).multiplyScalar(spread * 0.25));
-        }
-        b.ends.forEach((p, k) => {
-          push(p, bendFor(p, j, b.id, k + 1, (b.look.bow || 1) * 0.7), j,
-            b.colors[k].clone().lerp(paper, 0.3), paper.clone(), 1, 0);
-        });
-        b.junction = j;
-        knots.set(knotCount, {
-          position: j, size: 0.55 + b.look.width * 7, alpha: (0.14 + 0.3 * b.look.brightness) * (b.look.reach ?? 1),
-          color: b.highlight === 2 ? new THREE.Color(PALETTE.amber) : paper,
-        });
-        knotCount += 1;
-      }
-    }
-    geo.instanceCount = segCount;
-    [iP0, iP1, iP2, iColA, iColB, iLook, iEnds, iSeed, iBirth].forEach((a) => { a.needsUpdate = true; });
-    knots.setCount(knotCount);
-    knots.commit();
-  }
-
-  const tmp = new THREE.Vector3();
-  const screen = {};
-  function bezier(seg, t, out) {
-    const s = 1 - t;
-    return out.set(0, 0, 0).addScaledVector(seg[0], s * s).addScaledVector(seg[1], 2 * s * t).addScaledVector(seg[2], t * t);
-  }
-
-  const field = {
-    object: group,
-    pickedPoint: new THREE.Vector3(),
-    setBond(i, { ends, colors, look, highlight = 0, id = null, junction = null, birth = -1e6 }) {
-      bonds[i] = { ends: ends.map((p) => p.clone()), colors, look, highlight, id, junctionAt: junction ? junction.clone() : null, birth };
-    },
-    setHighlight(i, highlight) { if (bonds[i]) { bonds[i].highlight = highlight; } },
-    setCount(n) { count = Math.min(n, capacity); },
-    get count() { return count; },
-    commit: rebuild,
-    idOf(i) { return bonds[i] ? bonds[i].id : null; },
-    junctionOf(i) { return bonds[i] ? bonds[i].junction : null; },
-    midpointOf(i, out = new THREE.Vector3()) {
-      const b = bonds[i];
-      if (!b || !b.segments) { return out.set(0, 0, 0); }
-      return b.junction ? out.copy(b.junction) : bezier(b.segments[0], 0.5, out);
-    },
-    pick(x, y, tolPx = 7) {
-      let best = -1;
-      let bestD = Infinity;
-      for (let i = 0; i < count; i++) {
-        const b = bonds[i];
-        if (!b || !b.segments) { continue; }
-        for (const seg of b.segments) {
-          const tol = tolPx + Math.min(10, b.look.width * stage.pxPerUnit(seg[1]) * 0.6);
-          const r = b.look.reach ?? 1;
-          const reach = r >= 0.999 ? 0.94 : Math.max(0.12, r * 0.7);
-          let prev = null;
-          for (let k = 1; k <= 14; k++) { // skip t = 0: inside the planet; a stub only as far as it is drawn
-            const t = 0.06 + (k / 14) * (reach - 0.06);
-            stage.project(bezier(seg, t, tmp), screen);
-            if (prev && screen.visible) {
-              const hit = distToSegment(x, y, prev.x, prev.y, screen.x, screen.y);
-              if (hit.d < tol && hit.d < bestD) {
-                bestD = hit.d; best = i;
-                bezier(seg, t - (1 - hit.k) * ((reach - 0.06) / 14), field.pickedPoint);
-              }
-            }
-            prev = screen.visible ? { x: screen.x, y: screen.y } : null;
-          }
-        }
-      }
-      return best;
-    },
-    dispose() { offFrame(); geo.dispose(); material.dispose(); knots.dispose(); },
-  };
-  return field;
-}
-
-/* Sprite field: soft camera-facing glows (junction knots, the nebula level of detail) ---
-   createSpriteField(stage, capacity, {texture, renderOrder}) → field
-   field.set(i, {position, size, color, alpha, rotation}) · setAlpha(i, a) · setCount(n) · commit() · dispose() */
-export function createSpriteField(stage, capacity = 128, { texture = glowTexture(), renderOrder = 0 } = {}) {
-  const geo = new THREE.InstancedBufferGeometry();
-  geo.setIndex([0, 1, 2, 0, 2, 3]);
-  geo.setAttribute("position", new THREE.BufferAttribute(new Float32Array([-1, -1, 0, 1, -1, 0, 1, 1, 0, -1, 1, 0]), 3));
-  const attr = (name, size) => {
-    const a = new THREE.InstancedBufferAttribute(new Float32Array(capacity * size), size);
-    a.setUsage(THREE.DynamicDrawUsage);
-    geo.setAttribute(name, a);
-    return a;
-  };
-  const iPos = attr("iPos", 3);
-  const iColor = attr("iColor", 3);
-  const iMisc = attr("iMisc", 3); // size, alpha, rotation
-  geo.instanceCount = 0;
-  const material = new THREE.ShaderMaterial({
-    uniforms: { uMap: { value: texture } },
-    vertexShader: `
-      attribute vec3 iPos; attribute vec3 iColor; attribute vec3 iMisc;
-      varying vec2 vUv; varying vec3 vColor; varying float vAlpha;
-      void main() {
-        float c = cos(iMisc.z); float s = sin(iMisc.z);
-        vec2 corner = vec2(c * position.x - s * position.y, s * position.x + c * position.y);
-        vec4 mv = modelViewMatrix * vec4(iPos, 1.0);
-        mv.xy += corner * iMisc.x;
-        gl_Position = projectionMatrix * mv;
-        vUv = position.xy * 0.5 + 0.5; vColor = iColor;
-        vAlpha = iMisc.y;
-      }`,
-    fragmentShader: `
-      uniform sampler2D uMap;
-      varying vec2 vUv; varying vec3 vColor; varying float vAlpha;
-      void main() {
-        float a = texture2D(uMap, vUv).a * vAlpha;
-        gl_FragColor = vec4(vColor * a, a);
-      }`,
-    transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
-  });
-  const mesh = new THREE.Mesh(geo, material);
-  mesh.frustumCulled = false;
-  mesh.renderOrder = renderOrder;
-  let count = 0;
-  return {
-    object: mesh,
-    set(i, { position, size = 1, color = new THREE.Color(PALETTE.paper), alpha = 1, rotation = 0 }) {
-      iPos.setXYZ(i, position.x, position.y, position.z);
-      iColor.setXYZ(i, color.r, color.g, color.b);
-      iMisc.setXYZ(i, size, alpha, rotation);
-    },
-    setAlpha(i, alpha) { iMisc.setY(i, alpha); iMisc.needsUpdate = true; },
-    setCount(n) { count = Math.min(n, capacity); geo.instanceCount = count; },
-    get count() { return count; },
-    commit() { [iPos, iColor, iMisc].forEach((a) => { a.needsUpdate = true; }); },
-    dispose() { geo.dispose(); material.dispose(); },
-  };
-}
-
-/* Nebula level of detail: how much of a ring system should read as a nebula, from its outer
-   radius on screen in px. 0 = all arcs, 1 = all glow. */
-export function nebulaMix(pxRadius, near = 14, far = 60) {
-  return 1 - THREE.MathUtils.smoothstep(pxRadius, near, far);
-}
-
-/* Comet trace: an entity's path through time ------------------------------------------
-   createTrace(stage, {points, color, width, particles}) → trace
-     points   Vector3[] along the entity's worldline, oldest first (≥ 2)
-   trace.setPath(points) · trace.setHead(u) (0..1, where "now" is; nothing is drawn ahead of it)
-   trace.pointAt(u, out) (put the planet at pointAt(head)) · setTail(u) (tail length, default 0.6)
-   trace.setColor(c) · setWidth(w) · setEmphasis(0..1) · object · dispose()
-   The shader: a tapered tail fading into the past, light pulses flowing forward toward the
-   head, a bright head; particles are shed behind the head and drift away as they fade. */
-export function createTrace(stage, { points, color = PALETTE.inkLight, width = 0.22, particles = 220 } = {}) {
-  const uniforms = {
-    ...ribbonUniforms(stage),
-    uColor: { value: new THREE.Color(color) },
-    uHead: { value: 1 },
-    uTail: { value: 0.6 },
-    uWidth: { value: width },
-    uEmphasis: { value: 0 },
-  };
-  const material = new THREE.ShaderMaterial({
-    uniforms,
-    vertexShader: `
-      attribute vec3 aTangent; attribute float aU; attribute float aSide; attribute float aLen;
-      uniform float uHead; uniform float uTail; uniform float uWidth;
-      varying float vU; varying float vSide; varying float vEnergy; varying float vTail; varying float vLen;
-      ${RIBBON_GLSL}
-      void main() {
-        vec4 mv = modelViewMatrix * vec4(position, 1.0);
-        vec3 tv = normalize((modelViewMatrix * vec4(aTangent, 0.0)).xyz);
-        float behind = uHead - aU;
-        float tail = clamp(1.0 - behind / max(uTail, 1e-3), 0.0, 1.0);
-        float w = uWidth * (0.12 + 0.88 * pow(tail, 2.2)) * (1.0 + 2.5 * exp(-max(behind, 0.0) * 260.0));
-        float energy;
-        mv.xyz += ribbonOffset(mv, tv, aSide, w, energy);
-        gl_Position = projectionMatrix * mv;
-        vU = aU; vSide = aSide; vEnergy = energy; vTail = tail; vLen = aLen;
-      }`,
-    fragmentShader: `
-      uniform float uTime; uniform float uHead; uniform vec3 uColor; uniform vec3 uAmber; uniform float uEmphasis;
-      varying float vU; varying float vSide; varying float vEnergy; varying float vTail; varying float vLen;
-      void main() {
-        if (vU > uHead + 0.0015) { discard; }
-        float behind = max(uHead - vU, 0.0);
-        float core = exp(-vSide * vSide * 7.0);
-        float halo = exp(-vSide * vSide * 1.8) * 0.25;
-        float pulse = pow(fract(vLen * 0.35 - uTime * 0.6), 12.0);
-        float streak = pow(fract(vLen * 0.09 - uTime * 0.21 + 0.37), 30.0) * 1.2;
-        float head = exp(-behind * 140.0) * 2.4;
-        float base = 0.04 + 0.55 * pow(max(0.0, vTail), 2.4);
-        float a = ((base + (pulse + streak) * (0.15 + 0.85 * vTail)) * (core + halo) + head * core) * vEnergy;
-        vec3 c = mix(uColor, vec3(1.0, 0.97, 0.92), clamp(0.25 + 0.5 * pulse + head * 0.3, 0.0, 1.0)) + uAmber * uEmphasis * 0.6;
-        gl_FragColor = vec4(c * a, a);
-      }`,
-    transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
-  });
-  const mesh = new THREE.Mesh(new THREE.BufferGeometry(), material);
-  mesh.frustumCulled = false;
-  mesh.renderOrder = 0;
-  const group = new THREE.Group();
-  group.add(mesh);
-
-  // Shed particles: positions computed on the CPU each frame (a few hundred).
-  const pGeo = new THREE.BufferGeometry();
-  const pPos = new Float32Array(particles * 3);
-  const pData = new Float32Array(particles * 2); // age, size
-  pGeo.setAttribute("position", new THREE.BufferAttribute(pPos, 3).setUsage(THREE.DynamicDrawUsage));
-  pGeo.setAttribute("aData", new THREE.BufferAttribute(pData, 2).setUsage(THREE.DynamicDrawUsage));
-  const seeds = Array.from({ length: particles }, (_, i) => [hash01("p" + i, 1), hash01("p" + i, 2), hash01("p" + i, 3), hash01("p" + i, 4)]);
-  const pMat = new THREE.ShaderMaterial({
-    uniforms: { uColor: uniforms.uColor, uDpr: { value: 1 } },
-    vertexShader: `
-      attribute vec2 aData; uniform float uDpr; varying float vA;
-      void main() {
-        vec4 mv = modelViewMatrix * vec4(position, 1.0);
-        gl_Position = projectionMatrix * mv;
-        float age = aData.x;
-        vA = pow(1.0 - age, 2.0);
-        gl_PointSize = clamp(aData.y * uDpr * 60.0 / max(-mv.z, 0.5), 1.0, 5.0 * uDpr);
-      }`,
-    fragmentShader: `
-      uniform vec3 uColor; varying float vA;
-      void main() {
-        vec2 d = gl_PointCoord - 0.5;
-        float a = exp(-dot(d, d) * 14.0) * vA;
-        gl_FragColor = vec4(mix(uColor, vec3(1.0), 0.5) * a * 1.4, a);
-      }`,
-    transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
-  });
-  const shed = new THREE.Points(pGeo, pMat);
-  shed.frustumCulled = false;
-  group.add(shed);
-  let shedCount = particles;
-  const offQ = stage.onQuality((q) => { shedCount = Math.round(particles * Math.max(0.4, q.particles)); pGeo.setDrawRange(0, shedCount); });
-
-  const offFrame = trackPxScale(stage, uniforms);
-  let curve = null;
-  let samples = [];
-  let head = 1;
-  const tmp = new THREE.Vector3();
-  const offShed = stage.onFrame(() => {
-    pMat.uniforms.uDpr.value = stage.renderer.getPixelRatio();
-    if (!samples.length) { return; }
-    const time = stage.uniforms.uTime.value;
-    const n = samples.length - 1;
-    for (let i = 0; i < shedCount; i++) {
-      const s = seeds[i];
-      const age = (s[0] + time * (0.08 + 0.06 * s[1])) % 1;
-      const u = Math.max(0, head - age * 0.035 - s[2] * 0.004);
-      const p = samples[Math.min(n, Math.round(u * n))];
-      const spread = age * age * 0.9 * (0.4 + s[3]);
-      tmp.set(Math.sin(s[1] * 40), Math.cos(s[2] * 40), Math.sin(s[3] * 40)).normalize().multiplyScalar(spread);
-      pPos[i * 3] = p.x + tmp.x;
-      pPos[i * 3 + 1] = p.y + tmp.y;
-      pPos[i * 3 + 2] = p.z + tmp.z;
-      pData[i * 2] = age;
-      pData[i * 2 + 1] = 0.04 + 0.05 * s[3];
-    }
-    pGeo.attributes.position.needsUpdate = true;
-    pGeo.attributes.aData.needsUpdate = true;
-  });
-
-  function setPath(pts) {
-    curve = new THREE.CatmullRomCurve3(pts, false, "centripetal");
-    const n = Math.max(64, Math.min(1600, pts.length * 10));
-    samples = curve.getSpacedPoints(n);
-    const total = curve.getLength();
-    const pos = new Float32Array((n + 1) * 2 * 3);
-    const tan = new Float32Array((n + 1) * 2 * 3);
-    const u = new Float32Array((n + 1) * 2);
-    const len = new Float32Array((n + 1) * 2);
-    const side = new Float32Array((n + 1) * 2);
-    for (let i = 0; i <= n; i++) {
-      const p = samples[i];
-      const t = curve.getTangentAt(i / n);
-      for (let k = 0; k < 2; k++) {
-        const j = i * 2 + k;
-        pos.set([p.x, p.y, p.z], j * 3);
-        tan.set([t.x, t.y, t.z], j * 3);
-        u[j] = i / n;
-        len[j] = (i / n) * total;
-        side[j] = k === 0 ? -1 : 1;
-      }
-    }
-    const geo = new THREE.BufferGeometry();
-    geo.setAttribute("position", new THREE.BufferAttribute(pos, 3));
-    geo.setAttribute("aTangent", new THREE.BufferAttribute(tan, 3));
-    geo.setAttribute("aU", new THREE.BufferAttribute(u, 1));
-    geo.setAttribute("aLen", new THREE.BufferAttribute(len, 1));
-    geo.setAttribute("aSide", new THREE.BufferAttribute(side, 1));
-    geo.setIndex(stripIndex(n));
-    mesh.geometry.dispose();
-    mesh.geometry = geo;
-  }
-  if (points) { setPath(points); }
-
-  return {
-    object: group,
-    setPath,
-    setHead(u) { head = u; uniforms.uHead.value = u; },
-    setTail(u) { uniforms.uTail.value = u; },
-    setColor(c) { uniforms.uColor.value.set(c); },
-    setWidth(w) { uniforms.uWidth.value = w; },
-    setEmphasis(e) { uniforms.uEmphasis.value = e; },
-    setParticles(on) { shed.visible = Boolean(on); },
-    pointAt(u, out = new THREE.Vector3()) { return curve ? out.copy(curve.getPointAt(Math.max(0, Math.min(1, u)))) : out; },
-    dispose() { offFrame(); offQ(); offShed(); mesh.geometry.dispose(); material.dispose(); pGeo.dispose(); pMat.dispose(); },
-  };
-}
-
-/* Galactic light stream: time flowing -----------------------------------------------
-   createLightStream(stage, {from, to, radius, count, flatten, speed}) → stream
-   A broad, softly twisting band of GPU particles drifting from `from` (the past) to `to` (the
-   future) along the time axis, denser and whiter at the core, teal at the edges, their size
-   and brightness faded by depth. stream.object · setSpeed(v) · setOpacity(a) · dispose()
-   The flow follows stage.uniforms.uTime (frozen under reduced motion); the quality tier sets
-   how many particles are drawn. */
-export function createLightStream(stage, { from, to, radius = 6, count = 12000, flatten = 0.32, speed = 0.01, seed = 5 } = {}) {
-  const axis = to.clone().sub(from);
-  const ref = Math.abs(axis.clone().normalize().y) < 0.9 ? new THREE.Vector3(0, 1, 0) : new THREE.Vector3(1, 0, 0);
-  const u = new THREE.Vector3().crossVectors(axis, ref).normalize();
-  const w = new THREE.Vector3().crossVectors(axis, u).normalize();
-  let s = seed;
-  const rnd = () => { s = (s * 16807) % 2147483647; return s / 2147483647; };
-  const aSeed = new Float32Array(count * 4);
-  for (let i = 0; i < count; i++) {
-    const r = Math.pow(rnd(), 1.6);
-    aSeed.set([rnd(), r, rnd() * Math.PI * 2, 0.35 + Math.pow(rnd(), 5) * 2.2], i * 4);
-  }
-  const geo = new THREE.BufferGeometry();
-  geo.setAttribute("position", new THREE.BufferAttribute(new Float32Array(count * 3), 3));
-  geo.setAttribute("aSeed", new THREE.BufferAttribute(aSeed, 4));
-  const uniforms = {
-    uTime: stage.uniforms.uTime,
-    uFrom: { value: from.clone() }, uAxis: { value: axis.clone() },
-    uU: { value: u }, uW: { value: w },
-    uRadius: { value: radius }, uFlatten: { value: flatten }, uSpeed: { value: speed },
-    uOpacity: { value: 1 },
-    uCore: { value: new THREE.Color(PALETTE.paper) },
-    uEdge: { value: new THREE.Color(PALETTE.ink).lerp(new THREE.Color(PALETTE.inkLight), 0.55) },
-    uWarm: { value: new THREE.Color(PALETTE.amberSoft) },
-    uDpr: { value: 1 },
-  };
-  const material = new THREE.ShaderMaterial({
-    uniforms,
-    vertexShader: `
-      attribute vec4 aSeed;
-      uniform float uTime; uniform vec3 uFrom; uniform vec3 uAxis; uniform vec3 uU; uniform vec3 uW;
-      uniform float uRadius; uniform float uFlatten; uniform float uSpeed; uniform float uDpr;
-      uniform vec3 uCore; uniform vec3 uEdge; uniform vec3 uWarm;
-      varying vec3 vColor; varying float vAlpha;
-      void main() {
-        float s = fract(aSeed.x + uTime * uSpeed * (0.6 + 0.8 * (1.0 - aSeed.y)));
-        float twist = aSeed.z + s * 7.0;
-        float r = aSeed.y * uRadius * (0.8 + 0.2 * sin(s * 23.0 + aSeed.z * 3.0));
-        vec3 p = uFrom + uAxis * s + (uU * cos(twist) + uW * sin(twist) * uFlatten) * r;
-        vec4 mv = modelViewMatrix * vec4(p, 1.0);
-        gl_Position = projectionMatrix * mv;
-        float depth = max(-mv.z, 0.5);
-        gl_PointSize = clamp(aSeed.w * uDpr * 24.0 / depth, 0.8, 3.2 * uDpr);
-        float near = smoothstep(1.5, 6.0, depth);           // fade particles that pass the lens
-        vColor = mix(uCore, uEdge, smoothstep(0.0, 0.75, aSeed.y));
-        vColor = mix(vColor, uWarm, step(0.985, fract(aSeed.z * 13.7)) * 0.6);
-        vAlpha = smoothstep(0.0, 0.07, s) * smoothstep(1.0, 0.93, s) * (0.14 + 0.5 * (1.0 - aSeed.y)) * near;
-      }`,
-    fragmentShader: `
-      uniform float uOpacity; varying vec3 vColor; varying float vAlpha;
-      void main() {
-        vec2 d = gl_PointCoord - 0.5;
-        float a = exp(-dot(d, d) * 16.0) * vAlpha * uOpacity;
-        gl_FragColor = vec4(vColor * a * 1.5, a);
-      }`,
-    transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
-  });
-  const points = new THREE.Points(geo, material);
-  points.frustumCulled = false;
-  points.renderOrder = -1;
-  const offF = stage.onFrame(() => { uniforms.uDpr.value = stage.renderer.getPixelRatio(); });
-  const offQ = stage.onQuality((q) => geo.setDrawRange(0, Math.round(count * q.particles)));
-  return {
-    object: points,
-    setSpeed(v) { uniforms.uSpeed.value = v; },
-    setOpacity(a) { uniforms.uOpacity.value = a; },
-    dispose() { offF(); offQ(); geo.dispose(); material.dispose(); },
-  };
 }
 
 /* Labels: DOM text pinned to world points -------------------------------------------
@@ -2657,8 +1961,7 @@ function createFrameMeter(container, visible, renderer, tierName) {
    Space: createDeepSky (a soft violet nebula behind everything) and pinpoint stars.
    Clean, never foggy, so the memories stand out: no depth haze,
    mist, god rays or depth of field anywhere; far things only get smaller.
-   createGlintField (four-point glints: the user's words, a memory's scan-in tip) and
-   createDissolveDust (a past memory dissolving into drifting dust) are memory light.
+   createGlintField (four-point glints: the user's words, a memory's scan-in tip) is memory light.
    ========================================================================================== */
 
 export const SPACETIME = Object.freeze({
@@ -2809,7 +2112,7 @@ export function createTimeCurrent(stage, { from, to, sigma = 5.5, flatten = 0.74
    readable). Two layers share the motion: fine grains (sharp) and a soft glow plume (large
    faint sprites that fade out before their edge). Everything is computed on the GPU from a path texture: moving the head costs
    one uniform. wake.setPath(points) (oldest first) · setHead(u) · setFade(u) (e-fold length in
-   path units) · setColor(c) · pointAt(u, out) · object · dispose() */
+   path units) · setColor(c) · object · dispose() */
 export function createWake(stage, { count = 4200, glowCount = 1100, color = SPACETIME.cool, samples = 512, minPx = 0 } = {}) { // the wake: the fine particles and the soft plume; minPx as createTimeCurrent
   const pathData = new Float32Array(samples * 4);
   const tex = new THREE.DataTexture(pathData, samples, 1, THREE.RGBAFormat, THREE.FloatType);
@@ -2904,11 +2207,10 @@ export function createWake(stage, { count = 4200, glowCount = 1100, color = SPAC
     fine.geo.setDrawRange(0, Math.round(fine.n * Math.max(0.4, q.particles)));
     glow.geo.setDrawRange(0, Math.round(glow.n * Math.max(0.4, q.particles)));
   });
-  let curve = null;
   return {
     object: group,
     setPath(pts) {
-      curve = new THREE.CatmullRomCurve3(pts, false, "centripetal");
+      const curve = new THREE.CatmullRomCurve3(pts, false, "centripetal");
       const spaced = curve.getSpacedPoints(samples - 1);
       for (let i = 0; i < samples; i++) { pathData.set([spaced[i].x, spaced[i].y, spaced[i].z, 1], i * 4); }
       tex.needsUpdate = true;
@@ -2917,7 +2219,6 @@ export function createWake(stage, { count = 4200, glowCount = 1100, color = SPAC
     setFade(u) { uniforms.uFade.value = u; },
     setColor(c) { uniforms.uColor.value.set(c); },
     setOpacity(a) { uniforms.uOpacity.value = a; },
-    pointAt(u, out = new THREE.Vector3()) { return curve ? out.copy(curve.getPointAt(Math.max(0, Math.min(1, u)))) : out; },
     dispose() { offF(); offQ(); tex.dispose(); fine.geo.dispose(); fine.mat.dispose(); glow.geo.dispose(); glow.mat.dispose(); },
   };
 }
@@ -3284,75 +2585,13 @@ export function createGlintField(stage, capacity = 256) {
   };
 }
 
-/* createDissolveDust(stage, capacity) → dust (foreground: memory light)
-   A past memory dissolving: grains leave the arc and drift outward, fading, in a slow loop.
-   dust.set(i, {offset (from the centre), dir (outward unit), color, alpha}) · setCenter(v)
-   (all grains move with their planet) · setCount(n) · commit() · object · dispose() */
-export function createDissolveDust(stage, capacity = 1024) {
-  const base = new Float32Array(capacity * 3);
-  const dir = new Float32Array(capacity * 3);
-  const colr = new Float32Array(capacity * 4);
-  const seeds = new Float32Array(capacity * 2);
-  for (let i = 0; i < capacity; i++) { seeds[i * 2] = hash01("d" + i, 1); seeds[i * 2 + 1] = hash01("d" + i, 2); }
-  const geo = new THREE.BufferGeometry();
-  const aBase = new THREE.BufferAttribute(base, 3).setUsage(THREE.DynamicDrawUsage);
-  const aDir = new THREE.BufferAttribute(dir, 3).setUsage(THREE.DynamicDrawUsage);
-  const aCol = new THREE.BufferAttribute(colr, 4).setUsage(THREE.DynamicDrawUsage);
-  geo.setAttribute("position", aBase);
-  geo.setAttribute("aDir", aDir);
-  geo.setAttribute("aColor", aCol);
-  geo.setAttribute("aSeed", new THREE.BufferAttribute(seeds, 2));
-  geo.setDrawRange(0, 0);
-  const mat = new THREE.ShaderMaterial({
-    uniforms: { uTime: stage.uniforms.uTime, uCenter: { value: new THREE.Vector3() }, uDpr: { value: 1 } },
-    vertexShader: `
-      attribute vec3 aDir; attribute vec4 aColor; attribute vec2 aSeed;
-      uniform float uTime; uniform vec3 uCenter; uniform float uDpr;
-      varying vec4 vColor;
-      void main() {
-        float life = fract(aSeed.x + uTime * (0.04 + 0.05 * aSeed.y));
-        vec3 p = uCenter + position + aDir * life * (0.5 + 1.1 * aSeed.y);
-        p += vec3(sin(uTime * 0.3 + aSeed.x * 40.0), cos(uTime * 0.25 + aSeed.y * 40.0), sin(uTime * 0.2 + aSeed.x * 17.0)) * 0.08 * life;
-        gl_Position = projectionMatrix * modelViewMatrix * vec4(p, 1.0);
-        gl_PointSize = (1.2 + 1.4 * aSeed.y) * uDpr;
-        vColor = vec4(aColor.rgb, aColor.a * sin(3.14159265 * life) * (1.0 - 0.5 * life));
-      }`,
-    fragmentShader: `
-      varying vec4 vColor;
-      void main() {
-        vec2 d = gl_PointCoord - 0.5;
-        float a = exp(-dot(d, d) * 14.0) * vColor.a;
-        gl_FragColor = vec4(vColor.rgb * a * 1.4, a);
-      }`,
-    transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
-  });
-  const points = new THREE.Points(geo, mat);
-  points.frustumCulled = false;
-  points.renderOrder = 2;
-  const offF = stage.onFrame(() => { mat.uniforms.uDpr.value = stage.renderer.getPixelRatio(); });
-  let count = 0;
-  return {
-    object: points,
-    set(i, { offset, dir: d, color, alpha = 1 }) {
-      base[i * 3] = offset.x; base[i * 3 + 1] = offset.y; base[i * 3 + 2] = offset.z;
-      dir[i * 3] = d.x; dir[i * 3 + 1] = d.y; dir[i * 3 + 2] = d.z;
-      colr[i * 4] = color.r; colr[i * 4 + 1] = color.g; colr[i * 4 + 2] = color.b; colr[i * 4 + 3] = alpha;
-    },
-    setCenter(v) { mat.uniforms.uCenter.value.copy(v); },
-    setCount(n) { count = Math.min(n, capacity); geo.setDrawRange(0, count); },
-    get count() { return count; },
-    commit() { aBase.needsUpdate = true; aDir.needsUpdate = true; aCol.needsUpdate = true; },
-    dispose() { offF(); geo.dispose(); mat.dispose(); },
-  };
-}
-
 /* Memories first ---------------------------------------------------------------------------
    The line encoding (an arc belongs to the planet it circles; a strand's ends ARE its
    entities) with legibility: memories outshine planets, every entity has an identity hue
    that its memories carry, memories can be counted, and the web is bundled, not a hairball. */
 
 /* The size a body is DRAWN at: a narrow range, so planets stay calm anchors and the memory
-   light is what the eye goes to (planetRadius still drives the web's layout spacing). */
+   light is what the eye goes to (web-kit.js planetRadius still drives the web's layout spacing). */
 export function bodyRadius(mass) {
   return Math.min(1.05, 0.36 + 0.07 * Math.sqrt(Math.max(0, mass)));
 }

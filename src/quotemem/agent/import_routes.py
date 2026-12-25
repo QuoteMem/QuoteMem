@@ -4,79 +4,95 @@
 address to a loopback client, else 404) and the console's ``import/<action>`` answer
 `answer`:
 
-- ``GET status``: every host, whether its folder exists, its last import per user and its
+- ``GET status``: every source, whether its folder exists, its last import per user and its
   latest jobs (``HistoryImports.status``);
 - ``POST preview`` ``{"host", "user_id"?, "range"?: "30d"|"90d"|"all"|"new", "since"?,
-  "until"?, "projects"?, "exclude_projects"?, "exclude_sessions"?}``: the preview, which
-  nothing is sent for (``HistoryImports.preview``);
+  "until"?, "projects"?, "exclude_projects"?, "sessions"?, "exclude_sessions"?,
+  "capture_assistant"?: "final"|"none"}``: the preview, which nothing is sent for
+  (``HistoryImports.preview``); its ``user_id`` is the user the service means by the name, or
+  by none (``AgentGateway.user_of``), whom the import reaches;
+- ``POST file`` ``{"upload_id"?, "file", "name", "offset", "total_bytes", "data"}``: a part of
+  a chat file that a person hands over (``ChatFolder.take``), answered with the ``upload_id``.
+  ``POST preview`` ``{"host": "chat-file", "upload_id", ...}`` then says what is understood of
+  the files, with the person's answers (``chat_import.Answers``) and for ``user_id``, else for
+  a dataset named after them; it has no ``preview_id`` while a question is open. Each of its
+  ``questions`` names what answers it (``chat_import``), for the command and the page alike;
 - ``POST start`` ``{"preview_id"}``: confirm that preview; its job starts;
 - ``POST control`` ``{"job_id", "action": "pause"|"resume"|"cancel"}``.
 
 `GatewayPort` is what the job sees of the service: whether it serves, the live Adds in
-flight, the provider counters, the spend guard, the secrets switch, when the host's live
-plugin was first seen (``ClientTracker``) and one in-process request through the gateway,
-as the console's own requests run (``console.app.ConsoleApp._proxy``).
+flight, the provider counters, the spend guard, the secrets switch, the Adds the store holds
+and one in-process request through the gateway, as the console's own requests run
+(``console.app.ConsoleApp._proxy``).
 """
 
 from __future__ import annotations
 
 import asyncio
-import getpass
+import errno
 import json
-import os
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Final, Literal, cast
 from urllib.parse import urlsplit
 
 from starlette.types import Message, Scope
 
-from quotemem.agent.history_import import HistoryImports, ImportRefused, Prices
-from quotemem.agent.spend import SpendLimits
-from quotemem.core.errors import QuoteMemError
+from quotemem.agent.chat_folder import NO_ROOM, PART_BODY
+from quotemem.agent.console.clients import IMPORT_SCOPE
+from quotemem.agent.history_import import (
+    CHAT_PREFIXES,
+    HeldAdds,
+    HistoryImports,
+    Prices,
+    imports_own,
+)
+from quotemem.agent.spend import Price
+from quotemem.agent.transcripts import CHAT_FILE, SOURCES, ImportRefused
+from quotemem.core import service_log
+from quotemem.core.errors import QuoteMemError, in_words
 
 if TYPE_CHECKING:
+    from quotemem.agent.admin import AgentStore
     from quotemem.agent.gateway import AgentGateway
-    from quotemem.agent.routing import ProviderHealth
+    from quotemem.agent.routing import ProviderRoutes
 
 ACTIONS: Final[Mapping[str, str]] = {"status": "GET", "preview": "POST", "start": "POST",
-                                     "control": "POST"}
+                                     "control": "POST", "file": "POST"}
 MAX_BODY: Final = 1_048_576
+BODY_LIMITS: Final[Mapping[str, int]] = {"file": PART_BODY}
+"""The actions whose body may be longer than `MAX_BODY`."""
 _STATUS: Final[Mapping[str, int]] = {
     "invalid_request": 400, "import_not_found": 404, "import_busy": 409, "import_state": 409,
-    "import_expired": 409,
+    "import_expired": 409, "user_deleting": 409, "service_unhealthy": 503,
+    "chat_unreadable": 422, "chat_field": 422, "chat_speaker": 422, "chat_people": 422,
+    "chat_undated": 422, "chat_nobody": 422, "chat_too_large": 413, "disk_full": 507,
 }
 
 
-def plugin_user(environment: Mapping[str, str]) -> str:
-    """The user the plugins store under: ``QUOTEMEM_USER_ID``, else the OS user name (at most
-    128 characters), else ``default``."""
-    named = environment.get("QUOTEMEM_USER_ID")
-    if named:
-        return named
-    try:
-        return getpass.getuser()[:128] or "default"
-    except (OSError, KeyError):
-        return "default"
-
-
-def answer(imports: HistoryImports, action: str, request: Mapping[str, object], *,
-           default_user: str | None = None) -> tuple[int, dict[str, object]]:
-    """One import action: its status and answer document. A preview naming no user
-    imports for `plugin_user` unless ``default_user`` is given."""
-    user = default_user if default_user is not None else plugin_user(os.environ)
+def answer(imports: HistoryImports, action: str, request: Mapping[str, object],
+           ) -> tuple[int, dict[str, object]]:
+    """One import action: its status and answer document."""
     try:
         if action == "status":
             return 200, imports.status(request.get("host"))
+        if action == "file":
+            return 200, imports.hand_over(request)
         if action == "preview":
-            return 200, imports.preview(request, default_user=user)
+            return 200, imports.preview(request)
         if action == "start":
             return 200, imports.start(request.get("preview_id"))
         if action == "control":
             return 200, imports.control(request.get("job_id"), request.get("action"))
     except ImportRefused as error:
-        return _STATUS.get(error.code, 409), {"code": error.code, "message": error.message}
+        return _STATUS.get(error.code, 409), {
+            "code": error.code, "message": error.message, **error.details}
     except QuoteMemError as error:
-        return _STATUS.get(error.code, 400), {"code": error.code, "message": str(error)}
+        return _STATUS.get(error.code, 400), {"code": error.code, "message": in_words(error)}
+    except OSError as error:
+        if error.errno != errno.ENOSPC:
+            raise
+        service_log.hidden(error)
+        return _STATUS["disk_full"], {"code": "disk_full", "message": NO_ROOM}
     return 404, {"code": "not_found", "message": "Not found"}
 
 
@@ -85,17 +101,33 @@ class GatewayPort:
 
     Args:
         gateway: The service's gateway.
-        health: The providers' shared health record (call and token counters).
-        limits: The configured prices and caps.
+        routes: The provider routes: the models in use, their prices and the shared health
+            record (call and token counters).
         address: Where the service listens; a request names it as its server.
     """
 
-    def __init__(self, gateway: AgentGateway, health: ProviderHealth, limits: SpendLimits,
+    def __init__(self, gateway: AgentGateway, routes: ProviderRoutes,
                  address: Callable[[], tuple[str, int]] = lambda: ("127.0.0.1", 0)) -> None:
         self.gateway = gateway
-        self.health = health
-        self.limits = limits
+        self.routes = routes
         self.address = address
+
+    def _store(self) -> AgentStore:
+        store = self.gateway.store
+        if store is None or self.gateway.inner is None or not store.open:
+            raise QuoteMemError("service_unhealthy", "The store is not open")
+        return store
+
+    def user_of(self, name: str | None) -> str:
+        return self.gateway.user_of(name)
+
+    def erasures(self, user_id: str) -> int:
+        store = self._store()
+        erased = store.erasures(user_id)
+        # Asked last: an erasure is counted at its start, while the store still holds the rest.
+        if store.deleting(user_id):
+            raise ImportRefused("user_deleting", "This user's memory is being erased")
+        return erased
 
     def serving(self) -> bool:
         gateway = self.gateway
@@ -106,7 +138,7 @@ class GatewayPort:
         return state.adds_in_flight + state.followups_running()
 
     def usage(self) -> dict[str, int]:
-        roles = self.health.snapshot()
+        roles = self.routes.health.snapshot()
         chat, embedding = roles["chat"], roles["embedding"]
 
         def number(record: Mapping[str, object], name: str) -> int:
@@ -123,16 +155,8 @@ class GatewayPort:
         guard = self.gateway.spend
         return None if guard is None else guard.snapshot()
 
-    def keep_secrets(self) -> bool:
-        return self.gateway.keep_secrets
-
-    def live_since(self, host: str) -> int | None:
-        tracker = self.gateway.tracker
-        if tracker is None:
-            return None
-        seen = [cast(int, client["first_seen_ms"]) for client in tracker.clients()
-                if client.get("id") == host and isinstance(client.get("first_seen_ms"), int)]
-        return min(seen) if seen else None
+    def verbatim(self) -> bool:
+        return self.gateway.privacy.now().verbatim
 
     def session_labels(self, user_id: str) -> Callable[[str], str | None]:
         """Project tool-supplied titles for the preview only."""
@@ -140,28 +164,30 @@ class GatewayPort:
 
     def live_session_start(self, user_id: str, session_id: str,
                            ) -> int | Literal["forgotten_conversation"] | None:
-        store = self.gateway.store
-        if store is None or self.gateway.inner is None or not store.open:
-            return None
-        prefix = f"{session_id}:h"
-        try:
-            return store.session_start(user_id, session_id, lambda rid: rid.startswith(prefix))
-        except QuoteMemError:
-            return None
+        return self._store().session_start(
+            user_id, session_id, lambda request: imports_own(session_id, request))
+
+    def held_adds(self, user_id: str, host: str) -> HeldAdds:
+        prefix = SOURCES[host].session_prefix
+        prefixes = CHAT_PREFIXES if host == CHAT_FILE.key else (prefix,)
+        return self._store().held_adds(user_id, lambda session: session.startswith(prefixes))
+
+    def holds_add(self, user_id: str, session_id: str, request_id: str) -> bool:
+        return self._store().arrived(user_id, session_id, request_id) is not None
 
     def prices(self) -> Prices:
-        chat = self.gateway.state.endpoints.get("chat", {})
-        model, base = chat.get("model"), chat.get("base_url")
-        return Prices(self.limits.chat_input_per_mtok, self.limits.chat_output_per_mtok,
-                      self.limits.embed_per_mtok,
-                      model if isinstance(model, str) else None,
-                      urlsplit(base).hostname if isinstance(base, str) else None)
+        prices, chat = self.routes.prices, self.routes.chat
+        asked, embedding = prices.chat or Price(0.0), prices.embedding or Price(0.0)
+        return Prices(asked.sent, asked.answered, embedding.sent, chat.model,
+                      urlsplit(chat.base_url).hostname)
 
     async def post(self, path: str, body: Mapping[str, object], headers: Mapping[str, str],
                    ) -> tuple[int, dict[str, str], bytes]:
-        payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        # In ASCII, for half of a character pair, as a file may hold one, is no UTF-8.
+        payload = json.dumps(body).encode("ascii")
         token = self.gateway.credentials.secret
         scope: Scope = {
+            IMPORT_SCOPE: True,
             "type": "http", "asgi": {"version": "3.0", "spec_version": "2.3"},
             "http_version": "1.1", "method": "POST", "scheme": "http", "path": path,
             "raw_path": path.encode("ascii"), "query_string": b"", "root_path": "",

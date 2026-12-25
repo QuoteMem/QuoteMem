@@ -5,6 +5,7 @@
 //                        gated recall added as prependContext
 //   agent_end            records the final assistant reply; every
 //                        `captureEvery` user turns a batch is queued
+//   after_compaction     memories shown before may be shown again
 //   session_end          queues what is left of the session
 //   gateway_stop         starts the background flusher for anything queued
 //
@@ -17,16 +18,18 @@ import { checkHistoryAhead, requestHistory } from './core/history.mjs';
 import path from 'node:path';
 
 import { FORGET_WAIT_MS, HookMemory, SERVICE_RELEASE, fileSink, homeDir, makeLog, resolveSettings, sha16 } from './core/index.mjs';
+import { noteUserScope } from './core/folders.mjs';
 import { checkedGet } from './core/http.mjs';
 import { hostEnv } from './env.mjs';
 
 const HOST = 'openclaw';
+// OpenClaw's name for its own screens. Its sender there is a client or a
+// connection (`tui --local` makes a new id at each start), and a person only
+// where OpenClaw names a signed-in one (operatorProfileId).
+const OWN_CHANNEL = 'webchat';
+const channelOf = (ctx) => ctx?.channel ?? ctx?.messageProvider ?? 'channel';
+const isOwn = (ctx) => channelOf(ctx) === OWN_CHANNEL;
 const MAX_USER_ID_CHARS = 256;
-/** The warning of per-sender mode on a one-user memory service. */
-export const MULTI_USER_NEEDED = 'userScope is sender, but the memory service keeps one user, so no sender\'s chat is sent to it: '
-  + 'each would be merged into that user. Set QUOTEMEM_MULTI_USER=1 in ~/.quotemem/service.env (or start quotemem serve --multi-user) and restart the service; '
-  + 'the chats kept on this computer are sent then.';
-
 /** The text parts of a message's content (string or content parts); reasoning is skipped. */
 export function textOf(content) {
   if (typeof content === 'string') return content;
@@ -35,6 +38,23 @@ export function textOf(content) {
     .filter((part) => part && (part.type === 'text' || part.type === 'output_text') && typeof part.text === 'string')
     .map((part) => part.text)
     .join('\n');
+}
+
+const hashOf = (message) => sha16(textOf(message.content).trim());
+
+/** The times at which the user said the words with this hash in a chat. */
+const timesOf = (messages, hash) => new Set((Array.isArray(messages) ? messages : []).filter((m) => m?.role === 'user' && hashOf(m) === hash).map((m) => m.timestamp));
+
+/**
+ * The messages of a run in its chat's: those after its request, which the chat
+ * did not hold before (`before`: when the same words were said there), or, where
+ * a compaction took the request away, those written since the run began.
+ */
+function runMessages(messages, { prompts, at, before }) {
+  const asks = (m) => m?.role === 'user' && hashOf(m) === prompts[0];
+  let asked = messages.findIndex((m) => asks(m) && !before.has(m.timestamp));
+  if (asked < 0) asked = messages.findLastIndex(asks);
+  return asked < 0 ? messages.filter((m) => !(m?.timestamp < at)) : messages.slice(asked + 1);
 }
 
 /** The text of the last message with `role`, or null. */
@@ -69,16 +89,15 @@ export function registerQuoteMem(api, { env = process.env } = {}) {
     client: HOST,
     version: SERVICE_RELEASE,
   });
-  const warn = (message) => {
-    try { api?.logger?.warn?.(`quotemem: ${message}`); } catch { /* never fail the host */ }
-  };
-  for (const message of [...notes, ...settings.warnings]) warn(message);
+  const hostLog = makeLog(settings, (line) => api?.logger?.warn?.(line));
+  if (notes.length || settings.warnings.length) hostLog.warnOnce('settings');
   if (settings.problem) {
-    warn(`automatic memory is off: ${settings.problem}`);
+    hostLog.warnOnce('problem', { code: settings.problemCode });
     return null;
   }
   const log = makeLog(settings, fileSink(path.join(settings.stateDir, 'quotemem.log')));
   const perSender = config.userScope === 'sender';
+  noteUserScope(full, settings, perSender);
   const owners = new Set((Array.isArray(config.ownerSenders) ? config.ownerSenders : []).map((id) => String(id)));
   const memories = new Map();
   const skipped = new Set();
@@ -91,15 +110,16 @@ export function registerQuoteMem(api, { env = process.env } = {}) {
   const memoryFor = (ctx) => {
     let userId = settings.userId;
     const sender = ctx?.senderId ?? ctx?.channelContext?.sender?.id;
-    const hasSender = sender !== undefined && sender !== null && sender !== '';
-    const channelSender = `${ctx?.channel ?? ctx?.messageProvider ?? 'channel'}:${sender}`;
+    const channel = channelOf(ctx);
+    const named = sender !== undefined && sender !== null && sender !== '';
+    const channelSender = `${channel}:${sender}`;
     if (perSender) {
-      if (!hasSender) return null;
+      if (!named || isOwn(ctx)) return null;
       userId = channelSender.slice(0, MAX_USER_ID_CHARS);
-    } else if (hasSender && !(ctx?.senderIsOwner === true || owners.has(String(sender)) || owners.has(channelSender))) {
+    } else if (named && (!isOwn(ctx) || ctx.operatorProfileId) && !(ctx?.senderIsOwner === true || owners.has(String(sender)) || owners.has(channelSender))) {
       if (!skipped.has(channelSender) && skipped.size < 100) {
         skipped.add(channelSender);
-        warn(`no memory for channel sender ${channelSender}: it is not in ownerSenders (or set userScope to sender)`);
+        hostLog.warn('sender');
       }
       return null;
     }
@@ -132,25 +152,36 @@ export function registerQuoteMem(api, { env = process.env } = {}) {
 
   // A prompt either runs a forget or may wait for a queued one, then recalls.
   const turnBudget = Math.max(settings.forgetTimeoutMs, FORGET_WAIT_MS) + settings.recallTimeoutMs + 2000;
-  // Each run's memory, so agent_end and session_end reach the same one.
+  // What each run began with, so agent_end reaches the same memory (null: the run is not the
+  // user's) and turn.
   const runs = new Map();
 
   api.on('before_prompt_build', async (event, ctx) => {
     try {
-      if (!fromUser(ctx)) return undefined;
       const session = sessionOf(event, ctx);
-      const memory = session && memoryFor(ctx);
-      if (!memory) return undefined;
-      // currentUserMessage is the request itself; `prompt` may hold
-      // reconstructed history. An explicit '' means no text this turn.
-      let text = typeof event?.currentUserMessage === 'string' ? event.currentUserMessage : lastText(event?.messages, 'user') ?? event?.prompt;
-      text = typeof text === 'string' ? text : '';
-      if (!text.trim()) return undefined;
+      if (!session) return undefined;
+      // The request itself is currentUserMessage where the harness gives it
+      // ('' means no text this turn), as `prompt` may then hold reconstructed
+      // history; the embedded runner gives only `prompt`. `messages` is the
+      // chat before this turn: its last user message is the one before.
+      const text = event?.currentUserMessage ?? event?.prompt;
+      if (typeof text !== 'string' || !text.trim()) return undefined;
+      const memory = fromUser(ctx) ? memoryFor(ctx) : null;
       const turn = event?.currentUserMessageId ?? ctx?.runId ?? null;
       if (ctx?.runId) {
-        runs.set(ctx.runId, { session, memory });
+        // A run built again (OpenClaw goes on, or tries again after a run without an
+        // answer) has the same request or a prompt of OpenClaw's own: no new message.
+        const known = runs.get(ctx.runId);
+        const asked = sha16(text.trim());
+        if (known) {
+          known.prompts.push(asked);
+          return undefined;
+        }
+        runs.set(ctx.runId, { session, memory, turn, at: Date.now(), prompts: [asked], before: timesOf(event?.messages, asked), taken: new Set() });
         if (runs.size > 1000) runs.delete(runs.keys().next().value);
       }
+      if (!memory) return undefined;
+      if (perSender) noteUserScope(full, settings, perSender);
       const result = await memory.prompt({ session, turn, text });
       memory.armIdle();
       // After recall: the same check the model request would wait for.
@@ -160,6 +191,26 @@ export function registerQuoteMem(api, { env = process.env } = {}) {
       return undefined;
     }
   }, { timeoutMs: turnBudget });
+
+  // OpenClaw gives a message that comes while a run works to that run (its queue
+  // mode `steer`) and calls no prompt hook: it stands only among the run's messages,
+  // with its sender, or with none where the terminal runs OpenClaw itself. It belongs to the
+  // memory of who wrote it, whoever began the run. Each is taken once: a run built again
+  // holds it again.
+  const steered = (messages, { memory, prompts, taken }, ctx) => {
+    const wrote = new Map();
+    for (const message of messages) {
+      if (message?.role !== 'user' || prompts.includes(hashOf(message))) continue;
+      const key = `${message.timestamp}:${hashOf(message)}`;
+      if (taken.has(key)) continue;
+      taken.add(key);
+      const meta = message.__openclaw;
+      const from = meta?.requesterOrigin ? { senderId: meta.senderId, ...meta.requesterOrigin, senderIsOwner: meta.senderIsOwner } : (memory && isOwn(ctx) ? ctx : null);
+      const writer = from && fromUser({ inputProvenance: message.provenance }) ? memoryFor(from) : null;
+      if (writer) wrote.set(writer, [...(wrote.get(writer) ?? []), { text: textOf(message.content), time: message.timestamp }]);
+    }
+    return wrote;
+  };
 
   // OpenClaw exposes provider payloads only to explicitly authorized plugins.
   api.on('before_model_request', async (event, ctx) => {
@@ -179,17 +230,34 @@ export function registerQuoteMem(api, { env = process.env } = {}) {
     try {
       const runId = event?.runId ?? ctx?.runId;
       const known = runId ? runs.get(runId) : null;
-      if (runId) runs.delete(runId);
       const session = known?.session ?? sessionOf(event, ctx);
-      const memory = known?.memory ?? (session && fromUser(ctx) ? memoryFor(ctx) : null);
-      if (!session || !memory) return;
+      if (!session) return;
+      const memory = known ? known.memory : (fromUser(ctx) ? memoryFor(ctx) : null);
       const completed = event?.success !== false;
-      await memory.reply({ session, text: completed ? lastText(event?.messages, 'assistant') : null, completed });
+      const all = Array.isArray(event?.messages) ? event.messages : [];
+      const messages = known ? runMessages(all, known) : all;
+      const written = known ? steered(messages, known, ctx) : new Map();
+      for (const [writer, wrote] of written) {
+        if (writer === memory) continue;
+        await writer.reply({ session, completed: false, wrote });
+        writer.armIdle();
+      }
+      if (!memory) return;
+      const text = completed ? lastText(messages, 'assistant') : null;
+      // No answer (an error of the model, an empty one): OpenClaw may run the request again.
+      const wrote = written.get(memory) ?? [];
+      if (completed && !text && known) await memory.hold({ session, turn: known.turn, wrote });
+      else await memory.reply({ session, text, completed, wrote });
       memory.armIdle();
     } catch {
       // capture is best effort
     }
   }, { timeoutMs: 10_000 });
+
+  api.on('after_compaction', async (event, ctx) => {
+    const session = sessionOf(event, ctx);
+    if (session) for (const memory of memories.values()) await memory.compacted({ session });
+  }, { timeoutMs: 2000 });
 
   api.on('session_end', async (event, ctx) => {
     try {
@@ -215,7 +283,7 @@ export function registerQuoteMem(api, { env = process.env } = {}) {
   // batches wait on this computer. Say so at once, with the fix.
   const checked = perSender
     ? checkedGet(settings, '/agent/status').then((answer) => {
-      if (answer?.data?.multi_user === false) warn(MULTI_USER_NEEDED);
+      if (answer?.data?.multi_user === false) hostLog.warnOnce('multi-user');
     }, () => {})
     : Promise.resolve();
   return { settings, memories, checked };

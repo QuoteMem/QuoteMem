@@ -1,4 +1,4 @@
-/* QuoteMem memory universe: the real skin's easter egg, from Parallel City out to the Cosmos look
+/* The real skin's easter egg, from Parallel City out to the Cosmos look
    (skin.js REAL; real.js hands createEgg to web.js, so it is fetched only with #skin=real).
 
    At the Memory web's farthest zoom the town stops, as before. Keep zooming out there (the wheel or
@@ -34,14 +34,13 @@
    Cosmos web draws the user's body with its camera close and in its normal framing (CSS px of the
    view, the camera's distance in body radii). prepare({pose, gather, onSettled}) → the Cosmos web
    being built ({view, commit(), retire(), cancel()}, main.js) or null: then the egg ends with a
-   plain switch. Pure parts for tests: createOverscroll, eggPlan, landingFrame, townLift,
-   riseAltitude, landSpeed. */
+   plain switch. */
 
 import * as THREE from "./three.js";
 import { switchSkin } from "./skin.js";
 import { createGlobeOverlay, CITY, EAST } from "./globe.js";
 
-/* Overscroll: how long the user has kept pushing past the limit -------------------------------- */
+/* Overscroll: how long the user has kept pushing past the limit ---- */
 export const PUSH_HOLD = 1.5;   // s of steady pushing that start the egg
 const PUSH_GAP = 0.3;           // s: a push keeps "pushing" this long (wheel notches, key repeats)
 const PUSH_DRAIN = 1.4;         // the built-up push drains this many times faster than it builds
@@ -78,7 +77,7 @@ export function createOverscroll({ hold = PUSH_HOLD, gap = PUSH_GAP, drain = PUS
   };
 }
 
-/* The rise's timeline (s) ------------------------------------------------------------------------- */
+/* The rise's timeline (s) ---- */
 const T = Object.freeze({
   climb: 3.4,      // the town camera eases off the ground and the haze thickens until here
   clear: 4.6,      // the haze has thinned away on the world from high above
@@ -140,7 +139,7 @@ export function landingFrame(body, w, h, fov) {
   return { dir, dist, r: h / (2 * ty * dist) };
 }
 
-/* The egg ------------------------------------------------------------------------------------------ */
+/* The egg ---- */
 export function createEgg({ stage, container, landing, canStart = () => true, prepare = null }) {
   const { camera, controls } = stage;
   const push = createOverscroll();

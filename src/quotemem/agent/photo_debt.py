@@ -92,9 +92,9 @@ class PhotoDebts:
                 return None
             try:
                 return self._read(self._path(user))
-            except (OSError, ValueError):
+            except (OSError, ValueError) as error:
                 raise QuoteMemError("photos_settling", "Cannot read the photo deletion record. "
-                                    "Run quotemem doctor.") from None
+                                    "Run quotemem doctor.") from error
 
     def require_clear(self, user: str) -> None:
         """Portrait actions that do not read the store cannot settle a pending forget."""

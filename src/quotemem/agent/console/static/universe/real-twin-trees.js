@@ -1,4 +1,4 @@
-/* QuoteMem memory universe: the street trees of a real place, drawn (imported by real-twin.js only;
+/* The street trees of a real place, drawn (imported by real-twin.js only;
    grown by real-twin-crown.js in the worker).
 
    createTwinTrees({ renderer, camera, parent, quality, keep, culler, grower, arrivals, light, air, seed }) → trees, with

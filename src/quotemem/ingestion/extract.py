@@ -26,6 +26,7 @@ from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field, replace
+from functools import partial
 from typing import TYPE_CHECKING, Protocol, cast
 
 from pydantic import ValidationError
@@ -40,13 +41,6 @@ from quotemem.core.extraction_policy import (
     extraction_pipeline,
 )
 from quotemem.core.extraction_records import ExtractionRefused, WholeOutputFault
-from quotemem.core.extraction_structure import (
-    ReplyStructure,
-    reply_structure,
-    structure_enabled,
-    take,
-    with_structure_rule,
-)
 from quotemem.core.extraction_supplement import IMPLIED_HEALTH_RULES, SUPPLEMENTS
 from quotemem.core.identity import (
     ArtifactId,
@@ -89,7 +83,7 @@ from quotemem.core.name_check import (
 )
 from quotemem.core.provider_budget import CallAllowanceEnded, SendsSpent
 from quotemem.core.provider_diagnostics import regenerable_refusal
-from quotemem.core.run_inputs import MESSAGE_ROLE_USER
+from quotemem.core.run_inputs import MESSAGE_ROLE_USER, PrivacyPosition
 from quotemem.core.session_rollup import (
     ROLLUP_MAX_TOKENS,
     ROLLUP_PROMPT,
@@ -101,12 +95,17 @@ from quotemem.core.session_rollup import (
     rollup_message,
     rollup_quote,
 )
+from quotemem.core.settings_table import OFF
 from quotemem.core.statement import fit_statement
 from quotemem.decide.transport import provider_sender
+from quotemem.decide.typed_call import Inputs
 from quotemem.ingestion.context import ExtractionContext, build_request
 from quotemem.ingestion.extraction_admission import Admission, admit, split_proposals
-from quotemem.ingestion.person_names import ground_people
+from quotemem.ingestion.model_words import without_values
+from quotemem.ingestion.person_names import ground_people, left_out, with_left_out
+from quotemem.ingestion.plain_names import PlainNames, about, ask, question, shown
 from quotemem.ingestion.sources import RenderedSource
+from quotemem.ingestion.unread import Unanswered
 from quotemem.providers.adapters import ProviderError
 from quotemem.providers.attempts import (
     current_provider_attempt,
@@ -123,7 +122,7 @@ from quotemem.providers.contracts import (
     StructuredInferenceProvider,
     validate_binding,
 )
-from quotemem.providers.egress_guard import extraction_texts, request_texts
+from quotemem.providers.egress_guard import extraction_texts, part_texts, request_texts
 from quotemem.providers.reuse import stored_output, stored_result
 from quotemem.service.forget_hooks import (
     HOOKS,
@@ -133,7 +132,6 @@ from quotemem.service.forget_hooks import (
     HookStore,
     SentenceParse,
     add_parsed,
-    unattended_server,
 )
 from quotemem.store.extraction_budget import pending_binding
 
@@ -164,6 +162,9 @@ class PartRequestRanges:
 
     read: tuple[tuple[int, int], ...]
     requests: tuple[tuple[int, int], ...]
+    asked: Mapping[tuple[int, int], str] = field(
+        default_factory=dict[tuple[int, int], str], repr=False)
+    """What a request portion asks to forget, in the user's words, where the source gives them."""
 
 
 type RequestRanges = Mapping[str, PartRequestRanges]
@@ -175,7 +176,7 @@ def request_projection(context: ExtractionContext) -> RequestRanges:
     if not context.request_parses:
         return {}
     read: dict[str, list[tuple[int, int]]] = {}
-    requests: dict[str, list[tuple[int, int]]] = {}
+    requests: dict[str, dict[tuple[int, int], str]] = {}
     for source in context.sources:
         parses = context.request_parses.get(source.source_id)
         if parses is None or not source.fresh:
@@ -188,15 +189,17 @@ def request_projection(context: ExtractionContext) -> RequestRanges:
         for sentence in parses:
             if not sentence.refuses:
                 continue
+            words = " ".join(source.text[low:high] for low, high in sorted(sentence.asked))
             for low, high in source.readable_ranges():
                 start, end = max(low, sentence.start), min(high, sentence.end)
                 if start >= end:
                     continue
                 for span in source.masked.spans(start, end) or ():
-                    requests.setdefault(span.evidence_id, []).append(
-                        (span.byte_start, span.byte_end))
-    return {part: PartRequestRanges(tuple(ranges), tuple(requests.get(part, ())))
-            for part, ranges in read.items()}
+                    requests.setdefault(span.evidence_id, {})[
+                        span.byte_start, span.byte_end] = words
+    return {part: PartRequestRanges(tuple(ranges), tuple(found), {
+        place: words for place, words in found.items() if words})
+        for part, ranges in read.items() for found in (requests.get(part, {}),)}
 
 
 @dataclass(frozen=True, slots=True)
@@ -212,9 +215,6 @@ class ExtractionResult:
         admission: Admitted/refused positions and the content-free record
             stored beside the reply. A valid empty reply returns normally;
             The extraction stage alone decides whether its zero-proposal rule needs a fresh call.
-        structure: Under ``QUOTEMEM_EXTRACT_STRUCTURE=on``, the extraction call's facts with
-            the structure their reply named (``core/extraction_structure.py``), for the shadow
-            log only; None with the setting off.
         request_ranges: The fresh user sources' admission reading in Evidence coordinates.
     """
 
@@ -222,7 +222,6 @@ class ExtractionResult:
     request: InferenceRequest
     result: InferenceResult
     admission: Admission
-    structure: ReplyStructure | None = None
     request_ranges: RequestRanges = field(default_factory=dict[str, PartRequestRanges])
 
 
@@ -260,10 +259,6 @@ def extraction_request(
     system, user = extraction_messages(
         build_request(context), policy.parameters.prompt_template_digest,
     )
-    if structure_enabled() and agent_release(policy):
-        # The agent release names each fact's structure in the same call
-        # (core/extraction_structure.py): the rule follows the template.
-        system = with_structure_rule(system)
     request = InferenceRequest(
         purpose="extract",
         provider=pipeline.provider,
@@ -400,20 +395,18 @@ def session_rollup(
         entries: The rollup call's timeline, oldest first.
 
     Returns:
-        The fact, quoting the unit's first fresh user source, or None without such a
-        source or when nothing of it can stand (`rollup_fact`).
+        The fact, quoting the unit's first fresh user source with a quote (`rollup_quote`),
+        or None without such a source or when nothing of it can stand (`rollup_fact`).
     """
-    source = next((source for source in context.sources
+    quoted = next(((source.source_id, quote) for source in context.sources
                    if source.fresh and source.attribution.authenticated_self
-                   and any(text.strip() for text in source.readable_texts())), None)
-    if source is None:
+                   for text in source.readable_texts() if (quote := rollup_quote(text))), None)
+    if quoted is None:
         return None
-    text = next(text for text in source.readable_texts() if text.strip())
     first, last = _fresh_span(context)
     prior = context.rollup
     start = first if prior is None or prior.start is None else prior.start
-    return rollup_fact(entries, source.source_id, rollup_quote(text), reply, start, last,
-                       context.forgotten)
+    return rollup_fact(entries, *quoted, reply, start, last, context.forgotten)
 
 
 def with_rollup(reply: ExtractOutputV12, rollup: FactV12) -> ExtractOutputV12:
@@ -633,7 +626,8 @@ def name_checks(
 
     One call carries at most `MAX_CALL_CHECKS` items, in item order, up to `MAX_UNIT_CHECKS`
     items in all; later items are ``unavailable`` by rule (``beyond``), and so is an item that
-    quotes no sentence of the user's, without a call. Each call is sent once per vote
+    quotes no sentence of the user's, without a call. The calls need nothing of each other and
+    are sent at the same time. Each call is sent once per vote
     (`ask_checks`: `NAME_CHECK_VOTES` separate calls of one request), so a unit sends at most
     three calls of checks times two votes, each with at most two reserved attempts. Every send
     checks grant, lease, cancellation and privacy before spending its vote's allowance.
@@ -661,14 +655,23 @@ def name_checks(
     usage = NameCheckUsageV1()
     resolved: str | None = None
     calls = 0
-    for start in range(0, len(sendable), MAX_CALL_CHECKS):
-        numbers = sendable[start:start + MAX_CALL_CHECKS]
-        chunk = [asked[number] for number in numbers]
+    chunks = [sendable[start:start + MAX_CALL_CHECKS]
+              for start in range(0, len(sendable), MAX_CALL_CHECKS)]
+
+    def ask_chunk(at: int) -> CheckVotes:
+        chunk = [asked[number] for number in chunks[at]]
         request = name_check_request(context, policy, check_message(chunk), bind)
-        found = ask_checks(provider, request, len(chunk), check,
-                           allowance=allowance, binding=binding,
-                           first_vote=start // MAX_CALL_CHECKS * NAME_CHECK_VOTES,
-                           unit=context.record.input_digest[:16])
+        return ask_checks(provider, request, len(chunk), check,
+                          allowance=allowance, binding=binding,
+                          first_vote=at * NAME_CHECK_VOTES,
+                          unit=context.record.input_digest[:16])
+
+    with ThreadPoolExecutor(max_workers=max(1, len(chunks)),
+                            thread_name_prefix="quotemem-name-checks") as pool:
+        sent = [pool.submit(contextvars.copy_context().run, ask_chunk, at)
+                for at in range(len(chunks))]
+    for numbers, answer in zip(chunks, sent, strict=True):
+        found = answer.result()
         for number, pair in zip(numbers, found.votes, strict=True):
             votes[number] = pair
         usage = NameCheckUsageV1(input_tokens=usage.input_tokens + found.usage.input_tokens,
@@ -742,8 +745,8 @@ def _infer(
     context: ExtractionContext, policy: ExtractionPolicyConfigV2,
     provider: StructuredInferenceProvider, authorize: Callable[[], None],
     allowance: ExtractionAllowance, binding: InferenceBindingV1, request: InferenceRequest,
-) -> tuple[InferenceResult, ReplyStructure | None]:
-    """Collect the extraction and optional supplements before asking the request reader."""
+) -> InferenceResult:
+    """Collect the extraction and its optional supplements."""
     extra = supplement_request(context, policy)
     supplemented = _Supplemented(None, None)
     check: Callable[[], None] | None = None
@@ -767,10 +770,6 @@ def _infer(
         raise QuoteMemError("binding_mismatch",
                             "Extraction provider returned another output contract")
     output, usage = result.output, result.usage
-    structure = reply_structure(
-        result.output, take(canonical_json(result.output)), usage.input_tokens,
-        usage.output_tokens,
-    ) if structure_enabled() else None
     supplement, rollup = supplemented.supplement, supplemented.rollup
     if supplement is not None and isinstance(supplement.output, ExtractOutputV12):
         output = merged_reply(result.output, supplement.output)
@@ -787,7 +786,26 @@ def _infer(
             if fact is not None:
                 output = with_rollup(output, fact)
 
-    return result.model_copy(update={"output": output, "usage": usage}), structure
+    return result.model_copy(update={"output": output, "usage": usage})
+
+
+def _pause(error: ProviderError) -> None:
+    raise error
+
+
+def _beside[T, R, N](
+    call: Callable[[], T], read: Callable[[], R] | None, name: Callable[[], N] | None,
+) -> tuple[T, R | None, N | None]:
+    """Run ``call`` and, at the same time in copies of the current context, ``read`` and ``name``;
+    None is not run.
+
+    All have ended when this returns or raises. A failed ``call`` raises first.
+    """
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="quotemem-reader") as pool:
+        reading = pool.submit(contextvars.copy_context().run, read) if read else None
+        naming = pool.submit(contextvars.copy_context().run, name) if name else None
+        called = call()
+    return (called, reading.result() if reading else None, naming.result() if naming else None)
 
 
 def extract(
@@ -801,6 +819,8 @@ def extract(
     store: HookStore | None = None,
     replies: WriterReplies | None = None,
     call: UnitCallNumber = 0,
+    unread: Callable[[ProviderError], None] = _pause,
+    privacy: PrivacyPosition | None = None,
 ) -> ExtractionResult | None:
     """Send one logical extraction call for a frozen unit and admit its reply.
 
@@ -819,6 +839,11 @@ def extract(
         store: The user's store, for the words a message's request parse is shown.
         replies: The owner's storage for a paid reply awaiting the request reader.
         call: Its logical call number.
+        unread: Decides about request readings that got no answer: raises the failure to
+            wait for them, or returns to admit the reply with their sentences hidden.
+        privacy: The position of the privacy-data switch the unit's Add arrived under. With
+            ``off`` the reply's own words are kept without the values they hold
+            (``model_words.without_values``), before anything reads or stores them.
 
     Returns:
         The verbatim result and pure admission, or None without allocating an
@@ -828,9 +853,20 @@ def extract(
         ExtractionRefused: A content fault after the transport finishes its
             allowed regenerations; output_bound is never regenerated. The
             original ProviderError remains the cause with its diagnostics.
-        ProviderError: Network failures and invalid provider metadata/envelopes;
-            these pause the owner rather than refusing its extraction output.
+        ProviderError: Network failures and invalid provider metadata/envelopes, of the
+            extraction or of a request reading ``unread`` waits for.
         QuoteMemError: Revoked authority, exhausted owner allowance, or binding mismatch.
+
+    An ``agent`` release asks whom the names in small letters name at the same time as the
+    extraction, too (``ingestion/plain_names.py``): one small question, only when the user wrote
+    such a name. When a fact of the reply then writes the name of somebody known, in small
+    letters or in a writing without capitals, and does not list them, the same question is asked
+    about that name (``person_names.left_out``). Its answers are read once and recorded with the
+    reply, without the names; when the extraction fails they are kept for its resume.
+
+    The request readings are asked at the same time as the extraction, and a pending reply
+    asks for them alone. Admission reads both. When the extraction fails, the readings it
+    was asked with are kept (``forget_hooks.add_parsed``) and its resume asks none again.
 
     Only an unanswered read checkpoints a pending reply. The integration must replay any
     stored reply with ``replay_admission`` before invoking it, and atomically
@@ -859,14 +895,43 @@ def extract(
     pipeline = extraction_pipeline(policy.parameters.pipeline_version)
     binding, request = extraction_request(context, policy)
     waiting = None if replies is None else replies.pending(binding, request, call)
-    if waiting is None:
-        result, structure = _infer(
-            context, policy, provider, authorize, allowance, binding, request,
-        )
-    else:
-        result, structure = waiting, None
-        if not HOOKS.add_parse:
-            raise ProviderError("unavailable")
+    heard = Unanswered(provider)
+
+    judged = memory_judge_binding(
+        inference_binding_for_policy(policy), concurrency=MAX_JUDGE_CONCURRENCY,
+        read_timeout_ms=pipeline.judge_read_timeout_ms)
+
+    def read() -> dict[str, tuple[SentenceParse, ...]]:
+        """The request parse of the sentences the request readers pick in the fresh user
+        sources, which admission reads (``forget_hooks.add_parsed``)."""
+        with provider_attempts(authorize):
+            return add_parsed(AddParseInput(
+                context.scope_id, tuple(
+                    (source.source_id, source.text, source.masked.spans)
+                    for source in context.sources
+                    if source.fresh and source.attribution.authenticated_self),
+                send=None if bind is None else provider_sender(heard, judged, bind),
+                bind=bind, store=store,
+                turns=add_turn_sources(context)))
+
+    def infer() -> InferenceResult:
+        result = _infer(context, policy, provider, authorize, allowance, binding, request)
+        return result.model_copy(update={"output": without_values(result.output, context)}) if (
+            privacy == OFF and isinstance(result.output, ExtractOutputV12)) else result
+
+    def name(asked: Inputs, bind: Callable[[str, object], ContentBindingDigest]) -> PlainNames:
+        """Whom the names of a question name (``ingestion/plain_names.py``)."""
+        carried = part_texts(extraction_texts(context, policy), shown(asked))
+        with provider_attempts(authorize), request_texts(carried):
+            return ask(asked, send=provider_sender(provider, judged, bind, once=True), bind=bind,
+                       add=context.record.unit.owner_run_id)
+
+    asked = question(context) if agent_release(policy) else None
+    naming = partial(name, asked, bind) if asked and bind else None
+    result, parsed, named = _beside(
+        infer if waiting is None else lambda: waiting,
+        read if HOOKS.add_parse else None, naming)
+    readings = parsed or {}
     if not isinstance(result.output, ExtractOutputV12):
         raise QuoteMemError("binding_mismatch", "A pending extraction lost its output")
     output, usage = result.output, result.usage
@@ -884,37 +949,31 @@ def extract(
         )
 
     if HOOKS.add_parse:
-        # The request parse of the sentences the request readers pick in the fresh user
-        # sources, which admission reads (``forget_hooks.add_parsed``).
-        readings = add_parsed(AddParseInput(
-            context.scope_id, tuple(
-                (source.source_id, source.text, source.masked.spans) for source in context.sources
-                if source.fresh and source.attribution.authenticated_self),
-            send=None if bind is None else provider_sender(provider, memory_judge_binding(
-                inference_binding_for_policy(policy), concurrency=MAX_JUDGE_CONCURRENCY,
-                read_timeout_ms=extraction_pipeline(
-                    policy.parameters.pipeline_version).judge_read_timeout_ms), bind),
-            bind=bind, store=store,
-            turns=add_turn_sources(context)))
-        if (waiting is not None or unattended_server()) and any(
-            span.unanswered for spans in readings.values() for span in spans
+        # A paid reply waits for the readings of all its messages.
+        if any(span.unanswered for spans in readings.values() for span in spans) or (
+            waiting is not None and any(
+                source.source_id not in readings for source in context.sources
+                if source.fresh and source.attribution.authenticated_self
+                and source.readable_texts())
         ):
             if replies is not None and waiting is None:
                 replies.defer(binding, request, call, result)
-            raise ProviderError("unavailable")
-        if waiting is not None and any(
-            source.source_id not in readings for source in context.sources
-            if source.fresh and source.attribution.authenticated_self and source.readable_texts()
-        ):
-            raise ProviderError("unavailable")
+            unread(heard.failure())
         context = replace(context, request_parses=support_readings(context, readings, store))
-    if structure is None and not (waiting is not None and structure_enabled()):
-        output = split_proposals(
-            output, context, agent=agent_release(policy),
-            model_review=policy.parameters.judge_mode != JUDGE_MODES["lean-local"],
-        )
+    output = split_proposals(
+        output, context, agent=agent_release(policy),
+        model_review=policy.parameters.judge_mode != JUDGE_MODES["lean-local"],
+    )
     if agent_release(policy):
-        output = ground_people(output, context)
+        output = ground_people(output, context, named.answers if named else None)
+        missing = left_out(output, context, named.answers if named else ())
+        if missing and bind:
+            told = name(about((said for one in missing for said in one.sentences),
+                              (one.name for one in missing)), bind)
+            output = with_left_out(output, missing, told.answers)
+            named = told if named is None else named.joined(told)
+        if named:
+            output = output.model_copy(update={"plain_names": named.record})
     admission = admitted_reply(output)
     if admission.check_items:
         items = admission.check_items
@@ -936,8 +995,7 @@ def extract(
     request_ranges: RequestRanges = request_projection(context) if (
         policy.parameters.quote_grounding == QUESTION_SUPPORT_RULE) else {}
     return ExtractionResult(
-        binding, request, admitted, admission, structure,
-        request_ranges=request_ranges,
+        binding, request, admitted, admission, request_ranges=request_ranges,
     )
 
 

@@ -74,7 +74,7 @@ from quotemem.core.judge_output import JudgeV8
 from quotemem.core.judge_records import CONFIRMATION_VOTES
 from quotemem.core.neighbor_snapshot import NeighborSnapshotV1
 from quotemem.core.review_rounds import RoundNo
-from quotemem.core.written_names import spelled_apart, store_as_written
+from quotemem.core.written_names import spelled_apart
 from quotemem.ingestion.judge_batch import (
     BATCHED_OUTPUT_TOKENS,
     Followup,
@@ -142,15 +142,14 @@ class ReviewMemberV1:
 
 
 def may_be_written(member: ReviewMemberV1) -> bool:
-    """Whether an Add may store a member's fact as written when the judge is unsure
-    whom a slot means (``review_round``'s ``written``), under
-    ``written_names.store_as_written``: a member of the owner's own Add (not re-entered) with a
-    referent kept as written, or whose primary slot nominates a stored entity it gives no name,
-    or a name both votes of the name check certified as a rename (`renamed_or_unnamed`), while
-    its statement or quotes write another spelling of that entity's name
+    """Whether an Add may store a member's fact as written when the judge is unsure whom a slot
+    means (``review_round``'s ``written``): a member of the owner's own Add (not re-entered)
+    with a referent kept as written, or whose primary slot nominates a stored entity it gives no
+    name, or a name both votes of the name check certified as a rename (`renamed_or_unnamed`),
+    while its statement or quotes write another spelling of that entity's name
     (``written_names.spelled_apart``). Only such a member's last reply is read with its entity
     slips unsure (``judge_batch.prepare_member_outputs``'s ``fallback``)."""
-    if not store_as_written() or member.snapshot.reentry_reason_code is not None:
+    if member.snapshot.reentry_reason_code is not None:
         return False
     nominated = member.nomination.member
     if any(is_as_written(found.slot, found.entity) for found in member.nomination.slots):
@@ -636,7 +635,7 @@ class JudgeStage:
             _LOG.warning("A confirmation vote request failed after its members were decided: "
                          "owner=%s vote=%d members=%d error=%s", self._owner, failure.number,
                          len(failure.members),
-                         getattr(failure.error, "code", type(failure.error).__name__))
+                         getattr(failure.error, "code", type(failure.error)))
         if cancelled:
             _LOG.info("Confirmation vote requests closed in flight (token usage not "
                       "observed): owner=%s requests=%d", self._owner, len(cancelled))

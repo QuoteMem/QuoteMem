@@ -8,11 +8,12 @@ import path from 'node:path';
 import { after, test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 
-import { CORE, TOKEN, stubServer, tempDir } from './helpers.mjs';
+import { CORE, DOWN_URL, TOKEN, stubServer, tempDir } from './helpers.mjs';
 
 const { CLIENT_HEADER, clientId, publicSettings, resolveSettings } = await import(pathToFileURL(path.join(CORE, 'config.mjs')).href);
 const { checkedGet, clientHeaders, postJson } = await import(pathToFileURL(path.join(CORE, 'http.mjs')).href);
 const auto = await import(pathToFileURL(path.join(CORE, 'autostart.mjs')).href);
+const { HookMemory } = await import(pathToFileURL(path.join(CORE, 'hooks.mjs')).href);
 const index = await import(pathToFileURL(path.join(CORE, 'index.mjs')).href);
 
 const root = tempDir('qm-client-');
@@ -29,13 +30,14 @@ test('clientId: a plain tool id, with the version when it is a plain version', (
   assert.equal(clientId('codex', 'not a version'), 'codex', 'a version with a space is left out');
   assert.equal(clientId('codex', 'x'.repeat(33)), 'codex', 'a version longer than 32 characters is left out');
   assert.equal(clientId('a'.repeat(48), '1'), `${'a'.repeat(48)}/1`);
-  for (const bad of [undefined, null, '', 'Claude', '-codex', 'a b', 'a/b', 'a'.repeat(49), 'tool\n', 7]) {
+  assert.equal(clientId('mcp:Caf%C3%A9%20(beta)', '1'), 'mcp:Caf%C3%A9%20(beta)/1', 'an MCP client\'s name goes percent-encoded');
+  for (const bad of [undefined, null, '', 'Claude', '-codex', 'a b', 'a/b', 'a'.repeat(49), 'tool\n', 7, 'mcp:a b', 'mcp:a/b', 'mcp:a:b%']) {
     assert.equal(clientId(bad, '1'), null, JSON.stringify(bad));
   }
 });
 
 test('resolveSettings: the tool id comes from the host argument, the version defaults to this package\'s', () => {
-  const env = base('http://127.0.0.1:9');
+  const env = base(DOWN_URL);
   assert.equal(resolveSettings({}, env, { client: 'cursor', version: '9.9.9' }).client, 'cursor/9.9.9');
   assert.equal(resolveSettings({}, env, { client: 'cursor' }).client, `cursor/${auto.SERVICE_RELEASE}`);
   assert.equal(resolveSettings({}, env, {}).client, null, 'no tool named: no header');
@@ -71,6 +73,22 @@ test('postJson and checkedGet name the tool on every request; without a tool the
   assert.equal(third.headers.authorization, `Bearer ${TOKEN}`);
   assert.deepEqual(clientHeaders({}), {});
   assert.deepEqual(clientHeaders(null), {});
+});
+
+test('an adapter that gives resolveSettings no tool sends the host it gives HookMemory', async () => {
+  const server = await stubServer({ '/memory/search': () => ({ body: { data: [] } }) });
+  servers.add(server);
+  const env = base(server.url);
+  const sent = async (named, host) => {
+    const settings = resolveSettings({}, env, named);
+    new HookMemory({ settings, log: () => {}, host, env });
+    await postJson(settings, '/memory/search', { user_id: 'quei', query: 'q' });
+    return server.of('/memory/search').at(-1).headers['x-quotemem-client'];
+  };
+  assert.equal(await sent({}, 'my-harness'), 'my-harness');
+  assert.equal(await sent({ client: 'my-harness', version: '1.4.0' }, 'other-name'), 'my-harness/1.4.0');
+  assert.equal(await sent({}, 'idle'), undefined, 'the background sender is no tool');
+  assert.equal(await sent({}, 'Not A Tool'), undefined);
 });
 
 test('the listener check, which carries no token, names no tool either', async () => {
@@ -111,20 +129,20 @@ test('a service the plugins start gets the desktop session\'s variables, and not
   assert.equal(auto.serviceEnvironment({ ...ssh, SSH_CONNECTION: undefined }, {}).DISPLAY, 'localhost:10.0', 'no SSH: the display is kept');
 });
 
-test('on a Linux desktop the plugins start the service with the tray extra; elsewhere and headless without it', () => {
-  const local = { host: '127.0.0.1', port: 28765 };
-  const plain = ['--from', `quotemem==${auto.SERVICE_RELEASE}`, 'quotemem', 'serve'];
-  const tray = ['--from', `quotemem[tray]==${auto.SERVICE_RELEASE}`, 'quotemem', 'serve'];
+test('only a local Linux desktop with the tray enabled needs the extra', () => {
   const desktop = auto.serviceEnvironment({ PATH: '/usr/bin', DISPLAY: ':0' }, {});
-  assert.deepEqual(auto.serveArgs(local, { env: desktop, platform: 'linux' }), tray);
-  assert.deepEqual(auto.serveArgs(local, { env: { WAYLAND_DISPLAY: 'wayland-0' }, platform: 'linux' }), tray);
-  for (const platform of ['win32', 'darwin']) assert.deepEqual(auto.serveArgs(local, { env: desktop, platform }), plain, platform);
-  assert.deepEqual(auto.serveArgs(local, { env: { PATH: '/usr/bin' }, platform: 'linux' }), plain, 'headless');
-  const ssh = auto.serviceEnvironment({ DISPLAY: 'localhost:10.0', SSH_CONNECTION: 'client 50000 server 22' }, {});
-  assert.deepEqual(auto.serveArgs(local, { env: ssh, platform: 'linux' }), plain, 'a display forwarded over SSH');
+  assert.ok(auto.wantsTrayExtra(desktop, 'linux'));
+  assert.ok(auto.wantsTrayExtra({ WAYLAND_DISPLAY: 'wayland-0' }, 'linux'));
+  for (const platform of ['win32', 'darwin']) {
+    assert.equal(auto.wantsTrayExtra(desktop, platform), false, platform);
+  }
+  assert.equal(auto.wantsTrayExtra({ PATH: '/usr/bin' }, 'linux'), false, 'headless');
+  const ssh = auto.serviceEnvironment({
+    DISPLAY: 'localhost:10.0', SSH_CONNECTION: 'client 50000 server 22',
+  }, {});
+  assert.equal(auto.wantsTrayExtra(ssh, 'linux'), false, 'a display forwarded over SSH');
   for (const off of ['off', '0', 'False', 'no']) {
     const env = auto.serviceEnvironment({ DISPLAY: ':0' }, { QUOTEMEM_TRAY: off });
-    assert.deepEqual(auto.serveArgs(local, { env, platform: 'linux' }), plain, off);
+    assert.equal(auto.wantsTrayExtra(env, 'linux'), false, off);
   }
-  assert.deepEqual(auto.serveArgs({ host: '127.0.0.1', port: 9000 }, { env: desktop, platform: 'linux' }), [...tray, '--port', '9000']);
 });

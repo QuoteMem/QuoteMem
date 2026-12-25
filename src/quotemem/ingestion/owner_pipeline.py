@@ -21,13 +21,11 @@ completion stay once per owner, re-entry is selected only in the first request,
 and every position is reviewed at most once per round, in at most ``MAX_ROUND`` rounds.
 
 Every stage stays behind a typed port so a stage producer that has not landed
-yet is rejected by ``require_ready`` before any scheduler worker starts. The
-judge is typed against ``JudgeStage.review`` (``JudgeReview``).
+yet is rejected by ``require_ready`` before any scheduler worker starts.
 
-A whole-output fault of a unit refuses the owner's budget and stops it
-(``OwnerStopped("whole_output")``); a provider failure pauses it
-(``OwnerStopped("provider")``), recorded with the stage that failed: the judge
-for a failure in a judge round. Any other error propagates to the scheduler's
+A model call without an answer pauses the owner (``OwnerStopped("provider")``),
+recorded with the stage that failed: the judge for a failure in a judge round.
+Any other error propagates to the scheduler's
 stop classes. Nothing here grants storage authority: the Writer re-proves the
 owner, its lease and its fences before every effect.
 """
@@ -47,13 +45,11 @@ from quotemem.core.add_outcome import (
     Round2CensusV1,
 )
 from quotemem.core.errors import QuoteMemError
-from quotemem.core.extraction_bounds import ExtractionRefusalDetailV1
-from quotemem.core.extraction_records import ExtractionRefused
 from quotemem.core.identity import ScopeId
 from quotemem.core.provider_budget import CallAllowanceEnded
 from quotemem.core.review_rounds import RoundNo
 from quotemem.core.timing import FinalizeCompletion
-from quotemem.ingestion.add_owner import OwnerExecutor, OwnerPhases, OwnerStalled, OwnerStopped
+from quotemem.ingestion.add_owner import OwnerPhases, OwnerStalled, OwnerStopped
 from quotemem.ingestion.extraction_stage import (
     ExtractionOutcome,
     ExtractionOwner,
@@ -126,17 +122,6 @@ def _combined_census(censuses: Sequence[RoundsCensus]) -> RoundsCensus:
     )
 
 
-class JudgeReview[M, J](Protocol):
-    """The judge for one owner, typed against ``JudgeStage.review`` until it lands.
-
-    ``M`` is ``ReviewMemberV1`` and ``J`` its ``JudgedMemberV1``.
-    """
-
-    def review(self, members: Sequence[M], round: Round) -> tuple[J, ...]:
-        """Review one round's members and return one outcome per member, in order."""
-        ...
-
-
 class RoundStage[R](Protocol):
     """One judge round of the owner: the selection and nomination, then the review.
 
@@ -197,6 +182,10 @@ class RoundCommit[R](Protocol):
         """Commit the round's judged members; nothing commits twice on a rerun."""
         ...
 
+    def finish(self, session: OwnerSession) -> None:
+        """Commit what only shows once every round is committed; nothing commits twice."""
+        ...
+
 
 class OwnerSession(Protocol):
     """One invocation's owner: the held lease, its frozen inputs and its durable stops."""
@@ -234,10 +223,6 @@ class OwnerSession(Protocol):
 
     def at_review_pin[T](self, body: Callable[[], T]) -> T:
         """Run a later request's rounds at the owner's current publication pin."""
-        ...
-
-    def refuse(self, unit_no: int, refusal: ExtractionRefusalDetailV1) -> None:
-        """Refuse the owner's budget on a unit's whole-output fault (``refuse_budget``)."""
         ...
 
     def pause(self, cause: ProviderError | SourceLabelsPaused, *, judge: bool = False) -> None:
@@ -333,8 +318,7 @@ class ComposedOwner[R]:
             as a provider pause does.
 
         Raises:
-            QuoteMemError: ``unsupported_variant`` without a stage producer;
-                ``binding_mismatch`` for a refusal whose unit is unknown; any
+            QuoteMemError: ``unsupported_variant`` without a stage producer; any
                 stage's scoped refusal or integrity failure.
         """
         rounds, commit = self.rounds, self.commit
@@ -388,15 +372,12 @@ class ComposedOwner[R]:
                         # forgotten name the input pin still shows: review at a fresh pin.
                         session.at_review_pin(partial(review_request, selected,
                                                       reentry=index == 0))
+                judging = True
+                with phases.phase("commit"):
+                    commit.finish(session)
+                judging = False
                 # An adopted or resumed owner's rounds miss its earlier invocations.
                 census = _combined_census(censuses) if session.whole_run else None
-            except ExtractionRefused as refused:
-                if refused.unit_no is None:
-                    raise QuoteMemError(
-                        "binding_mismatch", "A whole-output refusal lost its unit",
-                    ) from refused
-                session.refuse(refused.unit_no, ExtractionRefusalDetailV1(rule=refused.fault))
-                return OwnerStopped(owner_run_id, "whole_output")
             except (ProviderError, SourceLabelsPaused) as cause:
                 session.pause(cause, judge=judging)
                 return OwnerStopped(owner_run_id, "provider")
@@ -409,8 +390,3 @@ class ComposedOwner[R]:
         return self.sessions.run(
             owner_run_id, body, cancellation=cancellation, concurrency=concurrency,
         )
-
-
-def composed_owner_is_an_executor(owner: ComposedOwner[object]) -> OwnerExecutor:
-    """Prove statically that the composed owner satisfies the scheduler's port."""
-    return owner

@@ -16,6 +16,7 @@ import os
 import sys
 from pathlib import Path
 
+from quotemem.core.arguments import path_word
 from quotemem.core.errors import QuoteMemError
 from quotemem.service.job_commands import purge_job, status_job
 from quotemem.service.ownership import OwnershipError
@@ -35,10 +36,10 @@ def add_job_commands(
     status = commands.add_parser("status", help="Inspect an existing benchmark job")
     purge = commands.add_parser("purge", help="Delete a stopped job and record its audit receipt")
     for command in (status, purge):
-        command.add_argument("--workspace", type=Path, required=True)
+        command.add_argument("--workspace", type=path_word, required=True)
         command.add_argument("--job", required=True)
         command.add_argument(
-            "--audit-path", type=Path, default=default_audit_path(),
+            "--audit-path", type=path_word, default=default_audit_path(),
             help="The audit database (default: $XDG_DATA_HOME/quotemem-bench/audit.db)",
         )
     purge.add_argument("--completed-at", required=True,

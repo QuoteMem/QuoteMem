@@ -2,31 +2,37 @@
   "de": {
     "stopped": "Die QuoteMem-Erinnerung ist angehalten. Gesprächsbeiträge bleiben auf diesem Computer. Mit `quotemem start` geht es weiter.",
     "disabled": "Die QuoteMem-Erinnerung ist angehalten. Die Aufzeichnung von Gesprächsbeiträgen ist deaktiviert. Mit `quotemem start` geht es weiter.",
-    "loss": "Die QuoteMem-Warteschlange hat ihr Speicherlimit erreicht und ältere Gesprächsbeiträge verworfen."
+    "loss": "Die QuoteMem-Warteschlange hat ihr Speicherlimit erreicht und ältere Gesprächsbeiträge verworfen.",
+    "left_out": "Der Erinnerungsdienst läuft auf einem anderen Computer. QuoteMem sendet private Daten (E-Mail-Adressen, Telefonnummern, Passwörter, Schlüssel) nie dorthin und hat sie deshalb weggelassen: Sie werden dort nicht gespeichert, und mit ihnen lässt sich dort weder suchen noch etwas vergessen."
   },
   "es": {
     "stopped": "La memoria de QuoteMem está detenida. Los turnos se guardan en este equipo. Ejecuta `quotemem start` para reanudarla.",
     "disabled": "La memoria de QuoteMem está detenida. La captura de turnos está desactivada. Ejecuta `quotemem start` para reanudar la memoria.",
-    "loss": "La cola de QuoteMem alcanzó su límite de retención y descartó turnos anteriores."
+    "loss": "La cola de QuoteMem alcanzó su límite de retención y descartó turnos anteriores.",
+    "left_out": "El servicio de memoria está en otro equipo. QuoteMem nunca envía allí datos privados (direcciones de correo, números de teléfono, contraseñas, claves), así que los ha omitido: no se guardan allí ni sirven para buscar u olvidar allí."
   },
   "fr": {
     "stopped": "La mémoire de QuoteMem est arrêtée. Les échanges sont conservés sur cet ordinateur. Lancez `quotemem start` pour la reprendre.",
     "disabled": "La mémoire de QuoteMem est arrêtée. L’enregistrement des échanges est désactivé. Lancez `quotemem start` pour reprendre la mémoire.",
-    "loss": "La file d’attente de QuoteMem a atteint sa limite de rétention et a écarté des échanges plus anciens."
+    "loss": "La file d’attente de QuoteMem a atteint sa limite de rétention et a écarté des échanges plus anciens.",
+    "left_out": "Le service de mémoire se trouve sur un autre ordinateur. QuoteMem n’y envoie jamais de données privées (adresses e-mail, numéros de téléphone, mots de passe, clés) et les a donc retirées : elles n’y sont pas enregistrées et ne permettent ni d’y chercher ni d’y faire oublier quelque chose."
   },
   "ja": {
     "stopped": "QuoteMem のメモリは停止中です。会話はこのコンピューターに保存されます。再開するには `quotemem start` を実行してください。",
     "disabled": "QuoteMem のメモリは停止中です。会話の記録は無効です。メモリを再開するには `quotemem start` を実行してください。",
-    "loss": "QuoteMem の待機キューが保存上限に達したため、古い会話の一部が破棄されました。"
+    "loss": "QuoteMem の待機キューが保存上限に達したため、古い会話の一部が破棄されました。",
+    "left_out": "メモリサービスは別のコンピューターにあります。QuoteMem はプライバシーデータ（メールアドレス、電話番号、パスワード、キー）をそこへ送らないため、その部分を省きました。そこには保存されず、それを使ってそこで検索したり忘れさせたりすることもできません。"
   },
   "ko": {
     "stopped": "QuoteMem 메모리가 중지되었습니다. 대화는 이 컴퓨터에 저장됩니다. 다시 시작하려면 `quotemem start`를 실행하세요.",
     "disabled": "QuoteMem 메모리가 중지되었습니다. 대화 기록이 꺼져 있습니다. 메모리를 다시 시작하려면 `quotemem start`를 실행하세요.",
-    "loss": "QuoteMem 대기열이 보관 한도에 도달해 이전 대화 일부가 삭제되었습니다."
+    "loss": "QuoteMem 대기열이 보관 한도에 도달해 이전 대화 일부가 삭제되었습니다.",
+    "left_out": "메모리 서비스가 다른 컴퓨터에 있습니다. QuoteMem은 개인 정보(이메일 주소, 전화번호, 비밀번호, 키)를 그곳으로 보내지 않으므로 해당 부분을 뺐습니다. 그곳에 저장되지 않으며, 그것으로 그곳에서 검색하거나 잊게 할 수도 없습니다."
   },
   "zh": {
     "stopped": "QuoteMem 记忆已停止。对话会保存在这台电脑上。运行 `quotemem start` 恢复。",
     "disabled": "QuoteMem 记忆已停止。对话记录已关闭。运行 `quotemem start` 恢复记忆。",
-    "loss": "QuoteMem 等待队列已达到保留上限，因此丢弃了较早的对话批次。"
+    "loss": "QuoteMem 等待队列已达到保留上限，因此丢弃了较早的对话批次。",
+    "left_out": "记忆服务在另一台电脑上。QuoteMem 从不把隐私数据（邮箱地址、电话号码、密码、密钥）发到那里，所以这部分已略去：不会保存到那里，也不能用它在那里搜索或忘记。"
   }
 }

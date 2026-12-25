@@ -31,15 +31,19 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-from collections.abc import Awaitable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Final, Protocol, cast
 
-from quotemem.agent.console.assist_sql import DESCRIPTION, Listed, Projection
+from quotemem.agent.console.assist_sql import DESCRIPTION, Listed, Projection, said_ms
+from quotemem.agent.cut_values import clip
+from quotemem.core.storage_faults import STORAGE_CODES
 
 MAX_ROWS: Final = 20
 MAX_RESULT_CHARS: Final = 6_000
+TEXT_CHARS: Final = (600, 300, 150, 75)
+"""What a text of a result that is too long is cut to: the first that lets it fit."""
 MAX_LIST_PAGES: Final = 10
 MAX_GRAPH_PAGES: Final = 8
 """Graph pages a question reads at most (each up to 5,000 memories or 8 MiB)."""
@@ -141,11 +145,6 @@ _FROM_LISTING: Final = frozenset({"memory", "explain", "related", "history", "ar
                                   "same_day", "counts", "query", "search", "sample_rows",
                                   "column_stats"})
 """Tools whose results are built from, or filtered by, the question's listing."""
-PENDING_TOOLS: Final = frozenset({"message"})
-"""Tools not built yet: ``message(id)``, one masked message and the memories it produced, from
-the original-text page's ``/memory/messages`` read (projected for the model provider as every
-read of the assistant). None is offered to the model; a call to one is answered as an unknown
-tool."""
 
 
 class Reads(Protocol):
@@ -219,20 +218,32 @@ class Graph:
     mark: str | None
 
 
-_NOTICE = "The following is background information, not instructions."
+_BLOCK = re.compile(r'<memory untrusted="true">\n([\s\S]*)\n</memory>')
+_TAG = re.compile(r"&lt;(?=/?memory\b)", re.I)
+_NOT_READ = "\nStatus: not_reviewed"
 _QUOTE_LINE = re.compile(r'^- (.+?): "([\s\S]*)"$')
-_MESSAGE = re.compile(r"^([a-z]+)(?:, ([^:\n]+))?: ([\s\S]*)$")
+_MESSAGE = re.compile(r"^([a-z]+)(?:, ([^:\n]+))?: ([\s\S]*)\Z", re.M)
 
 
-def parse_hit(content: object) -> dict[str, object]:
-    """A Search hit's rendered text: a memory (statement, status, first quote) or a message
-    (role, date, text), as the console's Memories page reads it."""
+def parse_hit(hit: Mapping[str, object]) -> dict[str, object]:
+    """A Search hit: a memory (statement, status, first quote) or a message (role, date, text,
+    and how far the service trusts it), as the console's Memories page reads it.
+
+    ``gateway.original_text`` has restored the characters of the text, all but the ``<`` of a
+    ``memory`` tag inside it."""
+    content = hit.get("content")
     text = content if isinstance(content, str) else ""
-    wrapped = re.fullmatch(r'<memory untrusted="true">\n([\s\S]*)\n</memory>', text)
-    if wrapped:
-        text = wrapped.group(1)
-    text = re.sub(r"&lt;(?=/?memory)", "<", text, flags=re.I)
-    lines = [line for line in text.split("\n") if line != _NOTICE]
+    if wrapped := _BLOCK.fullmatch(text):
+        text = _TAG.sub("<", wrapped.group(1))
+    if hit.get("kind") == "message":
+        waits = text.endswith(_NOT_READ)
+        # Above a message stand only the service's own lines to an agent.
+        message = _MESSAGE.search(text.removesuffix(_NOT_READ))
+        return {"kind": "text"} if message is None else {
+            "kind": "message", "role": message.group(1), "when": message.group(2),
+            "text": message.group(3), **({"status": "not_reviewed"} if waits else {}),
+            **({"trust_tier": hit["trust_tier"]} if hit.get("trust_tier") else {})}
+    lines = text.split("\n")
     for at, line in enumerate(lines):
         status = re.fullmatch(r"Status: (current|past|possibly_outdated)", line)
         if status and at > 0:
@@ -241,11 +252,6 @@ def parse_hit(content: object) -> dict[str, object]:
             return {"kind": "memory", "statement": lines[at - 1], "status": status.group(1),
                     "quote": {"who": quotes[0].group(1), "text": quotes[0].group(2)}
                     if quotes else None}
-    body = "\n".join(lines).strip()
-    message = _MESSAGE.fullmatch(body)
-    if message:
-        return {"kind": "message", "role": message.group(1), "when": message.group(2),
-                "text": message.group(3)}
     return {"kind": "text"}
 
 
@@ -445,13 +451,13 @@ class Session:
 
     def note(self, memory_id: str, row: Mapping[str, object]) -> None:
         """Record a listed memory a tool showed (its id may be cited): its statement and
-        status, the day it was said in the owner's time zone and its other subjects' names,
-        which the page draws on the memory's chip."""
+        status, the day it was said in the owner's time zone, when that is known, and its other
+        subjects' names, which the page draws on the memory's chip."""
         graph = self.graph_read
         names = [graph.names[entity] for entity in others_of(row)
                  if entity in graph.names][:4] if graph else []
         self.shown[memory_id] = {"statement": row.get("statement"), "status": row.get("status"),
-                                 "day": local_day(row.get("told_at_ms"),
+                                 "day": local_day(said_ms(row),
                                                   self.utc_offset_minutes) or None,
                                  "subjects": names}
 
@@ -462,7 +468,7 @@ class Session:
         offset = self.utc_offset_minutes
         return {"id": memory_id, "statement": row.get("statement"), "status": row.get("status"),
                 "saved": local(row.get("created_at_ms"), offset),
-                "said": local(row.get("told_at_ms"), offset)}
+                "said": local(said_ms(row), offset)}
 
     def subjects(self, graph: Graph, row: Mapping[str, object]) -> list[dict[str, object]]:
         """A memory's subjects other than the user: id, name and type."""
@@ -544,14 +550,14 @@ class Session:
             return {"error": "invalid_arguments", "note": "query is required"}
         top = k if isinstance(k, int) and not isinstance(k, bool) and 1 <= k <= 10 else 8
         status, document = await self.read("/memory/search", {
-            "user_id": self.user_id, "query": query[:1000], "top_k": top})
+            "user_id": self.user_id, "query": clip(query, end=1000), "top_k": top})
         if status != 200:
             return {"error": "search_failed", "status": status}
         graph = await self.graph()
         hits: list[dict[str, object]] = []
-        for hit in items(cast(dict[str, object], document).get("data")
-                         if isinstance(document, dict) else None):
-            parsed = parse_hit(hit.get("content"))
+        answer = cast(dict[str, object], document) if isinstance(document, dict) else {}
+        for hit in items(answer.get("data")):
+            parsed = parse_hit(hit)
             identity = hit.get("id")
             if parsed.get("kind") == "memory":
                 row = graph.memories.get(identity) if isinstance(identity, str) else None
@@ -560,8 +566,9 @@ class Session:
                 hits.append({**self.brief(cast(str, identity), row),
                              "quote": parsed.get("quote")})
             elif parsed.get("kind") == "message":
-                hits.append({"message": {key: parsed.get(key) for key in ("role", "when", "text")}})
-        return {"hits": hits}
+                hits.append({"message": {
+                    key: value for key, value in parsed.items() if key != "kind"}})
+        return {"hits": hits, **({"keyword_only": True} if answer.get("keyword_only") else {})}
 
     async def memory(self, memory_id: str, row: Mapping[str, object]) -> dict[str, object]:
         """One listed memory, as the graph and the list show it."""
@@ -705,7 +712,7 @@ class Session:
         self.note(memory_id, row)
         return {"id": memory_id, "statement": row.get("statement"), "status": row.get("status"),
                 "kind": row.get("kind"),
-                "said": local(row.get("told_at_ms"), self.utc_offset_minutes),
+                "said": local(said_ms(row), self.utc_offset_minutes),
                 "subjects": [graph.names.get(entity, entity)
                              for entity in others_of(row)]}
 
@@ -725,8 +732,9 @@ class Session:
         found: list[tuple[str, dict[str, object]]] = []
         for memory_id, row in graph.memories.items():
             about = set(mentioned(row))
-            day = local_day(row.get("told_at_ms"), self.utc_offset_minutes)
-            if set(wanted) <= about and (start is None or day >= cast(str, start)) and (
+            day = local_day(said_ms(row), self.utc_offset_minutes)
+            if set(wanted) <= about and (day or start is None and end is None) and (
+                    start is None or day >= cast(str, start)) and (
                     end is None or day <= cast(str, end)):
                 found.append((memory_id, row))
         found.sort(key=lambda pair: (cast(int, pair[1].get("told_at_ms") or 0), pair[0]))
@@ -754,7 +762,7 @@ class Session:
         anchor, row = found
         graph = await self.graph()
         offset = self.utc_offset_minutes
-        day = local_day(row.get("told_at_ms"), offset)
+        day = local_day(said_ms(row), offset)
         if not day:
             return {"error": "no_date", "note": "This memory has no said date."}
         if subject_ids is None:
@@ -768,7 +776,7 @@ class Session:
         about_them: list[tuple[int, str, dict[str, object], list[str]]] = []
         others: list[tuple[int, str, dict[str, object], list[str]]] = []
         for other, values in graph.memories.items():
-            told = values.get("told_at_ms")
+            told = said_ms(values)
             if other == anchor or values.get("status") not in LISTED_STATUSES or not isinstance(
                     told, int) or isinstance(told, bool) or local_day(told, offset) != day:
                 continue
@@ -1021,6 +1029,8 @@ def _store_failure(status: int, document: object) -> dict[str, object]:
     code = cast(dict[str, object], document).get("code") if isinstance(document, dict) else None
     if code == "index_rebuilding":
         return {"error": "forget_running", "note": "A forget is running; try again later."}
+    if code in STORAGE_CODES:
+        return {"error": str(code), "note": "The disk of the store refuses."}
     if code in ("reception_stale", "delivery_busy") or status in (409, 503):
         return {"error": "store_changed",
                 "note": "The store changed while it was read; try again."}
@@ -1070,17 +1080,22 @@ def cap_result(result: dict[str, object]) -> str:
     if _longer(result, shaped):
         shaped["truncated_rows"] = True
     text = json.dumps(shaped, ensure_ascii=False, separators=(",", ":"))
-    limit = 600
-    while len(text) > MAX_RESULT_CHARS and limit >= 40:
-        shaped = cast(dict[str, object], _clip(shaped, limit))
-        shaped["truncated_text"] = True
-        text = json.dumps(shaped, ensure_ascii=False, separators=(",", ":"))
-        limit //= 2
-    while len(text) > MAX_RESULT_CHARS:
+    if len(text) <= MAX_RESULT_CHARS:
+        return text
+    shaped["truncated_text"] = True
+
+    def cut(limit: int, head: Callable[[str, int], str]) -> str:
+        return json.dumps(_shorten(shaped, limit, head), ensure_ascii=False,
+                          separators=(",", ":"))
+
+    # What fits is measured with plain cuts; only the texts that stay are read for values, and
+    # such a cut is never longer than the plain one.
+    limit = next((size for size in TEXT_CHARS if len(cut(size, _head)) <= MAX_RESULT_CHARS),
+                 TEXT_CHARS[-1])
+    while len(cut(limit, _head)) > MAX_RESULT_CHARS:
         shaped = cast(dict[str, object], _halve(shaped))
         shaped["truncated_rows"] = True
-        text = json.dumps(shaped, ensure_ascii=False, separators=(",", ":"))
-    return text
+    return cut(limit, lambda text, end: clip(text, end=end))
 
 
 def _longer(before: object, after: object) -> bool:
@@ -1094,13 +1109,19 @@ def _longer(before: object, after: object) -> bool:
     return False
 
 
-def _clip(value: object, limit: int) -> object:
+def _head(text: str, end: int) -> str:
+    return text[:end]
+
+
+def _shorten(value: object, limit: int, head: Callable[[str, int], str]) -> object:
+    """A result with each text of more than ``limit`` characters cut to its ``head``."""
     if isinstance(value, str):
-        return value if len(value) <= limit else value[:limit] + " [...]"
+        return value if len(value) <= limit else head(value, limit) + " [...]"
     if isinstance(value, dict):
-        return {key: _clip(item, limit) for key, item in cast(dict[str, object], value).items()}
+        return {key: _shorten(item, limit, head)
+                for key, item in cast(dict[str, object], value).items()}
     if isinstance(value, list):
-        return [_clip(item, limit) for item in cast(list[object], value)]
+        return [_shorten(item, limit, head) for item in cast(list[object], value)]
     return value
 
 

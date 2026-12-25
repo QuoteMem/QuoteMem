@@ -10,9 +10,12 @@ import re
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence, Set
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
+from functools import partial
+from itertools import zip_longest
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, cast
 
+from quotemem.agent.cut_values import clip
 from quotemem.core.controls import (
     HANDLED_PURPOSE,
     MAX_FORGET_ADD_PARTS,
@@ -21,7 +24,6 @@ from quotemem.core.controls import (
     MAX_FORGET_WITHDRAWN,
     ForgetAddEntryV1,
     ForgetAddPartV1,
-    ForgetAddRangeV1,
     ForgetAddRequestV1,
     ForgetAddV1,
     ForgetDetailV1,
@@ -30,7 +32,7 @@ from quotemem.core.controls import (
 )
 from quotemem.core.entities import USER, QuoteSpanV1, given_naming
 from quotemem.core.errors import QuoteMemError
-from quotemem.core.forget_consent import VOTE_NOT_ASKED
+from quotemem.core.forget import MAX_REMAINS
 from quotemem.core.forget_detail import detail_question, detail_request
 from quotemem.core.forget_left import ask_clause
 from quotemem.core.forget_match import (
@@ -41,7 +43,7 @@ from quotemem.core.forget_match import (
     other_subject,
     probe,
 )
-from quotemem.core.forget_outcome import INCOMPLETE, VERIFIED, ChatStatus, with_losses
+from quotemem.core.forget_outcome import INCOMPLETE, ChatStatus
 from quotemem.core.forget_parts import BEARER, RELATION, WHOLE, using_parts
 from quotemem.core.forget_pick import (
     IDENTITY,
@@ -52,7 +54,6 @@ from quotemem.core.forget_pick import (
     ForgetPickV1,
     Send,
     pick_targets,
-    tells,
 )
 from quotemem.core.forget_receipts import sentence_count
 from quotemem.core.forget_remainder import readable_text
@@ -82,11 +83,13 @@ from quotemem.core.relearn import Forgotten
 from quotemem.core.relearn import relearned as relearns
 from quotemem.core.run_inputs import MESSAGE_ROLE_USER
 from quotemem.core.statement import name_norm, token_contained, token_seq
-from quotemem.core.technical_types import ReadKind
 from quotemem.decide.transport import provider_sender
 from quotemem.decide.typed_call import Send as DecisionSend
+from quotemem.forget.account import FORGOTTEN, PARTLY
 from quotemem.forget.effect import Effect, named_words, unasked
 from quotemem.forget.past import PastSupport
+from quotemem.forget.request_record import UNFINISHED, TopicProgressV1
+from quotemem.forget.rules import asks_topic
 from quotemem.forget.seams import Classification, Outcome, Proposal
 from quotemem.forget.units import CandidateRow, Offer, name_group, rested_no_more
 from quotemem.identity.records import IdentityFieldsV1
@@ -95,9 +98,11 @@ from quotemem.ingestion.early_parts import known_early
 from quotemem.ingestion.forget_requests import (
     asked_part,
     asks_all_of,
+    bounded_statement,
     is_request,
     lived_value,
     old_value,
+    points_at,
     points_back,
     request_reach,
     requested,
@@ -111,9 +116,8 @@ from quotemem.service.forget_base import StatementForgetBase, plain
 from quotemem.service.forget_core import At, Carry, remain_of
 from quotemem.service.forget_enforce import Enforced
 from quotemem.service.forget_hooks import (
-    HOOKS,
     AddReadSource,
-    PlanInput,
+    AskedWords,
 )
 from quotemem.service.forget_parts import (
     BoundWish,
@@ -121,7 +125,7 @@ from quotemem.service.forget_parts import (
     read_sources,
     split,
 )
-from quotemem.service.forget_sequence import WriterStore, apply_plan
+from quotemem.service.forget_sequence import WriterStore
 from quotemem.store.entity_ops import TxnRows
 from quotemem.store.erasure_gate import gate_for
 from quotemem.store.forget_admission import event_participant, names_replaced
@@ -176,16 +180,6 @@ class StatementChat(StatementForgetBase):
                 and any(event_participant(event, head) for event in events)}
 
     @staticmethod
-    def _selects(window: forget_hooks.RequestRange | None) -> bool:
-        """Whether a limit inside the words of a whole object says which memories are meant.
-
-        Such a time, place or person is no detail of a row: the rows it selects go to the
-        effect votes as they are, and nothing is cut from them. A limit outside the words
-        still limits what may be taken.
-        """
-        return window is not None and window.scoped and not window.separate
-
-    @staticmethod
     def _chat_nominations(pick: ForgetPickV1, *, scoped: bool, selects: bool) -> ForgetPickV1:
         """Count every nomination before deciding which matches came from presence alone."""
         keys = {item.key for stage in pick.stages[:1] for item in stage.decisions
@@ -204,7 +198,7 @@ class StatementChat(StatementForgetBase):
     def _chat_pick_indices(
         self, kind: str, pick: ForgetPickV1, candidates: Sequence[_Candidate],
         offered: Sequence[_Candidate], statement: str, original: str, contrast_ids: set[str], *,
-        complete: bool, enumerated: set[str],
+        enumerated: set[str],
     ) -> list[int]:
         """Apply the chat vote, retaining the explicit targets of a field or correction."""
         chosen = {*pick.targets, *(i for i, role in enumerate(pick.roles) if role in _PARTS)}
@@ -215,15 +209,14 @@ class StatementChat(StatementForgetBase):
             return sorted(chosen)
         listed = self._listed_targets(statement, candidates)
         enumerated.update(listed)
-        if complete:
-            chosen -= _spared(candidates, pick.roles)
-            cuts = _correction_targets(original, candidates)
-            contrast_ids.update(cuts)
-            listed.update(cuts)
+        chosen -= _spared(candidates, pick.roles)
+        cuts = _correction_targets(original, candidates)
+        contrast_ids.update(cuts)
+        listed.update(cuts)
         if listed:
             chosen.update(i for i, row in enumerate(candidates) if row.memory_id in listed)
         # "I'm not visiting her anymore" names the fact by its ending: the votes decide on it.
-        return [i for i in sorted(chosen) if not complete or candidates[i].memory_id in listed
+        return [i for i in sorted(chosen) if candidates[i].memory_id in listed
                 or not other_subject(statement, candidates[i].statement)]
 
     def unasked_effects(
@@ -349,7 +342,7 @@ class StatementChat(StatementForgetBase):
         self, scope: ScopeV1, statement: str, phrase: _Phrase, targets: Mapping[str, _Candidate],
         spans: Sequence[QuoteSpanV1], sender: Send, *, requested: Set[str], bundled: Set[str],
         given: Set[tuple[str, str]], names: Set[tuple[str, str]], uncertain: bool,
-        within: Within, nick: bool, allowed: Set[str],
+        within: Within, nick: bool, allowed: Set[str], still_tells: set[str],
         other_targets: Set[str] = frozenset(), written: Sequence[QuoteSpanV1] = (),
         ties: bool = True,
     ) -> tuple[list[ForgetRewordV1], list[str], list[QuoteSpanV1], int]:
@@ -367,7 +360,7 @@ class StatementChat(StatementForgetBase):
         quoted = [span for memory_id in context for span in targets[memory_id].quotes]
         if written:
             wordings, parts, calls = self._chat_written_wordings(
-                scope, statement, own, written, given, sender)
+                scope, statement, own, written, given, sender, still_tells)
         else:
             wordings, parts, calls, _ = self._target_wordings(
                 scope, statement, own, self._forgotten_names(scope, given, self._names(
@@ -375,7 +368,7 @@ class StatementChat(StatementForgetBase):
                     person=_AskedPerson(_people_asked([statement]))),
                     uncertain=uncertain, within=within),
                 sources, context, sender, ties=ties, detail=None, own_names=True,
-                sentences=bool(spans))
+                sentences=bool(spans), still_tells=still_tells)
         forms: dict[str, list[QuoteSpanV1]] = {}
         more = True
         left, held = list(targets), list(spans)
@@ -401,7 +394,7 @@ class StatementChat(StatementForgetBase):
                                        and entry.memory_id not in other_targets],
                     names, sources, context, sender, ties=ties,
                     keep=frozenset(memory_id for memory_id in taken if memory_id in current),
-                    detail=None, own_names=True, quoted=quoted)
+                    detail=None, own_names=True, quoted=quoted, still_tells=still_tells)
                 calls += used
                 forms.update(found_forms)
                 if found:
@@ -420,11 +413,12 @@ class StatementChat(StatementForgetBase):
         bundled: Set[str], allowed: Set[str],
         beside: Mapping[str, frozenset[str]] = MappingProxyType({}),
     ) -> list[ForgetRewordV1]:
-        """Admit an independently named member of an explicitly scoped forget."""
+        """Admit an independently named member of an explicitly scoped forget. The store writes
+        none beside a forget that takes no memory and no sentence."""
         plans = self._coordinated_plans(
             scope, statement, names,
             [memory_id for memory_id in holders if memory_id not in targets], beside=beside)
-        if not plans:
+        if not plans or not (targets or spans):
             return []
         wordings, _ = self._embedded(scope, plans)
         return self._owner.admit_rewordings(
@@ -612,23 +606,17 @@ class StatementChat(StatementForgetBase):
         return found
 
     def _request_parts(self, scope: ScopeV1, session_id: str, request_id: str | None,
-                       unmatched: Set[str] = frozenset(),
-                       said: dict[tuple[int, int], str] | None = None, *,
-                       originals: dict[str, str] | None = None,
-                       turns_by_request: dict[str, _Turn] | None = None,
-                       part_only: dict[str, str | None] | None = None,
-                       windows: dict[str, forget_hooks.RequestRange] | None = None,
+                       unmatched: Set[tuple[int, int]] = frozenset(), *,
                        without_requests: bool = False,
                        unsettled: list[str] | None = None) -> list[ForgetAddPartV1]:
         """The request parse's ranges in the Add's stored user messages, by message
         (`forget_hooks.request_ranges`, the reading the Add's admission made): the agent reads
         withhold those requests and nothing else of a message the parse settled. A message it
-        could not settle has an empty reading. What a request of ``unmatched``
-        (its asked words) names is left out: it matched nothing, so its words hide nothing
-        ("Forget the spelling Mjke." beside a kept "Mjke lent me his drill."). ``said`` takes
-        each request's asked words by its message and first byte. For an Add without requests,
-        record a reading only where the fallback reader would otherwise infer a request."""
-        left_out = {" ".join(words.split()) for words in unmatched}
+        could not settle has an empty reading. What stands at a place of ``unmatched`` (a
+        message and a first byte) is left out: its request matched nothing, so its words hide
+        nothing ("Forget the spelling Mjke." beside a kept "Mjke lent me his drill."). For an
+        Add without requests, record a reading only where the fallback reader would otherwise
+        infer a request."""
         if request_id is None or not forget_hooks.HOOKS.request_ranges:
             return []
         writer = self._writer
@@ -655,10 +643,9 @@ class StatementChat(StatementForgetBase):
             if screened and unsettled is None:
                 continue
             text = "".join(piece for _, piece in sorted(pieces))
-            source = AddReadSource(turns[ordinal], session_id, request_id, ordinal,
-                                   lambda: None, include_pending=True)
-            found = forget_hooks.request_ranges(scope.scope_id, text, source, store)
-            pending = any(row.pending for row in found or ())
+            source = AddReadSource(turns[ordinal], session_id, request_id, ordinal, lambda: None)
+            read_at = forget_hooks.request_ranges(scope.scope_id, text, source, store)
+            found, pending = read_at or ((), False)
             if unsettled is not None and pending:
                 # Use the same admission reading as the Add report. An
                 # unavailable reading authorizes no selection.
@@ -667,43 +654,16 @@ class StatementChat(StatementForgetBase):
                 unsettled.extend([row.words for row in read or () if row.unsettled] or [""])
             # The timed hold owns unsettled sentences. An explicit empty
             # reading also prevents the fallback reader masking them forever.
-            if pending or found is None and not screened:
-                screened = False
-                found = tuple(row for row in found or () if not row.pending)
-            raw = text.encode("utf-8")
-            words = {} if said is None else said
-            several = sum(bool(row.asked) for row in found or ()) > 1
-            for found_ in found or ():
-                words[ordinal, found_.start] = " ".join(" ".join(
-                    raw[low:high].decode("utf-8")
-                    for low, high in found_.asked).split())
-                if turns_by_request is not None:
-                    # A request whose words the readers did not agree on goes by its sentence.
-                    asking = " ".join(raw[found_.start:found_.stop].decode().split())
-                    turns_by_request[words[ordinal, found_.start] or asking] = _Turn(
-                        text, asking, named=bool(found_.asked) and several)
-                if part_only is not None and found_.part_only:
-                    part_only[words[ordinal, found_.start]] = _part_context(
-                        raw[found_.start:found_.end].decode(), found_.scoped)
-                if originals is not None and found_.asked:
-                    original = raw[found_.start:found_.end].decode()
-                    parsed = words[ordinal, found_.start]
-                    if originals.get(parsed, original) != original:
-                        original = parsed
-                    originals[parsed] = original
-                    if windows is not None:
-                        windows[parsed] = found_
-            if (not screened and found is not None
-                    and not (without_requests and any(row.asked for row in found))):
+            if (pending or not screened) and not (
+                    without_requests and any(row.asked for row in found)):
                 parts.append(ForgetAddPartV1(ordinal=ordinal, requests=[
-                    ForgetAddRangeV1(start=found_.start, end=found_.end, stop=found_.stop,
-                                     asked=[] if words[ordinal, found_.start] in left_out
-                                     else [list(pair) for pair in found_.asked])
-                    for found_ in found]))
+                    row.model_copy(update={"asked": [
+                        pair for pair in row.asked if (ordinal, pair[0]) not in unmatched]})
+                    for row in found]))
         return parts[:MAX_FORGET_ADD_PARTS]
 
     def keep_request_parts(self, scope: ScopeV1, session_id: str, request_id: str,
-                           unmatched: Set[str] = frozenset()) -> None:
+                           unmatched: Set[tuple[int, int]] = frozenset()) -> None:
         """Record where the Add's messages ask to forget (`_request_parts`) before any forget
         of it runs, so no read shows a request's words once it was carried out."""
         self._record_add(scope, request_id, (), 0, self._request_parts(
@@ -718,8 +678,8 @@ class StatementChat(StatementForgetBase):
         merged with what an earlier run of the same Add recorded.
 
         An Add is run again on every resend, and a later run reads only what changed, so a
-        settled request keeps its status until a new attempt establishes a different outcome.
-        Effect counts and ``taken`` keep their largest values. The record names the Add and
+        settled request keeps its row until a later run changed something more: the row of
+        that run is made from the account of the whole request. The record names the Add and
         each request by keyed digests only.
         """
         if request_id is None:
@@ -740,22 +700,19 @@ class StatementChat(StatementForgetBase):
             merged: list[ChatForgetRequest] = []
             for key, row in zip(keys, requests, strict=True):
                 old = earlier.get(key)
-                if old is not None and old.status in ("forgotten", "incomplete"):
-                    status = row.status if row.status in ("forgotten", "incomplete") else old.status
-                    lost = tuple(sorted(set(old.lost) | set(row.lost)))
-                    extra = max(old.withheld, row.withheld)
-                    total = max(old.withheld if old.withheld_spans is None else old.withheld_spans,
-                                row.withheld if row.withheld_spans is None else row.withheld_spans)
-                    row = ChatForgetRequest(
-                        statement=row.statement, status=with_losses(status, lost), lost=lost,
-                        forgotten=max(old.forgotten, row.forgotten),
-                        withheld=extra, withheld_spans=total if total != extra else None,
-                        bundled=max(old.bundled, row.bundled),
-                        earlier=old.earlier or row.earlier,
-                        remains=row.remains if row.status == status else tuple(old.remains),
-                        possible_matches=row.possible_matches,
-                        unchecked_evidence=row.unchecked_evidence if row.status == status
-                        else old.unchecked_evidence)
+                if old is not None and old.status in ("forgotten", INCOMPLETE):
+                    if row.lost:
+                        # A sweep after the request took more than it asked.
+                        row = replace(_recorded(row.statement, old), status=INCOMPLETE,
+                                      lost=tuple(sorted({*old.lost, *row.lost})),
+                                      bundled=max(old.bundled, row.bundled))
+                    elif (row.account is None or row.account == old.account
+                          or row.account.state not in (FORGOTTEN, PARTLY)):
+                        row = replace(_recorded(row.statement, old),
+                                      possible_matches=row.possible_matches)
+                    elif old.lost:
+                        row = replace(row, status=INCOMPLETE, lost=tuple(old.lost),
+                                      bundled=old.bundled)
                 merged.append(row)
             taken = max(taken, 0 if found is None else found.taken)
             entry = ForgetAddEntryV1(add=add_key, at=self._clock(), taken=taken, parts=list(
@@ -764,7 +721,7 @@ class StatementChat(StatementForgetBase):
                                    forgotten=row.forgotten, withheld_spans=row.withheld_spans,
                                    withheld=row.withheld, bundled=row.bundled,
                                    earlier=row.earlier, lost=list(row.lost),
-                                   remains=list(row.remains),
+                                   remains=list(row.remains), account=row.account,
                                    unchecked_evidence=row.unchecked_evidence)
                 for key, row in zip(keys, merged, strict=True)][:MAX_FORGET_ADD_REQUESTS])
             if question is not None:
@@ -874,30 +831,24 @@ class StatementChat(StatementForgetBase):
                 quotes = span.asked or [(span.start, span.stop)]
                 try:
                     quoted = " ".join(raw[start:end].decode() for start, end in quotes)
-                    words = " ".join(quoted.split())
                 except UnicodeDecodeError:
                     return None
-                if len(words) > MAX_FORGET_STATEMENT_CHARS:
-                    words = words[:MAX_FORGET_STATEMENT_CHARS]
-                    if " " in words:
-                        words = words[:words.rfind(" ")]
-                statements.setdefault(words, None)
+                statements.setdefault(bounded_statement(quoted), None)
         if len(statements) != len(entry.requests):
             return None
         result: list[ChatForgetRequest] = []
         for position, (statement, row) in enumerate(zip(statements, entry.requests, strict=True)):
             if self._add_report_key(scope, admitted, position, statement) != row.request:
                 return None
-            result.append(ChatForgetRequest(
-                statement=statement, status=row.status, forgotten=row.forgotten,
-                withheld=row.withheld, bundled=row.bundled, earlier=row.earlier,
-                withheld_spans=row.withheld_spans,
-                lost=tuple(row.lost), remains=tuple(row.remains),
-                possible_matches=tuple(self.readable_spellings(scope, statement))
-                if row.status == _INCOMPLETE else (
-                    tuple(self.choices(scope, statement)) if row.status == WHICH_ONE else ()),
-                unchecked_evidence=row.unchecked_evidence, detail=row.detail))
+            result.append(self._reported(scope, statement, row))
         return result
+
+    def _reported(self, scope: ScopeV1, statement: str,
+                  row: ForgetAddRequestV1) -> ChatForgetRequest:
+        """A recorded request with its words and what may have been meant."""
+        return replace(_recorded(statement, row), possible_matches=tuple(
+            self.readable_spellings(scope, statement) if row.status == INCOMPLETE
+            else self.choices(scope, statement) if row.status == WHICH_ONE else ()))
 
     def add_forgets(
         self, scope: ScopeV1, request_id: str, statements: Sequence[str],
@@ -914,38 +865,29 @@ class StatementChat(StatementForgetBase):
             row = rows.get(self._add_report_key(scope, request_id, position, statement))
             result.append(ChatForgetRequest(
                 statement=statement, status="pending", forgotten=0, withheld=0, bundled=0,
-                earlier=False) if row is None else ChatForgetRequest(
-                statement=statement, status=row.status, forgotten=row.forgotten,
-                withheld=row.withheld, bundled=row.bundled, earlier=row.earlier,
-                withheld_spans=row.withheld_spans,
-                lost=tuple(row.lost), remains=tuple(row.remains),
-                possible_matches=tuple(self.readable_spellings(scope, statement))
-                if row.status == _INCOMPLETE else (
-                    tuple(self.choices(scope, statement)) if row.status == WHICH_ONE else ()),
-                unchecked_evidence=row.unchecked_evidence, detail=row.detail))
+                earlier=False) if row is None else self._reported(scope, statement, row))
         return result, 0 if found is None else found.taken
 
     def chat_forget(
         self, scope: ScopeV1, authorize: Callable[[], PrincipalGrant], *, user_id: str,
         session_id: str, statements: Sequence[str], request_id: str | None = None,
-        whole: Set[str] = frozenset(), names: Set[str] = frozenset(),
-        attributes: Set[str] = frozenset(),
-        core_records: Mapping[str, str] | None = None, answer_turn: str | None = None,
+        asked: Sequence[AskedWords] = (), answer_turn: str | None = None,
     ) -> ChatForgetOutcome:
         """`_chat_forget` as the one operation of each of its requests: a forget by
         statement of the same request of the session already running is joined, not run
         again beside it (`ErasureGate.operation`)."""
+        asked = asked or [AskedWords(statement) for statement in statements]
+        records = any(row.record for row in asked)
         # A request ending in a symbol is also named as the released plugins send it, while
         # it runs only, so their forget by statement of the same sentence joins it; it is
         # never a record's key (`_handled_key`). The plugins send no version saying they
         # keep the symbol, so this holds for every forget by statement.
         keys: list[str] = []
         aliases: dict[str, str] = {}
-        if self._complete():
-            for statement in statements:
-                keys.append(key := self._handled_key(scope, session_id, statement))
-                if (plain := _plugin_reading(statement)) is not None:
-                    aliases[self._handled_key(scope, session_id, plain)] = key
+        for statement in statements:
+            keys.append(key := self._handled_key(scope, session_id, statement))
+            if (plain := _plugin_reading(statement)) is not None:
+                aliases[self._handled_key(scope, session_id, plain)] = key
         # Each forget is the own of the requests it serves, under each name the operation
         # has: a confirmation of one of them joining it reads those (`_own_intents`).
         tags = [(self._request_tag(scope, key), *(
@@ -954,16 +896,15 @@ class StatementChat(StatementForgetBase):
         with gate_for(self._writer).operation(scope.scope_id, keys, aliases=aliases):
             # Unbound callers can supply a single bundle as several clauses.
             # A group of whole referents uses the shared identity resolution.
-            if (request_id is None or len(statements) <= 1 or not self._complete()
-                    or all(text in whole for text in statements)):
-                result = self._asking(statements)._chat_forget(
+            if request_id is None or len(statements) <= 1 or all(row.whole for row in asked):
+                result = self._asking(asked)._chat_forget(
                     scope, authorize, user_id=user_id, session_id=session_id,
-                    statements=statements, request_id=request_id, tags=tags,
-                    whole_asks=whole, name_asks=names, attribute_asks=attributes,
-                    core_records=core_records, answer_turn=answer_turn)
-                if statements and core_records and request_id is not None and self._complete():
+                    statements=statements, request_id=request_id, tags=tags, asked=asked,
+                    answer_turn=answer_turn)
+                if statements and records and request_id is not None:
                     self.enforce_own_words(
                         scope, authorize, session_id=session_id, request_id=request_id)
+                    return self._told_beside(scope, session_id, request_id, asked, result)
                 return result
 
             # Keep the operation and report together, but never pool authority,
@@ -974,18 +915,16 @@ class StatementChat(StatementForgetBase):
             outcomes: list[ChatForgetOutcome] = []
             for i, words in enumerate(statements):
                 items.position = i
-                result = self._asking([words])._chat_forget(
+                result = self._asking(asked[i:i + 1])._chat_forget(
                     scope, authorize, user_id=user_id, session_id=session_id,
                     statements=[words], request_id=request_id, tags=tags[i:i + 1],
-                    whole_asks=whole & {words}, name_asks=names & {words},
-                    attribute_asks=attributes & {words}, items=items, core_records=core_records,
-                    answer_turn=answer_turn)
+                    asked=asked[i:i + 1], items=items, answer_turn=answer_turn)
                 items.rows = list(result.requests)
                 outcomes.append(result)
-            if core_records:
+            if records:
                 self.enforce_own_words(
                     scope, authorize, session_id=session_id, request_id=request_id)
-            return ChatForgetOutcome(
+            return self._told_beside(scope, session_id, request_id, asked, ChatForgetOutcome(
                 forgotten=sum(r.forgotten for r in outcomes),
                 changed=sum(r.changed for r in outcomes), marked=sum(r.marked for r in outcomes),
                 withdrawn=sum(r.withdrawn for r in outcomes), calls=sum(r.calls for r in outcomes),
@@ -993,35 +932,50 @@ class StatementChat(StatementForgetBase):
                 cascaded=sum(r.cascaded for r in outcomes),
                 affected=sum(r.affected for r in outcomes), requests=tuple(items.rows),
                 taken=max(r.taken for r in outcomes),
-                veto=next((r.veto for r in outcomes if r.veto is not None), None))
+                veto=next((r.veto for r in outcomes if r.veto is not None), None)))
+
+    def _told_beside(
+        self, scope: ScopeV1, session_id: str, request_id: str, asked: Sequence[AskedWords],
+        result: ChatForgetOutcome,
+    ) -> ChatForgetOutcome:
+        """``result``, where a thing that nothing matched any more is forgotten when it went
+        with a memory another thing of the same message took."""
+        rows = [replace(row, status="forgotten")
+                if row.status == NOTHING_MATCHED and ask.record and self.went_beside(
+                    scope, ask.record, ask.words, remembered=True) else row
+                for ask, row in zip(asked, result.requests, strict=True)]
+        if rows == list(result.requests):
+            return result
+        merged, _ = self._record_add(scope, request_id, rows, result.taken)
+        return replace(result, requests=tuple(merged))
 
     def _chat_openings(
-        self, scope: ScopeV1, session_id: str, said: list[str],
-        tags: Sequence[tuple[ContentBindingDigest, ...]], whole_asks: Set[str],
-        originals: Mapping[str, str],
-    ) -> tuple[list[str], Sequence[tuple[ContentBindingDigest, ...]], dict[int, str]]:
+        self, scope: ScopeV1, session_id: str, said: list[str], asked: Sequence[AskedWords],
+        tags: Sequence[tuple[ContentBindingDigest, ...]],
+    ) -> tuple[list[str], Sequence[AskedWords], Sequence[tuple[ContentBindingDigest, ...]],
+               dict[int, str]]:
         """Hold unresolved requests out of the batch while retaining their positions."""
         # A grouped Add must settle identity before pooling targets and
         # evidence. An open sibling supplies neither authority nor a shadow.
         # Keep the original positions for the durable per-request digests.
         pending: dict[int, str] = {}
-        if len(said) > 1 and self._complete():
-            for slot, text in enumerate(said):
-                statement = asked_part(_listed_request(originals.get(text, text), text))
+        if len(said) > 1:
+            for slot, (text, row) in enumerate(zip(said, asked, strict=True)):
+                statement = asked_part(_listed_request(row.command or text, text))
                 if tells_new(text):
                     continue
                 entry = self._entry(scope, key=self._handled_key(scope, session_id, text))
                 if entry and entry.statement in ("forgotten", "nothing_matched"):
                     continue
-                alternatives, _ = self._alternatives(
-                    scope, statement, None, whole=text in whole_asks)
+                alternatives, _ = self._alternatives(scope, statement, None, whole=row.whole)
                 if len(alternatives) > 1 and not (self._core and self.people_apart(
-                        scope, statement, whole=text in whole_asks)):
+                        scope, statement, whole=row.whole)):
                     pending[slot] = text
             if pending:
                 said = [text for slot, text in enumerate(said) if slot not in pending]
+                asked = [row for slot, row in enumerate(asked) if slot not in pending]
                 tags = [tag for slot, tag in enumerate(tags) if slot not in pending]
-        return said, tags, pending
+        return said, asked, tags, pending
 
     @staticmethod
     def _names_whole(rows: Mapping[str, _Candidate], said: Sequence[str]) -> bool:
@@ -1039,12 +993,9 @@ class StatementChat(StatementForgetBase):
             token_seq(row.statement) == token_seq(text) for text in said)}
 
     @staticmethod
-    def _literal_answer(
-        value: str, windows: Mapping[str, forget_hooks.RequestRange],
-        rows: Mapping[str, _Candidate],
-    ) -> bool:
-        window = windows.get(value)
-        if window is None or len(window.asked) != 1 or window.separate:
+    def _literal_answer(value: str, asked: AskedWords, rows: Mapping[str, _Candidate]) -> bool:
+        if (asked.command is None or asked.reading is None or len(asked.reading.asked) != 1
+                or asked.separate):
             return False
         head = next(iter(rows.values())).statement
         tail = contrast_tail(head)
@@ -1054,8 +1005,7 @@ class StatementChat(StatementForgetBase):
     def _check_chat_cut(
         self, scope: ScopeV1, session_id: str, request_id: str | None,
         request_parts: Sequence[ForgetAddPartV1] | None, said: Sequence[str],
-        statements: Sequence[str], active: Sequence[str], originals: Mapping[str, str],
-        windows: Mapping[str, forget_hooks.RequestRange], attribute_asks: Set[str],
+        statements: Sequence[str], active: Sequence[str], asked: Sequence[AskedWords],
         restricted: bool, part_context: str | None,
         list_request: str | None, targets: Mapping[str, _Candidate],
         to_forget: dict[str, _Candidate], carry: list[QuoteSpanV1], cut: str | None,
@@ -1063,7 +1013,7 @@ class StatementChat(StatementForgetBase):
         limited_rows: dict[str, _Candidate], partial_rows: dict[str, _Candidate],
         enumerated: Mapping[int, set[str]], independent: Sequence[_Candidate],
         before_rows: Sequence[_Candidate], contrast_ids: Set[str], taken_judged: Sequence[_Judged],
-        serves: Mapping[str, set[int]], declined: set[str],
+        declined: set[str],
         conflicts: list[list[str]], undivided: dict[str, list[str]], due: bool, may_edit: bool,
         reported: Callable[[Sequence[ChatForgetRequest]], list[ChatForgetRequest]], calls: int,
         *, proposes: bool = False,
@@ -1077,6 +1027,8 @@ class StatementChat(StatementForgetBase):
         """
         part_seed: ForgetSeedV1 | None = None
         single = len(said) == 1
+        original = asked[0].command or said[0] if asked else ""
+        attribute = any(row.attribute for row in asked)
         opened = self.open_details(scope, session_id, request_id) if active and request_id else None
         if single and len(active) == 1 and may_edit and not due and not list_request:
             blocked_changes: set[str] = set()
@@ -1084,8 +1036,7 @@ class StatementChat(StatementForgetBase):
                 scope, said[0], before_rows, to_forget.keys(), extra=carry, blocked=blocked_changes,
                 partial=partial_rows.keys(),
                 own=lambda value: self._assignment_spans(
-                    scope, session_id, request_id, request_parts or (),
-                    originals.get(said[0], said[0]), (value,)))
+                    scope, session_id, request_id, request_parts or (), original, (value,)))
             if change:
                 edit, prior, used = change
                 to_forget.clear()
@@ -1098,7 +1049,7 @@ class StatementChat(StatementForgetBase):
                         calls + used, answered, edit.prior_value)
             if blocked_changes:
                 declined.update(blocked_changes)
-                attribute_asks = {*attribute_asks, said[0]}
+                attribute = True
         # Exact statements identify an entire fact. A number or a new
         # entity vote cannot silently widen an earlier detail request.
         held = self._open_rows(opened, before_rows, said)
@@ -1115,7 +1066,7 @@ class StatementChat(StatementForgetBase):
         matched = bool(single and len(targets) == 1 and opened and all(
             opened.get(mid) == r.revision_id for mid, r in targets.items()))
         literal = (reply and matched and may_edit and statements[0] == said[0]
-                   and self._literal_answer(said[0], windows, targets)
+                   and self._literal_answer(said[0], asked[0], targets)
                    and not (chat_parts and chat_parts[0].keep))
         if literal:
             # A mechanical whole-ID wish grants no authority over other parts.
@@ -1124,7 +1075,7 @@ class StatementChat(StatementForgetBase):
             preview, used = self._preview_cut(
                 scope, statements[0], list(to_forget.values()), to_forget.keys(), [],
                 whole=False, phrase=None, asks=False, pick=None, wordings={},
-                replacing=True, unqualified=True, bound=chat_parts, literal=literal)
+                unqualified=True, bound=chat_parts, literal=literal)
             calls += used
             if not isinstance(preview, _ProjectedCut):
                 declined.update(to_forget)
@@ -1135,7 +1086,7 @@ class StatementChat(StatementForgetBase):
                 carry = [*preview.spans, *carry]
                 to_forget.clear()
         _decline_undivided(undivided, to_forget.keys(), declined, conflicts)
-        if (limited_rows and single and not restricted and not (attribute_asks & set(said))
+        if (limited_rows and single and not restricted and not attribute
                 and len(statements) == 1):
             _independent_scope(limited_rows, chat_parts, statements[0], independent)
         limited_rows.update(held)
@@ -1162,31 +1113,27 @@ class StatementChat(StatementForgetBase):
             if assigned_values:
                 own_values = self._assignment_spans(
                     scope, session_id, request_id, request_parts or (),
-                    list_request or originals.get(said[0], said[0]), assigned_values)
+                    list_request or original, assigned_values)
                 carry.extend(span for span in own_values if not _overlaps(span, carry))
         obligations = chat_parts[0].obligations if chat_parts is not None else ()
         part_versions = chat_parts[0].retained if chat_parts else ()
-        chat_held: list[_Candidate] = []
         if (obligations or part_versions) and not self._owner.keeps_readable(
                 scope, obligations, removed=to_forget.keys(), spans=carry, wordings=reworded,
                 retained=part_versions):
             declined.update(ob.memory_id for ob in obligations)
-            chat_held = [partial_rows[mid] for mid, _ in part_versions]
-            declined.update(row.memory_id for row in chat_held)
+            declined.update(mid for mid, _ in part_versions)
         part_blocked = restricted and (
             not single or part_seed is None or due or not _grounded_part_edit(
                 chat_parts, said[0], to_forget.keys(), reworded, part_context))
         # Only an explicit scope outside the object limits that object.
-        qualified = {text for text in said if text in windows and windows[text].separate}
-        if reply:
-            qualified.update(said)
+        qualified = reply or any(row.separate for row in asked)
         # An answer must demonstrably cut the selected detail. Withholding
         # just its occurrence in the command is never a successful edit.
         missed = reply and (not matched or part_seed is None or (not literal and not (
             _grounded_part_edit(chat_parts, said[0], to_forget.keys(), reworded))))
         # The chat scan already separated request spans from judged evidence.
         former = _superseded_value(
-            originals[said[0]], before_rows, contrast_ids, reworded, taken_judged,
+            original, before_rows, contrast_ids, reworded, taken_judged,
             lambda row: self._former_assignment(scope, row),
         ) if single and qualified and contrast_ids and not to_forget and not reply else None
         whole_blocked = bool(qualified and (to_forget or _takes_sentence(
@@ -1219,18 +1166,13 @@ class StatementChat(StatementForgetBase):
             # Presence alone can nominate a cut, not a whole take. A later
             # judgement can relabel that head without removing its limit.
             limited = limited_rows.keys() & declined
-            no_choice = bool(restricted or qualified or limited or (attribute_asks & set(said))
+            no_choice = bool(restricted or qualified or limited or attribute
                              or conflicts or (chat_parts and chat_parts[0].keep))
             binding = (self._detail_binding(scope, session_id, request_id, targets)
                        if no_choice and request_id else None)
             labels = [] if no_choice else (conflicts[0] if conflicts else keep_labels(chat_parts))
             questions_for_add: list[ChatForgetRequest] = []
-            for index, words in enumerate(said):
-                mine_held = [] if no_choice else [
-                    row for row in chat_held if single or index in serves.get(row.memory_id, ())]
-                if mine_held and not (restricted or conflicts):
-                    self._ask_parts(scope, session_id, (words, statements[index],
-                                    originals.get(words, words)), mine_held)
+            for words in said:
                 choices = tuple(labels) if single else ()
                 # The plan stopped before any write. There is no partial
                 # result or unchecked evidence to report.
@@ -1251,21 +1193,16 @@ class StatementChat(StatementForgetBase):
         self, scope: ScopeV1, authorize: Callable[[], PrincipalGrant], *, user_id: str,
         session_id: str, statements: Sequence[str], request_id: str | None = None,
         items: _ChatItems | None = None,
-        tags: Sequence[tuple[ContentBindingDigest, ...]] = (), whole_asks: Set[str] = frozenset(),
-        name_asks: Set[str] = frozenset(),
-        attribute_asks: Set[str] = frozenset(),
-        core_records: Mapping[str, str] | None = None, answer_turn: str | None = None,
+        tags: Sequence[tuple[ContentBindingDigest, ...]] = (),
+        asked: Sequence[AskedWords] = (), answer_turn: str | None = None,
     ) -> ChatForgetOutcome:
         """Propose changes for the requests in one Add and report the core decisions.
 
-        With a core and a record for every request (``core_records``: the request's words to
-        the id ``ForgetCore.read`` gave when it was read), everything this method plans is
+        ``asked`` holds what the parse read of each statement, in the same order. With a core
+        and a record for every request (``AskedWords.record``), everything this method plans is
         only a proposal: it is handed to the core (`_settle_chat`) and this method writes
         nothing. ``answer_turn`` names the turn of the one person who reads the reply here and
         can answer in the same conversation; without it nobody is asked.
-
-        ``whole_asks`` are the statements that ask for all of who or what they name, and
-        ``name_asks`` those that ask for a name.
 
         The Add enforces earlier forgets separately, even when it carries no request.
         A request already settled by a confirmation keeps its earlier result. No
@@ -1288,15 +1225,11 @@ class StatementChat(StatementForgetBase):
         taken: int
         said = list(statements)
         grouped = items or _ChatItems()
-        asked_words, originals = grouped.words, grouped.originals
-        windows, part_only = grouped.windows, grouped.part_only
         if said and grouped.parts is None:
-            grouped.parts = self._request_parts(
-                scope, session_id, request_id, said=asked_words, originals=originals,
-                part_only=part_only, windows=windows, turns_by_request=grouped.turns)
+            grouped.parts = self._request_parts(scope, session_id, request_id)
         request_parts = grouped.parts
-        said, tags, pending = self._chat_openings(
-            scope, session_id, said, tags, whole_asks, originals)
+        said, asked, tags, pending = self._chat_openings(
+            scope, session_id, said, asked or [AskedWords(text) for text in said], tags)
 
         def reported(rows: Sequence[ChatForgetRequest]) -> list[ChatForgetRequest]:
             ordered = list(rows)
@@ -1308,35 +1241,21 @@ class StatementChat(StatementForgetBase):
             combined[items.position:items.position + 1] = ordered
             return combined
 
-        restricted = any(text in part_only for text in said)
-        if (not pending and not restricted and HOOKS.plan_override and HOOKS.plan_executor
-                and (plan := forget_hooks.planned(PlanInput(
-                    scope.scope_id, "in_chat", f"{session_id}:{request_id}", self._commit_seq(),
-                    tuple(said)))) is not None):
-            applied = apply_plan(cast("StatementForget", self), scope, authorize, session_id,
-                                 plan)
-            return ChatForgetOutcome(
-                forgotten=sum(row.outcome == VERIFIED and row.memory_id is not None
-                              for row in applied),
-                changed=sum(row.outcome == "changed" for row in applied), marked=0,
-                withdrawn=0, calls=0,
-                withheld=sum(row.withheld_spans or 0 for row in applied))
+        restricted = any(row.part_only for row in asked)
         if self._search is None or self._provider is None:
             raise QuoteMemError("service_unhealthy", "Forget by statement has no Search or judge")
-        complete = self._complete()
         # The plugins' whole words of each request key it and report it; the judge
         # and the matching read only what it asks to forget (`forget_requests.asked_part`), as
         # the prepare reads it, never the new value told after it.
-        if not plain(complete):
-            request_parts = None
-        part_context = part_only.get(said[0]) if plain(complete) and len(said) == 1 else None
-        statements = [part_context or asked_part(_listed_request(originals.get(text, text), text))
-                      for text in said] if plain(complete) else said
-        sender = (self._pick_sender() if plain(complete)
-                  else self._sender(CHAT_FORGET_REASONING_EFFORT))
+        part_context = _part_context(asked[0].command or said[0], bool(
+            asked[0].reading and asked[0].reading.scope)) if (
+                len(said) == 1 and asked[0].part_only) else None
+        statements = [part_context or asked_part(_listed_request(row.command or text, text))
+                      for text, row in zip(said, asked, strict=True)]
+        sender = self._pick_sender()
         back = Enforced()
         calls = 0
-        if plain(complete) and plain(request_id) is not None and not grouped.position:
+        if plain(request_id) is not None and not grouped.position:
             back = self.enforce_add(scope, authorize, session_id=session_id,
                                     request_id=cast(str, request_id))
             calls = back.calls
@@ -1373,23 +1292,19 @@ class StatementChat(StatementForgetBase):
                     calls=calls, withheld=len(back.withheld), taken=taken)
             if request_parts is None:
                 request_parts = self._request_parts(scope, session_id, request_id)
-        picks: list[tuple[str, list[_Candidate], list[QuoteSpanV1], list[str],
-                          list[_Candidate]]] = []
+        picks: list[tuple[str, list[_Candidate], list[_Candidate]]] = []
         overviews = {row.memory_id for row in self._overviews(scope)}
-        summaries = [row for row in self._summaries(scope)
-                     if not self._records_request(scope, row.quotes, complete=complete)]
+        summaries = self._no_requests(scope, self._summaries(scope))
         # A complete forget embeds the requests once, so a fact told in another language than
         # the request is a candidate too (the judge still decides). Its candidates and picks
         # are the prepare's (`_matched`, `_pick_sender`): one request decides alike on both
         # paths. A request its forget by statement already handled in this
         # session reads only what changed after that prepare read the scope.
-        phrases = self._phrases([probe(statement) for statement in statements])[0] if (
-            plain(complete)) else []
+        phrases = self._phrases([probe(statement) for statement in statements])[0]
         current = ([row for row in self._memories(scope)
                     if row.memory_id not in overviews]
                    if phrases else [])
-        handled = [self._handled_key(scope, session_id, statement) for statement in said
-                   ] if plain(complete) else []
+        handled = [self._handled_key(scope, session_id, statement) for statement in said]
         covered: dict[int, int] = {}
         confirmed: dict[int, Forgotten] = {}
         ran: dict[int, int | None] = {}
@@ -1425,15 +1340,15 @@ class StatementChat(StatementForgetBase):
         unsettled = {position for position in range(len(statements)) if position not in ran}
         lead = next((position for position in range(len(statements)) if position not in ran),
                     None)
-        fresh, told_since = (self._fresh(scope, ran.values(), request_id) if plain(complete) and ran
+        fresh, told_since = (self._fresh(scope, ran.values(), request_id) if ran
                              else (set[str](), set[str]()))
         old_cars = {position for position, statement in enumerate(statements)
-                    if plain(complete) and _old_car(statement, said[position])}
+                    if _old_car(statement, said[position])}
         blocked = set(old_cars)
         single = len(statements) == 1
         previous, successors = self._alternatives(
-            scope, statements[0], None, whole=said[0] in whole_asks) if (
-            plain(complete) and plain(single) and not ran and not tells_new(said[0])) else ([], [])
+            scope, statements[0], None, whole=asked[0].whole) if (
+            plain(single) and not ran and not tells_new(said[0])) else ([], [])
         ambiguous = len(previous) > 1
         if ambiguous:
             active = []
@@ -1455,13 +1370,12 @@ class StatementChat(StatementForgetBase):
         people_rows: list[_Candidate] = []
         due = whole = frozenset[str]()
         whole_people: frozenset[str] = frozenset()
-        persons = [whole_words(statement, words in whole_asks)
-                   for statement, words in zip(statements, said, strict=True)]
+        persons = [whole_words(statement, row.whole)
+                   for statement, row in zip(statements, asked, strict=True)]
         due_rows: list[_Candidate] = []
-        replacing = plain(complete) and self._owner.forgets_completely()
         bound = {
             position: decision for position in sorted(unsettled - blocked - covered.keys())
-            if replacing and len(active) > 1 and asks_name(statements[position])
+            if len(active) > 1 and asks_name(statements[position])
             and (decision := self._chat_bound_name(scope, statements[position]))[1]
         }
         rules: dict[int, list[_Candidate]] = {}
@@ -1480,7 +1394,7 @@ class StatementChat(StatementForgetBase):
                 rules[position] = [*person_rows, *held_rows]
                 offered_due[position] = held
                 due |= held
-        elif plain(complete) and plain(active):
+        elif plain(active):
             asked_people = [persons[position] for position in sorted(unsettled)]
             people_rows, whole, whole_people = self._with_records(
                 scope, asked_people, *self._whole_of(scope, asked_people))
@@ -1488,98 +1402,106 @@ class StatementChat(StatementForgetBase):
         person: _AskedPerson = _AskedPerson(_people_asked(active), whole)
         offered: dict[int, list[_Candidate]] = {}
         # The rest of the person's message says what a request points at ("forget both").
-        whole_turns = [turn.more if plain(complete) and (turn := grouped.turns.get(words)) else None
-                       for words in said]
+        whole_turns = [row.context for row in asked]
         # A request for a whole thing may mean many rows, so the core's votes decide on every
         # row one vote of any reader names, and the readers see all that the Search found.
         topics: set[int] = {
-            i for i, words in enumerate(said)
-            if self._core is not None and core_records and plain(complete)
-            and i not in ran and words in core_records and words not in part_only
-            and (window := windows.get(words)) is not None
-            and window.topic and not window.separate}
-        further: list[tuple[int, list[_Candidate]]] = []
+            i for i, row in enumerate(asked)
+            if self._core is not None and row.record
+            and i not in ran and not row.part_only and row.command is not None
+            and row.reading is not None and not row.separate
+            and asks_topic(row.reading.kind, row.whole or row.reading.split)}
+        starts = {i: TopicStart.of(self._writer, scope, row.record, statements[i])
+                  for i, row in enumerate(asked)
+                  if self._core is not None and row.record and i not in ran}
+        directions: dict[int, _Phrase | None] = {}
+        further: dict[int, tuple[list[_Candidate], int, list[_Candidate]]] = {}
         named: dict[str, _Candidate] = {}
         evidence: dict[int, list[Classification]] = {}
         doubted: dict[int, set[str]] = {}
         itself: dict[int, set[str]] = {}
         for position, statement in enumerate(statements):
             if position in blocked:
-                picks.append((statement, [], [], [], []))
+                picks.append((statement, [], []))
                 continue
-            if plain(complete):
-                # Words the readers did not agree on find nothing alone: search the message.
-                query, phrase = probe(statement), phrases[position] if phrases else None
-                if (message := whole_turns[position]) and said[position] not in originals:
-                    query = probe(message[-MAX_FORGET_STATEMENT_CHARS:])
-                    phrase = next(iter(self._phrases([query])[0]), None)
-                hit_ids = self._hits(scope, user_id, query, CHAT_SEARCH_TOP_K)
-                beyond: list[_Candidate] = []
-                candidates = [row for row in self._matched(
-                    scope, hit_ids, phrase, current, words=query,
-                    after=covered.get(position),
-                    beyond=beyond if position in topics else None)[0]
-                    if (position not in ran or row.memory_id in fresh) and (
-                        position not in confirmed
-                        or not relearns(self._tolds(row), confirmed[position], row.statement))]
-                if position not in ran:
-                    since = None if position not in covered else {
-                        row.memory_id for row in self._memories(scope, after=covered[position])}
-                    more = [row for row in self._held_offered(
-                        scope, [statement], offered_due.get(position, due),
-                        [row.memory_id for row in candidates])
-                        if since is None or row.memory_id in since]
-                    free = max(0, MAX_FORGET_CANDIDATES - len(candidates))
-                    candidates = [*candidates, *more[:free]]
-                    offered[position] = more[free:]
-                    if position in topics:
-                        further += [(position, page) for page in topic_pages(
-                            beyond, (*candidates, *more))]
-                picks.append((statement, candidates, [], [], [] if position in ran
-                              else _sharing(statement, summaries)))
-                continue
-            hit_ids = self._hits(scope, user_id, statement, CHAT_SEARCH_TOP_K)
-            candidates = [row for row in self._candidates(scope, hit_ids)[0]
-                          if not self._records_request(scope, row.quotes)]
-            spans, texts = self._sentences(scope, statement, hit_ids)
-            picks.append((statement, candidates, spans, texts, _sharing(statement, summaries)))
-        all_of = {words: statement for words, statement in zip(said, statements, strict=False)
-                  if asks_all_of(statement, words in whole_asks)
-                  and words not in name_asks and words not in attribute_asks}
+            # Words the readers did not agree on find nothing alone: search the message.
+            query, phrase = probe(statement), phrases[position] if phrases else None
+            if (message := whole_turns[position]) and (
+                    reading := asked[position].reading) and not reading.asked:
+                query = _ending(message)
+                phrase = next(iter(self._phrases([query])[0]), None)
+            hit_ids = self._hits(scope, user_id, query, CHAT_SEARCH_TOP_K)
+            if message and points_at(said[position]):
+                # Words that point at something find it by what the message tells beside them.
+                told = self._hits(scope, user_id, _ending(message), CHAT_SEARCH_TOP_K)
+                hit_ids = [mid for pair in zip_longest(told, hit_ids) for mid in pair if mid]
+            directions[position] = phrase
+            seen_revisions = starts[position].seen if position in topics else frozenset[str]()
+            if seen_revisions:
+                covered.pop(position, None)
+            beyond: list[_Candidate] = []
+            candidates = [row for row in self._matched(
+                scope, hit_ids, phrase, current, words=query,
+                after=covered.get(position), seen_revisions=seen_revisions,
+                beyond=beyond if position in topics else None)[0]
+                if (position not in ran or row.memory_id in fresh) and (
+                    position not in confirmed
+                    or not relearns(self._tolds(row), confirmed[position], row.statement))]
+            if position not in ran:
+                since = None if position not in covered else {
+                    row.memory_id for row in self._memories(scope, after=covered[position])}
+                more = [row for row in self._held_offered(
+                    scope, [statement], offered_due.get(position, due),
+                    [row.memory_id for row in candidates])
+                    if row.revision_id not in seen_revisions
+                    and (since is None or row.memory_id in since)]
+                if position in topics:
+                    further[position] = (
+                        beyond, TOPIC_MEMORIES - len(candidates), [*candidates, *more])
+                free = max(0, MAX_FORGET_CANDIDATES - len(candidates))
+                candidates = [*candidates, *more[:free]]
+                offered[position] = more[free:]
+            picks.append((statement, candidates, [] if position in ran
+                          else _sharing(statement, summaries)))
+        all_of = {i: statement for i, (row, statement) in enumerate(
+            zip(asked, statements, strict=True))
+                  if asks_all_of(statement, row.whole) and not row.name and not row.attribute}
 
         def in_context(index: int) -> str:
             return _in_context(
                 statements[index], whole_turns[index] or part_context or said[index],
-                whole=said[index] in whole_asks)
+                whole=asked[index].whole)
 
         jobs = [(index, kind, in_context(index)
-                 if plain(complete) and kind in ("memory", "offered") else statement, texts)
-                for index, (statement, candidates, _, sentences, shared) in enumerate(picks)
+                 if kind in ("memory", "offered") else statement, texts)
+                for index, (statement, candidates, shared) in enumerate(picks)
                 for kind, texts in (("memory", self._pick_statements(
-                                         scope, candidates, all_of=all_of.get(said[index]))
-                                     if plain(complete) else [row.statement for row in candidates]),
+                                         scope, candidates, all_of=all_of.get(index))),
                                     ("offered", self._pick_statements(
                                         scope, offered.get(index, []),
-                                        all_of=all_of.get(said[index]))),
-                                    ("sentence", sentences),
+                                        all_of=all_of.get(index))),
                                     ("summary", [row.statement for row in shared])) if texts]
 
         def decide(job: tuple[int, str, str, list[str]]) -> tuple[int, str, ForgetPickV1]:
-            whole = plain(complete) and said[job[0]] in whole_asks
+            whole = asked[job[0]].whole
             return job[0], job[1], pick_targets(
                 job[2], job[3], self._whole_sender(sender, whole), rounds=_rounds,
-                minimal=not complete, whole=whole,
-                widely=plain(complete) and job[1] in ("memory", "offered", "further"))
+                minimal=False, whole=whole,
+                widely=job[1] in ("memory", "offered", "further"))
 
-        jobs += [(index, "further", in_context(index), self._pick_statements(scope, page))
-                 for index, page in further]
-        with ThreadPoolExecutor(max_workers=max(1, min(len(jobs), MAX_JUDGE_CONCURRENCY)),
-                                thread_name_prefix="quotemem-chat-forget") as pool:
+        def read_topic(index: int) -> TopicRead:
+            return read_on(*further[index], partial(self._as_they_stand, scope), lambda page: (
+                decide((index, "further", in_context(index),
+                        self._pick_statements(scope, page)))[2]))
+
+        with ThreadPoolExecutor(
+                max_workers=max(1, min(len(jobs) + len(further), MAX_JUDGE_CONCURRENCY)),
+                thread_name_prefix="quotemem-chat-forget") as pool:
             futures = [pool.submit(contextvars.copy_context().run, decide, job) for job in jobs]
+            reading = {index: pool.submit(contextvars.copy_context().run, read_topic, index)
+                       for index in further}
             decided = [future.result() for future in futures]
-        # The pages past the first one stand last, in order.
-        read_on = [pick for _, _, pick in decided[len(decided) - len(further):]]
-        del decided[len(decided) - len(further):]
+            reached = {index: future.result() for index, future in reading.items()}
 
         def name(index: int, rows: Sequence[_Candidate]) -> None:
             for row in rows:
@@ -1591,7 +1513,7 @@ class StatementChat(StatementForgetBase):
         serves: dict[str, set[int]] = {}
         requested: set[str] = set()
         withdrawn: set[str] = set()
-        asked: dict[int, dict[int, _Candidate]] = {}
+        asked_for: dict[int, dict[int, _Candidate]] = {}
         partial_rows: dict[str, _Candidate] = {}
         says_more: set[str] = set()
         limited_rows: dict[str, _Candidate] = {}
@@ -1603,18 +1525,20 @@ class StatementChat(StatementForgetBase):
         whose_ids: set[str] = set()
         enumerated: dict[int, set[str]] = {}
         participants: set[str] = set()
-        for (index, page), pick in zip(further, read_on, strict=True):
+        for index, pick, page in ((index, *read) for index, reach in reached.items()
+                                  for read in reach.pages):
             calls += pick.calls
             evidence.setdefault(index, []).extend(classifications(pick, page))
             name(index, topic_rows([(pick, page)]))
             doubted.setdefault(index, set()).update(not_the_fact(pick, page))
             itself.setdefault(index, set()).update(the_fact_itself(pick, page))
         for index, kind, pick in decided:
+            request = asked[index]
             calls += pick.calls
             if kind in ("memory", "offered"):
                 judged_rows = picks[index][1] if kind == "memory" else offered[index]
                 evidence.setdefault(index, []).extend(classifications(pick, judged_rows))
-                if plain(complete) and said[index] in name_asks:
+                if request.name:
                     pick, whose = self._with_whose_name(
                         scope, statements[index], pick, judged_rows)
                     whose_ids |= whose
@@ -1628,13 +1552,13 @@ class StatementChat(StatementForgetBase):
                         tells_only=(), roles=tuple(
                             UNRELATED if i in pick.tells_only else role
                             for i, role in enumerate(pick.roles)))
-                window = windows.get(said[index])
-                detail = said[index] in attribute_asks or said[index] in part_only
-                if plain(complete) and index not in topics:
+                detail = request.attribute or request.part_only
+                scoped = (request.command is None or request.reading is None
+                          or bool(request.reading.scope))
+                if index not in topics:
                     pick = self._chat_nominations(
-                        pick, scoped=detail or restricted or window is None or bool(window.scoped),
-                        selects=said[index] in whole_asks and self._selects(window))
-                if (plain(complete) and said[index] not in whole_asks | name_asks
+                        pick, scoped=detail or restricted or scoped, selects=request.selects)
+                if (not (request.whole or request.name)
                         and not asks_name(statements[index])):
                     context = self._event_context(scope, judged_rows, pick)
                     participants.update(judged_rows[i].memory_id for i in context)
@@ -1646,7 +1570,7 @@ class StatementChat(StatementForgetBase):
                             tells_only=tuple(i for i in pick.tells_only if i not in context))
                 unrelated_heads.update(_unrelated_heads(pick, judged_rows))
                 limited_rows.update(_tells_scope(pick, judged_rows, detail=detail))
-                if said[index] not in whole_asks:
+                if not request.whole:
                     # A row called a part that holds words of the request states the asked
                     # fact beside others. One that holds none is a member of what was asked
                     # ("all the health information"), and the votes decide on it.
@@ -1658,21 +1582,20 @@ class StatementChat(StatementForgetBase):
                     # Only the detail ballot defines it as a row saying more.
                     # Keep the seal for a limited cut. Independent members of
                     # a set still need the whole effect check before removal.
-                    if (not plain(complete) or window is None or window.scoped
-                            or restricted or detail_question(statements[index])):
+                    if (scoped or restricted or detail_question(statements[index])):
                         partial_rows.update(_part_scope(pick, judged_rows))
                     if plain(single):
                         dependent.update(_dependent_identities(pick, judged_rows))
             chosen = self._chat_pick_indices(
                 kind, pick, picks[index][1], offered.get(index, []), picks[index][0],
-                originals.get(said[index], said[index]), contrast_ids, complete=complete,
+                request.command or said[index], contrast_ids,
                 enumerated=enumerated.setdefault(index, set()))
             for i in chosen:
                 if kind == "memory":
                     row = picks[index][1][i]
                     targets.setdefault(row.memory_id, row)
                     requested.add(row.memory_id)
-                    asked.setdefault(index, {})[i] = row
+                    asked_for.setdefault(index, {})[i] = row
                     serves.setdefault(row.memory_id, set()).add(index)
                 elif kind == "offered":
                     row = offered[index][i]
@@ -1681,7 +1604,7 @@ class StatementChat(StatementForgetBase):
                     offered_picks.add(row.memory_id)
                     serves.setdefault(row.memory_id, set()).add(index)
                 elif kind == "summary":
-                    withdrawn.add(picks[index][4][i].memory_id)
+                    withdrawn.add(picks[index][2][i].memory_id)
         given_names = frozenset[tuple[str, str]]()
         uncertain = False
         within: Within = {}
@@ -1689,8 +1612,8 @@ class StatementChat(StatementForgetBase):
         old_spans: list[QuoteSpanV1] = []
         retained: list[tuple[PastSupport, QuoteSpanV1, ForgetRewordPlanV1]] = []
         ruled_ids = contrast_ids | whose_ids
-        if plain(complete) and plain(single) and plain(active) and 0 not in blocked:
-            selected = {row.memory_id: row for row in asked.get(0, {}).values()}
+        if plain(single) and plain(active) and 0 not in blocked:
+            selected = {row.memory_id: row for row in asked_for.get(0, {}).values()}
             retained, used = self._bound_past(
                 scope, statements[0], selected, picks[0][1], sender)
             calls += used
@@ -1699,22 +1622,23 @@ class StatementChat(StatementForgetBase):
                     selected.pop(row.memory_id, None)
             if previous or (
                     0 in old_cars and not retained and self._without_successors(scope, selected)):
-                followed = {row.memory_id for row in asked.get(0, {}).values()} - selected.keys()
+                followed = {row.memory_id for row in asked_for.get(0, {}).values()
+                            } - selected.keys()
                 for memory_id in followed & targets.keys():
                     del targets[memory_id]
                 requested -= followed
-                asked[0] = {i: row for i, row in asked.get(0, {}).items()
-                            if row.memory_id in selected}
+                asked_for[0] = {i: row for i, row in asked_for.get(0, {}).items()
+                                 if row.memory_id in selected}
             elif 0 in old_cars and not retained:
                 blocked.add(0)
                 targets.clear()
                 requested.clear()
-                asked.pop(0, None)
+                asked_for.pop(0, None)
                 serves.clear()
                 active = []
                 unsettled.clear()
                 lead = None
-        if plain(complete) and plain(active):
+        if plain(active):
             # A request to forget a person's or an animal's name takes every memory giving it,
             # as the prepare does.
             # Only for a request no earlier forget settled: what that forget took was the
@@ -1750,29 +1674,28 @@ class StatementChat(StatementForgetBase):
                     serves.setdefault(row.memory_id, set()).add(position)
             # A name request's exclusions apply only to the targets it serves.
             unnamed = self._unnamed_picks(
-                scope, targets, ({row.memory_id for rows_ in asked.values()
+                scope, targets, ({row.memory_id for rows_ in asked_for.values()
                                   for row in rows_.values()} | offered_picks) - ruled_ids,
                 given_names, active) if not bound else []
             for memory_id in unnamed:
                 del targets[memory_id]
                 requested.discard(memory_id)
-            for rows_ in asked.values():
+            for rows_ in asked_for.values():
                 for i in [i for i, row in rows_.items() if row.memory_id in unnamed]:
                     del rows_[i]
         # A memory naming the asked value as one it replaced or ended is nominated whatever the
         # pick decided, and taken once the forget judge confirms it (as the prepare does,
         # ``_prepare_complete``).
         nominated: dict[str, tuple[int, int, _Candidate]] = {}
-        if replacing:
-            subjects = self._naming_subjects(scope, targets)
-            about = self._subjects(scope, [row.memory_id for _, candidates, *_ in picks
-                                           for row in candidates])
-            for index, (statement, candidates, *_) in enumerate(picks):
-                for i, row in enumerate(candidates):
-                    if row.memory_id not in targets and about.get(row.memory_id) in subjects \
-                            and exclusion(statement, row.statement) is None and names_replaced(
-                                row.statement, statement, unsure=False):
-                        nominated.setdefault(row.memory_id, (index, i, row))
+        subjects = self._naming_subjects(scope, targets)
+        about = self._subjects(scope, [row.memory_id for _, candidates, _ in picks
+                                       for row in candidates])
+        for index, (statement, candidates, _) in enumerate(picks):
+            for i, row in enumerate(candidates):
+                if row.memory_id not in targets and about.get(row.memory_id) in subjects \
+                        and exclusion(statement, row.statement) is None and names_replaced(
+                            row.statement, statement, unsure=False):
+                    nominated.setdefault(row.memory_id, (index, i, row))
         # An old value no memory states goes by its own clauses, as the prepare takes them.
         restating_spans: list[QuoteSpanV1] = list(old_spans)
         effect_wordings: list[ForgetRewordV1] = []
@@ -1781,25 +1704,28 @@ class StatementChat(StatementForgetBase):
         left: list[_Judged] = []
         taken_judged: list[_Judged] = []
         reviewed: dict[int, tuple[QuoteSpanV1, ...]] = {}
+        read_now: dict[int, Sequence[_Judged]] = {}
         record_ids: set[str] = set()
         more_ids: set[str] = set()
-        unchecked_requests: dict[int, int] = {}
         unseen: dict[int, tuple[QuoteSpanV1, ...]] = {}
-        if plain(complete) and plain(statements):
+        past: dict[int, tuple[QuoteSpanV1, ...]] = {}
+        if plain(statements):
             # Requests read alike are picked together; a confirmed one alone, against its own
-            # words.
+            # words, and one that goes on where an earlier one stopped alone too.
+            own_start = confirmed.keys() | {i for i, start in starts.items() if start.sentences}
             keys: set[tuple[int | None, int, bool]] = {
-                (covered.get(position), position if position in confirmed else -1,
+                (covered.get(position), position if position in own_start else -1,
                  position in ran) for position in range(len(statements))}
             for after, alone, done in sorted(keys, key=lambda key: (
                     -1 if key[0] is None else key[0], key[1], key[2])):
                 group = [position for position in range(len(statements))
-                         if (covered.get(position), position if position in confirmed else -1,
+                         if (covered.get(position), position if position in own_start else -1,
                              position in ran) == (after, alone, done)
                          and position not in blocked]
                 if not group:
                     continue
                 since = confirmed.get(alone)
+                settled = starts[alone].sentences if alone in starts else ()
                 asked_now = [statements[position] for position in group]
                 changed = None if after is None else {
                     row.memory_id for row in self._memories(scope, after=after)}
@@ -1811,26 +1737,29 @@ class StatementChat(StatementForgetBase):
                         record_ids.add(row.memory_id)
                         serves.setdefault(row.memory_id, set()).update(group)
                 (
-                    more, found_spans, more_calls, judged_now, _, unchecked,
+                    more, found_spans, more_calls, judged_now, _, unchecked, farther,
                 ) = self._complete_picks(
                     scope, asked_now, targets,
                     participants.union(row.memory_id for row in summaries), sender,
                     phrases=[phrases[position] for position in group] if phrases else [],
                     veto=exclusion, after=after, told_after=since, memory_picks=not done,
                     dependent=dependent,
-                    partial=partial_rows if any(said[i] not in whole_asks for i in group) else None,
-                    own=(request_id, request_parts or ()))
+                    partial=partial_rows if any(not asked[i].whole for i in group) else None,
+                    own=(request_id, request_parts or ()),
+                    reading="on" if topics.isdisjoint(group) else "once", settled=settled)
                 if unchecked:
-                    unchecked_requests.update(dict.fromkeys(group, len(unchecked)))
                     unseen.update(dict.fromkeys(group, tuple(unchecked)))
+                past.update(dict.fromkeys(group, tuple(farther)))
                 calls += more_calls
                 # The same sentence cannot get a second whole vote by returning
                 # as a semantic neighbour. Keep the original group boundaries.
-                reviewed.update(dict.fromkeys(group, tuple(e.span for e in judged_now)))
+                reviewed.update(dict.fromkeys(group, tuple(dict.fromkeys((*settled, *(
+                    entry.span for entry in judged_now if not entry.voteless))))))
+                read_now.update(dict.fromkeys(group, judged_now))
                 found_spans, judged_now, kept_effects, used = self._chat_effect_wordings(
                     scope, asked_now[0], picks[group[0]][1], found_spans, judged_now,
                     retained, old_spans,
-                    eligible=replacing and plain(single) and not (targets or more or done))
+                    eligible=plain(single) and not (targets or more or done))
                 calls += used
                 effect_wordings.extend(kept_effects)
                 held = [quote for row in successors for quote in row.quotes]
@@ -1845,14 +1774,14 @@ class StatementChat(StatementForgetBase):
                                   else entry for entry in judged_now]
                 restating_spans += found_spans
                 forgotten = self._target_texts(
-                    {**targets, **{row.memory_id: row for row in more}}) if replacing else []
+                    {**targets, **{row.memory_id: row for row in more}})
                 for topic in sorted(topics.intersection(group)):
                     evidence.setdefault(topic, []).extend(
                         sentence_classifications(judged_now, current, group.index(topic)))
                     name(topic, topic_rows((), judged_now, current, known=[
                         row for key, row in named.items() if topic in serves[key]]))
                 for entry in judged_now:
-                    parts = ([] if not replacing or entry.target or entry.excluded is not None
+                    parts = ([] if entry.target or entry.excluded is not None
                              else _naming_clauses(entry.span, entry.text, asked_now,
                                                   forgotten=forgotten))
                     if parts:
@@ -1874,11 +1803,11 @@ class StatementChat(StatementForgetBase):
         # A past memory naming the asked value is no candidate; it is nominated all the same.
         named_rows = (self._naming(scope, active, targets,
                                    self._naming_subjects(scope, targets))
-                      if replacing and plain(active) else [])
+                      if plain(active) else [])
         naming = self._naming_sentences(scope, active, forgotten=self._target_texts(
-            targets)) if replacing and plain(active) else []
+            targets)) if plain(active) else []
         allowed = set[str]()
-        if replacing and plain(active):
+        if plain(active):
             trial = {**targets, **{row.memory_id: row for *_, row in nominated.values()},
                      **{row.memory_id: row for row in named_rows}}
             planned_spans = list({_key(span): span for span in (
@@ -1900,14 +1829,14 @@ class StatementChat(StatementForgetBase):
                                     "The forget judge could not settle what the forget takes")
             allowed, judge_calls = verdict
             calls += judge_calls
-            if (restricted or attribute_asks & set(said)) and (
+            if (restricted or any(row.attribute for row in asked)) and (
                     additional := allowed - targets.keys()):
                 limited_rows.update((r.memory_id, r) for r in self._rows(scope, sorted(additional)))
         for memory_id, (index, i, row) in nominated.items():
             if memory_id in allowed:
                 targets.setdefault(memory_id, row)
                 requested.add(memory_id)
-                asked.setdefault(index, {})[i] = row
+                asked_for.setdefault(index, {})[i] = row
                 serves.setdefault(memory_id, set()).add(index)
         named_rows = [row for row in named_rows if row.memory_id in allowed]
         targets.update((row.memory_id, row) for row in named_rows)
@@ -1921,8 +1850,8 @@ class StatementChat(StatementForgetBase):
         # A memory target bundling the request's fact with an unrelated one is tombstoned by
         # the request's words.
         seeds: dict[str, ForgetSeedV1] = {}
-        if plain(complete) and phrases:
-            seeds, bundle_calls = self._chat_seeds(statements, phrases, asked, sender)
+        if phrases:
+            seeds, bundle_calls = self._chat_seeds(statements, phrases, asked_for, sender)
             calls += bundle_calls
         if covered:
             # A memory the forget of a handled request requoted or reworded since that forget
@@ -1936,10 +1865,12 @@ class StatementChat(StatementForgetBase):
             for span in restating_spans}.values())
         carry: list[QuoteSpanV1] = restated_all[:MAX_RESTATING_SPANS]
         if len(restated_all) > MAX_RESTATING_SPANS:
-            # What no list has room for is not withheld: the reply counts it as not done.
+            # What no list has room for is not withheld: the reply names it as not done.
             for position in unsettled:
-                unchecked_requests[position] = unchecked_requests.get(position, 0) + (
-                    len(restated_all) - MAX_RESTATING_SPANS)
+                unseen[position] = (*unseen.get(position, ()), *restated_all[MAX_RESTATING_SPANS:])
+        for position, reach in reached.items():
+            if places := reach.unseen():
+                unseen[position] = (*unseen.get(position, ()), *places)
         requested.update(row.memory_id for row in named_rows)
         if named_rows and phrases and lead is not None:
             # Tombstoned by the request's words, as a bundle is.
@@ -1952,13 +1883,13 @@ class StatementChat(StatementForgetBase):
                 requested.discard(row.memory_id)
             protected = [quote for row in successors for quote in row.quotes]
             carry = [span for span in carry if not _overlaps(span, protected)]
-        if replacing and plain(active):
+        if plain(active):
             carry = list({_key(span): span for span in (*carry, *naming)}.values())[
                 :MAX_RESTATING_SPANS]
             # An old value's own clause of the sentence telling the change goes with it.
             carry = list({_key(span): span for span in (*carry, *self._given_up_clauses(
                 scope, active, targets, carry))}.values())[:MAX_RESTATING_SPANS]
-        if plain(complete) and plain(statements) and (targets or carry):
+        if plain(statements) and (targets or carry):
             # The assistant's echoes of what is forgotten state it too; of
             # requests the forget by statement ran for, only those told since it read.
             carry = list({_key(span): span for span in (*carry, *(
@@ -1969,17 +1900,17 @@ class StatementChat(StatementForgetBase):
                     sources=(row for key, row in targets.items() if key not in seeds))
                 if plain(active) or span.evidence_id in told_since
             ))}.values())[:MAX_RESTATING_SPANS]
-        if plain(complete) and carry and (plain(active) or not plain(statements)):
+        if carry and (plain(active) or not plain(statements)):
             # A memory this forget leaves unreadable is taken whole when a later memory that
             # replaced it still names its value (``_promoted``).
             requested.update(self._promoted(scope, targets, carry, None if targets or not (
                 lead is not None and phrases) else self._seed(
                     scope, statements[lead], carry, phrases[lead]), about=active,
                                             bundled=set(seeds), allowed=allowed))
-        before_rows: list[_Candidate] = self._memories(scope, past=True) if plain(complete) else []
+        before_rows: list[_Candidate] = self._memories(scope, past=True)
         before = {row.memory_id for row in before_rows}
         created: set[str] = (self._created_by(scope, cast(str, request_id)) & before
-               if plain(complete) and plain(request_id) is not None else set[str]())
+               if plain(request_id) is not None else set[str]())
         # The names a request's targets give, but a bundle's (tombstoned by the request's
         # words): no memory may show them after the forget (`_leftovers`' fourth kind).
         # A judge's pick naming another entity than the request's stays, and so
@@ -2000,9 +1931,9 @@ class StatementChat(StatementForgetBase):
                     serves[memory_id].discard(position)
                     if not serves[memory_id]:
                         unasked.add(memory_id)
-                    if position in asked:
-                        asked[position] = {i: row for i, row in asked[position].items()
-                                           if row.memory_id != memory_id}
+                    if position in asked_for:
+                        asked_for[position] = {i: row for i, row in asked_for[position].items()
+                                                if row.memory_id != memory_id}
         else:
             # Two the request points at alike are told apart by the votes or by the person.
             unasked.update(memory_id for memory_id in self._other_namers(
@@ -2016,20 +1947,20 @@ class StatementChat(StatementForgetBase):
         asks = any(asks_name(statement) for statement in active)
         nick = any(nickname_request(statement) for statement in active) and not bound
         legacy_asks = plain(asks) and not bound
-        if plain(complete) and legacy_asks and not nick and not given_names:
+        if legacy_asks and not nick and not given_names:
             # The name of a place or organisation of someone's, as the prepare reads it.
             given_names = self._kind_names(scope, active, list(targets))
         namers: list[str] = [memory_id for memory_id in targets if memory_id not in seeds
                              and not serves.get(memory_id, set()) & bound.keys()]
         found_names = self._names(scope, namers, ties=legacy_asks, aliases=nick,
                                   every=legacy_asks and not nick, person=person)
-        if plain(complete) and plain(active) and not legacy_asks and not nick:
+        if plain(active) and not legacy_asks and not nick:
             found_names = self._unshared_names(
                 scope, targets.keys(), found_names, whole_people | {e for e, _ in given_names})
         every_name = given_names | found_names
         names: frozenset[tuple[str, str]] = self._forgotten_names(
             scope, given_names, found_names, uncertain=uncertain, within=within
-        ) if plain(complete) and plain(active) else frozenset[tuple[str, str]]()
+        ) if plain(active) else frozenset[tuple[str, str]]()
         name_ties = self._tie_words(scope, namers) if names else {}
         if names and targets:
             # Every other sentence showing a name the forget takes loses that name alone
@@ -2043,10 +1974,10 @@ class StatementChat(StatementForgetBase):
         people = self._person_records(scope) if whole_people | named_people else {}
         carry, told_sentences = self._chat_person_spans(
             scope, active, targets, carry, people, whole_people, named_people,
-            complete=complete, asks=asks, nick=nick, unbound=not (given_names or nick or uncertain),
-            whole_asks=whole_asks)
+            asks=asks, nick=nick, unbound=not (given_names or nick or uncertain),
+            whole_asks={text for text, row in zip(statements, asked, strict=True) if row.whole})
         picked = set(targets)
-        if plain(complete) and plain(active):
+        if plain(active):
             # Where the user lived takes no current home, and no request takes the new value
             # it told (`_kept_homes`, `_states_new`).
             spared_homes = self._kept_homes(
@@ -2055,7 +1986,7 @@ class StatementChat(StatementForgetBase):
                 scope, active, targets, {row.memory_id for row in old_rows})
             targets = {memory_id: row for memory_id, row in targets.items()
                        if memory_id not in spared_homes and row not in successors}
-        if plain(complete) and plain(request_id) is not None and plain(statements):
+        if plain(request_id) is not None and plain(statements):
             # A clear replacement said with a request is no target of it, nor of the relearn
             # check of its Add (`_replacements`).
             spared = self._replacements(scope, cast(str, request_id))
@@ -2067,7 +1998,7 @@ class StatementChat(StatementForgetBase):
             sentences = self._request_said(scope, cast(str, request_id), statements)
             targets = {memory_id: row for memory_id, row in targets.items()
                        if not any(_states_new(row.statement, words) for words in sentences)}
-        if plain(complete) and plain(active) and targets and not plain(asks):
+        if plain(active) and targets and not plain(asks):
             # What an ``agent`` Add held apart from someone this forget takes as a whole goes
             # with them, as the prepare takes it (`_held_with`); a name request takes none.
             for row in self._held_with(scope, list(targets)):
@@ -2075,8 +2006,8 @@ class StatementChat(StatementForgetBase):
                 requested.add(row.memory_id)
         # A target about someone else too is reworded without the one asked
         # (`_coordinated_wordings`) or hidden, never taken (`_shared`).
-        beside = self._shared(scope, list(targets), person) if replacing else {}
-        if (replacing and plain(active) and (targets or carry) and phrases and lead is not None
+        beside = self._shared(scope, list(targets), person)
+        if (plain(active) and (targets or carry) and phrases and lead is not None
                 and not any(asked is not None and asked.aspect != "age" for asked in map(
                     detail_request, active))):
             # What still tells a fact a requested target forgets goes too, whole and tombstoned
@@ -2114,6 +2045,7 @@ class StatementChat(StatementForgetBase):
         bundled_ids = set(seeds)
         reworded: list[ForgetRewordV1] = list(effect_wordings)
         wording_calls = 0
+        still_tells = [set[str]() for _ in said]
         # Each bound name's own names and limits join those the rules found.
         all_names, limits = set(names), dict(within)
         for position, (_, given, limited, written) in bound.items():
@@ -2146,7 +2078,7 @@ class StatementChat(StatementForgetBase):
                 requested=own, bundled=bundled_ids, given=given, names=scoped_names,
                 uncertain=False, within=limited, nick=aliases, allowed=allowed,
                 other_targets=(set(targets) - own) | {row.memory_id for row in reworded},
-                written=written)
+                written=written, still_tells=still_tells[position])
             reworded += wordings
             wording_calls += used
             for memory_id in targets.keys() - set(left_ids):
@@ -2158,24 +2090,25 @@ class StatementChat(StatementForgetBase):
             scope, names, ties=name_ties, within=within)[0]] if names and targets else []
         # Use the same cut as the statement route when one side of a
         # correction is explicitly kept. The full request remains in the receipt.
-        cut = _chat_cut(active, said, lead, originals, contrast_ids, asks, targets) if (
-            replacing and len(active) == 1) else None
+        cut = _chat_cut(active, asked, lead, contrast_ids, asks, targets) if (
+            len(active) == 1) else None
         if cut and phrases and lead is not None and targets:
             reworded, left_ids, carry, used = self._name_wordings(
                 scope, cut, phrases[lead], targets, carry, sender, requested=requested,
                 bundled=bundled_ids, given=given_names, names=names, uncertain=uncertain,
-                within=within, nick=nick, allowed=allowed, ties=bool(asks))
+                within=within, nick=nick, allowed=allowed, ties=bool(asks),
+                still_tells=still_tells[lead])
             wording_calls += used
             targets = {memory_id: targets[memory_id] for memory_id in left_ids}
-        elif replacing and len(active) == 1 and (names and holders or beside) and targets:
+        elif len(active) == 1 and (names and holders or beside) and targets:
             reworded = self._coordinated_wordings(
                 scope, active[0], names, [*holders, *beside],
                 sorted(set(targets) - set(beside)), carry[:MAX_RESTATING_SPANS],
                 bundled=bundled_ids, allowed=allowed, beside=beside)
         to_forget, carry, hidden = self._spare_shared(targets, carry, beside, reworded)
         # No check of a plan the core decides asks for itself: its doubt goes to the core.
-        proposes = self._gate_proposes(core_records, said, active, complete)
-        if (plain(single) and replacing and not ran and not plain(asks) and not proposes and any(
+        proposes = self._gate_proposes(asked, active)
+        if (plain(single) and not ran and not plain(asks) and not proposes and any(
                 _joint_pair(targets[key].statement) for key in hidden)):
             if request_parts is None:
                 request_parts = self._request_parts(scope, session_id, request_id)
@@ -2221,24 +2154,24 @@ class StatementChat(StatementForgetBase):
                 carry = outside
                 for mid in projected:
                     to_forget.pop(mid, None)
-        spared = _spare_limited(to_forget, limited_rows, carry) if plain(complete) else set[str]()
+        spared = _spare_limited(to_forget, limited_rows, carry)
         # Bind the same scoped cut as a prepared request, before freezing
         # the ids and the protected parts for admission and the final check.
         declined: set[str] = set()
         conflicts: list[list[str]] = []
         undivided: dict[str, list[str]] = {}
         focus = None
-        if (plain(single) and replacing and plain(active) and len(to_forget) == 1 and request_parts
+        if (plain(single) and plain(active) and len(to_forget) == 1 and request_parts
                 and not any((ran, asks, cut, nick, whole, due))):
             # An unsplit chat request is already the full sentence. Only a
             # parsed fragment needs the original words restored for the vote.
-            original = originals.get(said[0], said[0])
-            if not (said[0] in whole_asks and self._selects(windows.get(said[0]))) and (
+            original = asked[0].command or said[0]
+            if not asked[0].selects and (
                     not carry or self._quote_texts(carry) == [original]):
-                focus = (statements[0], original, said[0] in attribute_asks)
+                focus = (statements[0], original, asked[0].attribute)
         list_request = None
-        if plain(single) and replacing and len(to_forget) > 1 and partial_rows and not reworded:
-            original = originals.get(said[0], said[0])
+        if plain(single) and len(to_forget) > 1 and partial_rows and not reworded:
+            original = asked[0].command or said[0]
             listing = listed_values(original)
             if listing and listing.inclusive and ask_clause(original) == original:
                 list_request = original
@@ -2250,12 +2183,12 @@ class StatementChat(StatementForgetBase):
             message=whole_turns[0] if plain(single) else None)
         wording_calls += chat_used
         selection = self._check_chat_cut(
-            scope, session_id, request_id, request_parts, said, statements, active, originals,
-            windows, attribute_asks, restricted, part_context, list_request,
+            scope, session_id, request_id, request_parts, said, statements, active, asked,
+            restricted, part_context, list_request,
             targets, to_forget, carry, cut, reworded, chat_parts, limited_rows, partial_rows,
             enumerated, [*people_rows, *old_rows], before_rows, contrast_ids, taken_judged,
-            serves, declined, conflicts, undivided, bool(due),
-            replacing and not ran, reported, calls + wording_calls,
+            declined, conflicts, undivided, bool(due),
+            not ran, reported, calls + wording_calls,
             proposes=proposes)
         if isinstance(selection, ChatForgetOutcome):
             return selection
@@ -2275,8 +2208,8 @@ class StatementChat(StatementForgetBase):
             reworded = [*reworded, *beside]
             carry = [span for span in carry if not _overlaps(span, kept_parts)]
             carry += [span for span in beside_cuts if not _within(span, carry)]
-        commands: list[tuple[int, QuoteSpanV1]] = []
-        if plain(complete) and plain(request_id) and request_parts and plain(active) and (
+        commands: list[QuoteSpanV1] = []
+        if plain(request_id) and request_parts and plain(active) and (
                 to_forget or reworded or carry):
             selected = {index for mid in (*to_forget, *(w.memory_id for w in reworded))
                         for index in serves.get(mid, ())}
@@ -2284,17 +2217,15 @@ class StatementChat(StatementForgetBase):
             if plain(single):
                 selected.add(0)
             commands = self._request_sources(
-                scope, session_id, cast(str, request_id), request_parts, asked_words,
-                {said[i]: i for i in selected if i in unsettled})
-            for _, span in commands:
+                scope, session_id, cast(str, request_id), request_parts,
+                [asked[i] for i in sorted(selected & unsettled)])
+            for span in commands:
                 if not _within(span, carry):
                     carry.append(span)
-        namesakes = [self.people_apart(scope, statement, whole=words in whole_asks)
-                if plain(complete)
-                     else () for statement, words in zip(statements, said, strict=True)]
-        if (self._core is not None and core_records and plain(complete)
-                and (plain(active) or any(namesakes))
-                and all(words in core_records for words in said)):
+        namesakes = [self.people_apart(scope, statement, whole=row.whole)
+                     for statement, row in zip(statements, asked, strict=True)]
+        if (self._core is not None and (plain(active) or any(namesakes))
+                and all(row.record for row in asked)):
             # A memory that only gives the name of what goes is read with it, as a prepare
             # does, unless something that stays tells of whom or what it names.
             going = {*to_forget, *holders, *(wording.memory_id for wording in reworded)}
@@ -2309,31 +2240,31 @@ class StatementChat(StatementForgetBase):
                 residue = [row for row in residue
                            if heads[row.memory_id].entity_id not in known | participants]
             return self._settle_chat(
-                scope, authorize, session_id, request_id, said, core_records, answer_turn,
+                scope, authorize, session_id, request_id, said, asked, answer_turn,
                 to_forget, reworded, [*carry, *(span for span in inside if span not in carry)],
                 requested, [*holders, *(row.memory_id for row in residue)], serves, takers,
                 bool(asks),
                 created, calls, request_parts or (), reported, answered,
                 [cut or statement for statement in statements], tags, seeds, namesakes,
                 all_of.keys(),
-                unchecked_requests, unseen,
-                {_key(entry.span) for entry in taken_judged}, {_key(span) for _, span in commands},
-                {words for statement, words in zip(statements, said, strict=True)
-                 if words in name_asks or asks_name(statement)},
+                unseen, past, {i: start.read(
+                    reached[i].progress(start, further[i][2], directions[i])
+                    if i in reached else None, statements[i], read_now.get(i, ()),
+                    left=bool(unseen.get(i) or past.get(i))) for i, start in starts.items()},
+                {_key(entry.span) for entry in taken_judged}, set(map(_key, commands)),
+                {i for i, (row, statement) in enumerate(zip(asked, statements, strict=True))
+                 if row.name or (row.reading is None or row.reading.split)
+                 and asks_name(statement)},
                 tuple(named), [doubted.get(i, set[str]()) for i in range(len(said))],
                 [itself.get(i, set[str]()) for i in range(len(said))], evidence,
-                {i for i, text in enumerate(said) if text in windows and windows[text].split},
-                [(None if window is None else window.kind,
-                  words in whole_asks and self._selects(window),
-                  window is not None and window.separate,
-                  window is not None and window.mostly_whole)
-                 for words, window in ((words, windows.get(words)) for words in said)],
-                covered, dict(zip(map(probe, statements), phrases, strict=False)), reviewed)
+                covered, dict(zip(map(probe, statements), phrases, strict=False)), reviewed,
+                {i: places_checked(reviewed.get(i, ()), read) for i, read in read_now.items()},
+                still_tells)
         # The planner has no authority of its own. A prior confirmation can be
         # reported, but this Add cannot claim a new removal without a core decision.
         requests: list[ChatForgetRequest] = []
         for position, words in enumerate(said):
-            entry = self._entry(scope, key=handled[position]) if plain(complete) else None
+            entry = self._entry(scope, key=handled[position])
             if entry is not None and entry.statement == "forgotten":
                 requests.append(ChatForgetRequest(
                     words, "forgotten", entry.forgotten, entry.withheld, 0, True))
@@ -2352,23 +2283,19 @@ class StatementChat(StatementForgetBase):
             forgotten=len(back.memory_ids), changed=0, marked=0, withdrawn=0,
             calls=calls, withheld=len(back.withheld), requests=tuple(merged), taken=taken)
 
-    def _gate_proposes(
-        self, core_records: Mapping[str, str] | None,
-        said: Sequence[str], active: Sequence[str], complete: bool,
-    ) -> bool:
+    def _gate_proposes(self, asked: Sequence[AskedWords], active: Sequence[str]) -> bool:
         """Whether the chat gate hands its finding to the forget core instead of asking.
 
         With a core and a record for every request: what the gate would stop is a proposal,
         and the votes decide. A person is shown the core's list, which offers the detail they
         named; the gate could only ask them to write it out. Nobody there, nobody is asked.
         """
-        return bool(
-            self._core is not None and core_records and complete and active
-            and all(words in core_records for words in said))
+        return bool(self._core is not None and active
+                    and all(row.record for row in asked))
 
     def _settle_chat(
         self, scope: ScopeV1, authorize: Callable[[], PrincipalGrant], session_id: str,
-        request_id: str | None, said: Sequence[str], records: Mapping[str, str],
+        request_id: str | None, said: Sequence[str], asked: Sequence[AskedWords],
         answer_turn: str | None,
         to_forget: Mapping[str, _Candidate], reworded: Sequence[ForgetRewordV1],
         carry: Sequence[QuoteSpanV1], requested: Set[str], also: Sequence[str],
@@ -2379,16 +2306,17 @@ class StatementChat(StatementForgetBase):
         answered: ForgetDetailV1 | None, seeds: Sequence[str],
         tags: Sequence[tuple[ContentBindingDigest, ...]],
         bundles: Mapping[str, ForgetSeedV1], people: Sequence[tuple[str, ...]],
-        all_of: Set[str], unread: Mapping[int, int],
+        all_of: Set[int],
         unseen: Mapping[int, tuple[QuoteSpanV1, ...]],
+        past: Mapping[int, tuple[QuoteSpanV1, ...]],
+        progress: Mapping[int, TopicProgressV1 | None],
         judged: Set[tuple[str, int, int]], commands: Set[tuple[str, int, int]],
-        names_asked: Set[str],
+        names_asked: Set[int],
         named: Sequence[str], doubted: Sequence[Set[str]],
         itself: Sequence[Set[str]], evidence: Mapping[int, Sequence[Classification]],
-        split: Set[int],
-        kinds: Sequence[tuple[ReadKind | None, bool, bool, bool]],
         covered: Mapping[int, int], known: Mapping[str, _Phrase],
         reviewed: Mapping[int, Sequence[QuoteSpanV1]],
+        checked: Mapping[int, tuple[QuoteSpanV1, ...]], still_tells: Sequence[Set[str]],
     ) -> ChatForgetOutcome:
         """Hand an Add's chat plan to the core, one proposal per request, and report.
 
@@ -2418,10 +2346,8 @@ class StatementChat(StatementForgetBase):
             raise QuoteMemError("service_unhealthy", "The forget core has no judge")
         if request_id is not None:
             # Also those of a request that found nothing: its own sentence is not what it asks.
-            asking = {(part.ordinal, request.start): "" for part in parts
-                      for request in part.requests}
-            commands = {*commands, *(_key(span) for _, span in self._request_sources(
-                scope, session_id, request_id, parts, asking, {"": 0}))}
+            commands = {*commands, *map(_key, self._request_sources(
+                scope, session_id, request_id, parts))}
         everyone = set(range(len(said)))
         # An overview is withdrawn after the write (``forget_rescan``), never voted on.
         overviews = {row.memory_id for row in self._overviews(scope)}
@@ -2445,6 +2371,9 @@ class StatementChat(StatementForgetBase):
         outcomes: list[Outcome] = []
         owner = cast("StatementForget", self)
         for position, words in enumerate(said):
+            request = asked[position]
+            reading = request.reading if request.command is not None else None
+            record = cast(str, request.record)
             mine = [memory_id for memory_id in rows
                     if position in serves.get(memory_id, everyone)]
             offers = [Offer(wording.memory_id, "reword" if naming else "cut",
@@ -2466,19 +2395,22 @@ class StatementChat(StatementForgetBase):
                 sentences=told, picked=told,
                 words=tuple(span for span in found if _key(span) not in judged),
                 same_fact=tuple(memory_id for memory_id in mine if memory_id in requested),
-                unread=unread.get(position, 0) - len(unseen.get(position, ())),
                 unseen=unseen.get(position, ()),
-                listed=listed,
-                people=people[position], all_of=words in all_of,
+                judged=checked.get(position, ()),
+                past=past.get(position, ()), topic=progress.get(position),
+                listed=listed, still_tells=frozenset(still_tells[position]),
+                people=people[position], all_of=position in all_of,
                 named_people=self.choice_named(scope, words) if people[position] else {},
                 refers=seeds[position] if position < len(seeds) and points_back(words)
                 and not token_contained(seeds[position], words) else "",
-                naming=words in names_asked,
+                naming=position in names_asked,
                 part=tuple(sorted(doubted[position])),
-                classifications=tuple(evidence.get(position, ())), split=position in split,
+                classifications=tuple(evidence.get(position, ())),
+                split=reading is not None and reading.split,
                 itself=tuple(sorted(itself[position] - doubted[position])),
-                kind=kinds[position][0], selects=kinds[position][1], keeps=kinds[position][2],
-                mostly_whole=kinds[position][3])
+                kind=None if reading is None or reading.split else reading.kind,
+                selects=request.selects, keeps=request.separate,
+                mostly_whole=reading is not None and reading.mostly_whole)
             grant = authorize()
             if answer_turn is not None and grant.principal_id not in limits:
                 limits[grant.principal_id] = frozenset(protected_reply(
@@ -2490,8 +2422,8 @@ class StatementChat(StatementForgetBase):
                 after, lambda scope, targets, after=after, seen=seen: owner.nearby(
                     scope, targets, known=known, after=after, reviewed=seen))
             outcomes.append(turn_core.settle(
-                scope, grant, records[words], proposal, send=send, bind=bind,
-                at=At(session_id, answer_turn or request_id or records[words],
+                scope, grant, record, proposal, send=send, bind=bind,
+                at=At(session_id, answer_turn or request_id or record,
                       answer_turn is not None,
                       protected=limits.get(grant.principal_id, frozenset())),
                 carry=Carry(
@@ -2504,7 +2436,7 @@ class StatementChat(StatementForgetBase):
         gone = sum(outcome.removed for outcome in outcomes)
         # An ended request repeats its per-request receipt but applies
         # no additional masks to this Add.
-        withheld = sum(outcome.withheld for outcome in outcomes if not outcome.replayed_sentences)
+        withheld = sum(outcome.withheld for outcome in outcomes if not outcome.replayed)
         changed = sum(len(outcome.changed.reworded) if outcome.changed is not None else
                       sum(row.after is not None for row in outcome.done) for outcome in outcomes)
         if (gone or changed) and (early := known_early(self._writer)) is not None:
@@ -2524,8 +2456,8 @@ class StatementChat(StatementForgetBase):
                       spans: int | None = None) -> ChatForgetRequest:
         """One request's line of the Add's report, from what the core did for it.
 
-        "forgotten" is the core's own word and never said here by another rule. Rows that
-        still tell the fact are named as remains.
+        The account says what it came to (``forget.account``); no rule here says more. The
+        places it left are named as remains, as many as a report holds.
 
         A question the core opened is reported by its status alone. Its lines are shown
         from the record, each under the number the record gives it, the line "nothing"
@@ -2533,27 +2465,18 @@ class StatementChat(StatementForgetBase):
         their place among the lines that take something, and a person answering "2" could
         then pick another memory than the one they read.
         """
-        status: ChatStatus = _SETTLED_STATUS[outcome.state]
-        listed = outcome.question is not None
-        if listed and not outcome.done:
-            status = WHICH_ONE
-        if outcome.unread and status != WHICH_ONE or (
-                status == NOTHING_MATCHED and outcome.mentions and any(
-                    row.reason != VOTE_NOT_ASKED for row in outcome.left)):
-            # What may have been asked for and stays is named, also when nothing went.
-            status = INCOMPLETE
-        if status == "forgotten" and outcome.words_only:
-            # "Forgotten" is said of memories. Here none matched and only words are withheld.
-            status = NOTHING_MATCHED
+        account = outcome.account
+        status: ChatStatus = WHICH_ONE if outcome.question is not None and not outcome.done else (
+            account.status())
         total = outcome.withheld if spans is None else spans
-        extra = total if outcome.changed is None or outcome.words_only else min(
+        extra = total if outcome.changed is None or account.words_only else min(
             total, sum(not row.memory_id for row in outcome.done))
         return ChatForgetRequest(
             words, status, outcome.removed, extra, 0, False,
             withheld_spans=total if total != extra else None,
-            unchecked_evidence=outcome.unread,
+            unchecked_evidence=account.unread + (account.reason == UNFINISHED),
             possible_matches=() if outcome.followed is None else outcome.followed.matches,
-            remains=tuple(remain_of(row) for row in outcome.mentions))
+            remains=tuple(map(remain_of, outcome.mentions[:MAX_REMAINS])), account=account.public)
 
     def _requoted_names(
         self, scope: ScopeV1, spans: Sequence[QuoteSpanV1], skip: Collection[str], *,
@@ -2614,14 +2537,14 @@ class StatementChat(StatementForgetBase):
     def _chat_person_spans(
         self, scope: ScopeV1, active: Sequence[str], targets: Mapping[str, _Candidate],
         carry: list[QuoteSpanV1], people: Mapping[str, PersonRecord],
-        whole_people: Set[str], named_people: Set[str], *, complete: bool,
+        whole_people: Set[str], named_people: Set[str], *,
         asks: bool, nick: bool, unbound: bool, whole_asks: Set[str] = frozenset(),
     ) -> tuple[list[QuoteSpanV1], list[ToldSentence]]:
         """Use the same name and clause boundaries as a statement preview."""
-        if complete and asks and unbound:
+        if asks and unbound:
             carry.extend(self._naming_source(scope, targets.values(), active))
         raw_asked: dict[str, list[QuoteSpanV1]] = {}
-        if complete and not (targets or nick):
+        if not (targets or nick):
             for words in active:
                 shown = self._unrecorded_spans(scope, words)
                 if shown and not (asks or asks_name(words) or words in whole_asks):
@@ -2686,6 +2609,7 @@ class StatementChat(StatementForgetBase):
     def _chat_written_wordings(
         self, scope: ScopeV1, statement: str, targets: Mapping[str, _Candidate],
         written: Sequence[QuoteSpanV1], names: Set[tuple[str, str]], sender: Send,
+        still_tells: set[str],
     ) -> tuple[dict[str, ForgetRewordV1], dict[str, list[QuoteSpanV1]], int]:
         """Render a stored as-written name without borrowing the other bearer's description."""
         ((entity, name),) = names
@@ -2709,18 +2633,9 @@ class StatementChat(StatementForgetBase):
                 memory_id=memory_id, base_digest=head.statement_digest, statement=text, tie=NEUTRAL)
             if len(plans) >= MAX_REWORDINGS:
                 break
-        if not plans:
-            return {}, {}, 0
-        told = tells(statement, [plan.statement for plan in plans.values()], sender,
-                     rounds=_rounds, rewordings=True)
-        if told is None:
-            return {}, {}, 0
-        answers, calls = told
+        cleared, calls = _checked_wordings(statement, plans, sender, still_tells)
         admitted, _ = self._embedded(scope, {
-            memory_id: plan
-            for (memory_id, plan), stated in zip(plans.items(), answers, strict=True)
-            if stated is False
-        })
+            mid: plan for mid, plan in plans.items() if mid in cleared})
         return admitted, {memory_id: parts[memory_id] for memory_id in admitted}, calls
 
     def _revised_since(self, scope: ScopeV1, memory_ids: Sequence[str], after: int) -> set[str]:
@@ -2792,15 +2707,18 @@ from quotemem.service.forget_statement import (
     _BEARERS,
     _PARTS,
     _USER_MESSAGE,
-    CHAT_FORGET_REASONING_EFFORT,
     CHAT_SEARCH_TOP_K,
+    TOPIC_MEMORIES,
     ChatForgetOutcome,
     ChatForgetRequest,
+    TopicRead,
+    TopicStart,
     Within,
     _active_evidence,
     _AskedPerson,
     _by_old_clauses,
     _Candidate,
+    _checked_wordings,
     _correction_targets,
     _decline_undivided,
     _dependent_identities,
@@ -2840,12 +2758,22 @@ from quotemem.service.forget_statement import (
     _words,
     classifications,
     not_the_fact,
+    places_checked,
+    read_on,
     said_neutrally,
     sentence_classifications,
     the_fact_itself,
-    topic_pages,
     topic_rows,
 )
+
+
+def _recorded(statement: str, row: ForgetAddRequestV1) -> ChatForgetRequest:
+    """The row an Add's record keeps of a request, with the request's words."""
+    return ChatForgetRequest(
+        statement=statement, status=row.status, forgotten=row.forgotten, withheld=row.withheld,
+        bundled=row.bundled, earlier=row.earlier, withheld_spans=row.withheld_spans,
+        lost=tuple(row.lost), remains=tuple(row.remains),
+        unchecked_evidence=row.unchecked_evidence, detail=row.detail, account=row.account)
 
 
 def add_spans(
@@ -2872,29 +2800,6 @@ def add_spans(
         for key, low, high in included))
 
 
-# What the core's reply state is called in an Add's report of a request.
-_SETTLED_STATUS: Final[Mapping[str, ChatStatus]] = {
-    "forgotten": "forgotten", "partly": INCOMPLETE, "asked": WHICH_ONE,
-    "left": NOTHING_MATCHED, "nothing": NOTHING_MATCHED, "failed": INCOMPLETE,
-}
-
-
-@dataclass(frozen=True, slots=True)
-class _Turn:
-    """The whole message a request stands in, and the sentence of it that asks."""
-
-    text: str = field(repr=False)
-    asking: str = field(repr=False)
-    named: bool = False
-    """One of several requests of the message, by words of its own: they alone tell it from
-    the others, and the message would offer it what the others ask for."""
-
-    @property
-    def more(self) -> str | None:
-        """The message, when it says more of this request than the sentence that asks."""
-        return None if self.named or " ".join(self.text.split()) == self.asking else self.text
-
-
 @dataclass
 class _ChatItems:
     """One Add's source ranges, read before any item can erase them, and ordered receipts."""
@@ -2902,16 +2807,9 @@ class _ChatItems:
     rows: list[ChatForgetRequest] = field(default_factory=lambda: list[ChatForgetRequest]())
     position: int = 0
     parts: list[ForgetAddPartV1] | None = None
-    words: dict[tuple[int, int], str] = field(default_factory=dict[tuple[int, int], str])
-    originals: dict[str, str] = field(default_factory=dict[str, str])
-    turns: dict[str, _Turn] = field(default_factory=dict[str, "_Turn"])
-    windows: dict[str, forget_hooks.RequestRange] = field(
-        default_factory=dict[str, forget_hooks.RequestRange])
-    part_only: dict[str, str | None] = field(default_factory=dict[str, str | None])
     created: set[str] = field(default_factory=set[str])
 
 
-_INCOMPLETE: Final = "incomplete"
 _PLUGIN_TRAILING: Final = re.compile(r"[^\w]+$")
 """What the released plugins (0.3.0, 0.3.1) strip from the end of a request: every mark that
 is no letter, digit or underscore, the "++" of "C++" with the full stop."""
@@ -2978,14 +2876,20 @@ def _superseded_value(
     return None
 
 
+def _ending(message: str) -> str:
+    """What the end of a message searches for: as much of it as a statement holds. A search
+    needs words, also when that much is one value (a pasted key)."""
+    return probe(clip(message, len(message) - MAX_FORGET_STATEMENT_CHARS) or "…")
+
+
 def _chat_cut(
-    active: Sequence[str], said: Sequence[str], lead: int | None, originals: Mapping[str, str],
+    active: Sequence[str], asked: Sequence[AskedWords], lead: int | None,
     contrast_ids: Set[str], asks: bool, targets: Mapping[str, _Candidate],
 ) -> str | None:
     """Cut only the requested side of a correction, or a name explicitly requested."""
     if lead is None:
         return None
-    original = originals.get(said[lead], active[0]) if contrast_ids else active[0]
+    original = (asked[lead].command if contrast_ids else None) or active[0]
     cut = selected_value(original, [row.statement for row in targets.values()])
     return cut if asks or cut != original else None
 

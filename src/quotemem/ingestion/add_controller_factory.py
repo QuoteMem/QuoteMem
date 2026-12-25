@@ -12,13 +12,14 @@ model and the exact-user authority. Search is the runtime's: it builds the one
 
 from __future__ import annotations
 
-import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 from quotemem.api.bench_service import SearchOperation
 from quotemem.core.bootstrap import InitializedWorkspace
+from quotemem.core.clock import now_ms
 from quotemem.core.controls import RequestCompletionPolicyV2
+from quotemem.core.query import ScopeV1
 from quotemem.ingestion.add_owner import OwnerExecutor
 from quotemem.ingestion.add_scheduler import AddController, RecoveryFactory
 from quotemem.ingestion.extraction_stage import ExtractionStage
@@ -28,12 +29,15 @@ from quotemem.ingestion.owner_pipeline import ComposedOwner
 from quotemem.ingestion.owner_recovery import RecoveryStore, recovery_factory
 from quotemem.ingestion.owner_rounds import CommitObserver, OwnerRound, OwnerRounds
 from quotemem.ingestion.owner_session import Measure, WriterOwnerSessions
+from quotemem.ingestion.repeat_check import NewFactV1, RepeatCheck, Told
+from quotemem.providers.contracts import StructuredInferenceProvider
 from quotemem.service.auth import BenchExactUserAuth
 from quotemem.service.bench_workers import DEFAULT_BENCH_WORK_CAPACITY, BenchWorkCapacity
 from quotemem.service.request_measurement import MeasurementCollector
 from quotemem.service.runtime import BenchController, ControllerFactory
 from quotemem.store.read_model import StoreReadModel
 from quotemem.store.recovery_store import WriterRecoveryStore
+from quotemem.store.writer import Writer
 
 type OwnerFactory = Callable[
     [InitializedWorkspace, StoreReadModel, BenchExactUserAuth, MeasurementCollector | None],
@@ -115,7 +119,7 @@ class WriterRecovery:
 
     def bind(self, ready: InitializedWorkspace, auth: BenchExactUserAuth) -> RecoveryFactory:
         """The scheduler's ``RecoveryFactory`` over this workspace's Writer."""
-        clock = self.clock or (lambda: time.time_ns() // 1_000_000)
+        clock = self.clock or now_ms
 
         def store() -> RecoveryStore:
             return WriterRecoveryStore(ready.writer, auth, clock=clock,
@@ -148,6 +152,26 @@ def add_controller_factory(
         owner, recovery, capacity=capacity,
         completion_work_budget_ms=completion_work_budget_ms,
     )
+
+
+def _repeat_check(
+    writer: Writer, publisher: StoreReadModel, clock: Callable[[], int] | None,
+) -> RepeatCheck:
+    """The check after every Add, asked before a round commits (``ingestion.repeat_check``)."""
+    now = clock or now_ms
+
+    def check(
+        scope: ScopeV1, adds: Sequence[str], facts: Sequence[NewFactV1],
+        provider: StructuredInferenceProvider, *, sentences: bool, refused: Callable[[], bool],
+    ) -> Told:
+        from quotemem.service.forget_statement import StatementForget
+        from quotemem.store.forget_run import ForgetOwner
+
+        return StatementForget(
+            writer, ForgetOwner(writer, publisher, clock=now), search=None, provider=provider,
+            clock=now).before_commit(scope, adds, facts, sentences=sentences, refused=refused)
+
+    return check
 
 
 def composed_owner_factory(
@@ -184,7 +208,8 @@ def composed_owner_factory(
             ready.writer, publisher, auth, providers.inference, providers.embedding, measure,
             clock,
         )
-        rounds = OwnerRounds(providers.inference, observe=observe, commits=commits)
+        rounds = OwnerRounds(providers.inference, observe=observe, commits=commits,
+                             repeats=_repeat_check(ready.writer, publisher, clock))
         return ComposedOwner[OwnerRound](
             sessions, ExtractionStage(), rounds, rounds, measurement,
         )

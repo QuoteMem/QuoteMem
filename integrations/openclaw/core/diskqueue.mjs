@@ -1,3 +1,4 @@
+import { WORD_FOLDERS, hideUnsent, keepsSecrets, wordsLock, writeWords } from './secrets.mjs';
 // The cross-process capture queue, for hosts whose plugin code runs in
 // short-lived hook processes (Claude Code, Codex, Gemini CLI, …).
 //
@@ -10,7 +11,7 @@
 //   queue/<stamp>-<pid>-<seq>-<owner>-<key>.json   one job per file, FIFO by name;
 //                                                  key = sha16([owner, request_id])
 //   owners/<owner>/state.json                      {pausedUntil} after a refused token, {storedAt},
-//                                                  {cappedUntil} the spend cap's last reset,
+//                                                  {cappedUntil} when the spend cap last met resets,
 //                                                  {chatForgetAt} the service's last in-chat forget
 //   owners/<owner>/flusher.lock                    the one running flusher of this owner
 //   owners/<owner>/owner.json                      {url, userId, credential (a hash), settings
@@ -34,14 +35,18 @@
 // acknowledgement: a batch the service saved (202) stays queued, marked
 // `accepted`, and is read again with the identical request (backing off from
 // 1 s to 3 s, or as the service's Retry-After says) until the service answers
-// it stored, while the batches behind it are sent. A batch is retried with
-// backoff (honouring Retry-After) and dropped after the attempt or age limit;
-// a batch or forget the service refuses as busy (`429 delivery_busy`: for
-// example it holds a session's new batch while an earlier one completes)
-// waits without using its attempts, for at most `captureBusyMaxWaitMs`, and
-// the jobs behind it wait for it; a forget job runs prepare and confirm, and
-// writes its outcome for the hook that waits on it. One flusher sends in
-// order, so every batch queued before a forget has been sent before it runs.
+// it stored, while the batches behind it are sent. A batch leaves the queue
+// only when the service stored it, refused it for good or held nothing of it
+// by the age limit. While the service cannot be reached, refuses it as busy
+// (`429 delivery_busy`: for example it holds a session's new batch while an
+// earlier one completes) or takes nothing of its user, it keeps its place and
+// the jobs behind it wait, with backoff (honouring Retry-After). One that
+// could not be saved in `captureMaxAttempts` answered tries, or whose result
+// does not come, lets the others go on (`passed`) and is sent again until it
+// is stored. A forget job runs prepare and confirm, and writes its outcome
+// for the hook that waits on it; it is given up after the same attempts, or
+// after `captureBusyMaxWaitMs` of busy answers. One flusher sends in order,
+// so every batch queued before a forget has been sent before it runs.
 // A forget the service's in-chat check also reads (`inChat`) waits for those
 // batches to be stored for at most FORGET_EARLIER_WAIT_MS, then runs: the
 // service forgets the request again from a batch stored later, when the
@@ -69,13 +74,16 @@ import { fileURLToPath } from 'node:url';
 import { createHmac } from 'node:crypto';
 
 import { ownerKey, sha16 } from './capture.mjs';
-import { CAPTURE_BUSY_MAX_WAIT_MS, publicSettings } from './config.mjs';
+import { CAPTURE_BUSY_MAX_WAIT_MS, FLUSHER_MAX_WAIT_MS, publicSettings } from './config.mjs';
 import { bundledRuntime, SERVICE_RELEASE } from './autostart.mjs';
 import { beginWorker, cancelWorkerLaunch, lifecycleDir, paused, workerProgram } from './lifecycle.mjs';
 import { noteForgetTime } from './recent.mjs';
-import { CHOICE_TTL_MS, carryOnDisk, effectCounts, forgetBody, partOnly, pruneForgotten, openContext, readForgetRequests, requestKey, runForget, sealContext } from './forget.mjs';
-import { errKind, healthOk } from './http.mjs';
-import { handLock, lockHeld, lockStatus, readJson, releaseLock, stateKey, touchLock, tryLock, withLock, writeFileAtomic } from './lock.mjs';
+import { CHOICE_TTL_MS, carryOnDisk, effectCounts, forgetBody, partOnly, pruneForgotten, openContext, queuedRead, readForgetRequests, requestKey, runForget, sealContext } from './forget.mjs';
+import { refreshPrivacy, errKind, healthOk, withRequest } from './http.mjs';
+import {
+  fileBusy, handLock, lockHeld, lockStatus, readJson, releaseLock, removeFile, stateKey,
+  touchLock, tryLock, waitLock, withLock, writeFileAtomic,
+} from './lock.mjs';
 import { DIRECT_START_FILE, spawnDetached, spawnDetachedAsync } from './proc.mjs';
 import { AUTH_PAUSE_MS, backoffMs, pollDelayMs, rotateJob, sendAdd, validJob } from './send.mjs';
 import { serviceToken } from './token.mjs';
@@ -95,21 +103,25 @@ const FLUSHER_ADOPT_MS = 2000;
 export const IDLE_LOCK_STALE_MS = 180_000;
 const HEARTBEAT_MS = 10_000;
 const RESULT_KEEP_MS = 86_400_000;
+/** How long a forget that could not run, and what a person is told of one, is kept: a day at most. */
+export const forgetKeepMs = (settings) => Math.min(settings.captureMaxAgeMs ?? RESULT_KEEP_MS, RESULT_KEEP_MS);
 export const STOPPED_CAPTURE_AGE_MS = 30 * 86_400_000;
 export const STOPPED_CAPTURE_BYTES = 64 * 1024 * 1024;
 // How long past its forget deadline an outcome may keep memory text for the
 // hook that waits on it (a hook's clock and the flusher's run together).
 const RESULT_QUOTE_GRACE_MS = 2000;
 const MAX_LIFETIME_MS = 3_600_000;
+// A job's file is locked only while it is written.
+const JOB_LOCK_STALE_MS = 15_000;
 // The most time held back by the listener check (holdForListener) that does
 // not count toward a job's age: a program that keeps the port for longer
 // does not keep the conversation on disk for ever.
-export const MAX_HELD_MS = 7 * 86_400_000;
+const MAX_HELD_MS = 7 * 86_400_000;
 // Reading an acknowledged batch again should answer at once (202 or 200);
 // an answer slower than this is taken as "still pending", so one slow read
 // does not hold the queue, and the read is sent again later.
 export const ACCEPTED_READ_TIMEOUT_MS = 15_000;
-// How long a saved batch may stay unconfirmed before the queue lets it go.
+// How long a saved batch may stay unconfirmed before the jobs behind it stop waiting for it.
 export const ACCEPTED_MAX_WAIT_MS = 1_800_000;
 // Plans a forget may prepare in conflict (the scope kept changing under it)
 // before it is given up; each prepare asks the service's model.
@@ -131,10 +143,14 @@ const MAX_CHAT_FORGETS = 20;
 // reach answers again, and how long it waits for the answer.
 export const PROBE_EVERY_MS = 30_000;
 const PROBE_TIMEOUT_MS = 3000;
+// How often a flusher that waits for the service looks whether a hook reached it.
+const CONTACT_CHECK_MS = 1000;
+// The backoff step of a batch that was passed over (backoffMs): its longest wait.
+const PASSED_BACKOFF = 8;
 // While the flusher waits only to read saved batches again, it looks this
 // often for a job queued meanwhile, and sends it at once: the words of a turn
 // that just ended are searchable once the service has saved them.
-export const NEW_JOB_CHECK_MS = 100;
+const NEW_JOB_CHECK_MS = 100;
 
 let lastStamp = 0;
 let seq = 0;
@@ -168,7 +184,7 @@ function ownerOfJob(job, url) {
  * it); never the token, nor a value a copy of the folder could test guesses
  * against or match elsewhere.
  */
-export function ownerCredential(settings) {
+function ownerCredential(settings) {
   let token = settings.token ?? '';
   if (!token && settings.localService) {
     try { token = serviceToken(process.env, settings.localService) ?? ''; } catch { token = ''; }
@@ -209,7 +225,7 @@ export class DiskQueue {
     try {
       writeFileAtomic(this.probeFile, JSON.stringify({ at: Date.now() }));
     } catch (error) {
-      this.log.warnOnce(`probe-write:${errKind(error)}`, `could not note a health probe (${errKind(error)})`);
+      this.log.warnOnce('probe-write', { code: errKind(error) });
     }
   }
 
@@ -219,35 +235,37 @@ export class DiskQueue {
     return Number(job?.unreachableAt) > 0 && paused <= now && now - this.probedAt() >= PROBE_EVERY_MS;
   }
 
-  /** A hook reached the service (a search answered): jobs waiting out an outage are due now. */
+  /** A call reached the service: jobs waiting out an outage are due now, and recall searches again. */
   noteContact() {
     try {
       writeFileAtomic(this.contactFile, JSON.stringify({ at: Date.now() }));
     } catch (error) {
-      this.log.warnOnce(`contact-write:${errKind(error)}`, `could not note that the service answered (${errKind(error)})`);
+      this.log.warnOnce('contact-write', { code: errKind(error) });
     }
   }
 
-  /** When a hook last reached the service, in ms; 0 when never. */
+  /** When a search, a probe or a job last reached the service, in ms; 0 when never. */
   contactAt() {
     return Number(readJson(this.contactFile)?.at) || 0;
   }
 
   /**
-   * Jobs in queue order: [{name, file, key, owner}]: this owner's, or with
-   * `every` those of every owner.
+   * Jobs in queue order: [{name, file, number, key, owner}]: this owner's, or with
+   * `every` those of every owner. `number` names the job in the log: it holds nothing
+   * made from the words, as `key` does.
    */
   entries({ every = false } = {}) {
     let names = [];
     try {
       names = fs.readdirSync(this.dir);
-    } catch {
+    } catch (error) {
+      if (fileBusy(error)) throw error;
       return [];
     }
     return names.filter((name) => JOB_FILE.test(name)).sort()
       .map((name) => {
         const match = JOB_FILE.exec(name);
-        return { name, file: path.join(this.dir, name), owner: match[4], key: match[5] };
+        return { name, file: path.join(this.dir, name), number: match.slice(1, 4).join('-'), owner: match[4], key: match[5] };
       })
       .filter((entry) => every || entry.owner === this.owner);
   }
@@ -279,9 +297,10 @@ export class DiskQueue {
 
   /**
    * Append jobs in order; a job whose request id is already queued is skipped.
+   * `place`: the number of a queued job, whose place they take instead.
    * @returns {number} jobs written.
    */
-  enqueue(jobs, { stopped = null } = {}) {
+  enqueue(jobs, { stopped = null, place = null } = {}) {
     const queued = new Set(this.entries({ every: true }).map((entry) => `${entry.owner}-${entry.key}`));
     let written = 0;
     for (const job of jobs) {
@@ -291,9 +310,23 @@ export class DiskQueue {
       const stamp = Math.max(Date.now(), lastStamp);
       lastStamp = stamp;
       seq = (seq + 1) % 1_000_000;
-      const name = `${String(stamp).padStart(15, '0')}-${process.pid}-${String(seq).padStart(6, '0')}-${owner}-${key}.json`;
+      const number = place ?? `${String(stamp).padStart(15, '0')}-${process.pid}-${String(seq).padStart(6, '0')}`;
+      const name = `${number}-${owner}-${key}.json`;
       const retention = stopped && job.kind !== 'forget' ? { stoppedCapture: stopped } : {};
-      writeFileAtomic(path.join(this.dir, name), JSON.stringify({ version: 1, ...job, ...retention, key }));
+      const file = path.join(this.dir, name);
+      const lock = waitLock(wordsLock(file), { staleMs: JOB_LOCK_STALE_MS });
+      try {
+        // What the service of the job's own user said last counts for it.
+        const url = job.url ?? this.settings.url;
+        const its = { ...this.settings, url, userId: job.body?.user_id };
+        const fresh = !job.maybeSent && !job.sending && !job.accepted;
+        writeWords(its, file, {
+          version: 1, ...job, ...retention, key,
+          ...(fresh && keepsSecrets(its) ? { secrets: 'kept' } : {}),
+        });
+      } finally {
+        releaseLock(lock);
+      }
       queued.add(`${owner}-${key}`);
       written += 1;
     }
@@ -329,10 +362,8 @@ export class DiskQueue {
         }
         if (job.created >= cutoff && count < this.settings.captureQueueMax && bytes + size <= maxBytes) {
           if (!job.stoppedCapture) {
-            job.stoppedCapture = epoch;
-            const retained = JSON.stringify(job);
-            size = Buffer.byteLength(retained);
-            if (bytes + size <= maxBytes) writeFileAtomic(entry.file, retained);
+            size = Buffer.byteLength(JSON.stringify({ ...job, stoppedCapture: epoch }));
+            if (bytes + size <= maxBytes) this.markStopped(entry.file, epoch);
           }
           if (bytes + size <= maxBytes) {
             count += 1;
@@ -342,8 +373,21 @@ export class DiskQueue {
         }
         if (!noted) this.noteCaptureLoss(epoch);
         noted = true;
-        drop(this, entry, job, 'stopped capture retention limit');
+        drop(this, entry, job, 'retention');
       }
+    } finally {
+      releaseLock(lock);
+    }
+  }
+
+  // Read again under its lock: the job may have been claimed, sent or cleaned meanwhile.
+  markStopped(file, epoch) {
+    const lock = waitLock(wordsLock(file), { staleMs: JOB_LOCK_STALE_MS });
+    try {
+      const job = lock && readJson(file);
+      if (!validJob(job) || job.sending) return;
+      job.stoppedCapture = epoch;
+      writeWords(this.settings, file, job);
     } finally {
       releaseLock(lock);
     }
@@ -355,28 +399,28 @@ export class DiskQueue {
 
   /** The outcome of this owner's finished forget job, or null. */
   result(requestId) {
-    return this.openStill(readJson(this.resultFile(requestId)));
+    return this.opened(readJson(this.resultFile(requestId)));
   }
 
-  // Memories that still mention a forgotten value (stillOf) wait for their note sealed, like
+  // What an outcome says beside its counts names memories. It waits for its note sealed, like
   // the previous prompt: no statement stands readable in this owner's files.
-  sealStill({ still, ...row }) {
-    if (!Array.isArray(still) || still.length === 0) return row;
-    return { ...row, sealedStill: sealContext(this.settings.stateDir, `still:${this.owner}`, JSON.stringify(still)) };
+  sealed(counts, outcome) {
+    if (Object.keys(outcome).every((name) => name in counts)) return counts;
+    return { ...counts, sealed: sealContext(this.settings.stateDir, `outcome:${this.owner}`, JSON.stringify(outcome)) };
   }
 
-  // Opened for the note. A later forget may have taken one of them: then none is named.
-  openStill(row) {
-    if (typeof row?.sealedStill !== 'string') return row;
-    const { sealedStill, stillMore, ...rest } = row;
-    let still = null;
+  // Opened for the note. A later forget may have taken one of the memories that still mention
+  // a forgotten value (stillOf): then none is named.
+  opened(row) {
+    if (typeof row?.sealed !== 'string') return row;
+    const { sealed, ...counts } = row;
     try {
-      still = JSON.parse(openContext(this.settings.stateDir, `still:${this.owner}`, sealedStill));
+      const { still, stillMore, ...outcome } = JSON.parse(openContext(this.settings.stateDir, `outcome:${this.owner}`, sealed));
+      const named = still && !this.removedSince(Number(row.at) || 0);
+      return { ...outcome, at: row.at, ...(named ? { still, ...(stillMore > 0 ? { stillMore } : {}) } : {}) };
     } catch {
-      // written with another key, or damaged
+      return counts; // written with another key, or damaged
     }
-    if (!Array.isArray(still) || this.removedSince(Number(row.at) || 0)) return rest;
-    return { ...rest, still, ...(stillMore > 0 ? { stillMore } : {}) };
   }
 
   // Whether a forget of this owner that ended after `at` removed something.
@@ -394,8 +438,7 @@ export class DiskQueue {
 
   /**
    * A hook has given the note for this outcome: the result keeps only its
-   * status and counts, no memory text (`closest`, `matched`, `bundled`,
-   * `excluded`), until it ages out.
+   * status and counts until it ages out.
    */
   markResultRead(requestId) {
     const file = this.resultFile(requestId);
@@ -404,15 +447,18 @@ export class DiskQueue {
     try {
       writeFileAtomic(file, JSON.stringify(countsOf(result)));
     } catch (error) {
-      this.log.warnOnce(`result-write:${errKind(error)}`, `could not write a forget result (${errKind(error)})`);
+      this.log.warnOnce('result-write', { code: errKind(error) });
     }
   }
 
+  /** Keep a forget job's outcome. The error's code when it is not written, else null. */
   writeResult(requestId, result) {
     try {
-      writeFileAtomic(this.resultFile(requestId), JSON.stringify({ ...this.sealStill(result), at: Date.now() }));
+      writeFileAtomic(this.resultFile(requestId), JSON.stringify({ ...this.sealed({ ...countsOf(result), read: result.read }, result), at: Date.now() }));
+      return null;
     } catch (error) {
-      this.log.warnOnce(`result-write:${errKind(error)}`, `could not write a forget result (${errKind(error)})`);
+      this.log.warnOnce('result-write', { code: errKind(error) });
+      return errKind(error);
     }
   }
 
@@ -424,7 +470,7 @@ export class DiskQueue {
     try {
       writeFileAtomic(path.join(this.ownerDir, 'state.json'), JSON.stringify(state));
     } catch (error) {
-      this.log.warnOnce(`queue-write:${errKind(error)}`, `could not write the capture queue (${errKind(error)})`);
+      this.log.warnOnce('queue-write', { code: errKind(error) });
     }
   }
 
@@ -500,11 +546,11 @@ export class DiskQueue {
         if (held && retryAfterMs === null) return false;
         // Nothing is due soon (a paused queue, a far retry): a flusher would
         // exit at once, so none is started; a later hook tries again.
-        const head = readJson(entries[0].file);
         const paused = Number(this.state().pausedUntil) || 0;
-        const due = dueAt(head, paused, this.contactAt());
-        // Unless the head could not reach the service and a /health probe is due.
-        if (due - Date.now() > (this.settings.flusherMaxWaitMs ?? 120_000) && !this.mayProbe(head, paused)) return false;
+        if (paused > Date.now()) return false;
+        const { due, blocking } = nextDue(entries, paused, this.contactAt());
+        // Unless the job that holds the others could not reach the service and a /health probe is due.
+        if (due - Date.now() > (this.settings.flusherMaxWaitMs ?? FLUSHER_MAX_WAIT_MS) && !this.mayProbe(blocking, paused)) return false;
       }
       // It starts while the hook goes on (on Windows PowerShell takes up to
       // half a second); the hook waits for it before it exits (settleLaunches).
@@ -527,7 +573,7 @@ export class DiskQueue {
         mark: path.join(this.settings.stateDir, DIRECT_START_FILE),
         ...launch,
       };
-      const failed = (error) => this.log.warnOnce(`flusher-spawn:${errKind(error)}`, `could not start the background flusher (${errKind(error)})`);
+      const failed = (error) => this.log.warnOnce('flusher-spawn', { code: errKind(error) });
       // The lock lives with the started process until it takes it over; a
       // start that failed leaves it to the next hook.
       const started = (child) => {
@@ -554,7 +600,7 @@ export class DiskQueue {
         .finally(() => { this.launching = null; });
       return true;
     } catch (error) {
-      this.log.warnOnce(`flusher-spawn:${errKind(error)}`, `could not start the background flusher (${errKind(error)})`);
+      this.log.warnOnce('flusher-spawn', { code: errKind(error) });
       return false;
     }
   }
@@ -579,26 +625,31 @@ export class DiskQueue {
    * plugin's own forget of the same request also gave (`earlier`) is kept
    * only when it removed something and names its request's key:
    * takeChatForgets then tells what that forget did not.
+   * @returns {Promise<string|null>} the error's code when they are not written.
    */
   async addChatForgets(items) {
     const fresh = items.filter((item) => !item.earlier || (
       item.key && (item.status === 'incomplete' || removedBy(item) > 0)
     ))
-      .map(({ earlier, key, ...item }) => ({ at: Date.now(), ...this.sealStill(item), ...(earlier ? { earlier, key } : {}) }));
-    if (fresh.length === 0) return;
+      .map(({ earlier, key, still, stillMore, ...item }) => ({
+        at: Date.now(), ...this.sealed(item, still?.length ? { ...item, still, stillMore } : item), ...(earlier ? { earlier, key } : {}),
+      }));
+    if (fresh.length === 0) return null;
     try {
       await withLock(`${this.chatForgetsFile}.lock`, () => {
         const kept = readJson(this.chatForgetsFile);
         const list = [...(Array.isArray(kept?.items) ? kept.items : []), ...fresh].slice(-MAX_CHAT_FORGETS);
         writeFileAtomic(this.chatForgetsFile, JSON.stringify({ version: 1, items: list, told: Array.isArray(kept?.told) ? kept.told : [] }));
       }, { timeoutMs: 3000, staleMs: 15_000 });
+      return null;
     } catch (error) {
-      this.log.warnOnce(`chat-forgets:${errKind(error)}`, `could not keep an in-chat forget outcome (${errKind(error)})`);
+      this.log.warnOnce('chat-forgets', { code: errKind(error) });
+      return errKind(error);
     }
   }
 
   /** Take a delayed choice reference from the session that asked for it. */
-  takeChoice(sessionId, alreadyShown) {
+  takeChoice(sessionId) {
     if (!fs.existsSync(this.chatForgetsFile)) return null;
     const lock = tryLock(this.chatForgetsFile + '.lock', { staleMs: 15_000 });
     if (!lock) return null;
@@ -611,7 +662,7 @@ export class DiskQueue {
         if (item?.status !== 'choose') return true;
         if (now - item.at >= CHOICE_TTL_MS) return false;
         if (item.session !== sessionId) return true;
-        if (item.reference !== alreadyShown && (!latest || item.at >= latest.at)) latest = item;
+        if (!latest || item.at >= latest.at) latest = item;
         return false;
       });
       if (items.length !== file.items.length) writeFileAtomic(this.chatForgetsFile, JSON.stringify({ ...file, items }));
@@ -644,7 +695,7 @@ export class DiskQueue {
     if (!fs.existsSync(this.chatForgetsFile)) return [];
     return withLock(`${this.chatForgetsFile}.lock`, () => {
       const file = readJson(this.chatForgetsFile);
-      const maxAge = this.settings.captureMaxAgeMs ?? 86_400_000;
+      const maxAge = forgetKeepMs(this.settings);
       const live = (list) => (Array.isArray(list) ? list : []).filter((item) => item && Date.now() - (Number(item.at) || 0) < maxAge);
       const told = live(file?.told);
       const waiting = [];
@@ -657,7 +708,7 @@ export class DiskQueue {
         if (!item.earlier) {
           // The plugin's own forget of this very request asked the user already.
           const { asked, ...outcome } = item;
-          if (!asked || !this.hasAsked(asked)) out.push(this.openStill(outcome));
+          if (!asked || !this.hasAsked(asked)) out.push(this.opened(outcome));
           continue;
         }
         const own = this.statementForgets(item.key, Number(item.at) || 0);
@@ -679,7 +730,7 @@ export class DiskQueue {
         if (memories + sentences + affected.length + photos === 0 && !newIncomplete) continue;
         // Named once: what the plugin's own forget of the request listed is not asked about again.
         const listed = new Set(before.flatMap((entry) => (Array.isArray(entry.stillKeys) ? entry.stillKeys : [])));
-        const { still: kept = [], stillMore } = this.openStill(item);
+        const { still: kept = [], stillMore } = this.opened(item);
         const still = kept.filter(({ key }) => !listed.has(key));
         told.push({ stillKeys: kept.map(({ key }) => key), key: item.key, status, memories, sentences, whole: bundled, affectedKeys: affected, at: item.at });
         out.push({ status, forgotten: memories, withheld: sentences, bundled, ...others,
@@ -753,18 +804,18 @@ export class DiskQueue {
    * job files whose name names no owner, the queue's state, the flusher lock,
    * the list of running forgets and the forget outcomes. They are never sent
    * or read: that layout could label one user's turns with another user's id.
-   * Each goes once it is older than a current one would be kept (a batch's
-   * age limit, an outcome's day), so an earlier version still running on the
-   * folder finishes with its own first. Runs at most once an hour per queue.
+   * Each goes once it is a day old, so an earlier version still running on the
+   * folder finishes with its own first. So does a copy of a file of words that
+   * a killed process never put in its place, and a digest of the earlier layout
+   * (`.txt`). Runs at most once an hour per queue.
    */
   cleanLegacy() {
     const now = Date.now();
     if (now - (this.legacyCheckedAt ?? 0) < LEGACY_CHECK_MS) return;
     this.legacyCheckedAt = now;
-    const maxAge = Math.max(this.settings.captureMaxAgeMs ?? 86_400_000, RESULT_KEEP_MS);
     const removeOld = (file) => {
       try {
-        if (now - fs.statSync(file).mtimeMs > maxAge) fs.unlinkSync(file);
+        if (now - fs.statSync(file).mtimeMs > RESULT_KEEP_MS) fs.unlinkSync(file);
       } catch {
         // gone, or not a file
       }
@@ -776,6 +827,12 @@ export class DiskQueue {
       if (LEGACY_JOB_FILE.test(name) || name === 'state.json') removeOld(path.join(this.dir, name));
     }
     const root = this.settings.stateDir;
+    for (const folder of WORD_FOLDERS) {
+      const dir = path.join(root, folder);
+      for (const name of list(dir)) {
+        if (/\.(?:tmp|txt)$/.test(name)) removeOld(path.join(dir, name));
+      }
+    }
     for (const name of ['flusher.lock', 'forgets.json', 'forgets.json.lock']) removeOld(path.join(root, name));
     const results = path.join(root, 'results');
     for (const name of list(results)) removeOld(path.join(results, name));
@@ -823,7 +880,7 @@ function stillKeysOf(result) {
 }
 
 /**
- * A forget outcome without any memory text: its status and counts (`whole`:
+ * A forget outcome without any memory text: its status, `reason` and counts (`whole`:
  * memories forgotten whole; `dependents`, `unreadable`, `reworded`: other
  * memories the forget affected, and `affectedKeys`, those memories by
  * memoryKey), and for a request the in-chat check reads too, its `key` and
@@ -835,7 +892,7 @@ function countsOf(result) {
   return {
     status, forgotten, sentences, earlier, earlierSentences, changed, code, at, created, key, affectedKeys,
     ...(stillKeysOf(result).length ? { stillKeys: stillKeysOf(result) } : {}),
-    ...partOnly(result), ...(result.asked ? { asked: result.asked } : {}),
+    ...partOnly(result), ...(result.asked ? { asked: result.asked } : {}), ...(result.reason ? { reason: result.reason } : {}),
     ...(result.photo_notice ? { photo_notice: result.photo_notice } : {}),
     ...(result.photos > 0 ? { photos: result.photos } : {}),
     ...(whole > 0 ? { whole } : {}), ...(dependents > 0 ? { dependents } : {}), ...(unreadable > 0 ? { unreadable } : {}),
@@ -859,41 +916,114 @@ function askedTag(job) {
 
 // ---------------------------------------------------------------- flusher
 
-// A dropped forget leaves a failed outcome, which counts nothing.
-function drop(queue, entry, job, why) {
-  try { fs.unlinkSync(entry.file); } catch { /* gone */ }
-  queue.log.warn(`memory ${job?.kind === 'forget' ? 'forget' : 'batch'} ${job?.request_id ? sha16(job.request_id) : entry.name} dropped: ${why}`);
-  // A read that could not be made says nothing to the user: the service reads the message again when its turn is stored.
-  if (job?.kind === 'forget') queue.writeResult(job.request_id, job.read === true ? { status: 'unread', requests: [] } : { status: 'failed', code: why.split(' ')[0], ...inChatTag(job) });
+// How the log names a job: the number of its file, and the last request about it that the
+// service answered (`request`, noted on the entry), which has a line in the service's log.
+const jobFields = (entry) => ({ job: entry.number, req: entry.request });
+
+// What becomes of a read that could not be made. The service reads the message
+// again when its turn is stored, so the user hears nothing (`unread`); one that no
+// Add holds (`alone`), or that the model refuses to read, is `lost`, which is told.
+const unreadOf = (job, read) => (job.alone === true || read?.status === 'refused' ? 'lost' : 'unread');
+
+// A job leaves the queue once what became of it is written: its outcome (`result`) and what the
+// service forgot by itself (`forgets`). Else the same request is sent again later, and the
+// service answers it as before. Returns whether the job is gone.
+async function finish(queue, entry, job, { result = null, forgets = [] } = {}) {
+  const unwritten = await queue.addChatForgets(forgets)
+    ?? (result && queue.writeResult(job.request_id, result));
+  if (unwritten) retryLater(queue, entry, job, unwritten, backoffMs(queue.settings, job));
+  else removeFile(entry.file);
+  return !unwritten;
 }
 
-// A batch the service saved (it answered 202) and never confirmed stored in
-// time: the service still holds it and completes it by itself, so it is not
-// lost; the queue only stops reading it, and says so.
-function letGo(queue, entry, job) {
-  try { fs.unlinkSync(entry.file); } catch { /* gone */ }
-  queue.log.warn(`memory batch ${job?.request_id ? sha16(job.request_id) : entry.name} is held by the service; no longer waiting for it to be confirmed stored`);
-}
-
-function save(queue, entry, job) {
-  try {
-    writeFileAtomic(entry.file, JSON.stringify(job));
-  } catch (error) {
-    queue.log.warnOnce(`queue-write:${errKind(error)}`, `could not write the capture queue (${errKind(error)})`);
+// A dropped forget leaves a failed outcome, which counts nothing; it stays while that cannot be
+// written. Returns whether the job is gone.
+function drop(queue, entry, job, why, status) {
+  if (job?.kind === 'forget') {
+    const unwritten = queue.writeResult(job.request_id, job.read === true ? { status: unreadOf(job), requests: [] } : { status: 'failed', code: why.split(' ')[0], ...inChatTag(job) });
+    if (unwritten && why !== 'unreadable') {
+      retryLater(queue, entry, job, unwritten, backoffMs(queue.settings, job));
+      return false;
+    }
   }
+  removeFile(entry.file);
+  const failure = /^(\d{3}) ([a-z_]+)$/.exec(why);
+  queue.log.warn(job?.kind === 'forget' ? 'forget-drop' : 'drop', {
+    ...jobFields(entry), code: failure?.[2] ?? why, status: status ?? Number(failure?.[1]),
+    attempts: job?.attempts, plans: job?.conflicts,
+  });
+  return true;
+}
+
+// A batch the service saved (it answered 202) and never confirmed stored by
+// the age limit: the service still holds it and completes it by itself; the
+// queue only stops reading it, and says so.
+function letGo(queue, entry) {
+  removeFile(entry.file);
+  queue.log.warn('abandoned', jobFields(entry));
+}
+
+// The jobs behind a batch no longer wait for it: it could not be saved for a
+// reason of its own, or the service saved it and its result does not come.
+// It stays queued and is sent again until the service has stored it. Its
+// messages keep their time, so a forget that goes before it still takes them.
+function passOver(queue, entry, job, why) {
+  if (!job.passed) {
+    queue.log.warn('passed', { ...jobFields(entry), code: why, attempts: job.attempts });
+    noteFailure(job, why);
+  }
+  job.passed = true;
+  retryLater(queue, entry, job, why, backoffMs(queue.settings, { attempts: PASSED_BACKOFF }));
+}
+
+// Write a job whose lock is held.
+function write(queue, entry, job) {
+  try {
+    writeWords(queue.settings, entry.file, job);
+    return true;
+  } catch (error) {
+    queue.log.warnOnce('queue-write', { code: errKind(error) });
+    if (fileBusy(error)) throw error;
+    return false;
+  }
+}
+
+// Write a job this flusher claimed: no other process changes it while its file
+// says `sending`, so it is written also when the lock cannot be taken.
+function save(queue, entry, job) {
+  let lock = null;
+  try {
+    lock = waitLock(wordsLock(entry.file), { staleMs: JOB_LOCK_STALE_MS });
+  } catch {
+    // the write below says what is wrong
+  }
+  write(queue, entry, job);
+  releaseLock(lock);
 }
 
 function retryOrDrop(queue, entry, job, why, delay) {
-  if (job.attempts >= queue.settings.captureMaxAttempts) {
-    drop(queue, entry, job, `${why} after ${job.attempts} attempts`);
-    return;
-  }
-  job.nextAt = Date.now() + delay;
-  // Why the last try failed (an error kind or code): a forget tool waits for
-  // no job the service could not even be reached for (dsh/automem.mjs).
+  if (job.attempts < queue.settings.captureMaxAttempts) retryLater(queue, entry, job, why, delay);
+  else if (job.kind === 'forget') drop(queue, entry, job, why);
+  else passOver(queue, entry, job, why);
+}
+
+// Why the last try did not save the job (an error kind or code): a person is told so
+// (folders.mjs queuedLine), and a forget tool waits for no job the service could not even
+// be reached for (dsh/automem.mjs).
+function noteFailure(job, why) {
   job.lastFailure = String(why ?? '');
   job.lastFailureAt = Date.now();
-  queue.log.debug(`retry ${sha16(job.request_id)} in ${delay} ms (${why})`);
+}
+
+// The first try of a job that fails for a reason leaves a warning: without it nothing says why
+// a turn is not saved while the service cannot be reached. The tries after it are details.
+function retryLater(queue, entry, job, why, delay) {
+  job.nextAt = Date.now() + delay;
+  const before = job.lastFailure;
+  noteFailure(job, why);
+  const fields = { ...jobFields(entry), ms: delay, code: why };
+  if (job.lastFailure === before) queue.log.debug('retry', fields);
+  else queue.log.warnOnce('retry', fields);
   save(queue, entry, job);
 }
 
@@ -901,25 +1031,24 @@ function retryOrDrop(queue, entry, job, why, delay) {
 // (a session's new batch while an earlier one completes, a forget or a
 // completion of the same user in progress, a receiver not ready). That is a
 // wait, not a failure: the job keeps its attempts and its place, so the jobs
-// behind it wait and the service receives them in order. Only such answers
-// for longer than `captureBusyMaxWaitMs` (or the age limit) drop it; any
-// other answer starts that clock again (endBusy).
+// behind it wait and the service receives them in order. A forget is given up,
+// and its user told, after `captureBusyMaxWaitMs` of such answers; any other
+// answer starts that clock again (endBusy). A batch waits for as long as it takes.
 function waitBusy(queue, entry, job, delay) {
   const at = Date.now();
-  delete job.lastFailure;
-  delete job.lastFailureAt;
+  noteFailure(job, 'delivery_busy');
   job.attempts = Math.max(0, job.attempts - 1);
   job.busySince ??= at;
   job.busyTries = (job.busyTries || 0) + 1;
   const waited = at - job.busySince;
-  if (waited > (queue.settings.captureBusyMaxWaitMs ?? CAPTURE_BUSY_MAX_WAIT_MS)) {
-    drop(queue, entry, job, `delivery_busy for ${Math.round(waited / 1000)} s`);
+  if (job.kind === 'forget' && waited > (queue.settings.captureBusyMaxWaitMs ?? CAPTURE_BUSY_MAX_WAIT_MS)) {
+    drop(queue, entry, job, 'delivery_busy');
     return;
   }
   const wait = delay ?? backoffMs(queue.settings, { attempts: job.busyTries });
   job.nextAt = at + wait;
   save(queue, entry, job);
-  queue.log.debug(`busy ${sha16(job.request_id)}; the service holds it back for now, send again in ${wait} ms`);
+  queue.log.debug('busy', { ...jobFields(entry), ms: wait });
 }
 
 // Not sent: the program on the service's port did not prove it holds the
@@ -932,12 +1061,11 @@ function holdForListener(queue, entry, job, why) {
   const at = Date.now();
   if (Number.isFinite(job.heldAt)) job.heldMs = (Number(job.heldMs) || 0) + Math.max(0, at - job.heldAt);
   job.heldAt = at;
-  delete job.lastFailure;
-  delete job.lastFailureAt;
+  noteFailure(job, why);
   job.attempts = Math.max(0, job.attempts - 1);
   job.nextAt = Date.now() + backoffMs(queue.settings, { attempts: Math.min(job.held = (job.held || 0) + 1, 6) });
   save(queue, entry, job);
-  queue.log.debug(`held ${sha16(job.request_id)}; not sent (${why}), again in ${job.nextAt - Date.now()} ms`);
+  queue.log.debug('held', { ...jobFields(entry), code: why });
 }
 
 function endBusy(job) {
@@ -953,9 +1081,20 @@ function endHeld(job) {
 }
 
 /** The time a job was held back by the listener check, which does not count toward its age (at most MAX_HELD_MS). */
-export function heldOf(job, now = Date.now()) {
+function heldOf(job, now = Date.now()) {
   const open = Number.isFinite(job?.heldAt) ? Math.max(0, now - job.heldAt) : 0;
   return Math.min(MAX_HELD_MS, (Number(job?.heldMs) || 0) + open);
+}
+
+// Whether a job's attempt reached the service. One that did is a contact: recall and the
+// other jobs do not wait out the delays of an outage.
+function noteReach(queue, job, reached) {
+  if (!reached) {
+    job.unreachableAt = Date.now();
+    return;
+  }
+  delete job.unreachableAt;
+  queue.noteContact();
 }
 
 // When a job is due: its retry time, not before a pause (a refused token).
@@ -968,9 +1107,22 @@ function dueAt(job, paused, contact) {
   return Math.max(paused, unreachable > 0 && contact > unreachable ? Math.min(next, contact) : next);
 }
 
+// When a job is next due, of those that none holds back (Infinity for none), and the one
+// that holds the others: the first batch neither saved nor passed over, or a forget.
+function nextDue(entries, paused, contact) {
+  let due = Infinity;
+  for (const entry of entries) {
+    const job = readJson(entry.file);
+    if (!job) continue;
+    due = Math.min(due, dueAt(job, paused, contact));
+    if (job.kind === 'forget' || !(job.accepted || job.passed)) return { due, blocking: job };
+  }
+  return { due, blocking: null };
+}
+
 function capQueue(queue, entries) {
   const adds = entries.filter((entry) => {
-    const job = readJson(entry.file);
+    const job = readJson(entry.file, { busyThrows: true });
     return job?.kind !== 'forget' && !job?.accepted && !job?.sending;
   });
   const over = adds.length - queue.settings.captureQueueMax;
@@ -978,9 +1130,9 @@ function capQueue(queue, entries) {
   for (const entry of adds.slice(0, over)) {
     const epoch = readJson(entry.file)?.stoppedCapture;
     if (epoch) queue.noteCaptureLoss(epoch);
-    try { fs.unlinkSync(entry.file); } catch { /* gone */ }
+    removeFile(entry.file);
   }
-  queue.log.warn(`capture queue full; dropped ${over} oldest batch(es)`);
+  queue.log.warn('overflow', { count: over });
 }
 
 // Whether this user's jobs for another service were left in the folder: a
@@ -992,7 +1144,7 @@ function leftElsewhere(queue, settings, log) {
     const data = readJson(entry.file);
     return validJob(data) && data.body.user_id === settings.userId && typeof data.url === 'string' && ownerKey(data.url, settings.userId) !== ownerKey(settings.url, settings.userId);
   });
-  if (mine) log.warnOnce('queue-elsewhere', 'saved memory batches for another QUOTEMEM_URL were left in the queue folder');
+  if (mine) log.warnOnce('queue-elsewhere');
   return mine;
 }
 
@@ -1004,7 +1156,7 @@ function leftElsewhere(queue, settings, log) {
  * that finds its lock taken over before its next job.
  * Other owners' jobs (another user, another service) are never sent: each
  * owner's own flusher sends them, with that owner's settings.
- * @returns {Promise<'empty'|'busy'|'waiting'|'stopped'|'foreign'>} `foreign`:
+ * @returns {Promise<'empty'|'busy'|'waiting'|'paused'|'stopped'|'foreign'>} `foreign`:
  *   nothing of this owner is left, but this user's jobs for another service are.
  */
 // Sleep for `ms`, or until a job of this owner not among `entries` is queued.
@@ -1017,18 +1169,43 @@ async function sleepUntilQueued(queue, entries, ms, signal) {
   }
 }
 
-export async function runFlusher(settings, log, { signal, maxLifetimeMs = MAX_LIFETIME_MS } = {}) {
+// Whether the service that `job` could not reach answers `/health` again, asked at most every
+// PROBE_EVERY_MS; the job is then due.
+async function reached(queue, job, paused) {
+  if (!queue.mayProbe(job, paused)) return false;
+  queue.noteProbe();
+  if (!await healthOk(queue.settings, PROBE_TIMEOUT_MS)) return false;
+  queue.noteContact();
+  queue.log.debug('recovered');
+  return true;
+}
+
+// Sleep for `ms`, or until the service the blocking job could not reach answers a hook or a probe.
+async function sleepUntilReached(queue, job, paused, ms, signal) {
+  const end = Date.now() + ms;
+  const contact = queue.contactAt();
+  while (!signal?.aborted && Date.now() < end) {
+    if (await reached(queue, job, paused)) return;
+    await sleep(Math.min(CONTACT_CHECK_MS, end - Date.now()), signal);
+    if (Number(job.unreachableAt) > 0 && queue.contactAt() > contact) return;
+  }
+}
+
+export async function runFlusher(settings, log, { signal, maxLifetimeMs = MAX_LIFETIME_MS, maxWaitMs = settings.flusherMaxWaitMs } = {}) {
   if (signal?.aborted) return 'stopped';
   const queue = new DiskQueue(settings, log);
   const lockOptions = { staleMs: FLUSHER_STALE_MS };
   let handle = tryLock(queue.lockFile, lockOptions);
   if (!handle) {
-    const { retryAfterMs } = lockStatus(queue.lockFile, lockOptions);
-    if (retryAfterMs === null) return 'busy';
-    await sleep(retryAfterMs, signal);
+    const { held, retryAfterMs } = lockStatus(queue.lockFile, lockOptions);
+    if (held && retryAfterMs === null) return 'busy';
+    await sleep(retryAfterMs ?? NEW_JOB_CHECK_MS, signal);
     if (signal?.aborted) return 'stopped';
     handle = tryLock(queue.lockFile, lockOptions);
-    if (!handle) return 'busy';
+    if (!handle) {
+      if (lockStatus(queue.lockFile, lockOptions).held) return 'busy';
+      throw Object.assign(new Error('the flusher lock could not be written'), { code: 'EBUSY' });
+    }
   }
   const heartbeat = setInterval(() => { if (handle) touchLock(handle); }, HEARTBEAT_MS);
   heartbeat.unref?.();
@@ -1043,7 +1220,7 @@ export async function runFlusher(settings, log, { signal, maxLifetimeMs = MAX_LI
       // send the same queue.
       if (handle && !touchLock(handle)) {
         handle = null;
-        log.warnOnce('flusher-lock-lost', 'the background flusher lost its lock to another one and stopped');
+        log.warnOnce('flusher-lock-lost');
         return 'busy';
       }
       let entries = queue.entries();
@@ -1073,8 +1250,8 @@ export async function runFlusher(settings, log, { signal, maxLifetimeMs = MAX_LI
       // The service completes one user's batches one at a time, in order: a
       // saved batch waits while the ones before it complete. So the time a
       // saved batch may stay unconfirmed runs from the last batch stored, and
-      // never while the service's daily spend cap holds its batches (it
-      // starts no completion until the reset): it runs from the reset.
+      // never while the service's daily spend cap may hold its batches (it
+      // starts no completion then): it runs from the cap's reset.
       const progress = Math.max(Number(queueState.storedAt) || 0, Number(queueState.cappedUntil) || 0);
       const contact = queue.contactAt();
       let entry = null;
@@ -1086,7 +1263,8 @@ export async function runFlusher(settings, log, { signal, maxLifetimeMs = MAX_LI
       // could not reach the service.
       let blocking = null;
       for (const candidate of entries) {
-        const data = readJson(candidate.file);
+        const data = readJson(candidate.file, { busyThrows: true });
+        if (!data && !fs.existsSync(candidate.file)) continue; // taken out meanwhile
         if (!validJob(data)) {
           drop(queue, candidate, data, 'unreadable');
           continue;
@@ -1094,36 +1272,36 @@ export async function runFlusher(settings, log, { signal, maxLifetimeMs = MAX_LI
         if (ownerOfJob(data, settings.url) !== queue.owner) continue; // another user's or service's
         own += 1;
         // A saved batch's time held by the spend cap does not age it: the
-        // service starts its completion only on a resend after the reset.
+        // service starts its completion only on a resend after the cap ended.
         const capped = data.accepted ? Number(data.cappedMs) || 0 : 0;
         // Nor does its time held back by the listener check (heldOf).
-        const maxAge = data.stoppedCapture ? Math.max(settings.captureMaxAgeMs, STOPPED_CAPTURE_AGE_MS) : settings.captureMaxAgeMs;
+        const maxAge = data.kind === 'forget' ? forgetKeepMs(settings)
+          : data.stoppedCapture ? Math.max(settings.captureMaxAgeMs, STOPPED_CAPTURE_AGE_MS) : settings.captureMaxAgeMs;
         if (now - data.created - capped - heldOf(data, now) > maxAge) {
-          if (data.accepted) letGo(queue, candidate, data);
+          if (data.accepted) letGo(queue, candidate);
           else {
             if (data.stoppedCapture) queue.noteCaptureLoss(data.stoppedCapture);
-            drop(queue, candidate, data, 'too old');
+            if (!drop(queue, candidate, data, 'expired')) return 'waiting';
           }
           continue;
         }
         // A batch the service saved but has not confirmed while no batch was
         // stored for a long time (its reads keep hanging, or the service is
-        // held) is let go: the service still has it, and the forgets and
-        // batches behind it must not wait for a day. A safety net only: a
-        // service that answers a resend at once never gets here.
-        if (data.accepted && now - Math.max(Number(data.acceptedAt) || data.created, progress) > (settings.acceptedMaxWaitMs ?? ACCEPTED_MAX_WAIT_MS)) {
-          letGo(queue, candidate, data);
+        // held) is passed over: the service still has it, and the forgets
+        // behind it must not wait for a day.
+        if (data.accepted && !data.passed && now - Math.max(Number(data.acceptedAt) || data.created, progress) > (settings.acceptedMaxWaitMs ?? ACCEPTED_MAX_WAIT_MS)) {
+          passOver(queue, candidate, data);
           continue;
         }
         const due = dueAt(data, paused, contact);
-        if (data.kind !== 'forget' && data.accepted) {
+        if (data.kind !== 'forget' && (data.accepted || data.passed)) {
           if (due <= now) {
             entry = candidate;
             job = data;
             break;
           }
           wake = Math.min(wake, due);
-          heldBatches.push(data.body);
+          if (!data.passed) heldBatches.push(data.body);
           continue;
         }
         // A keyed prepare can finalize a no-match shared with the turn's Add.
@@ -1150,34 +1328,48 @@ export async function runFlusher(settings, log, { signal, maxLifetimeMs = MAX_LI
       if (!entry) {
         if (Number.isFinite(wake)) {
           const wait = wake - now;
-          if (wait > settings.flusherMaxWaitMs || now + wait - started > maxLifetimeMs) {
+          // A refused token is the user's to correct: a later flusher is given the new one.
+          if (paused > now) return 'paused';
+          if (wait > maxWaitMs || now + wait - started > maxLifetimeMs) {
             // A service that could not be reached may answer again: one
             // probe, at most every PROBE_EVERY_MS; a 2xx makes that job due.
-            if (queue.mayProbe(blocking, paused)) {
-              queue.noteProbe();
-              if (await healthOk(settings, PROBE_TIMEOUT_MS)) {
-                queue.noteContact();
-                log.debug('the service answers /health again; sending what waited');
-                continue;
-              }
-            }
+            if (await reached(queue, blocking, paused)) continue;
             return 'waiting';
           }
           // Nothing unsent holds the queue: a job queued during the wait is
-          // sent when it appears, not after the wait.
+          // sent when it appears, not after the wait. One that could not
+          // reach the service goes on as soon as the service answers.
           if (blocking === null) await sleepUntilQueued(queue, entries, wait, signal);
-          else await sleep(wait, signal);
+          else await sleepUntilReached(queue, blocking, paused, wait, signal);
           continue;
         }
         continue;
       }
       if (now - started > maxLifetimeMs) return 'waiting';
-      // An attempt that started and never recorded its outcome may have
-      // reached the service.
-      if (job.sending) job.maybeSent = true;
-      job.attempts = (job.attempts || 0) + 1;
-      job.sending = true;
-      save(queue, entry, job);
+      if (!job.sending && !job.maybeSent && !job.accepted
+        && (job.secrets || keepsSecrets(settings))) {
+        await refreshPrivacy(settings);
+        if (signal?.aborted) return 'stopped';
+        if (!touchLock(handle)) return 'busy';
+      }
+      // Claim the current body, including any cleanup since the directory scan.
+      // The lock covers the change to sending, never a network wait.
+      const claim = tryLock(wordsLock(entry.file), { staleMs: JOB_LOCK_STALE_MS });
+      if (!claim) {
+        await sleep(10, signal);
+        continue;
+      }
+      try {
+        job = readJson(entry.file);
+        if (!validJob(job) || ownerOfJob(job, settings.url) !== queue.owner) continue;
+        if (job.sending) job.maybeSent = true;
+        if (job.secrets && !keepsSecrets(settings)) hideUnsent(job);
+        job.attempts = (job.attempts || 0) + 1;
+        job.sending = true;
+        if (!write(queue, entry, job)) return 'waiting';
+      } finally {
+        releaseLock(claim);
+      }
       const reading = job.kind !== 'forget' && job.accepted;
       const readLimit = Math.min(settings.captureTimeoutMs, settings.acceptedReadTimeoutMs ?? ACCEPTED_READ_TIMEOUT_MS);
       const attempt = AbortSignal.timeout(reading ? readLimit : settings.captureTimeoutMs);
@@ -1186,14 +1378,17 @@ export async function runFlusher(settings, log, { signal, maxLifetimeMs = MAX_LI
       if (job.kind === 'forget' && job.read === true) {
         // A message the hook could not have read in time (HookMemory.queueRead):
         // the service reads it now, and each request it finds is queued as a
-        // forget of its own behind this job. The outcome lists them (`read`),
-        // or says the message asks none (`none`) or that the parse could not
-        // settle it (`unsure`): nothing is forgotten then.
-        const read = await readForgetRequests(settings, job.body, { signal: all });
+        // forget of its own in this job's place: what the user said later is
+        // sent after it. The outcome lists them (`read`), or says the message
+        // asks none (`none`), that the parse could not settle it (`unsure`) or
+        // that nobody read it (`unreadOf`): nothing is forgotten then.
+        const read = await withRequest(() => readForgetRequests(settings, queuedRead(settings, job), { signal: all }));
+        entry.request = read.request;
         if (signal?.aborted) return 'stopped';
         const busy = read.status === 'retry' && read.code === 'delivery_busy';
         if (!busy) endBusy(job);
         if (!read.held) endHeld(job);
+        noteReach(queue, job, !(read.status === 'retry' && read.transport));
         if (read.status === 'retry') {
           if (busy) waitBusy(queue, entry, job, read.delay);
           else if (read.held) holdForListener(queue, entry, job, read.code);
@@ -1202,7 +1397,7 @@ export async function runFlusher(settings, log, { signal, maxLifetimeMs = MAX_LI
         }
         if (read.status === 'auth') {
           queue.setState({ ...queue.state(), pausedUntil: Date.now() + AUTH_PAUSE_MS });
-          log.warnOnce('capture-auth', 'the service refused the token; memory writes pause for 10 minutes');
+          log.warnOnce('capture-auth', jobFields(entry));
           retryOrDrop(queue, entry, job, read.code, 0);
           continue;
         }
@@ -1216,36 +1411,37 @@ export async function runFlusher(settings, log, { signal, maxLifetimeMs = MAX_LI
             forgets.push({ kind: 'forget', request_id: body.request_id, body, readTurnKey: job.body.turn_key, saidAt: job.saidAt, inChat: true, quiet: true, url: settings.url, created: Date.now(), attempts: 0, nextAt: 0 });
             ids.push(body.request_id);
           }
-          queue.enqueue(forgets);
+          queue.enqueue(forgets, { place: entry.number });
         }
-        if (read.status === 'choose') {
-          await queue.addChatForgets([{ status: 'choose', reference: read.reference, session: job.body.client_session_id }]);
-        }
-        const status = read.status === 'requests' ? 'read' : ['none', 'unsure', 'choose'].includes(read.status) ? read.status : 'unread';
-        if (status === 'unread') log.warn(`memory read ${sha16(job.request_id)} not read: ${read.code ?? read.status}`);
-        queue.writeResult(job.request_id, { status, requests: ids });
-        try { fs.unlinkSync(entry.file); } catch { /* gone */ }
-        log.debug(`read ${sha16(job.request_id)} ${status} requests=${ids.length}`);
+        const answered = ['requests', 'none', 'unsure', 'choose'].includes(read.status);
+        const status = !answered ? unreadOf(job, read) : read.status === 'requests' ? 'read' : read.status;
+        if (!answered) log.warn('unread', { ...jobFields(entry), code: read.code });
+        const gone = await finish(queue, entry, job, {
+          result: { status, requests: ids, ...(read.ended ? { ended: read.ended } : {}) },
+          forgets: read.status === 'choose' ? [{ status: 'choose', reference: read.reference, session: job.body.client_session_id }] : [],
+        });
+        if (gone) log.debug('read', { ...jobFields(entry), count: ids.length });
         continue;
       }
       if (job.kind === 'forget') {
         // An older queue may contain a background replay with no source.
         // Never let it fall through as a fresh, unrestricted request.
         if (job.quiet && !job.inChat) {
-          drop(queue, entry, job, 'missing replay source');
+          drop(queue, entry, job, 'missing_source');
           continue;
         }
-        const result = await runForget(settings, job.body, { signal: all, carry: job.carry ?? null });
+        const { request, ...result } = await withRequest(() => runForget(settings, job.body, { signal: all, carry: job.carry ?? null }));
+        entry.request = request;
         if (signal?.aborted) return 'stopped';
         const busy = result.status === 'retry' && result.code === 'delivery_busy';
         if (!busy) endBusy(job);
         if (!result.held) endHeld(job);
-        if (result.status === 'retry' && result.transport) job.unreachableAt = Date.now();
-        else delete job.unreachableAt;
+        noteReach(queue, job, !(result.status === 'retry' && result.transport));
         if (result.status === 'choose') {
-          await queue.addChatForgets([{ status: 'choose', reference: result.reference, session: job.body.client_session_id }]);
-          queue.writeResult(job.request_id, { status: 'choose', ...askedTag(job) });
-          try { fs.unlinkSync(entry.file); } catch { /* gone */ }
+          await finish(queue, entry, job, {
+            result: { status: 'choose', ...askedTag(job) },
+            forgets: [{ status: 'choose', reference: result.reference, session: job.body.client_session_id }],
+          });
         } else if (['forgotten', 'incomplete', 'already', 'nothing', 'which_one', 'none'].includes(result.status)) {
           if (job.body.request_key && !job.body.choose_ref && ['forgotten', 'already'].includes(result.status)) {
             noteForgetTime(process.env, settings, job.saidAt ?? job.created);
@@ -1260,12 +1456,14 @@ export async function runFlusher(settings, log, { signal, maxLifetimeMs = MAX_LI
           const keyed = { ...result, ...inChatTag(job), ...(result.status === 'which_one' ? askedTag(job) : {}) };
           const stays = stillKeysOf(keyed);
           // What still mentions it is kept (sealed) for a later note too, until that is given.
-          queue.writeResult(job.request_id, {
+          const gone = await finish(queue, entry, job, { result: {
             ...(!waited ? countsOf(keyed) : keyed),
             ...(stays.length ? { still: keyed.still, stillKeys: stays, ...(keyed.stillMore ? { stillMore: keyed.stillMore } : {}), read: false } : {}),
+          } });
+          if (gone) log.debug('forget', {
+            ...jobFields(entry), forgotten: result.forgotten, sentences: result.sentences,
+            earlier: result.earlier,
           });
-          try { fs.unlinkSync(entry.file); } catch { /* gone */ }
-          log.debug(`forget ${sha16(job.request_id)} ${result.status} forgotten=${result.forgotten} sentences=${result.sentences} earlier=${result.earlier}+${result.earlierSentences ?? 0}`);
         } else if (result.status === 'retry') {
           if (result.maybeDone) job.maybeSent = true;
           // A plan whose confirmation failed retryably is confirmed again
@@ -1273,7 +1471,7 @@ export async function runFlusher(settings, log, { signal, maxLifetimeMs = MAX_LI
           job.carry = carryOnDisk(result.carry ?? null);
           job.conflicts = (job.conflicts || 0) + (result.conflict ? 1 : 0);
           if (job.conflicts >= FORGET_CONFLICT_ATTEMPTS) {
-            drop(queue, entry, job, `${result.code} after ${job.conflicts} plans`);
+            drop(queue, entry, job, result.code);
             continue;
           }
           if (busy) waitBusy(queue, entry, job, result.delay);
@@ -1281,34 +1479,34 @@ export async function runFlusher(settings, log, { signal, maxLifetimeMs = MAX_LI
           else retryOrDrop(queue, entry, job, result.code, result.delay ?? backoffMs(settings, job));
         } else if (result.status === 'auth') {
           queue.setState({ ...queue.state(), pausedUntil: Date.now() + AUTH_PAUSE_MS });
-          log.warnOnce('capture-auth', 'the service refused the token; memory writes pause for 10 minutes');
+          log.warnOnce('capture-auth', jobFields(entry));
           retryOrDrop(queue, entry, job, result.code, 0);
         } else {
           drop(queue, entry, job, result.code);
         }
         continue;
       }
-      const result = await sendAdd(settings, job, all);
+      const result = await withRequest(() => sendAdd(settings, job, all));
+      entry.request = result.request;
       // A batch the service has not saved and holds back as busy waits
       // (waitBusy); a saved one being read is never dropped anyway.
       const busy = result.kind === 'retry' && result.why === 'delivery_busy' && !reading;
       if (!busy) endBusy(job);
       if (result.kind !== 'held') endHeld(job);
       // Not reached (refused, reset, a network error, a listener that failed
-      // its check): the next hook that reaches the service makes it due at
+      // its check): the next call that reaches the service makes it due at
       // once (dueAt). Any answer clears it.
-      if ((result.kind === 'error' && !(reading && attempt.aborted)) || result.kind === 'held') job.unreachableAt = Date.now();
-      else delete job.unreachableAt;
+      noteReach(queue, job, !((result.kind === 'error' && !(reading && attempt.aborted)) || result.kind === 'held'));
       if (result.kind === 'error' && reading && attempt.aborted && !signal?.aborted) {
         // A slow read of a batch the service already holds: still pending.
         const delay = pollDelayMs((job.polls = (job.polls || 0) + 1));
         job.attempts = 0;
         job.nextAt = Date.now() + delay;
         save(queue, entry, job);
-        log.debug(`pending ${sha16(job.request_id)}; no answer within ${readLimit} ms, read again in ${delay} ms`);
+        log.debug('pending', { ...jobFields(entry), ms: delay });
       } else if (result.kind === 'error') {
         if (signal?.aborted) return 'stopped'; // the job stays queued, marked as maybe sent
-        job.maybeSent = true;
+        if (result.sent) job.maybeSent = true;
         if (reading) {
           // The service holds the batch: a failed read (it is restarting, say)
           // is retried with backoff and never dropped for it; the age limit
@@ -1316,15 +1514,17 @@ export async function runFlusher(settings, log, { signal, maxLifetimeMs = MAX_LI
           const delay = backoffMs(settings, job);
           job.nextAt = Date.now() + delay;
           save(queue, entry, job);
-          log.debug(`retry reading ${sha16(job.request_id)} in ${delay} ms (${result.why})`);
+          log.debug('retry-read', { ...jobFields(entry), ms: delay, code: result.why });
         } else {
-          retryOrDrop(queue, entry, job, result.why, backoffMs(settings, job));
+          // One the service was not even reached for is no batch of its own trouble.
+          const later = result.sent ? retryOrDrop : retryLater;
+          later(queue, entry, job, result.why, backoffMs(settings, job));
         }
       } else if (result.kind === 'deleted') {
         // Final: the service stored nothing (the user was deleted after these turns were
         // said). Not noted as stored, so no prompt waits on it.
-        try { fs.unlinkSync(entry.file); } catch { /* gone */ }
-        log.warn(`memory batch ${sha16(job.request_id)} not stored: its user was deleted after it was said`);
+        removeFile(entry.file);
+        log.warn('deleted', jobFields(entry));
       } else if (result.kind === 'stored') {
         // Noted before the batch is removed: a reader that finds it gone
         // reads the time of its store (HookMemory.queuedFor), and of the
@@ -1333,67 +1533,70 @@ export async function runFlusher(settings, log, { signal, maxLifetimeMs = MAX_LI
         const at = Date.now();
         const heard = result.asked > 0 ? { chatForgetAt: at } : {};
         queue.setState({ ...queue.state(), storedAt: at, ...heard });
-        try { fs.unlinkSync(entry.file); } catch { /* gone */ }
         // The service's in-chat forget of a request in this batch: the next
         // prompt of this user tells the user what it did.
-        if (result.forgets.length || result.choices?.length) {
-          await queue.addChatForgets([...result.forgets, ...(result.choices ?? [])]);
-        }
-        log.debug(`stored ${sha16(job.request_id)} ${result.outcome}${result.forgets.length > 0 ? ` forgets=${result.forgets.map((f) => f.status).join(',')}` : ''}`.trim());
+        const gone = await finish(queue, entry, job, { forgets: [...result.forgets, ...(result.choices ?? [])] });
+        if (gone) log.debug('stored', { ...jobFields(entry), count: result.forgets.length });
       } else if (result.kind === 'pending') {
         // Saved by the service, which completes it by itself; the identical
         // request is sent again later to read the result, never a new one,
         // when the service's Retry-After says, else on the poll schedule.
-        const delay = result.delay ?? pollDelayMs(job.accepted ? (job.polls = (job.polls || 0) + 1) : 0);
+        const delay = job.passed ? backoffMs(settings, { attempts: PASSED_BACKOFF })
+          : result.delay ?? pollDelayMs(job.accepted ? (job.polls = (job.polls || 0) + 1) : 0);
         if (!job.accepted) job.acceptedAt = Date.now();
         job.accepted = true;
         job.attempts = 0;
         job.nextAt = Date.now() + delay;
         save(queue, entry, job);
-        log.debug(`pending ${sha16(job.request_id)}; read again in ${delay} ms`);
+        log.debug('pending', { ...jobFields(entry), ms: delay });
       } else if (result.kind === 'deferred') {
         // The service's daily spend cap is reached (it answers so to a new
-        // batch and to the resend of a saved one not yet stored): the batch
-        // waits for the reset without using up its attempts. A batch not yet
-        // saved keeps its age limit. A saved one stays held, so the forgets
-        // behind it keep waiting; its time held is not counted toward its age
-        // or its unconfirmed time, which starts again at the reset.
+        // batch and to the resend of a saved one not yet stored). It ends at
+        // the reset, or when the user raises the cap: the batch asks again as
+        // often as the service says, without using up its attempts. A batch
+        // not yet saved keeps its age limit. A saved one stays held, so the
+        // forgets behind it keep waiting; its time up to the reset is not
+        // counted toward its age (once, however often it asks) or its
+        // unconfirmed time, which starts again at the reset.
+        const at = Date.now();
+        const reset = at + result.reset;
         job.attempts = Math.max(0, job.attempts - 1);
-        job.nextAt = Date.now() + result.delay;
+        job.nextAt = at + result.delay;
         if (job.accepted) {
-          job.acceptedAt = Math.max(Number(job.acceptedAt) || 0, job.nextAt);
-          job.cappedMs = (Number(job.cappedMs) || 0) + result.delay;
+          const counted = Math.max(at, Number(job.acceptedAt) || 0);
+          job.cappedMs = (Number(job.cappedMs) || 0) + Math.max(0, reset - counted);
+          job.acceptedAt = Math.max(counted, reset);
         }
         save(queue, entry, job);
         const capped = Number(queue.state().cappedUntil) || 0;
-        if (job.nextAt > capped) queue.setState({ ...queue.state(), cappedUntil: job.nextAt });
-        log.warnOnce('capture-deferred', 'the memory service reached its daily spend cap; memory writes wait for its reset');
+        if (reset > capped) queue.setState({ ...queue.state(), cappedUntil: reset });
+        log.warnOnce('capture-deferred', jobFields(entry));
       } else if (result.kind === 'retry' && reading) {
         const delay = result.delay ?? backoffMs(settings, job);
         job.nextAt = Date.now() + delay;
         save(queue, entry, job);
-        log.debug(`retry reading ${sha16(job.request_id)} in ${delay} ms (${result.why})`);
+        log.debug('retry-read', { ...jobFields(entry), ms: delay, code: result.why });
       } else if (busy) {
         waitBusy(queue, entry, job, result.delay);
       } else if (result.kind === 'held') {
-        if (result.why === 'repair_required' || result.why === 'extraction_refused') {
-          log.warnOnce('capture-repair', 'memory batch kept: check provider settings and Add recovery before retrying');
+        if (result.why === 'repair_required') {
+          log.warnOnce('capture-repair', jobFields(entry));
         }
         if (result.why === 'multi_user_required') {
-          log.warnOnce('multi-user', `memory batches are kept on this computer and not sent: ${result.message ?? 'the memory service keeps one user; set QUOTEMEM_MULTI_USER=1 for it and restart it'}`);
+          log.warnOnce('multi-user', jobFields(entry));
         }
         holdForListener(queue, entry, job, result.why);
       } else if (result.kind === 'retry') {
         retryOrDrop(queue, entry, job, result.why, result.delay ?? backoffMs(settings, job));
       } else if (result.kind === 'auth') {
         queue.setState({ ...queue.state(), pausedUntil: Date.now() + AUTH_PAUSE_MS });
-        log.warnOnce('capture-auth', `the service refused the token (${result.status}); memory writes pause for 10 minutes`);
-        retryOrDrop(queue, entry, job, result.why, 0);
+        log.warnOnce('capture-auth', { ...jobFields(entry), status: result.status });
+        retryLater(queue, entry, job, result.why, 0);
       } else if (result.kind === 'rotate') {
         rotateJob(job);
         save(queue, entry, job);
       } else {
-        drop(queue, entry, job, result.why);
+        drop(queue, entry, job, result.why, result.status);
       }
     }
   } finally {

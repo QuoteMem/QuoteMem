@@ -186,14 +186,3 @@ def trie_digest(trie: RowTrie) -> str:
 def trie_count(trie: RowTrie) -> int:
     """Return how many rows ``trie`` holds, in constant time."""
     return 0 if trie is None else trie.count
-
-
-def trie_keys(trie: RowTrie) -> Iterable[str]:
-    """Yield every key of ``trie``; the audit of a root reads them."""
-    if trie is None:
-        return
-    if isinstance(trie, RowLeaf):
-        yield trie.key
-        return
-    for child in trie.children:
-        yield from trie_keys(child)

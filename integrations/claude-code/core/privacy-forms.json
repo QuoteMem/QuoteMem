@@ -1,0 +1,2234 @@
+{
+ "marks": {
+  "secret": "[redacted credential]",
+  "email": "[redacted email]",
+  "phone": "[redacted phone]"
+ },
+ "marker": "\\[[rR][eE][dD][aA][cC][tT][eE][dD] [cC][rR][eE][dD][eE][nN][tT][iI\u0130\u0131][aA][lL]\\]|\\[[wW][iI\u0130\u0131][tT][hH][hH][eE][lL][dD]\\]|\\[[vV][aA][lL][uU][eE]\\]|\\[\\.\\.\\.\\]|\\[[rR][eE][dD][aA][cC][tT][eE][dD]\\]|\\[[rR][eE][mM][oO][vV][eE][dD]\\]|\u2588+|\\[[rR][eE][dD][aA][cC][tT][eE][dD]:[A-Za-z_]+\\]|\\[[sS\u017f][eE][cC][rR][eE][tT]-[0-9]+\\]|(\\[[rR][eE][dD][aA][cC][tT][eE][dD] [eE][mM][aA][iI\u0130\u0131][lL]\\]|\\[[pP][iI\u0130\u0131][iI\u0130\u0131]-[eE][mM][aA][iI\u0130\u0131][lL]-[0-9]+\\]|\\[[rR][eE][dD][aA][cC][tT][eE][dD] [pP][hH][oO][nN][eE]\\]|\\[[pP][iI\u0130\u0131][iI\u0130\u0131]-[pP][hH][oO][nN][eE]-[0-9]+\\])",
+ "begun": "(?:\\[[rR][eE][dD][aA][cC][tT][eE][dD]:[A-Za-z_]*|(?:\\[[sS\u017f][eE][cC][rR][eE][tT]-|\\[[pP][iI\u0130\u0131][iI\u0130\u0131]-[eE][mM][aA][iI\u0130\u0131][lL]-|\\[[pP][iI\u0130\u0131][iI\u0130\u0131]-[pP][hH][oO][nN][eE]-)[0-9]*|\\[[rR][eE][dD][aA][cC][tT][eE][dD] [cC][rR][eE][dD][eE][nN][tT][iI\u0130\u0131][aA][lL]|\\[[rR][eE][dD][aA][cC][tT][eE][dD] [cC][rR][eE][dD][eE][nN][tT][iI\u0130\u0131][aA]|\\[[rR][eE][dD][aA][cC][tT][eE][dD] [cC][rR][eE][dD][eE][nN][tT][iI\u0130\u0131]|\\[[rR][eE][dD][aA][cC][tT][eE][dD] [cC][rR][eE][dD][eE][nN][tT]|\\[[rR][eE][dD][aA][cC][tT][eE][dD] [cC][rR][eE][dD][eE][nN]|\\[[rR][eE][dD][aA][cC][tT][eE][dD] [cC][rR][eE][dD][eE]|\\[[rR][eE][dD][aA][cC][tT][eE][dD] [eE][mM][aA][iI\u0130\u0131][lL]|\\[[rR][eE][dD][aA][cC][tT][eE][dD] [pP][hH][oO][nN][eE]|\\[[rR][eE][dD][aA][cC][tT][eE][dD] [cC][rR][eE][dD]|\\[[rR][eE][dD][aA][cC][tT][eE][dD] [eE][mM][aA][iI\u0130\u0131]|\\[[rR][eE][dD][aA][cC][tT][eE][dD] [pP][hH][oO][nN]|\\[[rR][eE][dD][aA][cC][tT][eE][dD] [cC][rR][eE]|\\[[rR][eE][dD][aA][cC][tT][eE][dD] [eE][mM][aA]|\\[[rR][eE][dD][aA][cC][tT][eE][dD] [pP][hH][oO]|\\[[rR][eE][dD][aA][cC][tT][eE][dD] [cC][rR]|\\[[rR][eE][dD][aA][cC][tT][eE][dD] [eE][mM]|\\[[rR][eE][dD][aA][cC][tT][eE][dD] [pP][hH]|\\[[rR][eE][dD][aA][cC][tT][eE][dD] [cC]|\\[[rR][eE][dD][aA][cC][tT][eE][dD] [eE]|\\[[rR][eE][dD][aA][cC][tT][eE][dD] [pP]|\\[[pP][iI\u0130\u0131][iI\u0130\u0131]-[eE][mM][aA][iI\u0130\u0131][lL]|\\[[pP][iI\u0130\u0131][iI\u0130\u0131]-[pP][hH][oO][nN][eE]|\\[[rR][eE][dD][aA][cC][tT][eE][dD] |\\[[pP][iI\u0130\u0131][iI\u0130\u0131]-[eE][mM][aA][iI\u0130\u0131]|\\[[pP][iI\u0130\u0131][iI\u0130\u0131]-[pP][hH][oO][nN]|\\[[rR][eE][dD][aA][cC][tT][eE][dD]|\\[[wW][iI\u0130\u0131][tT][hH][hH][eE][lL][dD]|\\[[pP][iI\u0130\u0131][iI\u0130\u0131]-[eE][mM][aA]|\\[[pP][iI\u0130\u0131][iI\u0130\u0131]-[pP][hH][oO]|\\[[rR][eE][dD][aA][cC][tT][eE]|\\[[rR][eE][mM][oO][vV][eE][dD]|\\[[wW][iI\u0130\u0131][tT][hH][hH][eE][lL]|\\[[pP][iI\u0130\u0131][iI\u0130\u0131]-[eE][mM]|\\[[pP][iI\u0130\u0131][iI\u0130\u0131]-[pP][hH]|\\[[rR][eE][dD][aA][cC][tT]|\\[[rR][eE][mM][oO][vV][eE]|\\[[sS\u017f][eE][cC][rR][eE][tT]|\\[[wW][iI\u0130\u0131][tT][hH][hH][eE]|\\[[pP][iI\u0130\u0131][iI\u0130\u0131]-[eE]|\\[[pP][iI\u0130\u0131][iI\u0130\u0131]-[pP]|\\[[rR][eE][dD][aA][cC]|\\[[rR][eE][mM][oO][vV]|\\[[sS\u017f][eE][cC][rR][eE]|\\[[vV][aA][lL][uU][eE]|\\[[wW][iI\u0130\u0131][tT][hH][hH]|\\[[pP][iI\u0130\u0131][iI\u0130\u0131]-|\\[[rR][eE][dD][aA]|\\[[rR][eE][mM][oO]|\\[[sS\u017f][eE][cC][rR]|\\[[vV][aA][lL][uU]|\\[[wW][iI\u0130\u0131][tT][hH]|\\[\\.\\.\\.|\\[[pP][iI\u0130\u0131][iI\u0130\u0131]|\\[[rR][eE][dD]|\\[[rR][eE][mM]|\\[[sS\u017f][eE][cC]|\\[[vV][aA][lL]|\\[[wW][iI\u0130\u0131][tT]|\\[\\.\\.|\\[[pP][iI\u0130\u0131]|\\[[rR][eE]|\\[[sS\u017f][eE]|\\[[vV][aA]|\\[[wW][iI\u0130\u0131]|\\[\\.|\\[[pP]|\\[[rR]|\\[[sS\u017f]|\\[[vV]|\\[[wW])(?=[^{{letter}}{{digit}}_\\n]{0,8}(?:\\n|(?![\\s\\S])))",
+ "blanks": {
+  "secret": "\u0000",
+  "email": "\u0001",
+  "phone": "\u0001"
+ },
+ "copies": {
+  "distinct": "^(?=[\\s\\S]{8})(?=[^{{digit}}]*[{{digit}}])(?:[{{digit}}]*[^{{digit}}]|[0-9]{12}(?![\\s\\S]))",
+  "edges": "\"'\u201c\u201d\u2018\u2019\u00ab\u00bb()[]{}<>\u300c\u300d\u300e\u300f\uff08\uff09\u3010\u3011`*_~",
+  "trailing": ".,;:!?\u3002\uff0c\uff1b\uff1a\uff01\uff1f\u3001\u2026",
+  "run": "[^\t-\r\u001c- \u0085\u00a0\u1680\u2000-\u200a\u2028-\u2029\u202f\u205f\u3000\ufeff\u0000\"'\uff0c\u3002,;\uff1b\uff1a\u3001\uff08\uff09\u300c\u300d()\\[\\]{}<>]+",
+  "word": "[^\t-\r\u001c- \u0085\u00a0\u1680\u2000-\u200a\u2028-\u2029\u202f\u205f\u3000\ufeff\u0000\"'\uff0c\u3002,;\uff1b]+",
+  "hanFree": "[^\\u2e80-\\u2fdf\\u3005\\u3007\\u3021-\\u3029\\u3038-\\u303b\\u3040-\\u30ff\\u3400-\\u4dbf\\u4e00-\\u9fff\\uac00-\\ud7af\\uf900-\\ufaff\ud840\udc00-\ud884\udf4f]+",
+  "compose": 2048
+ },
+ "readings": 4,
+ "readUpTo": 65536,
+ "classes": {
+  "space": "\t-\r\u001c- \u0085\u00a0\u1680\u2000-\u200a\u2028-\u2029\u202f\u205f\u3000\ufeff",
+  "digit": "0-9\u0660-\u0669\u06f0-\u06f9\u07c0-\u07c9\u0966-\u096f\u09e6-\u09ef\u0a66-\u0a6f\u0ae6-\u0aef\u0b66-\u0b6f\u0be6-\u0bef\u0c66-\u0c6f\u0ce6-\u0cef\u0d66-\u0d6f\u0de6-\u0def\u0e50-\u0e59\u0ed0-\u0ed9\u0f20-\u0f29\u1040-\u1049\u1090-\u1099\u17e0-\u17e9\u1810-\u1819\u1946-\u194f\u19d0-\u19d9\u1a80-\u1a89\u1a90-\u1a99\u1b50-\u1b59\u1bb0-\u1bb9\u1c40-\u1c49\u1c50-\u1c59\ua620-\ua629\ua8d0-\ua8d9\ua900-\ua909\ua9d0-\ua9d9\ua9f0-\ua9f9\uaa50-\uaa59\uabf0-\uabf9\uff10-\uff19\ud801\udca0-\ud801\udca9\ud803\udd30-\ud803\udd39\ud803\udd40-\ud803\udd49\ud804\udc66-\ud804\udc6f\ud804\udcf0-\ud804\udcf9\ud804\udd36-\ud804\udd3f\ud804\uddd0-\ud804\uddd9\ud804\udef0-\ud804\udef9\ud805\udc50-\ud805\udc59\ud805\udcd0-\ud805\udcd9\ud805\ude50-\ud805\ude59\ud805\udec0-\ud805\udec9\ud805\uded0-\ud805\udee3\ud805\udf30-\ud805\udf39\ud806\udce0-\ud806\udce9\ud806\udd50-\ud806\udd59\ud806\udff0-\ud806\udff9\ud807\udc50-\ud807\udc59\ud807\udd50-\ud807\udd59\ud807\udda0-\ud807\udda9\ud807\udde0-\ud807\udde9\ud807\udf50-\ud807\udf59\ud818\udd30-\ud818\udd39\ud81a\ude60-\ud81a\ude69\ud81a\udec0-\ud81a\udec9\ud81a\udf50-\ud81a\udf59\ud81b\udd70-\ud81b\udd79\ud833\udcf0-\ud833\udcf9\ud835\udfce-\ud835\udfff\ud838\udd40-\ud838\udd49\ud838\udef0-\ud838\udef9\ud839\udcf0-\ud839\udcf9\ud839\uddf1-\ud839\uddfa\ud83a\udd50-\ud83a\udd59\ud83e\udff0-\ud83e\udff9",
+  "word": "0-9A-Z_a-z\u00aa\u00b2-\u00b3\u00b5\u00b9-\u00ba\u00bc-\u00be\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u02c1\u02c6-\u02d1\u02e0-\u02e4\u02ec\u02ee\u0370-\u0374\u0376-\u037d\u037f\u0386\u0388-\u03f5\u03f7-\u0481\u048a-\u0559\u0560-\u0588\u05d0-\u05f2\u0620-\u064a\u0660-\u0669\u066e-\u066f\u0671-\u06d3\u06d5\u06e5-\u06e6\u06ee-\u06fc\u06ff\u0710\u0712-\u072f\u074d-\u07a5\u07b1-\u07ea\u07f4-\u07f5\u07fa\u0800-\u0815\u081a\u0824\u0828\u0840-\u0858\u0860-\u0887\u0889-\u088e\u08a0-\u08c9\u0904-\u0939\u093d\u0950\u0958-\u0961\u0966-\u096f\u0971-\u0980\u0985-\u09b9\u09bd\u09ce\u09dc-\u09e1\u09e6-\u09f1\u09f4-\u09f9\u09fc\u0a05-\u0a39\u0a59-\u0a6f\u0a72-\u0a74\u0a85-\u0ab9\u0abd\u0ad0-\u0ae1\u0ae6-\u0aef\u0af9\u0b05-\u0b39\u0b3d\u0b5c-\u0b61\u0b66-\u0b6f\u0b71-\u0b77\u0b83-\u0bb9\u0bd0\u0be6-\u0bf2\u0c05-\u0c39\u0c3d\u0c58-\u0c61\u0c66-\u0c6f\u0c78-\u0c7e\u0c80\u0c85-\u0cb9\u0cbd\u0cdd-\u0ce1\u0ce6-\u0cf2\u0d04-\u0d3a\u0d3d\u0d4e\u0d54-\u0d56\u0d58-\u0d61\u0d66-\u0d78\u0d7a-\u0d7f\u0d85-\u0dc6\u0de6-\u0def\u0f00\u0f20-\u0f33\u0f40-\u0f6c\u0f88-\u0f8c\u10a0-\u10fa\u10fc-\u10ff\u1200-\u135a\u1369-\u138f\u13a0-\u13fd\u1401-\u166c\u166f-\u167f\u1681-\u169a\u16a0-\u16ea\u16ee-\u1711\u171f-\u1731\u1740-\u1751\u1760-\u1770\u1810-\u1884\u1887-\u18a8\u18aa-\u191e\u1946-\u194f\u1a00-\u1a16\u1b05-\u1b33\u1b45-\u1b4c\u1b50-\u1b59\u1b83-\u1ba0\u1bae-\u1be5\u1c00-\u1c23\u1c40-\u1c7d\u1c80-\u1cbf\u1ce9-\u1cec\u1cee-\u1cf3\u1cf5-\u1cf6\u1cfa-\u1dbf\u1e00-\u1fbc\u1fbe\u1fc2-\u1fcc\u1fd0-\u1fdb\u1fe0-\u1fec\u1ff2-\u1ffc\u2070-\u2079\u207f-\u2089\u2090-\u209c\u2102\u2107\u210a-\u2113\u2115\u2119-\u211d\u2124\u2126\u2128\u212a-\u212d\u212f-\u2139\u213c-\u213f\u2145-\u2149\u214e\u2150-\u2189\u2460-\u249b\u24ea-\u24ff\u2776-\u2793\u2c00-\u2ce4\u2ceb-\u2cee\u2cf2-\u2cf3\u2cfd\u2d00-\u2d6f\u2d80-\u2dde\u2e2f\u3006\u3031-\u3035\u303c\u3105-\u312f\u3192-\u3195\u31a0-\u31bf\u3220-\u3229\u3248-\u324f\u3251-\u325f\u3280-\u3289\u32b1-\u32bf\ua000-\ua48c\ua4d0-\ua4fd\ua500-\ua60c\ua610-\ua66e\ua67f-\ua69d\ua6a0-\ua6ef\ua717-\ua71f\ua722-\ua788\ua78b-\ua801\ua803-\ua805\ua807-\ua80a\ua80c-\ua822\ua830-\ua835\ua840-\ua873\ua882-\ua8b3\ua8d0-\ua8d9\ua8f2-\ua8f7\ua8fb\ua8fd-\ua8fe\ua900-\ua925\ua930-\ua946\ua984-\ua9b2\ua9cf-\ua9d9\uaa00-\uaa28\uaa40-\uaa42\uaa44-\uaa4b\uaa50-\uaa59\uaae0-\uaaea\uaaf2-\uaaf4\uab01-\uab5a\uab5c-\uab69\uab70-\uabe2\uabf0-\uabf9\ufb00-\ufb1d\ufb1f-\ufb28\ufb2a-\ufbb1\ufbd3-\ufd3d\ufd50-\ufdc7\ufdf0-\ufdfb\ufe70-\ufefc\uff10-\uff19\uff21-\uff3a\uff41-\uff5a\uff66-\uffdc",
+  "letter": "A-Za-z\u00aa\u00b5\u00ba\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u02c1\u02c6-\u02d1\u02e0-\u02e4\u02ec\u02ee\u0300-\u0374\u0376-\u037d\u037f\u0386\u0388-\u03f5\u03f7-\u0481\u0483-\u0559\u0560-\u0588\u0591-\u05bd\u05bf\u05c1-\u05c2\u05c4-\u05c5\u05c7-\u05f2\u0610-\u061a\u0620-\u065f\u066e-\u06d3\u06d5-\u06dc\u06df-\u06e8\u06ea-\u06ef\u06fa-\u06fc\u06ff\u0710-\u07b1\u07ca-\u07f5\u07fa-\u07fd\u0800-\u082d\u0840-\u085b\u0860-\u0887\u0889-\u088e\u0897-\u08e1\u08e3-\u0963\u0971-\u09e3\u09f0-\u09f1\u09fc\u09fe-\u0a5e\u0a70-\u0a75\u0a81-\u0ae3\u0af9-\u0b63\u0b71\u0b82-\u0bd7\u0c00-\u0c63\u0c80-\u0c83\u0c85-\u0ce3\u0cf1-\u0d4e\u0d54-\u0d57\u0d5f-\u0d63\u0d7a-\u0ddf\u0df2-\u0df3\u0e01-\u0e3a\u0e40-\u0e4e\u0e81-\u0ece\u0edc-\u0f00\u0f18-\u0f19\u0f35\u0f37\u0f39\u0f3e-\u0f84\u0f86-\u0fbc\u0fc6\u1000-\u103f\u1050-\u108f\u109a-\u109d\u10a0-\u10fa\u10fc-\u135f\u1380-\u138f\u13a0-\u13fd\u1401-\u166c\u166f-\u167f\u1681-\u169a\u16a0-\u16ea\u16f1-\u1734\u1740-\u17d3\u17d7\u17dc-\u17dd\u180b-\u180d\u180f\u1820-\u193b\u1950-\u19c9\u1a00-\u1a1b\u1a20-\u1a7f\u1aa7\u1ab0-\u1b4c\u1b6b-\u1b73\u1b80-\u1baf\u1bba-\u1bf3\u1c00-\u1c37\u1c4d-\u1c4f\u1c5a-\u1c7d\u1c80-\u1cbf\u1cd0-\u1cd2\u1cd4-\u1fbc\u1fbe\u1fc2-\u1fcc\u1fd0-\u1fdb\u1fe0-\u1fec\u1ff2-\u1ffc\u2071\u207f\u2090-\u209c\u20d0-\u20f0\u2102\u2107\u210a-\u2113\u2115\u2119-\u211d\u2124\u2126\u2128\u212a-\u212d\u212f-\u2139\u213c-\u213f\u2145-\u2149\u214e\u2183-\u2184\u2c00-\u2ce4\u2ceb-\u2cf3\u2d00-\u2d6f\u2d7f-\u2dff\u2e2f\u3005-\u3006\u302a-\u302f\u3031-\u3035\u303b-\u303c\u3041-\u309a\u309d-\u309f\u30a1-\u30fa\u30fc-\u318e\u31a0-\u31bf\u31f0-\u31ff\u3400-\u4dbf\u4e00-\ua48c\ua4d0-\ua4fd\ua500-\ua60c\ua610-\ua61f\ua62a-\ua672\ua674-\ua67d\ua67f-\ua6e5\ua6f0-\ua6f1\ua717-\ua71f\ua722-\ua788\ua78b-\ua827\ua82c\ua840-\ua873\ua880-\ua8c5\ua8e0-\ua8f7\ua8fb\ua8fd-\ua8ff\ua90a-\ua92d\ua930-\ua953\ua960-\ua9c0\ua9cf\ua9e0-\ua9ef\ua9fa-\uaa4d\uaa60-\uaa76\uaa7a-\uaadd\uaae0-\uaaef\uaaf2-\uab5a\uab5c-\uab69\uab70-\uabea\uabec-\uabed\uac00-\ud7fb\uf900-\ufb28\ufb2a-\ufbb1\ufbd3-\ufd3d\ufd50-\ufdc7\ufdf0-\ufdfb\ufe00-\ufe0f\ufe20-\ufe2f\ufe70-\ufefc\uff21-\uff3a\uff41-\uff5a\uff66-\uffdc"
+ },
+ "joinedWords": "^(?:[A-Za-z]+|[0-9]+)(?:[-_](?:[A-Za-z]+|[0-9]+))+(?![\\s\\S])",
+ "labels": {
+  "en": {
+   "password": [
+    "password",
+    "passwd",
+    "pwd",
+    "\u5bc6\u7801",
+    "passcode"
+   ],
+   "api_key": [
+    "api key",
+    "access key",
+    "access key secret",
+    "client secret",
+    "secret key",
+    "\u5bc6\u94a5"
+   ],
+   "session_token": [
+    "session token",
+    "auth token",
+    "refresh token",
+    "access token"
+   ],
+   "scheme": [
+    "bearer"
+   ],
+   "verification_code": [
+    "otp",
+    "verification code",
+    "one time password",
+    "one time code",
+    "\u9a8c\u8bc1\u7801",
+    "pin",
+    "pin code",
+    "pin number",
+    "passcode",
+    "cvv",
+    "cvv code",
+    "cvv number",
+    "cvv2",
+    "cvv2 code",
+    "cvv2 number",
+    "cvc",
+    "cvc code",
+    "cvc number",
+    "cvc2",
+    "cvc2 code",
+    "cvc2 number"
+   ],
+   "credential": [
+    "password",
+    "passwd",
+    "passphrase",
+    "pwd",
+    "\u5bc6\u7801",
+    "\u53e3\u4ee4",
+    "secret",
+    "api key",
+    "access key",
+    "secret key",
+    "access token",
+    "auth token",
+    "private key",
+    "client secret",
+    "\u5bc6\u94a5",
+    "\u4ee4\u724c",
+    "token"
+   ]
+  },
+  "es": {
+   "password": [
+    "contrase\u00f1a",
+    "contrasena",
+    "clave de acceso",
+    "clave secreta",
+    "password"
+   ],
+   "verification_code": [
+    "c\u00f3digo de verificaci\u00f3n",
+    "codigo de verificacion",
+    "c\u00f3digo de confirmaci\u00f3n",
+    "codigo de confirmacion",
+    "c\u00f3digo otp",
+    "codigo otp"
+   ]
+  },
+  "pt": {
+   "password": [
+    "senha",
+    "palavra-passe",
+    "palavra passe",
+    "password"
+   ],
+   "verification_code": [
+    "c\u00f3digo de verifica\u00e7\u00e3o",
+    "codigo de verificacao",
+    "c\u00f3digo de confirma\u00e7\u00e3o",
+    "codigo de confirmacao",
+    "c\u00f3digo otp",
+    "codigo otp"
+   ]
+  },
+  "fr": {
+   "password": [
+    "mot de passe",
+    "mot-de-passe",
+    "mdp",
+    "password"
+   ],
+   "verification_code": [
+    "code de v\u00e9rification",
+    "code de verification",
+    "code de confirmation",
+    "code otp",
+    "code \u00e0 usage unique"
+   ]
+  },
+  "it": {
+   "password": [
+    "password",
+    "parola d'ordine",
+    "parola d\u2019ordine"
+   ],
+   "verification_code": [
+    "codice di verifica",
+    "codice di conferma",
+    "codice otp"
+   ]
+  },
+  "de": {
+   "password": [
+    "passwort",
+    "kennwort"
+   ],
+   "verification_code": [
+    "best\u00e4tigungscode",
+    "bestaetigungscode",
+    "verifizierungscode",
+    "verifikationscode",
+    "einmalcode"
+   ]
+  },
+  "ru": {
+   "password": [
+    "\u043f\u0430\u0440\u043e\u043b\u044c"
+   ],
+   "verification_code": [
+    "\u043a\u043e\u0434 \u043f\u043e\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0435\u043d\u0438\u044f",
+    "\u043a\u043e\u0434 \u043f\u0440\u043e\u0432\u0435\u0440\u043a\u0438",
+    "\u043f\u0440\u043e\u0432\u0435\u0440\u043e\u0447\u043d\u044b\u0439 \u043a\u043e\u0434",
+    "\u043e\u0434\u043d\u043e\u0440\u0430\u0437\u043e\u0432\u044b\u0439 \u043a\u043e\u0434"
+   ]
+  },
+  "ar": {
+   "password": [
+    "\u0643\u0644\u0645\u0629 \u0627\u0644\u0645\u0631\u0648\u0631",
+    "\u0643\u0644\u0645\u0629 \u0645\u0631\u0648\u0631",
+    "\u0643\u0644\u0645\u0629 \u0627\u0644\u0633\u0631",
+    "\u0643\u0644\u0645\u0647 \u0627\u0644\u0645\u0631\u0648\u0631",
+    "\u0643\u0644\u0645\u0647 \u0645\u0631\u0648\u0631",
+    "\u0643\u0644\u0645\u0647 \u0627\u0644\u0633\u0631",
+    "\u0627\u0644\u0631\u0642\u0645 \u0627\u0644\u0633\u0631\u064a",
+    "\u0627\u0644\u0631\u0645\u0632 \u0627\u0644\u0633\u0631\u064a",
+    "\u0628\u0627\u0633\u0648\u0631\u062f",
+    "\u0627\u0644\u0628\u0627\u0633\u0648\u0631\u062f"
+   ],
+   "verification_code": [
+    "\u0631\u0645\u0632 \u0627\u0644\u062a\u062d\u0642\u0642",
+    "\u0631\u0645\u0632 \u0627\u0644\u062a\u0623\u0643\u064a\u062f",
+    "\u0631\u0645\u0632 \u0627\u0644\u062a\u0641\u0639\u064a\u0644",
+    "\u0643\u0648\u062f \u0627\u0644\u062a\u062d\u0642\u0642",
+    "\u0643\u0648\u062f \u0627\u0644\u062a\u0641\u0639\u064a\u0644"
+   ]
+  },
+  "hi": {
+   "password": [
+    "\u092a\u093e\u0938\u0935\u0930\u094d\u0921",
+    "\u092a\u093e\u0938\u094d\u0935\u0930\u094d\u0921",
+    "password"
+   ],
+   "verification_code": [
+    "\u0913\u091f\u0940\u092a\u0940",
+    "\u0938\u0924\u094d\u092f\u093e\u092a\u0928 \u0915\u094b\u0921",
+    "\u0935\u0947\u0930\u093f\u092b\u093f\u0915\u0947\u0936\u0928 \u0915\u094b\u0921"
+   ]
+  },
+  "hinglish": {
+   "password": [
+    "password"
+   ],
+   "verification_code": []
+  },
+  "th": {
+   "password": [
+    "\u0e23\u0e2b\u0e31\u0e2a\u0e1c\u0e48\u0e32\u0e19",
+    "\u0e1e\u0e32\u0e2a\u0e40\u0e27\u0e34\u0e23\u0e4c\u0e14"
+   ],
+   "verification_code": [
+    "\u0e23\u0e2b\u0e31\u0e2a\u0e22\u0e37\u0e19\u0e22\u0e31\u0e19",
+    "\u0e23\u0e2b\u0e31\u0e2a otp",
+    "\u0e23\u0e2b\u0e31\u0e2aotp",
+    "\u0e42\u0e2d\u0e17\u0e35\u0e1e\u0e35"
+   ]
+  },
+  "ko": {
+   "password": [
+    "\ube44\ubc00\ubc88\ud638",
+    "\ube44\ubc00 \ubc88\ud638",
+    "\ube44\ubc88",
+    "\ud328\uc2a4\uc6cc\ub4dc",
+    "\uc554\ud638"
+   ],
+   "verification_code": [
+    "\uc778\uc99d\ubc88\ud638",
+    "\uc778\uc99d \ubc88\ud638",
+    "\uc778\uc99d\ucf54\ub4dc",
+    "\uc778\uc99d \ucf54\ub4dc",
+    "\ud655\uc778\ucf54\ub4dc",
+    "\ud655\uc778 \ucf54\ub4dc"
+   ]
+  },
+  "ja": {
+   "password": [
+    "\u30d1\u30b9\u30ef\u30fc\u30c9",
+    "\uff8a\uff9f\uff7d\uff9c\uff70\uff84\uff9e",
+    "\u6697\u8a3c\u756a\u53f7",
+    "\u30d1\u30b9\u30b3\u30fc\u30c9"
+   ],
+   "verification_code": [
+    "\u8a8d\u8a3c\u30b3\u30fc\u30c9",
+    "\u78ba\u8a8d\u30b3\u30fc\u30c9",
+    "\u8a8d\u8a3c\u756a\u53f7",
+    "\u78ba\u8a8d\u756a\u53f7",
+    "\u30ef\u30f3\u30bf\u30a4\u30e0\u30d1\u30b9\u30ef\u30fc\u30c9",
+    "\u30ef\u30f3\u30bf\u30a4\u30e0\u30b3\u30fc\u30c9"
+   ]
+  },
+  "zh": {
+   "password": [
+    "\u5bc6\u7801",
+    "\u5bc6\u78bc",
+    "\u53e3\u4ee4",
+    "\u91d1\u9470",
+    "\u5bc6\u9470",
+    "\u6b0a\u6756"
+   ],
+   "verification_code": [
+    "\u9a8c\u8bc1\u7801",
+    "\u9a57\u8b49\u78bc",
+    "\u6821\u9a8c\u7801",
+    "\u6821\u9a57\u78bc",
+    "\u52a8\u6001\u7801",
+    "\u52d5\u614b\u78bc"
+   ]
+  },
+  "tr": {
+   "password": [
+    "\u015fifre",
+    "\u015fifrem",
+    "\u015fifren",
+    "\u015fifresi",
+    "\u015fifremiz",
+    "\u015fifreniz",
+    "parola",
+    "parolam",
+    "parolan",
+    "parolas\u0131",
+    "parolam\u0131z",
+    "parolan\u0131z",
+    "sifre",
+    "sifrem",
+    "sifresi",
+    "sifreniz"
+   ],
+   "verification_code": [
+    "do\u011frulama kodu",
+    "dogrulama kodu",
+    "do\u011frulama kodunuz",
+    "onay kodu",
+    "onay kodunuz"
+   ]
+  },
+  "vi": {
+   "password": [
+    "m\u1eadt kh\u1ea9u",
+    "mat khau",
+    "password"
+   ],
+   "verification_code": [
+    "m\u00e3 x\u00e1c minh",
+    "m\u00e3 x\u00e1c th\u1ef1c",
+    "m\u00e3 x\u00e1c nh\u1eadn",
+    "m\u00e3 otp",
+    "ma xac minh",
+    "ma xac thuc",
+    "ma xac nhan",
+    "ma otp"
+   ]
+  },
+  "id": {
+   "password": [
+    "kata sandi",
+    "katasandi",
+    "password"
+   ],
+   "verification_code": [
+    "kode verifikasi",
+    "kode otp",
+    "kode konfirmasi"
+   ]
+  }
+ },
+ "beginning": "(?<![A-Za-z0-9])(?:[aA][cC][cC][eE][sS\u017f][sS\u017f][ _-]?[kK\u212a][eE][yY][ _-]?[sS\u017f][eE][cC][rR][eE][tT]|[oO][nN][eE][ _-]?[tT][iI\u0130\u0131][mM][eE][ _-]?[pP][aA][sS\u017f][sS\u017f][wW][oO][rR][dD]|[vV][eE][rR][iI\u0130\u0131][fF][iI\u0130\u0131][cC][aA][tT][iI\u0130\u0131][oO][nN][ _-]?[cC][oO][dD][eE]|[cC][lL][iI\u0130\u0131][eE][nN][tT][ _-]?[sS\u017f][eE][cC][rR][eE][tT]|[oO][nN][eE][ _-]?[tT][iI\u0130\u0131][mM][eE][ _-]?[cC][oO][dD][eE]|[rR][eE][fF][rR][eE][sS\u017f][hH][ _-]?[tT][oO][kK\u212a][eE][nN]|[sS\u017f][eE][sS\u017f][sS\u017f][iI\u0130\u0131][oO][nN][ _-]?[tT][oO][kK\u212a][eE][nN]|[aA][cC][cC][eE][sS\u017f][sS\u017f][ _-]?[tT][oO][kK\u212a][eE][nN]|[cC][vV][cC]2[ _-]?[nN][uU][mM][bB][eE][rR]|[cC][vV][vV]2[ _-]?[nN][uU][mM][bB][eE][rR]|[aA][cC][cC][eE][sS\u017f][sS\u017f][ _-]?[kK\u212a][eE][yY]|[aA][uU][tT][hH][ _-]?[tT][oO][kK\u212a][eE][nN]|[cC][vV][cC][ _-]?[nN][uU][mM][bB][eE][rR]|[cC][vV][vV][ _-]?[nN][uU][mM][bB][eE][rR]|[pP][iI\u0130\u0131][nN][ _-]?[nN][uU][mM][bB][eE][rR]|[sS\u017f][eE][cC][rR][eE][tT][ _-]?[kK\u212a][eE][yY]|[cC][vV][cC]2[ _-]?[cC][oO][dD][eE]|[cC][vV][vV]2[ _-]?[cC][oO][dD][eE]|[cC][vV][cC][ _-]?[cC][oO][dD][eE]|[cC][vV][vV][ _-]?[cC][oO][dD][eE]|[pP][aA][sS\u017f][sS\u017f][cC][oO][dD][eE]|[pP][aA][sS\u017f][sS\u017f][wW][oO][rR][dD]|[pP][iI\u0130\u0131][nN][ _-]?[cC][oO][dD][eE]|[aA][pP][iI\u0130\u0131][ _-]?[kK\u212a][eE][yY]|[bB][eE][aA][rR][eE][rR]|[pP][aA][sS\u017f][sS\u017f][wW][dD]|[cC][vV][cC]2|[cC][vV][vV]2|[cC][vV][cC]|[cC][vV][vV]|[oO][tT][pP]|[pP][iI\u0130\u0131][nN]|[pP][wW][dD]|\u9a8c\u8bc1\u7801|\u5bc6\u7801|\u5bc6\u94a5)",
+ "forms": [
+  {
+   "kind": "private_key",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "-----[bB][eE][gG][iI\u0130\u0131][nN] [A-Za-z0-9 ]*[pP][rR][iI\u0130\u0131][vV][aA][tT][eE] [kK\u212a][eE][yY]-----[\\s\\S]*?(?:-----[eE][nN][dD] [A-Za-z0-9 ]*[pP][rR][iI\u0130\u0131][vV][aA][tT][eE] [kK\u212a][eE][yY]-----|(?![\\s\\S]))",
+   "needs": [
+    "-----"
+   ],
+   "check": null,
+   "labels": []
+  },
+  {
+   "kind": "api_key",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![A-Z])(?:AKIA|ASIA)[0-9A-Z]{16}(?![0-9A-Z])",
+   "needs": [
+    "AKIA",
+    "ASIA"
+   ],
+   "check": null,
+   "labels": []
+  },
+  {
+   "kind": "api_key",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}",
+   "needs": [
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "github_pat_"
+   ],
+   "check": null,
+   "labels": []
+  },
+  {
+   "kind": "api_key",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![A-Za-z0-9_])sk-[A-Za-z0-9_-]{20,}",
+   "needs": [
+    "sk-"
+   ],
+   "check": null,
+   "labels": []
+  },
+  {
+   "kind": "api_key",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![A-Za-z0-9_])[sr]k_(?:live|test)_[A-Za-z0-9]{10,}",
+   "needs": [
+    "sk_live_",
+    "sk_test_",
+    "rk_live_",
+    "rk_test_"
+   ],
+   "check": null,
+   "labels": []
+  },
+  {
+   "kind": "api_key",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "hf_[A-Za-z0-9]{30,}",
+   "needs": [
+    "hf_"
+   ],
+   "check": null,
+   "labels": []
+  },
+  {
+   "kind": "api_key",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "npm_[A-Za-z0-9]{36,}",
+   "needs": [
+    "npm_"
+   ],
+   "check": null,
+   "labels": []
+  },
+  {
+   "kind": "api_key",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "xox[abposr]-[A-Za-z0-9-]{10,}",
+   "needs": [
+    "xox"
+   ],
+   "check": null,
+   "labels": []
+  },
+  {
+   "kind": "api_key",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "AIza[0-9A-Za-z_-]{35}",
+   "needs": [
+    "AIza"
+   ],
+   "check": null,
+   "labels": []
+  },
+  {
+   "kind": "session_token",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "eyJ[A-Za-z0-9_-]{8,2048}\\.[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}",
+   "needs": [
+    "eyJ"
+   ],
+   "check": null,
+   "labels": []
+  },
+  {
+   "kind": "session_token",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![A-Za-z0-9_])(?:Token|Basic)[{{space}}]+([A-Za-z0-9._~+\\/=-]{16,})",
+   "needs": [
+    "Token",
+    "Basic"
+   ],
+   "check": null,
+   "labels": []
+  },
+  {
+   "kind": "password",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "[A-Za-z0-9+.-]:\\/\\/([^{{space}}\\/:@]*:[^{{space}}\\/@]+)@",
+   "needs": [
+    "://"
+   ],
+   "check": null,
+   "labels": []
+  },
+  {
+   "kind": "session_token",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![A-Za-z0-9_])[bB][eE][aA][rR][eE][rR][{{space}}]+([A-Za-z0-9._~+\\/-]{8,}=*)",
+   "needs": "label",
+   "check": null,
+   "labels": [
+    "bearer"
+   ]
+  },
+  {
+   "kind": "password",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![A-Za-z0-9_])(?:[pP][aA][sS\u017f][sS\u017f][wW][oO][rR][dD]|[pP][aA][sS\u017f][sS\u017f][wW][dD]|[pP][wW][dD]|\u5bc6\u7801)[\"'\u201d\u2019\u00bb\\]\u300d\u300f\uff09\u3011`*_~]{0,4}[{{space}}]*(?:(?<![{{word}}])[iI\u0130\u0131][sS\u017f](?![{{word}}])[{{space}}]*)?[:=\uff1a\uff1d](?:[*`]{1,3}[{{space}}]+|[{{space}}]*)(?:[\"']([^\"'\\r\\n]{1,})[\"']|([^{{space}}\"',;<>]{1,}))",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "password",
+    "passwd",
+    "pwd",
+    "\u5bc6\u7801"
+   ]
+  },
+  {
+   "kind": "password",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![A-Za-z0-9_])(?:[pP][aA][sS\u017f][sS\u017f][wW][oO][rR][dD]|[pP][aA][sS\u017f][sS\u017f][wW][dD]|[pP][wW][dD]|\u5bc6\u7801)[\"'\u201d\u2019\u00bb\\]\u300d\u300f\uff09\u3011`*_~]{0,4}[{{space}}]*(?<![{{word}}])[iI\u0130\u0131][sS\u017f](?![{{word}}])(?![{{space}}]*[:=\uff1a\uff1d])(?:[*`]{1,3}[{{space}}]+|[{{space}}]*)(?:[\"']([^\"'\\r\\n]{1,})[\"']|((?!(?:(?:[aA][lL][wW][aA][yY][sS\u017f]|[aA][gG][aA][iI\u0130\u0131][nN]|[sS\u017f][tT][iI\u0130\u0131][lL][lL]|[jJ][uU][sS\u017f][tT]|[nN][oO][wW])|[{{letter}}]+[lL][yY])(?![{{word}}])[:\uff1a]?[ \t]+[^{{space}}])[^{{space}}\"',;<>]{1,}))",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "password",
+    "passwd",
+    "pwd",
+    "\u5bc6\u7801"
+   ]
+  },
+  {
+   "kind": "api_key",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![A-Za-z0-9_])(?:[aA][cC][cC][eE][sS\u017f][sS\u017f][ _-]?[kK\u212a][eE][yY][ _-]?[sS\u017f][eE][cC][rR][eE][tT]|[cC][lL][iI\u0130\u0131][eE][nN][tT][ _-]?[sS\u017f][eE][cC][rR][eE][tT]|[aA][cC][cC][eE][sS\u017f][sS\u017f][ _-]?[kK\u212a][eE][yY]|[sS\u017f][eE][cC][rR][eE][tT][ _-]?[kK\u212a][eE][yY]|[aA][pP][iI\u0130\u0131][ _-]?[kK\u212a][eE][yY]|\u5bc6\u94a5)[\"'\u201d\u2019\u00bb\\]\u300d\u300f\uff09\u3011`*_~]{0,4}[{{space}}]*(?:(?<![{{word}}])[iI\u0130\u0131][sS\u017f](?![{{word}}])[{{space}}]*)?[:=\uff1a\uff1d](?:[*`]{1,3}[{{space}}]+|[{{space}}]*)(?:[\"']([^\"'\\r\\n]{1,})[\"']|([^{{space}}\"',;<>]{1,}))",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "api key",
+    "access key",
+    "access key secret",
+    "client secret",
+    "secret key",
+    "\u5bc6\u94a5"
+   ]
+  },
+  {
+   "kind": "api_key",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![A-Za-z0-9_])(?:[aA][cC][cC][eE][sS\u017f][sS\u017f][ _-]?[kK\u212a][eE][yY][ _-]?[sS\u017f][eE][cC][rR][eE][tT]|[cC][lL][iI\u0130\u0131][eE][nN][tT][ _-]?[sS\u017f][eE][cC][rR][eE][tT]|[aA][cC][cC][eE][sS\u017f][sS\u017f][ _-]?[kK\u212a][eE][yY]|[sS\u017f][eE][cC][rR][eE][tT][ _-]?[kK\u212a][eE][yY]|[aA][pP][iI\u0130\u0131][ _-]?[kK\u212a][eE][yY]|\u5bc6\u94a5)[\"'\u201d\u2019\u00bb\\]\u300d\u300f\uff09\u3011`*_~]{0,4}[{{space}}]*(?<![{{word}}])[iI\u0130\u0131][sS\u017f](?![{{word}}])(?![{{space}}]*[:=\uff1a\uff1d])(?:[*`]{1,3}[{{space}}]+|[{{space}}]*)(?:[\"']([^\"'\\r\\n]{1,})[\"']|((?!(?:(?:[aA][lL][wW][aA][yY][sS\u017f]|[aA][gG][aA][iI\u0130\u0131][nN]|[sS\u017f][tT][iI\u0130\u0131][lL][lL]|[jJ][uU][sS\u017f][tT]|[nN][oO][wW])|[{{letter}}]+[lL][yY])(?![{{word}}])[:\uff1a]?[ \t]+[^{{space}}])(?![A-Za-z][a-z]{0,14}[ \t]+[A-Za-z{{digit}}])[^{{space}}\"',;<>]{1,}))",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "api key",
+    "access key",
+    "access key secret",
+    "client secret",
+    "secret key",
+    "\u5bc6\u94a5"
+   ]
+  },
+  {
+   "kind": "session_token",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![A-Za-z0-9_])(?:[rR][eE][fF][rR][eE][sS\u017f][hH][ _-]?[tT][oO][kK\u212a][eE][nN]|[sS\u017f][eE][sS\u017f][sS\u017f][iI\u0130\u0131][oO][nN][ _-]?[tT][oO][kK\u212a][eE][nN]|[aA][cC][cC][eE][sS\u017f][sS\u017f][ _-]?[tT][oO][kK\u212a][eE][nN]|[aA][uU][tT][hH][ _-]?[tT][oO][kK\u212a][eE][nN])[\"'\u201d\u2019\u00bb\\]\u300d\u300f\uff09\u3011`*_~]{0,4}[{{space}}]*(?:(?<![{{word}}])[iI\u0130\u0131][sS\u017f](?![{{word}}])[{{space}}]*)?[:=\uff1a\uff1d](?:[*`]{1,3}[{{space}}]+|[{{space}}]*)(?:[\"']([^\"'\\r\\n]{1,})[\"']|([^{{space}}\"',;<>]{1,}))",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "session token",
+    "auth token",
+    "refresh token",
+    "access token"
+   ]
+  },
+  {
+   "kind": "session_token",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![A-Za-z0-9_])(?:[rR][eE][fF][rR][eE][sS\u017f][hH][ _-]?[tT][oO][kK\u212a][eE][nN]|[sS\u017f][eE][sS\u017f][sS\u017f][iI\u0130\u0131][oO][nN][ _-]?[tT][oO][kK\u212a][eE][nN]|[aA][cC][cC][eE][sS\u017f][sS\u017f][ _-]?[tT][oO][kK\u212a][eE][nN]|[aA][uU][tT][hH][ _-]?[tT][oO][kK\u212a][eE][nN])[\"'\u201d\u2019\u00bb\\]\u300d\u300f\uff09\u3011`*_~]{0,4}[{{space}}]*(?<![{{word}}])[iI\u0130\u0131][sS\u017f](?![{{word}}])(?![{{space}}]*[:=\uff1a\uff1d])(?:[*`]{1,3}[{{space}}]+|[{{space}}]*)(?:[\"']([^\"'\\r\\n]{1,})[\"']|((?!(?:(?:[aA][lL][wW][aA][yY][sS\u017f]|[aA][gG][aA][iI\u0130\u0131][nN]|[sS\u017f][tT][iI\u0130\u0131][lL][lL]|[jJ][uU][sS\u017f][tT]|[nN][oO][wW])|[{{letter}}]+[lL][yY])(?![{{word}}])[:\uff1a]?[ \t]+[^{{space}}])(?![A-Za-z][a-z]{0,14}[ \t]+[A-Za-z{{digit}}])[^{{space}}\"',;<>]{1,}))",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "session token",
+    "auth token",
+    "refresh token",
+    "access token"
+   ]
+  },
+  {
+   "kind": "password",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![A-Za-z0-9])(?:[pP][aA][sS\u017f][sS\u017f][cC][oO][dD][eE])[\"'\u201d\u2019\u00bb\\]\u300d\u300f\uff09\u3011`*_~]{0,4}[{{space}}]*(?:(?<![{{word}}])[iI\u0130\u0131][sS\u017f](?![{{word}}])[{{space}}]*)?[:=\uff1a\uff1d](?:[*`]{1,3}[{{space}}]+|[{{space}}]*)(?:[\"']([^\"'\\r\\n]{1,})[\"']|([^{{space}}\"',;<>]{1,}))",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "passcode"
+   ]
+  },
+  {
+   "kind": "password",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![A-Za-z0-9])(?:[pP][aA][sS\u017f][sS\u017f][cC][oO][dD][eE])[\"'\u201d\u2019\u00bb\\]\u300d\u300f\uff09\u3011`*_~]{0,4}[{{space}}]*(?<![{{word}}])[iI\u0130\u0131][sS\u017f](?![{{word}}])(?![{{space}}]*[:=\uff1a\uff1d])[{{space}}]*(?:[\"'\u201c\u2018\u300c\u300e\u00ab]([^\"'\u201d\u2019\u300d\u300f\u00bb\\r\\n]{1,2048})[\"'\u201d\u2019\u300d\u300f\u00bb]|((?=[^{{space}}\"',;<>]*?(?:[#-&+=@^|]|\\\\(?=[A-Za-z0-9])|[a-z][A-Z]|[!?_](?=[A-Za-z])|(?<=[A-Za-z])[!?]|(?<=[A-Za-z-])[{{digit}}]|[{{digit}}](?![{{digit}}]{0,3}-[A-Za-z])))[^{{space}}\"',;<>]{3,}[^{{space}}\"',;<>.\u3002][.\u3002]?))",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "passcode"
+   ]
+  },
+  {
+   "kind": "password",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![A-Za-z0-9])(?:[pP][aA][sS\u017f][sS\u017f][pP][hH][rR][aA][sS\u017f][eE]|[pP][aA][sS\u017f][sS\u017f][cC][oO][dD][eE]|[pP][aA][sS\u017f][sS\u017f][wW][oO][rR][dD]|[pP][aA][sS\u017f][sS\u017f][wW][dD]|[pP][wW][dD]|\u53e3\u4ee4|\u5bc6\u7801)[\"'\u201d\u2019\u00bb\\]\u300d\u300f\uff09\u3011`*_~]{0,4}(?:[ \t]+(?:(?:[aA][lL][wW][aA][yY][sS\u017f]|[aA][gG][aA][iI\u0130\u0131][nN]|[sS\u017f][tT][iI\u0130\u0131][lL][lL]|[jJ][uU][sS\u017f][tT]|[nN][oO][wW])|[{{letter}}]+[lL][yY])(?![{{word}}])|[ \t]+(?!(?:[aA][lL][tT][hH][oO][uU][gG][hH]|[bB][eE][cC][aA][uU][sS\u017f][eE]|[wW][hH][iI\u0130\u0131][lL][eE]|[wW][hH][eE][nN]|[aA][nN][dD]|[bB][uU][tT]|[iI\u0130\u0131][fF]|[iI\u0130\u0131][sS\u017f]|[oO][rR]|[sS\u017f][oO])(?![{{word}}]))(?:[tT][hH][eE][iI\u0130\u0131][rR]|[wW][hH][iI\u0130\u0131][cC][hH]|[fF][rR][oO][mM]|[tT][hH][aA][tT]|[tT][hH][eE][yY]|[wW][iI\u0130\u0131][tT][hH]|[yY][oO][uU][rR]|[fF][oO][rR]|[hH][eE][rR]|[hH][iI\u0130\u0131][sS\u017f]|[oO][uU][rR]|[sS\u017f][hH][eE]|[tT][hH][eE]|[yY][oO][uU]|[aA][tT]|[hH][eE]|[iI\u0130\u0131][nN]|[mM][yY]|[oO][fF]|[oO][nN]|[tT][oO]|[wW][eE]|[iI\u0130\u0131])(?![{{word}}'-])(?:[ \t]+(?!(?:[aA][lL][tT][hH][oO][uU][gG][hH]|[bB][eE][cC][aA][uU][sS\u017f][eE]|[wW][hH][iI\u0130\u0131][lL][eE]|[wW][hH][eE][nN]|[aA][nN][dD]|[bB][uU][tT]|[iI\u0130\u0131][fF]|[iI\u0130\u0131][sS\u017f]|[oO][rR]|[sS\u017f][oO])(?![{{word}}]))[{{letter}}{{digit}}\u0001_'-]+){1,4}?)??(?:[{{space}}]+(?:[wW][oO][uU][lL][dD][{{space}}]+[hH][aA][vV][eE][{{space}}]+[bB][eE][eE][nN]|[hH][aA][sS\u017f][{{space}}]+[cC][hH][aA][nN][gG][eE][dD][{{space}}]+[tT][oO]|[wW][aA][sS\u017f][{{space}}]+[cC][hH][aA][nN][gG][eE][dD][{{space}}]+[tT][oO]|[wW][iI\u0130\u0131][lL][lL][{{space}}]+[hH][aA][vV][eE][{{space}}]+[bB][eE][eE][nN]|[cC][hH][aA][nN][gG][eE][dD][{{space}}]+[tT][oO]|[hH][aA][sS\u017f][{{space}}]+[bB][eE][cC][oO][mM][eE]|[uU][sS\u017f][eE][dD][{{space}}]+[tT][oO][{{space}}]+[bB][eE]|[wW][aA][sS\u017f][{{space}}]+[sS\u017f][eE][tT][{{space}}]+[tT][oO]|[iI\u0130\u0131][sS\u017f][{{space}}]+[sS\u017f][eE][tT][{{space}}]+[tT][oO]|[hH][aA][dD][{{space}}]+[bB][eE][eE][nN]|[hH][aA][sS\u017f][{{space}}]+[bB][eE][eE][nN]|[wW][oO][uU][lL][dD][{{space}}]+[bB][eE]|[wW][iI\u0130\u0131][lL][lL][{{space}}]+[bB][eE]|[bB][eE][cC][aA][mM][eE]|[wW][eE][rR][eE]|[wW][aA][sS\u017f]|[iI\u0130\u0131][sS\u017f])(?![{{word}}]))(?:[ \t]+(?:(?:[aA][lL][wW][aA][yY][sS\u017f]|[aA][gG][aA][iI\u0130\u0131][nN]|[sS\u017f][tT][iI\u0130\u0131][lL][lL]|[jJ][uU][sS\u017f][tT]|[nN][oO][wW])|[{{letter}}]+[lL][yY])(?![{{word}}]))?(?:[{{space}}]*[:\uff1a])?[{{space}}]*(?:[\"'\u201c\u2018\u300c\u300e\u00ab]([^\"'\u201d\u2019\u300d\u300f\u00bb\\r\\n]{1,2048})[\"'\u201d\u2019\u300d\u300f\u00bb]|(?!(?![^{{space}}\"',;<>]*[A-Za-z])[0-9]+[-.:\\/][0-9])((?=[^{{space}}\"',;<>]*?(?:[#-&+=@^|]|\\\\(?=[A-Za-z0-9])|[a-z][A-Z]|[!?_](?=[A-Za-z])|(?<=[A-Za-z])[!?]|(?<=[A-Za-z-])[{{digit}}]|[{{digit}}](?![{{digit}}]{0,3}-[A-Za-z])))[^{{space}}\"',;<>]{3,}[^{{space}}\"',;<>.\u3002][.\u3002]?))",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "password",
+    "passwd",
+    "passphrase",
+    "pwd",
+    "\u5bc6\u7801",
+    "\u53e3\u4ee4",
+    "passcode"
+   ]
+  },
+  {
+   "kind": "password",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![{{word}}])(?:[rR][eE][sS\u017f][eE][tT][tT][iI\u0130\u0131][nN][gG]|[cC][hH][aA][nN][gG][iI\u0130\u0131][nN][gG]|[cC][hH][aA][nN][gG][eE][dD]|[cC][hH][aA][nN][gG][eE][sS\u017f]|[sS\u017f][eE][tT][tT][iI\u0130\u0131][nN][gG]|[cC][hH][aA][nN][gG][eE]|[rR][eE][sS\u017f][eE][tT]|[sS\u017f][eE][tT])(?:(?!(?<=\u0001)[{{space}}]*\\n)[{{space}}]+(?!(?:[aA][lL][tT][hH][oO][uU][gG][hH]|[bB][eE][cC][aA][uU][sS\u017f][eE]|[wW][hH][iI\u0130\u0131][lL][eE]|[wW][hH][eE][nN]|[aA][nN][dD]|[bB][uU][tT]|[iI\u0130\u0131][fF]|[oO][rR]|[sS\u017f][oO])(?![{{word}}]))[^{{space}}\u0000.!?;:,\u060c\u061b\u061f\u0964\u3001\u3002\uff01\uff0c\uff1f]+){0,5}?[ \t]+(?<![A-Za-z0-9])(?:[pP][aA][sS\u017f][sS\u017f][pP][hH][rR][aA][sS\u017f][eE]|[pP][aA][sS\u017f][sS\u017f][cC][oO][dD][eE]|[pP][aA][sS\u017f][sS\u017f][wW][oO][rR][dD]|[pP][aA][sS\u017f][sS\u017f][wW][dD]|[pP][wW][dD]|\u53e3\u4ee4|\u5bc6\u7801)(?:[ \t]+(?:(?:[aA][lL][wW][aA][yY][sS\u017f]|[aA][gG][aA][iI\u0130\u0131][nN]|[sS\u017f][tT][iI\u0130\u0131][lL][lL]|[jJ][uU][sS\u017f][tT]|[nN][oO][wW])|[{{letter}}]+[lL][yY])(?![{{word}}])|[ \t]+(?!(?:[aA][lL][tT][hH][oO][uU][gG][hH]|[bB][eE][cC][aA][uU][sS\u017f][eE]|[wW][hH][iI\u0130\u0131][lL][eE]|[wW][hH][eE][nN]|[aA][nN][dD]|[bB][uU][tT]|[iI\u0130\u0131][fF]|[iI\u0130\u0131][sS\u017f]|[oO][rR]|[sS\u017f][oO]|[tT][oO])(?![{{word}}]))(?:[tT][hH][eE][iI\u0130\u0131][rR]|[wW][hH][iI\u0130\u0131][cC][hH]|[fF][rR][oO][mM]|[tT][hH][aA][tT]|[tT][hH][eE][yY]|[wW][iI\u0130\u0131][tT][hH]|[yY][oO][uU][rR]|[fF][oO][rR]|[hH][eE][rR]|[hH][iI\u0130\u0131][sS\u017f]|[oO][uU][rR]|[sS\u017f][hH][eE]|[tT][hH][eE]|[yY][oO][uU]|[aA][tT]|[hH][eE]|[iI\u0130\u0131][nN]|[mM][yY]|[oO][fF]|[oO][nN]|[tT][oO]|[wW][eE]|[iI\u0130\u0131])(?![{{word}}'-])(?:[ \t]+(?!(?:[aA][lL][tT][hH][oO][uU][gG][hH]|[bB][eE][cC][aA][uU][sS\u017f][eE]|[wW][hH][iI\u0130\u0131][lL][eE]|[wW][hH][eE][nN]|[aA][nN][dD]|[bB][uU][tT]|[iI\u0130\u0131][fF]|[iI\u0130\u0131][sS\u017f]|[oO][rR]|[sS\u017f][oO]|[tT][oO])(?![{{word}}]))[{{letter}}{{digit}}\u0001_'-]+){1,4}?)??[ \t]+[tT][oO](?![{{word}}])[{{space}}]*(?:[\"'\u201c\u2018\u300c\u300e\u00ab]([^\"'\u201d\u2019\u300d\u300f\u00bb\\r\\n]{1,2048})[\"'\u201d\u2019\u300d\u300f\u00bb]|(?!(?![^{{space}}\"',;<>]*[A-Za-z])[0-9]+[-.:\\/][0-9])((?=[^{{space}}\"',;<>]*?(?:[#-&+=@^|]|\\\\(?=[A-Za-z0-9])|[a-z][A-Z]|[!?_](?=[A-Za-z])|(?<=[A-Za-z])[!?]|(?<=[A-Za-z-])[{{digit}}]|[{{digit}}](?![{{digit}}]{0,3}-[A-Za-z])))[^{{space}}\"',;<>]{3,}[^{{space}}\"',;<>.\u3002][.\u3002]?))",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "password",
+    "passwd",
+    "passphrase",
+    "pwd",
+    "\u5bc6\u7801",
+    "\u53e3\u4ee4",
+    "passcode"
+   ]
+  },
+  {
+   "kind": "api_key",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![A-Za-z0-9])(?:[aA][cC][cC][eE][sS\u017f][sS\u017f][ _-]?[kK\u212a][eE][yY][ _-]?[sS\u017f][eE][cC][rR][eE][tT]|[cC][lL][iI\u0130\u0131][eE][nN][tT][ _-]?[sS\u017f][eE][cC][rR][eE][tT]|[aA][cC][cC][eE][sS\u017f][sS\u017f][ _-]?[kK\u212a][eE][yY]|[sS\u017f][eE][cC][rR][eE][tT][ _-]?[kK\u212a][eE][yY]|[aA][pP][iI\u0130\u0131][ _-]?[kK\u212a][eE][yY]|\u5bc6\u94a5)[\"'\u201d\u2019\u00bb\\]\u300d\u300f\uff09\u3011`*_~]{0,4}(?:[ \t]+(?:(?:[aA][lL][wW][aA][yY][sS\u017f]|[aA][gG][aA][iI\u0130\u0131][nN]|[sS\u017f][tT][iI\u0130\u0131][lL][lL]|[jJ][uU][sS\u017f][tT]|[nN][oO][wW])|[{{letter}}]+[lL][yY])(?![{{word}}])|[ \t]+(?!(?:[aA][lL][tT][hH][oO][uU][gG][hH]|[bB][eE][cC][aA][uU][sS\u017f][eE]|[wW][hH][iI\u0130\u0131][lL][eE]|[wW][hH][eE][nN]|[aA][nN][dD]|[bB][uU][tT]|[iI\u0130\u0131][fF]|[iI\u0130\u0131][sS\u017f]|[oO][rR]|[sS\u017f][oO])(?![{{word}}]))(?:[tT][hH][eE][iI\u0130\u0131][rR]|[wW][hH][iI\u0130\u0131][cC][hH]|[fF][rR][oO][mM]|[tT][hH][aA][tT]|[tT][hH][eE][yY]|[wW][iI\u0130\u0131][tT][hH]|[yY][oO][uU][rR]|[fF][oO][rR]|[hH][eE][rR]|[hH][iI\u0130\u0131][sS\u017f]|[oO][uU][rR]|[sS\u017f][hH][eE]|[tT][hH][eE]|[yY][oO][uU]|[aA][tT]|[hH][eE]|[iI\u0130\u0131][nN]|[mM][yY]|[oO][fF]|[oO][nN]|[tT][oO]|[wW][eE]|[iI\u0130\u0131])(?![{{word}}'-])(?:[ \t]+(?!(?:[aA][lL][tT][hH][oO][uU][gG][hH]|[bB][eE][cC][aA][uU][sS\u017f][eE]|[wW][hH][iI\u0130\u0131][lL][eE]|[wW][hH][eE][nN]|[aA][nN][dD]|[bB][uU][tT]|[iI\u0130\u0131][fF]|[iI\u0130\u0131][sS\u017f]|[oO][rR]|[sS\u017f][oO])(?![{{word}}]))[{{letter}}{{digit}}\u0001_'-]+){1,4}?)??(?:[{{space}}]+(?:[wW][oO][uU][lL][dD][{{space}}]+[hH][aA][vV][eE][{{space}}]+[bB][eE][eE][nN]|[hH][aA][sS\u017f][{{space}}]+[cC][hH][aA][nN][gG][eE][dD][{{space}}]+[tT][oO]|[wW][aA][sS\u017f][{{space}}]+[cC][hH][aA][nN][gG][eE][dD][{{space}}]+[tT][oO]|[wW][iI\u0130\u0131][lL][lL][{{space}}]+[hH][aA][vV][eE][{{space}}]+[bB][eE][eE][nN]|[cC][hH][aA][nN][gG][eE][dD][{{space}}]+[tT][oO]|[hH][aA][sS\u017f][{{space}}]+[bB][eE][cC][oO][mM][eE]|[uU][sS\u017f][eE][dD][{{space}}]+[tT][oO][{{space}}]+[bB][eE]|[wW][aA][sS\u017f][{{space}}]+[sS\u017f][eE][tT][{{space}}]+[tT][oO]|[iI\u0130\u0131][sS\u017f][{{space}}]+[sS\u017f][eE][tT][{{space}}]+[tT][oO]|[hH][aA][dD][{{space}}]+[bB][eE][eE][nN]|[hH][aA][sS\u017f][{{space}}]+[bB][eE][eE][nN]|[wW][oO][uU][lL][dD][{{space}}]+[bB][eE]|[wW][iI\u0130\u0131][lL][lL][{{space}}]+[bB][eE]|[bB][eE][cC][aA][mM][eE]|[wW][eE][rR][eE]|[wW][aA][sS\u017f]|[iI\u0130\u0131][sS\u017f])(?![{{word}}]))(?:[ \t]+(?:(?:[aA][lL][wW][aA][yY][sS\u017f]|[aA][gG][aA][iI\u0130\u0131][nN]|[sS\u017f][tT][iI\u0130\u0131][lL][lL]|[jJ][uU][sS\u017f][tT]|[nN][oO][wW])|[{{letter}}]+[lL][yY])(?![{{word}}]))?(?:[{{space}}]*[:\uff1a])?[{{space}}]*(?:[\"'\u201c\u2018\u300c\u300e\u00ab]([^\"'\u201d\u2019\u300d\u300f\u00bb\\r\\n]{1,2048})[\"'\u201d\u2019\u300d\u300f\u00bb]|(?=[^{{space}}\"',;<>]*?[A-Za-z])((?=[^{{space}}\"',;<>]*?(?:[#-&+=@^|]|\\\\(?=[A-Za-z0-9])|[a-z][A-Z]|[!?_](?=[A-Za-z])|(?<=[A-Za-z])[!?]|(?<=[A-Za-z-])[{{digit}}]|[{{digit}}](?![{{digit}}]{0,3}-[A-Za-z])))[^{{space}}\"',;<>]{3,}[^{{space}}\"',;<>.\u3002][.\u3002]?))",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "api key",
+    "access key",
+    "access key secret",
+    "client secret",
+    "secret key",
+    "\u5bc6\u94a5"
+   ]
+  },
+  {
+   "kind": "api_key",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![{{word}}])(?:[rR][eE][sS\u017f][eE][tT][tT][iI\u0130\u0131][nN][gG]|[cC][hH][aA][nN][gG][iI\u0130\u0131][nN][gG]|[cC][hH][aA][nN][gG][eE][dD]|[cC][hH][aA][nN][gG][eE][sS\u017f]|[sS\u017f][eE][tT][tT][iI\u0130\u0131][nN][gG]|[cC][hH][aA][nN][gG][eE]|[rR][eE][sS\u017f][eE][tT]|[sS\u017f][eE][tT])(?:(?!(?<=\u0001)[{{space}}]*\\n)[{{space}}]+(?!(?:[aA][lL][tT][hH][oO][uU][gG][hH]|[bB][eE][cC][aA][uU][sS\u017f][eE]|[wW][hH][iI\u0130\u0131][lL][eE]|[wW][hH][eE][nN]|[aA][nN][dD]|[bB][uU][tT]|[iI\u0130\u0131][fF]|[oO][rR]|[sS\u017f][oO])(?![{{word}}]))[^{{space}}\u0000.!?;:,\u060c\u061b\u061f\u0964\u3001\u3002\uff01\uff0c\uff1f]+){0,5}?[ \t]+(?<![A-Za-z0-9])(?:[aA][cC][cC][eE][sS\u017f][sS\u017f][ _-]?[kK\u212a][eE][yY][ _-]?[sS\u017f][eE][cC][rR][eE][tT]|[cC][lL][iI\u0130\u0131][eE][nN][tT][ _-]?[sS\u017f][eE][cC][rR][eE][tT]|[aA][cC][cC][eE][sS\u017f][sS\u017f][ _-]?[kK\u212a][eE][yY]|[sS\u017f][eE][cC][rR][eE][tT][ _-]?[kK\u212a][eE][yY]|[aA][pP][iI\u0130\u0131][ _-]?[kK\u212a][eE][yY]|\u5bc6\u94a5)(?:[ \t]+(?:(?:[aA][lL][wW][aA][yY][sS\u017f]|[aA][gG][aA][iI\u0130\u0131][nN]|[sS\u017f][tT][iI\u0130\u0131][lL][lL]|[jJ][uU][sS\u017f][tT]|[nN][oO][wW])|[{{letter}}]+[lL][yY])(?![{{word}}])|[ \t]+(?!(?:[aA][lL][tT][hH][oO][uU][gG][hH]|[bB][eE][cC][aA][uU][sS\u017f][eE]|[wW][hH][iI\u0130\u0131][lL][eE]|[wW][hH][eE][nN]|[aA][nN][dD]|[bB][uU][tT]|[iI\u0130\u0131][fF]|[iI\u0130\u0131][sS\u017f]|[oO][rR]|[sS\u017f][oO]|[tT][oO])(?![{{word}}]))(?:[tT][hH][eE][iI\u0130\u0131][rR]|[wW][hH][iI\u0130\u0131][cC][hH]|[fF][rR][oO][mM]|[tT][hH][aA][tT]|[tT][hH][eE][yY]|[wW][iI\u0130\u0131][tT][hH]|[yY][oO][uU][rR]|[fF][oO][rR]|[hH][eE][rR]|[hH][iI\u0130\u0131][sS\u017f]|[oO][uU][rR]|[sS\u017f][hH][eE]|[tT][hH][eE]|[yY][oO][uU]|[aA][tT]|[hH][eE]|[iI\u0130\u0131][nN]|[mM][yY]|[oO][fF]|[oO][nN]|[tT][oO]|[wW][eE]|[iI\u0130\u0131])(?![{{word}}'-])(?:[ \t]+(?!(?:[aA][lL][tT][hH][oO][uU][gG][hH]|[bB][eE][cC][aA][uU][sS\u017f][eE]|[wW][hH][iI\u0130\u0131][lL][eE]|[wW][hH][eE][nN]|[aA][nN][dD]|[bB][uU][tT]|[iI\u0130\u0131][fF]|[iI\u0130\u0131][sS\u017f]|[oO][rR]|[sS\u017f][oO]|[tT][oO])(?![{{word}}]))[{{letter}}{{digit}}\u0001_'-]+){1,4}?)??[ \t]+[tT][oO](?![{{word}}])[{{space}}]*(?:[\"'\u201c\u2018\u300c\u300e\u00ab]([^\"'\u201d\u2019\u300d\u300f\u00bb\\r\\n]{1,2048})[\"'\u201d\u2019\u300d\u300f\u00bb]|(?=[^{{space}}\"',;<>]*?[A-Za-z])((?=[^{{space}}\"',;<>]*?(?:[#-&+=@^|]|\\\\(?=[A-Za-z0-9])|[a-z][A-Z]|[!?_](?=[A-Za-z])|(?<=[A-Za-z])[!?]|(?<=[A-Za-z-])[{{digit}}]|[{{digit}}](?![{{digit}}]{0,3}-[A-Za-z])))[^{{space}}\"',;<>]{3,}[^{{space}}\"',;<>.\u3002][.\u3002]?))",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "api key",
+    "access key",
+    "access key secret",
+    "client secret",
+    "secret key",
+    "\u5bc6\u94a5"
+   ]
+  },
+  {
+   "kind": "session_token",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![A-Za-z0-9])(?:[rR][eE][fF][rR][eE][sS\u017f][hH][ _-]?[tT][oO][kK\u212a][eE][nN]|[sS\u017f][eE][sS\u017f][sS\u017f][iI\u0130\u0131][oO][nN][ _-]?[tT][oO][kK\u212a][eE][nN]|[aA][cC][cC][eE][sS\u017f][sS\u017f][ _-]?[tT][oO][kK\u212a][eE][nN]|[aA][uU][tT][hH][ _-]?[tT][oO][kK\u212a][eE][nN])[\"'\u201d\u2019\u00bb\\]\u300d\u300f\uff09\u3011`*_~]{0,4}(?:[ \t]+(?:(?:[aA][lL][wW][aA][yY][sS\u017f]|[aA][gG][aA][iI\u0130\u0131][nN]|[sS\u017f][tT][iI\u0130\u0131][lL][lL]|[jJ][uU][sS\u017f][tT]|[nN][oO][wW])|[{{letter}}]+[lL][yY])(?![{{word}}])|[ \t]+(?!(?:[aA][lL][tT][hH][oO][uU][gG][hH]|[bB][eE][cC][aA][uU][sS\u017f][eE]|[wW][hH][iI\u0130\u0131][lL][eE]|[wW][hH][eE][nN]|[aA][nN][dD]|[bB][uU][tT]|[iI\u0130\u0131][fF]|[iI\u0130\u0131][sS\u017f]|[oO][rR]|[sS\u017f][oO])(?![{{word}}]))(?:[tT][hH][eE][iI\u0130\u0131][rR]|[wW][hH][iI\u0130\u0131][cC][hH]|[fF][rR][oO][mM]|[tT][hH][aA][tT]|[tT][hH][eE][yY]|[wW][iI\u0130\u0131][tT][hH]|[yY][oO][uU][rR]|[fF][oO][rR]|[hH][eE][rR]|[hH][iI\u0130\u0131][sS\u017f]|[oO][uU][rR]|[sS\u017f][hH][eE]|[tT][hH][eE]|[yY][oO][uU]|[aA][tT]|[hH][eE]|[iI\u0130\u0131][nN]|[mM][yY]|[oO][fF]|[oO][nN]|[tT][oO]|[wW][eE]|[iI\u0130\u0131])(?![{{word}}'-])(?:[ \t]+(?!(?:[aA][lL][tT][hH][oO][uU][gG][hH]|[bB][eE][cC][aA][uU][sS\u017f][eE]|[wW][hH][iI\u0130\u0131][lL][eE]|[wW][hH][eE][nN]|[aA][nN][dD]|[bB][uU][tT]|[iI\u0130\u0131][fF]|[iI\u0130\u0131][sS\u017f]|[oO][rR]|[sS\u017f][oO])(?![{{word}}]))[{{letter}}{{digit}}\u0001_'-]+){1,4}?)??(?:[{{space}}]+(?:[wW][oO][uU][lL][dD][{{space}}]+[hH][aA][vV][eE][{{space}}]+[bB][eE][eE][nN]|[hH][aA][sS\u017f][{{space}}]+[cC][hH][aA][nN][gG][eE][dD][{{space}}]+[tT][oO]|[wW][aA][sS\u017f][{{space}}]+[cC][hH][aA][nN][gG][eE][dD][{{space}}]+[tT][oO]|[wW][iI\u0130\u0131][lL][lL][{{space}}]+[hH][aA][vV][eE][{{space}}]+[bB][eE][eE][nN]|[cC][hH][aA][nN][gG][eE][dD][{{space}}]+[tT][oO]|[hH][aA][sS\u017f][{{space}}]+[bB][eE][cC][oO][mM][eE]|[uU][sS\u017f][eE][dD][{{space}}]+[tT][oO][{{space}}]+[bB][eE]|[wW][aA][sS\u017f][{{space}}]+[sS\u017f][eE][tT][{{space}}]+[tT][oO]|[iI\u0130\u0131][sS\u017f][{{space}}]+[sS\u017f][eE][tT][{{space}}]+[tT][oO]|[hH][aA][dD][{{space}}]+[bB][eE][eE][nN]|[hH][aA][sS\u017f][{{space}}]+[bB][eE][eE][nN]|[wW][oO][uU][lL][dD][{{space}}]+[bB][eE]|[wW][iI\u0130\u0131][lL][lL][{{space}}]+[bB][eE]|[bB][eE][cC][aA][mM][eE]|[wW][eE][rR][eE]|[wW][aA][sS\u017f]|[iI\u0130\u0131][sS\u017f])(?![{{word}}]))(?:[ \t]+(?:(?:[aA][lL][wW][aA][yY][sS\u017f]|[aA][gG][aA][iI\u0130\u0131][nN]|[sS\u017f][tT][iI\u0130\u0131][lL][lL]|[jJ][uU][sS\u017f][tT]|[nN][oO][wW])|[{{letter}}]+[lL][yY])(?![{{word}}]))?(?:[{{space}}]*[:\uff1a])?[{{space}}]*(?:[\"'\u201c\u2018\u300c\u300e\u00ab]([^\"'\u201d\u2019\u300d\u300f\u00bb\\r\\n]{1,2048})[\"'\u201d\u2019\u300d\u300f\u00bb]|(?=[^{{space}}\"',;<>]*?[A-Za-z])((?=[^{{space}}\"',;<>]*?(?:[#-&+=@^|]|\\\\(?=[A-Za-z0-9])|[a-z][A-Z]|[!?_](?=[A-Za-z])|(?<=[A-Za-z])[!?]|(?<=[A-Za-z-])[{{digit}}]|[{{digit}}](?![{{digit}}]{0,3}-[A-Za-z])))[^{{space}}\"',;<>]{3,}[^{{space}}\"',;<>.\u3002][.\u3002]?))",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "session token",
+    "auth token",
+    "refresh token",
+    "access token"
+   ]
+  },
+  {
+   "kind": "session_token",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![{{word}}])(?:[rR][eE][sS\u017f][eE][tT][tT][iI\u0130\u0131][nN][gG]|[cC][hH][aA][nN][gG][iI\u0130\u0131][nN][gG]|[cC][hH][aA][nN][gG][eE][dD]|[cC][hH][aA][nN][gG][eE][sS\u017f]|[sS\u017f][eE][tT][tT][iI\u0130\u0131][nN][gG]|[cC][hH][aA][nN][gG][eE]|[rR][eE][sS\u017f][eE][tT]|[sS\u017f][eE][tT])(?:(?!(?<=\u0001)[{{space}}]*\\n)[{{space}}]+(?!(?:[aA][lL][tT][hH][oO][uU][gG][hH]|[bB][eE][cC][aA][uU][sS\u017f][eE]|[wW][hH][iI\u0130\u0131][lL][eE]|[wW][hH][eE][nN]|[aA][nN][dD]|[bB][uU][tT]|[iI\u0130\u0131][fF]|[oO][rR]|[sS\u017f][oO])(?![{{word}}]))[^{{space}}\u0000.!?;:,\u060c\u061b\u061f\u0964\u3001\u3002\uff01\uff0c\uff1f]+){0,5}?[ \t]+(?<![A-Za-z0-9])(?:[rR][eE][fF][rR][eE][sS\u017f][hH][ _-]?[tT][oO][kK\u212a][eE][nN]|[sS\u017f][eE][sS\u017f][sS\u017f][iI\u0130\u0131][oO][nN][ _-]?[tT][oO][kK\u212a][eE][nN]|[aA][cC][cC][eE][sS\u017f][sS\u017f][ _-]?[tT][oO][kK\u212a][eE][nN]|[aA][uU][tT][hH][ _-]?[tT][oO][kK\u212a][eE][nN])(?:[ \t]+(?:(?:[aA][lL][wW][aA][yY][sS\u017f]|[aA][gG][aA][iI\u0130\u0131][nN]|[sS\u017f][tT][iI\u0130\u0131][lL][lL]|[jJ][uU][sS\u017f][tT]|[nN][oO][wW])|[{{letter}}]+[lL][yY])(?![{{word}}])|[ \t]+(?!(?:[aA][lL][tT][hH][oO][uU][gG][hH]|[bB][eE][cC][aA][uU][sS\u017f][eE]|[wW][hH][iI\u0130\u0131][lL][eE]|[wW][hH][eE][nN]|[aA][nN][dD]|[bB][uU][tT]|[iI\u0130\u0131][fF]|[iI\u0130\u0131][sS\u017f]|[oO][rR]|[sS\u017f][oO]|[tT][oO])(?![{{word}}]))(?:[tT][hH][eE][iI\u0130\u0131][rR]|[wW][hH][iI\u0130\u0131][cC][hH]|[fF][rR][oO][mM]|[tT][hH][aA][tT]|[tT][hH][eE][yY]|[wW][iI\u0130\u0131][tT][hH]|[yY][oO][uU][rR]|[fF][oO][rR]|[hH][eE][rR]|[hH][iI\u0130\u0131][sS\u017f]|[oO][uU][rR]|[sS\u017f][hH][eE]|[tT][hH][eE]|[yY][oO][uU]|[aA][tT]|[hH][eE]|[iI\u0130\u0131][nN]|[mM][yY]|[oO][fF]|[oO][nN]|[tT][oO]|[wW][eE]|[iI\u0130\u0131])(?![{{word}}'-])(?:[ \t]+(?!(?:[aA][lL][tT][hH][oO][uU][gG][hH]|[bB][eE][cC][aA][uU][sS\u017f][eE]|[wW][hH][iI\u0130\u0131][lL][eE]|[wW][hH][eE][nN]|[aA][nN][dD]|[bB][uU][tT]|[iI\u0130\u0131][fF]|[iI\u0130\u0131][sS\u017f]|[oO][rR]|[sS\u017f][oO]|[tT][oO])(?![{{word}}]))[{{letter}}{{digit}}\u0001_'-]+){1,4}?)??[ \t]+[tT][oO](?![{{word}}])[{{space}}]*(?:[\"'\u201c\u2018\u300c\u300e\u00ab]([^\"'\u201d\u2019\u300d\u300f\u00bb\\r\\n]{1,2048})[\"'\u201d\u2019\u300d\u300f\u00bb]|(?=[^{{space}}\"',;<>]*?[A-Za-z])((?=[^{{space}}\"',;<>]*?(?:[#-&+=@^|]|\\\\(?=[A-Za-z0-9])|[a-z][A-Z]|[!?_](?=[A-Za-z])|(?<=[A-Za-z])[!?]|(?<=[A-Za-z-])[{{digit}}]|[{{digit}}](?![{{digit}}]{0,3}-[A-Za-z])))[^{{space}}\"',;<>]{3,}[^{{space}}\"',;<>.\u3002][.\u3002]?))",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "session token",
+    "auth token",
+    "refresh token",
+    "access token"
+   ]
+  },
+  {
+   "kind": "verification_code",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![A-Za-z0-9])(?:[oO][nN][eE][ _-]?[tT][iI\u0130\u0131][mM][eE][ _-]?[pP][aA][sS\u017f][sS\u017f][wW][oO][rR][dD]|[vV][eE][rR][iI\u0130\u0131][fF][iI\u0130\u0131][cC][aA][tT][iI\u0130\u0131][oO][nN][ _-]?[cC][oO][dD][eE]|[oO][nN][eE][ _-]?[tT][iI\u0130\u0131][mM][eE][ _-]?[cC][oO][dD][eE]|[pP][iI\u0130\u0131][nN][ _-]?[nN][uU][mM][bB][eE][rR]|[pP][aA][sS\u017f][sS\u017f][cC][oO][dD][eE]|[pP][iI\u0130\u0131][nN][ _-]?[cC][oO][dD][eE]|[oO][tT][pP]|[pP][iI\u0130\u0131][nN]|\u9a8c\u8bc1\u7801)[\"'\u201d\u2019\u00bb\\]\u300d\u300f\uff09\u3011`*_~)]{0,4}[{{space}}]*(?:(?:(?<![{{word}}])[iI\u0130\u0131][sS\u017f](?![{{word}}])[{{space}}]*)?[:=\uff1a\uff1d]|(?<![{{word}}])[iI\u0130\u0131][sS\u017f](?![{{word}}])(?![{{space}}]*[:=\uff1a\uff1d]))[{{space}}\"'\u201c\u201d\u2018\u2019\u00ab\u00bb()\\[\\]{}<>\u300c\u300d\u300e\u300f\uff08\uff09\u3010\u3011`*_~]*([0-9]{4,10})(?![0-9])",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "otp",
+    "verification code",
+    "one time password",
+    "one time code",
+    "\u9a8c\u8bc1\u7801",
+    "pin",
+    "pin code",
+    "pin number",
+    "passcode"
+   ]
+  },
+  {
+   "kind": "verification_code",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![A-Za-z0-9_])(?:[oO][nN][eE][ _-]?[tT][iI\u0130\u0131][mM][eE][ _-]?[pP][aA][sS\u017f][sS\u017f][wW][oO][rR][dD]|[vV][eE][rR][iI\u0130\u0131][fF][iI\u0130\u0131][cC][aA][tT][iI\u0130\u0131][oO][nN][ _-]?[cC][oO][dD][eE]|[oO][nN][eE][ _-]?[tT][iI\u0130\u0131][mM][eE][ _-]?[cC][oO][dD][eE]|[pP][iI\u0130\u0131][nN][ _-]?[nN][uU][mM][bB][eE][rR]|[pP][aA][sS\u017f][sS\u017f][cC][oO][dD][eE]|[pP][iI\u0130\u0131][nN][ _-]?[cC][oO][dD][eE]|[oO][tT][pP]|[pP][iI\u0130\u0131][nN]|\u9a8c\u8bc1\u7801)[{{space}}]*[\"'\u201c\u2018\u00ab(\\[{<\u300c\u300e\uff08\u3010`*]{0,4}([0-9]{4,10})(?![0-9])",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "otp",
+    "verification code",
+    "one time password",
+    "one time code",
+    "\u9a8c\u8bc1\u7801",
+    "pin",
+    "pin code",
+    "pin number",
+    "passcode"
+   ]
+  },
+  {
+   "kind": "verification_code",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![A-Za-z0-9])(?:[oO][nN][eE][ _-]?[tT][iI\u0130\u0131][mM][eE][ _-]?[pP][aA][sS\u017f][sS\u017f][wW][oO][rR][dD]|[vV][eE][rR][iI\u0130\u0131][fF][iI\u0130\u0131][cC][aA][tT][iI\u0130\u0131][oO][nN][ _-]?[cC][oO][dD][eE]|[oO][nN][eE][ _-]?[tT][iI\u0130\u0131][mM][eE][ _-]?[cC][oO][dD][eE]|[pP][iI\u0130\u0131][nN][ _-]?[nN][uU][mM][bB][eE][rR]|[pP][aA][sS\u017f][sS\u017f][cC][oO][dD][eE]|[pP][iI\u0130\u0131][nN][ _-]?[cC][oO][dD][eE]|[oO][tT][pP]|[pP][iI\u0130\u0131][nN]|\u9a8c\u8bc1\u7801)(?!(?<=[Pp]in)[ \t]+(?!(?:[fF][oO][rR]|[oO][fF]|[tT][oO])[ \t])(?:[tT][hH][eE][iI\u0130\u0131][rR]|[wW][hH][iI\u0130\u0131][cC][hH]|[fF][rR][oO][mM]|[tT][hH][aA][tT]|[tT][hH][eE][yY]|[wW][iI\u0130\u0131][tT][hH]|[yY][oO][uU][rR]|[fF][oO][rR]|[hH][eE][rR]|[hH][iI\u0130\u0131][sS\u017f]|[oO][uU][rR]|[sS\u017f][hH][eE]|[tT][hH][eE]|[yY][oO][uU]|[aA][tT]|[hH][eE]|[iI\u0130\u0131][nN]|[mM][yY]|[oO][fF]|[oO][nN]|[tT][oO]|[wW][eE]|[iI\u0130\u0131])(?![{{word}}]))[\"'\u201d\u2019\u00bb\\]\u300d\u300f\uff09\u3011`*_~)]{0,4}[ \t]+(?!(?:[aA][lL][tT][hH][oO][uU][gG][hH]|[bB][eE][cC][aA][uU][sS\u017f][eE]|[wW][hH][iI\u0130\u0131][lL][eE]|[wW][hH][eE][nN]|[aA][nN][dD]|[bB][uU][tT]|[iI\u0130\u0131][fF]|[iI\u0130\u0131][sS\u017f]|[oO][rR]|[sS\u017f][oO])(?![{{word}}]))(?:[tT][hH][eE][iI\u0130\u0131][rR]|[wW][hH][iI\u0130\u0131][cC][hH]|[fF][rR][oO][mM]|[tT][hH][aA][tT]|[tT][hH][eE][yY]|[wW][iI\u0130\u0131][tT][hH]|[yY][oO][uU][rR]|[fF][oO][rR]|[hH][eE][rR]|[hH][iI\u0130\u0131][sS\u017f]|[oO][uU][rR]|[sS\u017f][hH][eE]|[tT][hH][eE]|[yY][oO][uU]|[aA][tT]|[hH][eE]|[iI\u0130\u0131][nN]|[mM][yY]|[oO][fF]|[oO][nN]|[tT][oO]|[wW][eE]|[iI\u0130\u0131])(?![{{word}}'-])(?:[ \t]+(?!(?:[aA][lL][tT][hH][oO][uU][gG][hH]|[bB][eE][cC][aA][uU][sS\u017f][eE]|[wW][hH][iI\u0130\u0131][lL][eE]|[wW][hH][eE][nN]|[aA][nN][dD]|[bB][uU][tT]|[iI\u0130\u0131][fF]|[iI\u0130\u0131][sS\u017f]|[oO][rR]|[sS\u017f][oO])(?![{{word}}]))[{{letter}}{{digit}}\u0001_'-]+){1,4}?[\"'\u201d\u2019\u00bb\\]\u300d\u300f\uff09\u3011`*_~]{0,4}[{{space}}]*[:=\uff1a\uff1d][{{space}}\"'\u201c\u201d\u2018\u2019\u00ab\u00bb()\\[\\]{}<>\u300c\u300d\u300e\u300f\uff08\uff09\u3010\u3011`*_~]*([0-9]{4,10})(?![0-9])(?![-.:\\/]?[0-9A-Za-z])",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "otp",
+    "verification code",
+    "one time password",
+    "one time code",
+    "\u9a8c\u8bc1\u7801",
+    "pin",
+    "pin code",
+    "pin number",
+    "passcode"
+   ]
+  },
+  {
+   "kind": "verification_code",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![A-Za-z0-9])(?:[oO][nN][eE][ _-]?[tT][iI\u0130\u0131][mM][eE][ _-]?[pP][aA][sS\u017f][sS\u017f][wW][oO][rR][dD]|[vV][eE][rR][iI\u0130\u0131][fF][iI\u0130\u0131][cC][aA][tT][iI\u0130\u0131][oO][nN][ _-]?[cC][oO][dD][eE]|[oO][nN][eE][ _-]?[tT][iI\u0130\u0131][mM][eE][ _-]?[cC][oO][dD][eE]|[pP][iI\u0130\u0131][nN][ _-]?[nN][uU][mM][bB][eE][rR]|[pP][aA][sS\u017f][sS\u017f][cC][oO][dD][eE]|[pP][iI\u0130\u0131][nN][ _-]?[cC][oO][dD][eE]|[oO][tT][pP]|[pP][iI\u0130\u0131][nN]|\u9a8c\u8bc1\u7801)(?!(?<=[Pp]in)[ \t]+(?!(?:[fF][oO][rR]|[oO][fF]|[tT][oO])[ \t])(?:[tT][hH][eE][iI\u0130\u0131][rR]|[wW][hH][iI\u0130\u0131][cC][hH]|[fF][rR][oO][mM]|[tT][hH][aA][tT]|[tT][hH][eE][yY]|[wW][iI\u0130\u0131][tT][hH]|[yY][oO][uU][rR]|[fF][oO][rR]|[hH][eE][rR]|[hH][iI\u0130\u0131][sS\u017f]|[oO][uU][rR]|[sS\u017f][hH][eE]|[tT][hH][eE]|[yY][oO][uU]|[aA][tT]|[hH][eE]|[iI\u0130\u0131][nN]|[mM][yY]|[oO][fF]|[oO][nN]|[tT][oO]|[wW][eE]|[iI\u0130\u0131])(?![{{word}}]))[\"'\u201d\u2019\u00bb\\]\u300d\u300f\uff09\u3011`*_~]{0,4}(?:[ \t]+(?:(?:[aA][lL][wW][aA][yY][sS\u017f]|[aA][gG][aA][iI\u0130\u0131][nN]|[sS\u017f][tT][iI\u0130\u0131][lL][lL]|[jJ][uU][sS\u017f][tT]|[nN][oO][wW])|[{{letter}}]+[lL][yY])(?![{{word}}])|[ \t]+(?!(?:[aA][lL][tT][hH][oO][uU][gG][hH]|[bB][eE][cC][aA][uU][sS\u017f][eE]|[wW][hH][iI\u0130\u0131][lL][eE]|[wW][hH][eE][nN]|[aA][nN][dD]|[bB][uU][tT]|[iI\u0130\u0131][fF]|[iI\u0130\u0131][sS\u017f]|[oO][rR]|[sS\u017f][oO])(?![{{word}}]))(?:[tT][hH][eE][iI\u0130\u0131][rR]|[wW][hH][iI\u0130\u0131][cC][hH]|[fF][rR][oO][mM]|[tT][hH][aA][tT]|[tT][hH][eE][yY]|[wW][iI\u0130\u0131][tT][hH]|[yY][oO][uU][rR]|[fF][oO][rR]|[hH][eE][rR]|[hH][iI\u0130\u0131][sS\u017f]|[oO][uU][rR]|[sS\u017f][hH][eE]|[tT][hH][eE]|[yY][oO][uU]|[aA][tT]|[hH][eE]|[iI\u0130\u0131][nN]|[mM][yY]|[oO][fF]|[oO][nN]|[tT][oO]|[wW][eE]|[iI\u0130\u0131])(?![{{word}}'-])(?:[ \t]+(?!(?:[aA][lL][tT][hH][oO][uU][gG][hH]|[bB][eE][cC][aA][uU][sS\u017f][eE]|[wW][hH][iI\u0130\u0131][lL][eE]|[wW][hH][eE][nN]|[aA][nN][dD]|[bB][uU][tT]|[iI\u0130\u0131][fF]|[iI\u0130\u0131][sS\u017f]|[oO][rR]|[sS\u017f][oO])(?![{{word}}]))[{{letter}}{{digit}}\u0001_'-]+){1,4}?)??(?:[{{space}}]+(?:[wW][oO][uU][lL][dD][{{space}}]+[hH][aA][vV][eE][{{space}}]+[bB][eE][eE][nN]|[hH][aA][sS\u017f][{{space}}]+[cC][hH][aA][nN][gG][eE][dD][{{space}}]+[tT][oO]|[wW][aA][sS\u017f][{{space}}]+[cC][hH][aA][nN][gG][eE][dD][{{space}}]+[tT][oO]|[wW][iI\u0130\u0131][lL][lL][{{space}}]+[hH][aA][vV][eE][{{space}}]+[bB][eE][eE][nN]|[cC][hH][aA][nN][gG][eE][dD][{{space}}]+[tT][oO]|[hH][aA][sS\u017f][{{space}}]+[bB][eE][cC][oO][mM][eE]|[uU][sS\u017f][eE][dD][{{space}}]+[tT][oO][{{space}}]+[bB][eE]|[wW][aA][sS\u017f][{{space}}]+[sS\u017f][eE][tT][{{space}}]+[tT][oO]|[iI\u0130\u0131][sS\u017f][{{space}}]+[sS\u017f][eE][tT][{{space}}]+[tT][oO]|[hH][aA][dD][{{space}}]+[bB][eE][eE][nN]|[hH][aA][sS\u017f][{{space}}]+[bB][eE][eE][nN]|[wW][oO][uU][lL][dD][{{space}}]+[bB][eE]|[wW][iI\u0130\u0131][lL][lL][{{space}}]+[bB][eE]|[bB][eE][cC][aA][mM][eE]|[wW][eE][rR][eE]|[wW][aA][sS\u017f]|[iI\u0130\u0131][sS\u017f])(?![{{word}}]))(?:[ \t]+(?:(?:[aA][lL][wW][aA][yY][sS\u017f]|[aA][gG][aA][iI\u0130\u0131][nN]|[sS\u017f][tT][iI\u0130\u0131][lL][lL]|[jJ][uU][sS\u017f][tT]|[nN][oO][wW])|[{{letter}}]+[lL][yY])(?![{{word}}]))?(?:[{{space}}]*[:\uff1a])?[{{space}}\"'\u201c\u201d\u2018\u2019\u00ab\u00bb()\\[\\]{}<>\u300c\u300d\u300e\u300f\uff08\uff09\u3010\u3011`*_~]*([0-9]{4,10})(?![0-9])(?![-.:\\/]?[0-9A-Za-z])",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "otp",
+    "verification code",
+    "one time password",
+    "one time code",
+    "\u9a8c\u8bc1\u7801",
+    "pin",
+    "pin code",
+    "pin number",
+    "passcode"
+   ]
+  },
+  {
+   "kind": "verification_code",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![{{word}}])(?:[rR][eE][sS\u017f][eE][tT][tT][iI\u0130\u0131][nN][gG]|[cC][hH][aA][nN][gG][iI\u0130\u0131][nN][gG]|[cC][hH][aA][nN][gG][eE][dD]|[cC][hH][aA][nN][gG][eE][sS\u017f]|[sS\u017f][eE][tT][tT][iI\u0130\u0131][nN][gG]|[cC][hH][aA][nN][gG][eE]|[rR][eE][sS\u017f][eE][tT]|[sS\u017f][eE][tT])(?:(?!(?<=\u0001)[{{space}}]*\\n)[{{space}}]+(?!(?:[aA][lL][tT][hH][oO][uU][gG][hH]|[bB][eE][cC][aA][uU][sS\u017f][eE]|[wW][hH][iI\u0130\u0131][lL][eE]|[wW][hH][eE][nN]|[aA][nN][dD]|[bB][uU][tT]|[iI\u0130\u0131][fF]|[oO][rR]|[sS\u017f][oO])(?![{{word}}]))[^{{space}}\u0000.!?;:,\u060c\u061b\u061f\u0964\u3001\u3002\uff01\uff0c\uff1f]+){0,5}?[ \t]+(?<![A-Za-z0-9])(?:[oO][nN][eE][ _-]?[tT][iI\u0130\u0131][mM][eE][ _-]?[pP][aA][sS\u017f][sS\u017f][wW][oO][rR][dD]|[vV][eE][rR][iI\u0130\u0131][fF][iI\u0130\u0131][cC][aA][tT][iI\u0130\u0131][oO][nN][ _-]?[cC][oO][dD][eE]|[oO][nN][eE][ _-]?[tT][iI\u0130\u0131][mM][eE][ _-]?[cC][oO][dD][eE]|[pP][iI\u0130\u0131][nN][ _-]?[nN][uU][mM][bB][eE][rR]|[pP][aA][sS\u017f][sS\u017f][cC][oO][dD][eE]|[pP][iI\u0130\u0131][nN][ _-]?[cC][oO][dD][eE]|[oO][tT][pP]|[pP][iI\u0130\u0131][nN]|\u9a8c\u8bc1\u7801)(?!(?<=[Pp]in)[ \t]+(?!(?:[fF][oO][rR]|[oO][fF]|[tT][oO])[ \t])(?:[tT][hH][eE][iI\u0130\u0131][rR]|[wW][hH][iI\u0130\u0131][cC][hH]|[fF][rR][oO][mM]|[tT][hH][aA][tT]|[tT][hH][eE][yY]|[wW][iI\u0130\u0131][tT][hH]|[yY][oO][uU][rR]|[fF][oO][rR]|[hH][eE][rR]|[hH][iI\u0130\u0131][sS\u017f]|[oO][uU][rR]|[sS\u017f][hH][eE]|[tT][hH][eE]|[yY][oO][uU]|[aA][tT]|[hH][eE]|[iI\u0130\u0131][nN]|[mM][yY]|[oO][fF]|[oO][nN]|[tT][oO]|[wW][eE]|[iI\u0130\u0131])(?![{{word}}]))(?:[ \t]+(?:(?:[aA][lL][wW][aA][yY][sS\u017f]|[aA][gG][aA][iI\u0130\u0131][nN]|[sS\u017f][tT][iI\u0130\u0131][lL][lL]|[jJ][uU][sS\u017f][tT]|[nN][oO][wW])|[{{letter}}]+[lL][yY])(?![{{word}}])|[ \t]+(?!(?:[aA][lL][tT][hH][oO][uU][gG][hH]|[bB][eE][cC][aA][uU][sS\u017f][eE]|[wW][hH][iI\u0130\u0131][lL][eE]|[wW][hH][eE][nN]|[aA][nN][dD]|[bB][uU][tT]|[iI\u0130\u0131][fF]|[iI\u0130\u0131][sS\u017f]|[oO][rR]|[sS\u017f][oO]|[tT][oO])(?![{{word}}]))(?:[tT][hH][eE][iI\u0130\u0131][rR]|[wW][hH][iI\u0130\u0131][cC][hH]|[fF][rR][oO][mM]|[tT][hH][aA][tT]|[tT][hH][eE][yY]|[wW][iI\u0130\u0131][tT][hH]|[yY][oO][uU][rR]|[fF][oO][rR]|[hH][eE][rR]|[hH][iI\u0130\u0131][sS\u017f]|[oO][uU][rR]|[sS\u017f][hH][eE]|[tT][hH][eE]|[yY][oO][uU]|[aA][tT]|[hH][eE]|[iI\u0130\u0131][nN]|[mM][yY]|[oO][fF]|[oO][nN]|[tT][oO]|[wW][eE]|[iI\u0130\u0131])(?![{{word}}'-])(?:[ \t]+(?!(?:[aA][lL][tT][hH][oO][uU][gG][hH]|[bB][eE][cC][aA][uU][sS\u017f][eE]|[wW][hH][iI\u0130\u0131][lL][eE]|[wW][hH][eE][nN]|[aA][nN][dD]|[bB][uU][tT]|[iI\u0130\u0131][fF]|[iI\u0130\u0131][sS\u017f]|[oO][rR]|[sS\u017f][oO]|[tT][oO])(?![{{word}}]))[{{letter}}{{digit}}\u0001_'-]+){1,4}?)??[ \t]+[tT][oO](?![{{word}}])[{{space}}\"'\u201c\u201d\u2018\u2019\u00ab\u00bb()\\[\\]{}<>\u300c\u300d\u300e\u300f\uff08\uff09\u3010\u3011`*_~]*([0-9]{4,10})(?![0-9])(?![-.:\\/]?[0-9A-Za-z])",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "otp",
+    "verification code",
+    "one time password",
+    "one time code",
+    "\u9a8c\u8bc1\u7801",
+    "pin",
+    "pin code",
+    "pin number",
+    "passcode"
+   ]
+  },
+  {
+   "kind": "verification_code",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![A-Za-z0-9])(?:[cC][vV][cC]2[ _-]?[nN][uU][mM][bB][eE][rR]|[cC][vV][vV]2[ _-]?[nN][uU][mM][bB][eE][rR]|[cC][vV][cC][ _-]?[nN][uU][mM][bB][eE][rR]|[cC][vV][vV][ _-]?[nN][uU][mM][bB][eE][rR]|[cC][vV][cC]2[ _-]?[cC][oO][dD][eE]|[cC][vV][vV]2[ _-]?[cC][oO][dD][eE]|[cC][vV][cC][ _-]?[cC][oO][dD][eE]|[cC][vV][vV][ _-]?[cC][oO][dD][eE]|[cC][vV][cC]2|[cC][vV][vV]2|[cC][vV][cC]|[cC][vV][vV])[\"'\u201d\u2019\u00bb\\]\u300d\u300f\uff09\u3011`*_~)]{0,4}[{{space}}]*(?:(?:(?<![{{word}}])[iI\u0130\u0131][sS\u017f](?![{{word}}])[{{space}}]*)?[:=\uff1a\uff1d]|(?<![{{word}}])[iI\u0130\u0131][sS\u017f](?![{{word}}])(?![{{space}}]*[:=\uff1a\uff1d]))[{{space}}\"'\u201c\u201d\u2018\u2019\u00ab\u00bb()\\[\\]{}<>\u300c\u300d\u300e\u300f\uff08\uff09\u3010\u3011`*_~]*([0-9]{3,4})(?![0-9])",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "cvv",
+    "cvv code",
+    "cvv number",
+    "cvv2",
+    "cvv2 code",
+    "cvv2 number",
+    "cvc",
+    "cvc code",
+    "cvc number",
+    "cvc2",
+    "cvc2 code",
+    "cvc2 number"
+   ]
+  },
+  {
+   "kind": "verification_code",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![A-Za-z0-9_])(?:[cC][vV][cC]2[ _-]?[nN][uU][mM][bB][eE][rR]|[cC][vV][vV]2[ _-]?[nN][uU][mM][bB][eE][rR]|[cC][vV][cC][ _-]?[nN][uU][mM][bB][eE][rR]|[cC][vV][vV][ _-]?[nN][uU][mM][bB][eE][rR]|[cC][vV][cC]2[ _-]?[cC][oO][dD][eE]|[cC][vV][vV]2[ _-]?[cC][oO][dD][eE]|[cC][vV][cC][ _-]?[cC][oO][dD][eE]|[cC][vV][vV][ _-]?[cC][oO][dD][eE]|[cC][vV][cC]2|[cC][vV][vV]2|[cC][vV][cC]|[cC][vV][vV])[{{space}}]*[\"'\u201c\u2018\u00ab(\\[{<\u300c\u300e\uff08\u3010`*]{0,4}([0-9]{3,4})(?![0-9])",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "cvv",
+    "cvv code",
+    "cvv number",
+    "cvv2",
+    "cvv2 code",
+    "cvv2 number",
+    "cvc",
+    "cvc code",
+    "cvc number",
+    "cvc2",
+    "cvc2 code",
+    "cvc2 number"
+   ]
+  },
+  {
+   "kind": "verification_code",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![A-Za-z0-9])(?:[cC][vV][cC]2[ _-]?[nN][uU][mM][bB][eE][rR]|[cC][vV][vV]2[ _-]?[nN][uU][mM][bB][eE][rR]|[cC][vV][cC][ _-]?[nN][uU][mM][bB][eE][rR]|[cC][vV][vV][ _-]?[nN][uU][mM][bB][eE][rR]|[cC][vV][cC]2[ _-]?[cC][oO][dD][eE]|[cC][vV][vV]2[ _-]?[cC][oO][dD][eE]|[cC][vV][cC][ _-]?[cC][oO][dD][eE]|[cC][vV][vV][ _-]?[cC][oO][dD][eE]|[cC][vV][cC]2|[cC][vV][vV]2|[cC][vV][cC]|[cC][vV][vV])(?!(?<=[Pp]in)[ \t]+(?!(?:[fF][oO][rR]|[oO][fF]|[tT][oO])[ \t])(?:[tT][hH][eE][iI\u0130\u0131][rR]|[wW][hH][iI\u0130\u0131][cC][hH]|[fF][rR][oO][mM]|[tT][hH][aA][tT]|[tT][hH][eE][yY]|[wW][iI\u0130\u0131][tT][hH]|[yY][oO][uU][rR]|[fF][oO][rR]|[hH][eE][rR]|[hH][iI\u0130\u0131][sS\u017f]|[oO][uU][rR]|[sS\u017f][hH][eE]|[tT][hH][eE]|[yY][oO][uU]|[aA][tT]|[hH][eE]|[iI\u0130\u0131][nN]|[mM][yY]|[oO][fF]|[oO][nN]|[tT][oO]|[wW][eE]|[iI\u0130\u0131])(?![{{word}}]))[\"'\u201d\u2019\u00bb\\]\u300d\u300f\uff09\u3011`*_~)]{0,4}[ \t]+(?!(?:[aA][lL][tT][hH][oO][uU][gG][hH]|[bB][eE][cC][aA][uU][sS\u017f][eE]|[wW][hH][iI\u0130\u0131][lL][eE]|[wW][hH][eE][nN]|[aA][nN][dD]|[bB][uU][tT]|[iI\u0130\u0131][fF]|[iI\u0130\u0131][sS\u017f]|[oO][rR]|[sS\u017f][oO])(?![{{word}}]))(?:[tT][hH][eE][iI\u0130\u0131][rR]|[wW][hH][iI\u0130\u0131][cC][hH]|[fF][rR][oO][mM]|[tT][hH][aA][tT]|[tT][hH][eE][yY]|[wW][iI\u0130\u0131][tT][hH]|[yY][oO][uU][rR]|[fF][oO][rR]|[hH][eE][rR]|[hH][iI\u0130\u0131][sS\u017f]|[oO][uU][rR]|[sS\u017f][hH][eE]|[tT][hH][eE]|[yY][oO][uU]|[aA][tT]|[hH][eE]|[iI\u0130\u0131][nN]|[mM][yY]|[oO][fF]|[oO][nN]|[tT][oO]|[wW][eE]|[iI\u0130\u0131])(?![{{word}}'-])(?:[ \t]+(?!(?:[aA][lL][tT][hH][oO][uU][gG][hH]|[bB][eE][cC][aA][uU][sS\u017f][eE]|[wW][hH][iI\u0130\u0131][lL][eE]|[wW][hH][eE][nN]|[aA][nN][dD]|[bB][uU][tT]|[iI\u0130\u0131][fF]|[iI\u0130\u0131][sS\u017f]|[oO][rR]|[sS\u017f][oO])(?![{{word}}]))[{{letter}}{{digit}}\u0001_'-]+){1,4}?[\"'\u201d\u2019\u00bb\\]\u300d\u300f\uff09\u3011`*_~]{0,4}[{{space}}]*[:=\uff1a\uff1d][{{space}}\"'\u201c\u201d\u2018\u2019\u00ab\u00bb()\\[\\]{}<>\u300c\u300d\u300e\u300f\uff08\uff09\u3010\u3011`*_~]*([0-9]{3,4})(?![0-9])(?![-.:\\/]?[0-9A-Za-z])",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "cvv",
+    "cvv code",
+    "cvv number",
+    "cvv2",
+    "cvv2 code",
+    "cvv2 number",
+    "cvc",
+    "cvc code",
+    "cvc number",
+    "cvc2",
+    "cvc2 code",
+    "cvc2 number"
+   ]
+  },
+  {
+   "kind": "verification_code",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![A-Za-z0-9])(?:[cC][vV][cC]2[ _-]?[nN][uU][mM][bB][eE][rR]|[cC][vV][vV]2[ _-]?[nN][uU][mM][bB][eE][rR]|[cC][vV][cC][ _-]?[nN][uU][mM][bB][eE][rR]|[cC][vV][vV][ _-]?[nN][uU][mM][bB][eE][rR]|[cC][vV][cC]2[ _-]?[cC][oO][dD][eE]|[cC][vV][vV]2[ _-]?[cC][oO][dD][eE]|[cC][vV][cC][ _-]?[cC][oO][dD][eE]|[cC][vV][vV][ _-]?[cC][oO][dD][eE]|[cC][vV][cC]2|[cC][vV][vV]2|[cC][vV][cC]|[cC][vV][vV])(?!(?<=[Pp]in)[ \t]+(?!(?:[fF][oO][rR]|[oO][fF]|[tT][oO])[ \t])(?:[tT][hH][eE][iI\u0130\u0131][rR]|[wW][hH][iI\u0130\u0131][cC][hH]|[fF][rR][oO][mM]|[tT][hH][aA][tT]|[tT][hH][eE][yY]|[wW][iI\u0130\u0131][tT][hH]|[yY][oO][uU][rR]|[fF][oO][rR]|[hH][eE][rR]|[hH][iI\u0130\u0131][sS\u017f]|[oO][uU][rR]|[sS\u017f][hH][eE]|[tT][hH][eE]|[yY][oO][uU]|[aA][tT]|[hH][eE]|[iI\u0130\u0131][nN]|[mM][yY]|[oO][fF]|[oO][nN]|[tT][oO]|[wW][eE]|[iI\u0130\u0131])(?![{{word}}]))[\"'\u201d\u2019\u00bb\\]\u300d\u300f\uff09\u3011`*_~]{0,4}(?:[ \t]+(?:(?:[aA][lL][wW][aA][yY][sS\u017f]|[aA][gG][aA][iI\u0130\u0131][nN]|[sS\u017f][tT][iI\u0130\u0131][lL][lL]|[jJ][uU][sS\u017f][tT]|[nN][oO][wW])|[{{letter}}]+[lL][yY])(?![{{word}}])|[ \t]+(?!(?:[aA][lL][tT][hH][oO][uU][gG][hH]|[bB][eE][cC][aA][uU][sS\u017f][eE]|[wW][hH][iI\u0130\u0131][lL][eE]|[wW][hH][eE][nN]|[aA][nN][dD]|[bB][uU][tT]|[iI\u0130\u0131][fF]|[iI\u0130\u0131][sS\u017f]|[oO][rR]|[sS\u017f][oO])(?![{{word}}]))(?:[tT][hH][eE][iI\u0130\u0131][rR]|[wW][hH][iI\u0130\u0131][cC][hH]|[fF][rR][oO][mM]|[tT][hH][aA][tT]|[tT][hH][eE][yY]|[wW][iI\u0130\u0131][tT][hH]|[yY][oO][uU][rR]|[fF][oO][rR]|[hH][eE][rR]|[hH][iI\u0130\u0131][sS\u017f]|[oO][uU][rR]|[sS\u017f][hH][eE]|[tT][hH][eE]|[yY][oO][uU]|[aA][tT]|[hH][eE]|[iI\u0130\u0131][nN]|[mM][yY]|[oO][fF]|[oO][nN]|[tT][oO]|[wW][eE]|[iI\u0130\u0131])(?![{{word}}'-])(?:[ \t]+(?!(?:[aA][lL][tT][hH][oO][uU][gG][hH]|[bB][eE][cC][aA][uU][sS\u017f][eE]|[wW][hH][iI\u0130\u0131][lL][eE]|[wW][hH][eE][nN]|[aA][nN][dD]|[bB][uU][tT]|[iI\u0130\u0131][fF]|[iI\u0130\u0131][sS\u017f]|[oO][rR]|[sS\u017f][oO])(?![{{word}}]))[{{letter}}{{digit}}\u0001_'-]+){1,4}?)??(?:[{{space}}]+(?:[wW][oO][uU][lL][dD][{{space}}]+[hH][aA][vV][eE][{{space}}]+[bB][eE][eE][nN]|[hH][aA][sS\u017f][{{space}}]+[cC][hH][aA][nN][gG][eE][dD][{{space}}]+[tT][oO]|[wW][aA][sS\u017f][{{space}}]+[cC][hH][aA][nN][gG][eE][dD][{{space}}]+[tT][oO]|[wW][iI\u0130\u0131][lL][lL][{{space}}]+[hH][aA][vV][eE][{{space}}]+[bB][eE][eE][nN]|[cC][hH][aA][nN][gG][eE][dD][{{space}}]+[tT][oO]|[hH][aA][sS\u017f][{{space}}]+[bB][eE][cC][oO][mM][eE]|[uU][sS\u017f][eE][dD][{{space}}]+[tT][oO][{{space}}]+[bB][eE]|[wW][aA][sS\u017f][{{space}}]+[sS\u017f][eE][tT][{{space}}]+[tT][oO]|[iI\u0130\u0131][sS\u017f][{{space}}]+[sS\u017f][eE][tT][{{space}}]+[tT][oO]|[hH][aA][dD][{{space}}]+[bB][eE][eE][nN]|[hH][aA][sS\u017f][{{space}}]+[bB][eE][eE][nN]|[wW][oO][uU][lL][dD][{{space}}]+[bB][eE]|[wW][iI\u0130\u0131][lL][lL][{{space}}]+[bB][eE]|[bB][eE][cC][aA][mM][eE]|[wW][eE][rR][eE]|[wW][aA][sS\u017f]|[iI\u0130\u0131][sS\u017f])(?![{{word}}]))(?:[ \t]+(?:(?:[aA][lL][wW][aA][yY][sS\u017f]|[aA][gG][aA][iI\u0130\u0131][nN]|[sS\u017f][tT][iI\u0130\u0131][lL][lL]|[jJ][uU][sS\u017f][tT]|[nN][oO][wW])|[{{letter}}]+[lL][yY])(?![{{word}}]))?(?:[{{space}}]*[:\uff1a])?[{{space}}\"'\u201c\u201d\u2018\u2019\u00ab\u00bb()\\[\\]{}<>\u300c\u300d\u300e\u300f\uff08\uff09\u3010\u3011`*_~]*([0-9]{3,4})(?![0-9])(?![-.:\\/]?[0-9A-Za-z])",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "cvv",
+    "cvv code",
+    "cvv number",
+    "cvv2",
+    "cvv2 code",
+    "cvv2 number",
+    "cvc",
+    "cvc code",
+    "cvc number",
+    "cvc2",
+    "cvc2 code",
+    "cvc2 number"
+   ]
+  },
+  {
+   "kind": "verification_code",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![{{word}}])(?:[rR][eE][sS\u017f][eE][tT][tT][iI\u0130\u0131][nN][gG]|[cC][hH][aA][nN][gG][iI\u0130\u0131][nN][gG]|[cC][hH][aA][nN][gG][eE][dD]|[cC][hH][aA][nN][gG][eE][sS\u017f]|[sS\u017f][eE][tT][tT][iI\u0130\u0131][nN][gG]|[cC][hH][aA][nN][gG][eE]|[rR][eE][sS\u017f][eE][tT]|[sS\u017f][eE][tT])(?:(?!(?<=\u0001)[{{space}}]*\\n)[{{space}}]+(?!(?:[aA][lL][tT][hH][oO][uU][gG][hH]|[bB][eE][cC][aA][uU][sS\u017f][eE]|[wW][hH][iI\u0130\u0131][lL][eE]|[wW][hH][eE][nN]|[aA][nN][dD]|[bB][uU][tT]|[iI\u0130\u0131][fF]|[oO][rR]|[sS\u017f][oO])(?![{{word}}]))[^{{space}}\u0000.!?;:,\u060c\u061b\u061f\u0964\u3001\u3002\uff01\uff0c\uff1f]+){0,5}?[ \t]+(?<![A-Za-z0-9])(?:[cC][vV][cC]2[ _-]?[nN][uU][mM][bB][eE][rR]|[cC][vV][vV]2[ _-]?[nN][uU][mM][bB][eE][rR]|[cC][vV][cC][ _-]?[nN][uU][mM][bB][eE][rR]|[cC][vV][vV][ _-]?[nN][uU][mM][bB][eE][rR]|[cC][vV][cC]2[ _-]?[cC][oO][dD][eE]|[cC][vV][vV]2[ _-]?[cC][oO][dD][eE]|[cC][vV][cC][ _-]?[cC][oO][dD][eE]|[cC][vV][vV][ _-]?[cC][oO][dD][eE]|[cC][vV][cC]2|[cC][vV][vV]2|[cC][vV][cC]|[cC][vV][vV])(?!(?<=[Pp]in)[ \t]+(?!(?:[fF][oO][rR]|[oO][fF]|[tT][oO])[ \t])(?:[tT][hH][eE][iI\u0130\u0131][rR]|[wW][hH][iI\u0130\u0131][cC][hH]|[fF][rR][oO][mM]|[tT][hH][aA][tT]|[tT][hH][eE][yY]|[wW][iI\u0130\u0131][tT][hH]|[yY][oO][uU][rR]|[fF][oO][rR]|[hH][eE][rR]|[hH][iI\u0130\u0131][sS\u017f]|[oO][uU][rR]|[sS\u017f][hH][eE]|[tT][hH][eE]|[yY][oO][uU]|[aA][tT]|[hH][eE]|[iI\u0130\u0131][nN]|[mM][yY]|[oO][fF]|[oO][nN]|[tT][oO]|[wW][eE]|[iI\u0130\u0131])(?![{{word}}]))(?:[ \t]+(?:(?:[aA][lL][wW][aA][yY][sS\u017f]|[aA][gG][aA][iI\u0130\u0131][nN]|[sS\u017f][tT][iI\u0130\u0131][lL][lL]|[jJ][uU][sS\u017f][tT]|[nN][oO][wW])|[{{letter}}]+[lL][yY])(?![{{word}}])|[ \t]+(?!(?:[aA][lL][tT][hH][oO][uU][gG][hH]|[bB][eE][cC][aA][uU][sS\u017f][eE]|[wW][hH][iI\u0130\u0131][lL][eE]|[wW][hH][eE][nN]|[aA][nN][dD]|[bB][uU][tT]|[iI\u0130\u0131][fF]|[iI\u0130\u0131][sS\u017f]|[oO][rR]|[sS\u017f][oO]|[tT][oO])(?![{{word}}]))(?:[tT][hH][eE][iI\u0130\u0131][rR]|[wW][hH][iI\u0130\u0131][cC][hH]|[fF][rR][oO][mM]|[tT][hH][aA][tT]|[tT][hH][eE][yY]|[wW][iI\u0130\u0131][tT][hH]|[yY][oO][uU][rR]|[fF][oO][rR]|[hH][eE][rR]|[hH][iI\u0130\u0131][sS\u017f]|[oO][uU][rR]|[sS\u017f][hH][eE]|[tT][hH][eE]|[yY][oO][uU]|[aA][tT]|[hH][eE]|[iI\u0130\u0131][nN]|[mM][yY]|[oO][fF]|[oO][nN]|[tT][oO]|[wW][eE]|[iI\u0130\u0131])(?![{{word}}'-])(?:[ \t]+(?!(?:[aA][lL][tT][hH][oO][uU][gG][hH]|[bB][eE][cC][aA][uU][sS\u017f][eE]|[wW][hH][iI\u0130\u0131][lL][eE]|[wW][hH][eE][nN]|[aA][nN][dD]|[bB][uU][tT]|[iI\u0130\u0131][fF]|[iI\u0130\u0131][sS\u017f]|[oO][rR]|[sS\u017f][oO]|[tT][oO])(?![{{word}}]))[{{letter}}{{digit}}\u0001_'-]+){1,4}?)??[ \t]+[tT][oO](?![{{word}}])[{{space}}\"'\u201c\u201d\u2018\u2019\u00ab\u00bb()\\[\\]{}<>\u300c\u300d\u300e\u300f\uff08\uff09\u3010\u3011`*_~]*([0-9]{3,4})(?![0-9])(?![-.:\\/]?[0-9A-Za-z])",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "cvv",
+    "cvv code",
+    "cvv number",
+    "cvv2",
+    "cvv2 code",
+    "cvv2 number",
+    "cvc",
+    "cvc code",
+    "cvc number",
+    "cvc2",
+    "cvc2 code",
+    "cvc2 number"
+   ]
+  },
+  {
+   "kind": "credential",
+   "group": "secret",
+   "step": "loose",
+   "before": "",
+   "pattern": "(?:[cC][lL][iI\u0130\u0131][eE][nN][tT][ _-]?[sS\u017f][eE][cC][rR][eE][tT]|[aA][cC][cC][eE][sS\u017f][sS\u017f][ _-]?[tT][oO][kK\u212a][eE][nN]|[pP][rR][iI\u0130\u0131][vV][aA][tT][eE][ _-]?[kK\u212a][eE][yY]|[aA][cC][cC][eE][sS\u017f][sS\u017f][ _-]?[kK\u212a][eE][yY]|[aA][uU][tT][hH][ _-]?[tT][oO][kK\u212a][eE][nN]|[pP][aA][sS\u017f][sS\u017f][pP][hH][rR][aA][sS\u017f][eE]|[sS\u017f][eE][cC][rR][eE][tT][ _-]?[kK\u212a][eE][yY]|[pP][aA][sS\u017f][sS\u017f][wW][oO][rR][dD]|[aA][pP][iI\u0130\u0131][ _-]?[kK\u212a][eE][yY]|[pP][aA][sS\u017f][sS\u017f][wW][dD]|[sS\u017f][eE][cC][rR][eE][tT]|[tT][oO][kK\u212a][eE][nN]|[pP][wW][dD]|\u4ee4\u724c|\u53e3\u4ee4|\u5bc6\u7801|\u5bc6\u94a5)[{{space}}]*(?:[:=\uff1a]|(?:\u4e3a|\u662f))[{{space}}]*(?:[\"']([^{{space}}\"'\uff0c\u3002,;\uff1b]{4,})[\"']|([^{{space}}\"'\uff0c\u3002,;\uff1b]{4,}))",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "password",
+    "passwd",
+    "passphrase",
+    "pwd",
+    "\u5bc6\u7801",
+    "\u53e3\u4ee4",
+    "secret",
+    "api key",
+    "access key",
+    "secret key",
+    "access token",
+    "auth token",
+    "private key",
+    "client secret",
+    "\u5bc6\u94a5",
+    "\u4ee4\u724c",
+    "token"
+   ]
+  },
+  {
+   "kind": "credential",
+   "group": "secret",
+   "step": "loose",
+   "before": "",
+   "pattern": "(?:[cC][lL][iI\u0130\u0131][eE][nN][tT][ _-]?[sS\u017f][eE][cC][rR][eE][tT]|[aA][cC][cC][eE][sS\u017f][sS\u017f][ _-]?[tT][oO][kK\u212a][eE][nN]|[pP][rR][iI\u0130\u0131][vV][aA][tT][eE][ _-]?[kK\u212a][eE][yY]|[aA][cC][cC][eE][sS\u017f][sS\u017f][ _-]?[kK\u212a][eE][yY]|[aA][uU][tT][hH][ _-]?[tT][oO][kK\u212a][eE][nN]|[pP][aA][sS\u017f][sS\u017f][pP][hH][rR][aA][sS\u017f][eE]|[sS\u017f][eE][cC][rR][eE][tT][ _-]?[kK\u212a][eE][yY]|[pP][aA][sS\u017f][sS\u017f][wW][oO][rR][dD]|[aA][pP][iI\u0130\u0131][ _-]?[kK\u212a][eE][yY]|[pP][aA][sS\u017f][sS\u017f][wW][dD]|[sS\u017f][eE][cC][rR][eE][tT]|[tT][oO][kK\u212a][eE][nN]|[pP][wW][dD]|\u4ee4\u724c|\u53e3\u4ee4|\u5bc6\u7801|\u5bc6\u94a5)[\"'\u201d\u2019\u00bb\\]\u300d\u300f\uff09\u3011`*_~]{0,4}[{{space}}]*[:=\uff1a][{{space}}]*[\"']((?=[^{{space}}\"',;<>]*?[0-9])(?=[^{{space}}\"',;<>]*?[A-Za-z])[^{{space}}\"',;<>]{4,})[\"']",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "password",
+    "passwd",
+    "passphrase",
+    "pwd",
+    "\u5bc6\u7801",
+    "\u53e3\u4ee4",
+    "secret",
+    "api key",
+    "access key",
+    "secret key",
+    "access token",
+    "auth token",
+    "private key",
+    "client secret",
+    "\u5bc6\u94a5",
+    "\u4ee4\u724c",
+    "token"
+   ]
+  },
+  {
+   "kind": "credential",
+   "group": "secret",
+   "step": "loose",
+   "before": "",
+   "pattern": "(?:[pP][aA][sS\u017f][sS\u017f][pP][hH][rR][aA][sS\u017f][eE]|[pP][aA][sS\u017f][sS\u017f][wW][oO][rR][dD]|[pP][aA][sS\u017f][sS\u017f][wW][dD]|[pP][wW][dD]|\u53e3\u4ee4|\u5bc6\u7801)[{{space}}]*(?<![{{word}}])[iI\u0130\u0131][sS\u017f](?![{{word}}])(?![{{space}}]*[:=\uff1a\uff1d])[{{space}}]+(?:[\"']([^\"'\\r\\n]{4,})[\"']|((?!(?:(?:[aA][lL][wW][aA][yY][sS\u017f]|[aA][gG][aA][iI\u0130\u0131][nN]|[sS\u017f][tT][iI\u0130\u0131][lL][lL]|[jJ][uU][sS\u017f][tT]|[nN][oO][wW])|[{{letter}}]+[lL][yY])(?![{{word}}])[:\uff1a]?[ \t]+[^{{space}}])[^{{space}}\"'\uff0c\u3002,;\uff1b]{4,}))",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "password",
+    "passwd",
+    "passphrase",
+    "pwd",
+    "\u5bc6\u7801",
+    "\u53e3\u4ee4"
+   ]
+  },
+  {
+   "kind": "credential",
+   "group": "secret",
+   "step": "loose",
+   "before": "",
+   "pattern": "(?:[cC][lL][iI\u0130\u0131][eE][nN][tT][ _-]?[sS\u017f][eE][cC][rR][eE][tT]|[aA][cC][cC][eE][sS\u017f][sS\u017f][ _-]?[tT][oO][kK\u212a][eE][nN]|[pP][rR][iI\u0130\u0131][vV][aA][tT][eE][ _-]?[kK\u212a][eE][yY]|[aA][cC][cC][eE][sS\u017f][sS\u017f][ _-]?[kK\u212a][eE][yY]|[aA][uU][tT][hH][ _-]?[tT][oO][kK\u212a][eE][nN]|[sS\u017f][eE][cC][rR][eE][tT][ _-]?[kK\u212a][eE][yY]|[aA][pP][iI\u0130\u0131][ _-]?[kK\u212a][eE][yY]|[sS\u017f][eE][cC][rR][eE][tT]|\u4ee4\u724c|\u5bc6\u94a5)[{{space}}]*(?<![{{word}}])[iI\u0130\u0131][sS\u017f](?![{{word}}])(?![{{space}}]*[:=\uff1a\uff1d])[{{space}}]+(?:[\"']([^\"'\\r\\n]{4,})[\"']|((?!(?:(?:[aA][lL][wW][aA][yY][sS\u017f]|[aA][gG][aA][iI\u0130\u0131][nN]|[sS\u017f][tT][iI\u0130\u0131][lL][lL]|[jJ][uU][sS\u017f][tT]|[nN][oO][wW])|[{{letter}}]+[lL][yY])(?![{{word}}])[:\uff1a]?[ \t]+[^{{space}}])(?![A-Za-z][a-z]{0,14}[ \t]+[A-Za-z{{digit}}])[^{{space}}\"'\uff0c\u3002,;\uff1b]{4,}))",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "secret",
+    "api key",
+    "access key",
+    "secret key",
+    "access token",
+    "auth token",
+    "private key",
+    "client secret",
+    "\u5bc6\u94a5",
+    "\u4ee4\u724c"
+   ]
+  },
+  {
+   "kind": "credential",
+   "group": "secret",
+   "step": "loose",
+   "before": "",
+   "pattern": "(?:[tT][oO][kK\u212a][eE][nN])[{{space}}]*(?<![{{word}}])[iI\u0130\u0131][sS\u017f](?![{{word}}])(?![{{space}}]*[:=\uff1a\uff1d])[{{space}}]+(?![*_`]*[A-Za-z][a-z]{0,14}[.!?\"'\u201c\u201d\u2018\u2019\u00ab\u00bb()\\[\\]{}<>\u300c\u300d\u300e\u300f\uff08\uff09\u3010\u3011`*_~]*(?![^{{space}}\"'\uff0c\u3002,;\uff1b]))(?:[\"']([^\"'\\r\\n]{4,})[\"']|((?!(?:(?:[aA][lL][wW][aA][yY][sS\u017f]|[aA][gG][aA][iI\u0130\u0131][nN]|[sS\u017f][tT][iI\u0130\u0131][lL][lL]|[jJ][uU][sS\u017f][tT]|[nN][oO][wW])|[{{letter}}]+[lL][yY])(?![{{word}}])[:\uff1a]?[ \t]+[^{{space}}])[^{{space}}\"'\uff0c\u3002,;\uff1b]{4,}))",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "token"
+   ]
+  },
+  {
+   "kind": "password",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![A-Za-z0-9])(?:[pP][aA][sS\u017f][sS\u017f][pP][hH][rR][aA][sS\u017f][eE]|[pP][aA][sS\u017f][sS\u017f][cC][oO][dD][eE]|[pP][aA][sS\u017f][sS\u017f][wW][oO][rR][dD]|[pP][aA][sS\u017f][sS\u017f][wW][dD]|[pP][wW][dD]|\u53e3\u4ee4|\u5bc6\u7801)[ \t]*[\"'\u201c\u2018\u300c\u300e\u00ab]((?=[A-Za-z0-9!#$%&*+.?@^_~-]*?[0-9])(?=[A-Za-z0-9!#$%&*+.?@^_~-]*?[A-Za-z])[A-Za-z0-9][A-Za-z0-9!#$%&*+.?@^_~-]{7,})[\"'\u201d\u2019\u300d\u300f\u00bb]",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "password",
+    "passwd",
+    "passphrase",
+    "pwd",
+    "\u5bc6\u7801",
+    "\u53e3\u4ee4",
+    "passcode"
+   ]
+  },
+  {
+   "kind": "password",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![{{word}}])(?:[cC][lL][aA][vV][eE][{{space}}]+[dD][eE][{{space}}]+[aA][cC][cC][eE][sS\u017f][oO]|[cC][lL][aA][vV][eE][{{space}}]+[sS\u017f][eE][cC][rR][eE][tT][aA]|[cC][oO][nN][tT][rR][aA][sS\u017f][eE][nN]\u0303[aA]|[cC][oO][nN][tT][rR][aA][sS\u017f][eE][nN][aA]|[cC][oO][nN][tT][rR][aA][sS\u017f][eE][\u00f1\u00d1][aA]|[pP][aA][sS\u017f][sS\u017f][wW][oO][rR][dD])(?![{{word}}])[ \t]*[\"'\u201c\u2018\u300c\u300e\u00ab]((?=[A-Za-z0-9!#$%&*+.?@^_~-]*?[0-9])(?=[A-Za-z0-9!#$%&*+.?@^_~-]*?[A-Za-z])[A-Za-z0-9][A-Za-z0-9!#$%&*+.?@^_~-]{7,})[\"'\u201d\u2019\u300d\u300f\u00bb]",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "contrase\u00f1a",
+    "contrasena",
+    "clave de acceso",
+    "clave secreta",
+    "password"
+   ]
+  },
+  {
+   "kind": "password",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![{{word}}])(?:[pP][aA][lL][aA][vV][rR][aA][{{space}}]+[pP][aA][sS\u017f][sS\u017f][eE]|[pP][aA][lL][aA][vV][rR][aA]-[pP][aA][sS\u017f][sS\u017f][eE]|[pP][aA][sS\u017f][sS\u017f][wW][oO][rR][dD]|[sS\u017f][eE][nN][hH][aA])(?![{{word}}])[ \t]*[\"'\u201c\u2018\u300c\u300e\u00ab]((?=[A-Za-z0-9!#$%&*+.?@^_~-]*?[0-9])(?=[A-Za-z0-9!#$%&*+.?@^_~-]*?[A-Za-z])[A-Za-z0-9][A-Za-z0-9!#$%&*+.?@^_~-]{7,})[\"'\u201d\u2019\u300d\u300f\u00bb]",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "senha",
+    "palavra-passe",
+    "palavra passe",
+    "password"
+   ]
+  },
+  {
+   "kind": "password",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![{{word}}])(?:[mM][oO][tT][{{space}}]+[dD][eE][{{space}}]+[pP][aA][sS\u017f][sS\u017f][eE]|[mM][oO][tT]-[dD][eE]-[pP][aA][sS\u017f][sS\u017f][eE]|[pP][aA][sS\u017f][sS\u017f][wW][oO][rR][dD]|[mM][dD][pP])(?![{{word}}])[ \t]*[\"'\u201c\u2018\u300c\u300e\u00ab]((?=[A-Za-z0-9!#$%&*+.?@^_~-]*?[0-9])(?=[A-Za-z0-9!#$%&*+.?@^_~-]*?[A-Za-z])[A-Za-z0-9][A-Za-z0-9!#$%&*+.?@^_~-]{7,})[\"'\u201d\u2019\u300d\u300f\u00bb]",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "mot de passe",
+    "mot-de-passe",
+    "mdp",
+    "password"
+   ]
+  },
+  {
+   "kind": "password",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![{{word}}])(?:[pP][aA][rR][oO][lL][aA][{{space}}]+[dD]'[oO][rR][dD][iI\u0130\u0131][nN][eE]|[pP][aA][rR][oO][lL][aA][{{space}}]+[dD]\u2019[oO][rR][dD][iI\u0130\u0131][nN][eE]|[pP][aA][sS\u017f][sS\u017f][wW][oO][rR][dD])(?![{{word}}])[ \t]*[\"'\u201c\u2018\u300c\u300e\u00ab]((?=[A-Za-z0-9!#$%&*+.?@^_~-]*?[0-9])(?=[A-Za-z0-9!#$%&*+.?@^_~-]*?[A-Za-z])[A-Za-z0-9][A-Za-z0-9!#$%&*+.?@^_~-]{7,})[\"'\u201d\u2019\u300d\u300f\u00bb]",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "password",
+    "parola d'ordine",
+    "parola d\u2019ordine"
+   ]
+  },
+  {
+   "kind": "password",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?:[kK\u212a][eE][nN][nN][wW][oO][rR][tT]|[pP][aA][sS\u017f][sS\u017f][wW][oO][rR][tT])(?![{{word}}])[ \t]*[\"'\u201c\u2018\u300c\u300e\u00ab]((?=[A-Za-z0-9!#$%&*+.?@^_~-]*?[0-9])(?=[A-Za-z0-9!#$%&*+.?@^_~-]*?[A-Za-z])[A-Za-z0-9][A-Za-z0-9!#$%&*+.?@^_~-]{7,})[\"'\u201d\u2019\u300d\u300f\u00bb]",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "passwort",
+    "kennwort"
+   ]
+  },
+  {
+   "kind": "password",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![{{word}}])(?:[\u043f\u041f][\u0430\u0410][\u0440\u0420][\u043e\u041e][\u043b\u041b][\u044c\u042c])(?![{{word}}])[ \t]*[\"'\u201c\u2018\u300c\u300e\u00ab]((?=[A-Za-z0-9!#$%&*+.?@^_~-]*?[0-9])(?=[A-Za-z0-9!#$%&*+.?@^_~-]*?[A-Za-z])[A-Za-z0-9][A-Za-z0-9!#$%&*+.?@^_~-]{7,})[\"'\u201d\u2019\u300d\u300f\u00bb]",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "\u043f\u0430\u0440\u043e\u043b\u044c"
+   ]
+  },
+  {
+   "kind": "password",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![{{word}}])(?:\u0627\u0644\u0631\u0642\u0645[{{space}}]+\u0627\u0644\u0633\u0631\u064a|\u0627\u0644\u0631\u0645\u0632[{{space}}]+\u0627\u0644\u0633\u0631\u064a|\u0643\u0644\u0645\u0629[{{space}}]+\u0627\u0644\u0645\u0631\u0648\u0631|\u0643\u0644\u0645\u0647[{{space}}]+\u0627\u0644\u0645\u0631\u0648\u0631|\u0643\u0644\u0645\u0629[{{space}}]+\u0627\u0644\u0633\u0631|\u0643\u0644\u0645\u0629[{{space}}]+\u0645\u0631\u0648\u0631|\u0643\u0644\u0645\u0647[{{space}}]+\u0627\u0644\u0633\u0631|\u0643\u0644\u0645\u0647[{{space}}]+\u0645\u0631\u0648\u0631|\u0627\u0644\u0628\u0627\u0633\u0648\u0631\u062f|\u0628\u0627\u0633\u0648\u0631\u062f)(?![{{word}}])[ \t]*[\"'\u201c\u2018\u300c\u300e\u00ab]((?=[A-Za-z0-9!#$%&*+.?@^_~-]*?[0-9])(?=[A-Za-z0-9!#$%&*+.?@^_~-]*?[A-Za-z])[A-Za-z0-9][A-Za-z0-9!#$%&*+.?@^_~-]{7,})[\"'\u201d\u2019\u300d\u300f\u00bb]",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "\u0643\u0644\u0645\u0629 \u0627\u0644\u0645\u0631\u0648\u0631",
+    "\u0643\u0644\u0645\u0629 \u0645\u0631\u0648\u0631",
+    "\u0643\u0644\u0645\u0629 \u0627\u0644\u0633\u0631",
+    "\u0643\u0644\u0645\u0647 \u0627\u0644\u0645\u0631\u0648\u0631",
+    "\u0643\u0644\u0645\u0647 \u0645\u0631\u0648\u0631",
+    "\u0643\u0644\u0645\u0647 \u0627\u0644\u0633\u0631",
+    "\u0627\u0644\u0631\u0642\u0645 \u0627\u0644\u0633\u0631\u064a",
+    "\u0627\u0644\u0631\u0645\u0632 \u0627\u0644\u0633\u0631\u064a",
+    "\u0628\u0627\u0633\u0648\u0631\u062f",
+    "\u0627\u0644\u0628\u0627\u0633\u0648\u0631\u062f"
+   ]
+  },
+  {
+   "kind": "password",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![{{word}}])(?:[pP][aA][sS\u017f][sS\u017f][wW][oO][rR][dD]|\u092a\u093e\u0938\u094d\u0935\u0930\u094d\u0921|\u092a\u093e\u0938\u0935\u0930\u094d\u0921)(?![{{word}}])[ \t]*[\"'\u201c\u2018\u300c\u300e\u00ab]((?=[A-Za-z0-9!#$%&*+.?@^_~-]*?[0-9])(?=[A-Za-z0-9!#$%&*+.?@^_~-]*?[A-Za-z])[A-Za-z0-9][A-Za-z0-9!#$%&*+.?@^_~-]{7,})[\"'\u201d\u2019\u300d\u300f\u00bb]",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "\u092a\u093e\u0938\u0935\u0930\u094d\u0921",
+    "\u092a\u093e\u0938\u094d\u0935\u0930\u094d\u0921",
+    "password"
+   ]
+  },
+  {
+   "kind": "password",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![{{word}}])(?:[pP][aA][sS\u017f][sS\u017f][wW][oO][rR][dD])(?![{{word}}])[ \t]*[\"'\u201c\u2018\u300c\u300e\u00ab]((?=[A-Za-z0-9!#$%&*+.?@^_~-]*?[0-9])(?=[A-Za-z0-9!#$%&*+.?@^_~-]*?[A-Za-z])[A-Za-z0-9][A-Za-z0-9!#$%&*+.?@^_~-]{7,})[\"'\u201d\u2019\u300d\u300f\u00bb]",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "password"
+   ]
+  },
+  {
+   "kind": "password",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?:\u0e1e\u0e32\u0e2a\u0e40\u0e27\u0e34\u0e23\u0e4c\u0e14|\u0e23\u0e2b\u0e31\u0e2a\u0e1c\u0e48\u0e32\u0e19)[ \t]*[\"'\u201c\u2018\u300c\u300e\u00ab]((?=[A-Za-z0-9!#$%&*+.?@^_~-]*?[0-9])(?=[A-Za-z0-9!#$%&*+.?@^_~-]*?[A-Za-z])[A-Za-z0-9][A-Za-z0-9!#$%&*+.?@^_~-]{7,})[\"'\u201d\u2019\u300d\u300f\u00bb]",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "\u0e23\u0e2b\u0e31\u0e2a\u0e1c\u0e48\u0e32\u0e19",
+    "\u0e1e\u0e32\u0e2a\u0e40\u0e27\u0e34\u0e23\u0e4c\u0e14"
+   ]
+  },
+  {
+   "kind": "password",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?:\u1107\u1175\u1106\u1175\u11af[{{space}}]+\u1107\u1165\u11ab\u1112\u1169|\u1107\u1175\u1106\u1175\u11af\u1107\u1165\u11ab\u1112\u1169|\u1111\u1162\u1109\u1173\u110b\u116f\u1103\u1173|\u1107\u1175\u1107\u1165\u11ab|\u110b\u1161\u11b7\u1112\u1169|\ube44\ubc00[{{space}}]+\ubc88\ud638|\ube44\ubc00\ubc88\ud638|\ud328\uc2a4\uc6cc\ub4dc|\ube44\ubc88|\uc554\ud638)[ \t]*[\"'\u201c\u2018\u300c\u300e\u00ab]((?=[A-Za-z0-9!#$%&*+.?@^_~-]*?[0-9])(?=[A-Za-z0-9!#$%&*+.?@^_~-]*?[A-Za-z])[A-Za-z0-9][A-Za-z0-9!#$%&*+.?@^_~-]{7,})[\"'\u201d\u2019\u300d\u300f\u00bb]",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "\ube44\ubc00\ubc88\ud638",
+    "\ube44\ubc00 \ubc88\ud638",
+    "\ube44\ubc88",
+    "\ud328\uc2a4\uc6cc\ub4dc",
+    "\uc554\ud638"
+   ]
+  },
+  {
+   "kind": "password",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?:\u30cf\u309a\u30b9\u30b3\u30fc\u30c8\u3099|\u30cf\u309a\u30b9\u30ef\u30fc\u30c8\u3099|\uff8a\uff9f\uff7d\uff9c\uff70\uff84\uff9e|\u30d1\u30b9\u30b3\u30fc\u30c9|\u30d1\u30b9\u30ef\u30fc\u30c9|\u6697\u8a3c\u756a\u53f7)[ \t]*[\"'\u201c\u2018\u300c\u300e\u00ab]((?=[A-Za-z0-9!#$%&*+.?@^_~-]*?[0-9])(?=[A-Za-z0-9!#$%&*+.?@^_~-]*?[A-Za-z])[A-Za-z0-9][A-Za-z0-9!#$%&*+.?@^_~-]{7,})[\"'\u201d\u2019\u300d\u300f\u00bb]",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "\u30d1\u30b9\u30ef\u30fc\u30c9",
+    "\uff8a\uff9f\uff7d\uff9c\uff70\uff84\uff9e",
+    "\u6697\u8a3c\u756a\u53f7",
+    "\u30d1\u30b9\u30b3\u30fc\u30c9"
+   ]
+  },
+  {
+   "kind": "password",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?:\u53e3\u4ee4|\u5bc6\u7801|\u5bc6\u78bc)[ \t]*[\"'\u201c\u2018\u300c\u300e\u00ab]((?=[A-Za-z0-9!#$%&*+.?@^_~-]*?[0-9])(?=[A-Za-z0-9!#$%&*+.?@^_~-]*?[A-Za-z])[A-Za-z0-9][A-Za-z0-9!#$%&*+.?@^_~-]{7,})[\"'\u201d\u2019\u300d\u300f\u00bb]",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "\u5bc6\u7801",
+    "\u5bc6\u78bc",
+    "\u53e3\u4ee4"
+   ]
+  },
+  {
+   "kind": "password",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![{{word}}])(?:[pP][aA][rR][oO][lL][aA][mM][iI\u0130\u0131][zZ]|[pP][aA][rR][oO][lL][aA][nN][iI\u0130\u0131][zZ]|[sS\u017f]\u0327[iI\u0130\u0131][fF][rR][eE][mM][iI\u0130\u0131][zZ]|[sS\u017f]\u0327[iI\u0130\u0131][fF][rR][eE][nN][iI\u0130\u0131][zZ]|[pP][aA][rR][oO][lL][aA][sS\u017f][iI\u0130\u0131]|[sS\u017f][iI\u0130\u0131][fF][rR][eE][nN][iI\u0130\u0131][zZ]|[sS\u017f]\u0327[iI\u0130\u0131][fF][rR][eE][sS\u017f][iI\u0130\u0131]|[\u015f\u015e][iI\u0130\u0131][fF][rR][eE][mM][iI\u0130\u0131][zZ]|[\u015f\u015e][iI\u0130\u0131][fF][rR][eE][nN][iI\u0130\u0131][zZ]|[pP][aA][rR][oO][lL][aA][mM]|[pP][aA][rR][oO][lL][aA][nN]|[sS\u017f][iI\u0130\u0131][fF][rR][eE][sS\u017f][iI\u0130\u0131]|[sS\u017f]\u0327[iI\u0130\u0131][fF][rR][eE][mM]|[sS\u017f]\u0327[iI\u0130\u0131][fF][rR][eE][nN]|[\u015f\u015e][iI\u0130\u0131][fF][rR][eE][sS\u017f][iI\u0130\u0131]|[pP][aA][rR][oO][lL][aA]|[sS\u017f][iI\u0130\u0131][fF][rR][eE][mM]|[sS\u017f]\u0327[iI\u0130\u0131][fF][rR][eE]|[\u015f\u015e][iI\u0130\u0131][fF][rR][eE][mM]|[\u015f\u015e][iI\u0130\u0131][fF][rR][eE][nN]|[sS\u017f][iI\u0130\u0131][fF][rR][eE]|[\u015f\u015e][iI\u0130\u0131][fF][rR][eE])(?![{{word}}])[ \t]*[\"'\u201c\u2018\u300c\u300e\u00ab]((?=[A-Za-z0-9!#$%&*+.?@^_~-]*?[0-9])(?=[A-Za-z0-9!#$%&*+.?@^_~-]*?[A-Za-z])[A-Za-z0-9][A-Za-z0-9!#$%&*+.?@^_~-]{7,})[\"'\u201d\u2019\u300d\u300f\u00bb]",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "\u015fifre",
+    "\u015fifrem",
+    "\u015fifren",
+    "\u015fifresi",
+    "\u015fifremiz",
+    "\u015fifreniz",
+    "parola",
+    "parolam",
+    "parolan",
+    "parolas\u0131",
+    "parolam\u0131z",
+    "parolan\u0131z",
+    "sifre",
+    "sifrem",
+    "sifresi",
+    "sifreniz"
+   ]
+  },
+  {
+   "kind": "password",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![{{word}}])(?:[mM][aA]\u0323\u0302[tT][{{space}}]+[kK\u212a][hH][aA]\u0302\u0309[uU]|[mM][aA][tT][{{space}}]+[kK\u212a][hH][aA][uU]|[mM][\u1ead\u1eac][tT][{{space}}]+[kK\u212a][hH][\u1ea9\u1ea8][uU]|[pP][aA][sS\u017f][sS\u017f][wW][oO][rR][dD])(?![{{word}}])[ \t]*[\"'\u201c\u2018\u300c\u300e\u00ab]((?=[A-Za-z0-9!#$%&*+.?@^_~-]*?[0-9])(?=[A-Za-z0-9!#$%&*+.?@^_~-]*?[A-Za-z])[A-Za-z0-9][A-Za-z0-9!#$%&*+.?@^_~-]{7,})[\"'\u201d\u2019\u300d\u300f\u00bb]",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "m\u1eadt kh\u1ea9u",
+    "mat khau",
+    "password"
+   ]
+  },
+  {
+   "kind": "password",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![{{word}}])(?:[kK\u212a][aA][tT][aA][{{space}}]+[sS\u017f][aA][nN][dD][iI\u0130\u0131]|[kK\u212a][aA][tT][aA][sS\u017f][aA][nN][dD][iI\u0130\u0131]|[pP][aA][sS\u017f][sS\u017f][wW][oO][rR][dD])(?![{{word}}])[ \t]*[\"'\u201c\u2018\u300c\u300e\u00ab]((?=[A-Za-z0-9!#$%&*+.?@^_~-]*?[0-9])(?=[A-Za-z0-9!#$%&*+.?@^_~-]*?[A-Za-z])[A-Za-z0-9][A-Za-z0-9!#$%&*+.?@^_~-]{7,})[\"'\u201d\u2019\u300d\u300f\u00bb]",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "kata sandi",
+    "katasandi",
+    "password"
+   ]
+  },
+  {
+   "kind": "password",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![{{word}}])(?:[cC][lL][aA][vV][eE][{{space}}]+[dD][eE][{{space}}]+[aA][cC][cC][eE][sS\u017f][oO]|[cC][lL][aA][vV][eE][{{space}}]+[sS\u017f][eE][cC][rR][eE][tT][aA]|[cC][oO][nN][tT][rR][aA][sS\u017f][eE][nN]\u0303[aA]|[cC][oO][nN][tT][rR][aA][sS\u017f][eE][nN][aA]|[cC][oO][nN][tT][rR][aA][sS\u017f][eE][\u00f1\u00d1][aA]|[pP][aA][sS\u017f][sS\u017f][wW][oO][rR][dD])(?![{{word}}])[\"'\u201d\u2019\u00bb\\]\u300d\u300f\uff09\u3011`*_~]{0,4}(?:(?!(?<=\u0001)[{{space}}]*\\n)[{{space}}]+(?!(?:[mM][iI\u0130\u0131][eE][nN][tT][rR][aA][sS\u017f]|[aA][uU][nN][qQ][uU][eE]|[cC][uU][aA][nN][dD][oO]|[pP][oO][rR][qQ][uU][eE]|[pP][eE][rR][oO]|[pP][uU][eE][sS\u017f]|[sS\u017f][iI\u0130\u0131][nN][oO]|[eE][sS\u017f]|[sS\u017f][iI\u0130\u0131])(?![{{word}}]))[^{{space}}\u0000.!?;:,\u060c\u061b\u061f\u0964\u3001\u3002\uff01\uff0c\uff1f]+){0,5}?(?:[{{space}}]+(?:[hH][aA][{{space}}]+[sS\u017f][iI\u0130\u0131][dD][oO]|[sS\u017f][eE][rR][aA]\u0301|[sS\u017f][eE][rR][\u00e1\u00c1]|[eE][rR][aA]|[fF][uU][eE]|[eE][sS\u017f])(?![{{word}}]))(?:[ \t]+(?:(?:[sS\u017f][iI\u0130\u0131][eE][mM][pP][rR][eE]|[aA][hH][oO][rR][aA]|[yY][aA])|[{{letter}}]+[mM][eE][nN][tT][eE])(?![{{word}}]))?(?:[{{space}}]*[:\uff1a])?[{{space}}]*(?:[\"'\u201c\u2018\u300c\u300e\u00ab]([^\"'\u201d\u2019\u300d\u300f\u00bb\\r\\n]{1,2048})[\"'\u201d\u2019\u300d\u300f\u00bb]|(?!(?![^{{space}}\"',;<>]*[A-Za-z])[0-9]+[-.:\\/][0-9])((?=[^{{space}}\"',;<>]*?(?:[#-&+=@^|]|\\\\(?=[A-Za-z0-9])|[a-z][A-Z]|[!?_](?=[A-Za-z])|(?<=[A-Za-z])[!?]|(?<=[A-Za-z-])[{{digit}}]|[{{digit}}](?![{{digit}}]{0,3}-[A-Za-z])))[^{{space}}\"',;<>]{3,}[^{{space}}\"',;<>.\u3002][.\u3002]?))",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "contrase\u00f1a",
+    "contrasena",
+    "clave de acceso",
+    "clave secreta",
+    "password"
+   ]
+  },
+  {
+   "kind": "password",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![{{word}}])(?:[cC][lL][aA][vV][eE][{{space}}]+[dD][eE][{{space}}]+[aA][cC][cC][eE][sS\u017f][oO]|[cC][lL][aA][vV][eE][{{space}}]+[sS\u017f][eE][cC][rR][eE][tT][aA]|[cC][oO][nN][tT][rR][aA][sS\u017f][eE][nN]\u0303[aA]|[cC][oO][nN][tT][rR][aA][sS\u017f][eE][nN][aA]|[cC][oO][nN][tT][rR][aA][sS\u017f][eE][\u00f1\u00d1][aA]|[pP][aA][sS\u017f][sS\u017f][wW][oO][rR][dD])(?![{{word}}])(?:(?!(?<=\u0001)[{{space}}]*\\n)[{{space}}]+(?!(?:[mM][iI\u0130\u0131][eE][nN][tT][rR][aA][sS\u017f]|[aA][uU][nN][qQ][uU][eE]|[cC][uU][aA][nN][dD][oO]|[pP][oO][rR][qQ][uU][eE]|[pP][eE][rR][oO]|[pP][uU][eE][sS\u017f]|[sS\u017f][iI\u0130\u0131][nN][oO]|[sS\u017f][iI\u0130\u0131])(?![{{word}}]))[^{{space}}\u0000.!?;:,\u060c\u061b\u061f\u0964\u3001\u3002\uff01\uff0c\uff1f]+){0,5}?[\"'\u201d\u2019\u00bb\\]\u300d\u300f\uff09\u3011`*_~]{0,4}[{{space}}]*[:=\uff1a\uff1d](?:[*`]{1,3}[{{space}}]+|[{{space}}]*)(?!(?:[cC][uU][aA]\u0301[lL]|[cC][uU][aA][lL]|[cC][uU][\u00e1\u00c1][lL]|[qQ][uU][eE]\u0301|[qQ][uU][eE]|[qQ][uU][\u00e9\u00c9])(?![{{word}}]))(?:[\"'\u201c\u2018\u300c\u300e\u00ab]([^\"'\u201d\u2019\u300d\u300f\u00bb\\r\\n]{1,2048})[\"'\u201d\u2019\u300d\u300f\u00bb]|([^{{space}}\"',;<>]{1,}))",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "contrase\u00f1a",
+    "contrasena",
+    "clave de acceso",
+    "clave secreta",
+    "password"
+   ]
+  },
+  {
+   "kind": "password",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![{{word}}])(?:[cC][lL][aA][vV][eE][{{space}}]+[dD][eE][{{space}}]+[aA][cC][cC][eE][sS\u017f][oO]|[cC][lL][aA][vV][eE][{{space}}]+[sS\u017f][eE][cC][rR][eE][tT][aA]|[cC][oO][nN][tT][rR][aA][sS\u017f][eE][nN]\u0303[aA]|[cC][oO][nN][tT][rR][aA][sS\u017f][eE][nN][aA]|[cC][oO][nN][tT][rR][aA][sS\u017f][eE][\u00f1\u00d1][aA]|[pP][aA][sS\u017f][sS\u017f][wW][oO][rR][dD])(?![{{word}}])(?:(?!(?<=\u0001)[{{space}}]*\\n)[{{space}}]+(?!(?:[mM][iI\u0130\u0131][eE][nN][tT][rR][aA][sS\u017f]|[aA][uU][nN][qQ][uU][eE]|[cC][uU][aA][nN][dD][oO]|[pP][oO][rR][qQ][uU][eE]|[pP][eE][rR][oO]|[pP][uU][eE][sS\u017f]|[sS\u017f][iI\u0130\u0131][nN][oO]|[eE][sS\u017f]|[sS\u017f][iI\u0130\u0131])(?![{{word}}]))[^{{space}}\u0000.!?;:,\u060c\u061b\u061f\u0964\u3001\u3002\uff01\uff0c\uff1f]+){0,5}?(?:[{{space}}]+(?:[eE][sS\u017f])(?![{{word}}]))(?:[{{space}}]*[:\uff1a])?[{{space}}]*(?!(?:[cC][uU][aA]\u0301[lL]|[cC][uU][aA][lL]|[cC][uU][\u00e1\u00c1][lL]|[qQ][uU][eE]\u0301|[qQ][uU][eE]|[qQ][uU][\u00e9\u00c9])(?![{{word}}]))(?:[\"'\u201c\u2018\u300c\u300e\u00ab]([^\"'\u201d\u2019\u300d\u300f\u00bb\\r\\n]{1,2048})[\"'\u201d\u2019\u300d\u300f\u00bb]|((?!(?:(?:[sS\u017f][iI\u0130\u0131][eE][mM][pP][rR][eE]|[aA][hH][oO][rR][aA]|[yY][aA])|[{{letter}}]+[mM][eE][nN][tT][eE])(?![{{word}}])[:\uff1a]?[ \t]+[^{{space}}])[^{{space}}\"',;<>]{1,}))",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "contrase\u00f1a",
+    "contrasena",
+    "clave de acceso",
+    "clave secreta",
+    "password"
+   ]
+  },
+  {
+   "kind": "verification_code",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![{{word}}])(?:[cC][oO]\u0301[dD][iI\u0130\u0131][gG][oO][{{space}}]+[dD][eE][{{space}}]+[cC][oO][nN][fF][iI\u0130\u0131][rR][mM][aA][cC][iI\u0130\u0131][oO]\u0301[nN]|[cC][oO]\u0301[dD][iI\u0130\u0131][gG][oO][{{space}}]+[dD][eE][{{space}}]+[vV][eE][rR][iI\u0130\u0131][fF][iI\u0130\u0131][cC][aA][cC][iI\u0130\u0131][oO]\u0301[nN]|[cC][oO][dD][iI\u0130\u0131][gG][oO][{{space}}]+[dD][eE][{{space}}]+[cC][oO][nN][fF][iI\u0130\u0131][rR][mM][aA][cC][iI\u0130\u0131][oO][nN]|[cC][oO][dD][iI\u0130\u0131][gG][oO][{{space}}]+[dD][eE][{{space}}]+[vV][eE][rR][iI\u0130\u0131][fF][iI\u0130\u0131][cC][aA][cC][iI\u0130\u0131][oO][nN]|[cC][\u00f3\u00d3][dD][iI\u0130\u0131][gG][oO][{{space}}]+[dD][eE][{{space}}]+[cC][oO][nN][fF][iI\u0130\u0131][rR][mM][aA][cC][iI\u0130\u0131][\u00f3\u00d3][nN]|[cC][\u00f3\u00d3][dD][iI\u0130\u0131][gG][oO][{{space}}]+[dD][eE][{{space}}]+[vV][eE][rR][iI\u0130\u0131][fF][iI\u0130\u0131][cC][aA][cC][iI\u0130\u0131][\u00f3\u00d3][nN]|[cC][oO]\u0301[dD][iI\u0130\u0131][gG][oO][{{space}}]+[oO][tT][pP]|[cC][oO][dD][iI\u0130\u0131][gG][oO][{{space}}]+[oO][tT][pP]|[cC][\u00f3\u00d3][dD][iI\u0130\u0131][gG][oO][{{space}}]+[oO][tT][pP])(?![{{word}}])(?:(?:(?!(?<=\u0001)[{{space}}]*\\n)[{{space}}]+(?!(?:[mM][iI\u0130\u0131][eE][nN][tT][rR][aA][sS\u017f]|[aA][uU][nN][qQ][uU][eE]|[cC][uU][aA][nN][dD][oO]|[pP][oO][rR][qQ][uU][eE]|[pP][eE][rR][oO]|[pP][uU][eE][sS\u017f]|[sS\u017f][iI\u0130\u0131][nN][oO]|[sS\u017f][iI\u0130\u0131])(?![{{word}}]))[^{{space}}\u0000.!?;:,\u060c\u061b\u061f\u0964\u3001\u3002\uff01\uff0c\uff1f]+){0,5}?[\"'\u201d\u2019\u00bb\\]\u300d\u300f\uff09\u3011`*_~)]{0,4}(?:(?:[{{space}}]+(?:[hH][aA][{{space}}]+[sS\u017f][iI\u0130\u0131][dD][oO]|[sS\u017f][eE][rR][aA]\u0301|[sS\u017f][eE][rR][\u00e1\u00c1]|[eE][rR][aA]|[fF][uU][eE]|[eE][sS\u017f])(?![{{word}}]))(?:[ \t]+(?:(?:[sS\u017f][iI\u0130\u0131][eE][mM][pP][rR][eE]|[aA][hH][oO][rR][aA]|[yY][aA])|[{{letter}}]+[mM][eE][nN][tT][eE])(?![{{word}}]))?(?:[{{space}}]*[:\uff1a])?|[{{space}}]*[:=\uff1a\uff1d])[{{space}}\"'\u201c\u201d\u2018\u2019\u00ab\u00bb()\\[\\]{}<>\u300c\u300d\u300e\u300f\uff08\uff09\u3010\u3011`*_~]*|[{{space}}]*[\"'\u201c\u2018\u00ab(\\[{<\u300c\u300e\uff08\u3010`*]{0,4})([{{digit}}]{4,10})(?![{{digit}}])",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "c\u00f3digo de verificaci\u00f3n",
+    "codigo de verificacion",
+    "c\u00f3digo de confirmaci\u00f3n",
+    "codigo de confirmacion",
+    "c\u00f3digo otp",
+    "codigo otp"
+   ]
+  },
+  {
+   "kind": "password",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![{{word}}])(?:[pP][aA][lL][aA][vV][rR][aA][{{space}}]+[pP][aA][sS\u017f][sS\u017f][eE]|[pP][aA][lL][aA][vV][rR][aA]-[pP][aA][sS\u017f][sS\u017f][eE]|[pP][aA][sS\u017f][sS\u017f][wW][oO][rR][dD]|[sS\u017f][eE][nN][hH][aA])(?![{{word}}])[\"'\u201d\u2019\u00bb\\]\u300d\u300f\uff09\u3011`*_~]{0,4}(?:(?!(?<=\u0001)[{{space}}]*\\n)[{{space}}]+(?!(?:[eE][nN][qQ][uU][aA][nN][tT][oO]|[eE][mM][bB][oO][rR][aA]|[pP][oO][rR][qQ][uU][eE]|[qQ][uU][aA][nN][dD][oO]|[pP][oO][iI\u0130\u0131][sS\u017f]|[mM][aA][sS\u017f]|[eE]\u0301|[sS\u017f][eE]|[\u00e9\u00c9])(?![{{word}}]))[^{{space}}\u0000.!?;:,\u060c\u061b\u061f\u0964\u3001\u3002\uff01\uff0c\uff1f]+){0,5}?(?:[{{space}}]+(?:[sS\u017f][eE][rR][aA]\u0301|[sS\u017f][eE][rR][\u00e1\u00c1]|[eE][rR][aA]|[fF][oO][iI\u0130\u0131]|[eE]\u0301|[\u00e9\u00c9])(?![{{word}}]))(?:[ \t]+(?:(?:[sS\u017f][eE][mM][pP][rR][eE]|[aA][gG][oO][rR][aA]|[jJ][aA]\u0301|[jJ][\u00e1\u00c1])|[{{letter}}]+[mM][eE][nN][tT][eE])(?![{{word}}]))?(?:[{{space}}]*[:\uff1a])?[{{space}}]*(?:[\"'\u201c\u2018\u300c\u300e\u00ab]([^\"'\u201d\u2019\u300d\u300f\u00bb\\r\\n]{1,2048})[\"'\u201d\u2019\u300d\u300f\u00bb]|(?!(?![^{{space}}\"',;<>]*[A-Za-z])[0-9]+[-.:\\/][0-9])((?=[^{{space}}\"',;<>]*?(?:[#-&+=@^|]|\\\\(?=[A-Za-z0-9])|[a-z][A-Z]|[!?_](?=[A-Za-z])|(?<=[A-Za-z])[!?]|(?<=[A-Za-z-])[{{digit}}]|[{{digit}}](?![{{digit}}]{0,3}-[A-Za-z])))[^{{space}}\"',;<>]{3,}[^{{space}}\"',;<>.\u3002][.\u3002]?))",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "senha",
+    "palavra-passe",
+    "palavra passe",
+    "password"
+   ]
+  },
+  {
+   "kind": "password",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![{{word}}])(?:[pP][aA][lL][aA][vV][rR][aA][{{space}}]+[pP][aA][sS\u017f][sS\u017f][eE]|[pP][aA][lL][aA][vV][rR][aA]-[pP][aA][sS\u017f][sS\u017f][eE]|[pP][aA][sS\u017f][sS\u017f][wW][oO][rR][dD]|[sS\u017f][eE][nN][hH][aA])(?![{{word}}])(?:(?!(?<=\u0001)[{{space}}]*\\n)[{{space}}]+(?!(?:[eE][nN][qQ][uU][aA][nN][tT][oO]|[eE][mM][bB][oO][rR][aA]|[pP][oO][rR][qQ][uU][eE]|[qQ][uU][aA][nN][dD][oO]|[pP][oO][iI\u0130\u0131][sS\u017f]|[mM][aA][sS\u017f]|[sS\u017f][eE])(?![{{word}}]))[^{{space}}\u0000.!?;:,\u060c\u061b\u061f\u0964\u3001\u3002\uff01\uff0c\uff1f]+){0,5}?[\"'\u201d\u2019\u00bb\\]\u300d\u300f\uff09\u3011`*_~]{0,4}[{{space}}]*[:=\uff1a\uff1d](?:[*`]{1,3}[{{space}}]+|[{{space}}]*)(?!(?:[qQ][uU][aA][lL]|[qQ][uU][eE])(?![{{word}}]))(?:[\"'\u201c\u2018\u300c\u300e\u00ab]([^\"'\u201d\u2019\u300d\u300f\u00bb\\r\\n]{1,2048})[\"'\u201d\u2019\u300d\u300f\u00bb]|([^{{space}}\"',;<>]{1,}))",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "senha",
+    "palavra-passe",
+    "palavra passe",
+    "password"
+   ]
+  },
+  {
+   "kind": "password",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![{{word}}])(?:[pP][aA][lL][aA][vV][rR][aA][{{space}}]+[pP][aA][sS\u017f][sS\u017f][eE]|[pP][aA][lL][aA][vV][rR][aA]-[pP][aA][sS\u017f][sS\u017f][eE]|[pP][aA][sS\u017f][sS\u017f][wW][oO][rR][dD]|[sS\u017f][eE][nN][hH][aA])(?![{{word}}])(?:(?!(?<=\u0001)[{{space}}]*\\n)[{{space}}]+(?!(?:[eE][nN][qQ][uU][aA][nN][tT][oO]|[eE][mM][bB][oO][rR][aA]|[pP][oO][rR][qQ][uU][eE]|[qQ][uU][aA][nN][dD][oO]|[pP][oO][iI\u0130\u0131][sS\u017f]|[mM][aA][sS\u017f]|[eE]\u0301|[sS\u017f][eE]|[\u00e9\u00c9])(?![{{word}}]))[^{{space}}\u0000.!?;:,\u060c\u061b\u061f\u0964\u3001\u3002\uff01\uff0c\uff1f]+){0,5}?(?:[{{space}}]+(?:[eE]\u0301|[\u00e9\u00c9])(?![{{word}}]))(?:[{{space}}]*[:\uff1a])?[{{space}}]*(?!(?:[qQ][uU][aA][lL]|[qQ][uU][eE])(?![{{word}}]))(?:[\"'\u201c\u2018\u300c\u300e\u00ab]([^\"'\u201d\u2019\u300d\u300f\u00bb\\r\\n]{1,2048})[\"'\u201d\u2019\u300d\u300f\u00bb]|((?!(?:(?:[sS\u017f][eE][mM][pP][rR][eE]|[aA][gG][oO][rR][aA]|[jJ][aA]\u0301|[jJ][\u00e1\u00c1])|[{{letter}}]+[mM][eE][nN][tT][eE])(?![{{word}}])[:\uff1a]?[ \t]+[^{{space}}])[^{{space}}\"',;<>]{1,}))",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "senha",
+    "palavra-passe",
+    "palavra passe",
+    "password"
+   ]
+  },
+  {
+   "kind": "verification_code",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![{{word}}])(?:[cC][oO]\u0301[dD][iI\u0130\u0131][gG][oO][{{space}}]+[dD][eE][{{space}}]+[cC][oO][nN][fF][iI\u0130\u0131][rR][mM][aA][cC]\u0327[aA]\u0303[oO]|[cC][oO]\u0301[dD][iI\u0130\u0131][gG][oO][{{space}}]+[dD][eE][{{space}}]+[vV][eE][rR][iI\u0130\u0131][fF][iI\u0130\u0131][cC][aA][cC]\u0327[aA]\u0303[oO]|[cC][oO][dD][iI\u0130\u0131][gG][oO][{{space}}]+[dD][eE][{{space}}]+[cC][oO][nN][fF][iI\u0130\u0131][rR][mM][aA][cC][aA][oO]|[cC][oO][dD][iI\u0130\u0131][gG][oO][{{space}}]+[dD][eE][{{space}}]+[vV][eE][rR][iI\u0130\u0131][fF][iI\u0130\u0131][cC][aA][cC][aA][oO]|[cC][\u00f3\u00d3][dD][iI\u0130\u0131][gG][oO][{{space}}]+[dD][eE][{{space}}]+[cC][oO][nN][fF][iI\u0130\u0131][rR][mM][aA][\u00e7\u00c7][\u00e3\u00c3][oO]|[cC][\u00f3\u00d3][dD][iI\u0130\u0131][gG][oO][{{space}}]+[dD][eE][{{space}}]+[vV][eE][rR][iI\u0130\u0131][fF][iI\u0130\u0131][cC][aA][\u00e7\u00c7][\u00e3\u00c3][oO]|[cC][oO]\u0301[dD][iI\u0130\u0131][gG][oO][{{space}}]+[oO][tT][pP]|[cC][oO][dD][iI\u0130\u0131][gG][oO][{{space}}]+[oO][tT][pP]|[cC][\u00f3\u00d3][dD][iI\u0130\u0131][gG][oO][{{space}}]+[oO][tT][pP])(?![{{word}}])(?:(?:(?!(?<=\u0001)[{{space}}]*\\n)[{{space}}]+(?!(?:[eE][nN][qQ][uU][aA][nN][tT][oO]|[eE][mM][bB][oO][rR][aA]|[pP][oO][rR][qQ][uU][eE]|[qQ][uU][aA][nN][dD][oO]|[pP][oO][iI\u0130\u0131][sS\u017f]|[mM][aA][sS\u017f]|[sS\u017f][eE])(?![{{word}}]))[^{{space}}\u0000.!?;:,\u060c\u061b\u061f\u0964\u3001\u3002\uff01\uff0c\uff1f]+){0,5}?[\"'\u201d\u2019\u00bb\\]\u300d\u300f\uff09\u3011`*_~)]{0,4}(?:(?:[{{space}}]+(?:[sS\u017f][eE][rR][aA]\u0301|[sS\u017f][eE][rR][\u00e1\u00c1]|[eE][rR][aA]|[fF][oO][iI\u0130\u0131]|[eE]\u0301|[\u00e9\u00c9])(?![{{word}}]))(?:[ \t]+(?:(?:[sS\u017f][eE][mM][pP][rR][eE]|[aA][gG][oO][rR][aA]|[jJ][aA]\u0301|[jJ][\u00e1\u00c1])|[{{letter}}]+[mM][eE][nN][tT][eE])(?![{{word}}]))?(?:[{{space}}]*[:\uff1a])?|[{{space}}]*[:=\uff1a\uff1d])[{{space}}\"'\u201c\u201d\u2018\u2019\u00ab\u00bb()\\[\\]{}<>\u300c\u300d\u300e\u300f\uff08\uff09\u3010\u3011`*_~]*|[{{space}}]*[\"'\u201c\u2018\u00ab(\\[{<\u300c\u300e\uff08\u3010`*]{0,4})([{{digit}}]{4,10})(?![{{digit}}])",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "c\u00f3digo de verifica\u00e7\u00e3o",
+    "codigo de verificacao",
+    "c\u00f3digo de confirma\u00e7\u00e3o",
+    "codigo de confirmacao",
+    "c\u00f3digo otp",
+    "codigo otp"
+   ]
+  },
+  {
+   "kind": "password",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![{{word}}])(?:[mM][oO][tT][{{space}}]+[dD][eE][{{space}}]+[pP][aA][sS\u017f][sS\u017f][eE]|[mM][oO][tT]-[dD][eE]-[pP][aA][sS\u017f][sS\u017f][eE]|[pP][aA][sS\u017f][sS\u017f][wW][oO][rR][dD]|[mM][dD][pP])(?![{{word}}])[\"'\u201d\u2019\u00bb\\]\u300d\u300f\uff09\u3011`*_~]{0,4}(?:(?!(?<=\u0001)[{{space}}]*\\n)[{{space}}]+(?!(?:,[{{space}}]+[cC]'[eE][sS\u017f][tT]|,[{{space}}]+[cC]\u2019[eE][sS\u017f][tT]|[lL][oO][rR][sS\u017f][qQ][uU][eE]|[pP][uU][iI\u0130\u0131][sS\u017f][qQ][uU][eE]|[cC]'[eE][sS\u017f][tT]|[cC]\u2019[eE][sS\u017f][tT]|[pP][aA][rR][cC][eE]|[qQ][uU][aA][nN][dD]|[sS\u017f][iI\u0130\u0131][nN][oO][nN]|[mM][aA][iI\u0130\u0131][sS\u017f]|[cC][aA][rR]|[eE][sS\u017f][tT]|[sS\u017f][iI\u0130\u0131])(?![{{word}}]))[^{{space}}\u0000.!?;:,\u060c\u061b\u061f\u0964\u3001\u3002\uff01\uff0c\uff1f]+){0,5}?(?:[{{space}}]+(?:[cC]'[eE]\u0301[tT][aA][iI\u0130\u0131][tT]|[cC]\u2019[eE]\u0301[tT][aA][iI\u0130\u0131][tT]|[aA][{{space}}]+[eE]\u0301[tT][eE]\u0301|[cC]'[\u00e9\u00c9][tT][aA][iI\u0130\u0131][tT]|[cC]\u2019[\u00e9\u00c9][tT][aA][iI\u0130\u0131][tT]|[eE]\u0301[tT][aA][iI\u0130\u0131][tT]|[aA][{{space}}]+[\u00e9\u00c9][tT][\u00e9\u00c9]|[cC]'[eE][sS\u017f][tT]|[cC]\u2019[eE][sS\u017f][tT]|[\u00e9\u00c9][tT][aA][iI\u0130\u0131][tT]|[sS\u017f][eE][rR][aA]|[eE][sS\u017f][tT])(?![{{word}}])|[{{space}}]*(?:,[{{space}}]*[cC]'[eE][sS\u017f][tT]|,[{{space}}]*[cC]\u2019[eE][sS\u017f][tT])(?!(?<=[{{letter}}])[{{word}}]))(?:[ \t]+(?:(?:[dD][eE]\u0301[sS\u017f][oO][rR][mM][aA][iI\u0130\u0131][sS\u017f]|[mM][aA][iI\u0130\u0131][nN][tT][eE][nN][aA][nN][tT]|[dD][\u00e9\u00c9][sS\u017f][oO][rR][mM][aA][iI\u0130\u0131][sS\u017f]|[tT][oO][uU][jJ][oO][uU][rR][sS\u017f])|[{{letter}}]+[mM][eE][nN][tT])(?![{{word}}]))?(?:[{{space}}]*[:\uff1a])?[{{space}}]*(?:[\"'\u201c\u2018\u300c\u300e\u00ab]([^\"'\u201d\u2019\u300d\u300f\u00bb\\r\\n]{1,2048})[\"'\u201d\u2019\u300d\u300f\u00bb]|(?!(?![^{{space}}\"',;<>]*[A-Za-z])[0-9]+[-.:\\/][0-9])((?=[^{{space}}\"',;<>]*?(?:[#-&+=@^|]|\\\\(?=[A-Za-z0-9])|[a-z][A-Z]|[!?_](?=[A-Za-z])|(?<=[A-Za-z])[!?]|(?<=[A-Za-z-])[{{digit}}]|[{{digit}}](?![{{digit}}]{0,3}-[A-Za-z])))[^{{space}}\"',;<>]{3,}[^{{space}}\"',;<>.\u3002][.\u3002]?))",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "mot de passe",
+    "mot-de-passe",
+    "mdp",
+    "password"
+   ]
+  },
+  {
+   "kind": "password",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![{{word}}])(?:[mM][oO][tT][{{space}}]+[dD][eE][{{space}}]+[pP][aA][sS\u017f][sS\u017f][eE]|[mM][oO][tT]-[dD][eE]-[pP][aA][sS\u017f][sS\u017f][eE]|[pP][aA][sS\u017f][sS\u017f][wW][oO][rR][dD]|[mM][dD][pP])(?![{{word}}])(?:(?!(?<=\u0001)[{{space}}]*\\n)[{{space}}]+(?!(?:[lL][oO][rR][sS\u017f][qQ][uU][eE]|[pP][uU][iI\u0130\u0131][sS\u017f][qQ][uU][eE]|[pP][aA][rR][cC][eE]|[qQ][uU][aA][nN][dD]|[sS\u017f][iI\u0130\u0131][nN][oO][nN]|[mM][aA][iI\u0130\u0131][sS\u017f]|[cC][aA][rR]|[sS\u017f][iI\u0130\u0131])(?![{{word}}]))[^{{space}}\u0000.!?;:,\u060c\u061b\u061f\u0964\u3001\u3002\uff01\uff0c\uff1f]+){0,5}?[\"'\u201d\u2019\u00bb\\]\u300d\u300f\uff09\u3011`*_~]{0,4}[{{space}}]*[:=\uff1a\uff1d](?:[*`]{1,3}[{{space}}]+|[{{space}}]*)(?!(?:[qQ][uU][eE][lL][lL][eE]|[qQ][uU][eE][lL]|[qQ][uU][oO][iI\u0130\u0131])(?![{{word}}]))(?:[\"'\u201c\u2018\u300c\u300e\u00ab]([^\"'\u201d\u2019\u300d\u300f\u00bb\\r\\n]{1,2048})[\"'\u201d\u2019\u300d\u300f\u00bb]|([^{{space}}\"',;<>]{1,}))",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "mot de passe",
+    "mot-de-passe",
+    "mdp",
+    "password"
+   ]
+  },
+  {
+   "kind": "password",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![{{word}}])(?:[mM][oO][tT][{{space}}]+[dD][eE][{{space}}]+[pP][aA][sS\u017f][sS\u017f][eE]|[mM][oO][tT]-[dD][eE]-[pP][aA][sS\u017f][sS\u017f][eE]|[pP][aA][sS\u017f][sS\u017f][wW][oO][rR][dD]|[mM][dD][pP])(?![{{word}}])(?:(?!(?<=\u0001)[{{space}}]*\\n)[{{space}}]+(?!(?:,[{{space}}]+[cC]'[eE][sS\u017f][tT]|,[{{space}}]+[cC]\u2019[eE][sS\u017f][tT]|[lL][oO][rR][sS\u017f][qQ][uU][eE]|[pP][uU][iI\u0130\u0131][sS\u017f][qQ][uU][eE]|[cC]'[eE][sS\u017f][tT]|[cC]\u2019[eE][sS\u017f][tT]|[pP][aA][rR][cC][eE]|[qQ][uU][aA][nN][dD]|[sS\u017f][iI\u0130\u0131][nN][oO][nN]|[mM][aA][iI\u0130\u0131][sS\u017f]|[cC][aA][rR]|[eE][sS\u017f][tT]|[sS\u017f][iI\u0130\u0131])(?![{{word}}]))[^{{space}}\u0000.!?;:,\u060c\u061b\u061f\u0964\u3001\u3002\uff01\uff0c\uff1f]+){0,5}?(?:[{{space}}]+(?:[cC]'[eE][sS\u017f][tT]|[cC]\u2019[eE][sS\u017f][tT]|[eE][sS\u017f][tT])(?![{{word}}])|[{{space}}]*(?:,[{{space}}]*[cC]'[eE][sS\u017f][tT]|,[{{space}}]*[cC]\u2019[eE][sS\u017f][tT])(?!(?<=[{{letter}}])[{{word}}]))(?:[{{space}}]*[:\uff1a])?[{{space}}]*(?!(?:[qQ][uU][eE][lL][lL][eE]|[qQ][uU][eE][lL]|[qQ][uU][oO][iI\u0130\u0131])(?![{{word}}]))(?:[\"'\u201c\u2018\u300c\u300e\u00ab]([^\"'\u201d\u2019\u300d\u300f\u00bb\\r\\n]{1,2048})[\"'\u201d\u2019\u300d\u300f\u00bb]|((?!(?:(?:[dD][eE]\u0301[sS\u017f][oO][rR][mM][aA][iI\u0130\u0131][sS\u017f]|[mM][aA][iI\u0130\u0131][nN][tT][eE][nN][aA][nN][tT]|[dD][\u00e9\u00c9][sS\u017f][oO][rR][mM][aA][iI\u0130\u0131][sS\u017f]|[tT][oO][uU][jJ][oO][uU][rR][sS\u017f])|[{{letter}}]+[mM][eE][nN][tT])(?![{{word}}])[:\uff1a]?[ \t]+[^{{space}}])[^{{space}}\"',;<>]{1,}))",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "mot de passe",
+    "mot-de-passe",
+    "mdp",
+    "password"
+   ]
+  },
+  {
+   "kind": "verification_code",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![{{word}}])(?:[cC][oO][dD][eE][{{space}}]+[dD][eE][{{space}}]+[vV][eE]\u0301[rR][iI\u0130\u0131][fF][iI\u0130\u0131][cC][aA][tT][iI\u0130\u0131][oO][nN]|[cC][oO][dD][eE][{{space}}]+[aA]\u0300[{{space}}]+[uU][sS\u017f][aA][gG][eE][{{space}}]+[uU][nN][iI\u0130\u0131][qQ][uU][eE]|[cC][oO][dD][eE][{{space}}]+[dD][eE][{{space}}]+[cC][oO][nN][fF][iI\u0130\u0131][rR][mM][aA][tT][iI\u0130\u0131][oO][nN]|[cC][oO][dD][eE][{{space}}]+[dD][eE][{{space}}]+[vV][eE][rR][iI\u0130\u0131][fF][iI\u0130\u0131][cC][aA][tT][iI\u0130\u0131][oO][nN]|[cC][oO][dD][eE][{{space}}]+[dD][eE][{{space}}]+[vV][\u00e9\u00c9][rR][iI\u0130\u0131][fF][iI\u0130\u0131][cC][aA][tT][iI\u0130\u0131][oO][nN]|[cC][oO][dD][eE][{{space}}]+[\u00e0\u00c0][{{space}}]+[uU][sS\u017f][aA][gG][eE][{{space}}]+[uU][nN][iI\u0130\u0131][qQ][uU][eE]|[cC][oO][dD][eE][{{space}}]+[oO][tT][pP])(?![{{word}}])(?:(?:(?!(?<=\u0001)[{{space}}]*\\n)[{{space}}]+(?!(?:[lL][oO][rR][sS\u017f][qQ][uU][eE]|[pP][uU][iI\u0130\u0131][sS\u017f][qQ][uU][eE]|[pP][aA][rR][cC][eE]|[qQ][uU][aA][nN][dD]|[sS\u017f][iI\u0130\u0131][nN][oO][nN]|[mM][aA][iI\u0130\u0131][sS\u017f]|[cC][aA][rR]|[sS\u017f][iI\u0130\u0131])(?![{{word}}]))[^{{space}}\u0000.!?;:,\u060c\u061b\u061f\u0964\u3001\u3002\uff01\uff0c\uff1f]+){0,5}?[\"'\u201d\u2019\u00bb\\]\u300d\u300f\uff09\u3011`*_~)]{0,4}(?:(?:[{{space}}]+(?:[cC]'[eE]\u0301[tT][aA][iI\u0130\u0131][tT]|[cC]\u2019[eE]\u0301[tT][aA][iI\u0130\u0131][tT]|[aA][{{space}}]+[eE]\u0301[tT][eE]\u0301|[cC]'[\u00e9\u00c9][tT][aA][iI\u0130\u0131][tT]|[cC]\u2019[\u00e9\u00c9][tT][aA][iI\u0130\u0131][tT]|[eE]\u0301[tT][aA][iI\u0130\u0131][tT]|[aA][{{space}}]+[\u00e9\u00c9][tT][\u00e9\u00c9]|[cC]'[eE][sS\u017f][tT]|[cC]\u2019[eE][sS\u017f][tT]|[\u00e9\u00c9][tT][aA][iI\u0130\u0131][tT]|[sS\u017f][eE][rR][aA]|[eE][sS\u017f][tT])(?![{{word}}])|[{{space}}]*(?:,[{{space}}]*[cC]'[eE][sS\u017f][tT]|,[{{space}}]*[cC]\u2019[eE][sS\u017f][tT])(?!(?<=[{{letter}}])[{{word}}]))(?:[ \t]+(?:(?:[dD][eE]\u0301[sS\u017f][oO][rR][mM][aA][iI\u0130\u0131][sS\u017f]|[mM][aA][iI\u0130\u0131][nN][tT][eE][nN][aA][nN][tT]|[dD][\u00e9\u00c9][sS\u017f][oO][rR][mM][aA][iI\u0130\u0131][sS\u017f]|[tT][oO][uU][jJ][oO][uU][rR][sS\u017f])|[{{letter}}]+[mM][eE][nN][tT])(?![{{word}}]))?(?:[{{space}}]*[:\uff1a])?|[{{space}}]*[:=\uff1a\uff1d])[{{space}}\"'\u201c\u201d\u2018\u2019\u00ab\u00bb()\\[\\]{}<>\u300c\u300d\u300e\u300f\uff08\uff09\u3010\u3011`*_~]*|[{{space}}]*[\"'\u201c\u2018\u00ab(\\[{<\u300c\u300e\uff08\u3010`*]{0,4})([{{digit}}]{4,10})(?![{{digit}}])",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "code de v\u00e9rification",
+    "code de verification",
+    "code de confirmation",
+    "code otp",
+    "code \u00e0 usage unique"
+   ]
+  },
+  {
+   "kind": "password",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![{{word}}])(?:[pP][aA][rR][oO][lL][aA][{{space}}]+[dD]'[oO][rR][dD][iI\u0130\u0131][nN][eE]|[pP][aA][rR][oO][lL][aA][{{space}}]+[dD]\u2019[oO][rR][dD][iI\u0130\u0131][nN][eE]|[pP][aA][sS\u017f][sS\u017f][wW][oO][rR][dD])(?![{{word}}])[\"'\u201d\u2019\u00bb\\]\u300d\u300f\uff09\u3011`*_~]{0,4}(?:(?!(?<=\u0001)[{{space}}]*\\n)[{{space}}]+(?!(?:[pP][eE][rR][cC][hH][eE]\u0301|[mM][eE][nN][tT][rR][eE]|[pP][eE][rR][cC][hH][eE]|[pP][eE][rR][cC][hH][\u00e9\u00c9]|[qQ][uU][aA][nN][dD][oO]|[pP][eE][rR][oO]\u0300|[pP][eE][rR][\u00f2\u00d2]|[eE]'|[eE]\u0300|[mM][aA]|[sS\u017f][eE]|[\u00e8\u00c8])(?![{{word}}]))[^{{space}}\u0000.!?;:,\u060c\u061b\u061f\u0964\u3001\u3002\uff01\uff0c\uff1f]+){0,4}?(?:[{{space}}]+(?:[eE]\u0300[{{space}}]+[sS\u017f][tT][aA][tT][aA]|[\u00e8\u00c8][{{space}}]+[sS\u017f][tT][aA][tT][aA]|[sS\u017f][aA][rR][aA]\u0300|[sS\u017f][aA][rR][\u00e0\u00c0]|[eE][rR][aA]|[eE]'|[eE]\u0300|[fF][uU]|[\u00e8\u00c8])(?![{{word}}]))(?:[ \t]+(?:(?:[aA][dD][eE][sS\u017f][sS\u017f][oO]|[sS\u017f][eE][mM][pP][rR][eE]|[oO][rR][aA])|[{{letter}}]+[mM][eE][nN][tT][eE])(?![{{word}}]))?(?:[{{space}}]*[:\uff1a])?[{{space}}]*(?:[\"'\u201c\u2018\u300c\u300e\u00ab]([^\"'\u201d\u2019\u300d\u300f\u00bb\\r\\n]{1,2048})[\"'\u201d\u2019\u300d\u300f\u00bb]|(?!(?![^{{space}}\"',;<>]*[A-Za-z])[0-9]+[-.:\\/][0-9])((?=[^{{space}}\"',;<>]*?(?:[#-&+=@^|]|\\\\(?=[A-Za-z0-9])|[a-z][A-Z]|[!?_](?=[A-Za-z])|(?<=[A-Za-z])[!?]|(?<=[A-Za-z-])[{{digit}}]|[{{digit}}](?![{{digit}}]{0,3}-[A-Za-z])))[^{{space}}\"',;<>]{3,}[^{{space}}\"',;<>.\u3002][.\u3002]?))",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "password",
+    "parola d'ordine",
+    "parola d\u2019ordine"
+   ]
+  },
+  {
+   "kind": "password",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![{{word}}])(?:[pP][aA][rR][oO][lL][aA][{{space}}]+[dD]'[oO][rR][dD][iI\u0130\u0131][nN][eE]|[pP][aA][rR][oO][lL][aA][{{space}}]+[dD]\u2019[oO][rR][dD][iI\u0130\u0131][nN][eE]|[pP][aA][sS\u017f][sS\u017f][wW][oO][rR][dD])(?![{{word}}])(?:(?!(?<=\u0001)[{{space}}]*\\n)[{{space}}]+(?!(?:[pP][eE][rR][cC][hH][eE]\u0301|[mM][eE][nN][tT][rR][eE]|[pP][eE][rR][cC][hH][eE]|[pP][eE][rR][cC][hH][\u00e9\u00c9]|[qQ][uU][aA][nN][dD][oO]|[pP][eE][rR][oO]\u0300|[pP][eE][rR][\u00f2\u00d2]|[mM][aA]|[sS\u017f][eE])(?![{{word}}]))[^{{space}}\u0000.!?;:,\u060c\u061b\u061f\u0964\u3001\u3002\uff01\uff0c\uff1f]+){0,4}?[\"'\u201d\u2019\u00bb\\]\u300d\u300f\uff09\u3011`*_~]{0,4}[{{space}}]*[:=\uff1a\uff1d](?:[*`]{1,3}[{{space}}]+|[{{space}}]*)(?!(?:[qQ][uU][aA][lL][eE]|[cC][oO][sS\u017f][aA]|[cC][hH][eE])(?![{{word}}]))(?:[\"'\u201c\u2018\u300c\u300e\u00ab]([^\"'\u201d\u2019\u300d\u300f\u00bb\\r\\n]{1,2048})[\"'\u201d\u2019\u300d\u300f\u00bb]|([^{{space}}\"',;<>]{1,}))",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "password",
+    "parola d'ordine",
+    "parola d\u2019ordine"
+   ]
+  },
+  {
+   "kind": "password",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![{{word}}])(?:[pP][aA][rR][oO][lL][aA][{{space}}]+[dD]'[oO][rR][dD][iI\u0130\u0131][nN][eE]|[pP][aA][rR][oO][lL][aA][{{space}}]+[dD]\u2019[oO][rR][dD][iI\u0130\u0131][nN][eE]|[pP][aA][sS\u017f][sS\u017f][wW][oO][rR][dD])(?![{{word}}])(?:(?!(?<=\u0001)[{{space}}]*\\n)[{{space}}]+(?!(?:[pP][eE][rR][cC][hH][eE]\u0301|[mM][eE][nN][tT][rR][eE]|[pP][eE][rR][cC][hH][eE]|[pP][eE][rR][cC][hH][\u00e9\u00c9]|[qQ][uU][aA][nN][dD][oO]|[pP][eE][rR][oO]\u0300|[pP][eE][rR][\u00f2\u00d2]|[eE]'|[eE]\u0300|[mM][aA]|[sS\u017f][eE]|[\u00e8\u00c8])(?![{{word}}]))[^{{space}}\u0000.!?;:,\u060c\u061b\u061f\u0964\u3001\u3002\uff01\uff0c\uff1f]+){0,4}?(?:[{{space}}]+(?:[eE]'|[eE]\u0300|[\u00e8\u00c8])(?![{{word}}]))(?:[{{space}}]*[:\uff1a])?[{{space}}]*(?!(?:[qQ][uU][aA][lL][eE]|[cC][oO][sS\u017f][aA]|[cC][hH][eE])(?![{{word}}]))(?:[\"'\u201c\u2018\u300c\u300e\u00ab]([^\"'\u201d\u2019\u300d\u300f\u00bb\\r\\n]{1,2048})[\"'\u201d\u2019\u300d\u300f\u00bb]|((?!(?:(?:[aA][dD][eE][sS\u017f][sS\u017f][oO]|[sS\u017f][eE][mM][pP][rR][eE]|[oO][rR][aA])|[{{letter}}]+[mM][eE][nN][tT][eE])(?![{{word}}])[:\uff1a]?[ \t]+[^{{space}}])[^{{space}}\"',;<>]{1,}))",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "password",
+    "parola d'ordine",
+    "parola d\u2019ordine"
+   ]
+  },
+  {
+   "kind": "verification_code",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![{{word}}])(?:[cC][oO][dD][iI\u0130\u0131][cC][eE][{{space}}]+[dD][iI\u0130\u0131][{{space}}]+[cC][oO][nN][fF][eE][rR][mM][aA]|[cC][oO][dD][iI\u0130\u0131][cC][eE][{{space}}]+[dD][iI\u0130\u0131][{{space}}]+[vV][eE][rR][iI\u0130\u0131][fF][iI\u0130\u0131][cC][aA]|[cC][oO][dD][iI\u0130\u0131][cC][eE][{{space}}]+[oO][tT][pP])(?![{{word}}])(?:(?:(?!(?<=\u0001)[{{space}}]*\\n)[{{space}}]+(?!(?:[pP][eE][rR][cC][hH][eE]\u0301|[mM][eE][nN][tT][rR][eE]|[pP][eE][rR][cC][hH][eE]|[pP][eE][rR][cC][hH][\u00e9\u00c9]|[qQ][uU][aA][nN][dD][oO]|[pP][eE][rR][oO]\u0300|[pP][eE][rR][\u00f2\u00d2]|[mM][aA]|[sS\u017f][eE])(?![{{word}}]))[^{{space}}\u0000.!?;:,\u060c\u061b\u061f\u0964\u3001\u3002\uff01\uff0c\uff1f]+){0,4}?[\"'\u201d\u2019\u00bb\\]\u300d\u300f\uff09\u3011`*_~)]{0,4}(?:(?:[{{space}}]+(?:[eE]\u0300[{{space}}]+[sS\u017f][tT][aA][tT][aA]|[\u00e8\u00c8][{{space}}]+[sS\u017f][tT][aA][tT][aA]|[sS\u017f][aA][rR][aA]\u0300|[sS\u017f][aA][rR][\u00e0\u00c0]|[eE][rR][aA]|[eE]'|[eE]\u0300|[fF][uU]|[\u00e8\u00c8])(?![{{word}}]))(?:[ \t]+(?:(?:[aA][dD][eE][sS\u017f][sS\u017f][oO]|[sS\u017f][eE][mM][pP][rR][eE]|[oO][rR][aA])|[{{letter}}]+[mM][eE][nN][tT][eE])(?![{{word}}]))?(?:[{{space}}]*[:\uff1a])?|[{{space}}]*[:=\uff1a\uff1d])[{{space}}\"'\u201c\u201d\u2018\u2019\u00ab\u00bb()\\[\\]{}<>\u300c\u300d\u300e\u300f\uff08\uff09\u3010\u3011`*_~]*|[{{space}}]*[\"'\u201c\u2018\u00ab(\\[{<\u300c\u300e\uff08\u3010`*]{0,4})([{{digit}}]{4,10})(?![{{digit}}])",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "codice di verifica",
+    "codice di conferma",
+    "codice otp"
+   ]
+  },
+  {
+   "kind": "password",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?:[kK\u212a][eE][nN][nN][wW][oO][rR][tT]|[pP][aA][sS\u017f][sS\u017f][wW][oO][rR][tT])(?![{{word}}])[\"'\u201d\u2019\u00bb\\]\u300d\u300f\uff09\u3011`*_~]{0,4}(?:(?!(?<=\u0001)[{{space}}]*\\n)[{{space}}]+(?!(?:[sS\u017f][oO][nN][dD][eE][rR][nN]|[hH][eE][iI\u0130\u0131][sS\u017f][sS\u017f][tT]|[lL][aA][uU][tT][eE][tT]|[oO][bB][wW][oO][hH][lL]|[hH][eE][iI\u0130\u0131]\u00df[tT]|[aA][bB][eE][rR]|[dD][aA][sS\u017f][sS\u017f]|[dD][eE][nN][nN]|[wW][eE][iI\u0130\u0131][lL]|[wW][eE][nN][nN]|[iI\u0130\u0131][sS\u017f][tT]|[oO][bB])(?![{{word}}]))[^{{space}}\u0000.!?;:,\u060c\u061b\u061f\u0964\u3001\u3002\uff01\uff0c\uff1f]+){0,4}?(?:[{{space}}]+(?:[iI\u0130\u0131][sS\u017f][tT][{{space}}]+[gG][eE][wW][eE][sS\u017f][eE][nN]|[wW][iI\u0130\u0131][rR][dD][{{space}}]+[sS\u017f][eE][iI\u0130\u0131][nN]|[lL][aA][uU][tT][eE][tT][eE]|[hH][eE][iI\u0130\u0131][sS\u017f][sS\u017f][tT]|[lL][aA][uU][tT][eE][tT]|[hH][eE][iI\u0130\u0131]\u00df[tT]|[hH][iI\u0130\u0131][eE][sS\u017f][sS\u017f]|[hH][iI\u0130\u0131][eE]\u00df|[iI\u0130\u0131][sS\u017f][tT]|[wW][aA][rR])(?![{{word}}]))(?:[ \t]+(?:(?:[aA][kK\u212a][tT][uU][eE][lL][lL]|[wW][iI\u0130\u0131][eE][dD][eE][rR]|[jJ][eE][tT][zZ][tT]|[nN][uU][nN]))(?![{{word}}]))?(?:[{{space}}]*[:\uff1a])?[{{space}}]*(?:[\"'\u201c\u2018\u300c\u300e\u00ab]([^\"'\u201d\u2019\u300d\u300f\u00bb\\r\\n]{1,2048})[\"'\u201d\u2019\u300d\u300f\u00bb]|(?!(?![^{{space}}\"',;<>]*[A-Za-z])[0-9]+[-.:\\/][0-9])((?=[^{{space}}\"',;<>]*?(?:[#-&+=@^|]|\\\\(?=[A-Za-z0-9])|[a-z][A-Z]|[!?_](?=[A-Za-z])|(?<=[A-Za-z])[!?]|(?<=[A-Za-z-])[{{digit}}]|[{{digit}}](?![{{digit}}]{0,3}-[A-Za-z])))[^{{space}}\"',;<>]{3,}[^{{space}}\"',;<>.\u3002][.\u3002]?))",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "passwort",
+    "kennwort"
+   ]
+  },
+  {
+   "kind": "password",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?:[kK\u212a][eE][nN][nN][wW][oO][rR][tT]|[pP][aA][sS\u017f][sS\u017f][wW][oO][rR][tT])(?![{{word}}])(?:(?!(?<=\u0001)[{{space}}]*\\n)[{{space}}]+(?!(?:[sS\u017f][oO][nN][dD][eE][rR][nN]|[oO][bB][wW][oO][hH][lL]|[aA][bB][eE][rR]|[dD][aA][sS\u017f][sS\u017f]|[dD][eE][nN][nN]|[wW][eE][iI\u0130\u0131][lL]|[wW][eE][nN][nN]|[oO][bB])(?![{{word}}]))[^{{space}}\u0000.!?;:,\u060c\u061b\u061f\u0964\u3001\u3002\uff01\uff0c\uff1f]+){0,4}?[\"'\u201d\u2019\u00bb\\]\u300d\u300f\uff09\u3011`*_~]{0,4}[{{space}}]*[:=\uff1a\uff1d](?:[*`]{1,3}[{{space}}]+|[{{space}}]*)(?!(?:[wW][eE][lL][cC][hH][eE][sS\u017f]|[wW][aA][sS\u017f])(?![{{word}}]))(?:[\"'\u201c\u2018\u300c\u300e\u00ab]([^\"'\u201d\u2019\u300d\u300f\u00bb\\r\\n]{1,2048})[\"'\u201d\u2019\u300d\u300f\u00bb]|([^{{space}}\"',;<>]{1,}))",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "passwort",
+    "kennwort"
+   ]
+  },
+  {
+   "kind": "password",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?:[kK\u212a][eE][nN][nN][wW][oO][rR][tT]|[pP][aA][sS\u017f][sS\u017f][wW][oO][rR][tT])(?![{{word}}])(?:(?!(?<=\u0001)[{{space}}]*\\n)[{{space}}]+(?!(?:[sS\u017f][oO][nN][dD][eE][rR][nN]|[hH][eE][iI\u0130\u0131][sS\u017f][sS\u017f][tT]|[lL][aA][uU][tT][eE][tT]|[oO][bB][wW][oO][hH][lL]|[hH][eE][iI\u0130\u0131]\u00df[tT]|[aA][bB][eE][rR]|[dD][aA][sS\u017f][sS\u017f]|[dD][eE][nN][nN]|[wW][eE][iI\u0130\u0131][lL]|[wW][eE][nN][nN]|[iI\u0130\u0131][sS\u017f][tT]|[oO][bB])(?![{{word}}]))[^{{space}}\u0000.!?;:,\u060c\u061b\u061f\u0964\u3001\u3002\uff01\uff0c\uff1f]+){0,4}?(?:[{{space}}]+(?:[hH][eE][iI\u0130\u0131][sS\u017f][sS\u017f][tT]|[lL][aA][uU][tT][eE][tT]|[hH][eE][iI\u0130\u0131]\u00df[tT]|[iI\u0130\u0131][sS\u017f][tT])(?![{{word}}]))(?:[{{space}}]*[:\uff1a])?[{{space}}]*(?!(?:[wW][eE][lL][cC][hH][eE][sS\u017f]|[wW][aA][sS\u017f])(?![{{word}}]))(?:[\"'\u201c\u2018\u300c\u300e\u00ab]([^\"'\u201d\u2019\u300d\u300f\u00bb\\r\\n]{1,2048})[\"'\u201d\u2019\u300d\u300f\u00bb]|((?!(?:(?:[aA][kK\u212a][tT][uU][eE][lL][lL]|[wW][iI\u0130\u0131][eE][dD][eE][rR]|[jJ][eE][tT][zZ][tT]|[nN][uU][nN]))(?![{{word}}])[:\uff1a]?[ \t]+[^{{space}}])[^{{space}}\"',;<>]{1,}))",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "passwort",
+    "kennwort"
+   ]
+  },
+  {
+   "kind": "verification_code",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?:[vV][eE][rR][iI\u0130\u0131][fF][iI\u0130\u0131][zZ][iI\u0130\u0131][eE][rR][uU][nN][gG][sS\u017f][cC][oO][dD][eE]|[bB][eE][sS\u017f][tT][aA][eE][tT][iI\u0130\u0131][gG][uU][nN][gG][sS\u017f][cC][oO][dD][eE]|[bB][eE][sS\u017f][tT][aA]\u0308[tT][iI\u0130\u0131][gG][uU][nN][gG][sS\u017f][cC][oO][dD][eE]|[vV][eE][rR][iI\u0130\u0131][fF][iI\u0130\u0131][kK\u212a][aA][tT][iI\u0130\u0131][oO][nN][sS\u017f][cC][oO][dD][eE]|[bB][eE][sS\u017f][tT][\u00e4\u00c4][tT][iI\u0130\u0131][gG][uU][nN][gG][sS\u017f][cC][oO][dD][eE]|[eE][iI\u0130\u0131][nN][mM][aA][lL][cC][oO][dD][eE])(?![{{word}}])(?:(?:(?!(?<=\u0001)[{{space}}]*\\n)[{{space}}]+(?!(?:[sS\u017f][oO][nN][dD][eE][rR][nN]|[oO][bB][wW][oO][hH][lL]|[aA][bB][eE][rR]|[dD][aA][sS\u017f][sS\u017f]|[dD][eE][nN][nN]|[wW][eE][iI\u0130\u0131][lL]|[wW][eE][nN][nN]|[oO][bB])(?![{{word}}]))[^{{space}}\u0000.!?;:,\u060c\u061b\u061f\u0964\u3001\u3002\uff01\uff0c\uff1f]+){0,4}?[\"'\u201d\u2019\u00bb\\]\u300d\u300f\uff09\u3011`*_~)]{0,4}(?:(?:[{{space}}]+(?:[iI\u0130\u0131][sS\u017f][tT][{{space}}]+[gG][eE][wW][eE][sS\u017f][eE][nN]|[wW][iI\u0130\u0131][rR][dD][{{space}}]+[sS\u017f][eE][iI\u0130\u0131][nN]|[lL][aA][uU][tT][eE][tT][eE]|[hH][eE][iI\u0130\u0131][sS\u017f][sS\u017f][tT]|[lL][aA][uU][tT][eE][tT]|[hH][eE][iI\u0130\u0131]\u00df[tT]|[hH][iI\u0130\u0131][eE][sS\u017f][sS\u017f]|[hH][iI\u0130\u0131][eE]\u00df|[iI\u0130\u0131][sS\u017f][tT]|[wW][aA][rR])(?![{{word}}]))(?:[ \t]+(?:(?:[aA][kK\u212a][tT][uU][eE][lL][lL]|[wW][iI\u0130\u0131][eE][dD][eE][rR]|[jJ][eE][tT][zZ][tT]|[nN][uU][nN]))(?![{{word}}]))?(?:[{{space}}]*[:\uff1a])?|[{{space}}]*[:=\uff1a\uff1d])[{{space}}\"'\u201c\u201d\u2018\u2019\u00ab\u00bb()\\[\\]{}<>\u300c\u300d\u300e\u300f\uff08\uff09\u3010\u3011`*_~]*|[{{space}}]*[\"'\u201c\u2018\u00ab(\\[{<\u300c\u300e\uff08\u3010`*]{0,4})([{{digit}}]{4,10})(?![{{digit}}])",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "best\u00e4tigungscode",
+    "bestaetigungscode",
+    "verifizierungscode",
+    "verifikationscode",
+    "einmalcode"
+   ]
+  },
+  {
+   "kind": "password",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![{{word}}])(?:[\u043f\u041f][\u0430\u0410][\u0440\u0420][\u043e\u041e][\u043b\u041b][\u044c\u042c])(?![{{word}}])(?:(?!(?<=\u0001)[{{space}}]*\\n)[{{space}}]+(?!(?:[\u043f\u041f][\u043e\u041e][\u0442\u0422][\u043e\u041e][\u043c\u041c][\u0443\u0423]|[\u043a\u041a][\u043e\u041e][\u0433\u0413][\u0434\u0414][\u0430\u0410]|[\u0435\u0415][\u0441\u0421][\u043b\u041b][\u0438\u0418]|[\u0445\u0425][\u043e\u041e][\u0442\u0422][\u044f\u042f]|[\u043d\u041d][\u043e\u041e]|[\u0430\u0410])(?![{{word}}]))[^{{space}}\u0000.!?;:,\u060c\u061b\u061f\u0964\u3001\u3002\uff01\uff0c\uff1f]+){0,4}?[\"'\u201d\u2019\u00bb\\]\u300d\u300f\uff09\u3011`*_~]{0,4}[{{space}}]*[:=\uff1a\uff1d](?:[*`]{1,3}[{{space}}]+|[{{space}}]*)(?:[\"'\u201c\u2018\u300c\u300e\u00ab]([^\"'\u201d\u2019\u300d\u300f\u00bb\\r\\n]{1,2048})[\"'\u201d\u2019\u300d\u300f\u00bb]|([^{{space}}\"',;<>]{1,}))",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "\u043f\u0430\u0440\u043e\u043b\u044c"
+   ]
+  },
+  {
+   "kind": "password",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![{{word}}])(?:[\u043f\u041f][\u0430\u0410][\u0440\u0420][\u043e\u041e][\u043b\u041b][\u044c\u042c])(?![{{word}}])(?:(?!(?<=\u0001)[{{space}}]*\\n)[{{space}}]+(?!(?:[\u043f\u041f][\u043e\u041e][\u0442\u0422][\u043e\u041e][\u043c\u041c][\u0443\u0423]|-[{{space}}]+[\u044d\u042d][\u0442\u0422][\u043e\u041e]|[\u043a\u041a][\u043e\u041e][\u0433\u0413][\u0434\u0414][\u0430\u0410]|\u2013[{{space}}]+[\u044d\u042d][\u0442\u0422][\u043e\u041e]|\u2014[{{space}}]+[\u044d\u042d][\u0442\u0422][\u043e\u041e]|[\u0435\u0415][\u0441\u0421][\u043b\u041b][\u0438\u0418]|[\u0445\u0425][\u043e\u041e][\u0442\u0422][\u044f\u042f]|[\u044d\u042d][\u0442\u0422][\u043e\u041e]|[\u043d\u041d][\u043e\u041e]|-|[\u0430\u0410]|\u2013|\u2014)(?![{{word}}]))[^{{space}}\u0000.!?;:,\u060c\u061b\u061f\u0964\u3001\u3002\uff01\uff0c\uff1f]+){0,4}?(?:[{{space}}]+(?:[\u044d\u042d][\u0442\u0422][\u043e\u041e])(?![{{word}}])|[{{space}}]*(?:-[{{space}}]*[\u044d\u042d][\u0442\u0422][\u043e\u041e]|\u2013[{{space}}]*[\u044d\u042d][\u0442\u0422][\u043e\u041e]|\u2014[{{space}}]*[\u044d\u042d][\u0442\u0422][\u043e\u041e]|-|\u2013|\u2014)(?!(?<=[{{letter}}])[{{word}}]))(?:[{{space}}]*[:\uff1a])?[{{space}}]*(?:[\"'\u201c\u2018\u300c\u300e\u00ab]([^\"'\u201d\u2019\u300d\u300f\u00bb\\r\\n]{1,2048})[\"'\u201d\u2019\u300d\u300f\u00bb]|((?=[!#-&(-+\\--:=?-~\\uff21-\\uff3a\\uff41-\\uff5a{{digit}}]*?[0-9A-Za-z\\uff21-\\uff3a\\uff41-\\uff5a{{digit}}])[!#-&(-+\\--:=?-~\\uff21-\\uff3a\\uff41-\\uff5a{{digit}}]{4,})(?![!#-&(-+\\--:=?-~\\uff21-\\uff3a\\uff41-\\uff5a{{digit}}])(?!(?<=[{{digit}}])[\u5e74\u6708\u65e5\u53f7\u865f\u4f4d\u4e2a\u500b\u6b21\u5143\u5757\u584a\u5206\u79d2\u70b9\u9ede\u65f6\u6642\u5b57\u6587\u6841\u6b73\u5c81\u6b72\u5186\u56de\u4ef6\u5ea6\ub144\uc6d4\uc77c\uc790\uac1c\ubc88\uc6d0\uc2dc\ubd84\ucd08\uc0b4\uba85\ud68c]))",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "\u043f\u0430\u0440\u043e\u043b\u044c"
+   ]
+  },
+  {
+   "kind": "verification_code",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![{{word}}])(?:[\u043a\u041a][\u043e\u041e][\u0434\u0414][{{space}}]+[\u043f\u041f][\u043e\u041e][\u0434\u0414][\u0442\u0422][\u0432\u0412][\u0435\u0415][\u0440\u0420][\u0436\u0416][\u0434\u0414][\u0435\u0415][\u043d\u041d][\u0438\u0418][\u044f\u042f]|[\u043e\u041e][\u0434\u0414][\u043d\u041d][\u043e\u041e][\u0440\u0420][\u0430\u0410][\u0437\u0417][\u043e\u041e][\u0432\u0412][\u044b\u042b][\u0438\u0418]\u0306[{{space}}]+[\u043a\u041a][\u043e\u041e][\u0434\u0414]|[\u043f\u041f][\u0440\u0420][\u043e\u041e][\u0432\u0412][\u0435\u0415][\u0440\u0420][\u043e\u041e][\u0447\u0427][\u043d\u041d][\u044b\u042b][\u0438\u0418]\u0306[{{space}}]+[\u043a\u041a][\u043e\u041e][\u0434\u0414]|[\u043e\u041e][\u0434\u0414][\u043d\u041d][\u043e\u041e][\u0440\u0420][\u0430\u0410][\u0437\u0417][\u043e\u041e][\u0432\u0412][\u044b\u042b][\u0439\u0419][{{space}}]+[\u043a\u041a][\u043e\u041e][\u0434\u0414]|[\u043f\u041f][\u0440\u0420][\u043e\u041e][\u0432\u0412][\u0435\u0415][\u0440\u0420][\u043e\u041e][\u0447\u0427][\u043d\u041d][\u044b\u042b][\u0439\u0419][{{space}}]+[\u043a\u041a][\u043e\u041e][\u0434\u0414]|[\u043a\u041a][\u043e\u041e][\u0434\u0414][{{space}}]+[\u043f\u041f][\u0440\u0420][\u043e\u041e][\u0432\u0412][\u0435\u0415][\u0440\u0420][\u043a\u041a][\u0438\u0418])(?![{{word}}])(?:(?:(?!(?<=\u0001)[{{space}}]*\\n)[{{space}}]+(?!(?:[\u043f\u041f][\u043e\u041e][\u0442\u0422][\u043e\u041e][\u043c\u041c][\u0443\u0423]|[\u043a\u041a][\u043e\u041e][\u0433\u0413][\u0434\u0414][\u0430\u0410]|[\u0435\u0415][\u0441\u0421][\u043b\u041b][\u0438\u0418]|[\u0445\u0425][\u043e\u041e][\u0442\u0422][\u044f\u042f]|[\u043d\u041d][\u043e\u041e]|[\u0430\u0410])(?![{{word}}]))[^{{space}}\u0000.!?;:,\u060c\u061b\u061f\u0964\u3001\u3002\uff01\uff0c\uff1f]+){0,4}?[\"'\u201d\u2019\u00bb\\]\u300d\u300f\uff09\u3011`*_~)]{0,4}(?:(?:[{{space}}]+(?:[\u044d\u042d][\u0442\u0422][\u043e\u041e])(?![{{word}}])|[{{space}}]*(?:-[{{space}}]*[\u044d\u042d][\u0442\u0422][\u043e\u041e]|\u2013[{{space}}]*[\u044d\u042d][\u0442\u0422][\u043e\u041e]|\u2014[{{space}}]*[\u044d\u042d][\u0442\u0422][\u043e\u041e]|-|\u2013|\u2014)(?!(?<=[{{letter}}])[{{word}}]))(?:[{{space}}]*[:\uff1a])?|[{{space}}]*[:=\uff1a\uff1d])[{{space}}\"'\u201c\u201d\u2018\u2019\u00ab\u00bb()\\[\\]{}<>\u300c\u300d\u300e\u300f\uff08\uff09\u3010\u3011`*_~]*|[{{space}}]*[\"'\u201c\u2018\u00ab(\\[{<\u300c\u300e\uff08\u3010`*]{0,4})([{{digit}}]{4,10})(?![{{digit}}])",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "\u043a\u043e\u0434 \u043f\u043e\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0435\u043d\u0438\u044f",
+    "\u043a\u043e\u0434 \u043f\u0440\u043e\u0432\u0435\u0440\u043a\u0438",
+    "\u043f\u0440\u043e\u0432\u0435\u0440\u043e\u0447\u043d\u044b\u0439 \u043a\u043e\u0434",
+    "\u043e\u0434\u043d\u043e\u0440\u0430\u0437\u043e\u0432\u044b\u0439 \u043a\u043e\u0434"
+   ]
+  },
+  {
+   "kind": "password",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![{{word}}])(?:\u0627\u0644\u0631\u0642\u0645[{{space}}]+\u0627\u0644\u0633\u0631\u064a|\u0627\u0644\u0631\u0645\u0632[{{space}}]+\u0627\u0644\u0633\u0631\u064a|\u0643\u0644\u0645\u0629[{{space}}]+\u0627\u0644\u0645\u0631\u0648\u0631|\u0643\u0644\u0645\u0647[{{space}}]+\u0627\u0644\u0645\u0631\u0648\u0631|\u0643\u0644\u0645\u0629[{{space}}]+\u0627\u0644\u0633\u0631|\u0643\u0644\u0645\u0629[{{space}}]+\u0645\u0631\u0648\u0631|\u0643\u0644\u0645\u0647[{{space}}]+\u0627\u0644\u0633\u0631|\u0643\u0644\u0645\u0647[{{space}}]+\u0645\u0631\u0648\u0631|\u0627\u0644\u0628\u0627\u0633\u0648\u0631\u062f|\u0628\u0627\u0633\u0648\u0631\u062f)(?![{{word}}])(?:(?!(?<=\u0001)[{{space}}]*\\n)[{{space}}]+(?!(?:\u0639\u0646\u062f\u0645\u0627|\u0627\u0655\u0630\u0627|\u0644\u0627\u0654\u0646|\u0648\u0644\u0643\u0646|\u0625\u0630\u0627|\u0644\u0623\u0646|\u0644\u0643\u0646)(?![{{word}}]))[^{{space}}\u0000.!?;:,\u060c\u061b\u061f\u0964\u3001\u3002\uff01\uff0c\uff1f]+){0,4}?[\"'\u201d\u2019\u00bb\\]\u300d\u300f\uff09\u3011`*_~]{0,4}[{{space}}]*[:=\uff1a\uff1d](?:[*`]{1,3}[{{space}}]+|[{{space}}]*)(?:[\"'\u201c\u2018\u300c\u300e\u00ab]([^\"'\u201d\u2019\u300d\u300f\u00bb\\r\\n]{1,2048})[\"'\u201d\u2019\u300d\u300f\u00bb]|([^{{space}}\"',;<>]{1,}))",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "\u0643\u0644\u0645\u0629 \u0627\u0644\u0645\u0631\u0648\u0631",
+    "\u0643\u0644\u0645\u0629 \u0645\u0631\u0648\u0631",
+    "\u0643\u0644\u0645\u0629 \u0627\u0644\u0633\u0631",
+    "\u0643\u0644\u0645\u0647 \u0627\u0644\u0645\u0631\u0648\u0631",
+    "\u0643\u0644\u0645\u0647 \u0645\u0631\u0648\u0631",
+    "\u0643\u0644\u0645\u0647 \u0627\u0644\u0633\u0631",
+    "\u0627\u0644\u0631\u0642\u0645 \u0627\u0644\u0633\u0631\u064a",
+    "\u0627\u0644\u0631\u0645\u0632 \u0627\u0644\u0633\u0631\u064a",
+    "\u0628\u0627\u0633\u0648\u0631\u062f",
+    "\u0627\u0644\u0628\u0627\u0633\u0648\u0631\u062f"
+   ]
+  },
+  {
+   "kind": "password",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![{{word}}])(?:\u0627\u0644\u0631\u0642\u0645[{{space}}]+\u0627\u0644\u0633\u0631\u064a|\u0627\u0644\u0631\u0645\u0632[{{space}}]+\u0627\u0644\u0633\u0631\u064a|\u0643\u0644\u0645\u0629[{{space}}]+\u0627\u0644\u0645\u0631\u0648\u0631|\u0643\u0644\u0645\u0647[{{space}}]+\u0627\u0644\u0645\u0631\u0648\u0631|\u0643\u0644\u0645\u0629[{{space}}]+\u0627\u0644\u0633\u0631|\u0643\u0644\u0645\u0629[{{space}}]+\u0645\u0631\u0648\u0631|\u0643\u0644\u0645\u0647[{{space}}]+\u0627\u0644\u0633\u0631|\u0643\u0644\u0645\u0647[{{space}}]+\u0645\u0631\u0648\u0631|\u0627\u0644\u0628\u0627\u0633\u0648\u0631\u062f|\u0628\u0627\u0633\u0648\u0631\u062f)(?![{{word}}])(?:(?!(?<=\u0001)[{{space}}]*\\n)[{{space}}]+(?!(?:\u0639\u0646\u062f\u0645\u0627|\u0627\u0655\u0630\u0627|\u0644\u0627\u0654\u0646|\u0648\u0644\u0643\u0646|\u0625\u0630\u0627|\u0644\u0623\u0646|\u0644\u0643\u0646|\u0647\u0648|\u0647\u064a)(?![{{word}}]))[^{{space}}\u0000.!?;:,\u060c\u061b\u061f\u0964\u3001\u3002\uff01\uff0c\uff1f]+){0,4}?(?:[{{space}}]+(?:\u0647\u0648|\u0647\u064a)(?![{{word}}]))(?:[{{space}}]*[:\uff1a])?[{{space}}]*(?:[\"'\u201c\u2018\u300c\u300e\u00ab]([^\"'\u201d\u2019\u300d\u300f\u00bb\\r\\n]{1,2048})[\"'\u201d\u2019\u300d\u300f\u00bb]|((?=[!#-&(-+\\--:=?-~\\uff21-\\uff3a\\uff41-\\uff5a{{digit}}]*?[0-9A-Za-z\\uff21-\\uff3a\\uff41-\\uff5a{{digit}}])[!#-&(-+\\--:=?-~\\uff21-\\uff3a\\uff41-\\uff5a{{digit}}]{4,})(?![!#-&(-+\\--:=?-~\\uff21-\\uff3a\\uff41-\\uff5a{{digit}}])(?!(?<=[{{digit}}])[\u5e74\u6708\u65e5\u53f7\u865f\u4f4d\u4e2a\u500b\u6b21\u5143\u5757\u584a\u5206\u79d2\u70b9\u9ede\u65f6\u6642\u5b57\u6587\u6841\u6b73\u5c81\u6b72\u5186\u56de\u4ef6\u5ea6\ub144\uc6d4\uc77c\uc790\uac1c\ubc88\uc6d0\uc2dc\ubd84\ucd08\uc0b4\uba85\ud68c]))",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "\u0643\u0644\u0645\u0629 \u0627\u0644\u0645\u0631\u0648\u0631",
+    "\u0643\u0644\u0645\u0629 \u0645\u0631\u0648\u0631",
+    "\u0643\u0644\u0645\u0629 \u0627\u0644\u0633\u0631",
+    "\u0643\u0644\u0645\u0647 \u0627\u0644\u0645\u0631\u0648\u0631",
+    "\u0643\u0644\u0645\u0647 \u0645\u0631\u0648\u0631",
+    "\u0643\u0644\u0645\u0647 \u0627\u0644\u0633\u0631",
+    "\u0627\u0644\u0631\u0642\u0645 \u0627\u0644\u0633\u0631\u064a",
+    "\u0627\u0644\u0631\u0645\u0632 \u0627\u0644\u0633\u0631\u064a",
+    "\u0628\u0627\u0633\u0648\u0631\u062f",
+    "\u0627\u0644\u0628\u0627\u0633\u0648\u0631\u062f"
+   ]
+  },
+  {
+   "kind": "verification_code",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![{{word}}])(?:\u0631\u0645\u0632[{{space}}]+\u0627\u0644\u062a\u0627\u0654\u0643\u064a\u062f|\u0631\u0645\u0632[{{space}}]+\u0627\u0644\u062a\u0623\u0643\u064a\u062f|\u0631\u0645\u0632[{{space}}]+\u0627\u0644\u062a\u0641\u0639\u064a\u0644|\u0643\u0648\u062f[{{space}}]+\u0627\u0644\u062a\u0641\u0639\u064a\u0644|\u0631\u0645\u0632[{{space}}]+\u0627\u0644\u062a\u062d\u0642\u0642|\u0643\u0648\u062f[{{space}}]+\u0627\u0644\u062a\u062d\u0642\u0642)(?![{{word}}])(?:(?:(?!(?<=\u0001)[{{space}}]*\\n)[{{space}}]+(?!(?:\u0639\u0646\u062f\u0645\u0627|\u0627\u0655\u0630\u0627|\u0644\u0627\u0654\u0646|\u0648\u0644\u0643\u0646|\u0625\u0630\u0627|\u0644\u0623\u0646|\u0644\u0643\u0646)(?![{{word}}]))[^{{space}}\u0000.!?;:,\u060c\u061b\u061f\u0964\u3001\u3002\uff01\uff0c\uff1f]+){0,4}?[\"'\u201d\u2019\u00bb\\]\u300d\u300f\uff09\u3011`*_~)]{0,4}(?:(?:[{{space}}]+(?:\u0647\u0648|\u0647\u064a)(?![{{word}}]))(?:[{{space}}]*[:\uff1a])?|[{{space}}]*[:=\uff1a\uff1d])[{{space}}\"'\u201c\u201d\u2018\u2019\u00ab\u00bb()\\[\\]{}<>\u300c\u300d\u300e\u300f\uff08\uff09\u3010\u3011`*_~]*|[{{space}}]*[\"'\u201c\u2018\u00ab(\\[{<\u300c\u300e\uff08\u3010`*]{0,4})([{{digit}}]{4,10})(?![{{digit}}])",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "\u0631\u0645\u0632 \u0627\u0644\u062a\u062d\u0642\u0642",
+    "\u0631\u0645\u0632 \u0627\u0644\u062a\u0623\u0643\u064a\u062f",
+    "\u0631\u0645\u0632 \u0627\u0644\u062a\u0641\u0639\u064a\u0644",
+    "\u0643\u0648\u062f \u0627\u0644\u062a\u062d\u0642\u0642",
+    "\u0643\u0648\u062f \u0627\u0644\u062a\u0641\u0639\u064a\u0644"
+   ]
+  },
+  {
+   "kind": "password",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![{{word}}])(?:[pP][aA][sS\u017f][sS\u017f][wW][oO][rR][dD]|\u092a\u093e\u0938\u094d\u0935\u0930\u094d\u0921|\u092a\u093e\u0938\u0935\u0930\u094d\u0921)(?![{{word}}])[\"'\u201d\u2019\u00bb\\]\u300d\u300f\uff09\u3011`*_~]{0,4}[{{space}}]*[:=\uff1a\uff1d](?:[*`]{1,3}[{{space}}]+|[{{space}}]*)(?:[\"'\u201c\u2018\u300c\u300e\u00ab]([^\"'\u201d\u2019\u300d\u300f\u00bb\\r\\n]{1,2048})[\"'\u201d\u2019\u300d\u300f\u00bb]|([^{{space}}\"',;<>]{1,}))",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "\u092a\u093e\u0938\u0935\u0930\u094d\u0921",
+    "\u092a\u093e\u0938\u094d\u0935\u0930\u094d\u0921",
+    "password"
+   ]
+  },
+  {
+   "kind": "password",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![{{word}}])(?:[pP][aA][sS\u017f][sS\u017f][wW][oO][rR][dD]|\u092a\u093e\u0938\u094d\u0935\u0930\u094d\u0921|\u092a\u093e\u0938\u0935\u0930\u094d\u0921)(?![{{word}}])[{{space}}]+(?:[\"'\u201c\u2018\u300c\u300e\u00ab]([^\"'\u201d\u2019\u300d\u300f\u00bb\\r\\n]{1,2048})[\"'\u201d\u2019\u300d\u300f\u00bb]|((?=[!#-&(-+\\--:=?-~\\uff21-\\uff3a\\uff41-\\uff5a{{digit}}]*?[0-9A-Za-z\\uff21-\\uff3a\\uff41-\\uff5a{{digit}}])[!#-&(-+\\--:=?-~\\uff21-\\uff3a\\uff41-\\uff5a{{digit}}]{4,})(?![!#-&(-+\\--:=?-~\\uff21-\\uff3a\\uff41-\\uff5a{{digit}}])(?!(?<=[{{digit}}])[\u5e74\u6708\u65e5\u53f7\u865f\u4f4d\u4e2a\u500b\u6b21\u5143\u5757\u584a\u5206\u79d2\u70b9\u9ede\u65f6\u6642\u5b57\u6587\u6841\u6b73\u5c81\u6b72\u5186\u56de\u4ef6\u5ea6\ub144\uc6d4\uc77c\uc790\uac1c\ubc88\uc6d0\uc2dc\ubd84\ucd08\uc0b4\uba85\ud68c]))[{{space}}]*(?:\u0939\u0948\u0902|\u0925\u093e|\u0925\u0940|\u0939\u0948)(?![{{word}}])",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "\u092a\u093e\u0938\u0935\u0930\u094d\u0921",
+    "\u092a\u093e\u0938\u094d\u0935\u0930\u094d\u0921",
+    "password"
+   ]
+  },
+  {
+   "kind": "verification_code",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![{{word}}])(?:\u0935\u0947\u0930\u093f\u092b\u093f\u0915\u0947\u0936\u0928[{{space}}]+\u0915\u094b\u0921|\u0938\u0924\u094d\u092f\u093e\u092a\u0928[{{space}}]+\u0915\u094b\u0921|\u0913\u091f\u0940\u092a\u0940)(?![{{word}}])(?:[\"'\u201d\u2019\u00bb\\]\u300d\u300f\uff09\u3011`*_~)]{0,4}[{{space}}]*[:=\uff1a\uff1d][{{space}}\"'\u201c\u201d\u2018\u2019\u00ab\u00bb()\\[\\]{}<>\u300c\u300d\u300e\u300f\uff08\uff09\u3010\u3011`*_~]*|[{{space}}]*[\"'\u201c\u2018\u00ab(\\[{<\u300c\u300e\uff08\u3010`*]{0,4})([{{digit}}]{4,10})(?![{{digit}}])",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "\u0913\u091f\u0940\u092a\u0940",
+    "\u0938\u0924\u094d\u092f\u093e\u092a\u0928 \u0915\u094b\u0921",
+    "\u0935\u0947\u0930\u093f\u092b\u093f\u0915\u0947\u0936\u0928 \u0915\u094b\u0921"
+   ]
+  },
+  {
+   "kind": "password",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![{{word}}])(?:[pP][aA][sS\u017f][sS\u017f][wW][oO][rR][dD])(?![{{word}}])[\"'\u201d\u2019\u00bb\\]\u300d\u300f\uff09\u3011`*_~]{0,4}[{{space}}]*[:=\uff1a\uff1d](?:[*`]{1,3}[{{space}}]+|[{{space}}]*)(?:[\"'\u201c\u2018\u300c\u300e\u00ab]([^\"'\u201d\u2019\u300d\u300f\u00bb\\r\\n]{1,2048})[\"'\u201d\u2019\u300d\u300f\u00bb]|([^{{space}}\"',;<>]{1,}))",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "password"
+   ]
+  },
+  {
+   "kind": "password",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![{{word}}])(?:[pP][aA][sS\u017f][sS\u017f][wW][oO][rR][dD])(?![{{word}}])[{{space}}]+(?:[\"'\u201c\u2018\u300c\u300e\u00ab]([^\"'\u201d\u2019\u300d\u300f\u00bb\\r\\n]{1,2048})[\"'\u201d\u2019\u300d\u300f\u00bb]|((?=[^{{space}}\"',;<>]*?[#-&(-+\\-\\/:=@\\[-`{-~{{digit}}])[^{{space}}\"',;<>]{4,})(?![^{{space}}\"',;<>]))[{{space}}]*(?:[hH][aA][iI\u0130\u0131][nN]|[hH][aA][iI\u0130\u0131]|[tT][hH][aA]|[tT][hH][iI\u0130\u0131])(?![{{word}}])",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "password"
+   ]
+  },
+  {
+   "kind": "password",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?:\u0e1e\u0e32\u0e2a\u0e40\u0e27\u0e34\u0e23\u0e4c\u0e14|\u0e23\u0e2b\u0e31\u0e2a\u0e1c\u0e48\u0e32\u0e19)(?:[{{letter}}]| ){0,24}?[\"'\u201d\u2019\u00bb\\]\u300d\u300f\uff09\u3011`*_~]{0,4}[{{space}}]*[:=\uff1a\uff1d](?:[*`]{1,3}[{{space}}]+|[{{space}}]*)(?:[\"'\u201c\u2018\u300c\u300e\u00ab]([^\"'\u201d\u2019\u300d\u300f\u00bb\\r\\n]{1,2048})[\"'\u201d\u2019\u300d\u300f\u00bb]|([^{{space}}\"',;<>]{1,}))",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "\u0e23\u0e2b\u0e31\u0e2a\u0e1c\u0e48\u0e32\u0e19",
+    "\u0e1e\u0e32\u0e2a\u0e40\u0e27\u0e34\u0e23\u0e4c\u0e14"
+   ]
+  },
+  {
+   "kind": "password",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?:\u0e1e\u0e32\u0e2a\u0e40\u0e27\u0e34\u0e23\u0e4c\u0e14|\u0e23\u0e2b\u0e31\u0e2a\u0e1c\u0e48\u0e32\u0e19)(?:[{{letter}}]| ){0,24}?(?:[{{space}}]*(?:\u0e40\u0e1b\u0e47\u0e19|\u0e04\u0e37\u0e2d))(?:[{{space}}]*[:\uff1a])?[{{space}}]*(?:[\"'\u201c\u2018\u300c\u300e\u00ab]([^\"'\u201d\u2019\u300d\u300f\u00bb\\r\\n]{1,2048})[\"'\u201d\u2019\u300d\u300f\u00bb]|((?=[!#-&(-+\\--:=?-~\\uff21-\\uff3a\\uff41-\\uff5a{{digit}}]*?[0-9A-Za-z\\uff21-\\uff3a\\uff41-\\uff5a{{digit}}])[!#-&(-+\\--:=?-~\\uff21-\\uff3a\\uff41-\\uff5a{{digit}}]{4,})(?![!#-&(-+\\--:=?-~\\uff21-\\uff3a\\uff41-\\uff5a{{digit}}])(?!(?<=[{{digit}}])[\u5e74\u6708\u65e5\u53f7\u865f\u4f4d\u4e2a\u500b\u6b21\u5143\u5757\u584a\u5206\u79d2\u70b9\u9ede\u65f6\u6642\u5b57\u6587\u6841\u6b73\u5c81\u6b72\u5186\u56de\u4ef6\u5ea6\ub144\uc6d4\uc77c\uc790\uac1c\ubc88\uc6d0\uc2dc\ubd84\ucd08\uc0b4\uba85\ud68c]))",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "\u0e23\u0e2b\u0e31\u0e2a\u0e1c\u0e48\u0e32\u0e19",
+    "\u0e1e\u0e32\u0e2a\u0e40\u0e27\u0e34\u0e23\u0e4c\u0e14"
+   ]
+  },
+  {
+   "kind": "verification_code",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?:\u0e23\u0e2b\u0e31\u0e2a\u0e22\u0e37\u0e19\u0e22\u0e31\u0e19|\u0e23\u0e2b\u0e31\u0e2a[{{space}}]+[oO][tT][pP]|\u0e23\u0e2b\u0e31\u0e2a[oO][tT][pP]|\u0e42\u0e2d\u0e17\u0e35\u0e1e\u0e35)(?:(?:[{{letter}}]| ){0,24}?[\"'\u201d\u2019\u00bb\\]\u300d\u300f\uff09\u3011`*_~)]{0,4}(?:(?:[{{space}}]*(?:\u0e40\u0e1b\u0e47\u0e19|\u0e04\u0e37\u0e2d))(?:[{{space}}]*[:\uff1a])?|[{{space}}]*[:=\uff1a\uff1d])[{{space}}\"'\u201c\u201d\u2018\u2019\u00ab\u00bb()\\[\\]{}<>\u300c\u300d\u300e\u300f\uff08\uff09\u3010\u3011`*_~]*|[{{space}}]*[\"'\u201c\u2018\u00ab(\\[{<\u300c\u300e\uff08\u3010`*]{0,4})([{{digit}}]{4,10})(?![{{digit}}])",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "\u0e23\u0e2b\u0e31\u0e2a\u0e22\u0e37\u0e19\u0e22\u0e31\u0e19",
+    "\u0e23\u0e2b\u0e31\u0e2a otp",
+    "\u0e23\u0e2b\u0e31\u0e2aotp",
+    "\u0e42\u0e2d\u0e17\u0e35\u0e1e\u0e35"
+   ]
+  },
+  {
+   "kind": "password",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?:\u1107\u1175\u1106\u1175\u11af[{{space}}]+\u1107\u1165\u11ab\u1112\u1169|\u1107\u1175\u1106\u1175\u11af\u1107\u1165\u11ab\u1112\u1169|\u1111\u1162\u1109\u1173\u110b\u116f\u1103\u1173|\u1107\u1175\u1107\u1165\u11ab|\u110b\u1161\u11b7\u1112\u1169|\ube44\ubc00[{{space}}]+\ubc88\ud638|\ube44\ubc00\ubc88\ud638|\ud328\uc2a4\uc6cc\ub4dc|\ube44\ubc88|\uc554\ud638)[\"'\u201d\u2019\u00bb\\]\u300d\u300f\uff09\u3011`*_~]{0,4}[{{space}}]*[:=\uff1a\uff1d](?:[*`]{1,3}[{{space}}]+|[{{space}}]*)(?:[\"'\u201c\u2018\u300c\u300e\u00ab]([^\"'\u201d\u2019\u300d\u300f\u00bb\\r\\n]{1,2048})[\"'\u201d\u2019\u300d\u300f\u00bb]|([^{{space}}\"',;<>]{1,}))",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "\ube44\ubc00\ubc88\ud638",
+    "\ube44\ubc00 \ubc88\ud638",
+    "\ube44\ubc88",
+    "\ud328\uc2a4\uc6cc\ub4dc",
+    "\uc554\ud638"
+   ]
+  },
+  {
+   "kind": "password",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?:\u1107\u1175\u1106\u1175\u11af[{{space}}]+\u1107\u1165\u11ab\u1112\u1169|\u1107\u1175\u1106\u1175\u11af\u1107\u1165\u11ab\u1112\u1169|\u1111\u1162\u1109\u1173\u110b\u116f\u1103\u1173|\u1107\u1175\u1107\u1165\u11ab|\u110b\u1161\u11b7\u1112\u1169|\ube44\ubc00[{{space}}]+\ubc88\ud638|\ube44\ubc00\ubc88\ud638|\ud328\uc2a4\uc6cc\ub4dc|\ube44\ubc88|\uc554\ud638)(?:[{{space}}]*(?:\u1102\u1173\u11ab|\u110b\u1173\u11ab|\u1100\u1161|\u110b\u1175|\uac00|\ub294|\uc740|\uc774))(?:[{{space}}]*[:\uff1a])?[{{space}}]*(?:[\"'\u201c\u2018\u300c\u300e\u00ab]([^\"'\u201d\u2019\u300d\u300f\u00bb\\r\\n]{1,2048})[\"'\u201d\u2019\u300d\u300f\u00bb]|((?=[!#-&(-+\\--:=?-~\\uff21-\\uff3a\\uff41-\\uff5a{{digit}}]*?[0-9A-Za-z\\uff21-\\uff3a\\uff41-\\uff5a{{digit}}])[!#-&(-+\\--:=?-~\\uff21-\\uff3a\\uff41-\\uff5a{{digit}}]{4,})(?![!#-&(-+\\--:=?-~\\uff21-\\uff3a\\uff41-\\uff5a{{digit}}])(?!(?<=[{{digit}}])[\u5e74\u6708\u65e5\u53f7\u865f\u4f4d\u4e2a\u500b\u6b21\u5143\u5757\u584a\u5206\u79d2\u70b9\u9ede\u65f6\u6642\u5b57\u6587\u6841\u6b73\u5c81\u6b72\u5186\u56de\u4ef6\u5ea6\ub144\uc6d4\uc77c\uc790\uac1c\ubc88\uc6d0\uc2dc\ubd84\ucd08\uc0b4\uba85\ud68c]))",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "\ube44\ubc00\ubc88\ud638",
+    "\ube44\ubc00 \ubc88\ud638",
+    "\ube44\ubc88",
+    "\ud328\uc2a4\uc6cc\ub4dc",
+    "\uc554\ud638"
+   ]
+  },
+  {
+   "kind": "verification_code",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?:\u110b\u1175\u11ab\u110c\u1173\u11bc[{{space}}]+\u1107\u1165\u11ab\u1112\u1169|\u110b\u1175\u11ab\u110c\u1173\u11bc[{{space}}]+\u110f\u1169\u1103\u1173|\u110b\u1175\u11ab\u110c\u1173\u11bc\u1107\u1165\u11ab\u1112\u1169|\u1112\u116a\u11a8\u110b\u1175\u11ab[{{space}}]+\u110f\u1169\u1103\u1173|\u110b\u1175\u11ab\u110c\u1173\u11bc\u110f\u1169\u1103\u1173|\u1112\u116a\u11a8\u110b\u1175\u11ab\u110f\u1169\u1103\u1173|\uc778\uc99d[{{space}}]+\ubc88\ud638|\uc778\uc99d[{{space}}]+\ucf54\ub4dc|\ud655\uc778[{{space}}]+\ucf54\ub4dc|\uc778\uc99d\ubc88\ud638|\uc778\uc99d\ucf54\ub4dc|\ud655\uc778\ucf54\ub4dc)(?:[\"'\u201d\u2019\u00bb\\]\u300d\u300f\uff09\u3011`*_~)]{0,4}(?:(?:[{{space}}]*(?:\u1102\u1173\u11ab|\u110b\u1173\u11ab|\u1100\u1161|\u110b\u1175|\uac00|\ub294|\uc740|\uc774))(?:[{{space}}]*[:\uff1a])?|[{{space}}]*[:=\uff1a\uff1d])[{{space}}\"'\u201c\u201d\u2018\u2019\u00ab\u00bb()\\[\\]{}<>\u300c\u300d\u300e\u300f\uff08\uff09\u3010\u3011`*_~]*|[{{space}}]*[\"'\u201c\u2018\u00ab(\\[{<\u300c\u300e\uff08\u3010`*]{0,4})([{{digit}}]{4,10})(?![{{digit}}])",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "\uc778\uc99d\ubc88\ud638",
+    "\uc778\uc99d \ubc88\ud638",
+    "\uc778\uc99d\ucf54\ub4dc",
+    "\uc778\uc99d \ucf54\ub4dc",
+    "\ud655\uc778\ucf54\ub4dc",
+    "\ud655\uc778 \ucf54\ub4dc"
+   ]
+  },
+  {
+   "kind": "password",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?:\u30cf\u309a\u30b9\u30b3\u30fc\u30c8\u3099|\u30cf\u309a\u30b9\u30ef\u30fc\u30c8\u3099|\uff8a\uff9f\uff7d\uff9c\uff70\uff84\uff9e|\u30d1\u30b9\u30b3\u30fc\u30c9|\u30d1\u30b9\u30ef\u30fc\u30c9|\u6697\u8a3c\u756a\u53f7)[\"'\u201d\u2019\u00bb\\]\u300d\u300f\uff09\u3011`*_~]{0,4}[{{space}}]*[:=\uff1a\uff1d](?:[*`]{1,3}[{{space}}]+|[{{space}}]*)(?:[\"'\u201c\u2018\u300c\u300e\u00ab]([^\"'\u201d\u2019\u300d\u300f\u00bb\\r\\n]{1,2048})[\"'\u201d\u2019\u300d\u300f\u00bb]|([^{{space}}\"',;<>]{1,}))",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "\u30d1\u30b9\u30ef\u30fc\u30c9",
+    "\uff8a\uff9f\uff7d\uff9c\uff70\uff84\uff9e",
+    "\u6697\u8a3c\u756a\u53f7",
+    "\u30d1\u30b9\u30b3\u30fc\u30c9"
+   ]
+  },
+  {
+   "kind": "password",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?:\u30cf\u309a\u30b9\u30b3\u30fc\u30c8\u3099|\u30cf\u309a\u30b9\u30ef\u30fc\u30c8\u3099|\uff8a\uff9f\uff7d\uff9c\uff70\uff84\uff9e|\u30d1\u30b9\u30b3\u30fc\u30c9|\u30d1\u30b9\u30ef\u30fc\u30c9|\u6697\u8a3c\u756a\u53f7)(?:[{{space}}]*(?:\u3063\u3066|\u306f))(?:[{{space}}]*[:\uff1a])?[{{space}}]*(?:[\"'\u201c\u2018\u300c\u300e\u00ab]([^\"'\u201d\u2019\u300d\u300f\u00bb\\r\\n]{1,2048})[\"'\u201d\u2019\u300d\u300f\u00bb]|((?=[!#-&(-+\\--:=?-~\\uff21-\\uff3a\\uff41-\\uff5a{{digit}}]*?[0-9A-Za-z\\uff21-\\uff3a\\uff41-\\uff5a{{digit}}])[!#-&(-+\\--:=?-~\\uff21-\\uff3a\\uff41-\\uff5a{{digit}}]{4,})(?![!#-&(-+\\--:=?-~\\uff21-\\uff3a\\uff41-\\uff5a{{digit}}])(?!(?<=[{{digit}}])[\u5e74\u6708\u65e5\u53f7\u865f\u4f4d\u4e2a\u500b\u6b21\u5143\u5757\u584a\u5206\u79d2\u70b9\u9ede\u65f6\u6642\u5b57\u6587\u6841\u6b73\u5c81\u6b72\u5186\u56de\u4ef6\u5ea6\ub144\uc6d4\uc77c\uc790\uac1c\ubc88\uc6d0\uc2dc\ubd84\ucd08\uc0b4\uba85\ud68c]))",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "\u30d1\u30b9\u30ef\u30fc\u30c9",
+    "\uff8a\uff9f\uff7d\uff9c\uff70\uff84\uff9e",
+    "\u6697\u8a3c\u756a\u53f7",
+    "\u30d1\u30b9\u30b3\u30fc\u30c9"
+   ]
+  },
+  {
+   "kind": "verification_code",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?:\u30ef\u30f3\u30bf\u30a4\u30e0\u30cf\u309a\u30b9\u30ef\u30fc\u30c8\u3099|\u30ef\u30f3\u30bf\u30a4\u30e0\u30d1\u30b9\u30ef\u30fc\u30c9|\u30ef\u30f3\u30bf\u30a4\u30e0\u30b3\u30fc\u30c8\u3099|\u30ef\u30f3\u30bf\u30a4\u30e0\u30b3\u30fc\u30c9|\u78ba\u8a8d\u30b3\u30fc\u30c8\u3099|\u8a8d\u8a3c\u30b3\u30fc\u30c8\u3099|\u78ba\u8a8d\u30b3\u30fc\u30c9|\u8a8d\u8a3c\u30b3\u30fc\u30c9|\u78ba\u8a8d\u756a\u53f7|\u8a8d\u8a3c\u756a\u53f7)(?:[\"'\u201d\u2019\u00bb\\]\u300d\u300f\uff09\u3011`*_~)]{0,4}(?:(?:[{{space}}]*(?:\u3063\u3066|\u306f))(?:[{{space}}]*[:\uff1a])?|[{{space}}]*[:=\uff1a\uff1d])[{{space}}\"'\u201c\u201d\u2018\u2019\u00ab\u00bb()\\[\\]{}<>\u300c\u300d\u300e\u300f\uff08\uff09\u3010\u3011`*_~]*|[{{space}}]*[\"'\u201c\u2018\u00ab(\\[{<\u300c\u300e\uff08\u3010`*]{0,4})([{{digit}}]{4,10})(?![{{digit}}])",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "\u8a8d\u8a3c\u30b3\u30fc\u30c9",
+    "\u78ba\u8a8d\u30b3\u30fc\u30c9",
+    "\u8a8d\u8a3c\u756a\u53f7",
+    "\u78ba\u8a8d\u756a\u53f7",
+    "\u30ef\u30f3\u30bf\u30a4\u30e0\u30d1\u30b9\u30ef\u30fc\u30c9",
+    "\u30ef\u30f3\u30bf\u30a4\u30e0\u30b3\u30fc\u30c9"
+   ]
+  },
+  {
+   "kind": "password",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?:\u53e3\u4ee4|\u5bc6\u7801|\u5bc6\u78bc)[\"'\u201d\u2019\u00bb\\]\u300d\u300f\uff09\u3011`*_~]{0,4}(?:[{{space}}]*(?:(?:\u4e00\u76f4|\u4e4b\u524d|\u4ee5\u524d|\u539f\u4f86|\u539f\u6765|\u597d\u50cf|\u5df2\u7d93|\u5df2\u7ecf|\u5e94\u8be5|\u61c9\u8a72|\u66fe\u7d93|\u66fe\u7ecf|\u73b0\u5728|\u73fe\u5728|\u76ee\u524d))?(?:\u4fee\u6539\u4e3a\u4e86|\u4fee\u6539\u6210\u4e86|\u4fee\u6539\u70ba\u4e86|\u66f4\u6539\u4e3a\u4e86|\u66f4\u6539\u6210\u4e86|\u66f4\u6539\u70ba\u4e86|\u8a2d\u5b9a\u4e3a\u4e86|\u8a2d\u5b9a\u6210\u4e86|\u8a2d\u5b9a\u70ba\u4e86|\u8a2d\u7f6e\u4e3a\u4e86|\u8a2d\u7f6e\u6210\u4e86|\u8a2d\u7f6e\u70ba\u4e86|\u8bbe\u5b9a\u4e3a\u4e86|\u8bbe\u5b9a\u6210\u4e86|\u8bbe\u5b9a\u70ba\u4e86|\u8bbe\u7f6e\u4e3a\u4e86|\u8bbe\u7f6e\u6210\u4e86|\u8bbe\u7f6e\u70ba\u4e86|\u4fee\u6539\u4e3a|\u4fee\u6539\u6210|\u4fee\u6539\u70ba|\u6362\u4e3a\u4e86|\u6362\u6210\u4e86|\u6362\u70ba\u4e86|\u63db\u4e3a\u4e86|\u63db\u6210\u4e86|\u63db\u70ba\u4e86|\u6539\u4e3a\u4e86|\u6539\u6210\u4e86|\u6539\u70ba\u4e86|\u66f4\u6539\u4e3a|\u66f4\u6539\u6210|\u66f4\u6539\u70ba|\u8a2d\u4e3a\u4e86|\u8a2d\u5b9a\u4e3a|\u8a2d\u5b9a\u6210|\u8a2d\u5b9a\u70ba|\u8a2d\u6210\u4e86|\u8a2d\u70ba\u4e86|\u8a2d\u7f6e\u4e3a|\u8a2d\u7f6e\u6210|\u8a2d\u7f6e\u70ba|\u8bbe\u4e3a\u4e86|\u8bbe\u5b9a\u4e3a|\u8bbe\u5b9a\u6210|\u8bbe\u5b9a\u70ba|\u8bbe\u6210\u4e86|\u8bbe\u70ba\u4e86|\u8bbe\u7f6e\u4e3a|\u8bbe\u7f6e\u6210|\u8bbe\u7f6e\u70ba|\u5c31\u662f|\u6362\u4e3a|\u6362\u6210|\u6362\u70ba|\u63db\u4e3a|\u63db\u6210|\u63db\u70ba|\u6539\u4e3a|\u6539\u6210|\u6539\u70ba|\u8a2d\u4e3a|\u8a2d\u6210|\u8a2d\u70ba|\u8bbe\u4e3a|\u8bbe\u6210|\u8bbe\u70ba|\u4e3a|\u662f|\u70ba))(?:[{{space}}]*[:\uff1a])?[{{space}}]*(?:[\"'\u201c\u2018\u300c\u300e\u00ab]([^\"'\u201d\u2019\u300d\u300f\u00bb\\r\\n]{1,2048})[\"'\u201d\u2019\u300d\u300f\u00bb]|(?!(?![!#-&(-+\\--:=?-~\\uff21-\\uff3a\\uff41-\\uff5a{{digit}}]*[A-Za-z])[0-9]+[-.:\\/][0-9])(?=[!#-&(-+\\--:=?-~\\uff21-\\uff3a\\uff41-\\uff5a{{digit}}]*?(?:[#-&+=@^|]|\\\\(?=[A-Za-z0-9])|[a-z][A-Z]|[!?_](?=[A-Za-z])|(?<=[A-Za-z])[!?]|(?<=[A-Za-z-])[{{digit}}]|[{{digit}}](?![{{digit}}]{0,3}-[A-Za-z])))((?=[!#-&(-+\\--:=?-~\\uff21-\\uff3a\\uff41-\\uff5a{{digit}}]*?[0-9A-Za-z\\uff21-\\uff3a\\uff41-\\uff5a{{digit}}])[!#-&(-+\\--:=?-~\\uff21-\\uff3a\\uff41-\\uff5a{{digit}}]{4,})(?![!#-&(-+\\--:=?-~\\uff21-\\uff3a\\uff41-\\uff5a{{digit}}])(?!(?<=[{{digit}}])[\u5e74\u6708\u65e5\u53f7\u865f\u4f4d\u4e2a\u500b\u6b21\u5143\u5757\u584a\u5206\u79d2\u70b9\u9ede\u65f6\u6642\u5b57\u6587\u6841\u6b73\u5c81\u6b72\u5186\u56de\u4ef6\u5ea6\ub144\uc6d4\uc77c\uc790\uac1c\ubc88\uc6d0\uc2dc\ubd84\ucd08\uc0b4\uba85\ud68c]))",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "\u5bc6\u7801",
+    "\u5bc6\u78bc",
+    "\u53e3\u4ee4"
+   ]
+  },
+  {
+   "kind": "password",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?:\u53e3\u4ee4|\u5bc6\u7801|\u5bc6\u78bc)[\"'\u201d\u2019\u00bb\\]\u300d\u300f\uff09\u3011`*_~]{0,4}[{{space}}]*[:=\uff1a\uff1d](?:[*`]{1,3}[{{space}}]+|[{{space}}]*)(?:[\"'\u201c\u2018\u300c\u300e\u00ab]([^\"'\u201d\u2019\u300d\u300f\u00bb\\r\\n]{1,2048})[\"'\u201d\u2019\u300d\u300f\u00bb]|([^{{space}}\"',;<>]{1,}))",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "\u5bc6\u7801",
+    "\u5bc6\u78bc",
+    "\u53e3\u4ee4",
+    "\u91d1\u9470",
+    "\u5bc6\u9470",
+    "\u6b0a\u6756"
+   ]
+  },
+  {
+   "kind": "password",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?:\u53e3\u4ee4|\u5bc6\u7801|\u5bc6\u78bc)(?:[{{space}}]*(?:\u5c31\u662f|\u4e3a|\u662f|\u70ba))(?:[{{space}}]*[:\uff1a])?[{{space}}]*(?:[\"'\u201c\u2018\u300c\u300e\u00ab]([^\"'\u201d\u2019\u300d\u300f\u00bb\\r\\n]{1,2048})[\"'\u201d\u2019\u300d\u300f\u00bb]|((?=[!#-&(-+\\--:=?-~\\uff21-\\uff3a\\uff41-\\uff5a{{digit}}]*?[0-9A-Za-z\\uff21-\\uff3a\\uff41-\\uff5a{{digit}}])[!#-&(-+\\--:=?-~\\uff21-\\uff3a\\uff41-\\uff5a{{digit}}]{4,})(?![!#-&(-+\\--:=?-~\\uff21-\\uff3a\\uff41-\\uff5a{{digit}}])(?!(?<=[{{digit}}])[\u5e74\u6708\u65e5\u53f7\u865f\u4f4d\u4e2a\u500b\u6b21\u5143\u5757\u584a\u5206\u79d2\u70b9\u9ede\u65f6\u6642\u5b57\u6587\u6841\u6b73\u5c81\u6b72\u5186\u56de\u4ef6\u5ea6\ub144\uc6d4\uc77c\uc790\uac1c\ubc88\uc6d0\uc2dc\ubd84\ucd08\uc0b4\uba85\ud68c]))",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "\u5bc6\u7801",
+    "\u5bc6\u78bc",
+    "\u53e3\u4ee4",
+    "\u91d1\u9470",
+    "\u5bc6\u9470",
+    "\u6b0a\u6756"
+   ]
+  },
+  {
+   "kind": "password",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?:\u5bc6\u9470|\u6b0a\u6756|\u91d1\u9470)[\"'\u201d\u2019\u00bb\\]\u300d\u300f\uff09\u3011`*_~]{0,4}[{{space}}]*[:=\uff1a\uff1d](?:[*`]{1,3}[{{space}}]+|[{{space}}]*)(?:[\"'\u201c\u2018\u300c\u300e\u00ab]((?=[!#-&(-+\\--:=?-~\\uff21-\\uff3a\\uff41-\\uff5a{{digit}}]*?[0-9A-Za-z\\uff21-\\uff3a\\uff41-\\uff5a{{digit}}])[!#-&(-+\\--:=?-~\\uff21-\\uff3a\\uff41-\\uff5a{{digit}}]{4,})(?![!#-&(-+\\--:=?-~\\uff21-\\uff3a\\uff41-\\uff5a{{digit}}])|((?=[!#-&(-+\\--:=?-~\\uff21-\\uff3a\\uff41-\\uff5a{{digit}}]*?[0-9A-Za-z\\uff21-\\uff3a\\uff41-\\uff5a{{digit}}])[!#-&(-+\\--:=?-~\\uff21-\\uff3a\\uff41-\\uff5a{{digit}}]{4,})(?![!#-&(-+\\--:=?-~\\uff21-\\uff3a\\uff41-\\uff5a{{digit}}]))",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "\u5bc6\u7801",
+    "\u5bc6\u78bc",
+    "\u53e3\u4ee4",
+    "\u91d1\u9470",
+    "\u5bc6\u9470",
+    "\u6b0a\u6756"
+   ]
+  },
+  {
+   "kind": "password",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?:\u5bc6\u9470|\u6b0a\u6756|\u91d1\u9470)(?:[{{space}}]*(?:(?:\u4e00\u76f4|\u4e4b\u524d|\u4ee5\u524d|\u539f\u4f86|\u539f\u6765|\u597d\u50cf|\u5df2\u7d93|\u5df2\u7ecf|\u5e94\u8be5|\u61c9\u8a72|\u66fe\u7d93|\u66fe\u7ecf|\u73b0\u5728|\u73fe\u5728|\u76ee\u524d))?(?:\u4fee\u6539\u4e3a\u4e86|\u4fee\u6539\u6210\u4e86|\u4fee\u6539\u70ba\u4e86|\u66f4\u6539\u4e3a\u4e86|\u66f4\u6539\u6210\u4e86|\u66f4\u6539\u70ba\u4e86|\u8a2d\u5b9a\u4e3a\u4e86|\u8a2d\u5b9a\u6210\u4e86|\u8a2d\u5b9a\u70ba\u4e86|\u8a2d\u7f6e\u4e3a\u4e86|\u8a2d\u7f6e\u6210\u4e86|\u8a2d\u7f6e\u70ba\u4e86|\u8bbe\u5b9a\u4e3a\u4e86|\u8bbe\u5b9a\u6210\u4e86|\u8bbe\u5b9a\u70ba\u4e86|\u8bbe\u7f6e\u4e3a\u4e86|\u8bbe\u7f6e\u6210\u4e86|\u8bbe\u7f6e\u70ba\u4e86|\u4fee\u6539\u4e3a|\u4fee\u6539\u6210|\u4fee\u6539\u70ba|\u6362\u4e3a\u4e86|\u6362\u6210\u4e86|\u6362\u70ba\u4e86|\u63db\u4e3a\u4e86|\u63db\u6210\u4e86|\u63db\u70ba\u4e86|\u6539\u4e3a\u4e86|\u6539\u6210\u4e86|\u6539\u70ba\u4e86|\u66f4\u6539\u4e3a|\u66f4\u6539\u6210|\u66f4\u6539\u70ba|\u8a2d\u4e3a\u4e86|\u8a2d\u5b9a\u4e3a|\u8a2d\u5b9a\u6210|\u8a2d\u5b9a\u70ba|\u8a2d\u6210\u4e86|\u8a2d\u70ba\u4e86|\u8a2d\u7f6e\u4e3a|\u8a2d\u7f6e\u6210|\u8a2d\u7f6e\u70ba|\u8bbe\u4e3a\u4e86|\u8bbe\u5b9a\u4e3a|\u8bbe\u5b9a\u6210|\u8bbe\u5b9a\u70ba|\u8bbe\u6210\u4e86|\u8bbe\u70ba\u4e86|\u8bbe\u7f6e\u4e3a|\u8bbe\u7f6e\u6210|\u8bbe\u7f6e\u70ba|\u5c31\u662f|\u6362\u4e3a|\u6362\u6210|\u6362\u70ba|\u63db\u4e3a|\u63db\u6210|\u63db\u70ba|\u6539\u4e3a|\u6539\u6210|\u6539\u70ba|\u8a2d\u4e3a|\u8a2d\u6210|\u8a2d\u70ba|\u8bbe\u4e3a|\u8bbe\u6210|\u8bbe\u70ba|\u4e3a|\u662f|\u70ba))(?:[{{space}}]*[:\uff1a])?[{{space}}]*[\"'\u201c\u2018\u300c\u300e\u00ab]?((?=[!#-&(-+\\--:=?-~\\uff21-\\uff3a\\uff41-\\uff5a{{digit}}]*?[{{digit}}])[!#-&(-+\\--:=?-~\\uff21-\\uff3a\\uff41-\\uff5a{{digit}}]{4,})(?![!#-&(-+\\--:=?-~\\uff21-\\uff3a\\uff41-\\uff5a{{digit}}])(?:(?![ \t]?[{{letter}}])|(?<=[!#-&(-+\\--:=?-~\\uff21-\\uff3a\\uff41-\\uff5a{{digit}}]{12}))",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "\u5bc6\u7801",
+    "\u5bc6\u78bc",
+    "\u53e3\u4ee4",
+    "\u91d1\u9470",
+    "\u5bc6\u9470",
+    "\u6b0a\u6756"
+   ]
+  },
+  {
+   "kind": "verification_code",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?:\u52a8\u6001\u7801|\u52d5\u614b\u78bc|\u6821\u9a57\u78bc|\u6821\u9a8c\u7801|\u9a57\u8b49\u78bc|\u9a8c\u8bc1\u7801)(?:[\"'\u201d\u2019\u00bb\\]\u300d\u300f\uff09\u3011`*_~)]{0,4}(?:(?:[{{space}}]*(?:(?:\u4e00\u76f4|\u4e4b\u524d|\u4ee5\u524d|\u539f\u4f86|\u539f\u6765|\u597d\u50cf|\u5df2\u7d93|\u5df2\u7ecf|\u5e94\u8be5|\u61c9\u8a72|\u66fe\u7d93|\u66fe\u7ecf|\u73b0\u5728|\u73fe\u5728|\u76ee\u524d))?(?:\u4fee\u6539\u4e3a\u4e86|\u4fee\u6539\u6210\u4e86|\u4fee\u6539\u70ba\u4e86|\u66f4\u6539\u4e3a\u4e86|\u66f4\u6539\u6210\u4e86|\u66f4\u6539\u70ba\u4e86|\u8a2d\u5b9a\u4e3a\u4e86|\u8a2d\u5b9a\u6210\u4e86|\u8a2d\u5b9a\u70ba\u4e86|\u8a2d\u7f6e\u4e3a\u4e86|\u8a2d\u7f6e\u6210\u4e86|\u8a2d\u7f6e\u70ba\u4e86|\u8bbe\u5b9a\u4e3a\u4e86|\u8bbe\u5b9a\u6210\u4e86|\u8bbe\u5b9a\u70ba\u4e86|\u8bbe\u7f6e\u4e3a\u4e86|\u8bbe\u7f6e\u6210\u4e86|\u8bbe\u7f6e\u70ba\u4e86|\u4fee\u6539\u4e3a|\u4fee\u6539\u6210|\u4fee\u6539\u70ba|\u6362\u4e3a\u4e86|\u6362\u6210\u4e86|\u6362\u70ba\u4e86|\u63db\u4e3a\u4e86|\u63db\u6210\u4e86|\u63db\u70ba\u4e86|\u6539\u4e3a\u4e86|\u6539\u6210\u4e86|\u6539\u70ba\u4e86|\u66f4\u6539\u4e3a|\u66f4\u6539\u6210|\u66f4\u6539\u70ba|\u8a2d\u4e3a\u4e86|\u8a2d\u5b9a\u4e3a|\u8a2d\u5b9a\u6210|\u8a2d\u5b9a\u70ba|\u8a2d\u6210\u4e86|\u8a2d\u70ba\u4e86|\u8a2d\u7f6e\u4e3a|\u8a2d\u7f6e\u6210|\u8a2d\u7f6e\u70ba|\u8bbe\u4e3a\u4e86|\u8bbe\u5b9a\u4e3a|\u8bbe\u5b9a\u6210|\u8bbe\u5b9a\u70ba|\u8bbe\u6210\u4e86|\u8bbe\u70ba\u4e86|\u8bbe\u7f6e\u4e3a|\u8bbe\u7f6e\u6210|\u8bbe\u7f6e\u70ba|\u5c31\u662f|\u6362\u4e3a|\u6362\u6210|\u6362\u70ba|\u63db\u4e3a|\u63db\u6210|\u63db\u70ba|\u6539\u4e3a|\u6539\u6210|\u6539\u70ba|\u8a2d\u4e3a|\u8a2d\u6210|\u8a2d\u70ba|\u8bbe\u4e3a|\u8bbe\u6210|\u8bbe\u70ba|\u4e3a|\u662f|\u70ba))(?:[{{space}}]*[:\uff1a])?|[{{space}}]*[:=\uff1a\uff1d])[{{space}}\"'\u201c\u201d\u2018\u2019\u00ab\u00bb()\\[\\]{}<>\u300c\u300d\u300e\u300f\uff08\uff09\u3010\u3011`*_~]*|[{{space}}]*[\"'\u201c\u2018\u00ab(\\[{<\u300c\u300e\uff08\u3010`*]{0,4})([{{digit}}]{4,10})(?![{{digit}}])",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "\u9a8c\u8bc1\u7801",
+    "\u9a57\u8b49\u78bc",
+    "\u6821\u9a8c\u7801",
+    "\u6821\u9a57\u78bc",
+    "\u52a8\u6001\u7801",
+    "\u52d5\u614b\u78bc"
+   ]
+  },
+  {
+   "kind": "password",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![{{word}}])(?:[pP][aA][rR][oO][lL][aA][mM][iI\u0130\u0131][zZ]|[pP][aA][rR][oO][lL][aA][nN][iI\u0130\u0131][zZ]|[sS\u017f]\u0327[iI\u0130\u0131][fF][rR][eE][mM][iI\u0130\u0131][zZ]|[sS\u017f]\u0327[iI\u0130\u0131][fF][rR][eE][nN][iI\u0130\u0131][zZ]|[pP][aA][rR][oO][lL][aA][sS\u017f][iI\u0130\u0131]|[sS\u017f][iI\u0130\u0131][fF][rR][eE][nN][iI\u0130\u0131][zZ]|[sS\u017f]\u0327[iI\u0130\u0131][fF][rR][eE][sS\u017f][iI\u0130\u0131]|[\u015f\u015e][iI\u0130\u0131][fF][rR][eE][mM][iI\u0130\u0131][zZ]|[\u015f\u015e][iI\u0130\u0131][fF][rR][eE][nN][iI\u0130\u0131][zZ]|[pP][aA][rR][oO][lL][aA][mM]|[pP][aA][rR][oO][lL][aA][nN]|[sS\u017f][iI\u0130\u0131][fF][rR][eE][sS\u017f][iI\u0130\u0131]|[sS\u017f]\u0327[iI\u0130\u0131][fF][rR][eE][mM]|[sS\u017f]\u0327[iI\u0130\u0131][fF][rR][eE][nN]|[\u015f\u015e][iI\u0130\u0131][fF][rR][eE][sS\u017f][iI\u0130\u0131]|[pP][aA][rR][oO][lL][aA]|[sS\u017f][iI\u0130\u0131][fF][rR][eE][mM]|[sS\u017f]\u0327[iI\u0130\u0131][fF][rR][eE]|[\u015f\u015e][iI\u0130\u0131][fF][rR][eE][mM]|[\u015f\u015e][iI\u0130\u0131][fF][rR][eE][nN]|[sS\u017f][iI\u0130\u0131][fF][rR][eE]|[\u015f\u015e][iI\u0130\u0131][fF][rR][eE])(?![{{word}}])(?:(?!(?<=\u0001)[{{space}}]*\\n)[{{space}}]+[^{{space}}\u0000.!?;:,\u060c\u061b\u061f\u0964\u3001\u3002\uff01\uff0c\uff1f]+){0,2}?[\"'\u201d\u2019\u00bb\\]\u300d\u300f\uff09\u3011`*_~]{0,4}[{{space}}]*[:=\uff1a\uff1d](?:[*`]{1,3}[{{space}}]+|[{{space}}]*)(?:[\"'\u201c\u2018\u300c\u300e\u00ab]([^\"'\u201d\u2019\u300d\u300f\u00bb\\r\\n]{1,2048})[\"'\u201d\u2019\u300d\u300f\u00bb]|([^{{space}}\"',;<>]{1,}))",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "\u015fifre",
+    "\u015fifrem",
+    "\u015fifren",
+    "\u015fifresi",
+    "\u015fifremiz",
+    "\u015fifreniz",
+    "parola",
+    "parolam",
+    "parolan",
+    "parolas\u0131",
+    "parolam\u0131z",
+    "parolan\u0131z",
+    "sifre",
+    "sifrem",
+    "sifresi",
+    "sifreniz"
+   ]
+  },
+  {
+   "kind": "password",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![{{word}}])(?:[pP][aA][rR][oO][lL][aA][mM][iI\u0130\u0131][zZ]|[pP][aA][rR][oO][lL][aA][nN][iI\u0130\u0131][zZ]|[sS\u017f]\u0327[iI\u0130\u0131][fF][rR][eE][mM][iI\u0130\u0131][zZ]|[sS\u017f]\u0327[iI\u0130\u0131][fF][rR][eE][nN][iI\u0130\u0131][zZ]|[pP][aA][rR][oO][lL][aA][sS\u017f][iI\u0130\u0131]|[sS\u017f][iI\u0130\u0131][fF][rR][eE][nN][iI\u0130\u0131][zZ]|[sS\u017f]\u0327[iI\u0130\u0131][fF][rR][eE][sS\u017f][iI\u0130\u0131]|[\u015f\u015e][iI\u0130\u0131][fF][rR][eE][mM][iI\u0130\u0131][zZ]|[\u015f\u015e][iI\u0130\u0131][fF][rR][eE][nN][iI\u0130\u0131][zZ]|[pP][aA][rR][oO][lL][aA][mM]|[pP][aA][rR][oO][lL][aA][nN]|[sS\u017f][iI\u0130\u0131][fF][rR][eE][sS\u017f][iI\u0130\u0131]|[sS\u017f]\u0327[iI\u0130\u0131][fF][rR][eE][mM]|[sS\u017f]\u0327[iI\u0130\u0131][fF][rR][eE][nN]|[\u015f\u015e][iI\u0130\u0131][fF][rR][eE][sS\u017f][iI\u0130\u0131]|[pP][aA][rR][oO][lL][aA]|[sS\u017f][iI\u0130\u0131][fF][rR][eE][mM]|[sS\u017f]\u0327[iI\u0130\u0131][fF][rR][eE]|[\u015f\u015e][iI\u0130\u0131][fF][rR][eE][mM]|[\u015f\u015e][iI\u0130\u0131][fF][rR][eE][nN]|[sS\u017f][iI\u0130\u0131][fF][rR][eE]|[\u015f\u015e][iI\u0130\u0131][fF][rR][eE])(?![{{word}}])[{{space}}]+(?:[\"'\u201c\u2018\u300c\u300e\u00ab]([^\"'\u201d\u2019\u300d\u300f\u00bb\\r\\n]{1,2048})[\"'\u201d\u2019\u300d\u300f\u00bb]|((?=[^{{space}}\"',;<>]*?[#-&(-+\\-\\/:=@\\[-`{-~{{digit}}])[^{{space}}\"',;<>]{4,})(?![^{{space}}\"',;<>])(?!'(?!(?:[dD][uU]\u0308[rR]|[tT][uU]\u0308[rR]|[dD][iI\u0130\u0131][rR]|[dD][uU][rR]|[dD][\u00fc\u00dc][rR]|[dD][iI\u0130\u0131][rR]|[tT][iI\u0130\u0131][rR]|[tT][uU][rR]|[tT][\u00fc\u00dc][rR]|[tT][iI\u0130\u0131][rR])(?![{{word}}]))))",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "\u015fifre",
+    "\u015fifrem",
+    "\u015fifren",
+    "\u015fifresi",
+    "\u015fifremiz",
+    "\u015fifreniz",
+    "parola",
+    "parolam",
+    "parolan",
+    "parolas\u0131",
+    "parolam\u0131z",
+    "parolan\u0131z",
+    "sifre",
+    "sifrem",
+    "sifresi",
+    "sifreniz"
+   ]
+  },
+  {
+   "kind": "verification_code",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![{{word}}])(?:[dD][oO][gG]\u0306[rR][uU][lL][aA][mM][aA][{{space}}]+[kK\u212a][oO][dD][uU][nN][uU][zZ]|[dD][oO][\u011f\u011e][rR][uU][lL][aA][mM][aA][{{space}}]+[kK\u212a][oO][dD][uU][nN][uU][zZ]|[dD][oO][gG]\u0306[rR][uU][lL][aA][mM][aA][{{space}}]+[kK\u212a][oO][dD][uU]|[dD][oO][gG][rR][uU][lL][aA][mM][aA][{{space}}]+[kK\u212a][oO][dD][uU]|[dD][oO][\u011f\u011e][rR][uU][lL][aA][mM][aA][{{space}}]+[kK\u212a][oO][dD][uU]|[oO][nN][aA][yY][{{space}}]+[kK\u212a][oO][dD][uU][nN][uU][zZ]|[oO][nN][aA][yY][{{space}}]+[kK\u212a][oO][dD][uU])(?![{{word}}])(?:(?:(?!(?<=\u0001)[{{space}}]*\\n)[{{space}}]+[^{{space}}\u0000.!?;:,\u060c\u061b\u061f\u0964\u3001\u3002\uff01\uff0c\uff1f]+){0,2}?[\"'\u201d\u2019\u00bb\\]\u300d\u300f\uff09\u3011`*_~)]{0,4}[{{space}}]*[:=\uff1a\uff1d][{{space}}\"'\u201c\u201d\u2018\u2019\u00ab\u00bb()\\[\\]{}<>\u300c\u300d\u300e\u300f\uff08\uff09\u3010\u3011`*_~]*|[{{space}}]*[\"'\u201c\u2018\u00ab(\\[{<\u300c\u300e\uff08\u3010`*]{0,4})([{{digit}}]{4,10})(?![{{digit}}])",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "do\u011frulama kodu",
+    "dogrulama kodu",
+    "do\u011frulama kodunuz",
+    "onay kodu",
+    "onay kodunuz"
+   ]
+  },
+  {
+   "kind": "password",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![{{word}}])(?:[mM][aA]\u0323\u0302[tT][{{space}}]+[kK\u212a][hH][aA]\u0302\u0309[uU]|[mM][aA][tT][{{space}}]+[kK\u212a][hH][aA][uU]|[mM][\u1ead\u1eac][tT][{{space}}]+[kK\u212a][hH][\u1ea9\u1ea8][uU]|[pP][aA][sS\u017f][sS\u017f][wW][oO][rR][dD])(?![{{word}}])(?:(?!(?<=\u0001)[{{space}}]*\\n)[{{space}}]+(?!(?:[nN][hH][uU]\u031b[nN][gG]|[rR][aA]\u0306\u0300[nN][gG]|[nN][eE]\u0302\u0301[uU]|[nN][hH][uU][nN][gG]|[nN][hH][\u01b0\u01af][nN][gG]|[rR][aA][nN][gG]|[rR][\u1eb1\u1eb0][nN][gG]|[kK\u212a][hH][iI\u0130\u0131]|[nN][eE][uU]|[nN][\u1ebf\u1ebe][uU]|[tT][uU][yY]|[vV][iI\u0130\u0131]\u0300|[vV][\u00ec\u00cc])(?![{{word}}]))[^{{space}}\u0000.!?;:,\u060c\u061b\u061f\u0964\u3001\u3002\uff01\uff0c\uff1f]+){0,7}?[\"'\u201d\u2019\u00bb\\]\u300d\u300f\uff09\u3011`*_~]{0,4}[{{space}}]*[:=\uff1a\uff1d](?:[*`]{1,3}[{{space}}]+|[{{space}}]*)(?!(?:[nN][aA]\u0300[oO]|[bB][aA][oO]|[gG][iI\u0130\u0131]\u0300|[nN][aA][oO]|[nN][\u00e0\u00c0][oO]|[gG][iI\u0130\u0131]|[gG][\u00ec\u00cc])(?![{{word}}]))(?:[\"'\u201c\u2018\u300c\u300e\u00ab]([^\"'\u201d\u2019\u300d\u300f\u00bb\\r\\n]{1,2048})[\"'\u201d\u2019\u300d\u300f\u00bb]|([^{{space}}\"',;<>]{1,}))",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "m\u1eadt kh\u1ea9u",
+    "mat khau",
+    "password"
+   ]
+  },
+  {
+   "kind": "password",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![{{word}}])(?:[mM][aA]\u0323\u0302[tT][{{space}}]+[kK\u212a][hH][aA]\u0302\u0309[uU]|[mM][aA][tT][{{space}}]+[kK\u212a][hH][aA][uU]|[mM][\u1ead\u1eac][tT][{{space}}]+[kK\u212a][hH][\u1ea9\u1ea8][uU]|[pP][aA][sS\u017f][sS\u017f][wW][oO][rR][dD])(?![{{word}}])(?:(?!(?<=\u0001)[{{space}}]*\\n)[{{space}}]+(?!(?:[nN][hH][uU]\u031b[nN][gG]|[rR][aA]\u0306\u0300[nN][gG]|[nN][eE]\u0302\u0301[uU]|[nN][hH][uU][nN][gG]|[nN][hH][\u01b0\u01af][nN][gG]|[rR][aA][nN][gG]|[rR][\u1eb1\u1eb0][nN][gG]|[kK\u212a][hH][iI\u0130\u0131]|[lL][aA]\u0300|[nN][eE][uU]|[nN][\u1ebf\u1ebe][uU]|[tT][uU][yY]|[vV][iI\u0130\u0131]\u0300|[lL][aA]|[lL][\u00e0\u00c0]|[vV][\u00ec\u00cc])(?![{{word}}]))[^{{space}}\u0000.!?;:,\u060c\u061b\u061f\u0964\u3001\u3002\uff01\uff0c\uff1f]+){0,7}?(?:[{{space}}]+(?:[lL][aA]\u0300|[lL][aA]|[lL][\u00e0\u00c0])(?![{{word}}]))(?:[{{space}}]*[:\uff1a])?[{{space}}]*(?!(?:[nN][aA]\u0300[oO]|[bB][aA][oO]|[gG][iI\u0130\u0131]\u0300|[nN][aA][oO]|[nN][\u00e0\u00c0][oO]|[gG][iI\u0130\u0131]|[gG][\u00ec\u00cc])(?![{{word}}]))(?:[\"'\u201c\u2018\u300c\u300e\u00ab]([^\"'\u201d\u2019\u300d\u300f\u00bb\\r\\n]{1,2048})[\"'\u201d\u2019\u300d\u300f\u00bb]|([^{{space}}\"',;<>]{1,}))",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "m\u1eadt kh\u1ea9u",
+    "mat khau",
+    "password"
+   ]
+  },
+  {
+   "kind": "verification_code",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![{{word}}])(?:[mM][aA]\u0303[{{space}}]+[xX][aA]\u0301[cC][{{space}}]+[nN][hH][aA]\u0323\u0302[nN]|[mM][aA]\u0303[{{space}}]+[xX][aA]\u0301[cC][{{space}}]+[tT][hH][uU]\u031b\u0323[cC]|[mM][aA]\u0303[{{space}}]+[xX][aA]\u0301[cC][{{space}}]+[mM][iI\u0130\u0131][nN][hH]|[mM][aA][{{space}}]+[xX][aA][cC][{{space}}]+[mM][iI\u0130\u0131][nN][hH]|[mM][aA][{{space}}]+[xX][aA][cC][{{space}}]+[nN][hH][aA][nN]|[mM][aA][{{space}}]+[xX][aA][cC][{{space}}]+[tT][hH][uU][cC]|[mM][\u00e3\u00c3][{{space}}]+[xX][\u00e1\u00c1][cC][{{space}}]+[mM][iI\u0130\u0131][nN][hH]|[mM][\u00e3\u00c3][{{space}}]+[xX][\u00e1\u00c1][cC][{{space}}]+[nN][hH][\u1ead\u1eac][nN]|[mM][\u00e3\u00c3][{{space}}]+[xX][\u00e1\u00c1][cC][{{space}}]+[tT][hH][\u1ef1\u1ef0][cC]|[mM][aA]\u0303[{{space}}]+[oO][tT][pP]|[mM][aA][{{space}}]+[oO][tT][pP]|[mM][\u00e3\u00c3][{{space}}]+[oO][tT][pP])(?![{{word}}])(?:(?:(?!(?<=\u0001)[{{space}}]*\\n)[{{space}}]+(?!(?:[nN][hH][uU]\u031b[nN][gG]|[rR][aA]\u0306\u0300[nN][gG]|[nN][eE]\u0302\u0301[uU]|[nN][hH][uU][nN][gG]|[nN][hH][\u01b0\u01af][nN][gG]|[rR][aA][nN][gG]|[rR][\u1eb1\u1eb0][nN][gG]|[kK\u212a][hH][iI\u0130\u0131]|[nN][eE][uU]|[nN][\u1ebf\u1ebe][uU]|[tT][uU][yY]|[vV][iI\u0130\u0131]\u0300|[vV][\u00ec\u00cc])(?![{{word}}]))[^{{space}}\u0000.!?;:,\u060c\u061b\u061f\u0964\u3001\u3002\uff01\uff0c\uff1f]+){0,7}?[\"'\u201d\u2019\u00bb\\]\u300d\u300f\uff09\u3011`*_~)]{0,4}(?:(?:[{{space}}]+(?:[lL][aA]\u0300|[lL][aA]|[lL][\u00e0\u00c0])(?![{{word}}]))(?:[{{space}}]*[:\uff1a])?|[{{space}}]*[:=\uff1a\uff1d])[{{space}}\"'\u201c\u201d\u2018\u2019\u00ab\u00bb()\\[\\]{}<>\u300c\u300d\u300e\u300f\uff08\uff09\u3010\u3011`*_~]*|[{{space}}]*[\"'\u201c\u2018\u00ab(\\[{<\u300c\u300e\uff08\u3010`*]{0,4})([{{digit}}]{4,10})(?![{{digit}}])",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "m\u00e3 x\u00e1c minh",
+    "m\u00e3 x\u00e1c th\u1ef1c",
+    "m\u00e3 x\u00e1c nh\u1eadn",
+    "m\u00e3 otp",
+    "ma xac minh",
+    "ma xac thuc",
+    "ma xac nhan",
+    "ma otp"
+   ]
+  },
+  {
+   "kind": "password",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![{{word}}])(?:[kK\u212a][aA][tT][aA][{{space}}]+[sS\u017f][aA][nN][dD][iI\u0130\u0131]|[kK\u212a][aA][tT][aA][sS\u017f][aA][nN][dD][iI\u0130\u0131]|[pP][aA][sS\u017f][sS\u017f][wW][oO][rR][dD])(?![{{word}}])(?:(?!(?<=\u0001)[{{space}}]*\\n)[{{space}}]+(?!(?:[mM][eE][sS\u017f][kK\u212a][iI\u0130\u0131][pP][uU][nN]|[wW][aA][lL][aA][uU][pP][uU][nN]|[kK\u212a][aA][rR][eE][nN][aA]|[kK\u212a][eE][tT][iI\u0130\u0131][kK\u212a][aA]|[tT][eE][tT][aA][pP][iI\u0130\u0131]|[kK\u212a][aA][lL][aA][uU]|[jJ][iI\u0130\u0131][kK\u212a][aA]|[tT][aA][pP][iI\u0130\u0131])(?![{{word}}]))[^{{space}}\u0000.!?;:,\u060c\u061b\u061f\u0964\u3001\u3002\uff01\uff0c\uff1f]+){0,4}?[\"'\u201d\u2019\u00bb\\]\u300d\u300f\uff09\u3011`*_~]{0,4}[{{space}}]*[:=\uff1a\uff1d](?:[*`]{1,3}[{{space}}]+|[{{space}}]*)(?!(?:[aA][pP][aA])(?![{{word}}]))(?:[\"'\u201c\u2018\u300c\u300e\u00ab]([^\"'\u201d\u2019\u300d\u300f\u00bb\\r\\n]{1,2048})[\"'\u201d\u2019\u300d\u300f\u00bb]|([^{{space}}\"',;<>]{1,}))",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "kata sandi",
+    "katasandi",
+    "password"
+   ]
+  },
+  {
+   "kind": "password",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![{{word}}])(?:[kK\u212a][aA][tT][aA][{{space}}]+[sS\u017f][aA][nN][dD][iI\u0130\u0131]|[kK\u212a][aA][tT][aA][sS\u017f][aA][nN][dD][iI\u0130\u0131]|[pP][aA][sS\u017f][sS\u017f][wW][oO][rR][dD])(?![{{word}}])(?:(?!(?<=\u0001)[{{space}}]*\\n)[{{space}}]+(?!(?:[mM][eE][sS\u017f][kK\u212a][iI\u0130\u0131][pP][uU][nN]|[wW][aA][lL][aA][uU][pP][uU][nN]|[aA][dD][aA][lL][aA][hH]|[kK\u212a][aA][rR][eE][nN][aA]|[kK\u212a][eE][tT][iI\u0130\u0131][kK\u212a][aA]|[tT][eE][tT][aA][pP][iI\u0130\u0131]|[iI\u0130\u0131][aA][lL][aA][hH]|[kK\u212a][aA][lL][aA][uU]|[yY][aA][iI\u0130\u0131][tT][uU]|[yY][aA][kK\u212a][nN][iI\u0130\u0131]|[jJ][iI\u0130\u0131][kK\u212a][aA]|[tT][aA][pP][iI\u0130\u0131])(?![{{word}}]))[^{{space}}\u0000.!?;:,\u060c\u061b\u061f\u0964\u3001\u3002\uff01\uff0c\uff1f]+){0,4}?(?:[{{space}}]+(?:[aA][dD][aA][lL][aA][hH]|[iI\u0130\u0131][aA][lL][aA][hH]|[yY][aA][iI\u0130\u0131][tT][uU]|[yY][aA][kK\u212a][nN][iI\u0130\u0131])(?![{{word}}]))(?:[{{space}}]*[:\uff1a])?[{{space}}]*(?!(?:[aA][pP][aA])(?![{{word}}]))(?:[\"'\u201c\u2018\u300c\u300e\u00ab]([^\"'\u201d\u2019\u300d\u300f\u00bb\\r\\n]{1,2048})[\"'\u201d\u2019\u300d\u300f\u00bb]|([^{{space}}\"',;<>]{1,}))",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "kata sandi",
+    "katasandi",
+    "password"
+   ]
+  },
+  {
+   "kind": "verification_code",
+   "group": "secret",
+   "step": "stated",
+   "before": "",
+   "pattern": "(?<![{{word}}])(?:[kK\u212a][oO][dD][eE][{{space}}]+[kK\u212a][oO][nN][fF][iI\u0130\u0131][rR][mM][aA][sS\u017f][iI\u0130\u0131]|[kK\u212a][oO][dD][eE][{{space}}]+[vV][eE][rR][iI\u0130\u0131][fF][iI\u0130\u0131][kK\u212a][aA][sS\u017f][iI\u0130\u0131]|[kK\u212a][oO][dD][eE][{{space}}]+[oO][tT][pP])(?![{{word}}])(?:(?:(?!(?<=\u0001)[{{space}}]*\\n)[{{space}}]+(?!(?:[mM][eE][sS\u017f][kK\u212a][iI\u0130\u0131][pP][uU][nN]|[wW][aA][lL][aA][uU][pP][uU][nN]|[kK\u212a][aA][rR][eE][nN][aA]|[kK\u212a][eE][tT][iI\u0130\u0131][kK\u212a][aA]|[tT][eE][tT][aA][pP][iI\u0130\u0131]|[kK\u212a][aA][lL][aA][uU]|[jJ][iI\u0130\u0131][kK\u212a][aA]|[tT][aA][pP][iI\u0130\u0131])(?![{{word}}]))[^{{space}}\u0000.!?;:,\u060c\u061b\u061f\u0964\u3001\u3002\uff01\uff0c\uff1f]+){0,4}?[\"'\u201d\u2019\u00bb\\]\u300d\u300f\uff09\u3011`*_~)]{0,4}(?:(?:[{{space}}]+(?:[aA][dD][aA][lL][aA][hH]|[iI\u0130\u0131][aA][lL][aA][hH]|[yY][aA][iI\u0130\u0131][tT][uU]|[yY][aA][kK\u212a][nN][iI\u0130\u0131])(?![{{word}}]))(?:[{{space}}]*[:\uff1a])?|[{{space}}]*[:=\uff1a\uff1d])[{{space}}\"'\u201c\u201d\u2018\u2019\u00ab\u00bb()\\[\\]{}<>\u300c\u300d\u300e\u300f\uff08\uff09\u3010\u3011`*_~]*|[{{space}}]*[\"'\u201c\u2018\u00ab(\\[{<\u300c\u300e\uff08\u3010`*]{0,4})([{{digit}}]{4,10})(?![{{digit}}])",
+   "needs": "label",
+   "check": "value",
+   "labels": [
+    "kode verifikasi",
+    "kode otp",
+    "kode konfirmasi"
+   ]
+  },
+  {
+   "kind": "id_number",
+   "group": "secret",
+   "step": "number",
+   "before": "",
+   "pattern": "(?<![0-9-])(?!000|666|9[0-9][0-9])[0-9]{3}-(?!00)[0-9]{2}-(?!0000)[0-9]{4}(?![0-9-])",
+   "needs": "digits",
+   "check": null,
+   "labels": []
+  },
+  {
+   "kind": "card_number",
+   "group": "secret",
+   "step": "number",
+   "before": "",
+   "pattern": "(?<![0-9-])(?=((?!0|1|2[01]|97[89][0-9]{10}(?![0-9]))(?:[0-9]{4}(?:[ -]?[0-9]{4}){2,3}(?:[ -]?[0-9]{1,3})?|[0-9]{4}[ -][0-9]{6}[ -][0-9]{4,5}|[0-9]{6}[ -][0-9]{7,13})(?!-?[0-9])))[0-9]+",
+   "needs": "digits",
+   "check": "luhn",
+   "labels": []
+  },
+  {
+   "kind": "id_number",
+   "group": "secret",
+   "step": "number",
+   "before": "",
+   "pattern": "(?<![0-9A-Za-z])[0-9]{17}[0-9Xx](?![0-9A-Za-z])",
+   "needs": "digits",
+   "check": "prc_id",
+   "labels": []
+  },
+  {
+   "kind": "token",
+   "group": "secret",
+   "step": "token",
+   "before": "",
+   "pattern": "(?<![A-Za-z0-9+\\/_=-])[A-Za-z0-9+\\/_=-]{40,}",
+   "needs": null,
+   "check": "random",
+   "labels": []
+  },
+  {
+   "kind": "email",
+   "group": "email",
+   "step": "contact",
+   "before": "(?<![A-Za-z_.+%{{digit}}-])",
+   "pattern": "[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\\.[A-Za-z0-9-]+)*\\.[A-Za-z]{2,}(?![A-Za-z_{{digit}}-])",
+   "needs": [
+    "@"
+   ],
+   "check": null,
+   "labels": []
+  },
+  {
+   "kind": "phone",
+   "group": "phone",
+   "step": "contact",
+   "before": "(?<![A-Za-z_+\\/.:{{digit}}-])(?<![{{digit}}][ .-])",
+   "pattern": "(?:\\+[{{digit}}]{1,3}(?:[ .-]?(?:\\([{{digit}}]{1,4}\\)|\\((?![{{digit}}]{1,4}\\))[{{digit}}]{1,4}|[{{digit}}]{1,4}\\)?)){2,5}|\\([{{digit}}]{2,4}\\)[ .-]?[{{digit}}]{3,4}[ .-]?[{{digit}}]{3,4}|[{{digit}}]{3,4}[ .-][{{digit}}]{3,4}[ .-][{{digit}}]{3,4}|0[{{digit}}]{2,3}[ .-][{{digit}}]{7,8}|1[3-9][{{digit}}]{9}|1[ .-][{{digit}}]{3}[ .-][{{digit}}]{3}[ .-][{{digit}}]{4})(?![A-Za-z_\\/:{{digit}}-]|[ .-][{{digit}}])",
+   "needs": "digits",
+   "check": "digits8",
+   "labels": []
+  }
+ ]
+}

@@ -183,6 +183,9 @@ _POSSESSED: Final = re.compile(
     r"(?:['’]s|s['’]|\b(?:his|her|their|its|my|your|our|two|three|four|five|six|seven|eight|"
     r"nine|ten|several|many))\s+(?:[a-z][a-z-]*\s+){0,2}$")
 """A possessive or a number and up to two words, right before a word of its description."""
+_DETERMINED: Final = re.compile(
+    r"\b(?:the(?! user\b)|an?)\s+(?:[a-z][a-z-]*\s+){0,2}$", re.IGNORECASE)
+"""An article and up to two words, right before a word of its description."""
 _LAST_WORD: Final = re.compile(r"(?P<word>[A-Za-z][a-z-]*),?\s+$")
 """The word, an optional comma and the space right before a name."""
 _STARTS_LIST: Final = re.compile(r"^\s*(?:,\s*\S|,?\s*(?:and|or|&)\s)")
@@ -208,9 +211,13 @@ _STANDS_ALONE: Final = re.compile(
 )
 """Where "the" and a descriptor can stand for a name: the start of the statement or
 right after a preposition, never after a verb or another word of a noun phrase."""
-_IN_PHRASE: Final = re.compile(
-    r"(?:(?i:\b(?:a|an|the|this|that|these|those|my|your|his|her|its|our|their|am|is|are"
-    r"|was|were|be|been|being))|['’]s|\b[A-Z][\w.’'-]*)\s+$")
+_DETERMINER: Final = (
+    r"(?i:\b(?:a|an|the|this|that|these|those|my|your|his|her|its|our|their|am|is|are"
+    r"|was|were|be|been|being))|['’]s")
+DETERMINED: Final = re.compile(rf"(?:{_DETERMINER})\s+$")
+"""An article, a determiner, a possessive or a copula right before a word: the word says what
+somebody or something is ("the user's landlord", "a hamster"), and is no name on its own."""
+_IN_PHRASE: Final = re.compile(rf"(?:{_DETERMINER}|\b[A-Z][\w.’'-]*)\s+$")
 """Words a name right after is part of another noun phrase or what something is: an
 article, a determiner or possessive ("a Luna toy"), a copula ("The manager is Tom."), or
 a capitalized word ("Mrs. Green"); a possessive description never stands for it there."""
@@ -554,7 +561,8 @@ def kind_change(statement: str, kinds: Collection[str]) -> DescriptorChangeV1 | 
 
 
 def exact_name_spans(name: str, text: str) -> tuple[tuple[int, int], ...]:
-    """Find the admitted spelling at token boundaries, including in unspaced scripts.
+    """Find the admitted spelling at token boundaries, including in unspaced scripts. A sign at
+    an end of the name is no part of a token ("J.B.", "Robert Downey Jr.").
 
     Args:
         name: An admitted name to locate.
@@ -564,16 +572,19 @@ def exact_name_spans(name: str, text: str) -> tuple[tuple[int, int], ...]:
         Half-open character offsets into the original text. Token boundaries use
         folded coordinates, so their offsets are never used to slice the source.
     """
-    if not token_seq(name):
+    start = text.find(name)
+    own = token_spans(name, original=True) if start >= 0 else []
+    if not own:
         return ()
+    lead, trail = own[0][1], len(name) - own[-1][2]
     tokens = token_spans(text)
     starts = {start for _, start, _ in tokens}
     ends = {end for _, _, end in tokens}
     found: list[tuple[int, int]] = []
-    start = text.find(name)
     while start >= 0:
         end = start + len(name)
-        if len(folded(text[:start])) in starts and len(folded(text[:end])) in ends:
+        if (len(folded(text[:start + lead])) in starts
+                and len(folded(text[:end - trail])) in ends):
             found.append((start, end))
         start = text.find(name, start + 1)
     return tuple(found)
@@ -770,6 +781,22 @@ def _stands(before: str, after: str) -> bool:
     last = _LAST_WORD.search(before)
     return last is not None and not _noun_head(
         before[:last.start()], last["word"], _STARTS_LIST.match(after) is not None)
+
+
+def takes_a_pronoun(text: str, start: int, end: int) -> bool:
+    """Whether "someone" can stand for the name at ``start``: where a noun phrase of its own
+    can (`_stands`), beside no article, title, copula or other part of a name, and after no
+    noun that says what the one named is ("the plumber Joe", unlike "the dog bit Joe")."""
+    before, after = text[:start], text[end:]
+    if (_IN_PHRASE.search(before) or _LATER_NAME.match(after) or _APPOSED.match(after)
+            or _in_list(before) or _named_place(before, after)):
+        return False
+    last = _LAST_WORD.search(before)
+    if last is None:
+        return not before.strip() or before.rstrip().endswith(",")  # "In 2020, Elio moved."
+    return _stands(before, after) and (
+        last["word"].lower() in _SLOTS or _DETERMINED.search(before[:last.start()]) is None
+        or _verb_like(last["word"].lower(), _STARTS_LIST.match(after) is not None))
 
 
 def _in_list(before: str) -> bool:

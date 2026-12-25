@@ -14,10 +14,10 @@
    (view_mark), which every forget changes when it is accepted, released, expired or committed,
    and everything held here belongs to one mark: an answer under another (a later page, a late
    first page, a conversation opened after a forget) is never drawn, and everything held is
-   dropped and read again. A forget made in this tab emits "memories-changed"; one made anywhere
-   else (in a chat, through MCP, in another tab) changes the mark, which this section reads
-   every 30 seconds while it is on screen, and before it draws anything held again (when it is
-   shown again, and on Back from a conversation, which may never have answered); a page
+   dropped and read again. A forget made in this tab, and one made anywhere else (in a chat,
+   through MCP, in another tab) that moves the mark the page watches (universe/media.js), emits
+   "memories-changed". This section reads the mark before it draws anything held again (when it
+   is shown again, and on Back from a conversation, which may never have answered); a page
    restored from the back/forward cache reads again. While a forget is accepted and not yet
    applied, the service withholds every message and says so (pending_forget): the list shows a
    note, never the first-run empty state. */
@@ -29,7 +29,6 @@
   var view = QM.views.source = {};
   var dom = {};
   var PAGE = 100;
-  var MARK_MS = 30000;   /* as the memory universe asks for the forget mark */
   var QUERY_MS = 300;    /* the list's filter is sent once typing pauses */
   var s = {
     user: null, sessions: [], next: null, loading: false, error: null,
@@ -43,8 +42,8 @@
     settling: null,  /* the read (gen) whose mark must answer before anything held is drawn again */
   };
 
-  function api(route, body) {
-    return QM.api.source(route, body);
+  function api(route, body, told) {
+    return QM.api.source(route, body, told);
   }
 
   /* The user's view mark (changed by every forget accepted, released, expired or committed);
@@ -56,10 +55,11 @@
   }
 
   /* A forget changed what may be shown since something held here was read: overlays that may
-     show the forgotten words close, and every view reads again ("memories-changed"; this
-     section drops everything it holds, dropAll). */
+     show the forgotten words close (a forget confirmed here moves the mark too, and its dialog
+     stays for the answer), and every view reads again ("memories-changed"; this section drops
+     everything it holds, dropAll). */
   function changed() {
-    if (QM.closeAllOverlays) { QM.closeAllOverlays(); }
+    if (QM.closeIdleOverlays) { QM.closeIdleOverlays(); }
     QM.emit("memories-changed");
   }
 
@@ -73,19 +73,6 @@
     if (mark === s.mark) { return true; }
     changed();
     return false;
-  }
-
-  /* While the section is on screen: a mark other than the one of what is held means a forget
-     was accepted, released or committed since (in a chat, through MCP, in another tab). */
-  function checkMark() {
-    var user = QM.state.user;
-    if (!dom.root || dom.root.hidden || !user || s.mark === undefined) { return; }
-    if (typeof document !== "undefined" && document.visibilityState === "hidden") { return; }
-    var gen = s.gen, held = s.mark;
-    readMark(user).then(function (mark) {
-      if (gen !== s.gen || QM.state.user !== user || mark === undefined) { return; }
-      if (mark !== held) { changed(); }
-    });
   }
 
   /* Drop everything held here; read again what was on screen when the section is shown. */
@@ -123,11 +110,12 @@
         if (!s.open) { queryLater(); }
       } } });
     dom.back = el("button.btn.btn-secondary.src-back", { type: "button", on: { click: function () {
+      left = s.open && s.open.conversation;
       s.open = null; s.target = null;
-      /* A list dropped meanwhile (another user, a changed mark) is read again; a list held is
-         drawn again only once the mark is (settle): the conversation may never have answered,
-         and a forget may have been made since the list was read. */
-      if (s.user !== QM.state.user || s.query !== s.filter.trim()) { load(); } else { settle(); }
+      /* A list dropped (another user, a changed mark) or older than an Add is read again; one
+         held is drawn again only once the mark is (settle): the conversation may never have
+         answered, and a forget may have been made since the list was read. */
+      if (s.old || s.user !== QM.state.user || s.query !== s.filter.trim()) { load(); } else { settle(); }
       window.scrollTo(0, 0);
     } } }, icon("back"), el("span", { text: t("source.back") }));
     dom.bar = el("div.toolbar.src-bar", dom.back, el("div.src-filter-wrap", icon("search"), dom.filter),
@@ -135,6 +123,10 @@
     dom.body = el("div.src-body");
     root.appendChild(dom.bar);
     root.appendChild(dom.body);
+    root.addEventListener("keydown", function (e) {
+      if (e.key !== "Escape" || e.defaultPrevented || !s.open || (e.target === dom.filter && dom.filter.value)) { return; }
+      dom.back.click();
+    });
     QM.on("user", function () {
       s.gen += 1; s.mark = undefined; s.settling = null;
       s.user = null; s.open = null; s.sessions = []; s.next = null; s.pending = false;
@@ -144,17 +136,20 @@
        open conversation again only while this section is on screen. A page restored from the
        back/forward cache may be older than a forget made meanwhile: the same. */
     QM.on("memories-changed", dropAll);
+    QM.on("mark", function (mark) {
+      if (root.hidden || s.mark === undefined || s.settling !== null) { return; }
+      if (mark !== s.mark) { changed(); }
+    });
     QM.on("overlays-closed", function () {
-      if (dom.root.hidden || !restoreFocus) { return; }
+      if (dom.root.hidden || !(restoreFocus || QM.focusLost())) { return; }
       restoreFocus = false;
       (s.open ? dom.back : dom.filter).focus();
     });
     QM.on("page-restored", dropAll);
+    QM.on("added", function (back) {
+      if (back && !root.hidden && !s.open) { load(); } else { s.old = true; }
+    });
     QM.on("serving", function () { s.user = null; if (!root.hidden) { load(); } });
-    setInterval(checkMark, MARK_MS);
-    if (typeof document !== "undefined" && document.addEventListener) {
-      document.addEventListener("visibilitychange", checkMark);
-    }
     QM.on("lang", function () {
       dom.filter.setAttribute("aria-label", t("source.filter"));
       dom.filter.setAttribute("placeholder", t("source.filter_hint"));
@@ -165,7 +160,7 @@
 
   view.show = function () {
     if (s.target) { openTarget(s.target); s.target = null; return; }
-    if (s.user !== QM.state.user) { load(); return; }
+    if (s.old || s.user !== QM.state.user) { load(); return; }
     settle();
   };
 
@@ -199,7 +194,7 @@
   /* Read the list again from its first page, with the filter as it stands. */
   function load() {
     var user = QM.state.user;
-    s.gen += 1; s.settling = null;
+    s.gen += 1; s.settling = null; s.old = false;
     s.user = user; s.query = s.filter.trim();
     s.sessions = []; s.next = null; s.pending = false; s.error = null;
     if (!s.open) { s.mark = undefined; }
@@ -224,15 +219,19 @@
     var user = s.user, gen = s.gen;
     var body = { schema_version: 1, user_id: user, limit: 50, cursor: s.next };
     if (s.query) { body.query = s.query; }
-    api("sessions", body).then(function (data) {
-      if (gen !== s.gen || user !== QM.state.user || !under(data.view_mark)) { return; }
+    function wanted() { return gen === s.gen && user === QM.state.user; }
+    api("sessions", body, function (running) {
+      if (!wanted()) { return false; }
+      if (s.pending !== running) { s.pending = running; if (!s.open) { render(); } }
+    }).then(function (data) {
+      if (!wanted() || !under(data.view_mark)) { return; }
       s.loading = false;
       s.sessions = s.sessions.concat(data.sessions || []);
       s.next = data.next_cursor || null;
       s.pending = data.pending_forget === true;
       if (!s.open) { render(); }
     }, function (error) {
-      if (gen !== s.gen || user !== QM.state.user) { return; }
+      if (!wanted()) { return; }
       s.loading = false; s.error = error; if (!s.open) { render(); }
     });
   }
@@ -254,7 +253,12 @@
     var req = s.open = { loading: true, conversation: target.conversation || null, target: target,
       messages: [], memories: {} };
     function current() { return s.open === req && QM.state.user === user; }
+    function told(running) {
+      if (!current()) { return false; }
+      if (req.pending !== running) { req.pending = running; render(); }
+    }
     render();
+    if (QM.focusLost()) { dom.back.focus(); }  /* the row that opened it is gone */
     /* The service takes a handle and opaque cursors, never a session id or position.
        Keep only the page that contains the message. Each read must still have the same mark. */
     var last = -1;
@@ -271,7 +275,7 @@
             missing(); return;
           }
           last = end.position;
-          api("messages", Object.assign({}, body, { cursor: data.next_cursor })).then(received, failed);
+          api("messages", Object.assign({}, body, { cursor: data.next_cursor }), told).then(received, failed);
           return;
         }
       }
@@ -299,7 +303,7 @@
         if (note) { note.setAttribute("tabindex", "-1"); note.focus(); }
       }
     }
-    api("messages", body).then(received, failed);
+    api("messages", body, told).then(received, failed);
   }
 
   function memoryMap(into, list) {
@@ -314,7 +318,7 @@
     body[direction === "earlier" ? "before" : "cursor"] = direction === "earlier" ? open.prev : open.next;
     open.paging = direction;
     render();
-    api("messages", body).then(function (data) {
+    api("messages", body, function () { return s.open === open; }).then(function (data) {
       if (s.open !== open || !under(data.view_mark)) { return; }
       open.paging = null;
       memoryMap(open.memories, data.memories);
@@ -327,7 +331,10 @@
       }
       open.total = data.total;
       render();
-    }, function (error) { open.paging = null; QM.errorToast(error); render(); });
+    }, function (error) {
+      if (s.open !== open) { return; }
+      open.paging = null; QM.errorToast(error); render();
+    });
   }
 
   function scrollToFocus() {
@@ -340,6 +347,10 @@
   }
 
   /* Rendering -------------------------------------------------------------------- */
+  function pendingNote() {
+    return el("div.note.src-pending", icon("info"), el("span", { text: t("source.forget_pending") }));
+  }
+
   function render() {
     if (!dom.body) { return; }
     var open = s.open;
@@ -347,7 +358,7 @@
     QM.clear(dom.body);
     dom.count.textContent = "";
     if (!QM.state.user) {
-      dom.body.appendChild(QM.emptyState("quote", t("source.no_user"), null));
+      dom.body.appendChild(QM.noUser("quote", t("source.no_user"), null));
       return;
     }
     if (s.settling !== null && s.settling === s.gen) {
@@ -357,13 +368,18 @@
     }
     if (open) { renderConversation(open); return; }
     if (s.error) {
-      dom.body.appendChild(el("div.note.note-danger", icon("alert"), el("span", { text: QM.describeError(s.error) })));
+      dom.body.appendChild(s.error.starting ? QM.emptyState("refresh", t("state.starting"), t("memories.starting_line"))
+        : el("div.note.note-danger", icon("alert"), el("span", { text: QM.describeError(s.error) })));
       return;
     }
-    if (s.loading && !s.sessions.length) { dom.body.appendChild(QM.skeletonLines(6)); return; }
     /* While a forget is pending the service withholds every message: say so, never "no
        conversations yet". */
-    var pending = s.pending ? el("div.note.src-pending", icon("info"), el("span", { text: t("source.forget_pending") })) : null;
+    var pending = s.pending ? pendingNote() : null;
+    if (s.loading && !s.sessions.length) {
+      if (pending) { dom.body.appendChild(pending); }
+      dom.body.appendChild(QM.skeletonLines(6));
+      return;
+    }
     if (!s.sessions.length) {
       dom.body.appendChild(pending || (s.query ? el("div.note", icon("info"), el("span", { text: t("source.no_conversation_match") }))
         : QM.emptyState("quote", t("source.empty"), t("source.empty_line"))));
@@ -375,6 +391,12 @@
     var list = el("div.src-sessions", { role: "list" });
     s.sessions.forEach(function (entry, index) { list.appendChild(sessionRow(entry, index)); });
     dom.body.appendChild(list);
+    if (left) {
+      var from = s.sessions.findIndex(function (entry) { return entry.conversation === left; });
+      left = null;
+      /* The button that led back is hidden by now, and a browser may not have dropped its focus yet. */
+      if (QM.focusLost() || document.activeElement === dom.back) { (from < 0 ? dom.filter : list.childNodes[from].firstChild).focus({ preventScroll: from < 0 }); }
+    }
     if (s.next) {
       dom.body.appendChild(el("div.src-more", el("button.btn.btn-secondary", { type: "button", on: { click: function (e) {
         e.currentTarget.disabled = true; more();
@@ -382,8 +404,15 @@
     }
   }
 
+  /* The time a conversation or a message arrived, where nothing says when it was said. */
+  function added(ms) {
+    return el("span.muted", stamp(ms, t("source.added", { at: QM.absTime(ms) })));
+  }
+
   function sessionRow(entry, index) {
-    var description = "src-description-" + index;
+    var description = "src-description-" + index, received = entry.time_basis === "received";
+    /* The tools are those of the memories it made, which went with words that are withheld. */
+    var hidden = (entry.preview || []).length > 0 && entry.preview.every(function (piece) { return piece.withheld; });
     var tools = (entry.tools || []).map(function (tool) {
       return el("span.src-tool", QM.avatar ? QM.avatar(tool, "xs") : null, el("span", { text: QM.agentName ? QM.agentName(tool) : tool }));
     });
@@ -392,14 +421,23 @@
     } } },
       el("div.src-session-main", { id: description },
         preview(entry.preview),
-        el("div.src-session-when", stamp(entry.last_at_ms, QM.shortDate(entry.first_at_ms) === QM.shortDate(entry.last_at_ms)
+        el("div.src-session-when", received ? added(entry.last_at_ms) : stamp(entry.last_at_ms, QM.shortDate(entry.first_at_ms) === QM.shortDate(entry.last_at_ms)
           ? QM.absTime(entry.last_at_ms) : QM.shortDate(entry.first_at_ms) + " – " + QM.absTime(entry.last_at_ms)))),
       el("div.src-session-facts",
         el("span.src-fact", icon("ask", "icon-sm"), el("span", { text: tn("source.messages", entry.messages) })),
         el("span.src-fact", icon("memories", "icon-sm"), el("span", { text: tn("source.memories", entry.memories) })),
-        tools.length ? el("span.src-tools", tools) : el("span.src-tools.muted", { text: t("source.tool_unknown") })),
+        tools.length ? el("span.src-tools", tools) : hidden ? null : el("span.src-tools.muted", { text: t("source.tool_unknown") })),
       icon("chevron", "icon-sm"));
-    return el("div.src-session-row", { role: "listitem" }, row, forgetButton(entry.conversation, description, entry));
+    var label = t("source.delete");
+    var remove = el("button.icon-btn.src-delete", {
+      type: "button", "aria-label": label, title: label, "aria-haspopup": "dialog",
+      "aria-describedby": description, on: { click: function () {
+        QM.openDelete({ conversation: entry.conversation, first: entry.first_at_ms,
+          last: entry.last_at_ms, received: received });
+      } },
+    }, icon("trash"));
+    return el("div.src-session-row", { role: "listitem" }, row,
+      forgetButton(entry.conversation, description, entry), remove);
   }
 
   /* A conversation of notes, like a console sitting (api.js sends the notes of one sitting as
@@ -423,6 +461,7 @@
   view.sittingOf = sittingOf;
 
   var restoreFocus = false;
+  var left = null;  /* the conversation just left, whose row takes the focus again */
   function forgetButton(conversation, description, entry, open) {
     var label = t("source.forget");
     return el(description ? "button.icon-btn.src-forget" : "button.btn.btn-secondary.src-forget", {
@@ -493,7 +532,11 @@
       dom.body.appendChild(el("div.note.note-danger", icon("alert"), el("span", { text: problem })));
       return;
     }
-    if (open.loading) { dom.body.appendChild(QM.skeletonLines(8)); return; }
+    if (open.loading) {
+      if (open.pending) { dom.body.appendChild(pendingNote()); }
+      dom.body.appendChild(QM.skeletonLines(8));
+      return;
+    }
     if (open.conversation) {
       head.appendChild(forgetButton(open.conversation, null, s.sessions.filter(function (entry) {
         return entry.conversation === open.conversation;
@@ -540,7 +583,7 @@
       name ? el("span.src-who", { text: name }) : null,
       message.state === "withheld" ? el("span.muted", { text: t("source.withheld_message") }) : null,
       message.said_at_ms !== null && message.said_at_ms !== undefined ? stamp(message.said_at_ms, QM.absTime(message.said_at_ms))
-        : message.received_at_ms ? el("span.muted", stamp(message.received_at_ms, QM.absTime(message.received_at_ms))) : null,
+        : message.received_at_ms ? added(message.received_at_ms) : null,
       el("span.src-pos.muted", { text: "#" + (message.position + 1) })));
     var text = el("div.src-msg-text"), hides = message.state !== "shown";
     if (message.state === "processing") {
@@ -611,8 +654,7 @@
 
   function openMemory(id, open) {
     var m = open.memories[id];
-    var cached = QM.state.memoryCache && QM.state.memoryCache[id];
-    QM.openMemory(id, cached || (m ? { statement: m.statement, status: m.status } : null));
+    QM.openMemory(id, m ? { statement: m.statement, status: m.status } : null);
   }
 
   /* The memory drawer's link to its original words: one of the drawer's hooks

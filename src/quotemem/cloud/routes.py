@@ -33,6 +33,9 @@ _PROTECTED: Final = {
 }
 _FOLLOWUPS: Final = frozenset({"setup/confirm", "setup/cancel", "recovery/confirm"})
 
+LOCKED: Final = (frozenset(_PROTECTED) - {view.APPROVE}) | _FOLLOWUPS | {"frequency"}
+"""The actions that change the copy or how it runs: refused while the settings are locked."""
+
 type Answer = tuple[int, dict[str, object], list[tuple[bytes, bytes]]]
 
 
@@ -147,12 +150,17 @@ def _dispatch(cloud: CloudService, action: str, request: Mapping[str, Any],
 
 
 def answer(cloud: CloudService, action: str, request: Mapping[str, Any], *,
-           store_open: bool, session_key: str | None = None) -> Answer:
-    """Answer an authenticated action on a worker thread without logging its body."""
+           store_open: bool, session_key: str | None = None,
+           locked: str | None = None) -> Answer:
+    """Answer an authenticated action on a worker thread without logging its body. ``locked``
+    says why the settings cannot be changed now; None while they can."""
     headers: list[tuple[bytes, bytes]] = []
     try:
         if not store_open and action not in _BEFORE_OPEN:
             raise CloudError("service_unhealthy")
+        wanted = str(request.get("action")) if action == "approval" else action
+        if locked is not None and wanted in LOCKED:
+            raise CloudError("settings_locked", locked)
         if action == "approval":
             return 200, _approval(cloud, request, session_key), headers
         if action in _PROTECTED or action in _FOLLOWUPS:

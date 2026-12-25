@@ -1,4 +1,4 @@
-/* QuoteMem memory universe: the real skin's card decks, as plain data (no drawing, no three.js).
+/* The real skin's card decks, as plain data (no drawing, no three.js).
 
    One deck per tie: the memories shared by exactly two subjects ("pair"), by three or more
    ("group"), or about one subject alone ("self"). A deck holds its memories newest first; the
@@ -220,16 +220,10 @@ export function wrapText(measure, text, width, max) {
 
 /* A deck is a stack. A deal sends the front card to the back and brings the next card, in time
    order, forward (after the newest comes the oldest); the reverse brings the back card to the
-   front. deal(index, count, +1 | -1) → the new front's index; stackOrder(index, count, depth) →
-   the indexes of the cards from the front back, in the order deals would bring them forward. */
+   front. deal(index, count, +1 | -1) → the new front's index. */
 export function deal(index, count, dir) {
   if (count < 1) { return 0; }
   return (((index - dir) % count) + count) % count;
-}
-export function stackOrder(index, count, depth = 4) {
-  const out = [];
-  for (let i = 0; i < Math.min(depth, count); i++) { out.push(deal(index, count, i)); }
-  return out;
 }
 
 /* What a card says: the memory's statement as the main text, the first thing said by the shown

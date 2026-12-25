@@ -23,17 +23,21 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
 from quotemem.core.errors import QuoteMemError
+from quotemem.forget.request_record import UNFINISHED
 from quotemem.forget.seams import OutcomeRow
+from quotemem.forget_kernel.api import PublicRemainKind
 
 if TYPE_CHECKING:
     from quotemem.core.entities import QuoteSpanV1
     from quotemem.core.forget_consent import AdminKind
     from quotemem.core.query import ScopeV1
-    from quotemem.forget.request_record import ForgetRequestV1
+    from quotemem.forget.request_record import ForgetRequestV1, Stop
     from quotemem.providers.auth import PrincipalGrant
 
 STILL_MENTIONS: Final = "still_mentions"
 """The reason of a row or a message in ``left``."""
+OWN_DAY: Final = PublicRemainKind.OWN_DAY.value
+"""The reason of a row that only gives the day of what went as the day of another fact."""
 _OWN_ACTS: Final[frozenset[AdminKind | None]] = frozenset({"enforce", "replay"})
 """What a step itself asks the store for (``forget_enforce``): no step follows it."""
 
@@ -67,8 +71,8 @@ class Found:
     """What still tells the fact (`memory_left`, `message_left`)."""
     matches: tuple[str, ...] = field(default=(), repr=False)
     """Spellings that may be the asked name: offered, never taken."""
-    unread: int = 0
-    """What it could not read to the end: nothing says whether it tells the fact."""
+    stop: Stop | None = None
+    """Why it could not look to the end: nothing says whether something tells the fact."""
 
 
 def memory_left(memory_id: str, revision_id: str, statement: str) -> OutcomeRow:
@@ -76,9 +80,11 @@ def memory_left(memory_id: str, revision_id: str, statement: str) -> OutcomeRow:
     return OutcomeRow(0, memory_id, revision_id, "whole", statement, reason=STILL_MENTIONS)
 
 
-def message_left(evidence_id: str, text: str) -> OutcomeRow:
-    """A message, by its Evidence part, that still tells the fact in its readable ``text``."""
-    return OutcomeRow(0, "", "", "sentence", text, reason=STILL_MENTIONS, message=evidence_id)
+def message_left(evidence_id: str, text: str, span: QuoteSpanV1 | None = None) -> OutcomeRow:
+    """A message, by its Evidence part, that still tells the fact in its readable ``text``,
+    with the bytes that tell it where they are known."""
+    return OutcomeRow(0, "", "", "sentence", text, reason=STILL_MENTIONS, message=evidence_id,
+                      span=span)
 
 
 type Step = Callable[[CarriedOut], Found]
@@ -93,9 +99,13 @@ class Followed:
 
     @property
     def left(self) -> tuple[OutcomeRow, ...]:
-        """Each row and message once, however many steps named it."""
-        rows = {(row.memory_id, "" if row.memory_id else row.message or row.revision_id): row
-                for found in self.found.values() for row in found.left}
+        """Each row and each place of a message once, however many steps named it."""
+        rows: dict[tuple[object, ...], OutcomeRow] = {}
+        for row in (row for found in self.found.values() for row in found.left):
+            key = (row.memory_id, "" if row.memory_id else row.message or row.revision_id,
+                   row.span)
+            if row.reason != OWN_DAY or key not in rows:
+                rows[key] = row
         return tuple(rows.values())
 
     @property
@@ -104,12 +114,13 @@ class Followed:
             name for found in self.found.values() for name in found.matches))
 
     @property
-    def unread(self) -> int:
-        return sum(found.unread for found in self.found.values())
+    def stop(self) -> Stop | None:
+        return UNFINISHED if self.unfinished else next(
+            (found.stop for found in self.found.values() if found.stop), None)
 
     @property
     def clean(self) -> bool:
-        return not self.unfinished and not self.left and not self.unread
+        return not self.left and self.stop is None
 
 
 @dataclass(frozen=True, slots=True)

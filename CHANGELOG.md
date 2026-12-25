@@ -4,6 +4,252 @@ All notable changes to QuoteMem are listed here. Dates are UTC.
 
 ## Unreleased
 
+## 0.6.6 - 2026-12-26
+
+- **Import past chats.** Choose **Import chats** in **Memories** or run
+  `quotemem import FILE`. Preview ChatGPT, Claude and Telegram exports or
+  supported JSON, JSON Lines and CSV files. Choose a dataset to keep those
+  chats separate from your own memories. You can ask an agent to search that
+  dataset by name.
+- **Delete messages and conversations.** Select up to 100 memories in
+  **Memories** to delete them with their source messages. In **Original text**,
+  you can delete a whole conversation. Review what goes and what stays before
+  you confirm. A message goes whole, so save any part you want to keep first.
+  A memory with another source can stay.
+- **Review a request to forget.** The reply reports changes and can point
+  to words that may still tell the same fact. Check **Memories** and
+  **Original text**. You can say what to keep as well as what to forget.
+- **Remove private details kept earlier.** On the service computer, turn
+  **Privacy data** off and choose **Look at what is still stored** in
+  **Settings**. Review the counts before choosing **Remove for good**.
+  QuoteMem replaces recognized values with marks across all users and
+  datasets. It replaces the cloud copy. If copying is paused, it deletes
+  the old copy and makes a new one only when you resume copying.
+  `quotemem remove-kept` shows the counts. To remove the values, run
+  `quotemem remove-kept --yes-for-good` and confirm.
+
+### Before you update
+
+- **Stop the service.** From **0.6.1 or later**, keep your data folder in
+  place. You do not need `quotemem rebuild`. Once 0.6.6 has used the folder,
+  do not open it with an older release. From **0.6.0 or earlier**,
+  [start fresh](docs/service.md#start-fresh) and import your conversations
+  into an empty folder.
+- **Give QuoteMem a folder of its own.** It now restricts access to an empty
+  folder or an existing store automatically. Other accounts can lose access
+  to unrelated files in that folder too.
+- **If you ran `quotemem compact`** on a folder from 0.6.1 or later, run it
+  once more with 0.6.6 while the service is stopped.
+- **If you rebuild from a folder**, the new store now keeps private values
+  saved earlier, even when hidden. In 0.6.5 it left them out by default.
+  Pass `--privacy-data off` to leave them out. Setting
+  `QUOTEMEM_PRIVACY_DATA=off` only hides them.
+- **Check your switches.** `QUOTEMEM_MULTI_USER` set to `on`, `true` or `yes`
+  now separates users. Those values used to have no effect.
+  `QUOTEMEM_UNATTENDED` set to `off`, `false` or `no` now lets QuoteMem ask
+  questions. Those values used to turn unattended mode on.
+- **Check the lock.** Setting `QUOTEMEM_PRIVACY_DATA` or `--privacy-data`
+  no longer locks the switch. To lock settings, including changes to phone
+  access and the cloud copy, use `QUOTEMEM_LOCK_SETTINGS=on` or
+  `--lock-settings on`.
+- **Check the address.** `--host` must name an address of this computer.
+  For `--port`, choose a port that browsers and plugins allow. QuoteMem
+  now refuses blocked ports.
+- **Check user names.** On a one-user service, a `user_id` such as
+  `dataset:Work` now selects a separate dataset. The main user's
+  `QUOTEMEM_USER_ID` or `--user-id` cannot be a dataset name.
+- **Check prices and your daily budget after `npx quotemem setup`.** At the
+  next start, models saved by setup replace those chosen in the console.
+  Changing a model or its address drops its old prices. If a required price
+  is missing, setup removes the budget and tells you.
+- **Check how long plugins keep unsent messages.** The default age limit for
+  ordinary unsent batches rises from one day to 30 days. Set
+  `QUOTEMEM_CAPTURE_MAX_AGE_MS` to change it. The age limit for a queued
+  request to forget is at most one day.
+- **Update plugins separately.** For a global npm installation, run
+  `npm install -g quotemem@0.6.6`. Update marketplace plugins where you
+  installed them. Gemini CLI, OpenClaw and DSH keep their own copies too.
+  Restart the OpenClaw gateway if you use it. Restart the service and
+  start a new session. See
+  [Update QuoteMem](docs/agents.md#update-quotemem).
+
+### Chats and memories
+
+- Check the dates and speakers in the import preview. It estimates the cost
+  when chat prices are set. By default, a dated file covers the last 30 days
+  back from its newest message. Use `--range all` for the whole file or
+  `--dry-run` to inspect it without sending or storing anything.
+  See the [import guide](docs/chat-file.md).
+- For chats between people, tell QuoteMem who you are and who is an AI.
+  When the file distinguishes people with the same name, the preview labels
+  them separately. It counts the Telegram forwards it leaves out. You can
+  also import chats without dates.
+- When you import a later copy of the same chats, QuoteMem looks for new
+  messages. You can pause an import and continue later. If you change
+  **Privacy data** while an import waits, start again with the file.
+- A shared memory can now list you alongside the other people it mentions.
+  The table, cards, assistant and Memory web show the people in the same order.
+  Saving a message can take an extra model call to check whom a name refers to.
+- Saving and searching now keep more similar memories apart, including
+  “C++” and “C#”, or “-5” and “5”.
+- Ask shows a message as written, including links and escaped characters.
+  Tool output has its own label.
+- The console retries an unacknowledged **Add memory** with the same request
+  ID. A desktop browser can continue when you open the page again.
+
+### Forgetting and privacy
+
+- You can give a new fact in a request to forget. For example, “Forget my
+  locker code, I adopted a grey cat” can save the news about the cat. You
+  can also say which new value to keep. QuoteMem can save a new preference
+  without recording the old one as a dislike.
+- When you forget one item in a list, QuoteMem keeps words that the other
+  items need. If it cannot act on a request about a saved list, it can say
+  so. Requests with new information or several sentences can take more
+  model calls than in 0.6.5.
+- If QuoteMem can confirm that a field name should go but cannot confirm
+  that its value should go too, it keeps them together in the original text
+  and tells you to check what remains.
+- QuoteMem can act on the clear part of a request and ask about the rest.
+  Answer in your next message in the same chat within ten minutes of the
+  first question. If it asks for a detail, give it. If it lists choices,
+  use your own words to pick one line or give the numbers of several.
+  If a number is missing from the list, the question stays open.
+- There can be up to four choices and one more to leave those memories alone.
+  This does not undo work already done. A choice can cover several memories
+  and show sensitive text. Similar choices show their source sentences and
+  dates to help you tell them apart.
+- In a test with 2,000 memories, forgetting one fact took about half as long.
+- If a topic search stops early, the reply says how much it checked. Send the
+  same words in the same chat within 24 hours to continue, even after a restart.
+  New messages can be saved between requests.
+- QuoteMem checks older messages and imports for repeats of a forgotten fact
+  in other words. You can review your own held words under **Waiting for your
+  decision** in **Memories**. These checks can use more model calls.
+- With **Privacy data** off, saving and importing hide recognized secrets
+  and contacts. QuoteMem now recognizes more PINs, card security codes and
+  passwords in longer sentences. With either setting, QuoteMem masks these
+  values in import previews and its own model requests. With **Privacy data**
+  on, your agent can send recalled values to its own model.
+- When the service is on another computer, plugins and MCP hide recognized
+  email addresses and phone numbers as well as secrets in the text they
+  send, even with **Keep**. Ask to forget a contact by description. With a
+  local service, you can still type a value to forget it, even with
+  **Privacy data** off. “Forget that” can refer to the preceding value
+  for up to ten minutes or until the service restarts, whichever comes first.
+- Plugins encrypt the text they keep for a forget result. When a plugin learns
+  that **Privacy data** is off, it also cleans other plugin folders for that
+  service, including Cursor notes and unsent messages.
+
+### Settings and models
+
+- On the computer running the service, change **Privacy data**, chat and review
+  models, keys, prices and daily caps in **Settings** without a restart unless
+  settings are locked. Privacy changes apply to the next request and model
+  changes to new calls. A cap set at noon counts the morning's spending too.
+- **Settings** shows where the values it lists come from and leaves
+  `service.env` alone. Run `quotemem settings` to see the service's settings
+  and their sources.
+- Invalid values can prevent startup or a rebuild. Put comments on their own
+  lines. The Python command `quotemem check` reads flags and environment
+  variables. Run `npx quotemem check` to include `service.env`. Both commands
+  report ignored settings and call the model providers.
+- To run embeddings on this computer, set `QUOTEMEM_EMBED_PROVIDER=local`.
+  To use your own model, point `QUOTEMEM_LOCAL_MODEL` at a compatible GGUF
+  file that passes the English and Chinese checks. Changing an existing
+  folder's embedding model requires a rebuild. See
+  [local embeddings](docs/configuration.md#embeddings-on-this-computer).
+- A local OpenAI-compatible server can run without a key. Local requests
+  bypass the HTTP proxy. A local embedding server no longer uses a remote
+  chat server's key by default. It can use a local chat server's key.
+  Set `QUOTEMEM_EMBED_API_KEY` to give it a key of its own.
+- Model and place downloads can resume when the server supports it. Setup
+  shows progress, speed and time left.
+
+### Agents and tools
+
+- All plugins now read `~/.quotemem/env`. If they cannot read an existing
+  file, they stop saving and searching. Run `npx quotemem doctor` for details.
+  The settings files also accept UTF-16 with a byte-order mark.
+- Claude Code can use the forget tool again. Claude Code, Codex and OpenClaw
+  save messages you type while the agent is working. OpenClaw also works in
+  its local terminal and asks for permission to read the conversation.
+- When an agent reports that it shortened a chat, the plugin can show relevant
+  memories again. OpenCode leaves memories out of requests to name a chat.
+  goose keeps a task it gives another agent out of your own words.
+- Removing or reinstalling the Codex plugin preserves changes Codex made to
+  its settings. `quotemem install --remove --all` also finds older entries
+  for Codex, Cline and goose.
+- With `--data-dir`, commands can find the service address recorded in that
+  folder. Check `--url` and `QUOTEMEM_URL` before deleting anything. They can
+  select a different service. On Windows, suggested commands quote the path
+  for the command prompt.
+
+### Recovery and diagnostics
+
+- QuoteMem retries interrupted saves. While a provider is down, accepted
+  messages wait in order for each user. Saving can resume after a restart.
+  If the model cannot read one message, QuoteMem can set it aside for
+  another try and save later messages.
+- Run `quotemem repair --user-id ID` when asked to resume a stopped save.
+  `QUOTEMEM_AUTO_REPAIR`, `quotemem repair --skip` and
+  `QUOTEMEM_FORGET_INDEX` are gone.
+- The console, tray icon, commands and plugins report a full disk
+  (`storage_full`) or a failed read or write (`storage_failed`). After a
+  failed write, QuoteMem checks what the store saved. It retries interrupted
+  forgets and user deletions when the disk works again.
+- A rebuild from a folder keeps the main user and saved settings. A journal
+  exported with **Privacy data** off leaves out hidden private values. If a
+  forget or user deletion was interrupted, start this release on the original
+  folder, let the work finish and stop the service before exporting or
+  rebuilding.
+- `quotemem compact` rewrites a stopped store without its free pages. It can
+  also repair a damaged index without calling a model.
+- If a cloud restore stops, run the same restore again. Start the service
+  after the restore finishes. Restoring a copy brings back memories
+  forgotten since the copy was made.
+- **Activity** lists recent problems with their time, cause and error code.
+  Choose **Save a report file** in **Settings** or run `quotemem report`.
+  The file leaves out your messages, memories, names and keys. Read it before
+  sharing it. QuoteMem does not send it automatically.
+- In Linux tests with 18,000 memories, startup without the full check fell
+  from 55 seconds to 39. In a separate test with simulated model replies,
+  the first search took 1.9 seconds. Times vary by computer and data folder.
+
+### Explore your memories
+
+- The Memory web, Memory universe and Transit map can place an event on the
+  day it happened. Its card also shows when you mentioned it.
+- In Parallel City, turn on **Free walk**. Move with WASD or the arrow keys,
+  hold Shift to run and drag to look around. Press E to drive a car,
+  talk to someone or browse memories at the library. Press M to choose a
+  destination on the map and follow the gold arrows. Press Esc to return.
+
+### For API clients and operators
+
+- On the service computer, use `POST /agent/settings` in place of
+  `POST /agent/privacy`. Send `{"name":"privacy_data","value":"off"}` to
+  turn **Privacy data** off. For `"value":"keep"`, add `"confirm":"keep"`.
+- `POST /agent/admin/repair` now accepts only `inspect` or `resume` as the
+  action.
+- If a proxy on the service computer serves other computers, have it send
+  their addresses in `X-Forwarded-For`. QuoteMem uses this header to tell
+  whether a request came from another computer.
+- In status and check results, `settings` replaces `controls`. The empty
+  `values` field is gone from `/memory/list`. Requests with duplicate fields
+  are refused. Reusing a request ID for a different message gives an error.
+- With the default Search profile, each hit has a `kind` of `memory` or
+  `message`. If the embedding model refuses or is late, Search can use
+  keywords alone and return `"keyword_only": true`. The `bench` profile
+  sends neither field.
+- In an Add reply, `withheld_spans` now counts hidden sentences quoted by
+  forgotten memories too. It excludes the request itself and a fact stated
+  and withdrawn in that same message.
+- In OpenClaw, set `forgetTimeoutMs` to an integer from 200 to 2500
+  milliseconds or leave it out. The plugin now checks this range.
+- With `QUOTEMEM_DEBUG=1`, plugin debug messages now go to
+  `quotemem.debug.log` beside the log of failures.
+
 ## 0.6.5 - 2026-12-21
 
 - QuoteMem now hides more repeats of a forgotten detail in later messages, even when someone switches languages or says it another way in English.
@@ -669,7 +915,7 @@ before importing the conversations your tool saved.
 - **Secrets in Search and forget requests.** QuoteMem masks recognized secrets
   in Search query text and forget statements before provider calls. It stores
   Search queries with those values hidden. See
-  [Secrets](docs/configuration.md#secrets).
+  [Secrets](docs/configuration.md#privacy-data).
 - **Repeated values.** A forget keeps recognized secrets and qualifying
   identifiers masked in provider requests and withheld when repeated. Names and
   whole sentences follow the fact checks. See [Forgetting](docs/forgetting.md).
@@ -885,7 +1131,7 @@ before importing the conversations your tool saved.
   this computer. Turning the setting off hides values already stored. Use
   `quotemem rebuild --keep-secrets on` to keep values in a rebuilt store.
   `quotemem doctor` reports the setting.
-  See [Secrets](docs/configuration.md#secrets).
+  See [Secrets](docs/configuration.md#privacy-data).
 - **Forget a kept secret by value.** A prepare of the forget routes lists
   the user's other memories that hold the same value. Confirmation forgets
   those memories and hides the value in the user's other saved text.

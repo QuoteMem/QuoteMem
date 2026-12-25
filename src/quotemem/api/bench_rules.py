@@ -13,6 +13,8 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+from quotemem.agent.cut_values import clip
+
 MAX_RULES = 2
 """Most standing instructions one note quotes."""
 MIN_SHARED = 2
@@ -63,7 +65,7 @@ def _words(text: str) -> frozenset[str]:
 
 
 def _quoted(sentence: str) -> str:
-    return sentence if len(sentence) <= MAX_QUOTE else sentence[: MAX_QUOTE - 1] + "…"
+    return sentence if len(sentence) <= MAX_QUOTE else clip(sentence, end=MAX_QUOTE - 1) + "…"
 
 
 def standing_note(items: Sequence[Stated], query: str) -> str | None:

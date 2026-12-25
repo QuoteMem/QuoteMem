@@ -149,8 +149,10 @@ returns `correct` "The user's cat is named Max, not Bob." and then `create`
 
 The store uses two SQLite files in the `workspace/` folder of the service's
 data folder. The memories, their versions, their quotes and every review
-decision live in `memory.db`, with the vectors in the rows. Back up the whole
-data folder, with the service stopped.
+decision live in `memory.db`, with the vectors in the rows.
+[The data folder](architecture.md#the-data-folder) lists every other file, such
+as photos and settings. Back up the whole folder, with the service stopped, and
+put a copy back at the same path: the store opens only there.
 
 | Table or place | One row is, or it holds |
 |---|---|
@@ -166,20 +168,17 @@ data folder, with the service stopped.
 | `agent_memory_control` | a setting or counter: the store binding, counters, per-user forget state |
 | `agent_memory_recall` | one Search answer: which memories and message parts it returned |
 | `hb-system.db` | the registry of HeavenBase, the included storage engine. It holds no user data. |
-| `console/sources.sqlite3`, beside `workspace/` | which tool saved each memory, with IDs, tools, versions, times and actions. It holds no message text. |
-| `console/photos.sqlite3`, beside `workspace/` | photos you attached to yourself, a person or a pet, encrypted, each with its own key |
-| `console/clients.json`, beside `workspace/` | the tools that used the service: ids, versions, counts, times |
 | RAM, not a file | a read copy of each user's memories and messages, for Search and the list |
 | an export, outside the store | the messages, and the forgotten statements encrypted |
 
 **Rebuild.** QuoteMem makes memories, versions and review records from
 the saved messages and forgets. A store's Add mode, review level and
-embedding model are fixed when you create it. To change them within the
-same release, stop the service first. The `export` command writes the
+embedding model are fixed when you create it. To change them, stop the
+service first. The `export` command writes the
 messages and forgets to a journal. The `rebuild` command can read that
 journal or the original store and replay it into an empty data folder. Both
-work within the same release only: a journal or store of another release is
-refused.
+take a store that this release opens, and a journal is replayed only by the
+release that wrote it.
 Rebuilding calls your configured models. See
 [Export and rebuild](architecture.md#export-rebuild-and-deleting-a-user).
 

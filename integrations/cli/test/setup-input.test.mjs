@@ -208,6 +208,32 @@ test('Git Bash setup keeps a real pipeline and refuses to read keys if winpty ca
   }), null);
 });
 
+test('setup again: Enter at every question keeps what is saved', async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'qm-setup-input-'));
+  try {
+    const file = path.join(home, '.quotemem', 'service.env');
+    fs.mkdirSync(path.dirname(file), { mode: 0o700 });
+    fs.writeFileSync(file, [
+      'QUOTEMEM_CHAT_BASE_URL=http://127.0.0.1:9/v1', 'QUOTEMEM_CHAT_MODEL=my-model', 'QUOTEMEM_CHAT_API_KEY=sk-kept-chat',
+      'QUOTEMEM_EMBED_BASE_URL=http://127.0.0.1:9/v1', 'QUOTEMEM_EMBED_MODEL=my-embedding', 'QUOTEMEM_EMBED_API_KEY=sk-kept-embed', ''].join('\n'), { mode: 0o600 });
+    const input = terminal();
+    const output = collect(true);
+    const done = cmdSetup({ 'no-check': true }, { env: { HOME: home, USERPROFILE: home, PATH: process.env.PATH }, input, output, echo: output, release: '0' });
+    let code = null;
+    done.then((value) => { code = value; }, () => { code = 'rejected'; });
+    for (let turn = 0; turn < 40 && code === null; turn += 1) {
+      await sleep(20);
+      input.write('\r');
+    }
+    assert.equal(await done, 0, output.text);
+    assert.match(output.text, /choose \[4\]: /);
+    const saved = fs.readFileSync(file, 'utf8');
+    for (const text of ['http://127.0.0.1:9/v1', 'my-model', 'sk-kept-chat', 'my-embedding', 'sk-kept-embed']) assert.ok(saved.includes(text), `${text}\n${output.text}`);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('setup: Ctrl-C at the key cancels, saves nothing and gives the terminal back', async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'qm-setup-input-'));
   try {

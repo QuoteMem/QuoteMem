@@ -11,7 +11,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 
-import { CORE, tempDir } from './helpers.mjs';
+import { CORE, DOWN_URL, tempDir } from './helpers.mjs';
 
 const { CAPTURE_BUSY_MAX_WAIT_MS, MAX_ID_CHARS, PLAIN_URL_PROBLEM, osUser, publicSettings, resolveSettings, resolveUser } = await import(pathToFileURL(path.join(CORE, 'config.mjs')).href);
 const autostart = await import(pathToFileURL(path.join(CORE, 'autostart.mjs')).href);
@@ -23,7 +23,7 @@ const opencodeEnv = await import(pathToFileURL(path.join(INTEGRATIONS, 'opencode
 
 // A temp HOME: a token of a service on this computer is never read from the real one.
 const CONFIG_HOME = tempDir('qm-config-home-');
-const ADDR = { QUOTEMEM_URL: 'http://127.0.0.1:9', HOME: CONFIG_HOME, USERPROFILE: CONFIG_HOME };
+const ADDR = { QUOTEMEM_URL: DOWN_URL, HOME: CONFIG_HOME, USERPROFILE: CONFIG_HOME };
 
 test('token: QUOTEMEM_TOKEN first, then QUOTEMEM_HTTP_AUTH_SECRET; nothing else', () => {
   const both = resolveSettings({}, { ...ADDR, QUOTEMEM_TOKEN: 'from-token', QUOTEMEM_HTTP_AUTH_SECRET: 'from-secret' });
@@ -74,7 +74,7 @@ for (const [name, env] of [['hooks/env.mjs', hooksEnv], ['opencode/env.js', open
     // The service's own token file, named in the env file.
     fs.writeFileSync(path.join(home, '.quotemem', 'env'), 'QUOTEMEM_TOKEN_FILE=~/service-token\n', { mode: 0o600 });
     const named = env.hostEnv({ HOME: home, USERPROFILE: home }).env;
-    assert.equal(resolveSettings({}, { ...named, ...ADDR }).token, 'from-token-file');
+    assert.equal(resolveSettings({}, { ...ADDR, ...named }).token, 'from-token-file');
   });
 }
 
@@ -131,7 +131,7 @@ test('capture limits: QUOTEMEM_CAPTURE_BUSY_MAX_WAIT_MS is read from the environ
   assert.equal(CAPTURE_BUSY_MAX_WAIT_MS, 9_000_000, '2.5 hours');
   for (const [key, name, fallback, min, max] of [
     ['captureBusyMaxWaitMs', 'QUOTEMEM_CAPTURE_BUSY_MAX_WAIT_MS', CAPTURE_BUSY_MAX_WAIT_MS, 60_000, 30 * DAY],
-    ['captureMaxAgeMs', 'QUOTEMEM_CAPTURE_MAX_AGE_MS', DAY, 60_000, 30 * DAY],
+    ['captureMaxAgeMs', 'QUOTEMEM_CAPTURE_MAX_AGE_MS', 30 * DAY, 60_000, 30 * DAY],
     ['captureMaxAttempts', 'QUOTEMEM_CAPTURE_MAX_ATTEMPTS', 8, 1, 100],
   ]) {
     const read = (value, cfg = {}) => resolveSettings(cfg, value === undefined ? base : { ...base, [name]: value })[key];
@@ -173,6 +173,15 @@ const TWO_READINGS = [
   'http://[::0001]:8765',
 ];
 
+test('QUOTEMEM_URL explains a port blocked by fetch before looking for a service', () => {
+  for (const url of ['http://127.0.0.1:10080', 'https://example.org:06000/path']) {
+    const settings = resolveSettings({}, { ...ADDR, QUOTEMEM_URL: url });
+    assert.match(settings.problem, /browsers and plugins block.*another port.*QUOTEMEM_URL/i);
+    assert.equal(settings.problemCode, 'bad-port');
+    assert.ok(!settings.url && !settings.localService);
+  }
+});
+
 test('QUOTEMEM_URL: an authority with a backslash, a space or another special character is refused, and gets no token', () => {
   const home = tempDir('qm-config-url-');
   fs.mkdirSync(path.join(home, '.local', 'share', 'quotemem'), { recursive: true });
@@ -188,7 +197,8 @@ test('QUOTEMEM_URL: an authority with a backslash, a space or another special ch
   assert.equal(resolveSettings({}, { HOME: home, USERPROFILE: home, QUOTEMEM_URL: TWO_READINGS[0] }).problem, PLAIN_URL_PROBLEM);
   // Plain URLs pass; one on this computer still gets the local service's token.
   for (const [url, local] of [['http://127.0.0.1:8765', true], ['http://localhost:8765/', true], ['http://[::1]:8765', true], ['HTTP://LOCALHOST:8765', true],
-    ['https://memory.example.com/base/?x=1#y', false], ['http://my_host.example:1', false], ['https://Memory.Example.COM', false],
+    ['https://memory.example.com/base/?x=1#y', false], ['http://my_host.example:2', false],
+    ['https://Memory.Example.COM', false],
     // Kept as written, and not this computer to either side.
     ['http://localhost.:8765', false], ['http://192.168.1.10:8765', false]]) {
     const settings = resolveSettings({}, { HOME: home, USERPROFILE: home, QUOTEMEM_URL: url });
@@ -254,7 +264,11 @@ test('user: the name setup saved in the plugins\' settings file wins over the OS
 
 test('recall floor: a relevance from 0 to below 1 is used; any other value is reported and the default applies', () => {
   // REVISION 10.3: 1 or more kept every hit out, and a negative or non-number value went unreported.
-  const at = (value, extra = {}) => resolveSettings({}, { QUOTEMEM_URL: 'http://127.0.0.1:9', QUOTEMEM_TOKEN: 'x'.repeat(43), HOME: '/nonexistent', USERPROFILE: '/nonexistent', QUOTEMEM_RECALL_MIN_SCORE: value, ...extra });
+  const at = (value, extra = {}) => resolveSettings({}, {
+    QUOTEMEM_URL: DOWN_URL, QUOTEMEM_TOKEN: 'x'.repeat(43),
+    HOME: '/nonexistent', USERPROFILE: '/nonexistent',
+    QUOTEMEM_RECALL_MIN_SCORE: value, ...extra,
+  });
   assert.equal(at('0.35').recallMinScore, 0.35);
   assert.equal(at('0').recallMinScore, 0);
   assert.deepEqual(at('0.35').warnings.filter((w) => /MIN_SCORE/.test(w)), []);
@@ -266,4 +280,122 @@ test('recall floor: a relevance from 0 to below 1 is used; any other value is re
   assert.equal(at('2', { QUOTEMEM_RECALL: 'always' }).recallMinScore, 0.3, 'always mode keeps its own floor');
   assert.equal(at('').recallMinScore, null, 'unset: no floor of its own');
   assert.deepEqual(at('').warnings.filter((w) => /MIN_SCORE/.test(w)), []);
+});
+
+test('the plugin file supplies every host, keeping unknown entries and reporting no values', async () => {
+  const { writePluginUser } = await import('../config.mjs');
+  const home = tempDir('qm-settings-');
+  const file = path.join(home, 'env');
+  const env = { HOME: home, USERPROFILE: home, QUOTEMEM_ENV_FILE: file };
+  const hosts = ['codex', 'claude-code', 'dsh', 'opencode', 'gemini-cli', 'cursor',
+    'devin', 'openclaw', 'cline', 'goose'];
+  for (const client of hosts) {
+    const read = () => resolveSettings({}, env, { client });
+    fs.rmSync(file, { force: true });
+    assert.equal(read().recall, 'gated');
+    const future = 'QUOTEMEM_FUTURE=leave-me';
+    fs.writeFileSync(file, [future, 'not a line', 'QUOTEMEM_RECALL=off',
+      'QUOTEMEM_TOP_K=5oops', 'QUOTEMEM_FORGET=privateword'].join('\n'));
+    assert.equal(read().recall, 'off');
+    assert.equal(read().forget, 'auto');
+    assert.match(read().warnings.join(' '), new RegExp('lines 2.*QUOTEMEM_FUTURE in the plugin '
+      + 'settings file is not a setting of the plugins and does nothing.*'
+      + 'QUOTEMEM_TOP_K.*QUOTEMEM_FORGET'));
+    assert.doesNotMatch(read().warnings.join(' '), /privateword|5oops|leave-me/);
+    writePluginUser(file, 'Mark');
+    assert.equal(read().userId, 'Mark');
+    assert.ok(fs.readFileSync(file, 'utf8').includes(future));
+    fs.writeFileSync(file, 'QUOTEMEM_TIMEOUT_MS=1200oops\nQUOTEMEM_AUTO=new-mode');
+    const warnings = read().warnings.join(' ');
+    assert.match(warnings, /QUOTEMEM_TIMEOUT_MS.*QUOTEMEM_AUTO/);
+    assert.doesNotMatch(warnings, /oops|new-mode/);
+    fs.writeFileSync(file, Buffer.alloc(65537));
+    assert.throws(() => writePluginUser(file, 'Simon'));
+    assert.equal(fs.statSync(file).size, 65537);
+    assert.match(read().problem, /is larger than 64 KiB/);
+  }
+});
+
+// The place of a plugin file, and the settings an agent resolves with it.
+function pluginFile() {
+  const home = tempDir('qm-settings-');
+  const file = path.join(home, 'env');
+  const env = { HOME: home, USERPROFILE: home, QUOTEMEM_ENV_FILE: file, QUOTEMEM_TOKEN: 'a-token' };
+  return { file, env, read: () => resolveSettings({}, env) };
+}
+
+test('one byte that is not UTF-8 in the plugin file takes no setting away', async () => {
+  const { writePluginUser } = await import('../config.mjs');
+  const { file, read } = pluginFile();
+  const latin = Buffer.from('# f\xfcr Jos\xe9\r\nQUOTEMEM_CAPTURE_EVERY=off\r\n', 'latin1');
+  fs.writeFileSync(file, latin);
+  assert.equal(read().captureEvery, 0);
+  assert.equal(read().problem, null);
+  assert.deepEqual(read().warnings.filter((said) => /UTF-8|Unreadable/.test(said)), []);
+  // Setup adds its line and changes no byte of the others.
+  writePluginUser(file, 'Jos\u00e9');
+  assert.ok(fs.readFileSync(file).includes(latin.subarray(0, 11)));
+  assert.equal(read().userId, 'Jos\u00e9');
+  assert.equal(read().captureEvery, 0);
+  // A value that is not UTF-8 is said by its name, and the others count.
+  fs.writeFileSync(file, 'QUOTEMEM_STATE_DIR=/jos\xe9\nQUOTEMEM_CAPTURE_EVERY=off', 'latin1');
+  assert.deepEqual([read().problem, read().captureEvery], [null, 0]);
+  assert.match(read().warnings.join('\n'),
+    /^QUOTEMEM_STATE_DIR in the plugin settings file holds characters that are not UTF-8/m);
+});
+
+test('a memory name that is not UTF-8 is nobody\'s name: no memory until it is corrected', () => {
+  const { file, env, read } = pluginFile();
+  const said = (where) => `QUOTEMEM_USER_ID in ${where} is not UTF-8 text; the agents use no memory until it is`;
+  // In Latin-1 and in GBK, as an editor on an older Windows saves it.
+  for (const name of [Buffer.from('Jos\xe9', 'latin1'), Buffer.from('d0a1c3f7', 'hex')]) {
+    fs.writeFileSync(file, Buffer.concat([Buffer.from('QUOTEMEM_USER_ID='), name, Buffer.from('\n')]));
+    assert.deepEqual([read().problem, read().problemCode], [said(`the plugin settings file ${file}`), 'settings-file']);
+    // The launcher of a hook host hands the server what the file gave as its environment.
+    const handed = { ...env, QUOTEMEM_USER_ID: name.toString('utf8') };
+    assert.equal(resolveSettings({}, handed).problem, said(`the plugin settings file ${file}`));
+    assert.equal(resolveSettings({}, { ...env, QUOTEMEM_USER_ID: 'ana' }).problem, null, 'the environment has another');
+  }
+  fs.rmSync(file);
+  assert.equal(resolveSettings({}, { ...env, QUOTEMEM_USER_ID: 'Jos\ufffd' }).problem, said('the environment of this program'));
+});
+
+test('a plugin file in UTF-16 is read by its byte order mark', async () => {
+  const { writePluginUser } = await import('../config.mjs');
+  const { file, read } = pluginFile();
+  // As Notepad's "Unicode" and an output redirected in Windows PowerShell are written.
+  const little = Buffer.from('\ufeff# f\u00fcr mich\r\nQUOTEMEM_CAPTURE_EVERY=off\r\n', 'utf16le');
+  for (const bytes of [little, Buffer.from(little).swap16()]) {
+    fs.writeFileSync(file, bytes);
+    assert.deepEqual([read().problem, read().captureEvery], [null, 0]);
+    writePluginUser(file, 'Jos\u00e9');
+    assert.equal(fs.readFileSync(file, 'utf8'),
+      '# f\u00fcr mich\r\nQUOTEMEM_CAPTURE_EVERY=off\r\nQUOTEMEM_USER_ID=Jos\u00e9\n');
+    assert.deepEqual([read().userId, read().captureEvery], ['Jos\u00e9', 0]);
+  }
+});
+
+test('a plugin file that cannot be read at all turns memory off and says why', async () => {
+  const { publicSettings, writePluginUser } = await import('../config.mjs');
+  const { file, read } = pluginFile();
+  assert.equal(read().problem, null, 'no file');
+  const off = 'QUOTEMEM_CAPTURE_EVERY=off\n';
+  const ways = [
+    ['is larger than 64 KiB', () => fs.writeFileSync(file, `${off}#${'x'.repeat(65_536)}`)],
+    ['is not UTF-8 text', () => fs.writeFileSync(file, off, 'utf16le')],
+    ['is not a file', () => fs.mkdirSync(file)],
+  ];
+  if (process.platform !== 'win32' && process.getuid() !== 0) {
+    ways.push(['cannot be opened (EACCES)', () => fs.writeFileSync(file, off, { mode: 0 })]);
+  }
+  for (const [why, write] of ways) {
+    fs.rmSync(file, { recursive: true, force: true });
+    write();
+    const settings = read();
+    assert.equal(settings.problem,
+      `the plugin settings file ${file} ${why}; the agents use no memory until it can be read`);
+    assert.equal(settings.problemCode, 'settings-file');
+    assert.ok(!('problemCode' in publicSettings(settings)));
+    assert.throws(() => writePluginUser(file, 'Mark'), new RegExp(why.replace(/[()]/g, '.')));
+  }
 });

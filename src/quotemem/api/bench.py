@@ -105,6 +105,7 @@ class SearchHit:
         scope_id: Internal exact scope tag for the independent transport exit check.
         score: Optional finite relevance score.
         trust_tier: External tool output carries the untrusted tier.
+        kind: Whether an interactive hit shows a memory or a message of a chat.
         created_at: Optional RFC 3339 timestamp selected by the application.
     """
 
@@ -114,6 +115,7 @@ class SearchHit:
     score: float | None = None
     created_at: str | None = None
     trust_tier: Literal["untrusted"] | None = None
+    kind: Literal["memory", "message"] | None = None
 
 
 @dataclass(frozen=True)
@@ -122,9 +124,11 @@ class SearchResult:
 
     Args:
         hits: Authorized final hits; an empty tuple means a real zero-hit result.
+        keyword_only: Only words were compared: the query's embedding failed or was late.
     """
 
     hits: tuple[SearchHit, ...]
+    keyword_only: bool = False
 
 
 class SearchDelivery(Protocol):

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from bisect import bisect_right
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Hashable, Iterable, Mapping
 from typing import TYPE_CHECKING, Any, cast
 
 from quotemem.store.row_cache import (
@@ -74,17 +74,35 @@ class ForgetReads:
         )
         return [dict(item) for item in table.items[start:start + limit]]
 
+    def page(
+        self, kind: str, key: Hashable, read: Callable[[], list[dict[str, Any]]],
+    ) -> list[dict[str, Any]]:
+        """Read one page once until a row of its ``kind`` changes: a preview asks for the
+        versions, links and names of the same memories in every round of every plan."""
+        token, kept = self.writer.forget_page(kind, key)
+        if kept is not None:
+            note_unprovable_read()
+            return [copy_row(row) for row in kept]
+        rows = read()
+        self.writer.keep_page(token, kind, key, rows)
+        return rows
+
     def headers(
-        self, ids: list[str], read: Callable[[], dict[str, Any]],
+        self, ids: list[str],
+        read: Callable[[Iterable[Mapping[str, Any]] | None], dict[str, Any]],
     ) -> dict[str, Any]:
-        """Prove one whole IN statement at a time, including any absent rows."""
+        """Prove one whole IN statement at a time, including any absent rows. ``read`` takes
+        the headers from the rows it is given, else from the store."""
+        kept = self.writer.scope_messages().kept(self.writer, ids)
+        if len(kept) == len(ids):
+            return read(kept.values())
         note_unprovable_read()
         index, epoch = self.writer.forget_index(), self.writer.storage_epoch
         key = ("read-headers", *ids)
         found = index.lookup(key)
         if found is not MISSING:
             return copy_row(found)
-        result = read()
+        result = read(None)
         packed, size = sized_copy(result)
         proof = (("evidence", identifier) for identifier in ids)
         index.store(key, epoch, proof, packed, value_bytes=size)

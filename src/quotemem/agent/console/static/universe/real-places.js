@@ -1,3 +1,4 @@
+import "./prefs.js";
 /* Parallel City: one place per scene. The service owns the files and download;
    this browser alone keeps the choice, and only this visit can switch on completion. */
 import { places } from "./data.js";
@@ -68,18 +69,8 @@ export async function localPlace(row) {
   return { ...row, doc, site: { ...s, names, get place() { return names[getLang()]; } } };
 }
 
-function read(key) {
-  try { return window.localStorage.getItem(KEY + key); }
-  catch (error) {
-    try { return window.sessionStorage.getItem(KEY + key); } catch (blocked) { return null; }
-  }
-}
-function keep(key, value) {
-  try { window.localStorage.setItem(KEY + key, value); }
-  catch (error) {
-    try { window.sessionStorage.setItem(KEY + key, value); } catch (blocked) { /* no storage */ }
-  }
-}
+function read(key) { return QMPrefs.getItem(KEY + key, true); }
+function keep(key, value) { QMPrefs.setItem(KEY + key, value, true); }
 
 export function supportsPlace(gl) {
   // The ground uses a texture array and 4096 px maps. The lights and shadows share the fragment units.
@@ -158,10 +149,10 @@ export async function choosePlace() {
     return window.matchMedia?.(NARROW).matches ? choice : { search: window.location.search, override: true };
   }
   try {
-    choice.notice = window.sessionStorage.getItem(KEY + ".notice");
-    choice.focus = window.sessionStorage.getItem(KEY + ".focus") === "1";
-    window.sessionStorage.removeItem(KEY + ".focus");
-    window.sessionStorage.removeItem(KEY + ".notice");
+    choice.notice = QMPrefs.tab.getItem(KEY + ".notice");
+    choice.focus = QMPrefs.tab.getItem(KEY + ".focus") === "1";
+    QMPrefs.tab.removeItem(KEY + ".focus");
+    QMPrefs.tab.removeItem(KEY + ".notice");
   } catch (error) { /* optional */ }
   const id = read("");
   if (id !== LYON) { return choice; }
@@ -195,8 +186,8 @@ function switchPlace(id, notice) {
   if (id !== HOME && id !== LYON) { return; }
   if (notice !== "narrow") { keep("", id); }
   try {
-    if (notice) { window.sessionStorage.setItem(KEY + ".notice", notice); }
-    window.sessionStorage.setItem(KEY + ".focus", "1");
+    if (notice) { QMPrefs.tab.setItem(KEY + ".notice", notice); }
+    QMPrefs.tab.setItem(KEY + ".focus", "1");
   } catch (error) { /* optional */ }
   reloadLook("real");
 }
@@ -217,6 +208,38 @@ function button(key, text, click) {
   node.addEventListener("click", click);
   return node;
 }
+
+// A step is reported by the worker. A slow map request never advances the bar on a timer.
+const phases = ["map", "layout", "ground", "buildings", "lighting", "packing", "verify", "ready"];
+export function squareProgress(build) {
+  const step = build?.state === "ready" ? phases.length : phases.indexOf(build?.phase) + 1;
+  if (build?.state !== "ready" && (build?.state !== "running" || step < 1 || step === phases.length)) { return null; }
+  return { step, total: phases.length, label: t("square.phase." + phases[step - 1]) };
+}
+
+function updateMeter(target, build) {
+  const stage = squareProgress(build);
+  if (!stage) { return; }
+  let box = target.querySelector(".square-progress");
+  if (!box) {
+    box = element("div", "square-progress");
+    const label = element("span");
+    label.setAttribute("role", "status");
+    const meter = element("progress");
+    meter.max = stage.total;
+    meter.setAttribute("aria-label", t("place.build"));
+    box.append(label, element("b"), meter);
+    target.append(box);
+  }
+  const [label, count, meter] = box.children;
+  if (label.textContent === stage.label) { return; }
+  label.textContent = stage.label;
+  count.textContent = stage.step + " / " + stage.total;
+  meter.value = stage.step;
+  meter.setAttribute("aria-valuetext", stage.label + " · " + count.textContent);
+}
+
+const radii = [[40, "compact"], [60, "small"], [100, "medium"], [160, "large"]];
 
 function squareForm(dialog, draft, send, alternative) {
   const title = element("h2", "", t("place.build"));
@@ -248,7 +271,7 @@ function squareForm(dialog, draft, send, alternative) {
   hint.setAttribute("role", "status");
   center.setAttribute("aria-describedby", hint.id);
   fields.append(hint);
-  const radius = field("radius", [[60, "small"], [100, "medium"], [160, "large"]]);
+  const radius = field("radius", radii);
   radius.value = draft?.radius ?? 100;
   const bearing = field("bearing", [["auto", "auto"],
     ...["n", "ne", "e", "se", "s", "sw", "w", "nw"].map((k, i) => [45 * i, k])]);
@@ -423,7 +446,7 @@ export function placeMenu(controls, gl, twin, current = HOME, choice, firstPictu
   const lightScheme = window.matchMedia("(prefers-color-scheme: light)");
   function theme() {
     let saved;
-    try { saved = window.localStorage.getItem("quotemem.console.theme"); } catch { /* system theme */ }
+    try { saved = QMPrefs.getItem("quotemem.console.theme"); } catch { /* system theme */ }
     root.classList.toggle("is-light", saved === "light" || saved !== "dark" && lightScheme.matches);
   }
   theme();
@@ -475,10 +498,10 @@ export function placeMenu(controls, gl, twin, current = HOME, choice, firstPictu
   let build = choice.build, draft = null, issue = "", statusKey = "", notify = false;
   const running = () => build?.state === "running";
   const resultRow = () => rows.find((row) => row.local && row.id === build?.place && row.state === "ready");
-  function openForm(alternative) {
+  function openForm(alternative, values = draft) {
     statusKey = "";
     dialog.classList.remove("square-status");
-    squareForm(dialog, draft, send, alternative);
+    squareForm(dialog, values, send, alternative);
   }
   dialog.addEventListener("close", () => {
     if (dialog.open) { return; }
@@ -503,7 +526,9 @@ export function placeMenu(controls, gl, twin, current = HOME, choice, firstPictu
           operator: PROVIDERS[key], next: PROVIDERS[next],
         }) : t("square.network");
       }
-      const known = ["network", "busy_service", "too_dense", "nothing_there", "disk_full", "timeout", "refused"];
+      if (build.error === "no_clear_view" && draft?.radius === radii.at(-1)[0]) { return t("square.blocked"); }
+      if (build.error === "too_dense" && draft?.radius === radii[0][0]) { return t("square.crowded"); }
+      const known = ["network", "busy_service", "too_dense", "no_clear_view", "nothing_there", "disk_full", "timeout", "refused"];
       return t(known.includes(build.error) ? "square." + build.error : "square.unknown");
     }
     const row = resultRow();
@@ -559,6 +584,17 @@ export function placeMenu(controls, gl, twin, current = HOME, choice, firstPictu
   function buildAction() {
     if (retry === refresh) { return button("check", t("place.retry"), refresh); }
     if (running()) { return button("cancel-build", t("square.cancel"), cancelBuild); }
+    if (build?.state === "failed" && draft) {
+      const index = radii.findIndex(([n]) => n === draft.radius);
+      const option = build.error === "too_dense" ? radii[index - 1]
+        : build.error === "no_clear_view" ? radii[index + 1] : null;
+      if (option) {
+        const [radius] = option;
+        return button("edit", t("square.resize", { n: radius }), () => {
+          openForm(null, { ...draft, radius });
+        });
+      }
+    }
     const other = nextMapOperator(build, draft?.operator);
     if (other) {
       return button("switch", t("square.try", { operator: t("square." + other) }), () => openForm(other));
@@ -575,14 +611,18 @@ export function placeMenu(controls, gl, twin, current = HOME, choice, firstPictu
 
   function showBuild(line) {
     const key = [line, getLang(), Boolean(retry), busy].join("|");
-    if (key === statusKey) { return; }
+    const showMeter = !retry && line && !issue;
+    if (key === statusKey) {
+      if (showMeter) { updateMeter(dialog, build); }
+      return;
+    }
     statusKey = key;
     const title = element("h2", "", t("place.build"));
     title.id = "place-heading";
     const detail = element("p", "", retry ? t("place.error") : line || t("square.unknown"));
     detail.id = "place-detail";
     detail.setAttribute("role", "status");
-    if (running() && !retry) { detail.append(" " + t("square.background")); }
+    if (running() && !retry && !issue) { detail.textContent = t("square.background"); }
     const actions = element("div", "place-buttons");
     const close = button("close", t("card.close"), () => dialog.close());
     close.setAttribute("aria-describedby", detail.id);
@@ -593,7 +633,9 @@ export function placeMenu(controls, gl, twin, current = HOME, choice, firstPictu
       if (!running()) { next.classList.add("place-primary"); }
       actions.append(next);
     }
-    dialog.replaceChildren(title, detail, actions);
+    dialog.replaceChildren(title);
+    if (showMeter) { updateMeter(dialog, build); }
+    dialog.append(detail, actions);
     close.focus();
   }
   // A tab that reopens can report completion, but only the tab that asked switches automatically.
@@ -815,6 +857,10 @@ export function placeMenu(controls, gl, twin, current = HOME, choice, firstPictu
     if (pending) { line = nameOf(pending.id) + " · " + status(pending); }
     if (result && (running() || notify || issue)) { line = result; }
     if (retry) { line = t("place.error"); }
+    if (running() && !retry && !issue) {
+      const stage = squareProgress(build);
+      if (stage) { line = stage.label + " · " + stage.step + "/" + stage.total; }
+    }
     note.textContent = line;
     note.hidden = !line || !menu.hidden;
     const milestone = pending?.state === "downloading" && !retry ? pending.id + Math.floor(progress(pending) / 25) : line;
@@ -824,6 +870,10 @@ export function placeMenu(controls, gl, twin, current = HOME, choice, firstPictu
     const key = JSON.stringify([t("place.label"), available(), loaded, busy, Boolean(retry), notice, result,
       rows.map((r) => [r.id, r.state, r.error, r.bytes, r.installed_bytes, r.bytes_needed, r.update, r.site?.place]), models.key()]);
     if (key === signature) {
+      if (running() && !retry && !issue && available()) {
+        const hint = menu.querySelector(".place-build");
+        if (hint) { updateMeter(hint, build); }
+      }
       menu.querySelectorAll("progress[data-id]").forEach((meter) => {
         const row = rows.find((r) => r.id === meter.dataset.id);
         if (row.state === "downloading") {
@@ -849,7 +899,8 @@ export function placeMenu(controls, gl, twin, current = HOME, choice, firstPictu
       if (loaded && !retry) {
         const hint = element("div", "place-row place-build");
         if (result) {
-          hint.append(element("span", "square-line", result));
+          if (running() && !issue) { updateMeter(hint, build); }
+          if (!hint.childElementCount) { hint.append(element("span", "square-line", result)); }
           const next = buildAction();
           if (next) { next.disabled = busy; hint.append(next); }
         }

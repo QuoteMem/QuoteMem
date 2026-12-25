@@ -67,9 +67,11 @@ from quotemem.api.memory_list import MemoryListing
 from quotemem.core.add_outcome import AddOutcomeV1
 from quotemem.core.bootstrap import (
     InitializedWorkspace,
+    ProviderAnswer,
     WorkspaceBootstrapResources,
     open_initialized_workspace,
 )
+from quotemem.core.clock import now_ms
 from quotemem.core.controls import HOOK_CONTROL_FAMILIES, JobValueV1
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.extraction_policy import ExtractionPolicyConfigV2, extraction_pipeline
@@ -86,17 +88,23 @@ from quotemem.core.request_budget import (
     request_budget,
 )
 from quotemem.decide.transport import provider_sender
-from quotemem.ingestion.add_read_index import AddReadIndexBuilder
+from quotemem.ingestion.add_read_index import AddReadIndexBuilder, recent_scopes
 from quotemem.ingestion.boundary import AddRequestV1, parse_add_request
 from quotemem.ingestion.early_check import EarlyCheck, EarlyCheckSettings
 from quotemem.ingestion.early_parts import (
     MAX_STARTUP_SCOPES,
     EarlyParts,
+    asks_forget,
     early_parts,
     forget_early,
     known_early,
 )
-from quotemem.ingestion.service import AddReceipt, AddService, LeavingAddDispatch
+from quotemem.ingestion.service import (
+    AddReceipt,
+    AddService,
+    LeavingAddDispatch,
+    SavedRequest,
+)
 from quotemem.providers.auth import AuthRequest, SingleUserAuth
 from quotemem.providers.bindings import (
     inference_binding_for_policy,
@@ -104,7 +112,6 @@ from quotemem.providers.bindings import (
     memory_judge_binding,
 )
 from quotemem.providers.config import ProviderConfig
-from quotemem.providers.contracts import EmbeddingRequest, EmbeddingResult
 from quotemem.providers.deadline_transport import AsyncClientFactory
 from quotemem.publication.history import MemoryReads
 from quotemem.service.add_followup import (
@@ -114,7 +121,7 @@ from quotemem.service.add_followup import (
     ReadingDispatch,
 )
 from quotemem.service.auth import BenchExactUserAuth
-from quotemem.service.chat_forget import ChatForget, ChatForgetOperations
+from quotemem.service.chat_forget import ChatForget, ChatForgetOperations, carry_awaited
 from quotemem.service.delivery import DeliveryQueue, ScopedDeliveryQueues
 from quotemem.service.forget_hooks import CONTROL_FAMILIES, HOOKS, HookStore
 from quotemem.service.forget_sequence import (
@@ -133,7 +140,9 @@ from quotemem.service.request_measurement import MeasurementCollector
 from quotemem.service.search_priority import SearchActivity
 from quotemem.service.traffic import JobTraffic
 from quotemem.service.traffic_worker import JobTrafficWorker, TrafficDrainResult
+from quotemem.store.consent_withdrawal import withdrawn_since
 from quotemem.store.erasure_gate import known_gate
+from quotemem.store.owed_adds import settle_owed
 from quotemem.store.read_model import StoreReadModel
 from quotemem.store.records_scrub import RecordsScrubRunner
 from quotemem.store.row_cache import (
@@ -171,8 +180,14 @@ class BenchController(RecoveryOperations, Protocol):
     def search(self, request: SearchRequest, delivery: SearchDelivery) -> None:
         """Hand off to the factory's ``search`` operation; it never waits for an owner."""
 
-    def refuse_fenced_add(self, request: AddRequestV1, budget: RequestBudget) -> None:
-        """Recover or report a proved owner stop before this Add waits on its fence."""
+    def refuse_fenced_add(
+        self, request: AddRequestV1, budget: RequestBudget, *, saving: bool = False,
+    ) -> None:
+        """Recover or report a proved owner stop before this Add waits on its fence; one that
+        goes on by itself is no reason not to save its words (``saving``)."""
+
+    def read_waiting_again(self) -> None:
+        """Read the messages set aside again now: something changed that may help."""
 
     def require_ready(self) -> None:
         """Reject unavailable worker state without starting or repairing work."""
@@ -298,6 +313,11 @@ class _CompletionController(Protocol):
     ) -> AddOutcomeV1: ...
 
 
+@runtime_checkable
+class _RereadingController(Protocol):
+    after_reread: Callable[[str, str, str], None] | None
+
+
 class _Reception(AddService):
     """Keep durable reception and its required trigger notification in one admission."""
 
@@ -314,6 +334,10 @@ class _Reception(AddService):
     """Builds what the user's next Search reads from its changed scope, once an Add is
     stored (``api/bench_search.SearchUseCase.warm``)."""
 
+    @property
+    def owes_forgets(self) -> bool:
+        return self.chat_forget is not None and self.followups is not None
+
     @contextmanager
     def add_reception(self, request: AddRequestV1) -> Iterator[AddDispatch]:
         """The reception's dispatch; an accepting one answers only once its follow-up ran.
@@ -324,7 +348,8 @@ class _Reception(AddService):
             yield ReadingDispatch(followups, request)
             return
         gate = None if self.series is None else known_gate(self.series.writer)
-        adding = gate.adding(scope_id("user", request.user_id)) if gate else nullcontext()
+        adding = gate.adding(scope_id("user", request.user_id), let_in=(
+            followups is not None and followups.working())) if gate else nullcontext()
         with adding, super().add_reception(request) as dispatch:
             if followups is None or not isinstance(dispatch, AcceptingAddDispatch):
                 yield dispatch
@@ -332,15 +357,11 @@ class _Reception(AddService):
                 yield FollowedDispatch(dispatch, followups, request, leave=(
                     dispatch.leave if isinstance(dispatch, LeavingAddDispatch) else None))
 
-    def early_forget_rule(self) -> str | None:
-        """The rule `chat_forget` carries out a saved Add's forget requests under."""
-        return None if self.chat_forget is None else self.chat_forget.rule
-
-    def _check_finalize_pending(self, request: AddRequestV1) -> None:
+    def _check_finalize_pending(self, request: AddRequestV1, *, saving: bool = False) -> None:
         budget = current_budget()
         if budget is None:
             raise QuoteMemError("invalid_request", "Completed-prefix Add requires an owned budget")
-        self.controller.refuse_fenced_add(request, budget)
+        self.controller.refuse_fenced_add(request, budget, saving=saving)
 
     def add(self, raw: object) -> AddReceipt:
         request = parse_add_request(raw)
@@ -357,10 +378,16 @@ class _Reception(AddService):
                                 "Controller has no completed-prefix contract")
         outcome = controller.complete_add(request, receipt, budget)
         if self.chat_forget is not None:
-            forgets = self.chat_forget.carry_out(request, budget)
+            # What a deleted user asked before the deletion is never carried out after it.
+            received = self.writer.get_row("run", receipt.run_id)
+            forgets = None if received is not None and withdrawn_since(
+                self.writer, received) else self.chat_forget.carry_out(request, budget)
+            scope = ScopeV1(scope_kind="user", scope_id=scope_id("user", request.user_id))
+            if self.owes_forgets:
+                settle_owed(self.writer, scope, request.session_id, request.request_id)
             if self.early is not None:
                 # Its requests were carried out: they block the user's early parts no more.
-                self.early.settled(scope_id("user", request.user_id), receipt.run_id)
+                self.early.settled(scope.scope_id, receipt.run_id)
             if forgets is not None and forgets.taken:
                 # A memory this Add made that its own in-chat forget took (the record of the
                 # request, a restatement of a forgotten fact) is no memory it added.
@@ -427,7 +454,7 @@ class BenchRuntime:
         request_contract_version: RequestContractVersion = DEFAULT_REQUEST_CONTRACT_VERSION,
         client: httpx.Client | None = None,
         async_client_factory: AsyncClientFactory | None = None,
-        clock_ms: Callable[[], int] = lambda: time.time_ns() // 1_000_000,
+        clock_ms: Callable[[], int] = now_ms,
         measurement: MeasurementCollector | None = None,
         inspection: RuntimeInspection | None = None,
         forget_factory: ForgetFactory | None = None,
@@ -457,6 +484,8 @@ class BenchRuntime:
         self._recorded_query = recorded_query
         self._recall_rows: DeferredRecallRows | None = None
         self._followups: AddFollowups | None = None
+        self._saved_adds: list[SavedRequest] = []
+        """The Adds an earlier run of the service did not finish, until `activate`."""
         self._chat_forget: ChatForget | None = None
         self._early: EarlyParts | None = None
         self._early_reception: _Reception | None = None
@@ -476,6 +505,9 @@ class BenchRuntime:
         self._stack = ExitStack()
         self._bootstrap_resources = WorkspaceBootstrapResources()
         self.opening_progress: Callable[[str], None] | None = None
+        self.opening_answer: ProviderAnswer | None = None
+        """Makes the opening's provider call (``open_initialized_workspace``'s ``answered``);
+        ``agent serve`` asks again while the provider is away."""
         self._owner = WorkspaceOwner(root, profile="bench")
         self._workspace: InitializedWorkspace | None = None
         self._publisher: StoreReadModel | None = None
@@ -484,13 +516,15 @@ class BenchRuntime:
         self._records_scrub: RecordsScrubRunner | None = None
         self._add_read_index: AddReadIndexBuilder | None = None
         self._controller: BenchController | None = None
+        self._search: SearchUseCase | None = None
         self._traffic: JobTrafficWorker | None = None
         self._listener: BenchListener | None = None
-        self._lifetime = ServiceLifetime(self._verify)
+        self._lifetime = ServiceLifetime(self._verify, verifier_waits=self._verify_waits)
         self._failure = threading.Event()
         self._failure_reason: FailureReason | None = None
         self._started = self._withdrawn = self._drained = self._closed = False
-        self._abandoned = self._stop_work = False
+        self._abandoned = False
+        self._stop_work = threading.Event()
         self._stage: DrainStage = "listener"
         self._lock = asyncio.Lock()
         self._executor = ThreadPoolExecutor(max_workers=1,
@@ -533,11 +567,12 @@ class BenchRuntime:
         hold = self.followup_hold
         return hold is not None and hold()
 
-    def add_forgets(self, body: bytes) -> list[dict[str, object]]:
+    def add_forgets(self, body: bytes, *, swept: bool = False) -> list[dict[str, object]]:
         """What the in-chat forget requests of one completed Add did.
 
         Args:
             body: The Add's normalized request body, as the bench application received it.
+            swept: The values the requests asked for were taken since, wherever they stood.
 
         Returns:
             One entry per request (``ChatForget.report``); empty when the policy carries out
@@ -550,7 +585,7 @@ class BenchRuntime:
             request = parse_add_request(json.loads(body))
         except (QuoteMemError, ValueError):
             return []
-        return chat_forget.report(request)
+        return chat_forget.report(request, swept=swept)
 
     def followups_running(self) -> int:
         """Acknowledged Adds this process is still completing in the background."""
@@ -566,6 +601,11 @@ class BenchRuntime:
     def followups(self) -> AddFollowups | None:
         """The background completions of acknowledged Adds; None for ``bench``."""
         return self._followups
+
+    def finish_add(self, request: AddRequestV1) -> bool:
+        """Have the forget work of a saved Add done (`AddFollowups.goes_on`); whether anybody
+        does it. A service without background completions does none."""
+        return self._followups is not None and self._followups.goes_on(request)
 
     def _fail(self, site: str = "unspecified", error: BaseException | None = None) -> None:
         with self._resource_state:
@@ -590,6 +630,11 @@ class BenchRuntime:
         self._failure.set()
         self._lifetime.stop_accepting()
 
+    def _verify_waits(self) -> bool:
+        """Whether `_verify` would now settle or rebuild the read view."""
+        publisher = self._publisher
+        return publisher is not None and publisher.needs_recovery
+
     def _verify(self) -> None:
         ready, publisher, controller, traffic = (
             self._workspace, self._publisher, self._controller, self._traffic,
@@ -598,11 +643,9 @@ class BenchRuntime:
             raise QuoteMemError("service_unhealthy", "Bench startup has not completed")
         if ready.runtime.owner is not self._owner:
             raise QuoteMemError("service_unhealthy", "Bench runtime lost its storage owner")
-        with ready.writer.mutex:
-            ready.writer.validate_storage_owner()
-            if StoreReadModel.get(ready.writer) is not publisher:
-                raise QuoteMemError("service_unhealthy", "Bench runtime lost its publisher")
-            _ = publisher.current
+        if StoreReadModel.get(ready.writer) is not publisher:
+            raise QuoteMemError("service_unhealthy", "Bench runtime lost its publisher")
+        publisher.recover_if_needed()
         controller.require_ready()
         traffic.require_ready()
         if self._listener is None:
@@ -630,7 +673,7 @@ class BenchRuntime:
                 ready = self._stack.enter_context(open_initialized_workspace(
                     self._root, self._config, self._environment, client=self._client,
                     owner=self._owner, resources=self._bootstrap_resources,
-                    progress=self.opening_progress,
+                    progress=self.opening_progress, answered=self.opening_answer,
                     async_client_factory=self._async_client_factory,
                 ))
             self._workspace = ready
@@ -708,7 +751,7 @@ class BenchRuntime:
             # The interactive profile (a memory plugin's Search) takes none of the four
             # model notes: its only provider call is the query embedding.
             interactive = self._interactive
-            search = SearchUseCase(
+            search = self._search = SearchUseCase(
                 ready.writer, publisher, auth, ready.providers.embedding, DeliveryQueue(),
                 profile="bench", clock=self._clock_ms,
                 vector_cache=QueryVectorCache(ready.providers.embedding),
@@ -733,7 +776,7 @@ class BenchRuntime:
                 early_texts=lambda scope: [] if (early := known_early(ready.writer)) is None
                 else early.shown_texts(scope),
                 search_probe=None if interactive is None else search_prober(SearchUseCase(
-                    ready.writer, publisher, auth, _NoEmbedding(), DeliveryQueue(),
+                    ready.writer, publisher, auth, None, DeliveryQueue(),
                     profile="bench", clock=self._clock_ms,
                     interactive=replace(interactive, deadline_seconds=PROBE_SECONDS),
                     keeps_query=False,
@@ -783,6 +826,9 @@ class BenchRuntime:
                     application.complete, self._search_timeout)
                 self._followups.hold = self._followup_held
                 self._followups.store = self.followup_store
+                # Read before anybody can forget: a forget deletes the words of the Adds
+                # that it overtakes.
+                self._saved_adds = reception.saved_requests()
             # forget (the ForgetService) through the adapter,
             # admitted by the same lifetime as every other request; forget by
             # statement is mounted when the operations implement it.
@@ -806,6 +852,8 @@ class BenchRuntime:
                     statements=StatementForgetService(operations, self._lifetime)
                     if isinstance(operations, StatementForgetOperations) else None,
                 )
+            if isinstance(controller, _RereadingController):
+                controller.after_reread = partial(carry_awaited, operations)
             # A policy that names an in-chat forget rule carries out its users' forget
             # requests after each Add; without forget by statement it could
             # not, so the runtime refuses to start rather than ignore them.
@@ -821,6 +869,8 @@ class BenchRuntime:
                 reception.chat_forget = self._chat_forget = ChatForget(
                     operations, rule, store_for=chat_store,
                 )
+                if isinstance(controller, _RereadingController):
+                    controller.after_reread = reception.chat_forget.check
             if interactive is not None and interactive.early_parts:
                 # The interactive Search also shows what a user's saved, unordered Adds say
                 # (``ingestion/early_parts.py``).
@@ -830,6 +880,9 @@ class BenchRuntime:
                 self._early.bind(reception, settles_requests=reception.chat_forget is not None,
                                  check=check)
                 self._early_reception = reception
+                for add in self._saved_adds:
+                    if add.ordered and asks_forget(add.request.messages):
+                        self._early.awaits(scope_id("user", add.request.user_id), add.run_id)
 
             def hidden(scope: ScopeV1, ranges: list[tuple[str, int, int]] | None = None,
                        ) -> frozenset[str]:
@@ -888,6 +941,36 @@ class BenchRuntime:
             # a second environment mapping in this long-lived resource owner.
             self._environment = {}
 
+    def warm_searches(self) -> None:
+        """Build what the first Search of the most recently active users reads.
+
+        An interactive Search has a short deadline, which this build passes on a long
+        history; another Search profile builds nothing. As many users are built as the read
+        model carries state for. The first Search of any other user, and of one whose build
+        failed, builds it itself.
+
+        Call it once `start` returned and the started heap is frozen (``heap_policy``), before
+        the service reports itself ready: a frozen reading of a user would stay in memory
+        after the user's next change or forget.
+        """
+        ready, publisher, search = self._workspace, self._publisher, self._search
+        if self._interactive is None or ready is None or publisher is None or search is None:
+            return
+        writer = ready.writer
+        if self.opening_progress is not None:
+            self.opening_progress("search_warm")
+        try:
+            scopes = recent_scopes(writer, publisher.carried_scopes)
+        except Exception:  # noqa: BLE001 - the first Search builds what is missing
+            return
+        for scope in scopes:
+            try:
+                user = registered_user(writer, scope.scope_id)
+                if user is not None:
+                    search.warm_opened(user)
+            except Exception:  # noqa: BLE001 - as above
+                continue
+
     def attach_listener(self, listener: BenchListener) -> None:
         """Attach exactly one constructed listener before activation or shutdown."""
         if not self._started or self._listener is not None or self._withdrawn or self._closed:
@@ -907,6 +990,12 @@ class BenchRuntime:
             self._records_scrub = RecordsScrubRunner(self._workspace.writer,
                                                      clock=self._clock_ms)
             self._records_scrub.start()
+        if self._followups is not None and self._saved_adds:
+            # Their clients need not send them again: each is completed as after its 202.
+            saved = [add.request for add in self._saved_adds]
+            threading.Thread(target=self._followups.start_all, args=(saved,),
+                             name="quotemem-followups-startup", daemon=True).start()
+            self._saved_adds = []
         early, reception = self._early, self._early_reception
         if early is not None and reception is not None:
             # What users said before a restart is shown early again without their next Add.
@@ -915,14 +1004,24 @@ class BenchRuntime:
         if self._add_read_index is not None:
             self._add_read_index.start()
 
+    def resume_forgets(self) -> None:
+        """Go on with the accepted selections of memories to forget that broke off."""
+        if self._series is not None:
+            self._series.resume_left()
+
     def stop_work(self) -> None:
         """Make every later drain a process stop's: it cancels the Add owners' work.
 
         Call before the first drain. Each owner is durable from its admission and the
         next start resumes it, so the stop waits only for the cancelled invocations to
-        unwind, never for a model call or the saved backlog. Irreversible.
+        unwind, never for a model call or the saved backlog. A start that waits for its
+        provider ends (`work_stopped`). Irreversible.
         """
-        self._stop_work = True
+        self._stop_work.set()
+
+    def work_stopped(self, seconds: float) -> bool:
+        """Whether `stop_work` was called, after waiting for it at most ``seconds``."""
+        return self._stop_work.wait(seconds)
 
     def withdraw(self) -> None:
         """Permanently stop admission; do not wait or close resources here."""
@@ -951,7 +1050,7 @@ class BenchRuntime:
                     owner.withdraw()
                 except BaseException:
                     failed = True
-        if self._stop_work and self._controller is not None:
+        if self._stop_work.is_set() and self._controller is not None:
             try:
                 self._controller.interrupt()
             except BaseException:
@@ -1318,16 +1417,6 @@ def _list_saved(early: EarlyParts, reception: AddService) -> None:
                      getattr(error, "code", ""))
 
 
-class _NoEmbedding:
-    """An embedding provider that never answers: a Search with it runs on its keyword routes
-    alone and sends no embedding request (the forget hooks' Search probe)."""
-
-    def embed(self, request: EmbeddingRequest) -> EmbeddingResult:
-        """Refuse at once, as an unavailable provider does."""
-        del request
-        raise QuoteMemError("provider_unavailable", "The probe Search embeds nothing")
-
-
 _FORGET_MODULES_INSTALLED = threading.Event()
 
 
@@ -1336,15 +1425,13 @@ def install_forget_modules() -> None:
     process (``service/forget_hooks.py``)."""
     if _FORGET_MODULES_INSTALLED.is_set():
         return
-    from quotemem import identity, structure
-    from quotemem.forget import parse, plan
+    from quotemem import identity
+    from quotemem.forget import parse
     from quotemem.forget_kernel import api as kernel
     from quotemem.forget_kernel import protect
-    from quotemem.service import request_key
     from quotemem.store import forget_ledger, forgotten_needles
 
     CONTROL_FAMILIES.update(f"{family}:" for family in HOOK_CONTROL_FAMILIES)
-    for module in (kernel, protect, forget_ledger, forgotten_needles, identity, structure, plan,
-                   parse, request_key):
+    for module in (kernel, protect, forget_ledger, forgotten_needles, identity, parse):
         module.install(HOOKS)
     _FORGET_MODULES_INSTALLED.set()

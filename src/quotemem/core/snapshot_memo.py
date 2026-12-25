@@ -39,17 +39,20 @@ from __future__ import annotations
 
 import hashlib
 import threading
+from array import array
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import Final, cast
+from dataclasses import dataclass
+from operator import countOf
+from typing import Any, Final, cast
 
-from pydantic_core import to_json
+from pydantic_core import from_json
 
 from quotemem.core import privacy_epoch
 from quotemem.core.entities import MemorySnapshotV2
 from quotemem.core.gc_safe import IdentityMemo
-from quotemem.core.identity import canonical_json
+from quotemem.core.identity import canonical_json, vector_encodings
 from quotemem.core.vector_score import UnitArray, UnitRows, UnitVector, unit_array, unit_vector
 
 SNAPSHOT_MEMO_SIZE: Final = 131072
@@ -81,41 +84,86 @@ _units: IdentityMemo[MemorySnapshotV2, UnitVector] = IdentityMemo()
 _arrays: IdentityMemo[MemorySnapshotV2, UnitArray] = IdentityMemo()
 
 
-def _vector_text(vector: list[float]) -> str:
-    """Format a finite vector using Python's scientific-notation thresholds.
+_VECTOR_KEY: Final = '"embedding":['
+"""How the vector starts in canonical text; no string value holds it, whose quotes are escaped."""
 
-    The fast encoder writes the same shortest round-trip digits, but differs
-    for small decimals and negative exponents. Let Python spell those numbers
-    itself. Searching for either marker can include extra numbers (10.00001,
-    for example), which Python simply formats the same way.
+_STORED_VECTOR_KEY: Final = '\\"embedding\\": ['
+"""How it starts in the ``snapshot`` column, which holds the snapshot's JSON text as one JSON
+string with a space after every separator."""
+
+
+@dataclass(frozen=True, slots=True)
+class StoredSnapshot:
+    """One stored snapshot whose text is proven against its ``content_hash``.
+
+    The vector is most of a snapshot's text and nothing of what the start's audits read, so
+    it stays text until `numbers` is asked for.
+
+    Attributes:
+        text: The canonical text; its SHA-256 is the version's ``content_hash``.
+        fields: Every field, with an empty list in the place of the vector.
+        vector: Where the vector's numbers start and end in ``text``.
     """
-    text = to_json(vector).decode("ascii")
-    for marker in ("0.0000", "e-"):
-        position = text.find(marker)
-        if position < 0:
-            continue
-        chunks: list[str] = []
-        offset = 0
-        while position >= 0:
-            start = max(1, text.rfind(",", offset, position) + 1, offset)
-            end = text.find(",", position)
-            if end < 0:
-                end = len(text) - 1
-            chunks.extend((text[offset:start], repr(float(text[start:end]))))
-            offset = end
-            position = text.find(marker, end)
-        chunks.append(text[offset:])
-        text = "".join(chunks)
-    return text
 
+    text: str
+    fields: dict[str, Any]
+    vector: tuple[int, int]
 
-def _snapshot_text(snapshot: MemorySnapshotV2) -> str:
-    """Format only the validated finite vector with the fast numeric encoder."""
-    values = snapshot.model_dump(mode="json", exclude={"embedding"})
-    values["embedding"] = None
-    return canonical_json(values).replace(
-        '"embedding":null', '"embedding":' + _vector_text(snapshot.embedding), 1,
-    )
+    @classmethod
+    def read(cls, column: str, digest: str) -> StoredSnapshot | None:
+        """Prove the text of a ``snapshot`` column against the digest stored beside it.
+
+        Args:
+            column: The column's text, as the storage holds it.
+            digest: The row's ``content_hash``.
+
+        Returns:
+            The proven snapshot, or None when the text is not the stored spelling of canonical
+            JSON with this digest: a sealed version, or a damaged one. The ordinary reader
+            then decides.
+        """
+        start = column.find(_STORED_VECTOR_KEY) + len(_STORED_VECTOR_KEY)
+        end = column.find("]", start)
+        if start < len(_STORED_VECTOR_KEY) or end < 0:
+            return None
+        spelled = column[start:end]
+        numbers = spelled.replace(", ", ",")
+        try:
+            fields = from_json(from_json(column[:start] + column[end:], cache_strings=False),
+                               cache_strings=False)
+            head, key, tail = canonical_json(fields).partition(_VECTOR_KEY)
+            text = f"{head}{key}{numbers}{tail}"
+            proven = key and hashlib.sha256(text.encode("utf-8")).hexdigest() == digest
+        except (TypeError, ValueError):
+            return None
+        if not proven:
+            return None
+        first = len(head) + len(key)
+        return cls(text, fields, (first, first + len(numbers)))
+
+    def numbers(self) -> list[float] | None:
+        """Decode the vector, or return None when its text is not the canonical one of floats."""
+        first, last = self.vector
+        text = f"[{self.text[first:last]}]"
+        numbers: list[float] = from_json(text)
+        if countOf(map(type, numbers), float) != len(numbers):
+            return None
+        with vector_encodings():  # the one that spells a vector fast
+            return numbers if canonical_json(numbers) == text else None
+
+    def states(self, snapshot: MemorySnapshotV2) -> bool:
+        """Whether a snapshot validated from ``fields`` and ``numbers`` is what the text says:
+        no field left out, no value of another type."""
+        values = snapshot.model_dump(mode="json", exclude={"embedding"})
+        values["embedding"] = []
+        first, last = self.vector
+        return canonical_json(values) == self.text[:first] + self.text[last:]
+
+    @property
+    def size(self) -> int:
+        """Estimated bytes of ``fields`` with the vector as packed doubles."""
+        first, last = self.vector
+        return 8 * (self.text.count(",", first, last) + 1) + 3 * (len(self.text) - last + first)
 
 
 class ProjectionSnapshots:
@@ -124,12 +172,23 @@ class ProjectionSnapshots:
     def __init__(self) -> None:
         self._by_text: dict[str, MemorySnapshotV2] = {}
         self._by_hash: dict[str, str] = {}
+        self._stored: dict[str, StoredSnapshot] = {}
 
-    def record(self, snapshot: MemorySnapshotV2, digest: str) -> None:
-        """Prove the same canonical digest as an ordinary revision read."""
-        text = _snapshot_text(snapshot)
-        if hashlib.sha256(text.encode("utf-8")).hexdigest() != digest:
-            # The ordinary encoder remains authoritative on any disagreement.
+    def expect(self, digest: str, stored: StoredSnapshot) -> None:
+        """Name the proven text of the revision validated next, whose vector was decoded once."""
+        self._stored[digest] = stored
+
+    def prove(self, snapshot: MemorySnapshotV2, digest: str) -> None:
+        """Require the digest of a validated snapshot, encoding its vector only when no proven
+        text states it.
+
+        Raises:
+            ValueError: When ``digest`` is not the snapshot's.
+        """
+        stored = self._stored.pop(digest, None)
+        if stored is not None and stored.states(snapshot):
+            text = stored.text
+        else:
             text = canonical_json(snapshot)
             if hashlib.sha256(text.encode("utf-8")).hexdigest() != digest:
                 raise ValueError("content_hash is not the snapshot digest")
@@ -231,6 +290,16 @@ def snapshot_unit(snapshot: MemorySnapshotV2) -> UnitVector:
         unit = unit_vector(snapshot.embedding)
         _units.remember(snapshot, unit)
     return unit
+
+
+def remember_unit(snapshot: MemorySnapshotV2, vector: array[float]) -> None:
+    """Keep the unit vector of a snapshot whose embedding the caller already holds packed.
+
+    Args:
+        snapshot (MemorySnapshotV2): A content-bearing snapshot.
+        vector (array): Its embedding as packed doubles.
+    """
+    _units.remember(snapshot, unit_vector(memoryview(vector)))
 
 
 def snapshot_unit_array(snapshot: MemorySnapshotV2) -> UnitArray:

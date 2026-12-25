@@ -74,16 +74,17 @@ import time
 from collections.abc import Iterable, Mapping
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
-from typing import Final, cast
+from typing import Any, Final, cast, override
 from urllib.parse import SplitResult, urlsplit
 
 import httpcore
 import httpx
 
 from quotemem.agent.address import DEFAULT_PORT, is_earlier_default_url, recorded_url
-from quotemem.agent.gateway import listener_proof, plain_address
+from quotemem.agent.gateway import LOCALHOST_NAME, listener_proof, plain_address
 from quotemem.agent.settings import read_token
 from quotemem.core.errors import QuoteMemError
+from quotemem.core.platform_files import exclusive_owner, in_shell
 
 DEFAULT_SERVICE_URL: Final = f"http://127.0.0.1:{DEFAULT_PORT}"
 """Where the plugins and ``quotemem serve`` meet unless told otherwise."""
@@ -307,9 +308,6 @@ def service_serving(
 LISTENER_ROUTE: Final = "/agent/listener"
 # The most of an answer to the listener check that is read (the plugins keep 4 KiB too).
 LISTENER_ANSWER_BYTES: Final = 4096
-# ``localhost``, ``localhost.`` and any name under it (``app.localhost``): names that always
-# mean this computer (core/listener.mjs LOCALHOST_NAME).
-_LOCALHOST_NAME: Final = re.compile(r"(?:[a-z0-9_-]+\.)*localhost\.?")
 
 
 class _OneConnection(httpcore.NetworkBackend):
@@ -418,6 +416,14 @@ class ListenerClient(httpx.Client):
                          transport=transport if self.connection is None
                          else _OneConnectionTransport(self.connection))
 
+    @override
+    def build_request(self, *args: Any, **kwargs: Any) -> httpx.Request:
+        """The request; an argument whose bytes are no text cannot be sent in one."""
+        try:
+            return super().build_request(*args, **kwargs)
+        except UnicodeEncodeError:
+            raise QuoteMemError("invalid_request", "An argument is not written in UTF-8") from None
+
 
 def on_this_computer(url: str) -> bool:
     """Whether an HTTP(S) URL names a loopback or an address or name of this computer."""
@@ -444,7 +450,7 @@ def on_this_computer(url: str) -> bool:
 
 
 def _loopback_alias(host: str) -> str | None:
-    if _LOCALHOST_NAME.fullmatch(host):
+    if LOCALHOST_NAME.fullmatch(host):
         return "127.0.0.1"
     name = host.removesuffix(".")
     if name in {"ip6-localhost", "ip6-loopback"}:
@@ -472,8 +478,21 @@ def _pinned_service_url(url: str) -> str:
     return parts._replace(netloc=f"{host}:{parts.port}" if parts.port else host).geturl()
 
 
+def _not_running(url: str, folder: Path | None) -> str | None:
+    """What is wrong with ``folder`` when ``url`` is only the address a service has by default,
+    as its running service would have recorded its own; else None."""
+    if folder is None or url != DEFAULT_SERVICE_URL or recorded_url(folder) is not None:
+        return None
+    return f"No QuoteMem service is known to run on the data folder {folder}"
+
+
+def _how_to_start(folder: Path) -> str:
+    return (f"Start it with `quotemem serve --data-dir {in_shell(folder)}`, or name the "
+            "address of its running service with --url")
+
+
 def verify_listener(
-    url: str, token: str, *, timeout_seconds: float = 5.0,
+    url: str, token: str, *, folder: Path | None = None, timeout_seconds: float = 5.0,
     transport: httpx.BaseTransport | None = None, client: ListenerClient | None = None,
 ) -> str:
     """Check, before the token goes to a service on this computer, that it holds the token.
@@ -489,6 +508,9 @@ def verify_listener(
     ``timeout_seconds``. With ``client`` (a `ListenerClient`) it goes on that client's one
     connection, and the request it guards must be sent with the same client; else on a
     connection of its own (``transport``: a test's).
+
+    ``folder`` is the data folder whose service the request is for. A refusal speaks of it, not
+    of the port, when ``url`` is only the default address (`_not_running`).
 
     Returns:
         The URL to send the request to.
@@ -507,6 +529,11 @@ def verify_listener(
     address = plain_address(parts.hostname or "")
 
     def refusal(why: str) -> QuoteMemError:
+        idle = _not_running(url, folder)
+        if folder is not None and idle is not None:
+            return QuoteMemError("authentication_failed", f"{idle}, and the program at {url} is "
+                                 f"not shown to be its service: {why}. No token and no memory "
+                                 f"data were sent. {_how_to_start(folder)}")
         return QuoteMemError("authentication_failed", "No token and no memory data were sent "
                              f"to {url}: the program on its port is not shown to be this "
                              f"user's QuoteMem service: {why}. `npx quotemem doctor` tells more")
@@ -569,8 +596,13 @@ def verify_listener(
                   "`npx quotemem stop` if an agent plugin started it")
 
 
-def unreachable(url: str) -> QuoteMemError:
-    """``service_unreachable`` for the service URL; for one on this computer, how to start it."""
+def unreachable(url: str, folder: Path | None = None) -> QuoteMemError:
+    """``service_unreachable`` for the service URL; for one on this computer, how to start it.
+    ``folder`` is the data folder whose service was meant (`verify_listener`)."""
+    idle = _not_running(url, folder)
+    if folder is not None and idle is not None:
+        return QuoteMemError("service_unreachable", f"{idle}, and none answers at {url}. "
+                             + _how_to_start(folder))
     parts = urlsplit(url)
     hint = ""
     if is_local(url):
@@ -580,6 +612,15 @@ def unreachable(url: str) -> QuoteMemError:
     return QuoteMemError("service_unreachable", f"No service answers at {url} (--url, else "
                          f"QUOTEMEM_URL, else the address the running service recorded, "
                          f"else {DEFAULT_SERVICE_URL}){hint}")
+
+
+def service_refusal(fields: Mapping[str, object], status: int) -> QuoteMemError:
+    """The service's answer other than 200 as the refusal the command ends with."""
+    from quotemem.agent.failures import refusal_in_words
+
+    code = fields.get("code")
+    return QuoteMemError(code if isinstance(code, str) else "service_unhealthy",
+                         str(refusal_in_words(fields, status)["message"]))
 
 
 def _visible_ascii(value: str) -> bool:
@@ -605,8 +646,11 @@ def _token_file(named: str) -> str:
     return token
 
 
-def service_token(url: str, data_dir: Path, environment: Mapping[str, str]) -> str:
-    """The token for the service at ``url``, in the plugins' order (module docstring).
+def service_token(url: str, data_dir: Path, environment: Mapping[str, str], *,
+                  here: bool = False) -> str:
+    """The token for the service at ``url``, in the plugins' order (module docstring). With
+    ``here`` the caller knows that the service runs on this computer, whatever address the URL
+    names (`on_this_computer`).
 
     Raises:
         QuoteMemError: ``authentication_failed`` when there is none or the named token file
@@ -618,10 +662,41 @@ def service_token(url: str, data_dir: Path, environment: Mapping[str, str]) -> s
     named = environment.get("QUOTEMEM_TOKEN_FILE", "").strip()
     if named:
         return _token_file(named)
-    if not is_local(url):
+    if not (here or is_local(url)):
         raise QuoteMemError("authentication_failed", "No token for a service on another computer: "
                             "set QUOTEMEM_TOKEN_FILE to a private file holding its token")
     return read_token(data_dir, environment)
+
+
+def answered(response: httpx.Response) -> dict[str, object]:
+    """The document of an answer 200.
+
+    Raises:
+        QuoteMemError: The refusal the service answered, by its own code and words.
+    """
+    try:
+        document: object = response.json()
+    except ValueError:
+        document = None
+    if not isinstance(document, dict):
+        raise QuoteMemError("service_unhealthy", "The service sent an unreadable answer")
+    fields = cast(dict[str, object], document)
+    if response.status_code != 200:
+        raise service_refusal(fields, response.status_code)
+    return fields
+
+
+def held(workspace: Path) -> bool:
+    """Whether a process holds the store: a service, or a command that works on it."""
+    if not workspace.is_dir():
+        return False
+    try:
+        with exclusive_owner(workspace):
+            return False
+    except QuoteMemError as error:
+        if error.code == "workspace_locked":
+            return True
+        raise
 
 
 def head_revision(document: dict[str, object] | None, memory_id: str) -> str | None:

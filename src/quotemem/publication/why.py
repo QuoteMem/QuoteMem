@@ -432,8 +432,8 @@ class WhyReader:
                 target, an item with no explained version that a forget denied, whose
                 written version is gone or whose cited words a read no longer shows all
                 included (`item_withheld`), with identical public bytes; ``index_rebuilding``
-                during an unfinished forget or erasure; ``reception_stale`` when
-                the store changed during the read; the shared entry's refusals.
+                during an unfinished forget or erasure; ``delivery_busy`` when
+                the store changed during every build; the shared entry's refusals.
         """
         self._reads.consume(scope, lambda rows: self.read(rows, target), consumer)
 

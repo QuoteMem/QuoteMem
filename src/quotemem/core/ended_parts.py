@@ -12,6 +12,7 @@ from types import MappingProxyType
 from typing import Final
 
 from quotemem.core import privacy_epoch
+from quotemem.core.forget_match import negated
 from quotemem.core.forget_reword import (
     _DANGLING,  # pyright: ignore[reportPrivateUsage]
     _LIGHT,  # pyright: ignore[reportPrivateUsage]
@@ -147,7 +148,8 @@ _EN_USER: Final = re.compile(
 _CLAUSE_START: Final = re.compile(
     r"[!?;,\uff0c\uff1b\u3002\uff01\uff1f\n]|" + _SENTENCE_DOT)
 """Where a clause ends: a clause mark, or a period that ends a sentence (`_SENTENCE_DOT`)."""
-_EMAIL: Final = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+EMAIL_VALUE: Final = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+"""An e-mail address as the value a sentence names, in letters of any script."""
 
 
 def _clause_at(text: str, at: int) -> str:
@@ -405,6 +407,7 @@ _ANY_MORE: Final = re.compile(r"\bany(?:\s?more|\s+longer)\b", re.IGNORECASE)
 """"anymore", "any more" or "any longer"."""
 
 
+@privacy_epoch.derived
 @privacy_epoch.memo(maxsize=8192)
 def _ended_parts(text: str) -> tuple[_EndedPart, ...]:
     """The parts of a text that name a value as no longer the case, whoever's they are
@@ -506,7 +509,7 @@ def _han_void(text: str) -> list[tuple[int, int, bool]]:
         old = _HAN_OLD_VALUE.search(lead)
         if old is not None:
             found.append((match.start("lead") + old.start(), match.end(), True))
-        elif CODE_RUN.search(lead) is not None or _EMAIL.search(lead) is not None:
+        elif CODE_RUN.search(lead) is not None or EMAIL_VALUE.search(lead) is not None:
             found.append((match.start(), match.end(), False))
     return found
 
@@ -547,6 +550,33 @@ def replaced_text(text: str) -> tuple[tuple[int, int], ...]:
             alone = not token_seq(text[:low] + " " + text[high:])
             found.add((low + marked.start() if alone else low, low + marked.end()))
     return tuple(sorted(found))
+
+
+_ONLY_DENIED: Final = re.compile("[不没非](?!.*[再了])")
+"""A Chinese part that denies a thing and does not say that it ended ("不是榆树馆")."""
+
+
+def over(text: str) -> tuple[tuple[int, int], ...]:
+    """Where the person says that something is over: the closest parts of each clause that
+    `replaced_text` finds ("left Elm Hall" of "I left Elm Hall for Birch Hall."), none that a
+    word before it denies ("I never left Elm Hall.") and none that is only a denial."""
+    raw, over = text.encode("utf-8"), list[tuple[int, int]]()
+    for first, last in clause_pieces(text):
+        at, clause = len(raw[:first].decode("utf-8")), raw[first:last].decode("utf-8")
+        found = replaced_text(clause)
+        over += [(at + low, at + high) for low, high in found if not any(
+            low <= start and end <= high and (start, end) != (low, high) for start, end in found)
+            and not negated(clause[:low]) and not _ONLY_DENIED.match(clause, low)]
+    return tuple(over)
+
+
+def still_told(text: str) -> str:
+    """A text without what it says is over (`over`)."""
+    kept, at = list[str](), 0
+    for low, high in over(text):
+        kept.append(text[at:max(at, low)])
+        at = max(at, high)
+    return "".join((*kept, text[at:]))
 
 
 def replaced_part(statement: str) -> tuple[str, str] | None:

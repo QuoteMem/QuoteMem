@@ -1,3 +1,4 @@
+import "./prefs.js";
 /* QuoteMem: the memory assistant's floating button, the same on the console's pages
    (views-assist.js loads it with import()) and on the memory universe page (assist.js).
 
@@ -62,9 +63,9 @@ export function floatButton({ button, inset, onOpen }) {
   let skipClick = false;
   const view = () => ({ w: document.documentElement.clientWidth, h: window.innerHeight });
   const size = () => button.offsetWidth || 52;
-  function read() { try { return window.localStorage.getItem(PLACE_STORE); } catch (e) { return null; } }
+  function read() { try { return QMPrefs.getItem(PLACE_STORE); } catch (e) { return null; } }
   function keep() {
-    try { window.localStorage.setItem(PLACE_STORE, JSON.stringify({ side: place.side, y: Math.round(place.y * 1000) / 1000 })); } catch (e) { /* kept for this page */ }
+    try { QMPrefs.setItem(PLACE_STORE, JSON.stringify({ side: place.side, y: Math.round(place.y * 1000) / 1000 })); } catch (e) { /* kept for this page */ }
   }
   /* It glides only when it is let go or moved by key; a new page or window size puts it there at once. */
   function put(x, y, glide) {

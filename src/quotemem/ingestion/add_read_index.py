@@ -23,13 +23,13 @@ the same lifetime left.
 
 from __future__ import annotations
 
-import logging
 import threading
 import weakref
 from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager, nullcontext
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 
+from quotemem.core import service_log
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.query import ScopeV1
 from quotemem.ingestion.finalize_freeze import finalize_action_time, prepare_inventory_base
@@ -46,10 +46,8 @@ __all__ = [
     "AddReadIndexBuilder",
     "add_read_index",
     "build_scope",
+    "recent_scopes",
 ]
-
-
-_LOG = logging.getLogger(__name__)
 
 
 class AddReadIndex:
@@ -121,6 +119,9 @@ class AddReadIndex:
             return scope_id in self._closed and scope_id not in self._building
 
 
+_CHANGED: Final = frozenset({"reception_stale", "stale_evidence"})
+"""A row of the scope changed under the reads: an Add being received, a forget's page."""
+
 _INDEXES: weakref.WeakKeyDictionary[object, AddReadIndex] = weakref.WeakKeyDictionary()
 _INDEXES_LOCK = threading.Lock()
 
@@ -163,6 +164,27 @@ def build_scope(
         writer, scope, freeze_time=now, receipt_high_watermark=cutoff, check=check)
     prepare_inventory_base(writer, scope, receipts, freeze_time=now, check=check)
     completion_requests(writer, scope, receipts.past, check=check)
+
+
+def recent_scopes(
+    writer: Writer, limit: int, *, check: Callable[[], None] = lambda: None,
+) -> list[ScopeV1]:
+    """The user scopes that received sources most recently, the latest first.
+
+    Args:
+        writer: The sole Writer, read outside its mutex.
+        limit: How many scopes to return.
+        check: The caller's lifetime check, run between pages; it raises to stop.
+    """
+    reader = writer.indexed_reader()
+    found: list[tuple[int, str]] = []
+    after: str | None = None
+    while page := reader.bench_scope_activity(writer.tenant_id, after=after):
+        check()
+        found.extend((value.last_ingested_at, value.scope_id) for value in page)
+        after = page[-1].scope_id
+    found.sort(reverse=True)
+    return [ScopeV1(scope_kind="user", scope_id=scope_id) for _, scope_id in found[:limit]]
 
 
 class AddReadIndexBuilder:
@@ -218,34 +240,28 @@ class AddReadIndexBuilder:
         self._thread.join(timeout)
         return not self._thread.is_alive()
 
-    def _check(self) -> None:
-        if self._stopped.is_set() or self._stopping():
-            raise QuoteMemError("reader_busy", "The service is stopping")
+    def _ending(self) -> bool:
+        return self._stopped.is_set() or self._stopping()
 
-    def _scopes(self) -> list[ScopeV1]:
-        """The user scopes to build: those that received sources most recently."""
-        reader = self._writer.indexed_reader()
-        found: list[tuple[int, str]] = []
-        after: str | None = None
-        while page := reader.bench_scope_activity(self._writer.tenant_id, after=after):
-            self._check()
-            found.extend((value.last_ingested_at, value.scope_id) for value in page)
-            after = page[-1].scope_id
-        found.sort(reverse=True)
-        return [ScopeV1(scope_kind="user", scope_id=scope_id)
-                for _, scope_id in found[:self._scopes_built]]
+    def _ordinary(self, error: Exception) -> bool:
+        """Whether a build ended as builds do beside other work: the service stops, or the
+        scope kept changing."""
+        return self._ending() or isinstance(error, QuoteMemError) and (
+            error.code in _CHANGED or error.code == "delivery_busy")
+
+    def _check(self) -> None:
+        if self._ending():
+            raise QuoteMemError("reader_busy", "The service is stopping")
 
     def _build(self, scope: ScopeV1) -> None:
         with self._admission():
             try:
                 build_scope(self._writer, scope, clock=self._clock, check=self._check)
             except QuoteMemError as changed:
-                if changed.code not in {"reception_stale", "stale_evidence"}:
+                if changed.code not in _CHANGED:
                     raise
-                # A row of the scope changed under the reads (an Add being received, a
-                # forget's page). What they read is kept by session and by row, so one
-                # more pass reads only what changed; a second change leaves the rest to
-                # the scope's owner.
+                # What the reads found is kept by session and by row, so one more pass reads
+                # only what changed; a second change leaves the rest to the scope's owner.
                 self._check()
                 build_scope(self._writer, scope, clock=self._clock, check=self._check)
             for read in self._reads:
@@ -259,15 +275,18 @@ class AddReadIndexBuilder:
         index = add_read_index(self._writer)
         try:
             with self._admission():
-                scopes = self._scopes()
+                scopes = recent_scopes(self._writer, self._scopes_built, check=self._check)
         except Exception as error:  # noqa: BLE001 - each owner then reads its own scope
-            _LOG.debug("add read index: no scopes listed: %s", type(error).__name__)
+            if not self._ordinary(error):
+                service_log.fault(service_log.Place.SCOPE, error, file=AddReadIndexBuilder,
+                                  told=True)
             return
         for scope in scopes:
-            if self._stopped.is_set() or self._stopping():
+            if self._ending():
                 return
             try:
                 index.build(scope.scope_id, lambda scope=scope: self._build(scope))
             except Exception as error:  # noqa: BLE001 - the scope's owner reads the rest
-                _LOG.debug("add read index: a scope was left to its owner: %s %s",
-                           type(error).__name__, getattr(error, "code", ""))
+                if not self._ordinary(error):
+                    service_log.fault(service_log.Place.SCOPE, error, file=AddReadIndexBuilder,
+                                      told=True)

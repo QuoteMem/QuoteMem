@@ -14,7 +14,6 @@ from quotemem.core.entities import DESCRIPTIVE, USER, MemorySnapshotV2, QuoteSpa
 from quotemem.core.forgotten_names import tie_of
 from quotemem.core.privacy import reached
 from quotemem.core.run_inputs import MESSAGE_ROLE_USER
-from quotemem.core.statement import name_norm
 from quotemem.forget.units import CandidateRow
 from quotemem.identity.records import IdentityFieldsV1
 from quotemem.store.entity_ops import Row, TxnRows
@@ -198,13 +197,3 @@ def candidate_rows(
                 if source is not None:
                     add(source["memory_id"], "followed")
     return tuple(row for row in found.values() if row is not None)
-
-
-def bearer_forms(
-    writer: Writer, scope: ScopeV1, entity_id: str, *, now: int,
-) -> tuple[str, ...]:
-    """Every spelling the store's naming rows give one entity."""
-    with writer.write_scope():
-        txn = TxnRows(writer, scope.scope_kind, scope.scope_id, 0, now, "")
-        forms = {name_norm(row["name"]): str(row["name"]) for row in txn.names_of(entity_id)}
-    return tuple(sorted(forms.values(), key=len, reverse=True))

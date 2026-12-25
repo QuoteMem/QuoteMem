@@ -1,4 +1,4 @@
-/* QuoteMem memory universe: the sun's shadows of everything that stands still in a real place
+/* The sun's shadows of everything that stands still in a real place
    (imported by real-twin.js only).
 
    The realtime cascades follow the camera and end about 160 m out; the baked masks hold three hours of

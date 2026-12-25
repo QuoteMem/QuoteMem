@@ -30,7 +30,7 @@ from quotemem.store.normalization import (
     NORMALIZED_SCHEMA_SPECS,
     RECALL_PARENT_FIELDS,
     project_artifact_row,
-    project_checked_normalized_row,
+    project_image,
 )
 
 _TENANT: TypeAdapter[str] = TypeAdapter(TenantId)
@@ -40,6 +40,22 @@ _EVIDENCE_ROLES = {
     "system_message": "system",
     "tool_result": "tool",
 }
+
+
+def _derive_evidence(raw: dict[str, Any]) -> None:
+    raw["role"] = None if raw["state"] == "erased" else _EVIDENCE_ROLES.get(raw["kind"])
+    raw["byte_end"] = raw["byte_start"] + len(raw["text"].encode("utf-8"))
+
+
+def evidence_part_image(physical: Mapping[str, Any], *, tenant_id: str) -> dict[str, Any]:
+    """The image `restore_row_image` gives of an Evidence row that was read without its
+    vector, but for that vector. It derives the fields that are not stored and proves nothing:
+    no whole row is at hand to prove."""
+    raw = {**physical, "tenant_id": tenant_id}
+    _derive_evidence(raw)
+    if raw["source_participant"] is None:
+        del raw["source_participant"]
+    return raw
 
 
 def restore_row_image(
@@ -88,8 +104,7 @@ def restore_row_image(
         if kind in {"evidence", "artifact", "recall"}:
             raw["tenant_id"] = tenant_id
         if kind == "evidence":
-            raw["role"] = None if raw["state"] == "erased" else _EVIDENCE_ROLES.get(raw["kind"])
-            raw["byte_end"] = raw["byte_start"] + len(raw["text"].encode("utf-8"))
+            _derive_evidence(raw)
         elif kind == "artifact":
             raw["size_bytes"] = len(raw["body"].encode("utf-8"))
         elif interaction:
@@ -115,14 +130,13 @@ def restore_row_image(
                 raise QuoteMemError("schema_invalid", "Recall interaction has no supported target")
             assert parent is not None
             validate_interaction_parent(checked, parent)
+        image = checked.model_dump(mode="json")
         if projected is None:
-            projected = project_checked_normalized_row(
-                kind, checked, tenant_id=tenant_id, parent_recall=parent,
-            )
+            projected = project_image(kind, image, tenant_id=tenant_id, parent_recall=parent)
         if not canonical_equal(projected, physical):
             raise QuoteMemError("parity_mismatch",
                                 "Historical image changed retained physical values")
-        return checked.model_dump(mode="json")
+        return image
     except QuoteMemError:
         raise
     except (TypeError, ValueError, AttributeError) as error:

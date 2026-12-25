@@ -7,7 +7,8 @@ server maps the same methods onto HTTP requests (blob ``PUT``/``GET``/``HEAD``/`
 a listing with ``prefix`` and ``after``, and the head swapped with ``If-Match``).
 
 Every method raises `TargetUnavailable`, `TargetDenied` or `TargetFull` for those conditions
-and `TargetBusy` when the head's lock stays taken; other ``OSError``s pass through.
+and `TargetBusy` when the head's lock stays taken; other ``OSError``s pass through. The
+``code`` of each is the word a person and the log get for it.
 """
 
 from __future__ import annotations
@@ -20,19 +21,27 @@ from typing import Protocol
 class TargetUnavailable(Exception):
     """The folder or the copy root is missing, not mounted or not accessible."""
 
+    code = "cloud_folder_unavailable"
+
 
 class TargetDenied(TargetUnavailable):
     """The folder is there but refuses this computer: its permissions, or a read-only drive or
     share. A reader may treat it as unavailable; a writer reports it, since connecting the
     disk does not help."""
 
+    code = "cloud_folder_not_writable"
+
 
 class TargetFull(Exception):
     """No space or quota is left."""
 
+    code = "cloud_folder_full"
+
 
 class TargetBusy(Exception):
     """The head's lock stayed taken."""
+
+    code = "cloud_folder_busy"
 
 
 class BlobMissing(Exception):

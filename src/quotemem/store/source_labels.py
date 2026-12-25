@@ -54,7 +54,7 @@ from quotemem.core.identity import (
 )
 from quotemem.core.inference import InferenceBindingV1, StoredInferenceOutput
 from quotemem.core.provider_budget import EXTRACTION_REQUEST_CAP, ProviderCallBudgetV2
-from quotemem.core.provider_diagnostics import ProviderFailureDetailV1, access_refused
+from quotemem.core.provider_diagnostics import ProviderFailureDetailV1
 from quotemem.core.query import ScopeV1
 from quotemem.core.readability import Readability
 from quotemem.core.request_budget import RequestBudget, current_budget, request_budget
@@ -81,7 +81,6 @@ from quotemem.core.source_labels import (
 from quotemem.core.source_participants import SourceParticipantV1
 from quotemem.ingestion.authorization import check_add_grant
 from quotemem.ingestion.inventory import load_request_coordinates
-from quotemem.ingestion.provider_failure import observe_semantic_provider_failure
 from quotemem.ingestion.sources import MessageLabels
 from quotemem.ingestion.speaker_labels import (
     LocatedLabel,
@@ -198,9 +197,9 @@ class SourceLabelsPaused(QuoteMemError):
 
 
 class SourceLabelsKeyRefused(SourceLabelsPaused):
-    """The provider refused the label call's key (401/403/429); its child stays running.
+    """The label call waits for its provider (``ProviderError.waits``); its child stays running.
 
-    The provider answered without evaluating the request, so the call says
+    The provider was out or refused the key (401/403/429), so the call says
     nothing about the labels it carried. The owner pauses on ``error``'s
     diagnostics, and its explicit resume grants the child one more call
     (``resumed_label_allowance``) instead of going on with ambiguous labels
@@ -551,16 +550,6 @@ def _seed(selected: SourceLabelsRunInputV1) -> SourceLabelsAdmissionSeedV1:
     return SourceLabelsAdmissionSeedV1.model_validate({
         name: getattr(selected, name) for name in SourceLabelsAdmissionSeedV1.model_fields
     })
-
-
-def is_source_labels_child(owner: Mapping[str, Any], child: Mapping[str, Any]) -> bool:
-    """Whether a child Run is the owner's label child, its input attached or not.
-
-    This content-free selector grants no exemption by itself.
-    """
-    return owner["input_ref"] is not None and child["run_kind"] == "evaluate" and (
-        child["parent_run_id"] == owner["object_id"]
-    ) and child["idempotency_key"] == _family(owner)
 
 
 def validate_input(
@@ -1576,9 +1565,8 @@ def _call(
                 raise
             raise paused from error
         except ProviderError as error:
-            observe_semantic_provider_failure("source_labels", error)
-            if error.error_class != "schema_invalid" and access_refused(error.diagnostics):
-                # The provider refused the key, never the labels: the child
+            if error.waits:
+                # The provider was out or refused the key, never the labels: the child
                 # keeps running with its spent sends, and the owner's resume
                 # grants one more call (``resumed_label_allowance``).
                 raise SourceLabelsKeyRefused(error, child_run_id=child_run_id) from error

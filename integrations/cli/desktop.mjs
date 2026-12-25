@@ -229,13 +229,11 @@ export function autostartState({ env = process.env, platform = process.platform,
   };
 }
 
-/** What setAutostart did, for the setup page's own words (setup-ui/setup.js, `autostart-<code>`). */
-export const AUTOSTART_CODES = Object.freeze(['on', 'off', 'kept', 'no-app', 'unsupported']);
-
 /**
  * Turn the start at sign-in on (for this app's launcher) or off.
  * @returns {{ok: boolean, on: boolean, target: string|null, code?: string, message: string}} -
- *   `code`: one of AUTOSTART_CODES; none when the system refused (`message` says why).
+ *   `code`: on, off, kept, no-app or unsupported, for the setup page's own words (setup-ui/setup.js,
+ *   `autostart-<code>`); none when the system refused (`message` says why).
  */
 export function setAutostart(on, { env = process.env, platform = process.platform, registry, launcher } = {}) {
   const own0 = launcher === undefined ? desktopLauncher({ env, platform }) : launcher;
@@ -305,8 +303,8 @@ export const UNINSTALL_USAGE = `usage: quotemem uninstall [--json | --summary]
 
 Uninstalls the desktop app this runs from, as the Uninstall button of
 QuoteMem Settings does, without asking: it turns
-the start at sign-in off, takes QuoteMem out of the apps it connected
-(WorkBuddy, Claude Desktop, Cursor, and WorkBuddy's rule file), stops the
+the start at sign-in off, takes QuoteMem out of the apps and agents it
+connected (\`quotemem install --remove --all --write\`), stops the
 memory service it started and deletes its runtime record. On macOS it also
 moves QuoteMem and QuoteMem Settings to the Trash. The start at sign-in and service of
 another QuoteMem copy are kept. Memories and settings stay. --json prints
@@ -479,7 +477,7 @@ function removeDesktop(target, { env, trash, reveal, registry, ownPython, servic
     step('autostart', result.ok, [result.message]);
   }
 
-  const apps = removeConnected({ write: true, node: target.node });
+  const apps = removeConnected({ write: true });
   step('apps', apps.ok, apps.lines);
 
   const record = path.join(servicePaths(env).dir, RUNTIME_FILE);
@@ -610,6 +608,15 @@ export function uninstallSummary(report) {
   return `${zh.join('')}\n\n${en.join(' ')}`;
 }
 
+/** What removes the npm package: three commands, and what each tool keeps of its own. */
+export const NPM_UNINSTALL = `Run this command from the installed QuoteMem desktop app. To remove the npm package, run:
+  quotemem stop
+  quotemem install --remove --all --write     # its entries in your agents' and apps' files
+  npm uninstall -g quotemem
+A plugin that an agent installed itself is removed there; \`quotemem install <tool> --remove\` says how.
+Your memories and settings stay.
+`;
+
 /** `quotemem uninstall [--json | --summary]`. */
 export async function cmdUninstall(argv, { env = process.env, out = process.stdout, err = process.stderr, platform = process.platform, node = process.execPath, uninstall = uninstallDesktop } = {}) {
   if (argv.includes('--help') || argv.includes('-h')) {
@@ -622,7 +629,7 @@ export async function cmdUninstall(argv, { env = process.env, out = process.stdo
   }
   const target = uninstallTarget({ env, platform, node });
   if (!target) {
-    err.write('Run this command from the installed QuoteMem desktop app. For the npm package, run `npm uninstall -g quotemem`.\n');
+    err.write(NPM_UNINSTALL);
     return 2;
   }
   const windows = target.platform === 'win32';

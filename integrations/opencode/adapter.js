@@ -206,7 +206,6 @@ export class OpenCodeMemory {
     this.rekick = null;
     this.idleTimer = null;
     this.closed = false;
-    this.messagesHook = false;
     // Set by the host wiring: (sessionID) => session info with parentID, and
     // (sessionID) => the final assistant text when the events carried none.
     this.lookup = null;
@@ -227,7 +226,7 @@ export class OpenCodeMemory {
     for (const [id, s] of this.sessions) {
       if (s.used) queued += this.memory.endSync({ session: id });
     }
-    if (queued > 0) this.log.debug(`queued ${queued} batch(es) on ${why}`);
+    if (queued > 0) this.log.debug('queued', { count: queued });
     if (this.runtime) this.memory.queue.startFlusher({ env: this.env, execPath: this.runtime, sync: true });
     return queued;
   }
@@ -248,7 +247,7 @@ export class OpenCodeMemory {
         this.unwatchExit = () => {};
       };
     } catch (error) {
-      this.log.warnOnce(`exit-watch:${errKind(error)}`, `could not watch for OpenCode's exit (${errKind(error)})`);
+      this.log.warnOnce('exit-watch', { code: errKind(error) });
     }
   }
 
@@ -259,7 +258,7 @@ export class OpenCodeMemory {
         await this.memory.sweep();
         this.flush();
       } catch (error) {
-        this.log.warnOnce(`start:${errKind(error)}`, `could not resume saved memory batches (${errKind(error)})`);
+        this.log.warnOnce('start', { code: errKind(error) });
       }
     })();
   }
@@ -271,7 +270,7 @@ export class OpenCodeMemory {
       if (this.closed) return false;
       return this.pumpInProcess();
     } catch (error) {
-      this.log.warnOnce(`flush:${errKind(error)}`, `could not start sending memory batches (${errKind(error)})`);
+      this.log.warnOnce('flush', { code: errKind(error) });
       return false;
     }
   }
@@ -296,7 +295,7 @@ export class OpenCodeMemory {
         this.pump = null;
         done();
       })
-      .catch((error) => this.log.warnOnce(`pump:${errKind(error)}`, `memory sender error (${errKind(error)})`));
+      .catch((error) => this.log.warnOnce('pump', { code: errKind(error) }));
     return true;
   }
 
@@ -370,7 +369,7 @@ export class OpenCodeMemory {
         const info = await withDeadline(this.lookup(id), LOOKUP_MS);
         child = Boolean(info?.parentID);
       } catch (error) {
-        this.log.warnOnce(`lookup:${errKind(error)}`, `could not tell whether a session is a subagent's (${errKind(error)}); it is treated as a main session`);
+        this.log.warnOnce('lookup', { code: errKind(error) });
       }
     }
     this.rememberParent(id, child);
@@ -410,17 +409,17 @@ export class OpenCodeMemory {
           prepareRequestHistory(this.settings);
           result = await withDeadline(this.memory.prompt({ session: sessionID, turn: s.turn, text: said }), this.promptBudget());
         } catch (error) {
-          this.log.warnOnce(`prompt:${errKind(error)}`, `automatic memory skipped this turn (${errKind(error)})`);
+          this.log.warnOnce('prompt', { code: errKind(error) });
         }
         if (result?.context && s.open && s.turn === (messageID ?? null)) {
-          s.block = { messageID: messageID ?? null, text: result.context, kind: result.kind, via: null };
+          s.block = { messageID: messageID ?? null, text: result.context, kind: result.kind };
         }
         // After recall, so the answer is fresh when the host builds its request.
         if (this.fetchMessages) checkHistoryAhead(this.settings, () => this.fetchMessages(sessionID));
         return result;
       });
     } catch (error) {
-      this.log.warnOnce(`message:${errKind(error)}`, `automatic memory skipped this turn (${errKind(error)})`);
+      this.log.warnOnce('message', { code: errKind(error) });
       return null;
     }
   }
@@ -469,13 +468,13 @@ export class OpenCodeMemory {
         try {
           text = String(await withDeadline(this.fetchReply(sessionID), REPLY_LOOKUP_MS) ?? '').trim();
         } catch (error) {
-          this.log.warnOnce(`reply-lookup:${errKind(error)}`, `could not read the final reply (${errKind(error)})`);
+          this.log.warnOnce('reply-lookup', { code: errKind(error) });
         }
       }
       await this.memory.reply({ session: sessionID, turn, text: text || null, completed });
       this.idleLater();
     }).catch((error) => {
-      this.log.warnOnce(`turn-end:${errKind(error)}`, `capture skipped (${errKind(error)})`);
+      this.log.warnOnce('turn-end', { code: errKind(error) });
     });
   }
 
@@ -486,7 +485,7 @@ export class OpenCodeMemory {
     try {
       await this.serial(sessionID, () => this.memory.end({ session: sessionID }));
     } catch (error) {
-      this.log.warnOnce(`end:${errKind(error)}`, `capture skipped (${errKind(error)})`);
+      this.log.warnOnce('end', { code: errKind(error) });
     }
     this.sessions.delete(sessionID);
   }
@@ -514,7 +513,7 @@ export class OpenCodeMemory {
         return waitFor.some((file) => fs.existsSync(file));
       });
     } catch (error) {
-      this.log.warnOnce(`forget-tool:${errKind(error)}`, `could not save the conversation before a forget (${errKind(error)})`);
+      this.log.warnOnce('forget-tool', { code: errKind(error) });
       return false;
     }
   }
@@ -531,7 +530,6 @@ export class OpenCodeMemory {
 
   /** experimental.chat.messages.transform: add the block to the turn's user message. */
   injectMessagesV1(messages) {
-    this.messagesHook = true;
     if (!Array.isArray(messages)) return;
     let last = null;
     for (let i = messages.length - 1; i >= 0; i -= 1) {
@@ -548,16 +546,6 @@ export class OpenCodeMemory {
     // The loop reloads the messages on every step, so this part reaches the
     // model request only; it is never stored or shown (synthetic).
     last.parts.push({ id: `prt_quotemem_${id}`, sessionID, messageID: id, type: 'text', text, synthetic: true });
-    this.sessions.get(sessionID).block.via = 'messages';
-  }
-
-  /** experimental.chat.system.transform: the fallback when the messages hook is missing. */
-  injectSystemV1(sessionID, system) {
-    if (this.messagesHook || !Array.isArray(system)) return;
-    const text = this.inject(sessionID);
-    if (!text || system.includes(text)) return;
-    system.push(text);
-    this.sessions.get(sessionID).block.via = 'system';
   }
 
   async eventV1(event) {
@@ -590,6 +578,9 @@ export class OpenCodeMemory {
       }
       case 'session.idle':
         if (p.sessionID) await this.turnEnd(p.sessionID);
+        break;
+      case 'session.compacted':
+        if (p.sessionID) await this.serial(p.sessionID, () => this.memory.compacted({ session: p.sessionID }));
         break;
       default:
         break;
@@ -631,11 +622,11 @@ export class OpenCodeMemory {
         try {
           await this.eventV2(event);
         } catch (error) {
-          this.log.warnOnce(`event:${errKind(error)}`, `memory event skipped (${errKind(error)})`);
+          this.log.warnOnce('event', { code: errKind(error) });
         }
       }
     } catch (error) {
-      if (!signal.aborted) this.log.warnOnce(`events:${errKind(error)}`, `OpenCode events stopped; final replies are no longer captured (${errKind(error)})`);
+      if (!signal.aborted) this.log.warnOnce('events', { code: errKind(error) });
     }
   }
 
@@ -660,7 +651,7 @@ export class OpenCodeMemory {
     if (this.runtime) {
       this.flush();
     } else if (this.memory.queue.entries().length > 0) {
-      this.log.warnOnce('left-queued', 'memory batches stay queued until OpenCode starts again (no node or bun on PATH for the background sender; set QUOTEMEM_NODE)');
+      this.log.warnOnce('left-queued');
     }
   }
 }
@@ -723,13 +714,13 @@ export function createAdapter(options = {}, baseEnv = process.env, overrides = {
     version: SERVICE_RELEASE,
   });
   const log = makeLog(settings, fileSink(path.join(settings.stateDir, 'quotemem.log')));
-  for (const warning of [...notes, ...settings.warnings]) log.warnOnce(`settings:${warning}`, warning);
+  for (const warning of [...notes, ...settings.warnings]) log.warnOnce('settings');
   if (settings.problem) {
-    log.warnOnce('problem', `automatic memory is off: ${settings.problem}`);
+    log.warnOnce('problem', { code: settings.problemCode });
     return null;
   }
   const runtime = 'runtime' in overrides ? overrides.runtime : resolveRuntime(env);
-  if (!runtime) log.warnOnce('runtime', 'no node or bun found for the background sender; memory batches are sent from inside OpenCode');
+  if (!runtime) log.warnOnce('runtime');
   const adapter = new OpenCodeMemory({ settings, log, env, runtime });
   if (overrides.forgetToolWaitMs !== undefined) adapter.forgetToolWaitMs = overrides.forgetToolWaitMs;
   adapter.start();
@@ -745,7 +736,7 @@ function guard(adapter, name, fn) {
       await fn(...args);
     } catch (error) {
       if (error instanceof ForgetHeld) throw error;
-      adapter?.log.warnOnce(`hook:${name}:${errKind(error)}`, `${name} skipped (${errKind(error)})`);
+      adapter?.log.warnOnce('hook', { code: errKind(error) });
     }
   };
 }
@@ -800,9 +791,6 @@ export async function serverWith(input = {}, options = {}, overrides = {}) {
       if (messages !== output.messages) output.messages.splice(0, output.messages.length, ...messages);
       adapter.injectMessagesV1(output.messages);
     }),
-    'experimental.chat.system.transform': guard(adapter, 'system.transform', async (hookInput, output) => {
-      adapter.injectSystemV1(hookInput?.sessionID, output?.system);
-    }),
     'experimental.text.complete': guard(adapter, 'text.complete', async (hookInput, output) => {
       adapter.assistantText({ sessionID: hookInput?.sessionID, messageID: hookInput?.messageID, partID: hookInput?.partID, text: output?.text });
     }),
@@ -814,7 +802,7 @@ export async function serverWith(input = {}, options = {}, overrides = {}) {
       if (!FORGET_TOOL.test(tool)) return;
       const pending = await adapter.beforeForgetTool(hookInput?.sessionID);
       if (pending && /prepare$/i.test(tool)) {
-        adapter.log.debug('forget tool held: capture still pending');
+        adapter.log.debug('forget-held');
         throw new ForgetHeld(PENDING_CAPTURE);
       }
     }),
@@ -856,7 +844,7 @@ export async function setupWith(ctx, overrides = {}) {
     try {
       registrations.push(await session.hook(name, guard(adapter, name, callback)));
     } catch (error) {
-      adapter.log.warnOnce(`register:${name}`, `OpenCode did not accept the "${name}" session hook (${errKind(error)}); that part of automatic memory is off`);
+      adapter.log.warnOnce('register', { code: errKind(error) });
     }
   };
   // Never edit event.prompt: what the hook leaves there is what OpenCode stores.
@@ -874,7 +862,7 @@ export async function setupWith(ctx, overrides = {}) {
   if (typeof ctx?.event?.subscribe === 'function') {
     void adapter.listenV2((options) => ctx.event.subscribe(options), stop.signal);
   } else {
-    adapter.log.warnOnce('no-events', 'OpenCode offers no event stream; replies are not captured (user messages still are)');
+    adapter.log.warnOnce('no-events');
   }
   return async () => {
     stop.abort();

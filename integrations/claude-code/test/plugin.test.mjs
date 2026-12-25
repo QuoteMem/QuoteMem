@@ -13,7 +13,10 @@ import path from 'node:path';
 import { after, test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-import { HIT, IN_TURN_FORGET, TOKEN, plan, sleep, stubServer, tempDir, treeTexts, waitFor } from '../../core/test/helpers.mjs';
+import {
+  DOWN_URL, HIT, IN_TURN_FORGET, TOKEN, heldStarts, plan, sleep, stubServer, tempDir,
+  treeTexts, unprovedWindows, waitFor,
+} from '../../core/test/helpers.mjs';
 
 const PLUGIN = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const HOOK = path.join(PLUGIN, 'scripts', 'hook.mjs');
@@ -48,7 +51,7 @@ function install(server, { options = {}, env = {} } = {}) {
     CLAUDE_PROJECT_DIR: project,
     CLAUDE_PLUGIN_ROOT: PLUGIN,
     CLAUDE_PLUGIN_DATA: data,
-    CLAUDE_PLUGIN_OPTION_URL: server ? server.url : 'http://127.0.0.1:9',
+    CLAUDE_PLUGIN_OPTION_URL: server ? server.url : DOWN_URL,
     CLAUDE_PLUGIN_OPTION_TOKEN: TOKEN,
     CLAUDE_PLUGIN_OPTION_USER_ID: 'quei',
     // No flusher waits for idle chats beyond a test, unless the test sets a time.
@@ -143,6 +146,21 @@ test('capture: one /memory/add per 3 user turns, sent in the background, hooks p
   assert.equal(server.of('/memory/search').length, 0, 'no recall on plain statements');
 });
 
+test('capture: a message queued while Claude works is saved with the turn whose prompt_id it carries', async () => {
+  const server = await serve({ '/memory/add': ADDED });
+  const cc = install(server);
+  // The hooks of Claude Code 2.1.358 in a terminal; the queued message's own turn has a Stop
+  // with a new id and no UserPromptSubmit.
+  await cc.prompt('sess-q', 'p1', 'I drive a blue Volvo.');
+  await cc.prompt('sess-q', 'p1', 'I like green tea.');
+  await cc.stop('sess-q', 'p1', 'A blue one.');
+  await cc.stop('sess-q', 'p2', 'Green it is.');
+  await cc.end('sess-q');
+  await waitFor(() => server.of('/memory/add').length === 1, 8000, 'the batch');
+  assert.deepEqual(server.of('/memory/add')[0].body.messages.map((m) => m.content),
+    ['I drive a blue Volvo.', 'I like green tea.', 'A blue one.']);
+});
+
 test('recall: a memory question gets the quoted memories as hidden context; statements do not search', async () => {
   const server = await serve({
     '/memory/add': ADDED,
@@ -170,6 +188,11 @@ test('recall: a memory question gets the quoted memories as hidden context; stat
   await cc.stop('sess-r', 'p2', 'Lisbon.');
   const again = await cc.prompt('sess-r', 'p3', 'Remind me where I live?');
   assert.equal(again.out, '');
+  // After /compact the chat no longer holds it.
+  await cc.stop('sess-r', 'p3', 'Lisbon.');
+  assert.equal((await cc.start('sess-r', 'compact')).out, '');
+  const compacted = await cc.prompt('sess-r', 'p4', 'Remind me where I live?');
+  assert.match(context(compacted), /I moved to Lisbon last spring\./);
 });
 
 const CAT_ID = '01JX0000000000000000000CA1';
@@ -283,27 +306,57 @@ test('session end: the rest is handed to a detached flusher; the hook returns at
   assert.deepEqual(server.of('/memory/add')[0].body.messages.map((m) => m.content), ['I am allergic to peanuts.', 'Noted.', 'My birthday is on 3 May.', 'Noted.']);
 });
 
-test('session end: a hook process slow to start (a loaded computer) still ends within the 1.5 s budget, counted from its start', async () => {
+test('session end: a hook process slow to start (a loaded computer) still ends within the 1.5 s budget, counted from its start', async (t) => {
   const server = await serve({ '/memory/add': ADDED });
   // Each hook process is held 500 ms before its modules load, and SessionEnd's
-  // start of the background sender takes 2.5 s (a busy machine), longer than
-  // the hook may wait for it.
+  // start of the background sender takes longer than the hook may wait for it.
+  const starts = heldStarts(t, root);
   const slow = path.join(root, 'slow-start.cjs');
   fs.writeFileSync(slow, [
     'const end = Date.now() + 500;',
     'while (Date.now() < end) { /* a slow start */ }',
-    "if (process.argv.includes('SessionEnd')) process.env.QUOTEMEM_TEST_LAUNCH_DELAY_MS = '2500';",
   ].join('\n'));
-  const cc = install(server, { env: { NODE_OPTIONS: `--require "${slow.replaceAll('\\', '/')}"` } });
+  const cc = install(server, { env: { NODE_OPTIONS: `--require "${slow.replaceAll('\\', '/')}"`, ...starts.env } });
   await cc.turn('sess-s', 1, 'I am allergic to peanuts.', 'Noted.');
   await cc.turn('sess-s', 2, 'My birthday is on 3 May.', 'Noted.');
+  starts.hold();
   const ended = await cc.end('sess-s');
+  starts.release();
   assert.deepEqual([ended.code, ended.out, ended.err], [0, '', '']);
   assert.ok(ended.ms < 1300, `SessionEnd took ${ended.ms} ms from its start (budget 1.5 s)`);
   // The start did not end before the hook did: the batch stays queued, and the next hook sends it.
   await cc.prompt('sess-t', 'prompt-1', 'Hello.');
   await waitFor(() => server.of('/memory/add').length === 1, 10_000, 'the background flush');
   assert.deepEqual(server.of('/memory/add')[0].body.messages.map((m) => m.content), ['I am allergic to peanuts.', 'Noted.', 'My birthday is on 3 May.', 'Noted.']);
+});
+
+test('session end: on Windows the last turns are queued also when the proof of the service\'s '
+  + 'address record does not come', async (t) => {
+  const windows = unprovedWindows(root);
+  const starts = heldStarts(t, root);
+  for (const port of [28765, 8765]) {
+    const cc = install(null, {
+      options: { CLAUDE_PLUGIN_OPTION_URL: undefined },
+      env: { QUOTEMEM_AUTOSTART: '0', ...starts.env },
+    });
+    await cc.turn('sess-w', 1, 'I am allergic to peanuts.', 'Noted.');
+    windows.record(cc.home, port);
+    Object.assign(cc.env, windows.env);
+    starts.hold();
+    const ended = await cc.end('sess-w');
+    starts.release();
+    assert.deepEqual([ended.code, ended.out, ended.err], [0, '', '']);
+    // A computer busy enough to use up the hook's time by itself: its chat still holds the words.
+    const busy = ended.ms >= 1300;
+    const { workers, longest } = windows.noted();
+    if (port === 28765) assert.equal(workers, 0, 'the default address needs no proof');
+    else assert.ok(workers > 0 || busy, `${port}: a proof was asked for`);
+    assert.ok(longest < 1300, `${port}: no wait as long as the hook's own limit (${longest} ms)`);
+    const holding = (folder) => treeTexts(path.join(cc.stateDir, folder))
+      .filter(({ text }) => text.includes('peanuts')).length;
+    if (busy && holding('queue') === 0) assert.equal(holding('sessions'), 1, `${port}: kept`);
+    else assert.equal(holding('queue'), 1, `${port}: queued after ${ended.ms} ms`);
+  }
 });
 
 test('idle: a chat left open is saved after QUOTEMEM_IDLE_FLUSH_MS by a flusher that waits, with no later hook', async () => {
@@ -325,7 +378,7 @@ test('idle: a chat left open is saved after QUOTEMEM_IDLE_FLUSH_MS by a flusher 
   assert.ok(stopped.end <= add.at, `the Stop hook ended before the idle save (${add.at - stopped.end} ms)`);
   assert.equal(add.body.session_id, 'claude-code:sess-i');
   assert.deepEqual(add.body.messages.map((m) => [m.role, m.content]), [['user', 'My kite is orange.'], ['assistant', 'Noted.']]);
-  await waitFor(() => /flusher exit: .*no idle chat left/.test(cc.logText()), 8000, 'the waiting flusher to exit');
+  await waitFor(() => /flusher-exit.*idle-empty/.test(cc.logText()), 8000, 'the waiting flusher to exit');
   assert.equal(server.of('/memory/add').length, 1, 'nothing is sent twice');
 });
 
@@ -518,7 +571,7 @@ test('skipped: slash commands, host-submitted prompts, subagents; paste markers 
 
 test('degrades: service down, no token, bad input — every hook exits 0 quickly and prints nothing', async () => {
   // A closed port: recall and capture fail, the prompt goes on.
-  const down = install(null, { options: { CLAUDE_PLUGIN_OPTION_URL: 'http://127.0.0.1:9' } });
+  const down = install(null, { options: { CLAUDE_PLUGIN_OPTION_URL: DOWN_URL } });
   // A memory question gets only the short "memory unavailable" note.
   const p = await down.prompt('sess-d', 'p1', 'What did I tell you about my job?');
   assert.deepEqual([p.code, p.err], [0, '']);
@@ -545,7 +598,7 @@ test('degrades: service down, no token, bad input — every hook exits 0 quickly
     assert.deepEqual([r.prompt.code, r.prompt.out, r.stop.code], [0, '', 0]);
   }
   assert.equal(server.requests.length, 0);
-  assert.match(none.logText(), /automatic memory is off: no token/);
+  assert.match(none.logText(), /"event":"problem"/);
 
   // Malformed or empty stdin, an unknown event.
   for (const raw of ['', 'not json', '[1,2]']) {
@@ -602,7 +655,7 @@ test('MCP: the launcher applies the plugin options and serves the DSH bundle too
     HOME: path.join(root, 'mcp-home'),
     USERPROFILE: path.join(root, 'mcp-home'),
     CLAUDE_PLUGIN_ROOT: PLUGIN,
-    QUOTEMEM_URL: 'http://127.0.0.1:9',
+    QUOTEMEM_URL: DOWN_URL,
     QUOTEMEM_PLUGIN_OPTION_URL: server.url,
     QUOTEMEM_PLUGIN_OPTION_TOKEN: TOKEN,
     QUOTEMEM_PLUGIN_OPTION_USER_ID: '${user_config.user_id}',

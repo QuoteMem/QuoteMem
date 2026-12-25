@@ -9,7 +9,9 @@ from __future__ import annotations
 import subprocess
 import sys
 from collections.abc import Mapping
-from typing import Final, Literal
+from typing import Final, Literal, cast
+
+from quotemem.core.settings_table import start_value
 
 type Language = Literal["en", "zh"]
 
@@ -37,6 +39,7 @@ STRINGS: Final[Mapping[Language, Mapping[str, str]]] = {
         "reason.quarantined": "a user's memory needs repair",
         "reason.forget_attention": "a forget needs repair",
         "reason.store_unavailable": "the store cannot be read",
+        "reason.disk": "the disk takes nothing new",
         "reason.cloud": "the cloud copy needs attention",
         "state.syncing": "copying",
         "cloud.sync": "Sync now",
@@ -51,17 +54,18 @@ STRINGS: Final[Mapping[Language, Mapping[str, str]]] = {
         "cloud.replaced": "Cloud copy: no longer copied",
         "cloud.none": "Cloud copy: no copy yet",
         "cloud.notify_title": "QuoteMem cloud copy",
-        "cloud.why.cloud_folder_unavailable": "the folder is not available",
-        "cloud.why.cloud_folder_full": "the folder's disk is full",
+        "cloud.why.cloud_folder_unavailable": "the folder or the server is not available",
+        "cloud.why.cloud_folder_full": "there is no room left for the copy",
         "cloud.why.storage_full": "this computer's disk is full",
-        "cloud.why.cloud_copy_missing": "the copy is no longer in the folder",
+        "cloud.why.cloud_copy_missing": "the copy is no longer there",
         "cloud.why.cloud_copy_damaged": "part of the copy is damaged",
         "cloud.why.cloud_copy_incomplete": "part of the copy is missing",
-        "cloud.why.cloud_folder_foreign": "the folder holds another copy",
-        "cloud.why.cloud_takeover_conflict": "another computer still copies to the folder",
+        "cloud.why.cloud_folder_foreign": "another copy is there",
+        "cloud.why.cloud_takeover_conflict": "another computer still makes this copy",
         "cloud.why.cloud_run_failed": "copying failed",
         "cloud.why.cloud_waiting_long": "a forget has not finished for an hour",
-        "cloud.why.cloud_folder_not_writable": "QuoteMem cannot write in the folder",
+        "cloud.why.cloud_folder_not_writable":
+            "the folder or the server does not let QuoteMem write",
         "time.just_now": "just now",
         "time.minutes": "{n} min ago",
         "time.hours": "{n} h ago",
@@ -88,6 +92,7 @@ STRINGS: Final[Mapping[Language, Mapping[str, str]]] = {
         "reason.quarantined": "有用户的记忆需要修复",
         "reason.forget_attention": "有遗忘操作需要修复",
         "reason.store_unavailable": "无法读取记忆存储",
+        "reason.disk": "磁盘无法写入",
         "reason.cloud": "云端副本需要处理",
         "state.syncing": "正在复制",
         "cloud.sync": "立即同步",
@@ -102,17 +107,17 @@ STRINGS: Final[Mapping[Language, Mapping[str, str]]] = {
         "cloud.replaced": "云端副本：已不再复制",
         "cloud.none": "云端副本：尚无副本",
         "cloud.notify_title": "QuoteMem 云端副本",
-        "cloud.why.cloud_folder_unavailable": "文件夹不可用",
-        "cloud.why.cloud_folder_full": "文件夹所在磁盘已满",
+        "cloud.why.cloud_folder_unavailable": "文件夹或服务器不可用",
+        "cloud.why.cloud_folder_full": "存放副本的空间已满",
         "cloud.why.storage_full": "本机磁盘已满",
-        "cloud.why.cloud_copy_missing": "副本已不在文件夹中",
+        "cloud.why.cloud_copy_missing": "副本已不在那里",
         "cloud.why.cloud_copy_damaged": "副本有部分已损坏",
         "cloud.why.cloud_copy_incomplete": "副本有部分缺失",
-        "cloud.why.cloud_folder_foreign": "文件夹中是另一份副本",
-        "cloud.why.cloud_takeover_conflict": "另一台电脑仍在向此文件夹复制",
+        "cloud.why.cloud_folder_foreign": "那里存放的是另一份副本",
+        "cloud.why.cloud_takeover_conflict": "另一台电脑仍在制作这份副本",
         "cloud.why.cloud_run_failed": "复制失败",
         "cloud.why.cloud_waiting_long": "一次遗忘一小时仍未完成",
-        "cloud.why.cloud_folder_not_writable": "QuoteMem 无法写入此文件夹",
+        "cloud.why.cloud_folder_not_writable": "文件夹或服务器不允许 QuoteMem 写入",
         "time.just_now": "刚刚",
         "time.minutes": "{n} 分钟前",
         "time.hours": "{n} 小时前",
@@ -165,11 +170,9 @@ def _macos_languages() -> str | None:
 
 def ui_language(environ: Mapping[str, str], *, platform: str | None = None) -> Language:
     """``QUOTEMEM_LANG``, else the operating system's interface language, else English."""
-    chosen = environ.get("QUOTEMEM_LANG", "").strip().lower()
-    if chosen.startswith("zh"):
-        return "zh"
-    if chosen.startswith("en"):
-        return "en"
+    chosen = start_value("lang", environ)
+    if chosen:
+        return cast(Language, chosen)
     platform = platform or sys.platform
     if platform == "win32":
         identifier = _windows_ui_language()

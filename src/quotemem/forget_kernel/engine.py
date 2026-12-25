@@ -17,14 +17,12 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Final
 
-from quotemem.forget_kernel import parity
 from quotemem.forget_kernel.api import (
     ConfirmContext,
     Needle,
     NeedleClass,
     NeedleKind,
     NeedleSetV1,
-    RemainKind,
     Route,
     ValueType,
     Verdict,
@@ -87,15 +85,16 @@ class _Plan:
     scope_id: str
     read_seq: int
     needles: list[Needle]
-    store: HookStore | None = None
     kept: tuple[str, ...] = ()
     referents: tuple[str, ...] = ()
+    offered: tuple[str, ...] = ()
 
     def surfaces(self, store: HookStore) -> StoreSurfaces:
         """The plan's surfaces in ``store``."""
         return StoreSurfaces(store, early_parts=getattr(store, "early_texts", None),
                              search_probe=getattr(store, "search_probe", None),
-                             skip_missing=True, kept=self.kept, referents=self.referents)
+                             skip_missing=True, kept=self.kept, offered=self.offered,
+                             referents=self.referents)
 
 
 
@@ -123,7 +122,7 @@ class Kernel:
     _plans: OrderedDict[str, _Plan] = field(default_factory=lambda: OrderedDict[str, _Plan]())
     _lock: threading.Lock = field(default_factory=threading.Lock)
     last: dict[str, Verdict] = field(default_factory=lambda: dict[str, Verdict]())
-    """The latest verdict per plan, for tests and the parity log."""
+    """The latest verdict per plan, for tests."""
 
     def _keep(self, plan_ref: str, plan: _Plan) -> None:
         with self._lock:
@@ -139,6 +138,7 @@ class Kernel:
             return
         builder = NeedleBuilder(facts.plan_ref, facts.scope_id, facts.read_seq)
         builder.kept = tuple(sorted({item.memory_id for item in facts.kept}))
+        builder.offered = facts.offered
         builder.referents = tuple(sorted(set(facts.referent_entity_ids)))
         approved = [take for take in facts.take if take.memory_id not in builder.kept]
         spans = [(span.evidence_id, span.byte_start, span.byte_end) for span in (
@@ -158,8 +158,8 @@ class Kernel:
             LOG.warning("forget kernel: the needle set of plan %s was not stored",
                         facts.plan_ref, exc_info=True)
         self._keep(facts.plan_ref, _Plan(facts.scope_kind, facts.scope_id, facts.read_seq,
-                                         builder.needles, store, builder.kept,
-                                         builder.referents))
+                                         builder.needles, builder.kept,
+                                         builder.referents, builder.offered))
 
     def _plan(self, plan_ref: str, scope_id: str, scope_kind: str | None,
               store: HookStore) -> _Plan | None:
@@ -176,7 +176,7 @@ class Kernel:
             return None
         plan = _Plan(scope_kind or _scope_kind(store, scope_id), scope_id, record.read_seq,
                      open_needles(record, store.bind_content), kept=tuple(record.kept),
-                     referents=tuple(record.referents))
+                     referents=tuple(record.referents), offered=tuple(record.offered))
         self._keep(plan_ref, plan)
         return plan
 
@@ -202,7 +202,7 @@ class Kernel:
         """The kernel's verdict for a site's plan; None when the site names no known plan."""
         if request.plan_ref is None or request.scope_id is None:
             return None
-        # Only the site's own store: a store kept from the prepare may be closed by now.
+        # Use the site's own store. The prepare store may be closed.
         store = request.store
         if store is None:
             return None
@@ -222,34 +222,15 @@ class Kernel:
         self.last[request.plan_ref] = verdict
         return verdict
 
-    def check_context(self, ctx: ConfirmContext) -> Verdict:
-        """The kernel's verdict on one confirm of a plan this process prepared.
-
-        Raises:
-            LookupError: when this process holds no needles of the plan.
-        """
-        with self._lock:
-            plan = self._plans.get(ctx.plan_ref)
-        if plan is None or plan.store is None or plan.scope_id != ctx.scope:
-            raise LookupError("This process holds no needles of the plan")
-        verdict, _ = check_plan(ctx, judged(plan.needles), plan.surfaces(plan.store),
-                                plan.scope_kind, g_policy=self.g_policy)
-        return verdict
-
     def authority(self, request: VerdictInput, old: bool) -> Veto:
-        """The site's verdict: clear only when the old answer and the kernel are both clear."""
+        """The site's verdict: clear only when the old answer and the kernel are both clear.
+        A clear one still names the memories that give the day of what went as their own."""
         from quotemem.service.forget_hooks import Veto
 
         verdict = self.check(request) if request.site in FINAL_SITES else None
-        if verdict is not None and request.plan_ref is not None and parity.enabled():
-            parity.report(request.plan_ref, parity.taken(), verdict.clear)
-            parity.report_verdict(request.plan_ref, verdict.clear, [
-                (remain.surface.value, remain.row_ref, remain.kind.value, remain.count)
-                for remain in verdict.remains] + [
-                (surface.value, surface.value, RemainKind.UNCHECKED.value, 1)
-                for surface in verdict.unchecked])
         if verdict is None or verdict.clear:
-            return Veto() if old else Veto(clear=False)
+            return Veto(clear=False) if not old else Veto(
+                remains=() if verdict is None else _remains(verdict))
         return Veto(clear=False, remains=_remains(verdict), kind=_INCOMPLETE)
 
     def install(self, hooks: ForgetHooks) -> None:
@@ -263,7 +244,8 @@ def _remains(verdict: Verdict) -> tuple[RemainRef, ...]:
     from quotemem.service.forget_hooks import RemainRef
 
     found = [RemainRef(surface=remain.surface.value, row_ref=remain.row_ref,
-                       kind=public_remain_kind(remain.kind).value, count=remain.count)
+                       kind=public_remain_kind(remain.kind).value, count=remain.count,
+                       spans=remain.spans)
              for remain in verdict.remains]
     found += [RemainRef(surface=surface.value, row_ref=surface.value,
                         kind=public_remain_kind_unchecked(), count=1)

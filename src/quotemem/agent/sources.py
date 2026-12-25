@@ -1,9 +1,9 @@
 """Which tool saved each memory: the ``source`` of the memory list and the console's reads.
 
 The store keeps what the user said, not which program sent it. The gateway knows both
-halves when an Add succeeds: the tool the request names in ``x-quotemem-client``
-(`quotemem.agent.console.clients.parse_client`: as the tool names itself, never a verified
-identity; a request without a valid header is ``unknown``) and, from the Add's items
+halves when an Add succeeds: the tool the request comes from
+(`quotemem.agent.console.clients.caller`: as the tool names itself, never a verified
+identity; ``unknown`` for a request that says nothing of it) and, from the Add's items
 (``/memory/add-items``), the memories the Add wrote or found. `MemorySources` keeps one
 row per memory of a user: the tool's id and version, when the gateway received the Add
 (``at_ms``), and what the Add did to that memory (``action``, the item's category):
@@ -45,6 +45,11 @@ rows (`MemorySources.drop_user`). A row written while the user is being settled,
 items read before a forget, makes the next settle check the user again (``gen`` and the
 recorded mark).
 
+A tool's name may itself hold words a forget took. The gateway checks it before it is written,
+and at every read (`Source.shown`), under the rule of `quotemem.core.tool_names`; `settle`
+writes ``other`` for a kept name the user's forgets hide. So the rows of a user whose settled
+mark is the store's (``seen``) hold no such name, which `read_sources` goes by.
+
 The rows live in ``<data-dir>/console/sources.sqlite3`` (`SOURCES_FILE`): SQLite with a
 rollback journal, every write one transaction (a crash leaves the last committed state),
 ``secure_delete`` on (deleted rows are zeroed in the database file; the rollback journal,
@@ -64,15 +69,19 @@ import os
 import re
 import sqlite3
 import threading
-import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Final, Literal, Protocol, cast
 
 from quotemem.agent.console.clients import UNKNOWN_CLIENT, valid_client
+from quotemem.core import service_log
+from quotemem.core.clock import now_ms
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.platform_files import ensure_private_directory, open_private_file, sqlite_uri
+from quotemem.core.sqlite_transaction import transaction
+from quotemem.core.storage_faults import storage_fault
+from quotemem.core.tool_names import NameCheck, name_check, settled_tool, shown_tool, unchecked
 
 type Action = Literal["added", "corrected", "supplemented", "unchanged"]
 type Request = tuple[str, str, str]
@@ -80,7 +89,9 @@ type Request = tuple[str, str, str]
 
 SOURCES_FILE: Final = Path("console") / "sources.sqlite3"
 """The rows' file, relative to the data directory."""
-FORMAT_VERSION: Final = 2
+FORMAT_VERSION: Final = 3
+_UNCHECKED_NAMES: Final = 2
+"""The format whose rows may hold names that were never checked: every user is settled again."""
 MAX_ROWS: Final = 1_000_000
 MAX_PENDING: Final = 10_000
 MAX_RECORDED: Final = 200_000
@@ -126,6 +137,11 @@ class Source:
         return {"client": self.client, "version": self.version, "at_ms": self.at_ms,
                 "action": self.action}
 
+    def shown(self, names: NameCheck) -> Source:
+        """The source as it is shown under ``names`` (`shown_tool`)."""
+        client, version = shown_tool(self.client, self.version, names)
+        return replace(self, client=client, version=version)
+
 
 @dataclass(frozen=True, slots=True)
 class Pending:
@@ -151,6 +167,11 @@ class SourceStore(Protocol):
 
     def existing_memories(self, user_id: str, memory_ids: Sequence[str]) -> frozenset[str]:
         """Which of ``memory_ids`` exist and no forget took."""
+        ...
+
+    def session_labels(self, user_id: str) -> Callable[[str], str | None]:
+        """A label as the user's forgets leave it: None for one that holds their words, and
+        for every label while a forget is being placed."""
         ...
 
 
@@ -218,7 +239,7 @@ class MemorySources:
     """
 
     def __init__(self, path: Path | None, *,
-                 clock_ms: Callable[[], int] = lambda: time.time_ns() // 1_000_000) -> None:
+                 clock_ms: Callable[[], int] = now_ms) -> None:
         self._path = path
         self._clock_ms = clock_ms
         self._lock = threading.Lock()
@@ -238,8 +259,8 @@ class MemorySources:
             return None
         try:
             connection = self._connect()
-        except (sqlite3.DatabaseError, QuoteMemError):
-            if path is None:
+        except (sqlite3.DatabaseError, QuoteMemError) as error:
+            if path is None or storage_fault(error) is not None:
                 raise
             # Damaged or of another format: the rows are a convenience, start them again.
             for leftover in (path, path.with_name(path.name + "-journal")):
@@ -270,14 +291,17 @@ class MemorySources:
                 "SELECT name FROM sqlite_master WHERE type = 'table'")}
             version = connection.execute("PRAGMA user_version").fetchone()[0]
             if not known - {"sqlite_sequence"}:
-                connection.execute("BEGIN IMMEDIATE")
-                for statement in _SCHEMA:
-                    connection.execute(statement)
-                connection.execute(f"PRAGMA user_version = {FORMAT_VERSION}")
-                connection.execute("COMMIT")
-            elif version != FORMAT_VERSION or not set(_TABLES) <= known or connection.execute(
-                    "PRAGMA quick_check").fetchone()[0] != "ok":
+                with transaction(connection):
+                    for statement in _SCHEMA:
+                        connection.execute(statement)
+                    connection.execute(f"PRAGMA user_version = {FORMAT_VERSION}")
+            elif version not in (FORMAT_VERSION, _UNCHECKED_NAMES) or not set(_TABLES) <= known \
+                    or connection.execute("PRAGMA quick_check").fetchone()[0] != "ok":
                 raise sqlite3.DatabaseError("not a sources file of this format")
+            elif version == _UNCHECKED_NAMES:
+                with transaction(connection):
+                    connection.execute("UPDATE source_user SET seen = NULL")
+                    connection.execute(f"PRAGMA user_version = {FORMAT_VERSION}")
         except BaseException:
             connection.close()
             raise
@@ -297,14 +321,8 @@ class MemorySources:
             connection = self._open(create=create)
             if connection is None:
                 return None
-            connection.execute("BEGIN IMMEDIATE")
-            try:
-                result = operation(connection)
-            except BaseException:
-                connection.execute("ROLLBACK")
-                raise
-            connection.execute("COMMIT")
-            return result
+            with transaction(connection):
+                return operation(connection)
 
     def _read[T](self, operation: Callable[[sqlite3.Connection], T], empty: T) -> T:
         with self._lock:
@@ -464,10 +482,12 @@ class MemorySources:
 
     def settle(self, user_id: str, store: SourceStore) -> int:
         """Drop the user's rows of memories that no longer exist or that a forget took (the
-        store's ``existing_memories``); the rows dropped.
+        store's ``existing_memories``), and the names of tools the user's forgets hide
+        (`_settle_names`); the rows dropped.
 
-        Nothing is read from the store when the user has no row, or when the user's forget
-        mark is the one last settled. A user the store holds no scope for loses every row.
+        No row is read again while the user's forget mark is the one last settled; the few
+        pending Adds are, since one is written without a mark. A user the store holds no scope
+        for loses every row.
 
         Raises:
             QuoteMemError: When the store cannot be read; nothing is dropped then.
@@ -475,6 +495,7 @@ class MemorySources:
         state = self._read(lambda connection: connection.execute(
             "SELECT seen, gen, (SELECT MAX(seq) FROM memory_source WHERE user_id = ?) "
             "FROM source_user WHERE user_id = ?", (user_id, user_id)).fetchone(), None)
+        self._settle_names("pending_add", user_id, store)
         if state is None:
             return 0
         mark = _mark_text(store.forget_mark(user_id))
@@ -489,6 +510,7 @@ class MemorySources:
         for start in range(0, len(recorded), _CHUNK):
             live |= store.existing_memories(user_id, recorded[start:start + _CHUNK])
         stale = [(user_id, memory, last) for memory in recorded if memory not in live]
+        named = self._settle_names("memory_source", user_id, store)
 
         def write(connection: sqlite3.Connection) -> int:
             # A row a later Add replaced (seq above ``last``) describes the memory anew.
@@ -496,7 +518,7 @@ class MemorySources:
                 "DELETE FROM memory_source WHERE user_id = ? AND memory_id = ? AND seq <= ?",
                 row).rowcount for row in stale)
             connection.execute("UPDATE source_user SET seen = ? WHERE user_id = ? AND gen = ?",
-                               (mark, user_id, generation))
+                               (mark if named else None, user_id, generation))
             if mark is None:
                 connection.execute("DELETE FROM recorded_add WHERE user_id = ?", (user_id,))
             if connection.execute("SELECT 1 FROM memory_source WHERE user_id = ? LIMIT 1",
@@ -505,6 +527,29 @@ class MemorySources:
             return dropped
 
         return self._write(write, create=False) or 0
+
+    def _settle_names(self, table: Literal["memory_source", "pending_add"], user_id: str,
+                      store: SourceStore) -> bool:
+        """Write each tool of the user's rows as it may be kept (`settled_tool`); whether every
+        name could be checked now."""
+        kept = self._read(lambda connection: cast(list[tuple[str, str | None]], connection.execute(
+            f"SELECT DISTINCT client, version FROM {table} WHERE user_id = ?",
+            (user_id,)).fetchall()), [])
+        found: list[NameCheck] = []
+
+        def check(name: str) -> bool | None:
+            if not found:
+                found.append(name_check(store.session_labels(user_id)))
+            return found[0](name)
+
+        settled = [settled_tool(*tool, check) for tool in kept]
+        changed = [(*now, user_id, *tool) for tool, now in zip(kept, settled, strict=True)
+                   if now != tool]
+        if changed:
+            self._write(lambda connection: connection.executemany(
+                f"UPDATE {table} SET client = ?, version = ? "
+                "WHERE user_id = ? AND client = ? AND version IS ?", changed), create=False)
+        return found != [unchecked]
 
     def settle_memories(self, user_id: str, store: SourceStore,
                         memory_ids: Iterable[str]) -> int:
@@ -540,20 +585,23 @@ class MemorySources:
             "DELETE FROM memory_source WHERE user_id = ? AND memory_id = ? AND seq = ?",
             row).rowcount for row in stale), create=False) or 0
 
-    def sweep(self, store: SourceStore) -> tuple[int, int]:
-        """Settle every user with rows; ``(rows dropped, users that could not be read)``.
+    def sweep(self, store: SourceStore, stopped: threading.Event | None = None) -> int:
+        """Settle every user with rows and say how many rows were dropped; a user who could not
+        be read is told to the log and comes again with the next sweep.
 
-        Nothing is read while the store is not open.
+        Nothing is read while the store is not open, and no other user once ``stopped``.
         """
-        dropped = failed = 0
-        if not store.open:
-            return dropped, failed
+        dropped = 0
+        if not store.open or (stopped is not None and stopped.is_set()):
+            return dropped
         for user_id in self.users():
+            if stopped is not None and stopped.is_set():
+                break
             try:
                 dropped += self.settle(user_id, store)
-            except (QuoteMemError, sqlite3.Error, ValueError, RuntimeError):
-                failed += 1
-        return dropped, failed
+            except (QuoteMemError, sqlite3.Error, ValueError, RuntimeError) as error:
+                service_log.not_done(service_log.Place.MEMORY_SOURCES_SWEEP, error)
+        return dropped
 
 
 def _trim(connection: sqlite3.Connection) -> None:
@@ -584,9 +632,14 @@ def _rows(connection: sqlite3.Connection, user_id: str, wanted: Sequence[str],
     return found
 
 
-def read_sources(data_dir: Path, user_id: str, memory_ids: Iterable[str]) -> dict[str, Source]:
-    """The rows of a stopped service's file, read only (the file is never written); empty
-    when there is none or it cannot be read."""
+def read_sources(data_dir: Path, user_id: str, memory_ids: Iterable[str],
+                 mark: tuple[int, int, int] | None) -> dict[str, Source]:
+    """The rows of a service's file as they are shown, read only (the file is never written);
+    empty when there is none or it cannot be read.
+
+    A tool's name was checked against the user's forgets when the user was last settled, so it
+    is shown when ``mark``, the user's forget mark in the store now, is the settled one. The
+    caller applies the privacy setting (``memories.as_served``)."""
     path = data_dir / SOURCES_FILE
     if not path.is_file() or path.is_symlink():
         return {}
@@ -595,7 +648,13 @@ def read_sources(data_dir: Path, user_id: str, memory_ids: Iterable[str]) -> dic
     except sqlite3.Error:
         return {}
     try:
-        return _rows(connection, user_id, sorted(set(memory_ids)))
+        seen = connection.execute("SELECT seen FROM source_user WHERE user_id = ?",
+                                  (user_id,)).fetchone()
+        version = connection.execute("PRAGMA user_version").fetchone()[0]
+        checked = version == FORMAT_VERSION and mark is not None and seen == (_mark_text(mark),)
+        names: NameCheck = (lambda _: True) if checked else unchecked
+        return {memory: source.shown(names) for memory, source in _rows(
+            connection, user_id, sorted(set(memory_ids))).items()}
     except sqlite3.Error:
         return {}
     finally:

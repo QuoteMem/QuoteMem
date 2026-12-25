@@ -22,6 +22,7 @@ from __future__ import annotations
 import base64
 from collections.abc import Callable, Container, Sequence
 from dataclasses import dataclass
+from functools import partial
 from typing import cast
 
 from pydantic import ValidationError
@@ -38,7 +39,6 @@ from quotemem.store.indexed import (
     FinalizeEvidenceQuery,
     IndexedReader,
 )
-from quotemem.store.read_model import SnapshotReadGuard
 from quotemem.store.row_cache import (
     MEMBERSHIP_ANY,
     MISSING,
@@ -64,33 +64,6 @@ class FinalizeEvidenceDigest(FinalizeRowDigest):
 
     first_key: SupportRangeKeyV1 | None
     last_key: SupportRangeKeyV1 | None
-
-
-def _check_borrow(writer: Writer, scope: ScopeV1, guard: SnapshotReadGuard) -> None:
-    if writer.mutex._is_owned():  # pyright: ignore[reportPrivateUsage]
-        raise QuoteMemError("reader_busy", "Finalize row scans must run outside the Writer mutex")
-    guard.check_operation(writer, scope)
-
-
-def read_finalize_evidence_digest(
-    writer: Writer,
-    scope: ScopeV1,
-    guard: SnapshotReadGuard,
-    *,
-    freeze_time: int,
-    receipt_high_watermark: int,
-) -> FinalizeEvidenceDigest:
-    """Bind every eligible complete Evidence row of the fixed support set.
-
-    The rows are selected by the Writer tenant, exact scope and fixed-time
-    eligibility (``support_headers``); rows read in full are checked against
-    their headers. Pending and indexed routes both participate. The caller
-    must establish unchanged input tokens around the complete scan.
-    """
-    return inspect_finalize_evidence_digest(
-        writer, scope, freeze_time=freeze_time, receipt_high_watermark=receipt_high_watermark,
-        check=lambda: _check_borrow(writer, scope, guard),
-    )
 
 
 _SUM_MODULUS = 1 << 256
@@ -227,7 +200,8 @@ def evidence_bindings(
             )) != header:
                 raise QuoteMemError("stale_evidence",
                                     "Finalize Evidence changed during its header scan")
-            found[index] = memoize_evidence_binding(writer, memo, token, row)
+            found[index] = memoize_evidence_binding(
+                writer, memo, token, row.object_id, partial(row.model_dump, mode="json"))
     result: list[ContentBindingDigest | None] = []
     for header, value in zip(headers, found, strict=True):
         if value is _KNOWN:

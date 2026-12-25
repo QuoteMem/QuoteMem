@@ -527,6 +527,7 @@ def _dependent_effect(
         image = expire_candidate(
             dependent.row, commit_seq=sequence,
             now=max(effect_time, dependent.row["created_at"]),
+            key=writer.withheld_seal().forgotten_key,
         )
         return (
             IngestionCandidateExpiryV1.model_validate(

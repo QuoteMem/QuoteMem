@@ -30,7 +30,7 @@ def identifier(key: str) -> bool:
 
 
 def describe(kind: str, value: str) -> str:
-    """How a forget prepare names one value: ``[github token …3f9a]`` or ``[password]``."""
+    """How a forget prepare names one value: ``[api key …3f9a]`` or ``[password]``."""
     label = kind.replace("_", " ") if kind not in {"registered", "credential"} else "secret"
     shown = value.strip()
     if len(shown) >= SHOWN_FROM:

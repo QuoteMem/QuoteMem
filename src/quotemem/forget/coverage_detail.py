@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 
 from quotemem.core.forget_consent import VOTE_NOT_ASKED
+from quotemem.decide.policy import even, full, unread, verdict
 from quotemem.forget.request_record import ASKED, CUT, BasisV1, EffectAnswer, UnitV1
 from quotemem.forget.units import CandidateRow, effect_key
 
@@ -15,11 +16,6 @@ type _Key = tuple[str, str, str, tuple[tuple[int, int], ...], str]
 def _key(unit: UnitV1) -> _Key:
     return (unit.row, unit.item.revision_id if unit.item else "", unit.now or "",
             unit.details, unit.after or "")
-
-
-def _agreed(votes: Ballots, answer: EffectAnswer) -> bool:
-    return (len(votes) == 2 and votes.count(answer) == 2
-            or len(votes) == 4 and votes.count(answer) >= 3)
 
 
 def _leaves(raw: bytes, low: int, high: int, after: str | None) -> bool:
@@ -50,8 +46,8 @@ class DetailReadings:
             return
         heard = given.get(effect_key(unit), ())
         prior, retained = self._comparisons.get(_key(unit), ((), ()))
-        # Keep the first cohort. Further adaptive readings cannot outvote it.
-        if len(heard) == len(rest) and len(prior) + len(heard) <= 4:
+        # A full ballot is the first cohort. Further adaptive readings cannot outvote it.
+        if heard and rest and not (prior and any(map(full, (prior, retained, heard, rest)))):
             self._comparisons[_key(unit)] = (*prior, *heard), (*retained, *rest)
 
     def narrow(
@@ -102,16 +98,15 @@ class DetailReadings:
             self._verified.discard(key)
             original, lost, kept = self._ends[key]
             parent = basis(original)
-            if (_agreed(parent.effect, ASKED) and _agreed(parent.remainder, VOTE_NOT_ASKED)
-                    and len(kept) in (2, 4) and not _agreed(kept, ASKED)):
+            if (verdict(parent.effect) == ASKED and verdict(parent.remainder) == VOTE_NOT_ASKED
+                    and not unread(kept) and verdict(kept) != ASKED):
                 self._verified.add(key)
                 return proof.model_copy(update={
                     "effect": proof.effect or lost,
-                    "tied": proof.tied or any(2 * v.count(ASKED) == len(v) for v in (lost, kept)
-                                              if v)})
+                    "tied": proof.tied or even(lost) or even(kept)})
         if key in self._comparisons and not proof.remainder:
             lost, kept = self._comparisons[key]
-            if _agreed(lost, ASKED):
+            if verdict(lost) == ASKED:
                 return proof.model_copy(update={"remainder": kept})
         return proof
 
@@ -121,14 +116,14 @@ class DetailReadings:
 
     def proven(self, unit: UnitV1, proof: BasisV1) -> bool:
         """An independently settled detail and a proved boundary for its exact survivor."""
-        if not _agreed(proof.effect, ASKED):
+        if verdict(proof.effect) != ASKED:
             return False
         key = _key(unit)
         if key in self._verified:
             _, lost, kept = self._ends[key]
-            return not proof.remainder and proof.effect == lost and not _agreed(kept, ASKED)
+            return not proof.remainder and proof.effect == lost and verdict(kept) != ASKED
         if key in self._comparisons:
             lost, kept = self._comparisons[key]
-            return (_agreed(lost, ASKED) and proof.remainder == kept
-                    and _agreed(kept, VOTE_NOT_ASKED))
+            return (verdict(lost) == ASKED and proof.remainder == kept
+                    and verdict(kept) == VOTE_NOT_ASKED)
         return False

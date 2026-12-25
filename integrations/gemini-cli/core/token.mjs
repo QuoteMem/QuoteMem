@@ -85,6 +85,16 @@ export function serviceToken(env = process.env, local = null) {
 }
 
 /**
+ * The token of `settings` read again, for a program that runs on after the
+ * service made a new one in its own file. '' for a token given in the
+ * environment or in QUOTEMEM_TOKEN_FILE: this process keeps those.
+ */
+export function tokenAgain(settings, env = process.env) {
+  if (!settings?.localService || !['service', null, undefined].includes(settings.tokenSource)) return '';
+  return serviceToken(env, settings.localService);
+}
+
+/**
  * The token, in the order above.
  * @param {object} env - the environment.
  * @param {string|null} url - the service URL (QUOTEMEM_URL, or the default).

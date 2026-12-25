@@ -11,15 +11,26 @@ from __future__ import annotations
 import copy
 import os
 import re
+import sqlite3
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from importlib import resources
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Final, cast
 
 import yaml
-from sqlalchemy import CheckConstraint, Column, MetaData, Table, event, func, inspect, select
+from sqlalchemy import (
+    CheckConstraint,
+    Column,
+    MetaData,
+    Table,
+    event,
+    func,
+    inspect,
+    select,
+    text,
+)
 
 from quotemem.core.controls import ControlRowV1
 from quotemem.core.errors import QuoteMemError
@@ -31,19 +42,28 @@ from quotemem.core.platform_files import (
     sqlite_uri,
     validate_private_file,
 )
+from quotemem.core.storage_faults import UNREADABLE, Remedy, damaged, is_damage
 from quotemem.store.artifact_read import read_logical_artifact
 from quotemem.store.entities import (
     PhysicalSchemaSpec,
     build_entity_classes,
     physical_schema_description,
 )
-from quotemem.store.hb_runtime import StorageOwner, force_privacy, packaged_bootstrap
+from quotemem.store.hb_runtime import StorageOwner, packaged_bootstrap, reader_privacy
 from quotemem.store.layout import StorageLayout, layout_for_binding
 from quotemem.store.metadata import StrictModel
 from quotemem.store.normalization import NORMALIZED_SCHEMA_SPECS
 
 if TYPE_CHECKING:
     from quotemem.store.withheld_bytes import WithheldSeal
+
+_READ_BYTES: Final = 1 << 20
+"""How much of a database file is read at once before it is checked."""
+_DECLARATIONS: Final = frozenset({"sys_metaschema", "hb_gram_meta"})
+"""The tables in which HeavenBase describes a store. Every other table holds what is stored."""
+UNCLOSED: Final = (
+    "The store was not closed: what used it ended abruptly. Start the memory service once "
+    "(`quotemem start`, or `quotemem serve`), which puts the store in order")
 
 
 def _file_identity(value: os.stat_result) -> tuple[int, ...]:
@@ -90,9 +110,7 @@ class _ClosedFiles:
             for suffix in ("-wal", "-shm", "-journal"):
                 path = self.root / (name + suffix)
                 if path.exists() or path.is_symlink():
-                    raise QuoteMemError(
-                        "service_unhealthy", "Offline workspace requires SQLite recovery",
-                    )
+                    raise QuoteMemError("service_unhealthy", UNCLOSED)
 
     def check(self) -> None:
         self._companions()
@@ -202,14 +220,8 @@ def _layout_entities(dimension: int, layout: StorageLayout) -> dict[str, type[An
     return build_entity_classes(dimension, specs=_layout_specs(layout))
 
 
-def _verified_auxiliary_table(database: Any, expected: Table, *, unfinished: bool = False,
-                              ) -> Table:
-    """Reflect exact HB-owned auxiliary DDL without invoking an ensure method.
-
-    ``unfinished`` admits a table whose declared indexes are not all created yet, as a
-    first boot killed between them leaves it (`_verify_auxiliary_tables`); each index it
-    has is still exactly a declared one.
-    """
+def _verified_auxiliary_table(database: Any, expected: Table) -> Table:
+    """Reflect exact HB-owned auxiliary DDL without invoking an ensure method."""
     inspector = inspect(database.engine)
     if not inspector.has_table(expected.name):
         raise QuoteMemError("schema_mismatch", "HB auxiliary table group is incomplete")
@@ -238,9 +250,7 @@ def _verified_auxiliary_table(database: Any, expected: Table, *, unfinished: boo
     }
     actual_checks = {value["name"]: value["sqltext"]
                      for value in inspector.get_check_constraints(expected.name)}
-    if (not indexes.items() <= desired.items() if unfinished else indexes != desired) or (
-        actual_checks != expected_checks
-    ) or any(
+    if indexes != desired or actual_checks != expected_checks or any(
         value.get("dialect_options") for value in inspector.get_indexes(expected.name)
     ) or inspector.get_unique_constraints(expected.name) or (
         inspector.get_foreign_keys(expected.name)
@@ -387,18 +397,7 @@ def _verify_auxiliary_tables(
     namespace, is not migrated: it fails here like any other unknown entry.
     Another workspace's namespace, another field, another entry or a value of
     another shape fails too.
-
-    HeavenBase creates the GRAM tables of a new store before its metadata table, one
-    statement at a time, each committed alone, and writes the three entries before that
-    table too. A first boot killed in between leaves the store unfinished: no metadata
-    table (and no capsule table, made after it), some of the GRAM tables, one perhaps
-    without all its indexes, and perhaps the entries. That state alone is admitted: each
-    table there is exactly as declared but for the indexes it lacks, the entries pass the
-    same checks, and no keyword or Catalog row exists, as none is written before the
-    field's registration. HeavenBase's own ensure then creates what is missing, as on a new
-    store. A first boot killed later, once the metadata table exists, is not admitted.
     """
-    from heavenbase.backends.sql.base import _table_name  # pyright: ignore[reportPrivateUsage]
     from heavenbase.backends.sql.strategies.sparse_gram import (
         _RETIRED_FINGERPRINT,  # pyright: ignore[reportPrivateUsage]
         SQLSparseGramAdapter,
@@ -411,72 +410,53 @@ def _verify_auxiliary_tables(
     gram_names = {"hb_gram_meta", "hb_gram_keywords", "hb_gram_postings"}
     if not names & (gram_names | {"sys_capsule"}):
         return
-    unfinished = "sys_capsule" not in names and (
-        _table_name(MetaSchema.schema().entity_id) not in names)
-    metadata: Table | None = None
-    if not unfinished:
-        metadata = _verified_table(database, MetaSchema.schema().entity_id,
-                                   MetaSchema.schema())
-        if "sys_capsule" in names:
-            _verify_capsule_declaration(database, workspace_id, metadata, read)
-        if not names & gram_names:
-            return
-        if names & gram_names != gram_names:
-            raise QuoteMemError("schema_mismatch", "HB auxiliary table group is incomplete")
+    metadata = _verified_table(database, MetaSchema.schema().entity_id, MetaSchema.schema())
+    if "sys_capsule" in names:
+        _verify_capsule_declaration(database, workspace_id, metadata, read)
+    if not names & gram_names:
+        return
+    if names & gram_names != gram_names:
+        raise QuoteMemError("schema_mismatch", "HB auxiliary table group is incomplete")
     shared = SQLSparseGramAdapter.identifier
     previous = f"{workspace_id}:main:{shared}"
     # Construct only the installed owner's inert SQLAlchemy declaration. Never
     # ensure, rebuild, mutate, or read keyword/manifest payloads during admission.
     declaration = _gram_declaration(database, shared)
-    tables = {table.name: _verified_auxiliary_table(database, table, unfinished=unfinished)
-              for table in (declaration.meta, declaration.keywords, declaration.postings)
-              if table.name in names}
+    meta, *indexed_tables = (
+        _verified_auxiliary_table(database, table)
+        for table in (declaration.meta, declaration.keywords, declaration.postings))
     # QuoteMem's physical entities store keyword/reference arrays as Json/HyperG.
     # The fixed Catalog Array[ShortText] field is the sole SQL GRAM source here.
     schema: Any = Catalog.schema()
     entity_id, field_name = schema.entity_id, "keywords"
     if not SQLSparseGramAdapter._indexable(schema.get(field_name)):  # pyright: ignore[reportPrivateUsage]
         raise QuoteMemError("schema_mismatch", "Installed Catalog GRAM declaration differs")
+    if read(database, select(1).select_from(meta).where(
+        meta.c.ns.not_in((shared, previous)),
+    ).limit(1)):
+        raise QuoteMemError("schema_mismatch", "HB GRAM namespace has another owner")
+    fingerprint = SQLSparseGramAdapter._fingerprint_key(entity_id, field_name)  # pyright: ignore[reportPrivateUsage]
+    epoch = _SQLGramIndex.epoch_key(entity_id)
+    allowed = (((meta.c.ns == shared) & meta.c.key.in_((fingerprint, epoch)))
+               | ((meta.c.ns == previous) & (meta.c.key == fingerprint)))
+    if read(database, select(1).select_from(meta).where(~allowed).limit(1)):
+        raise QuoteMemError("schema_mismatch", "HB GRAM metadata has an unknown entry")
     indexed = False
-    meta = tables.get("hb_gram_meta")
-    if meta is not None:
-        if read(database, select(1).select_from(meta).where(
-            meta.c.ns.not_in((shared, previous)),
-        ).limit(1)):
-            raise QuoteMemError("schema_mismatch", "HB GRAM namespace has another owner")
-        fingerprint = SQLSparseGramAdapter._fingerprint_key(entity_id, field_name)  # pyright: ignore[reportPrivateUsage]
-        epoch = _SQLGramIndex.epoch_key(entity_id)
-        allowed = (((meta.c.ns == shared) & meta.c.key.in_((fingerprint, epoch)))
-                   | ((meta.c.ns == previous) & (meta.c.key == fingerprint)))
-        if read(database, select(1).select_from(meta).where(~allowed).limit(1)):
-            raise QuoteMemError("schema_mismatch", "HB GRAM metadata has an unknown entry")
-        # The primary index on namespace and entry name leaves at most the three entries
-        # allowed above.
-        for row in read(database, select(meta.c.ns, meta.c.key, meta.c.value)):
-            value = row["value"]
-            if row["ns"] == previous:
-                valid = value == _RETIRED_FINGERPRINT
-            elif row["key"] == epoch:
-                valid = _is_hex(value, _GRAM_EPOCH_LENGTH)
-            else:
-                valid = indexed = _is_hex(value, _GRAM_FINGERPRINT_LENGTH)
-            if not valid:
-                raise QuoteMemError("schema_mismatch",
-                                    "HB GRAM metadata value has an unknown shape")
-    if unfinished:
-        # No keyword row, and no Catalog row, is written before the field's registration.
-        if any(read(database, select(1).select_from(table).limit(1))
-               for name, table in tables.items() if name != "hb_gram_meta") or (
-                   _table_name(Catalog.schema().entity_id) in names and read(
-                       database, select(1).select_from(_verified_table(
-                           database, Catalog.schema().entity_id, Catalog.schema())).limit(1))):
-            raise QuoteMemError("schema_mismatch", "HB auxiliary table group is incomplete")
-        return
-    if metadata is None:
-        raise QuoteMemError("schema_mismatch", "Offline workspace is missing a physical table")
+    # The primary index on namespace and entry name leaves at most the three entries
+    # allowed above.
+    for row in read(database, select(meta.c.ns, meta.c.key, meta.c.value)):
+        value = row["value"]
+        if row["ns"] == previous:
+            valid = value == _RETIRED_FINGERPRINT
+        elif row["key"] == epoch:
+            valid = _is_hex(value, _GRAM_EPOCH_LENGTH)
+        else:
+            valid = indexed = _is_hex(value, _GRAM_FINGERPRINT_LENGTH)
+        if not valid:
+            raise QuoteMemError("schema_mismatch", "HB GRAM metadata value has an unknown shape")
     # HeavenBase writes keyword rows only under the shared namespace, in the
     # transaction that writes its fingerprint or after it.
-    for table in (tables["hb_gram_keywords"], tables["hb_gram_postings"]):
+    for table in indexed_tables:
         # Probe both ends of each non-null index prefix. A not-equal predicate
         # visits every posting even when all entries share the expected key.
         probe = select(1).select_from(table).limit(1)
@@ -512,7 +492,6 @@ def _verify_auxiliary_tables(
 def _read_layout(
     database: Any, *, workspace_id: str, db_uuid: str | None, tenant_id: str,
     dimension: int, read: Callable[[Any, Any], list[dict[str, Any]]],
-    allow_unbound: bool,
 ) -> StorageLayout:
     from heavenbase.backends.sql.base import _table_name  # pyright: ignore[reportPrivateUsage]
     from heavenbase.workspace.catalog.entity import Catalog
@@ -551,29 +530,62 @@ def _read_layout(
                 binding, workspace_id=workspace_id, db_uuid=db_uuid,
                 tenant_id=tenant_id, dimension=dimension,
             )
-    if not allow_unbound:
-        raise QuoteMemError("workspace_binding_mismatch", "Existing workspace binding is absent")
-    # Writer.initialize_base permits a missing binding only before any QuoteMem row
-    # exists. Never infer a populated layout from coincidentally matching columns.
-    for name in present:
-        table = Table(name, MetaData(), autoload_with=database.engine)
-        if read(database, select(1).select_from(table).limit(1)):
-            raise QuoteMemError("workspace_binding_mismatch",
-                                "Populated workspace lost its binding")
-    if not present:
-        if _table_name(MetaSchema.schema().entity_id) in names:
-            metadata = _verified_table(database, MetaSchema.schema().entity_id,
-                                            MetaSchema.schema())
-            if read(database, select(metadata.c.object_id).where(
-                metadata.c.subject_id.startswith("agent-memory-"),
-            ).limit(1)):
-                raise QuoteMemError("schema_mismatch",
-                                    "Declared QuoteMem schema lost its physical tables")
-        return StorageLayout.NORMALIZED
-    _verify_layout(
-        database, workspace_id, dimension, StorageLayout.NORMALIZED, read, partial=True,
-    )
-    return StorageLayout.NORMALIZED
+    raise QuoteMemError("workspace_binding_mismatch", "Existing workspace binding is absent")
+
+
+def _check_whole(database: Any, descriptor: int, name: str,
+                 read: Callable[[Any, Any], list[dict[str, Any]]], *,
+                 unreadable: Remedy | None) -> None:
+    """Refuse a database file whose pages, rows and index entries do not agree.
+
+    A read finds rows through an index. An entry that leads to another row, or to none, gives
+    a wrong answer and no error, so SQLite compares every entry with its row before the first
+    read. The file is read once from front to end before that: a page is then in memory when
+    the check asks for it, and the disk does not have to seek for each.
+
+    The start repairs nothing: an entry and its row that disagree do not say which of them is
+    damaged, so new indexes can make a damaged row look sound. A person asks for them.
+    ``unreadable`` is what helps when SQLite cannot open the file at all.
+    """
+    while os.read(descriptor, _READ_BYTES):
+        pass
+    try:
+        [found] = read(database, text("PRAGMA integrity_check(1)"))
+    except Exception as error:
+        if not is_damage(error):
+            raise
+        raise damaged(name, UNREADABLE, unreadable) from error
+    if found["integrity_check"] != "ok":
+        raise damaged(name, found["integrity_check"], "compact")
+
+
+def remove_unfinished_start(root: Path) -> None:
+    """Delete the databases of a first start that did not finish, so that this start makes them
+    anew.
+
+    A new store is made one statement at a time, each committed alone, and a start that ends in
+    between leaves any part of it. The store holds nothing of anybody until its binding is
+    written: until then every table is empty but `_DECLARATIONS`. A database that holds more, or
+    that cannot be read, is left to `probe_workspace_layout`. The caller holds the store's
+    exclusive owner and has no database open. ``memory.db`` goes last, so that a start that ends
+    here is followed by one that does the same.
+    """
+    path = root / "memory.db"
+    try:
+        os.close(open_private_file(path, os.O_RDONLY))
+        if path.stat().st_size == 0:
+            return
+        with closing(sqlite3.connect(sqlite_uri(path, "mode=ro"), uri=True)) as database:
+            names = {name for (name,) in database.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'")}
+            if any(database.execute(f'SELECT 1 FROM "{name}" LIMIT 1').fetchone()
+                   for name in names - _DECLARATIONS):
+                return
+    except (OSError, QuoteMemError, sqlite3.Error):
+        return
+    for name in ("hb-system.db", path.name):
+        for suffix in ("-wal", "-shm", "-journal", ""):
+            (root / (name + suffix)).unlink(missing_ok=True)
 
 
 def probe_workspace_layout(
@@ -585,8 +597,7 @@ def probe_workspace_layout(
     Use HB's Database owner in ordinary read-only SQLite mode, including an
     existing WAL. Unlike the offline deletion path, this startup read does not
     assert the main files are complete or enable SQLite's immutable shortcut.
-    Fresh workspaces select normalized storage; empty interrupted initialization
-    retains its existing supported declaration.
+    A new workspace, whose ``memory.db`` is absent or empty, selects normalized storage.
     """
     from heavenbase.utils.config.manager import ConfigManager
 
@@ -597,8 +608,7 @@ def probe_workspace_layout(
             if any((root / ("memory.db" + suffix)).exists()
                    or (root / ("memory.db" + suffix)).is_symlink()
                    for suffix in ("-wal", "-shm", "-journal")):
-                raise QuoteMemError("workspace_binding_mismatch",
-                                    "Missing main database has companions")
+                raise damaged(path.name, "it is gone and its log is left")
             return StorageLayout.NORMALIZED
         descriptor = open_private_file(path, os.O_RDONLY)
         stack.callback(os.close, descriptor)
@@ -612,13 +622,12 @@ def probe_workspace_layout(
             if any((root / ("memory.db" + suffix)).exists()
                    or (root / ("memory.db" + suffix)).is_symlink()
                    for suffix in ("-wal", "-shm", "-journal")):
-                raise QuoteMemError("workspace_binding_mismatch",
-                                    "Empty main database has companions")
+                raise damaged(path.name, "it is empty and its log is not")
             return StorageLayout.NORMALIZED
         if os.fstat(descriptor).st_size < 100:
-            raise QuoteMemError("workspace_binding_mismatch", "Main database is incomplete")
+            raise damaged(path.name, "it is cut short")
         manager = ConfigManager(root=str(root), setup=False)
-        force_privacy(manager, workspace_id)
+        reader_privacy(manager)
         database = _database(path, manager, validate, immutable=False)
         stack.callback(database.dispose)
 
@@ -630,43 +639,33 @@ def probe_workspace_layout(
             finally:
                 response.close()
 
+        _check_whole(database, descriptor, path.name, read, unreadable=None)
         layout = _read_layout(
             database, workspace_id=workspace_id, db_uuid=db_uuid, tenant_id=tenant_id,
-            dimension=dimension, read=read, allow_unbound=True,
+            dimension=dimension, read=read,
         )
-        from heavenbase.backends.sql.base import _table_name  # pyright: ignore[reportPrivateUsage]
+        _verify_layout(database, workspace_id, dimension, layout, read)
+        system_path = root / "hb-system.db"
+        system_descriptor = open_private_file(system_path, os.O_RDONLY)
+        stack.callback(os.close, system_descriptor)
 
-        control_table = _table_name(NORMALIZED_SCHEMA_SPECS["control"].identifier)
-        if inspect(database.engine).has_table(control_table):
-            schema = cast(Any, build_entity_classes(dimension)["control"]).schema()
-            table = _verified_table(database, schema.entity_id, schema)
-            bound = bool(read(database, select(table.c.object_id).where(
-                table.c.object_id == control_id("binding:workspace"),
-            ).limit(1)))
-            if bound:
-                _verify_layout(database, workspace_id, dimension, layout, read)
-        present = any(inspect(database.engine).has_table(_table_name(spec.identifier))
-                      for spec in NORMALIZED_SCHEMA_SPECS.values())
-        if present:
-            system_path = root / "hb-system.db"
-            system_descriptor = open_private_file(system_path, os.O_RDONLY)
-            stack.callback(os.close, system_descriptor)
+        def validate_system() -> None:
+            validate()
+            validate_private_file(system_descriptor, system_path)
 
-            def validate_system() -> None:
-                validate()
-                validate_private_file(system_descriptor, system_path)
-
-            system = _database(system_path, manager, validate_system, immutable=False)
-            stack.callback(system.dispose)
-            _verify_registry(system, root, workspace_id, read)
-            validate_system()
+        system = _database(system_path, manager, validate_system, immutable=False)
+        stack.callback(system.dispose)
+        # A rebuild reads only memory.db.
+        _check_whole(system, system_descriptor, system_path.name, read, unreadable="rebuild")
+        _verify_registry(system, root, workspace_id, read)
+        validate_system()
         validate()
         return layout
 
 
 def _verify_layout(
     database: Any, workspace_id: str, dimension: int, layout: StorageLayout,
-    read: Callable[[Any, Any], list[dict[str, Any]]], *, partial: bool = False,
+    read: Callable[[Any, Any], list[dict[str, Any]]],
 ) -> tuple[Table, dict[str, Table]]:
     """Check stored declarations and routes before any HB schema publication."""
     from heavenbase.backends.sql.base import _table_name  # pyright: ignore[reportPrivateUsage]
@@ -699,8 +698,6 @@ def _verify_layout(
                             "Stored QuoteMem declaration has an unknown or missing table")
     for kind, entity in _layout_entities(dimension, layout).items():
         schema: Any = cast(Any, entity).schema()
-        if partial and not inspector.has_table(_table_name(schema.entity_id)):
-            continue
         table = _verified_table(database, schema.entity_id, schema)
         tables[kind] = table
         rows = read(database, select(metadata).where(
@@ -773,9 +770,10 @@ def _verify_registry(
     backends = config.get("backends", {})
     if config.get("preset") is not None or set(backends) != {"main"} or (
         backends["main"].get("type") != "sqlite"
-        or backends["main"].get("database") != local_uri(root / "memory.db")
     ):
         raise QuoteMemError("workspace_binding_mismatch", "Workspace database route differs")
+    if backends["main"].get("database") != local_uri(root / "memory.db"):
+        raise QuoteMemError("workspace_moved", "This store was made in another folder")
 
 
 class ExistingStore:
@@ -803,7 +801,7 @@ class ExistingStore:
             if workspace_id.strip().lower() in {"llm-cache", "assistant-log"}:
                 raise QuoteMemError("workspace_binding_mismatch",
                                     "Forbidden offline workspace identity")
-            force_privacy(manager, workspace_id)
+            reader_privacy(manager)
             owner.validate()
             self._files = _ClosedFiles(root, self._resources)
             self._system = _database(root / "hb-system.db", manager, self._check)
@@ -814,7 +812,6 @@ class ExistingStore:
             self._storage_layout = _read_layout(
                 self._main, workspace_id=workspace_id, db_uuid=None,
                 tenant_id=tenant_id, dimension=dimension, read=self._select,
-                allow_unbound=False,
             )
             self._entities = _layout_entities(dimension, self._storage_layout)
             self._layout(dimension)

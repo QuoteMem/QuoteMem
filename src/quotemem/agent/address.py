@@ -2,10 +2,11 @@
 
 The service listens on ``127.0.0.1:28765`` (`DEFAULT_PORT`) unless ``--port`` says
 otherwise. Once its store is open it records its address in ``<data-dir>/service.json``
-(`record_address`): the plugins, the npm ``quotemem`` CLI and the ``quotemem`` client
-commands read that file (`recorded_url`) when ``QUOTEMEM_URL`` is not set, and use the
-address when its port is one of `FOLLOWED_PORTS` (a service on the default port of releases
-up to 0.3.5 is found that way). ``QUOTEMEM_URL`` (or ``--url``) always wins.
+(`record_address`), and who works with that folder reads it when ``QUOTEMEM_URL`` is not
+set. The ``quotemem`` client commands use the address at any port (`recorded_url`). The
+plugins use it only on the default port or `EARLIER_DEFAULT_PORT`: they keep their queued
+memories and forgets by the service's address, and these two name one owner
+(``integrations/core/capture.mjs`` ``ownerKey``). ``QUOTEMEM_URL`` (or ``--url``) always wins.
 
 The private file holds the URL, process id, boot and record times, Linux start ticks,
 release, and a random nonce. The service syncs a staged file before renaming it into place.
@@ -49,11 +50,6 @@ DEFAULT_PORT: Final = 28765
 
 EARLIER_DEFAULT_PORT: Final = 8765
 """The default port of releases up to 0.3.5."""
-
-FOLLOWED_PORTS: Final = frozenset({DEFAULT_PORT, EARLIER_DEFAULT_PORT})
-"""The ports of a recorded address the clients use without ``QUOTEMEM_URL``: the plugins keep
-their queued memories and forgets by the service's address, and these two name one owner
-(``integrations/core/capture.mjs`` ``ownerKey``)."""
 
 RECORD_FILE: Final = "service.json"
 """The service's address record in its data directory."""
@@ -182,9 +178,9 @@ def _read_record(path: Path) -> dict[str, object] | None:
     return cast(dict[str, object], record) if isinstance(record, dict) else None
 
 
-def recorded_url(data_dir: Path, *, ports: frozenset[int] = FOLLOWED_PORTS) -> str | None:
-    """The URL of the running service whose record is in ``data_dir`` when its port is in
-    ``ports``, or None (module docstring)."""
+def recorded_url(data_dir: Path) -> str | None:
+    """The URL of the running service whose record is in ``data_dir``, or None (module
+    docstring)."""
     record = _read_record(data_dir / RECORD_FILE)
     if record is None:
         return None
@@ -195,7 +191,7 @@ def recorded_url(data_dir: Path, *, ports: frozenset[int] = FOLLOWED_PORTS) -> s
     if match is None:
         return None
     port = int(match[2])
-    if port > 65535 or port not in ports:
+    if port > 65535:
         return None
     windows = sys.platform == "win32"
     if (not windows and not process_running(pid, own=True)) or _record_outlived(record, pid):
@@ -412,6 +408,27 @@ if sys.platform == "win32":
             _kernel32.CloseHandle(handle)
 
 
+_NOT_HERE: Final = frozenset({errno.EADDRNOTAVAIL, errno.EAFNOSUPPORT, 10047, 10049})
+"""What a system says of an address that is not its own; the last two are Windows's numbers."""
+
+
+def of_this_computer(host: str) -> bool:
+    """Whether ``host`` is an address of this computer, or a name for one, whatever the port."""
+    try:
+        infos = socket.getaddrinfo(host, 0, type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE)
+    except (OSError, UnicodeError):
+        return False
+    for family, kind, proto, _name, address in infos:
+        try:
+            with socket.socket(family, kind, proto) as probe:
+                probe.bind(address)
+        except OSError as error:
+            if (getattr(error, "winerror", None) or error.errno) in _NOT_HERE:
+                continue
+        return True
+    return False
+
+
 def bind_problem(host: str, port: int) -> str | None:
     """Why ``host:port`` cannot be bound now, as a message naming the fix; None when it can.
 
@@ -437,8 +454,8 @@ def bind_problem(host: str, port: int) -> str | None:
 
 def _problem_text(error: OSError, host: str, port: int) -> str:
     fixes = ("start it on another port with `quotemem serve --port <port>` and set "
-             "QUOTEMEM_URL=http://127.0.0.1:<port> in ~/.quotemem/env and where the agents "
-             "start (their plugins then start it there)")
+             "QUOTEMEM_URL=http://127.0.0.1:<port> in ~/.quotemem/env (the plugins then start "
+             "it there)")
     code = getattr(error, "winerror", None) or error.errno
     if code in {errno.EADDRINUSE, 10048}:
         holder = port_holder(port)

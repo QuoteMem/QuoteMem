@@ -1,3 +1,4 @@
+import "./prefs.js";
 /* QuoteMem memory universe: the sound of each look, greetings, and pets. Off by default.
 
    One engine (createEngine) runs on any BaseAudioContext, so the page plays it on an AudioContext
@@ -865,7 +866,7 @@ export function cue(kind, opts) {
    page's skin. Returns {toggle()}. */
 export function wireSound(state, button, t, look = SKIN) {
   const AC = window.AudioContext || window.webkitAudioContext;
-  const store = (() => { try { return window.localStorage; } catch (e) { return null; } })();
+  const store = QMPrefs;
   let on = false;
   try { on = Boolean(store) && store.getItem(KEY_ON) === "1"; } catch (e) { /* storage may be blocked */ }
   const levels = loadLevels(store);

@@ -635,35 +635,39 @@ jobs:
           files+=(release/SHA256SUMS)
           cat release/SHA256SUMS
           ls -l "${files[@]}"
-          notes="**${VERSION} recognizes more ways a forgotten detail can come up again.**
+          notes="**QuoteMem ${VERSION} imports past chats, lets you delete messages and conversations, and reports what changed when you asked it to forget something.**
 
-          If you use 0.6.1, 0.6.2 or 0.6.4, keep your data folder. Stop the service, update QuoteMem and start it again. From 0.6.0 or earlier, start with an empty folder and import your conversations.
+          ## Updating QuoteMem
 
-          ## What’s new since 0.6.4
+          1. **Stop the service.** From 0.6.1 or later, update QuoteMem and keep your data folder in place. You do not need \`quotemem rebuild\`. Give QuoteMem a folder of its own and do not reopen it with an older release. From 0.6.0 or earlier, [start fresh](https://github.com/QuoteMem/QuoteMem/blob/v${VERSION}/docs/service.md#start-fresh).
+          2. **If you compacted a folder from 0.6.1 or later**, run \`quotemem compact\` once more with ${VERSION} while the service is stopped.
+          3. **If you rebuild from a folder**, ${VERSION} now keeps previously saved private values even when hidden. Pass \`--privacy-data off\` to leave them out. Setting \`QUOTEMEM_PRIVACY_DATA=off\` only hides them.
+          4. **Check your switches and lock.** \`QUOTEMEM_MULTI_USER\` set to \`on\`, \`true\` or \`yes\` now separates users. \`QUOTEMEM_UNATTENDED\` set to \`off\`, \`false\` or \`no\` now allows follow-up questions. Setting \`QUOTEMEM_PRIVACY_DATA\` or \`--privacy-data\` no longer locks the switch. Use \`QUOTEMEM_LOCK_SETTINGS=on\` or \`--lock-settings on\` to lock settings, including changes to phone access and the cloud copy.
+          5. **Check prices and your daily budget after \`npx quotemem setup\`.** At the next start, models saved by setup replace those chosen in the console. Changing a model or its address drops its old prices. If a required price is missing, setup removes the budget and tells you.
 
-          - QuoteMem now hides more repeats of a forgotten detail in later messages, even when someone switches languages or says it another way in English.
-          - When you name someone, QuoteMem is less likely to replace their name with another person’s name from your saved memories.
+          **Update plugins separately.** For a global npm installation, run \`npm install -g quotemem@${VERSION}\`. Update marketplace plugins where you installed them. Gemini CLI, OpenClaw and DSH keep their own copies too. Restart the OpenClaw gateway if you use it. Restart the service and start a new session. See [Update QuoteMem](https://github.com/QuoteMem/QuoteMem/blob/v${VERSION}/docs/agents.md#update-quotemem).
+
+          [More checks before you update](https://github.com/QuoteMem/QuoteMem/blob/v${VERSION}/CHANGELOG.md#before-you-update) cover host and port, dataset names, folder permissions and how long plugins keep unsent messages.
+
+          ## What’s new since 0.6.5
+
+          - **Import chats.** Open **Import chats** in **Memories** or run \`quotemem import FILE\`. QuoteMem reads ChatGPT, Claude and Telegram exports and supported JSON, JSON Lines and CSV files. Check the dates and speakers in the preview and choose a dataset. Dated files default to the last 30 days counted from the newest message. Use \`--dry-run\` to inspect a file without sending or storing it. [Import guide](https://github.com/QuoteMem/QuoteMem/blob/v${VERSION}/docs/chat-file.md)
+          - **Delete what you choose.** Select up to 100 memories in **Memories** to delete them with their source messages. In **Original text**, you can delete a whole conversation. Review what goes and what stays before confirming. A source message goes whole. A memory supported by another message can stay.
+          - **Clearer replies.** When you ask QuoteMem to forget something, the reply can point to words that may still tell the fact. If it can confirm only a field name for removal, it keeps the name and value together for you to check in **Original text**. QuoteMem can act on part of a request and ask about the rest. Answer in your next message in the same chat within ten minutes of the first question. Use your own words to pick one line or give the numbers of several. You can give a new fact in the same message and say what to keep.
+          - **Remove private details kept earlier.** On the service computer, turn **Privacy data** off and choose **Look at what is still stored** in **Settings**. Review the counts before choosing **Remove for good**. QuoteMem replaces recognized values with marks across all users and datasets. It replaces the cloud copy. If copying is paused, it deletes the old copy and makes a new one only when you resume copying.
+          - **Privacy in agents.** QuoteMem masks recognized values in its own model requests. With **Privacy data** on, your agent can send recalled values to its own model. Plugins and MCP hide recognized secrets, email addresses and phone numbers in text sent to a service on another computer, even with **Keep**. Ask to forget a contact there by description.
+          - **Settings without a restart.** On the service computer, you can change privacy data, chat and review models, their keys and prices, and daily caps unless settings are locked. Privacy changes apply to the next request. Model changes apply to new calls. The embedding model stays tied to the data folder.
+          - **Recovery after a failure.** QuoteMem reports storage failures and can retry accepted messages when a provider becomes available again. Later messages may wait behind them.
+          - **Larger stores.** In Linux tests with 18,000 memories, startup without the full check fell from 55 seconds to 39. In a separate test with simulated model replies, the first search took 1.9 seconds. Times vary by computer and data folder.
+          - **Models on this computer.** Set \`QUOTEMEM_EMBED_PROVIDER=local\` to run embeddings locally. To use your own model, point \`QUOTEMEM_LOCAL_MODEL\` at a compatible GGUF file that passes the English and Chinese checks. Changing an existing folder's embedding model requires a rebuild. A supported local OpenAI-compatible server can run without an API key. Interrupted model and place downloads can resume when the server supports it.
+          - **Explore your memories.** Switch between the Memory web, Memory universe and Transit map. Where the time of an event is known, you can see when it happened as well as when you mentioned it. In Parallel City, turn on **Free walk** and use the keyboard to explore the streets.
+          - **Report a problem.** In **Settings**, choose **Save a report file**, or run \`quotemem report\`. The diagnostic file records failures and error codes without your memories, messages, names or keys. Read it before sharing. QuoteMem does not send it automatically.
 
           [Full changelog](https://github.com/QuoteMem/QuoteMem/blob/v${VERSION}/CHANGELOG.md)
 
-          ## Known limits
-
-          - QuoteMem can still mistake an unrelated fact for the one you named and remove it. It can also hide too much of a message, even when the reply says “forgotten”. Check **Memories** and **Original text** after a forget. If a fact is missing, tell QuoteMem again.
-          - QuoteMem often asks back although your request seems clear.
-          - A memory you named can stay, more often than in 0.6.0. The reply then says \`incomplete\` or that nothing matched. You can remove any memory yourself in **Memories**.
-          - The reply often says \`incomplete\` when all you asked for is gone.
-          - Ask for one thing in each sentence. If one sentence names two things, QuoteMem often forgets only one of them, even when the reply says “forgotten”.
-          - If you want only a detail gone, QuoteMem can still ask for the exact words or offer only the whole memory, less often than in 0.6.1.
-          - The fact can stay in an earlier message in other words. Check **Original text**.
-          - Another memory may still contain the fact even if the reply says “forgotten”. Check **Memories** and remove any copy that remains.
-          - QuoteMem is made mainly for English. Most everyday requests in Chinese work, but it asks back or leaves a memory in place more often.
-          - When you resume or import a chat, an unfamiliar wording of a forgotten fact can still reach a model. Tools connected only through MCP keep their own history.
-
-          [All limits and what to do](https://github.com/QuoteMem/QuoteMem/blob/v${VERSION}/docs/forgetting.md#limits)
-
           ## Downloads
 
-          Install with \`pip install quotemem==${VERSION}\` or \`npm install quotemem@${VERSION}\`. Desktop users can open \`README.txt\` in \`QuoteMem-${VERSION}-windows-x64.zip\` or \`QuoteMem-${VERSION}-macos-arm64.dmg\`. Both Mac apps are signed ad hoc and lack Apple notarization. See the [first-opening steps](https://github.com/QuoteMem/QuoteMem/blob/v${VERSION}/docs/desktop.md#mac) if macOS blocks them. See \`SHA256SUMS\` for checksums. Of the attachments, the wheel, the sdist and the .tgz are the files published to PyPI and npm."
+          Install the Python package with \`pip install quotemem==${VERSION}\` or the global npm package with \`npm install -g quotemem@${VERSION}\`. Desktop users can open \`README.txt\` in \`QuoteMem-${VERSION}-windows-x64.zip\` or \`QuoteMem-${VERSION}-macos-arm64.dmg\`. Both Mac apps are signed ad hoc and lack Apple notarization. See the [first-opening steps](https://github.com/QuoteMem/QuoteMem/blob/v${VERSION}/docs/desktop.md#mac) if macOS blocks them. See \`SHA256SUMS\` for checksums. Of the attachments, the wheel, the sdist and the .tgz are the files published to PyPI and npm."
           # Only the highest vX.Y.Z tag becomes Latest, so a backport or a rerun of an old tag does not.
           highest="$(gh api --paginate "repos/${GH_REPO}/git/matching-refs/tags/v" --jq '.[].ref | ltrimstr("refs/tags/")' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)"
           latest=false

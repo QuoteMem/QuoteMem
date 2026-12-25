@@ -2,19 +2,32 @@
 
 A failure reason keeps its short origin summary and a bounded causal trace of
 file names, line numbers and functions. It never retains exception messages,
-arguments, locals, source lines, exception objects or traceback objects.
+arguments, locals, source lines, exception objects or traceback objects. What it
+keeps besides are the numbers an operating system or a database gives an error,
+the program's own code of it, the listed word for how a model provider failed, and the
+declared fields a refused input failed in, or the settings a start was refused for.
 """
 
 from __future__ import annotations
 
+import sqlite3
 from collections import deque
 from pathlib import Path
 from typing import Literal, NamedTuple
 
-from quotemem.core.errors import QuoteMemError
+from pydantic import BaseModel, ValidationError
+
+from quotemem.core.errors import ERROR_CODES, QuoteMemError, SettingsRefused
+from quotemem.core.log_words import MODEL_FAILURES, model_failure
+from quotemem.core.provider_diagnostics import ProviderFailureDetailV1
 
 _MAX_TRACE_EXCEPTIONS = 8
 _MAX_TRACE_FRAMES = 64
+_MAX_REFUSED = 8
+_MAX_SYSTEM_NUMBER = 0xFFFFFFFF
+UNDECLARED = "*"
+"""A part of a refused input's path that no model of the program declares: a key, an index. The
+whole path of an input that was refused as a whole."""
 
 
 class FailureTrace(NamedTuple):
@@ -23,6 +36,9 @@ class FailureTrace(NamedTuple):
     Frames retain at most the innermost 64 coordinates in caller-to-callee
     order. The origin coordinate may survive an earlier sanitizing wrapper
     even when its original traceback does not. Neither reconstructs lost data.
+    ``refused`` names what a validation refused: the path of declared fields and
+    the kind of each refusal. ``provider_error`` says how a call to a model provider
+    failed (``log_words.MODEL_FAILURES``): many ways share one ``code``.
     """
 
     exception_type: str
@@ -32,6 +48,11 @@ class FailureTrace(NamedTuple):
     origin_frame: tuple[str, int, str] | None
     context_suppressed: bool
     frames_truncated: bool
+    errno: int | None = None
+    winerror: int | None = None
+    sqlite: int | None = None
+    refused: tuple[tuple[str, str], ...] = ()
+    provider_error: str | None = None
 
 
 class FailureReason(NamedTuple):
@@ -67,6 +88,66 @@ class FailureReason(NamedTuple):
         }
 
 
+def _code(error: BaseException) -> str | None:
+    """The program's own code of an error, whatever class carries it."""
+    if isinstance(error, QuoteMemError):
+        return error.code
+    try:
+        code = getattr(error, "code", None)
+    except Exception:
+        return None
+    return code if type(code) is str and code in ERROR_CODES else None
+
+
+def _provider_error(error: BaseException) -> str | None:
+    """How the call to a model provider failed (``providers.adapters.ProviderError``)."""
+    if not isinstance(error, QuoteMemError):
+        return None
+    word, detail = getattr(error, "error_class", None), getattr(error, "diagnostics", None)
+    if type(word) is not str or word not in MODEL_FAILURES:
+        return None
+    return model_failure(word, detail.attempts[-1].status_code if isinstance(
+        detail, ProviderFailureDetailV1) else None)
+
+
+def _number(error: BaseException, kind: type[BaseException], name: str) -> int | None:
+    """A number the operating system or the database gave ``error``."""
+    if not isinstance(error, kind):
+        return None
+    try:
+        number = getattr(error, name, None)
+    except Exception:
+        return None
+    return number if type(number) is int and 0 <= number <= _MAX_SYSTEM_NUMBER else None
+
+
+def _declared_fields() -> set[str]:
+    """The field names of every model of the program."""
+    names: set[str] = set()
+    waiting: list[type[BaseModel]] = [BaseModel]
+    while waiting:
+        for model in waiting.pop().__subclasses__():
+            waiting.append(model)
+            if model.__module__.partition(".")[0] == __name__.partition(".")[0]:
+                names.update(model.model_fields)
+    return names
+
+
+def _refused(error: BaseException) -> tuple[tuple[str, str], ...]:
+    """Where a validation refused its input: a path can hold a key, which can be a name. Of a
+    start that is refused, the settings."""
+    if isinstance(error, SettingsRefused):
+        return tuple((name, "value_error") for name in error.settings[:_MAX_REFUSED])
+    if not isinstance(error, ValidationError):
+        return ()
+    declared = _declared_fields()
+    return tuple(
+        (".".join(part if isinstance(part, str) and part in declared else UNDECLARED
+                  for part in found["loc"]) or UNDECLARED, found["type"])
+        for found in error.errors(include_url=False, include_context=False,
+                                  include_input=False)[:_MAX_REFUSED])
+
+
 def _exception_trace(
     error: BaseException, relation: Literal["root", "cause", "context"],
 ) -> FailureTrace:
@@ -79,9 +160,12 @@ def _exception_trace(
         count += 1
         traceback = traceback.tb_next
     return FailureTrace(
-        type(error).__name__, error.code if isinstance(error, QuoteMemError) else None, relation,
+        type(error).__name__, _code(error), relation,
         tuple(frames), error.origin_frame if isinstance(error, QuoteMemError) else None,
         error.__suppress_context__, count > len(frames),
+        _number(error, OSError, "errno"), _number(error, OSError, "winerror"),
+        _number(error, sqlite3.Error, "sqlite_errorcode"), _refused(error),
+        _provider_error(error),
     )
 
 

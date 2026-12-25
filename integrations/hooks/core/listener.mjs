@@ -38,6 +38,7 @@ import os from 'node:os';
 
 import { olderState, refused } from './autostart.mjs';
 import { portOwnerAsync, userPort } from './proc.mjs';
+import { tokenAgain } from './token.mjs';
 
 export const LISTENER_ROUTE = '/agent/listener';
 const LISTENER_TIMEOUT_MS = 3000;
@@ -141,6 +142,9 @@ export function pinnedUrl(url) {
   return `${parsed.protocol}//${address.includes(':') ? `[${address}]` : address}${parsed.port ? `:${parsed.port}` : ''}${rest}`;
 }
 
+/** Whether two URLs name one service, however each writes the address of this computer. */
+export const sameService = (one, other) => pinnedUrl(one) === pinnedUrl(other);
+
 /**
  * One connection for a check and the requests it guards (checkListener's
  * `connection`, then requestOn): its agent opens one socket and never
@@ -168,10 +172,17 @@ export function listenerConnection(url) {
  * A request on `connection` (listenerConnection; null: a connection of its
  * own). Resolves `{status, headers, body}` (body a Buffer); rejects on a
  * transport error, when `signal` aborts, and beyond `maxBytes` of answer
- * (`ERESPONSE_TOO_LARGE`).
+ * (`ERESPONSE_TOO_LARGE`). The error's `sent` says whether the request may
+ * have left: it is not set while no connection to the service was open.
  */
 export function requestOn(connection, url, { method = 'GET', headers = {}, body, signal, maxBytes = 16 * 1024 * 1024 } = {}) {
-  return new Promise((resolve, reject) => {
+  return new Promise((resolve, refuse) => {
+    let sent = false;
+    // An abort's reason can be shared by several requests, so `sent` is never taken back.
+    const reject = (error) => {
+      if (sent && error && typeof error === 'object') error.sent = true;
+      refuse(error);
+    };
     let target;
     try {
       target = new URL(url);
@@ -179,7 +190,8 @@ export function requestOn(connection, url, { method = 'GET', headers = {}, body,
       reject(error);
       return;
     }
-    const client = target.protocol === 'https:' ? https : http;
+    const secure = target.protocol === 'https:';
+    const client = secure ? https : http;
     const payload = body === undefined || body === null ? null : Buffer.from(body);
     const request = client.request(target, {
       method,
@@ -207,6 +219,11 @@ export function requestOn(connection, url, { method = 'GET', headers = {}, body,
       response.on('end', () => resolve({ status: response.statusCode ?? 0, headers: response.headers, body: Buffer.concat(chunks) }));
     });
     request.on('error', reject);
+    request.on('socket', (socket) => {
+      // A socket kept from an earlier request is open already.
+      if (!socket.connecting) sent = true;
+      else socket.once(secure ? 'secureConnect' : 'connect', () => { sent = true; });
+    });
     if (payload) request.end(payload);
     else request.end();
   });
@@ -252,7 +269,8 @@ function askListener(url, challenge, timeoutMs, signal, agent) {
  * @returns {Promise<{ok: true, url: string}
  *   | {ok: false, kind: 'older'|'foreign'|'no-token'|'no-answer', why: string}
  *   | {ok: false, refused: Error, why: string}>}
- *   never rejects. `url`: the base URL the request must use (pinnedUrl).
+ *   never rejects. `url`: the base URL the request must use (pinnedUrl);
+ *   `settings.token` is then the token that was proved, which the request sends.
  *   `kind`: `older`, it does not answer the check (a service from before it,
  *   or another program); `foreign`, it answered without this user's token
  *   (another user's service or program, or a service with another token);
@@ -281,9 +299,18 @@ export async function checkListener(settings, { timeoutMs = LISTENER_TIMEOUT_MS,
     return { ok: false, kind: 'no-token', why: 'no token is known for it yet (the service creates <data-dir>/token on its first start), so no program on its port can be checked' };
   }
   if (answer.status === 200) {
-    const want = Buffer.from(listenerProof(settings.token, address, port, challenge), 'utf8');
     const got = Buffer.from(String(answer.proof ?? ''), 'utf8');
-    if (got.length === want.length && timingSafeEqual(got, want)) return { ok: true, url };
+    const proves = (token) => {
+      const want = Buffer.from(listenerProof(token, address, port, challenge), 'utf8');
+      return got.length === want.length && timingSafeEqual(got, want);
+    };
+    if (proves(settings.token)) return { ok: true, url };
+    // The service may have made a new token since this program read it.
+    const token = tokenAgain(settings);
+    if (token && proves(token)) {
+      settings.token = token;
+      return { ok: true, url };
+    }
   }
   if (answer.status === 200 || answer.status === 400) {
     return { ok: false, kind: 'foreign', why: 'it answered the check without this user\'s token: another user\'s QuoteMem or program, or a service with another token, holds the port' };
@@ -301,8 +328,10 @@ export async function checkListener(settings, { timeoutMs = LISTENER_TIMEOUT_MS,
  */
 export async function describeRefusal(settings, verdict, { env = process.env, ownerOf = portOwnerAsync } = {}) {
   const head = `no token and no memory data were sent to ${settings.url}: the program on its port is not shown to be this user's QuoteMem service: ${verdict.why}.`;
-  const ownPort = `QUOTEMEM_URL=http://127.0.0.1:${userPort(env)} in ~/.quotemem/env and in the environment Claude Code, Codex and DSH start in (its plugins then start its own service there)`;
-  if (verdict.kind === 'no-token' || verdict.kind === 'no-answer') return head;
+  const ownPort = `QUOTEMEM_URL=http://127.0.0.1:${userPort(env)} in ~/.quotemem/env (the plugins then start the service there)`;
+  const otherProgram = `stop it, or give QuoteMem a port of its own: ${ownPort}`;
+  if (verdict.kind === 'no-token') return `${head} If it is a service you started with a token of its own, name that token's file in QUOTEMEM_TOKEN_FILE. If it is another program, ${otherProgram}.`;
+  if (verdict.kind === 'no-answer') return `${head} If it says nothing in a minute either, ${otherProgram}.`;
   let owner = null;
   try {
     const parsed = new URL(pinnedUrl(settings.url));
@@ -316,7 +345,7 @@ export async function describeRefusal(settings, verdict, { env = process.env, ow
     : 'stop the `quotemem serve` you started (in its terminal or service manager; no plugin started it, so `npx quotemem stop` cannot) and start the current release, for example `npx quotemem serve` or `uvx quotemem@latest serve`';
   if (owner?.mine) {
     return verdict.kind === 'older'
-      ? `${head} It runs as this user: if it is a QuoteMem service from before an upgrade, ${restart}.`
+      ? `${head} It runs as this user: if it is a QuoteMem service from before an upgrade, ${restart}. If it is another program, ${otherProgram}.`
       : `${head} It runs as this user, so its token differs from this user's: use the service's own token (its <data-dir>/token, or the QUOTEMEM_TOKEN it was started with) in QUOTEMEM_TOKEN_FILE or QUOTEMEM_TOKEN.`;
   }
   if (owner) return `${head} It runs as another user (${owner.owner}): two people signed in at once need a port each. Give this user its own: ${ownPort}.`;

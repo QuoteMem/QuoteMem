@@ -1,6 +1,11 @@
-"""Coordinate process-local caches that retain user text."""
+"""Coordinate process-local caches that retain user text.
 
-from collections.abc import Callable, Iterator
+The epoch is one counter of the process: a cache keyed by text cannot tell whose text it holds,
+so every privacy change clears them all. A change says which scopes it touched. Work done for
+one scope ends with a change of that scope alone (`moved`).
+"""
+
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -21,6 +26,10 @@ thread the collection runs, also inside `advance`, `owned` or `_discard` while t
 holds this lock."""
 _advance_lock = Lock()
 _epoch = 0
+_moved_all = 0
+"""The epoch of the last change that named no scope."""
+_moved: dict[str, int] = {}
+"""The epoch of the last change of each scope since `_moved_all`."""
 _clears: dict[int, Callable[[], None]] = {}
 
 
@@ -45,23 +54,47 @@ class _Memoized(Protocol[_P, _R_co]):
     def __call__(self, *args: _P.args, **kwargs: _P.kwargs) -> _R_co: ...
 
 
+class Crossed(RuntimeError):
+    """A privacy change of a scope crossed a reading of its text. The reading is void: it says
+    nothing about the text, not even that nothing is there."""
+
+    def __init__(self) -> None:
+        super().__init__("A privacy change of its scope crossed a reading")
+
+
 def current() -> int:
     """Return the current process privacy epoch."""
     with _state_lock:
         return _epoch
 
 
-def advance() -> int:
+def moved(since: int, scope_id: str) -> bool:
+    """Whether a privacy change touched a scope's text after the epoch ``since``. Text without
+    a scope (an empty id) may be anyone's: every change touches it."""
+    with _state_lock:
+        return since < (max(_moved_all, _moved.get(scope_id, 0)) if scope_id else _epoch)
+
+
+def advance(scopes: Iterable[str] | None = None) -> int:
     """Advance the epoch, clear its registered caches, and return the new epoch.
+
+    Args:
+        scopes: The ids of the scopes the change touched; None touches every scope.
 
     Raises:
         ExceptionGroup: One or more cache clears failed. All clears are attempted.
     """
-    global _epoch
+    global _epoch, _moved_all
+    touched = None if scopes is None else tuple(scopes)
     with _advance_lock:
         with _state_lock:
             _epoch += 1
             epoch = _epoch
+            if touched is None:
+                _moved_all = epoch
+                _moved.clear()
+            else:
+                _moved.update(dict.fromkeys(touched, epoch))
             clears = tuple(_clears.values())
         errors: list[Exception] = []
         for clear in clears:

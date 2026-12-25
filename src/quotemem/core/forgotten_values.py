@@ -18,6 +18,9 @@ commit either finished before the sweep read the store (the sweep removes what i
 or checks the mark itself. A part ordered after a mark was checked when it was ordered, so
 an occurrence it still shows was said after the mark.
 
+The same rules say where a value stands in the person's own words that a forget may not
+leave (`ForgottenValues.left_marks`, ``ForgetOwner._as_left``).
+
 Withheld bytes are filled and sealed in the same commit (``store.withheld_bytes``) with the
 reason ``forgotten_value``. A store whose folder never kept secrets has no port and takes
 none of these steps. A store that kept secrets needs its port to store an Add
@@ -26,7 +29,7 @@ none of these steps. A store that kept secrets needs its port to store an Add
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Final, Protocol
 
@@ -35,7 +38,6 @@ from quotemem.core.errors import QuoteMemError
 PORT_MARKER: Final = "kept-values.json"
 """Written in a store's directory once its folder keeps secrets: the store then needs its
 port (`require_port`) to store an Add."""
-WITHHELD_REASON: Final = "forgotten_value"
 
 
 class ForgottenValues(Protocol):
@@ -61,6 +63,24 @@ class ForgottenValues(Protocol):
         names, ``quotes`` each quoted part with the quote's byte range, ``parts`` every part
         of the messages its quotes cite."""
         ...
+
+    def left_marks(self, scope_id: str, text: str) -> Sequence[Mark]:
+        """Where a value stands in ``text``, the person's words, that the store may not keep
+        for good: apart and in order."""
+        ...
+
+
+type Mark = tuple[int, int, str]
+"""The characters of a text where a value stands, and the mark that takes its place."""
+
+
+def marked(text: str, marks: Iterable[Mark]) -> str:
+    """``text`` with each of ``marks`` in its place."""
+    out, cursor = list[str](), 0
+    for start, end, mark in marks:
+        out.extend((text[cursor:start], mark))
+        cursor = end
+    return "".join((*out, text[cursor:]))
 
 
 def require_port(directory: Path | None, port: ForgottenValues | None) -> None:

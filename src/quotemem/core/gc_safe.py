@@ -12,16 +12,44 @@ the section it interrupted. No such callback may take a lock.
 ``IdentityMemo`` keeps values tied to a live object's lifetime with a callback
 that takes no lock. ``CheckedLock`` turns any remaining re-entry of a lock by
 its own holder into a loud ``RuntimeError`` instead of a silent deadlock.
+
+``collector_paused`` keeps the automatic collector out of a step that only builds.
 """
 
 from __future__ import annotations
 
+import gc
 import threading
 from collections import deque
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from operator import attrgetter
 from typing import Final, cast
 from weakref import ReferenceType, ref
+
+
+@contextmanager
+def collector_paused() -> Iterator[None]:
+    """Run a block that builds many lasting objects without automatic collections.
+
+    Each full collection visits every object built so far and finds them all alive. A cycle
+    that dies inside the block is reclaimed by the first collection after it, or by
+    `collect_if_paused`.
+    """
+    if not gc.isenabled():
+        yield
+        return
+    gc.disable()
+    try:
+        yield
+    finally:
+        gc.enable()
+
+
+def collect_if_paused() -> None:
+    """Reclaim the cycles a paused collector left, before a step that needs their memory."""
+    if not gc.isenabled():
+        gc.collect()
 
 
 class CheckedLock:

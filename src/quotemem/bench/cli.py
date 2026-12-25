@@ -710,10 +710,7 @@ def main() -> int:
         if len(matches) != 1:
             raise QuoteMemError("dataset_invalid", "The source variant must resolve exactly once")
         if options.command == "download":
-            with httpx.Client(
-                timeout=httpx.Timeout(30.0, connect=10.0), follow_redirects=True
-            ) as client:
-                download_dataset(matches[0], options.dataset, client)
+            download_dataset(matches[0], options.dataset)
         corpus = load_dataset(options.dataset, matches[0])
         if options.conversation_ids is not None:
             corpus = select_conversations(corpus, options.conversation_ids)

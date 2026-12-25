@@ -35,6 +35,12 @@ def readable_text(text: str, byte_start: int, ranges: Iterable[tuple[int, int]])
     return raw.decode("utf-8")
 
 
+def says(text: str) -> bool:
+    """Whether what a forget leaves of a text still says something: its punctuation says
+    nothing, so nothing reads it or asks a model about it."""
+    return any(map(str.isalnum, text))
+
+
 def remainder_text(text: str, byte_start: int, ranges: Iterable[tuple[int, int]]) -> str:
     """What a part's remainder is embedded and found by: its readable text, its runs of
     blanks made one ("Correction: last month I moved to Xiamen, and I live in Xiamen now.")."""

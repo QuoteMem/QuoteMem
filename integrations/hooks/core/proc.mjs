@@ -325,7 +325,7 @@ function spawnPlain(command, args, { env, cwd, logFile }) {
 // PowerShell could not start it: start the program directly, and say so
 // once (log) and on disk (`mark`, for `quotemem doctor`).
 function startDirectly(command, args, { env, cwd, logFile, log, mark, reason }) {
-  log?.warnOnce?.('detached-direct', `PowerShell could not start a background process (${reason}); it was started directly, so a program that reads this agent's output through a pipe may wait until that process ends`);
+  log?.warnOnce?.('detached-direct');
   if (mark) {
     try {
       fs.mkdirSync(path.dirname(mark), { recursive: true, mode: 0o700 });
@@ -454,13 +454,13 @@ const pending = new Set();
  * holds the inherited handles only while this process lives. A hook whose
  * time ends first exits anyway: its PowerShell, started by a cmd in Node's
  * job but not in it, finishes the start on its own.
- * QUOTEMEM_TEST_LAUNCH_DELAY_MS (tests) makes every start that much later.
+ * QUOTEMEM_TEST_LAUNCH_HOLD (tests) names a file: a start waits while it is there.
  * @returns {Promise<{pid: number|null, on: Function, via?: string, started?: boolean, direct?: boolean}>}
  */
 export function spawnDetachedAsync(command, args = [], options = {}) {
   const task = (async () => {
-    const delay = Number((options.env ?? process.env).QUOTEMEM_TEST_LAUNCH_DELAY_MS ?? process.env.QUOTEMEM_TEST_LAUNCH_DELAY_MS) || 0;
-    if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
+    const hold = (options.env ?? process.env).QUOTEMEM_TEST_LAUNCH_HOLD ?? process.env.QUOTEMEM_TEST_LAUNCH_HOLD;
+    while (hold && fs.existsSync(hold)) await new Promise((resolve) => setTimeout(resolve, 10));
     if ((options.platform ?? process.platform) !== 'win32') return spawnDetached(command, args, options);
     const launch = prepareLaunch(command, args, options, { hook: true });
     const outcome = !fs.existsSync(launch.shell) ? { ran: false, why: 'ENOENT' } : await new Promise((resolve) => {
@@ -534,9 +534,25 @@ export function processStartedAt() {
   return Number.isFinite(origin) && origin <= now && now - origin < 60_000 ? origin : now;
 }
 
+let endsAt = Infinity;
+
+/**
+ * Note when this process has to have ended (ms since the epoch): a hook's own limit, inside
+ * its host's. None of its timers runs during a wait that blocks it, so such a wait asks
+ * timeLeft() how long it may take.
+ */
+export function endBy(at) {
+  endsAt = at;
+}
+
+/** The ms left until the time endBy noted, 0 once it has passed; Infinity without one. */
+export function timeLeft() {
+  return Math.max(0, endsAt - Date.now());
+}
+
 // A file from another host cannot be checked by pid; it counts as abandoned
 // only once it has not been written for this long (longer than any retry wait).
-export const FOREIGN_STALE_MS = 3 * 3_600_000;
+const FOREIGN_STALE_MS = 3 * 3_600_000;
 const BOOT_SLACK_MS = 120_000;
 
 export function bootTime() {
@@ -750,8 +766,8 @@ export function homeDir(env = process.env, platform = process.platform) {
 // shared host) share the default port: the second one's plugins reach the
 // first one's service, which refuses their token. A port of this user's
 // own, the same in every tool: 20000-25999, from the user name and home.
-export const USER_PORT_BASE = 20000;
-export const USER_PORT_COUNT = 6000;
+const USER_PORT_BASE = 20000;
+const USER_PORT_COUNT = 6000;
 
 /** This OS user's own port for the local service (userPort), for a second user of the computer. */
 export function userPort(env = process.env) {

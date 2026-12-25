@@ -128,7 +128,6 @@ from quotemem.core.time_order import RECALL_POLICY_VERSION, TimeOrderV1, read_ti
 from quotemem.core.time_zone import window_instant, window_label
 from quotemem.core.vector_score import UnitRows, UnitVector, cosine, unit_array, unit_vector
 
-LEXICAL_PIPELINE_VERSION = "memory-statement-keywords-categories-nfkc-casefold-v2"
 EXPLICIT_DATE_WEIGHT = Decimal("0.6")
 """RRF weight of the explicit-date vote: a query that writes a calendar day
 or month ranks the documents that date names by one more vote, so a question
@@ -154,15 +153,6 @@ carries it once. A factor of 0.5 places most marked memories below the 100th
 hit, which helped choice questions about the user's own preferences and
 sensitive information more than 0.75 did. A read without choices ranks exactly
 as before."""
-CHOICE_READ_ONCE = True
-"""A plain read that carries answer choices delivers each event once.
-
-As for an aggregating read (`quotemem.core.recall_spread.one_per_event`), a memory whose
-quoted parts are all delivered as Evidence is passed over and the freed slots go to
-the next candidates; unlike it, the relevance order is kept (no session spread).
-This helps choice questions about forget requests and sensitive information. Reads
-without choices rank exactly as before: delivering every read once hurt
-contradiction-resolution and abstention questions."""
 OPTION_RESERVED_SLOTS = 2
 """Hits a plain read with answer choices reserves for each choice's own best matches.
 
@@ -948,9 +938,9 @@ def _per_event(
 ) -> list[_Scored]:
     """Deliver each event of a read once; spread an aggregating read's first slots over sessions.
 
-    See `quotemem.core.recall_spread`. A choice read (`CHOICE_READ_ONCE`) or a participant
-    read (``spread`` False) keeps its relevance order; a participant read (``refill``)
-    gives the slots no other candidate takes to the memories it passed over.
+    See `quotemem.core.recall_spread`. A choice read or a participant read (``spread``
+    False) keeps its relevance order; a participant read (``refill``) gives the slots no
+    other candidate takes to the memories it passed over.
     """
 
     def part_of(member: _Scored) -> str | None:
@@ -1363,10 +1353,14 @@ def recall_pure(
                     others,
                 )
             spread = mode == "plain" and aggregate_query(query.query)
-            # A choice read (`CHOICE_READ_ONCE`) or a read about a named participant shows
-            # each event once, in relevance order (no session spread).
+            # A read that carries answer choices or names a participant shows each event
+            # once, in relevance order (no session spread): a memory whose quoted parts are
+            # all delivered as Evidence is passed over and the next candidates get its slot.
+            # This helps choice questions about forget requests and sensitive information.
+            # Other plain reads stay as ranked: delivering every read once hurt
+            # contradiction-resolution and abstention questions.
             once = mode == "plain" and not spread and (
-                (CHOICE_READ_ONCE and prepared.choice_read) or prepared.participant_read)
+                prepared.choice_read or prepared.participant_read)
             ordered = spread and order_query(query.query) and not recalls_assistant(query.query)
             pool = [member for member in candidates if kept(member)]
             if (rerank is not None and mode == "plain" and summary
@@ -1403,7 +1397,7 @@ def recall_pure(
                 )
                 if covered is not selected:
                     # A reserved memory whose parts are already delivered is passed over
-                    # and the displaced selections refill its slot (`CHOICE_READ_ONCE`).
+                    # and the displaced selections refill its slot.
                     selected = _per_event(covered, query.top_k, sources, spread=False,
                                           refill=False)
             if mode == "plain":
@@ -1534,7 +1528,7 @@ class _AgentScope:
         facts: The stated candidates less the user parts that state no fact (`fact_free`).
         said: The user parts of ``facts``.
         readings: Each allowed memory's and user part's query-independent reading.
-        store: Each stated memory's `AgentHit` at the read's time: what `standing` reads.
+        store: Each stated memory's `AgentHit` at the read's time: what `StandingReader` reads.
     """
 
     allowed: list[_Document]
@@ -1921,7 +1915,7 @@ def recall_interactive(
     - ``2 * depth`` candidates are selected by MMR (with exact quote folding). The
       memories quoting a selected user part join it (`draw_quoting`): at the part's score
       when none of them is ``current``, else each from `RELEVANCE_FLOOR` with its own; a part
-      all of whose memories are ``past`` is dropped. What `standing` reads from the whole scope as
+      all of whose memories are ``past`` is dropped. What `StandingReader` reads as
       replacing or possibly replacing a selected memory joins it with its score, and
       `recency_order` puts it directly above. A hit whose score is below `RELEVANCE_FLOOR`
       is dropped, whether the query chose it or it joined another (the factors above can
@@ -2152,7 +2146,7 @@ def recall_interactive(
             return store.get(key) or _at(readings[("memory", key)], now, held=held_then)
 
         def statuses(keys: Iterable[str], known: Standing | None = None) -> Standing:
-            """The standing of the memories of ``keys`` (each memory's own, `standing`)."""
+            """Each memory's status and replacers from `StandingReader.read`."""
             asked_keys = [key for key in dict.fromkeys(keys)
                           if known is None or key not in known.status]
             read = standings.read([hit_of(key) for key in asked_keys])
@@ -2461,11 +2455,11 @@ _READINGS_LOCK: Final = threading.Lock()
 class _Standings:
     """The scope's memories at one set of ended validities, and every status read there.
 
-    A memory's status depends on the scope alone (`standing`), so each one read is kept for
+    A memory's status depends on the scope alone (`StandingReader`), so each one read is kept for
     the later Searches of the root. The reader compares a state memory only with the rows
     within its reach (`_ScopeReading.reach`): a ``past`` one (`ended`) with every newer
     state memory, a live one with every newer user part stating a change (`AgentHit.cue`),
-    whose cosine with it reaches `CORRECTION_COSINE`, with that cosine. `standing` compares
+    whose cosine with it reaches `CORRECTION_COSINE`, with that cosine. `StandingReader` compares
     a past memory only with newer state memories and a live one only with newer such parts
     no memory quotes, and every other such row is below the threshold, so each status and
     replacer is the one a reader comparing every row reads.
@@ -2496,7 +2490,7 @@ class _Standings:
         return self._reading.similar(first, others, past=self._past(first))
 
     def read(self, asked: Sequence[AgentHit]) -> Standing:
-        """The status and replacers of each asked memory (`standing`), each read once.
+        """The status and replacers of each asked memory (`StandingReader`), each read once.
 
         Every hit asked about must be this scope's own at these validities.
         """
@@ -2587,9 +2581,8 @@ class _ScopeReading:
         self._vectors = {document.key[1]: document.value.vector for document in scope.facts
                          if document.value.vector is not None}
         store = scope.store
-        # What `standing` compares a memory with, by ascending support (`StandingReader`
-        # compares a memory only with newer ones): a past one the state memories, a live
-        # one the user parts stating a change (only a part has a cue).
+        # By ascending support, `StandingReader` compares a past memory with newer
+        # state memories and a live one with newer user parts stating a change.
         members = sorted((hit for hit in (*store.values(), *self.parts)
                           if hit.key in self._vectors), key=lambda hit: hit.support)
         self._lines = {past: ([hit.key for hit in line], [hit.support for hit in line])
@@ -2972,7 +2965,7 @@ def agent_listing(
     it (`StandingReader` over the stated memories and the user parts that state a fact),
     so it is the ``Status:`` line a Search delivering the memory shows.
 
-    `standing` compares a memory's vector only with newer state memories (when it is
+    `StandingReader` compares a memory's vector only with newer state memories (when it is
     ``past``) or with newer user parts that state a change (when it is live), and decides
     by `CORRECTION_COSINE` alone. So the statuses are read as Search reads them
     (`_ScopeReading`): each batch of memories takes, in one matrix product, only its

@@ -169,8 +169,9 @@ it in `core/`.
   commands (`/…`), `!` shell escapes, acknowledgements such as "ok", and
   prompts that Claude Code submits itself (background task reports and other
   messages wrapped in one element, such as `<task-notification>`). Secrets in
-  the formats the core lists are redacted before anything is written or sent,
-  unless the service keeps secrets (`QUOTEMEM_PRIVACY_DATA=keep`).
+  the formats the core lists, email addresses and phone numbers are redacted
+  before anything is written or sent, unless the service on this computer
+  keeps privacy data (`QUOTEMEM_PRIVACY_DATA=keep`).
 - **Subagents.** Hooks that fire inside a subagent (their input has an
   `agent_id`) are ignored unless `QUOTEMEM_INCLUDE_SUBAGENTS=1`.
 - **Interrupted turns.** When you interrupt a turn, `Stop` does not run; the
@@ -194,7 +195,9 @@ it in `core/`.
   forget takes longer than `QUOTEMEM_FORGET_TIMEOUT_MS` (1.8 s by default,
   at most 2.5 s), the note says it will finish in the background, and the
   next message says how it ended.
-  `QUOTEMEM_FORGET=off` leaves forgetting to the explicit tools.
+  With `QUOTEMEM_FORGET=off` the plugin starts no forget itself. The service
+  still carries out a request it finds in a conversation it saves, and a
+  later message reports it.
 - **Session ids.** The service sees `claude-code:<session_id>` for the
   automatic layer and `claude-code-mcp-…` for explicit tool calls.
 
@@ -215,19 +218,13 @@ starts Claude Code. The most useful ones:
 | `QUOTEMEM_IDLE_FLUSH_MS` | `300000` | A session idle this long has its pending turns saved |
 | `QUOTEMEM_INCLUDE_SUBAGENTS` | off | Also capture and recall in subagents |
 | `QUOTEMEM_STATE_DIR` | `${CLAUDE_PLUGIN_DATA}/state` | The local queue and logs |
-| `QUOTEMEM_DEBUG` | off | More lines in the log |
+| `QUOTEMEM_DEBUG` | off | More lines, in `quotemem.debug.log` |
 
 ## See what is remembered
 
 Ask Claude, for example "what do you remember about me?": it lists the
-memories with the `quotemem_memories` tool. In a terminal,
-`quotemem memories` (or `npx quotemem memories`) prints each memory's status,
-statement, dates and quotes; `--json` prints the same list as JSON, and
-`--status current|past|possibly_outdated|all` and `--user` choose what to list.
-`quotemem memories --html memories.html` writes one local, read-only page
-with a search box: it holds no token, loads nothing from the network and only
-you can read it. These only read the memory, from the running service or,
-when it is stopped, from its data folder. Forgotten memories never appear.
+memories with the `quotemem_memories` tool. In a terminal, run
+[`quotemem memories`](https://github.com/QuoteMem/QuoteMem/blob/main/docs/cli.md#see-what-is-remembered).
 
 ## Check the installation
 
@@ -238,11 +235,13 @@ claude plugin details quotemem@quotemem
 It should list five hooks and the `quotemem` MCP server; `/mcp` inside a
 session shows the server's tools. The plugin keeps its queue and its log in
 `~/.claude/plugins/data/quotemem-quotemem/state/`. `quotemem.log` there holds
-warnings only (status codes, counts and request ids, never message text or
-the token). A line such as `automatic memory is off: no token` means no
+warnings only (status codes, counts, the numbers of queued batches and the
+ids the service gave its requests, never message text or the token). A line such as `automatic memory is off: no token` means no
 token was found and `npx quotemem setup` was not run. `npx quotemem status`
-shows whether the memory service runs; its own log is
-`~/.quotemem/service.log`. Uninstalling the plugin deletes this folder, including
+shows whether the memory service runs, and `npx quotemem report` writes a file
+about what it did and what failed, for an issue
+([Report a problem](https://github.com/QuoteMem/QuoteMem/blob/main/docs/service.md#report-a-problem)).
+Uninstalling the plugin deletes this folder, including
 batches not yet sent, unless you pass `--keep-data`.
 
 ## Development

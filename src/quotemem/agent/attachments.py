@@ -281,6 +281,9 @@ def changes(db: sqlite3.Connection, user: str, view: LiveMoments, index: Passage
             # Another memory may stop quoting these exact bytes. Refresh the rebuild
             # hint without treating a change in uniqueness as a change of support.
             changed |= old.unique != (index[found.locators] is not None)
+            # The hint holds a digest of the memory's words. It follows them where they changed
+            # with no new version (``api.remove_kept``).
+            changed |= not old.unique and old.tie != _tie(target, found)
             if target != memory or revision != found.revision_id:
                 changed = True
                 if forgot:

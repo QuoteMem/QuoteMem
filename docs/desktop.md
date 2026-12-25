@@ -1,13 +1,13 @@
 # The desktop app
 
-**From 0.6.1 or 0.6.2, keep your folder.** Quit the app and open the new
-one: it opens the same data folder as it is.
+**From 0.6.1 or later, keep your folder.** Choose **Stop memory service** in
+the menu of the QuoteMem icon and open the new app: it opens the same data
+folder as it is.
 
-**From 0.6.0 or an earlier release, start with an empty folder. Import your
-conversations.** Before opening the new app, quit connected tools and stop
-the old service. Move the old [data folder](#where-things-are) aside and keep
-it separate. Replacing the app leaves that folder in place. After setup, use
-[the import command](service.md#import-past-conversations) to read saved Claude Code, Codex or Cursor chats.
+**From 0.6.0 or an earlier release, [start with an empty
+folder](service.md#start-fresh).** Replacing the app leaves the old
+[data folder](#where-things-are) in place, so move it aside before you open the
+new app.
 
 The desktop app is for people who use an AI app such as WorkBuddy, Claude
 Desktop, Cherry Studio or Cursor, and have no Python, Node or terminal. It
@@ -28,7 +28,7 @@ npm package and uv ([Quick start](../README.md#quick-start)).
 The files are built by GitHub Actions from the release tag. They hold the
 release's own Python package and npm package, unchanged, with a Python
 (python-build-standalone) and the official Node. QuoteMem downloads more only
-when you choose it: the [local embedding model](configuration.md#run-qwen3-embeddings-on-this-computer),
+when you choose it: the [local embedding model](configuration.md#embeddings-on-this-computer),
 a [place for Parallel City](cli.md#manage-parallel-city-places) or, on Windows, the
 [tools for 3D models](cli.md#build-3d-models-of-places-from-your-photos).
 The memories stay on your computer; the model calls go to your
@@ -56,6 +56,8 @@ Apple notarization. See the first-opening instructions below.
 6. 卸载：Windows 双击 `Uninstall QuoteMem.exe`（或在 QuoteMem Settings 页面底部点
    “卸载 QuoteMem…”），再删除文件夹；Mac 打开 QuoteMem Settings，点页面底部的
    “卸载 QuoteMem…”并确认，QuoteMem 和 QuoteMem Settings 会移到废纸篓。记忆和设置会保留。
+7. 升级：先在 QuoteMem 图标的菜单里选“停止记忆服务”，再换成新版本，记忆会保留。
+   从 0.6.0 或更早的版本升级时，请先移走旧的[数据文件夹](#where-things-are)，用空文件夹开始。
 
 ## Windows
 
@@ -94,9 +96,10 @@ In the `QuoteMem` folder:
 `QuoteMem.exe signin`. It starts the service and opens nothing. No
 administrator rights are needed.
 
-**Replace the Windows app.** Follow the empty-folder steps above first.
-Extract the new ZIP to a separate folder and open its `QuoteMem.exe`.
-Check your sign-in and connected apps in Settings.
+**Replace the Windows app.** Right-click the QuoteMem icon and choose
+**Stop memory service** (停止记忆服务). From 0.6.0 or earlier, also follow the
+empty-folder steps above. Extract the new ZIP to a separate folder and open its
+`QuoteMem.exe`. Check your sign-in and connected apps in Settings.
 
 **Remove.** Double-click `Uninstall QuoteMem.exe` in the `QuoteMem` folder
 and click **Yes** (是). It stops the service, removes the sign-in entry, and
@@ -153,9 +156,9 @@ asks about it as it did for QuoteMem. Dismiss that dialog with **Done** or
 **Cancel**, then click **Open Anyway** separately for QuoteMem Settings.
 
 **Replace the Mac app.** Control-click the menu bar icon and choose
-**Stop memory service** (停止记忆服务). Follow the empty-folder steps above.
-Open the new disk image and replace the apps in Applications before opening
-QuoteMem.
+**Stop memory service** (停止记忆服务). From 0.6.0 or earlier, also follow the
+empty-folder steps above. Open the new disk image and replace the apps in
+Applications before opening QuoteMem.
 
 **Remove.** Open **QuoteMem Settings**, click **Uninstall QuoteMem…**
 (卸载 QuoteMem…) at the bottom of the page, and confirm with **Uninstall**. It
@@ -206,8 +209,9 @@ in Chinese or English; the button at the top switches.
   Model Studio (DashScope); memories are saved in seconds. **Careful**: the
   same models with thinking on; slower, and thinking is billed. **Local**:
   the chat model of Fast, with Qwen3 embeddings on this computer (about
-  665 MB, downloaded once). **Custom**:
-  any OpenAI-compatible chat and embedding endpoints. The presets are the
+  665 MB, downloaded once; the page shows how far it is). **Custom**:
+  any OpenAI-compatible chat and embedding endpoints; a server on this
+  computer needs no key. The presets are the
   `fast` and `default` presets of `quotemem setup`
   ([Use with your agents](agents.md)).
 - **API key.** A Model Studio key from
@@ -215,7 +219,7 @@ in Chinese or English; the button at the top switches.
   region). A DeepSeek platform key or an international Model Studio key is
   refused. Model Studio bills your own account. A saved key is kept when you
   leave the field empty.
-- **Check key.** Calls each model once. It says "Key works.", or why not: a
+- **Check key.** Calls each model once. It says "Both models answer.", or why not: a
   refused key, an overdue account (Arrearage), a rate limit or refused
   settings.
 - **Review.** How new memories are checked against the stored ones; fixed
@@ -228,8 +232,10 @@ in Chinese or English; the button at the top switches.
 - **Start at sign-in.** Ticked the first time.
 - **Save and start** (保存并启动). Saves the settings to
   `~/.quotemem/service.env` (readable by you only), connects or disconnects
-  the apps, starts the memory service, and opens the memory console. It then
-  shows what to do in each connected app.
+  the apps, starts the memory service (again, when it runs with other
+  settings), and opens the memory console. It then shows what to do in each
+  connected app. Models chosen earlier in the memory console give way to what
+  you save here.
 - **Uninstall** (卸载), in the desktop app only. **Uninstall QuoteMem…** at the
   bottom of the page removes QuoteMem from this computer: on a Mac after you
   confirm on the page (see **Remove** under [Mac](#mac)), on Windows through
@@ -268,11 +274,11 @@ If the service is not running, the first tool call starts it.
 | Cherry Studio | none: it keeps its servers in its own store | Settings > MCP Servers > Add Server > Import from JSON, paste the entry the page shows, save, and turn it on |
 
 A file is changed only when the app's folder exists. Everything else in it is
-kept, and its first original copy is kept as `<file>.quotemem.bak`. A file
+kept, and its text from before QuoteMem is kept as `<file>.quotemem.bak`. A file
 that is not plain JSON (with comments, for example) is never rewritten: the
 page shows the entry to add by hand. Each change is recorded in
-`~/.quotemem/connected.json`, and removing QuoteMem takes out only entries it
-wrote and that nobody changed since.
+`~/.quotemem/connected.json`. Removing QuoteMem takes out only the entries
+that start this copy of it, or a copy that is gone.
 
 ### WorkBuddy
 
@@ -296,33 +302,44 @@ You can also ask outright: "用 quotemem 记住……" (remember with quotemem) 
 
 ### How much is automatic
 
-In these apps memory works through the MCP tools: the app's model decides when
-to call them. The terminal agents in [Use with your agents](agents.md) save
-and recall every conversation through their hooks; these apps have no hooks,
-so a conversation is saved only when the model calls `quotemem_add`.
+In WorkBuddy, Claude Desktop and Cherry Studio memory works through the MCP
+tools: the app's model decides when to call them, so a conversation is saved
+only when the model calls `quotemem_add`. Cursor also gets hooks, which save
+every conversation ([what they do](agents.md#install-matrix)).
 
 ## Behind a proxy
 
+Calls to a model server on this computer never go through a proxy.
+
 On Windows, when no proxy variable (`HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`)
 is set, the service uses the system proxy only when that proxy is running, and
-never for hosts in the system's bypass list or for this computer. So a proxy
-app that was closed no longer blocks the model calls.
+never for hosts in the system's bypass list. So a proxy app that was closed no
+longer blocks the model calls.
 
 ## Where things are
 
 | What | Where |
 |---|---|
 | Settings and the key | `~/.quotemem/service.env` |
-| Logs | `~/.quotemem/launch.log` (the desktop app), `~/.quotemem/service.log` (the service) |
+| Logs | `log` in the folder of the memories; `~/.quotemem/launch.log` and `~/.quotemem/service.log` (how the app and the service start) |
 | Connected apps | `~/.quotemem/connected.json` |
 | Memories | `~/.local/share/quotemem` (on Windows `C:\Users\<you>\.local\share\quotemem`) |
 
-Uninstalling or replacing the app leaves these files in place. Coming from
-0.6.0 or earlier, keep the old data folder separate. To delete the memories too, see
-[Run the memory service](service.md). The npm plugins of the terminal agents
+Uninstalling or replacing the app leaves these files in place. To delete the
+memories too, see [how to delete a data
+folder](service.md#quickstart-quotemem-serve). The npm plugins of the terminal agents
 on the same computer use the same service: when the desktop app is set up,
 they start it with the desktop app's Python, so `uv` is not needed for them
 either.
+
+## Report a problem
+
+In the console, open **Settings** and click **Save a report file**. Read the
+file, then attach it to an
+[issue](https://github.com/QuoteMem/QuoteMem/issues). It holds no memories,
+messages, names, keys or paths, and QuoteMem does not send it by itself. An
+issue on GitHub is public. When the console does not open, run the `report`
+[command](#commands). More: [Report a problem](service.md#report-a-problem).
 
 ## Commands
 
@@ -352,6 +369,7 @@ same with `Contents/Resources/node/bin/node` and
 ```bat
 node\node.exe app\integrations\cli\quotemem.mjs status
 node\node.exe app\integrations\cli\quotemem.mjs doctor
+node\node.exe app\integrations\cli\quotemem.mjs report
 ```
 
 `quotemem setup --ui`, `quotemem start`, `quotemem autostart on|off|status`,

@@ -17,20 +17,25 @@ reads the stored result and carries out the forget work, all under the Add's own
 and the service lifetime. Until it ends an exact resend answers 202 at once. Afterwards a
 resend reads the stored result (the follow-up is recorded as done, so the forget work is
 not repeated) and answers 200, or answers the failure the background run ended with,
-once and as raised (a ``RecoveryInProgress`` keeps its longer ``Retry-After``); the
-resend after that starts a new background run. A refusal the background run waits out
-(another forget of the user erasing, a pending finalize or a reception that changed
-meanwhile, `TRANSIENT`) is waited out, a little longer each time, and never told: a resend
-that finds a run that ended so starts it again and answers 202. A run started again keeps
-its place in its session's order. Nothing is extracted or stored
-twice: the background run is the same request identity, which the core completes once.
+once and as raised; the resend after that starts a new background run. A refusal the
+background run waits out (a forget or a deletion of the user erasing, a pending finalize or a
+reception that changed meanwhile, `TRANSIENT`) is waited out, a little longer each time, and
+never told: a resend that finds a run that ended so starts it again and answers 202. A run
+started again keeps its place in its session's order. Nothing is extracted or stored twice:
+the background run is the same request identity, which the core completes once.
 
 A run's budget is one request timeout, but an owner queued behind long work can take
 longer. When only that budget ran out, the run waits again under a fresh one, up to
 ``WAIT_ROUNDS`` budgets, so a slow owner is never told as a failure: the resends keep
 answering 202 (``RequestBudget``'s expiry is ``delivery_busy``).
+While the provider does not answer (``RecoveryInProgress``: the Add's owner is paused, its
+messages have no vectors yet, or its forget work gets no answer), the run waits as long as
+that takes and spends none of those budgets, so the Add's forget work follows its memories
+even when nobody resends it.
 An exact resend without ``Prefer: respond-async`` while a run is under way waits for that
-run (`AddFollowups.wait`) instead of completing the Add a second time beside it.
+run (`AddFollowups.wait`) instead of completing the Add a second time beside it, and answers
+such a pause at once. A resend with it is told of the provider (``provider_unavailable``) only
+while the Add has no place in the order yet.
 
 While ``hold`` says so (the agent service's daily spend cap is reached) a run still
 starts: reading a stored result spends nothing, and a model call its forget work would
@@ -39,9 +44,13 @@ make is refused locally by the provider route. A run that fails meanwhile is not
 Add whose forget work needs no model call (one finished before a restart, or a run
 forgotten past ``MAX_REMEMBERED``) still answers its stored result under the cap.
 
-What a background run has done lives in this process only. After a restart an exact
-resend finds the Add complete without a record, starts a new background run and answers
-202; that run carries out the forget work again, which finds nothing already forgotten.
+What a background run has done lives in this process only. The next start of the service
+completes every Add that was saved and not ordered, and every one whose forget work was not done
+(``store.owed_adds``), read before anybody can forget (`AddFollowups.start_all`), so that no Add
+needs a resend, also when a forget overtakes it. A removal of kept privacy data has the forget
+work done that nobody is doing (`AddFollowups.goes_on`). An exact resend of an Add that was complete
+finds it without a record, starts a new background run and answers 202; that run reads the
+settled forget work.
 
 A forget of the same user that commits after an Add's input was saved and before it was
 ordered deletes that input, and the Writer refuses the Add's Run for good
@@ -56,23 +65,26 @@ forget, at most ``MAX_READMISSIONS`` times, and the original request answers tha
 every read of the original id (its result, add-items, Why, its in-chat forget report)
 finds the result under the derived one. The re-admitted messages are an Add after the
 forget like any other: the ``agent`` mode checks them against the scope's forgotten facts.
-A resend whose own attempt meets the refusal (no run known, after a restart) starts the
-same run (`FollowedDispatch.step`).
+A resend whose own attempt meets the refusal (no run known) starts the same run
+(`FollowedDispatch.step`).
 
 Three rules keep a re-admission from doing more than the dropped Add would have:
 
 - A deletion of the user is never undone. ``delete_user`` withdraws consent before it
   forgets, and the core then refuses an Add received before it ``consent_fenced``, which
   is not re-admitted; while a deletion runs, nothing is re-admitted
-  (`FollowupStore.deleting`).
-- The session keeps its order. While a background run of an Add is overtaken, or the
-  user's erase epoch moved since it started (a forget committed; the run may yet be
-  refused), a later Add of the same session is not received: it answers 429
-  ``delivery_busy`` and its resend tries again (`AddFollowups.held_back`). The same holds
-  while such a run ended with a failure that is not final and its Add is not stored. Two
-  overtaken Adds of one session are re-admitted in the order of their first
+  (`FollowupStore.deleting`). An Add belongs to the life of the user it was sent in
+  (`FollowupStore.erasures`): once they are erased, no run of it asks the core again, so what
+  waited for its turn to be re-admitted never reaches the life after.
+- The session keeps its order. While the background run of an earlier Add is overtaken, or
+  the user's erase epoch moved since it started (a forget committed; the run may yet be
+  refused), an Add of the same session first acknowledged after it is not received: it
+  answers 429 ``delivery_busy`` and its resend tries again (`AddFollowups.held_back`). The
+  same holds while such a run ended with a failure that is not final and its Add is not
+  stored. Two overtaken Adds of one session are re-admitted in the order of their first
   acknowledgement: a re-admission also waits for an earlier Add of its session whose run
-  ended so, until that Add is stored.
+  ended so, until that Add is stored. An Add of an earlier life of the user is never stored,
+  so nothing waits for it.
 - An Add whose re-admissions ran out, or that a deletion or consent change refused, is
   refused for good: every resend answers that refusal without a new run, and
   ``/agent/status`` stops counting it in flight (`AddFollowups.refused`).
@@ -86,7 +98,6 @@ from __future__ import annotations
 import contextvars
 import hashlib
 import itertools
-import logging
 import threading
 import time
 from collections import OrderedDict
@@ -97,15 +108,18 @@ from typing import Final, Literal, Protocol
 import anyio
 
 from quotemem.api.bench import AcceptingAddDispatch
+from quotemem.core import service_log
 from quotemem.core.add_outcome import AddOutcomeV1
-from quotemem.core.errors import QuoteMemError
+from quotemem.core.errors import ProviderAway, QuoteMemError, RecoveryInProgress
 from quotemem.core.identity import canonical_json, scope_id
 from quotemem.core.readmission import MAX_READMISSIONS, readmitted_request_id
 from quotemem.core.request_budget import RequestBudget, request_budget
 from quotemem.ingestion.boundary import AddRequestV1
+from quotemem.providers.egress_guard import texts_of
 
 MAX_RUNNING: Final = 64
-"""Background runs at most at once; beyond it an Add waits for its resend to start one."""
+"""Background runs that work at once, each in a thread of its own; the others wait for one of
+these, the Add acknowledged first before the rest (`AddFollowups._launch`)."""
 MAX_REMEMBERED: Final = 4096
 """Finished runs remembered, oldest forgotten first; a forgotten one is simply run again."""
 WAIT_ROUNDS: Final = 12
@@ -116,18 +130,21 @@ OVERTAKEN: Final = "erase_fenced"
 """The Writer's refusal of an Add Run admitted before a forget of its user committed."""
 FINAL_REFUSALS: Final = frozenset({OVERTAKEN, "consent_fenced"})
 """Refusals of an Add's request id that no later run of it can change."""
-TRANSIENT: Final = frozenset({"erasure_in_progress", "finalize_pending", "reception_stale"})
+TRANSIENT: Final = frozenset({
+    "erasure_in_progress", "finalize_pending", "index_rebuilding", "reception_stale"})
 """Failures a background run waits out instead of ending with them: refusals made before any
-model call, which the same request passes once another forget's erasure, a pending finalize
-or a reception that changed meanwhile is over."""
+model call, which the same request passes once a forget or a deletion of the user, a pending
+finalize or a reception that changed meanwhile is over."""
 TRANSIENT_WAIT_SECONDS: Final = 0.25
 """The first wait after a `TRANSIENT` failure; it doubles per failure in a row."""
 TRANSIENT_WAIT_MAX_SECONDS: Final = 2.0
 """The longest wait after a `TRANSIENT` failure."""
+RECOVERY_WAIT_MAX_SECONDS: Final = 5.0
+"""The longest wait before a run looks again whether its paused owner went on."""
+AWAY_WAIT_MAX_SECONDS: Final = 60.0
+"""The longest wait before a run asks a provider again that did not answer it."""
 
 __all__ = ["MAX_READMISSIONS", "AddFollowups", "FollowedDispatch", "FollowupStore"]
-
-_LOG = logging.getLogger(__name__)
 
 type FollowupKey = tuple[str, str, str, str]
 """``(scope_id, session_id, request_id, body digest)``: one exact request. Another body
@@ -152,9 +169,15 @@ def readmitted_request(request: AddRequestV1, admission: int) -> AddRequestV1:
     id and the core replays a result it already stored instead of extracting it again.
     """
     return AddRequestV1.model_validate({
-        **request.model_dump(mode="json"),
+        **request.model_dump(mode="json"), "privacy_data": request.privacy_data,
         "request_id": readmitted_request_id(request.request_id, admission),
     })
+
+
+def _readmissions(request_id: str) -> tuple[str, ...]:
+    """The request ids of every re-admission of an Add."""
+    return tuple(readmitted_request_id(request_id, admission)
+                 for admission in range(1, MAX_READMISSIONS + 1))
 
 
 type AddCoordinate = tuple[str, str, str]
@@ -176,6 +199,16 @@ class FollowupStore(Protocol):
         """The user's erase epoch (each committed forget advances it); None when unread."""
         ...
 
+    def erasures(self, user_id: str) -> int:
+        """How often the user was erased; ``QuoteMemError`` when unread."""
+        ...
+
+
+def _follow(asked: service_log.Request) -> None:
+    """The request served now reads the background work that ``asked`` started."""
+    if (asking := service_log.served()) is not None:
+        asking.follows(asked)
+
 
 @dataclass
 class _Refusal:
@@ -183,27 +216,42 @@ class _Refusal:
 
     coordinate: AddCoordinate
     error: QuoteMemError
+    asked: service_log.Request
 
 
 @dataclass
 class _Run:
     state: Literal["running", "done", "failed"]
     budget: RequestBudget
+    asked: service_log.Request
+    """The request that started it: its lines in the log name it (``first`` is the one that
+    first began the Add's background work)."""
+    began: float = field(default_factory=time.monotonic)
+    request: AddRequestV1 | None = None
+    """The Add to complete, until a thread takes it."""
     user_id: str = ""
     seq: int = 0
     epoch: int | None = None
     """The user's erase epoch when the run started; None when unread."""
+    life: int | None = None
+    """How often the user had been erased when the run started; None when unread."""
     overtaken: bool = False
     """Whether a forget overtook the Add: from its first refusal until the run ends."""
     final: bool = False
     """Whether ``error`` refuses the Add for good (`_Refusal`)."""
     started: float = field(default_factory=time.monotonic)
-    """When it started (``time.monotonic``): it waits at most ``WAIT_ROUNDS`` budgets."""
+    """When its thread took it (``time.monotonic``): it waits at most ``WAIT_ROUNDS`` budgets."""
     expired: bool = False
     """Whether it ended because its ``WAIT_ROUNDS`` budgets passed: that failure is told."""
+    recovering: QuoteMemError | None = None
+    """What its paused owner answers, while the run waits for that owner to go on."""
     outcome: AddOutcomeV1 | None = None
     error: QuoteMemError | None = None
     ended: threading.Event = field(default_factory=threading.Event)
+
+    def of_life(self, life: int | None) -> bool:
+        """Whether its Add may be of this life of its user; an unread life rules none out."""
+        return life is None or self.life in (None, life)
 
 
 class AddFollowups:
@@ -242,7 +290,8 @@ class AddFollowups:
         self._unstored = 0
 
     def running(self) -> int:
-        """Background runs not yet ended: the Adds this process is still completing."""
+        """Background runs not yet ended, those that wait for a thread too: the Adds this
+        process is still completing."""
         with self._lock:
             return sum(run.state == "running" for run in self._runs.values())
 
@@ -263,18 +312,26 @@ class AddFollowups:
         """Whether this Add must wait before it is received: an earlier Add of its session
         runs in the background and is overtaken, or a forget committed since it started
         (it may yet be refused). Receiving this Add first would order it before that
-        Add's re-admission."""
+        Add's re-admission. Earlier is what was first acknowledged before this Add, in this
+        life of the user: two Adds never wait for each other."""
         key = followup_key(request)
         with self._lock:
-            earlier = [run for other, run in self._runs.items() if run.state == "running"
-                       and other[:2] == key[:2] and other[2] != key[2]]
+            place = self._order.get(key)
+
+            def before(other: FollowupKey, run: _Run) -> bool:
+                return other[:2] == key[:2] and other[2] != key[2] and (
+                    place is None or run.seq < place)
+
             now = time.monotonic()
-            ended = [(other, run) for other, run in self._ended()
-                     if other[:2] == key[:2] and other[2] != key[2]
-                     and now < run.started + self._seconds * WAIT_ROUNDS]
+            found = [(other, run) for other, run in self._runs.items()
+                     if run.state == "running" and before(other, run)]
+            found += [(other, run) for other, run in self._ended() if before(other, run)
+                      and now < run.started + self._seconds * WAIT_ROUNDS]
         # A run that ended with a failure that is not final still comes first until its Add
         # is stored (a resend starts it again in its place), within its own waiting time.
-        earlier += [run for other, run in ended if not self._stored_key(other, run)]
+        life = self._life(request.user_id) if found else None
+        earlier = [run for other, run in found if run.of_life(life) and (
+            run.state == "running" or not self._stored_key(other, run))]
         if not earlier:
             return False
         if any(run.overtaken for run in earlier):
@@ -295,13 +352,19 @@ class AddFollowups:
     def reads(self, request: AddRequestV1) -> bool:
         """Whether an Add received now only reads this Add's background run: a resend of
         it while the run runs or after it ended, never the run itself (`ReadingDispatch`)."""
-        return not _IN_RUN.get() and self.known(request)
+        return not self.working() and self.known(request)
+
+    @staticmethod
+    def working() -> bool:
+        """Whether this thread is a background run: its Add was received before."""
+        return _IN_RUN.get()
 
     def runs(self, request: AddRequestV1) -> bool:
-        """Whether a background run of this Add runs now."""
+        """Whether a background run of this Add works on it now: a run that waits for its paused
+        owner has that pause to answer (`wait`)."""
         with self._lock:
             run = self._runs.get(followup_key(request))
-            return run is not None and not run.ended.is_set()
+            return run is not None and not run.ended.is_set() and run.recovering is None
 
     def known(self, request: AddRequestV1) -> bool:
         """Whether a background run of this Add runs or finished (a failure not yet told),
@@ -314,7 +377,10 @@ class AddFollowups:
         """The refusal of an Add refused for good; None otherwise."""
         with self._lock:
             refusal = self._refused.get(followup_key(request))
-            return None if refusal is None else refusal.error
+        if refusal is None:
+            return None
+        _follow(refusal.asked)
+        return refusal.error
 
     def wait(self, request: AddRequestV1, budget: RequestBudget) -> AddOutcomeV1 | None:
         """The result of this Add's background run, once it ends; None when none is known.
@@ -323,7 +389,8 @@ class AddFollowups:
         completing the Add, and its forget work, a second time beside the run.
 
         Raises:
-            QuoteMemError: The failure the run ended with, once; ``delivery_busy`` when the
+            QuoteMemError: The failure the run ended with, once; the pause of its owner, each
+                time while the run waits for it; ``delivery_busy`` when the
                 caller's own budget runs out first.
         """
         key = followup_key(request)
@@ -331,11 +398,15 @@ class AddFollowups:
             run = self._runs.get(key)
             refusal = self._refused.get(key)
         if refusal is not None:
+            _follow(refusal.asked)
             raise refusal.error
         if run is None:
             return None
+        _follow(run.asked)
         while True:
             while not run.ended.wait(min(WAIT_POLL_SECONDS, max(budget.remaining(), 0.001))):
+                if (paused := run.recovering) is not None:
+                    raise paused
                 budget.check()
             with self._lock:
                 if run.state == "done":
@@ -362,23 +433,31 @@ class AddFollowups:
 
         Raises:
             QuoteMemError: The failure the last background run ended with, once; the next
-                call starts a new run. The refusal of an Add refused for good, each time.
+                call starts a new run. The refusal of an Add refused for good, and the provider
+                that gives a waiting Add no vectors, each time.
         """
         key = followup_key(request)
         with self._lock:
             refusal = self._refused.get(key)
             if refusal is not None:
+                _follow(refusal.asked)
                 raise refusal.error
             run = self._runs.get(key)
             if run is not None:
                 if run.state == "done":
+                    _follow(run.asked)
                     self._runs.move_to_end(key)
                     return True
                 if run.state == "running":
+                    _follow(run.asked)
+                    if (paused := run.recovering) is not None and (
+                            paused.code == "provider_unavailable"):
+                        raise paused
                     return False
                 self._retire(key, run)
                 assert run.error is not None
                 if run.final or run.expired or self._stopped or run.error.code not in TRANSIENT:
+                    _follow(run.asked)
                     raise run.error
                 # A failure the run waits out is never told: it starts again (202).
         self.start(request)
@@ -387,9 +466,12 @@ class AddFollowups:
     def start(self, request: AddRequestV1) -> bool:
         """Start a background run of this Add unless one is known.
 
+        A run beyond ``MAX_RUNNING`` waits for a thread, and its resends read it meanwhile as
+        any other. An Add without a run is received again by every resend: with 120 Adds of
+        one user waiting, those receptions took more time than storing the Adds.
+
         Returns:
-            Whether a run of it is known now: False only when none could start (the
-            service is stopping, or ``MAX_RUNNING`` runs are under way).
+            Whether a run of it is known now: False only once the service stops.
         """
         key = followup_key(request)
         with self._lock:
@@ -397,30 +479,78 @@ class AddFollowups:
                 return True
         store = self.store
         epoch = None if store is None else store.erase_epoch(request.user_id)
+        life = self._life(request.user_id)
         with self._lock:
             if key in self._runs or key in self._refused:
                 return True
-            if self._stopped or sum(
-                    entry.state == "running" for entry in self._runs.values()) >= MAX_RUNNING:
+            if self._stopped:
                 return False
             seq = self._order.get(key)
             if seq is None:
                 seq = self._order[key] = next(self._seq)
                 while len(self._order) > MAX_REMEMBERED:
                     self._order.popitem(last=False)
-            run = self._runs[key] = _Run(
-                "running", RequestBudget(self._seconds), user_id=request.user_id,
-                seq=seq, epoch=epoch)
-            self._owed.pop(key, None)
+            asking = service_log.served()
+            asked = service_log.Request(background=True) if asking is None else (
+                service_log.Request(asking.id, background=True))
+            if (earlier := self._owed.pop(key, None)) is not None:
+                asked.follows(earlier.asked)
+            self._runs[key] = _Run(
+                "running", RequestBudget(self._seconds), asked, request=request,
+                user_id=request.user_id, seq=seq, epoch=epoch, life=life)
             self._forget_oldest()
-        thread = threading.Thread(
-            target=contextvars.Context().run, args=(self._run, key, request, run),
-            name="quotemem-add-followup", daemon=True,
-        )
-        with self._lock:
-            self._threads.add(thread)
-        thread.start()
+        self._launch()
         return True
+
+    def goes_on(self, request: AddRequestV1) -> bool:
+        """Have the forget work of a saved Add done (``store.owed_adds``) that a client left or a
+        failed run gave up: an Add without a run gets one, as at a start of the service, and one
+        whose run failed a new one, `AWAY_WAIT_MAX_SECONDS` after that run began.
+
+        Returns:
+            Whether anybody does it. Nobody does once a run of the Add is done, or the Add is
+            refused for good.
+        """
+        key = followup_key(request)
+        with self._lock:
+            if any(run.state == "running" and run.overtaken and other[:2] == key[:2]
+                   and key[2] in _readmissions(other[2]) for other, run in self._runs.items()):
+                return True  # At work under the id of its re-admission.
+            last = self._runs.get(key) or self._owed.get(key)
+            if key in self._refused or last is not None and last.state == "done":
+                return False
+            if last is not None and last.state == "failed":
+                if time.monotonic() < last.started + AWAY_WAIT_MAX_SECONDS:
+                    return True
+                if key in self._runs:
+                    self._retire(key, last)
+        self.start(request)
+        return True
+
+    def start_all(self, requests: Iterable[AddRequestV1]) -> None:
+        """Start the background runs of the Adds that an earlier process did not finish
+        (`start`)."""
+        for request in requests:
+            self.start(request)
+
+    def _launch(self) -> None:
+        """Give each run that waits for a thread its own, while ``MAX_RUNNING`` allows."""
+        started: list[threading.Thread] = []
+        with self._lock:
+            waiting = sorted(((run.seq, key, run) for key, run in self._runs.items()
+                              if run.request is not None), key=lambda each: each[0])
+            for _, key, run in waiting[:max(0, MAX_RUNNING - len(self._threads))]:
+                request, run.request = run.request, None
+                assert request is not None
+                run.budget, run.started = RequestBudget(self._seconds), time.monotonic()
+                thread = threading.Thread(
+                    target=contextvars.Context().run, args=(self._run, key, request, run),
+                    name="quotemem-add-followup", daemon=True,
+                )
+                self._threads.add(thread)
+                started.append(thread)
+        for thread in started:
+            thread.start()
 
     def _held(self) -> bool:
         hold = self.hold
@@ -456,23 +586,32 @@ class AddFollowups:
                 if error.code not in FINAL_REFUSALS:
                     raise
                 exhausted = error.code == OVERTAKEN and admission == MAX_READMISSIONS
+                if error.code == OVERTAKEN and not exhausted:
+                    with self._lock:
+                        run.overtaken = True
+                    self._wait_turn(key, run)
                 # A deletion of the user drops what it found, this Add's input included.
                 if error.code != OVERTAKEN or exhausted or self._deleting(request):
                     with self._lock:
                         run.final = True
                         self._unstored += exhausted
                     raise
-                with self._lock:
-                    run.overtaken = True
-                self._wait_turn(key, run)
-                _LOG.warning("Acknowledged Add overtaken by a forget of its user; admitted "
-                             "again (admission %d of %d)", admission + 1, MAX_READMISSIONS)
+                service_log.fault(service_log.Place.ADD_OVERTAKEN, error,
+                                  restarts=admission + 1)
                 admitted = readmitted_request(request, admission + 1)
         raise AssertionError("unreachable: the last admission returns or raises")
 
     def _deleting(self, request: AddRequestV1) -> bool:
         store = self.store
         return store is not None and store.deleting(request.user_id)
+
+    def _life(self, user_id: str) -> int | None:
+        """How often the user was erased; None when unread. Read outside the lock."""
+        store = self.store
+        try:
+            return None if store is None else store.erasures(user_id)
+        except QuoteMemError:
+            return None
 
     def _stored(self, request: AddRequestV1) -> bool:
         """Whether a result of this exact request id is stored already (a replay)."""
@@ -489,9 +628,8 @@ class AddFollowups:
         store = self.store
         if store is None:
             return False
-        coordinates = [(run.user_id, key[1], request_id) for request_id in (
-            key[2], *(readmitted_request_id(key[2], admission)
-                      for admission in range(1, MAX_READMISSIONS + 1)))]
+        coordinates = [(run.user_id, key[1], request_id)
+                       for request_id in (key[2], *_readmissions(key[2]))]
         try:
             return bool(store.completed_adds(coordinates))
         except QuoteMemError:
@@ -512,7 +650,9 @@ class AddFollowups:
                     *((other_key, other) for other_key, other in self._runs.items()
                       if other.state == "running"), *self._ended())
                     if other.seq < run.seq and other_key[:2] == key[:2]]
-                running = any(other.state == "running" for _, other in earlier)
+            life = self._life(run.user_id) if earlier else None
+            earlier = [(other_key, other) for other_key, other in earlier if other.of_life(life)]
+            running = any(other.state == "running" for _, other in earlier)
             if not running and all(self._stored_key(other_key, other)
                                    for other_key, other in earlier):
                 return
@@ -523,16 +663,29 @@ class AddFollowups:
                 self._changed.wait(min(left, WAIT_POLL_SECONDS))
 
     def _waited(self, request: AddRequestV1, run: _Run) -> AddOutcomeV1:
-        round_no = failures = 0
+        """The synchronous Add, waited for as long as the run may wait.
+
+        Raises:
+            QuoteMemError: The Add's failure; ``consent_fenced`` once the user was erased since
+                the run started, whatever id the Add has by then.
+        """
+        round_no = failures = pauses = 0
         while True:
+            if not run.of_life(self._life(run.user_id)):
+                raise QuoteMemError("consent_fenced", "The user was erased after this Add")
             budget = run.budget
             try:
                 with request_budget(budget):
                     return self._complete(request)
+            except RecoveryInProgress as paused:
+                if not self._recovered(run, paused, pauses):
+                    raise
+                pauses += 1
             except QuoteMemError as error:
                 if self._renewed(run, budget, round_no):
                     round_no += 1
-                    _LOG.info("Background Add completion waits again (round %d)", round_no + 1)
+                    service_log.work(service_log.Place.ADD_PAUSED, done=round_no,
+                                     code=error.code, waits=True)
                     continue
                 if error.code not in TRANSIENT:
                     raise
@@ -542,6 +695,28 @@ class AddFollowups:
                         run.expired = not self._stopped
                     raise
                 failures += 1
+
+    def _recovered(self, run: _Run, paused: RecoveryInProgress, pauses: int) -> bool:
+        """Wait before looking again whether the run's paused owner went on, its provider
+        answers or its forget passes; False once the service stops. The wait spends none of the
+        run's budgets: what cannot go on by itself answers another failure."""
+        away = isinstance(paused, ProviderAway)
+        if away and not pauses:
+            service_log.work(service_log.Place.ADD_PAUSED, code=paused.code, waits=True)
+        began = time.monotonic()
+        until = began + max(paused.pause, min(
+            TRANSIENT_WAIT_SECONDS * 2 ** min(pauses, 16),
+            AWAY_WAIT_MAX_SECONDS if away else RECOVERY_WAIT_MAX_SECONDS))
+        with self._changed:
+            run.recovering = paused
+            while not self._stopped and (left := until - time.monotonic()) > 0:
+                self._changed.wait(left)
+            run.recovering = None
+            if self._stopped:
+                return False
+            run.started += time.monotonic() - began
+            run.budget = RequestBudget(self._seconds)
+            return True
 
     def _waited_out(self, run: _Run, failures: int) -> bool:
         """Wait after a `TRANSIENT` failure (``TRANSIENT_WAIT_SECONDS``, doubled per failure
@@ -556,19 +731,22 @@ class AddFollowups:
 
     def _run(self, key: FollowupKey, request: AddRequestV1, run: _Run) -> None:
         _IN_RUN.set(True)
-        try:
-            outcome = self._completed(key, request, run)
-        except QuoteMemError as error:
-            self._end(key, run, error=error)
-        except Exception as error:  # every failure must end the run
-            _LOG.warning("Background Add completion failed: %s", type(error).__name__)
-            self._end(key, run, error=QuoteMemError(
-                "service_unhealthy", "The background Add completion failed"))
-        else:
-            self._end(key, run, outcome=outcome)
-        finally:
-            with self._lock:
-                self._threads.discard(threading.current_thread())
+        with service_log.serving(run.asked), texts_of(scope_id("user", request.user_id)):
+            try:
+                outcome = self._completed(key, request, run)
+            except QuoteMemError as error:
+                self._end(key, run, error=error)
+            except Exception as error:  # every failure must end the run
+                failed = QuoteMemError("service_unhealthy",
+                                       "The background Add completion failed")
+                failed.__cause__ = error
+                self._end(key, run, error=failed)
+            else:
+                self._end(key, run, outcome=outcome)
+            finally:
+                with self._lock:
+                    self._threads.discard(threading.current_thread())
+                self._launch()
 
     def _end(self, key: FollowupKey, run: _Run, *, outcome: AddOutcomeV1 | None = None,
              error: QuoteMemError | None = None) -> None:
@@ -578,7 +756,8 @@ class AddFollowups:
                 ("done", outcome, None) if error is None else ("failed", None, error))
             if self._runs.get(key) is run and error is not None and run.final:
                 del self._runs[key]
-                self._refused[key] = _Refusal((run.user_id, key[1], key[2]), error)
+                self._refused[key] = _Refusal((run.user_id, key[1], key[2]), error,
+                                              run.asked)
                 while len(self._refused) > MAX_REMEMBERED:
                     self._refused.popitem(last=False)
             elif self._runs.get(key) is run:
@@ -589,7 +768,11 @@ class AddFollowups:
                 else:
                     self._runs.move_to_end(key)
                     self._forget_oldest()
+            stopped = self._stopped
             self._changed.notify_all()
+        service_log.add_done(
+            error=error, outcome={} if outcome is None else outcome.model_dump(),
+            ms=round((time.monotonic() - run.began) * 1000), waits=held or stopped)
         run.ended.set()
 
     def _ended(self) -> list[tuple[FollowupKey, _Run]]:
@@ -616,15 +799,20 @@ class AddFollowups:
     def stop(self) -> None:
         """Start no further run and cancel the budgets of those running (service drain).
 
-        A cancelled run ends at its next budget check; its Add stays saved, and a resend
-        after the restart completes it.
+        A cancelled run ends at its next budget check, one that waits for a thread at once;
+        its Add stays saved, and a resend after the restart completes it.
         """
         with self._changed:
             self._stopped = True
-            budgets = [run.budget for run in self._runs.values() if run.state == "running"]
+            running = [(key, run) for key, run in self._runs.items() if run.state == "running"]
+            waiting = [(key, run) for key, run in running if run.request is not None]
+            for _, run in waiting:
+                run.request = None
             self._changed.notify_all()
-        for budget in budgets:
-            budget.cancel()
+        for _, run in running:
+            run.budget.cancel()
+        for key, run in waiting:
+            self._end(key, run, error=QuoteMemError("delivery_busy", "The service is stopping"))
 
     def join(self, timeout: float) -> bool:
         """Wait for the running threads (tests); True when none is left."""
@@ -696,8 +884,8 @@ class FollowedDispatch:
         Raises:
             QuoteMemError: The inner step's failure; ``delivery_busy`` while an earlier Add of
                 the session may yet be re-admitted (`AddFollowups.held_back`), or when an
-                overtaken Add's background run cannot start now (the resend starts it
-                later); the refusal of an Add refused for good.
+                overtaken Add's background run cannot start because the service stops (the
+                resend after the start starts it); the refusal of an Add refused for good.
         """
         followups = self._followups
         if not self._inner.accepted and followups.held_back(self._request):

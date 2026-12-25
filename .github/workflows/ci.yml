@@ -233,11 +233,10 @@ jobs:
           EVENT: ${{ github.event_name }}
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
-          # Everything the bundles are built from or their smoke test runs: the Python package,
-          # the npm package's CLI, core, hooks and MCP server, and the build's constraints.
-          paths=(packaging pyproject.toml package.json src/quotemem integrations/cli integrations/core
-                 integrations/hooks integrations/dsh .github/release .github/ci/bundle_smoke.py
-                 .github/ci/macos_menu.py
+          # The desktop app unpacks the entire npm tarball, including every adapter.
+          paths=(packaging pyproject.toml src/quotemem README.md LICENSE NOTICE
+                 package.json integrations plugin.json mcp.json .github/release
+                 .github/ci/bundle_smoke.py .github/ci/macos_menu.py
                  .github/ci/server_smoke.py .github/workflows/ci.yml)
           if [ "$EVENT" = workflow_dispatch ] || [ -z "$BASE" ] \
               || ! git cat-file -e "${BASE}^{commit}" 2> /dev/null; then

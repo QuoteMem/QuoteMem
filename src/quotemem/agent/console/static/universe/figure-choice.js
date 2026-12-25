@@ -1,3 +1,4 @@
+import "./prefs.js";
 /* QuoteMem memory universe: the figures the viewer chose for the people on the page.
 
    Cached in this browser, per user and subject id, one for each look: { user: { subject: { look: n } } },
@@ -19,12 +20,11 @@ const subjects = (listed) => new Set(["user", ...listed]);
 const valid = (n) => Number.isInteger(n) && n >= 0 && n <= 63;
 
 const inner = (v) => (v && typeof v === "object" && !Array.isArray(v) ? Object.entries(v) : []);
-const store = () => { try { return globalThis.window.localStorage; } catch (e) { return null; } }; // storage may be blocked
 
 /* Map(user → Map(subject → Map(look → n))): an id is never used as a property name. */
 function read(value) {
   let kept = null;
-  try { kept = JSON.parse(value === undefined ? store().getItem(KEY) : value); } catch (e) { return null; }
+  try { kept = JSON.parse(value === undefined ? QMPrefs.getItem(KEY) : value); } catch (e) { return null; }
   return new Map(inner(kept).map(([user, ids]) => [user, new Map(inner(ids).map(([id, looks]) => [id,
     new Map(inner(looks).filter(([look, n]) => LOOKS.includes(look) && valid(n)))]))]));
 }
@@ -33,10 +33,8 @@ const all = () => page || read() || new Map();
 
 function write(next) {
   const plain = (v) => (v instanceof Map ? Object.fromEntries(Array.from(v, ([k, x]) => [k, plain(x)])) : v);
-  try {
-    if (next.size) { store().setItem(KEY, JSON.stringify(plain(next))); } else { store().removeItem(KEY); }
-    page = null;
-  } catch (e) { page = next; }
+  const value = next.size ? JSON.stringify(plain(next)) : null;
+  page = QMPrefs.setItem(KEY, value) ? null : next;
 }
 
 const looksOf = (user, subject) => (all().get(user) || new Map()).get(subject) || new Map();
@@ -104,7 +102,7 @@ const unsaved = new Map();
 function syncState(user) {
   if (unsaved.has(user)) { return unsaved.get(user); }
   try {
-    const state = JSON.parse(store().getItem(figureSyncKey(user)));
+    const state = JSON.parse(QMPrefs.getItem(figureSyncKey(user)));
     if (Number.isSafeInteger(state?.version) && Array.isArray(state.pending)) {
       state.pending = state.pending.filter((r) => typeof r?.subject === "string"
         && LOOKS.includes(r.look) && (r.n === null || valid(r.n)));
@@ -116,10 +114,8 @@ function syncState(user) {
 
 function saveState(user, state) {
   state.version += 1;
-  try {
-    store().setItem(figureSyncKey(user), JSON.stringify(state));
-    unsaved.delete(user);
-  } catch (err) { unsaved.set(user, state); }
+  if (QMPrefs.setItem(figureSyncKey(user), JSON.stringify(state))) { unsaved.delete(user); }
+  else { unsaved.set(user, state); }
 }
 
 function enqueue(state, subject, look, n) {

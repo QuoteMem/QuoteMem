@@ -409,7 +409,7 @@ export function placeModels(options) {
     else { nodes.meter.removeAttribute("value"); }
   }
 
-  /* The modelling engine ------------------------------------------------------------------
+  /* The modelling engine ----
      On a Mac it is built in. Elsewhere it is a one-time download the user asks for here (the
      size and sources are shown on the button and beside it); until it is ready nothing builds. */
 
@@ -504,6 +504,7 @@ export function placeModels(options) {
       : number(Math.floor(engine.percent || 0)) + "%";
     const rate = Number.isFinite(d.bytes_per_second) && d.bytes_per_second > 0 ? " · " + sizeText(d.bytes_per_second) + "/s" : "";
     line.textContent = engine.state === "verifying" ? t("pmodel.engine_verifying")
+      : Number.isFinite(d.retry_in) ? t("pmodel.engine_waiting", { n: got, s: number(Math.ceil(d.retry_in)) })
       : t("pmodel.engine_downloading", { n: got + rate });
   }
 
@@ -539,7 +540,7 @@ export function placeModels(options) {
     if (ready()) { refresh(); }
   }
 
-  /* Dialogs ------------------------------------------------------------------------------ */
+  /* Dialogs ---- */
 
   function showDialog(title, ...body) {
     const heading = element("h2", "", title);
@@ -1287,7 +1288,7 @@ export function placeModels(options) {
     invalidate();
   }
 
-  /* The menu ----------------------------------------------------------------------------- */
+  /* The menu ---- */
 
   function modelLine(model) {
     const item = element("li", "pmodel-item");

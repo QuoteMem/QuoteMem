@@ -4,7 +4,7 @@ A plugin user has no other place to see everything the service remembers about t
 `MemoryListing` reads the scope through the same registered Search pin as an
 interactive Search (`StoreReadModel.begin_search` / ``pin_search``), lists every memory
 a plain read admits (`quotemem.core.recall.agent_listing`), and gives each the status Search's
-``Status:`` line gives it, read from the whole store (`quotemem.core.recall_agent.standing`):
+``Status:`` line gives it, read across the store (`core.recall_agent.StandingReader.read`):
 ``current`` (still holds, including a past event that is still true), ``past`` (replaced,
 retracted or ended) or ``possibly_outdated`` (a newer memory contradicts it, or a newer
 user message that no memory holds says it changed, and no memory settled it).
@@ -28,15 +28,13 @@ the store's own listing; the agent gateway fills it from ``quotemem.agent.source
 Every stored field a person can read is listed with the memory, read from its current
 version at the same pin (`listed_fields`):
 
-- ``subjects``: its primary anchor and the entities it is about, each with a type and names
-  exactly as ``/memory/graph`` sends them (`quotemem.api.memory_graph.entity_names`, over
+- ``subjects``: the entities it is about, the one its statement is about first (``primary``)
+  and the others as the statement names them (`quotemem.core.subject_order`), each with a type
+  and names exactly as ``/memory/graph`` sends them (`quotemem.api.memory_graph.entity_names`, over
   every listed memory: a name leaves with the memory that gave it) and the tie to the user
   the version states (``tie``, a closed code); never the stored type text or an entity's
-  free text.
-- ``values``: the values the statement states (place, time, number, money, contact, id),
-  each by its words in the statement, sent only when the listed statement shows them. Both
-  come from the version's structure, and only while it was located in this very version
-  (`quotemem.structure.read.structure_of`).
+  free text. The tie comes from the version's structure, and only while it was located in
+  this very version (`quotemem.structure.read.structure_of`).
 - ``time``: its own time: the bounds, granularity and anchor, and the source's time words
   only when the statement or a listed quote shows them.
 - ``trust``, ``origin``, ``security_level``, ``sensitivity`` and its ``sensitivity_basis``
@@ -60,10 +58,10 @@ import binascii
 import json
 import unicodedata
 from collections.abc import Callable, Sequence
-from functools import cached_property
+from functools import cached_property, partial
 from typing import Annotated, Final, Literal, TypedDict
 
-from pydantic import ConfigDict, Field, ValidationError, field_validator
+from pydantic import ConfigDict, Field, field_validator
 
 from quotemem.api.bench_search import (
     ShadowKey,
@@ -87,6 +85,7 @@ from quotemem.core.readability import Readability
 from quotemem.core.recall import ListedMemory, agent_hidden
 from quotemem.core.recall_agent import Status
 from quotemem.core.recall_snapshot import MemoryLinkV2, RecallSnapshot
+from quotemem.core.request_json import parsed
 from quotemem.core.semantic import (
     SecurityLevel,
     SourceTimeExpressionV1,
@@ -101,7 +100,7 @@ from quotemem.store.metadata import StrictModel
 from quotemem.store.read_model import StoreReadModel
 from quotemem.store.writer import Writer
 from quotemem.structure.read import StructureAbsent, structure_of, tie_of
-from quotemem.structure.records import StructureValueV1, TieKind, ValueKind
+from quotemem.structure.records import TieKind
 
 MAX_LIST_LIMIT: Final = 200
 DEFAULT_LIST_LIMIT: Final = 50
@@ -172,9 +171,10 @@ class ListedNameV1(StrictModel):
 
 
 class ListedSubjectV1(StrictModel):
-    """One entity a memory is anchored to: its primary anchor or one it is about. The type
-    is one of ``/memory/graph``'s entity types (``user`` for the user's own); ``tie``
-    is how this version states the entity is tied to the user (a closed code), when it does."""
+    """One entity a memory is about: the one its statement is about first (``primary``,
+    `quotemem.core.subject_order`), or another. The type is one of ``/memory/graph``'s
+    entity types (``user`` for the user's own); ``tie`` is how this version states the
+    entity is tied to the user (a closed code), when it does."""
 
     model_config = ConfigDict(frozen=True)
     entity_id: str
@@ -183,15 +183,6 @@ class ListedSubjectV1(StrictModel):
     names: list[ListedNameV1]
     possible_matches: Annotated[list[str], Field(exclude_if=lambda value: not value)] = []
     tie: TieKind | None = None
-
-
-class ListedValueV1(StrictModel):
-    """One value the statement states (a place, a time, an amount...): its kind and its words
-    in the statement as listed."""
-
-    model_config = ConfigDict(frozen=True)
-    kind: ValueKind
-    text: str
 
 
 class ListedTimeV1(StrictModel):
@@ -230,9 +221,9 @@ class ListedLinkV1(StrictModel):
 
 
 class ListedSourceV1(StrictModel):
-    """The Add behind one memory: the tool its request named (``x-quotemem-client``, not a
-    verified identity; ``unknown`` without one), its version, when the service saw the Add,
-    and what the Add did to the memory."""
+    """The Add behind one memory: the tool it came from, as that tool names itself (not a
+    verified identity; ``unknown`` when nothing named it, ``other`` when its name is hidden),
+    its version, when the service saw the Add, and what the Add did to the memory."""
 
     model_config = ConfigDict(frozen=True)
     client: str
@@ -268,7 +259,6 @@ class ListedMemoryV1(StrictModel):
     sensitivity_basis: list[SensitivityBasis] = []
     importance: float | None = None
     keywords: list[str] = []
-    values: list[ListedValueV1] = []
     activation: ActivationMode | None = None
     last_confirmed_at_ms: int | None = None
     versions: int = 1
@@ -306,10 +296,7 @@ _PAGE_ATTEMPTS = 3
 
 def parse_list_request(body: bytes) -> MemoryListRequestV1:
     """Parse one ``/memory/list`` body; ``invalid_request`` for any body it does not accept."""
-    try:
-        return MemoryListRequestV1.model_validate_json(body)
-    except ValidationError:
-        raise QuoteMemError("invalid_request", "Memory list request is invalid") from None
+    return parsed(MemoryListRequestV1, body, "Memory list")
 
 
 def encode_cursor(updated_at_ms: int, memory_id: str) -> str:
@@ -347,7 +334,6 @@ class ListedFieldValues(TypedDict):
     sensitivity_basis: list[SensitivityBasis]
     importance: float
     keywords: list[str]
-    values: list[ListedValueV1]
     activation: ActivationMode
     last_confirmed_at_ms: int | None
     versions: int
@@ -387,7 +373,7 @@ class ListedFields:
     def __init__(self, root: RecallSnapshot, listed: Sequence[ListedMemory], scope: ScopeV1,
                  now: int) -> None:
         # Imported here: the graph module imports this one.
-        from quotemem.api.memory_graph import Naming, entity_names, graph_type
+        from quotemem.api.memory_graph import Naming, entity_names, graph_type, shown_subjects
 
         self._root, self._scope, self._graph_type = root, scope, graph_type
         self._read = Readability(scope.scope_kind, scope.scope_id, now, root.get_source)
@@ -426,6 +412,7 @@ class ListedFields:
                    memory.document.snapshot.statement, memory.document.row.created_at,
                    memory.document.row.lifecycle_state == "active")
             for memory in listed for naming in memory.document.snapshot.naming])
+        self._shown = partial(shown_subjects, names=names)
         self._names = {entity: [ListedNameV1(name=name.name, kind=name.kind) for name in given]
                        for entity, given in names.items()}
         self._possible = root.possible_matches(
@@ -477,15 +464,13 @@ class ListedFields:
                 possible_matches=self._possible.get(anchor, []),
                 role="primary" if index == 0 else "about", names=self._names.get(anchor, []),
                 tie=None if isinstance(structure, StructureAbsent) else tie_of(structure, anchor))
-                for index, anchor in enumerate(snapshot.anchors)],
-            time=_time(snapshot, presented.statement, quotes),
+                for index, anchor in enumerate(self._shown(presented.statement, snapshot))],
+            time=_time(snapshot, presented, quotes),
             trust=snapshot.trust_tier, origin=snapshot.origin,
             security_level=snapshot.security_level,
             sensitivity=list(snapshot.sensitivity_classes),
             sensitivity_basis=list(snapshot.sensitivity_basis), importance=snapshot.importance,
             keywords=list(snapshot.keywords),
-            values=[] if isinstance(structure, StructureAbsent) else listed_values(
-                snapshot, structure.values, presented.statement),
             activation=row.activation_mode,
             last_confirmed_at_ms=snapshot.last_confirmed_at, versions=row.version,
             links=self._links.get(document.memory_id, []),
@@ -507,38 +492,27 @@ class ListedFields:
         return sorted(groups)
 
 
-def listed_values(snapshot: MemorySnapshotV2, values: Sequence[StructureValueV1], statement: str,
-            ) -> list[ListedValueV1]:
-    """The values the statement states, each by its first statement span's words. A value
-    with no statement span, or whose words the listed statement does not show, is left out:
-    a value sends no byte the statement does not already show."""
-    found: list[ListedValueV1] = []
-    for value in values:
-        if not value.statement:
-            continue
-        start, end = value.statement[0]
-        text = snapshot.statement[start:end].strip()
-        listed = ListedValueV1(kind=value.kind, text=text)
-        if text and text in statement and listed not in found:
-            found.append(listed)
-    return found
-
-
 def _span_key(snapshot: MemorySnapshotV2, position: int) -> tuple[str, int, int]:
     span = snapshot.quote_spans[position]
     return span.evidence_id, span.byte_start, span.byte_end
 
 
-def _time(snapshot: MemorySnapshotV2, statement: str, quotes: Sequence[ListedQuoteV1],
-          ) -> ListedTimeV1:
-    """A memory's own time; its source words only when the statement or a listed quote
-    shows them."""
+def _time(snapshot: MemorySnapshotV2, presented: MemoryPresentation,
+          quotes: Sequence[ListedQuoteV1]) -> ListedTimeV1:
+    """A memory's own time, without a date no read may show (``presented.undated``); its
+    source words only when the statement or a listed quote shows them."""
     expression = snapshot.time_expr
     words: str | None = None
     if isinstance(expression, SourceTimeExpressionV1):
         folded = _folded(expression.text)
-        if folded in _folded(statement) or any(folded in _folded(quote.text) for quote in quotes):
+        if folded in _folded(presented.statement) or any(
+                folded in _folded(quote.text) for quote in quotes):
             words = expression.text
+    if presented.undated:
+        return ListedTimeV1(
+            expression=words, expression_kind=expression.kind, valid_from_ms=None,
+            valid_to_ms=None, granularity="unanchored", anchored_from="unanchored",
+            anchor_time_ms=None, utc_offset_minutes=None)
     anchor = snapshot.anchored_from
     return ListedTimeV1(
         expression=words, expression_kind=expression.kind, valid_from_ms=snapshot.valid_from,
@@ -723,7 +697,8 @@ class MemoryListing:
         Accepted holds are also checked independently by MemoryRows.
 
         Raises:
-            QuoteMemError: The authorization, pin and projection refusals of a Search.
+            QuoteMemError: The authorization, pin and projection refusals of a Search;
+                ``delivery_stale`` when the pin was revoked before the read ended.
         """
         if self._writer.get_control(f"scope:{scope.scope_id}") is None:
             return frozenset()
@@ -743,9 +718,14 @@ class MemoryListing:
                 found.append(agent_hidden(
                     root, scope_kind=scope.scope_kind, scope_id=scope.scope_id, now=now,
                     context=hiding.agent, cache=cache, hidden=hiding.hidden)
-                    | hiding.excluded(scope, cache) | hiding.withdrawn)
+                    | hiding.withdrawn)
 
-            guard.consume_search(context, operation)
+            try:
+                guard.consume_search(context, operation)
+            except QuoteMemError as error:
+                if not guard.is_stale(error):
+                    raise
+                raise QuoteMemError("delivery_stale", "The pinned view was revoked") from None
         return found[0]
 
     def encoded(self, request: MemoryListRequestV1) -> bytes:

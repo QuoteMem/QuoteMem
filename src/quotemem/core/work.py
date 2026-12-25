@@ -12,14 +12,12 @@ from quotemem.core.source_participants import SourceParticipantV1
 from quotemem.core.technical_types import (
     ContentDigest,
     ExternalId,
-    GoverningExtractionV1,
     HistoricalTimestamp,
     Integrity,
     MessageRangeKeyV1,
     MessageRangeKeyV2,
     NonNegativeInt,
     PositiveInt,
-    RangeKeyV1,
     Timestamp,
 )
 from quotemem.store.metadata import OpaqueIdSpec, RefSpec, StrictModel
@@ -42,42 +40,6 @@ class PlanMessageRangeKeyV2(MessageRangeKeyV2):
     """Retain a receipt-aware coordinate under the same frozen plan owner."""
 
     evidence_id: ConditionalEvidenceRef
-
-
-class CompactWorkSnapshotV1(StrictModel):
-    """Store a bounded digest of one stable ordered input stream."""
-
-    work_generation: NonNegativeInt
-    ordered_input_count: NonNegativeInt
-    ordered_input_digest: ContentDigest
-    storage_plan_digest: Integrity
-    first_key: RangeKeyV1 | None = None
-    last_key: RangeKeyV1 | None = None
-    supersedes_root_work_digest: ContentDigest | None = None
-    committed_prefix_digest: ContentDigest | None = None
-
-    @model_validator(mode="after")
-    def validate_snapshot(self) -> Self:
-        """Require complete boundaries and successor proof without input arrays."""
-        boundaries = self.first_key is not None and self.last_key is not None
-        if (self.ordered_input_count > 0) != boundaries:
-            raise ValueError("Nonempty snapshots require both boundary keys")
-        if self.ordered_input_count == 0 and (self.first_key or self.last_key):
-            raise ValueError("Empty snapshots cannot contain boundary keys")
-        successor = self.supersedes_root_work_digest is not None
-        prefix = self.committed_prefix_digest is not None
-        if successor != prefix or successor != (self.work_generation > 0):
-            raise ValueError("Only successor generations require both predecessor digests")
-        return self
-
-
-class SessionWorkSnapshotV1(CompactWorkSnapshotV1, GoverningExtractionV1):
-    """Freeze the leased session checkpoint and governing extraction release."""
-
-    work_kind: Literal["session"]
-    checkpoint_time: Timestamp
-    input_high_watermark: NonNegativeInt
-    cursor_start_digest: ContentDigest
 
 
 FinalizeMetadataRef = Annotated[
@@ -240,42 +202,6 @@ class FinalizeSourceTTLDispositionV1(StrictModel):
             raise ValueError("TTL disposition must partition every original member exactly once")
         if (self.disposition == "no_output") != (not self.retained_member_ids):
             raise ValueError("Only complete source loss records explicit no output")
-        return self
-
-
-class FinalizeSourceTTLSelectionV1(StrictModel):
-    """Selected complete TTL accounting under the same original owner and plan."""
-
-    owner_run_id: ConditionalRunRef
-    input_ref: Annotated[
-        ArtifactId, RefSpec("artifact", ref_mode="snapshot_locator", artifact_kinds=("run_input",)),
-    ]
-    plan_ref: Annotated[
-        ArtifactId,
-        RefSpec("artifact", ref_mode="snapshot_locator", artifact_kinds=("finalize_plan",)),
-    ]
-    source_inventory_ref: FinalizeMetadataRef
-    unit_inventory_ref: FinalizeMetadataRef
-    previous_result_ref: Annotated[
-        ArtifactId,
-        RefSpec("artifact", ref_mode="snapshot_locator", artifact_kinds=("result_index",)),
-    ]
-    previous_projection_ref: FinalizeMetadataRef | None
-    head_ref: FinalizeMetadataRef
-    count: PositiveInt
-    digest: ContentDigest
-    observed_at: Timestamp
-    original_unit_count: PositiveInt
-    retained_member_count: NonNegativeInt
-    expired_member_count: PositiveInt
-    omitted_member_count: NonNegativeInt
-    no_output_unit_count: NonNegativeInt
-
-    @model_validator(mode="after")
-    def validate_counts(self) -> Self:
-        """The affected subset and explicit empty units cannot exceed the original plan."""
-        if not self.no_output_unit_count <= self.count <= self.original_unit_count:
-            raise ValueError("TTL selection has inconsistent original and affected unit counts")
         return self
 
 

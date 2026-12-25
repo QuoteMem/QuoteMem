@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import hashlib
 import os
-import stat
 import threading
 from collections.abc import Sequence
 from contextlib import ExitStack
@@ -46,6 +45,7 @@ from quotemem.store.hb_runtime import (
     BootstrapSpec,
     ConfigManager,
     Context,
+    default_privacy,
     hb,
     pin_sqlite_provider,
     verify_privacy,
@@ -177,12 +177,12 @@ class _AuditFiles:
         ensure_private_directory(self.root)
         fd = open_directory(self.root)
         self.root_fd = fd
-        value = os.fstat(fd)
-        if os.name != "nt" and (
-            stat.S_IMODE(value.st_mode) != 0o700 or value.st_uid != os.geteuid()
-        ):
-            raise QuoteMemError("audit_ownership", "Audit directory must be private and user-owned")
-        self.root_identity = _identity(value)
+        try:
+            validate_private_descriptor(fd, directory=True)
+        except QuoteMemError:
+            raise QuoteMemError(
+                "audit_ownership", "Audit directory must be private and user-owned") from None
+        self.root_identity = _identity(os.fstat(fd))
         lock = self._pin(self.path.name + ".lock", create=True)
         try:
             lock_exclusive(lock.fd)
@@ -368,9 +368,7 @@ class BenchAudit:
             fresh = os.fstat(files.files[files.path.name].fd).st_size == 0
             temporary = stack.enter_context(TemporaryDirectory(prefix="quotemem-audit-control-"))
             config = ConfigManager(root=temporary, setup=True)
-            config.default["heavenbase"]["llm"]["cache"]["enabled"] = False
-            config.default["heavenbase"]["dashboard"]["assistant"]["session_log"] = False
-            config.default["heavenbase"]["extensions"]["default"] = []
+            default_privacy(config)
             pragmas = config.default["heavenbase"]["db"]["providers"]["sqlite"]["pragmas"]
             config.default["heavenbase"]["db"]["providers"]["sqlite"]["pragmas"] = [
                 *pragmas, "PRAGMA synchronous = FULL;",

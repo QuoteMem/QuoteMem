@@ -1,4 +1,4 @@
-/* QuoteMem memory universe: the real skin's trees, shrubs, hedges and grass (imported by real.js
+/* The real skin's trees, shrubs, hedges and grass (imported by real.js
    or real-env.js). Everything is grown and drawn in code at load: no model or texture files.
 
    createVegetation({ renderer, camera, parent, scene, sun, quality, keep, culler, grower, arrivals, seed })
@@ -46,7 +46,7 @@ const VARIANTS = {
 const IMP_VIEWS = 8; const IMP_ROWS = [0.12, 0.5, 0.95]; // azimuths, elevations (rad)
 const KIND_BY_ROLE = { plaza: ["plane", "plane", "lime"], street: ["plane", "lime", "plane", "maple"], park: ["maple", "lime", "birch", "plane", "birch"] };
 
-/* Shaders --------------------------------------------------------------------------------------- */
+/* Shaders ---- */
 const WIND_PARS = /* glsl */ `
   attribute vec4 aWind; attribute vec4 aSunA; attribute vec4 aSunB;
   uniform float uTime; uniform vec3 uWind; uniform vec3 uSunLocal;
@@ -260,7 +260,7 @@ function impostorMaterial(atlas, uniforms, tplInfo) {
   });
 }
 
-/* Geometry ---------------------------------------------------------------------------------- */
+/* Geometry ---- */
 function geometryOf(part, leaf) {
   const g = new THREE.BufferGeometry();
   g.setAttribute("position", new THREE.BufferAttribute(part.position, 3));
@@ -277,7 +277,7 @@ function geometryOf(part, leaf) {
 }
 const tris = (g) => (g.index ? g.index.count : g.attributes.position.count) / 3;
 
-/* The vegetation ------------------------------------------------------------------------------- */
+/* The vegetation ---- */
 export function createVegetation({ renderer, camera, parent, scene, sun, quality = "high", keep = (x) => x, culler = createCuller(camera), grower, arrivals, seed = 7 }) {
   const Q = LOD_DIST[quality] ? quality : "high";
   const group = new THREE.Group();
@@ -599,7 +599,7 @@ export function createVegetation({ renderer, camera, parent, scene, sun, quality
     return d.lengthSq() ? d.normalize() : d.set(0, 0.3, -1).normalize();
   }
 
-  /* level of detail ----------------------------------------------------------------------------- */
+  /* level of detail ---- */
   const lastCam = new THREE.Vector3(1e9, 0, 0); const camLocal = new THREE.Vector3();
   const lodCount = [0, 0, 0];
   const m4 = new THREE.Matrix4(); const q4 = new THREE.Quaternion(); const p4 = new THREE.Vector3(); const s4 = new THREE.Vector3();

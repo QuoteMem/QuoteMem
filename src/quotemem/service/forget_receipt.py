@@ -137,4 +137,5 @@ def project_statement_replay(
         forgotten=receipt.taken if statement.reports_counts else None,
         withheld_spans=receipt.withheld if statement.reports_counts else None,
         affected=list(statement.affected), remains=list(statement.remains),
+        account=statement.account,
     )

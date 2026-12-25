@@ -65,9 +65,13 @@ skips a hook until you trust it, and asks again after the plugin changes.
 ### Without the plugin system
 
 `install.mjs` adds the hooks to `$CODEX_HOME/hooks.json` and the MCP server
-to `$CODEX_HOME/config.toml`. It keeps your other hooks and settings, and
-running it again replaces only its own entries. Each file keeps its
-permissions and symlink, and its old text is kept as `<file>.quotemem.bak`.
+to `$CODEX_HOME/config.toml`. It keeps your other hooks and settings, and what
+Codex saved in the same file. Running it again replaces only its own entries;
+what was set for the `quotemem` server besides them, such as an approval of a
+tool, stays. Each file keeps its permissions and symlink, and its text from
+before QuoteMem is kept as `<file>.quotemem.bak`. `--uninstall` takes the entries
+out again, and deletes a file that held nothing else. A `quotemem` server that
+starts another program is your own: it is neither replaced nor taken out.
 
 ```console
 node integrations/codex/install.mjs            # dry run: shows the changes
@@ -75,23 +79,25 @@ node integrations/codex/install.mjs --write    # install
 node integrations/codex/install.mjs --uninstall --write
 ```
 
-With the npm package, `quotemem install codex` does the same dry run and
-`quotemem install codex --write` installs. The hooks then point at the
-installed package, so install it with `npm install -g quotemem`, not
+With the npm package, `quotemem install codex` does the same dry run,
+`quotemem install codex --write` installs, and
+`quotemem install codex --remove --write` uninstalls. The hooks then point at
+the installed package, so install it with `npm install -g quotemem`, not
 through `npx`.
 
 Options:
 - `--codex-home DIR`: another Codex home (default `$CODEX_HOME` or `~/.codex`).
 - `--node PATH`: the Node binary the hooks run (default: the one running the
-  installer).
+  installer, by the link on `PATH` that leads to it when there is one).
 - `--notify`: also set the legacy `notify` program, for a Codex older than
   0.116 or a setup where hooks stay untrusted. It only captures; it cannot
   recall. It is added only when `config.toml` sets no `notify` of its own,
   and it stays out of any session where the hooks run.
 
 Install either the plugin or `install.mjs`, not both: both define an MCP
-server named `quotemem`. Duplicate hooks would do no harm, since a turn is
-recorded once.
+server named `quotemem`. Duplicate hooks of the same release would do no
+harm, since a message is recorded once. With 0.6.5 or older beside a newer
+one, a message can be saved twice: update or remove the older one.
 
 Then run `/hooks` in `codex` and trust the hooks, as above.
 
@@ -127,8 +133,9 @@ back.
 - **Subagents.** A prompt with an `agent_id` comes from a subagent and is
   skipped; set `QUOTEMEM_INCLUDE_SUBAGENTS=1` to keep it.
 - **Hook output.** A hook always exits 0. It prints nothing, or one JSON
-  object with only `hookSpecificOutput`. It never sets `systemMessage`,
-  `decision` or `statusMessage`, so Codex shows nothing.
+  object: `hookSpecificOutput` is for the model, and `systemMessage` is a
+  notice that Codex shows to you, for example that the memory is stopped. It
+  never sets `decision` or `statusMessage`.
 - **Sending.** Batches go to a disk queue under `$CODEX_HOME/quotemem`
   (`QUOTEMEM_STATE_DIR` moves it). A detached background sender posts them
   to `/memory/add`. Codex kills a hook's process group when the hook exits; the
@@ -136,10 +143,12 @@ back.
   install and the notify program all share this folder.
 - **Context.** Codex keeps injected context as developer messages in the
   thread. The core does not inject the same memory again within
-  `QUOTEMEM_RECALL_REPEAT_TURNS` turns.
+  `QUOTEMEM_RECALL_REPEAT_TURNS` turns, unless Codex compacted the thread.
 - **Logs.** Warnings go to `$CODEX_HOME/quotemem/quotemem.log`. It holds
-  counts, codes and request ids, never message text or the token.
-  `QUOTEMEM_DEBUG=1` adds debug lines.
+  counts, codes, the numbers of queued batches and the ids the service gave
+  its requests, never message text or the token. `QUOTEMEM_DEBUG=1` adds debug
+  lines in `quotemem.debug.log`. `npx quotemem report` writes a file about what the service did and
+  what failed, for an issue.
 
 Every setting of the core applies (`QUOTEMEM_CAPTURE_EVERY`, `QUOTEMEM_RECALL`,
 `QUOTEMEM_RECALL_GATE`, `QUOTEMEM_TOP_K`, `QUOTEMEM_MAX_INJECT_CHARS`,
@@ -150,14 +159,8 @@ see the [core settings](../core/README.md#settings).
 ## See what is remembered
 
 Ask Codex, for example "what do you remember about me?": it lists the
-memories with the `quotemem_memories` tool. In a terminal,
-`quotemem memories` (or `npx quotemem memories`) prints each memory's status,
-statement, dates and quotes; `--json` prints the same list as JSON, and
-`--status current|past|possibly_outdated|all` and `--user` choose what to list.
-`quotemem memories --html memories.html` writes one local, read-only page
-with a search box: it holds no token, loads nothing from the network and only
-you can read it. These only read the memory, from the running service or,
-when it is stopped, from its data folder. Forgotten memories never appear.
+memories with the `quotemem_memories` tool. In a terminal, run
+[`quotemem memories`](https://github.com/QuoteMem/QuoteMem/blob/main/docs/cli.md#see-what-is-remembered).
 
 ## Notes
 

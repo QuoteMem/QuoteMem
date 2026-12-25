@@ -1,3 +1,4 @@
+import "./prefs.js";
 /* QuoteMem memory universe: the shell. It loads the user's memories, owns the shared state,
    the top bar, the time bar, the card panel, the hover label and the URL hash, and hands
    the state to the three views. */
@@ -8,14 +9,14 @@ import { renderCard, createCardHistory } from "./card.js";
 import { wireSound } from "./sound.js";
 import { createFigures } from "./figures.js";
 import { onChoice, dropChoices, syncChoices, retryChoices } from "./figure-choice.js";
-import { countPhotos, readPending, readMark, graphDigest, readNeighbourhood, LoadError, followConsoleLinks, onSessionOver } from "./data.js";
+import { countPhotos, readForgets, readMark, graphDigest, readNeighbourhood, LoadError, followConsoleLinks, onGraphBusy, onSessionOver } from "./data.js";
 import { createTogether } from "./together.js";
 import { graph, changedBefore } from "./early.js";
 import { readyShaders } from "./warm.js";
 import { SKIN, TWOS, COMIC, PIXEL, REAL, switchSkin, adoptSkin } from "./skin.js";
 import { renderGuide } from "./guide.js";
 import { ISLES } from "./skin.js";
-import { attachAssistant, addAssistantButton, assistantLang, assistantSelection, dropAssistant, placeAssistantButton, showKeptResult } from "./assist.js";
+import { attachAssistant, addAssistantButton, assistantAtWork, assistantLang, assistantSelection, dropAssistant, placeAssistantButton, showKeptResult } from "./assist.js";
 
 const VIEW_MODULES = { // in the tabs' order: wide to close
   web: () => import("./web.js"),
@@ -30,7 +31,6 @@ const CHANGED_KEY = "quotemem.console.changed"; // the console writes a time her
 const LIST_ENTRY_KEY = "quotemem.console.list_entry"; // per tab: the history entry of the console list this tab left
 const SEEN_KEY = "quotemem.universe.seen"; // per tab: this page was entered before, so the full intro has played
 const RELOADED_KEY = "quotemem.universe.reloaded"; // per tab: the page files this page reloaded itself for
-const MARK_POLL_MS = 30000; // how often a visible page asks whether a forget happened elsewhere
 const LONG_HIDDEN_MS = 60000; // hidden at least this long: read the graph again and compare
 const $ = (id) => document.getElementById(id);
 
@@ -208,13 +208,13 @@ function createState(data) {
     setUniverseMode(mode) {
       if ((mode !== "2d" && mode !== "3d") || mode === state.universeMode) { return; }
       state.universeMode = mode;
-      try { window.localStorage.setItem(MODE_KEY, mode); } catch (e) { /* storage may be blocked */ }
+      try { QMPrefs.setItem(MODE_KEY, mode); } catch (e) { /* storage may be blocked */ }
       state.emit("umode", mode);
     },
     setWebMode(mode) {
       if ((mode !== "2d" && mode !== "3d") || mode === state.webMode) { return; }
       state.webMode = mode;
-      try { window.localStorage.setItem(WEB_MODE_KEY, mode); } catch (e) { /* storage may be blocked */ }
+      try { QMPrefs.setItem(WEB_MODE_KEY, mode); } catch (e) { /* storage may be blocked */ }
       state.emit("wmode", mode);
     },
     setEntity(id) {
@@ -222,6 +222,7 @@ function createState(data) {
       state.entityId = id;
       state.emit("entity", id);
     },
+    pause() { stopPlay(state); },
     setTime(ms) {
       const clamped = Math.max(data.range.from, Math.min(data.range.to, Math.round(ms)));
       if (clamped === state.time) { return; }
@@ -337,7 +338,7 @@ function parseDay(text) {
 /* Boot ------------------------------------------------------------------------- */
 
 function readStore(key) {
-  try { return window.localStorage.getItem(key); } catch (e) { return null; } // storage may be blocked
+  try { return QMPrefs.getItem(key); } catch (e) { return null; } // storage may be blocked
 }
 
 /* The language: the hash, else the console's choice, else this page's last one, else the
@@ -352,8 +353,8 @@ function wireLang(hash) {
   updateTitle();
   onLang(() => {
     try {
-      window.localStorage.setItem(LANG_KEY, getLang());
-      window.localStorage.setItem(CONSOLE_LANG_KEY, getLang());
+      QMPrefs.setItem(LANG_KEY, getLang());
+      QMPrefs.setItem(CONSOLE_LANG_KEY, getLang());
     } catch (e) { /* storage may be blocked */ }
     updateTitle();
   });
@@ -408,15 +409,15 @@ function updateTitle(view) {
 /* The full-screen states instead of the views: no memories yet, signed out, or a failed load
    (without WebGL the transit map opens instead). Their texts carry data-i18n, so the language
    toggle still works on them. */
-function showState(kind) {
+function showState(kind, error) {
   const screen = $("screen");
   const line = $("screen-line");
   const sub = $("screen-sub");
   const link = $("screen-link");
   const keys = {
     empty: ["empty.title", "empty.line"],
-    data: ["error.data", null],
-    session: [null, null],
+    data: ["error.data", error?.status === 0 ? "error.connection" : null],
+    session: [null, error?.missingKey ? "error.storage" : null],
   }[kind];
   while (line.firstChild) { line.removeChild(line.firstChild); }
   line.removeAttribute("data-i18n");
@@ -439,25 +440,29 @@ function showState(kind) {
   screen.hidden = false;
   document.body.dataset.state = kind;
   document.body.dataset.ready = "1";
+  showPending();
   pictureDrawn();
+}
+function hideScreen() {
+  $("screen").hidden = true;
+  showPending();
 }
 
 // The animated counters are hidden from assistive technology. Announce the notice once,
-// outside both counters, and show it with the empty state when there is no graph.
-let pending = false;
-let noticeRead = 0;
+// outside both counters, and show it on the full screen while that stands: over a graph still
+// waited for, or with no memories.
+let pending = false; // whether a forget is running, as the last read said
+function setPending(running) { pending = running; showPending(); }
 function showPending() {
   const text = pending ? t("notice.pending") : "";
   const live = $("forget-status");
-  live.className = document.body.dataset.state === "empty" ? "screen-sub" : "sr-only";
+  const screen = $("screen");
+  if (screen.hidden === screen.contains(live)) { // inside a hidden screen nothing is announced
+    if (screen.hidden) { screen.after(live); } else { screen.insertBefore(live, $("screen-link")); }
+  }
+  live.className = screen.hidden ? "sr-only" : "screen-sub";
   if (live.textContent !== text) { live.textContent = text; }
   document.querySelectorAll(".tele-pending").forEach((line) => { line.textContent = text; });
-}
-function checkPending(user) {
-  const read = ++noticeRead;
-  readPending(user).then((value) => {
-    if (read === noticeRead && !reloading) { pending = value; showPending(); }
-  }, () => {}); // a failed read says nothing about settlement
 }
 
 /* Quiet lines under the caption: a truncated graph, and whose memories these are when the
@@ -467,7 +472,7 @@ function wireNotices(loaded) {
   const fill = () => {
     const lines = [];
     if (loaded.data.truncated) { lines.push(t("notice.truncated", { count: number(loaded.data.memories.length) })); }
-    if (loaded.users > 1) { lines.push(t("notice.user", { user: loaded.user })); }
+    if (loaded.users > 1) { lines.push(t("notice.user", { user: loaded.name })); }
     note.textContent = lines.join(" · ");
     note.hidden = !lines.length;
   };
@@ -475,12 +480,18 @@ function wireNotices(loaded) {
   onLang(fill);
 }
 
-/* Refresh is a reload. Forgotten text leaves the screen at once, even if the reload fails. */
+/* Refresh is a reload. Forgotten text leaves the screen at once, even if the reload fails. A forget
+   confirmed in the assistant's panel moves the mark before its answer is there: the panel, which
+   watches the mark itself, then stands over the emptied page until the viewer has read what the
+   next page cannot show again (assistantAtWork). */
+const PANEL_LOOK_MS = 200;
 let reloading = false;
 function clearAndReload() {
   if (reloading) { return; }
   reloading = true;
-  dropAssistant(); // first: the framed panel shows memory text above the loading screen
+  const atWork = assistantAtWork();
+  // first: the framed panel shows memory text above the loading screen
+  if (!atWork) { dropAssistant(); }
   if (window.QMUniverse) { window.QMUniverse.drop(); } // and so may the old picture still held over this page
   const empty = (node) => { while (node.firstChild) { node.removeChild(node.firstChild); } };
   ["view-universe", "view-web", "view-transit"].forEach((id) => { $(id).hidden = true; });
@@ -493,7 +504,13 @@ function clearAndReload() {
   empty($("entity-select"));
   document.querySelectorAll(".gesture-hint").forEach((node) => node.remove());
   showLoading();
-  window.location.reload();
+  if (!atWork) { window.location.reload(); return; }
+  const wait = window.setInterval(() => {
+    if (assistantAtWork()) { return; }
+    window.clearInterval(wait);
+    dropAssistant();
+    window.location.reload();
+  }, PANEL_LOOK_MS);
 }
 
 function showLoading() {
@@ -505,48 +522,51 @@ function showLoading() {
   $("screen").classList.remove("is-error");
   $("screen").hidden = false;
   document.body.dataset.ready = "0";
+  showPending();
 }
 
 /* Reload when what was loaded may be stale: another console tab changed the store (the storage
    signal), the page comes back from the back/forward cache or into view, a forget happened
-   anywhere (the forget mark, read every 30 s while visible and whenever another view is opened:
-   views are kept as they were built), or, after a long time hidden, the graph itself reads
-   differently. So it does when the console session has ended: the page empties itself and, loaded
-   again, finds no graph to read and says so. Returns the check. */
+   anywhere (the forget mark, watched as on every page, preload.js, and looked at whenever another
+   view is opened: views are kept as they were built), or, after a long time hidden, the graph
+   itself reads differently. So it does when the console session has ended: the page empties itself
+   and, loaded again, finds no graph to read and says so. A graph read while a forget runs leaves
+   out all that forget takes, so its later steps reload the page once, not one by one (markStale).
+   Returns the check. */
 function watchChanges(loaded) {
   const atLoad = changedBefore; // noted before the graph was asked for
-  const mark = loaded.data.forget_mark;
-  let busy = false;
+  const held = { mark: loaded.data.forget_mark, during: loaded.data.pending_forget, at: Date.now() };
   let hiddenAt = document.visibilityState === "hidden" ? Date.now() : 0;
-  async function check(full) {
-    if (reloading || busy) { return; }
-    busy = true;
-    try {
-      if (readStore(CHANGED_KEY) !== atLoad) { clearAndReload(); return; }
-      checkPending(loaded.user);
-      const now = await readMark(loaded.user);
-      if (now !== undefined && now !== mark) { clearAndReload(); return; }
-      if (now !== undefined && !reloading) { retryChoices(loaded.user); }
-      if (full) {
-        const again = await graphDigest(loaded.user).catch(() => null);
-        if (again && again !== loaded.digest) { clearAndReload(); }
-      }
-    } finally { busy = false; }
+  setPending(held.during);
+  async function check() {
+    if (!reloading && readStore(CHANGED_KEY) !== atLoad) { clearAndReload(); }
+    const long = hiddenAt > 0 && Date.now() - hiddenAt >= LONG_HIDDEN_MS;
+    hiddenAt = 0;
+    const now = await readForgets(loaded.user);
+    $("connection-status").hidden = !!now || reloading;
+    if (now) { setPending(window.QMUniverse.pendingForget(now)); } // the emptied page says it too
+    if (reloading) { return; }
+    if (now) {
+      if (window.QMUniverse.markStale(held, now)) { clearAndReload(); return; }
+      if (now.mark !== held.mark) { return; }
+      retryChoices(loaded.user);
+    }
+    if (long) {
+      const again = await graphDigest(loaded.user).catch(() => null);
+      if (again && again !== loaded.digest) { clearAndReload(); }
+    }
   }
+  const look = window.QMUniverse.watchMark(check);
   onSessionOver(clearAndReload);
   window.addEventListener("storage", (ev) => {
     if (ev.key === null || (ev.key === CHANGED_KEY && ev.newValue !== atLoad)) { clearAndReload(); }
   });
-  window.addEventListener("pageshow", (ev) => { if (ev.persisted) { check(false); } });
+  window.addEventListener("pageshow", (ev) => { if (ev.persisted) { look(); } });
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "hidden") { hiddenAt = Date.now(); return; }
-    const long = hiddenAt > 0 && Date.now() - hiddenAt >= LONG_HIDDEN_MS;
-    hiddenAt = 0;
-    check(long);
+    if (document.visibilityState === "hidden") { hiddenAt = Date.now(); }
   });
-  window.setInterval(() => { if (document.visibilityState === "visible") { check(false); } }, MARK_POLL_MS);
   if (readStore(CHANGED_KEY) !== atLoad) { clearAndReload(); } // changed while the page was loading
-  return check;
+  return look;
 }
 
 /* The tab the address names is selected at once, before the views load. */
@@ -565,7 +585,7 @@ function wireBack() {
     if (!nav || !nav.currentEntry || typeof nav.currentEntry.index !== "number") { return; }
     const previous = nav.entries()[nav.currentEntry.index - 1];
     let left = null;
-    try { left = window.sessionStorage.getItem(LIST_ENTRY_KEY); } catch (e) { left = null; } // storage may be blocked
+    try { left = QMPrefs.tab.getItem(LIST_ENTRY_KEY); } catch (e) { left = null; } // storage may be blocked
     if (!previous || !left || previous.key !== left) { return; }
     ev.preventDefault();
     window.history.back();
@@ -623,22 +643,21 @@ async function boot() {
   // likewise the Cloud Isles stylesheet (isles-skin.js is fetched only when that skin is on)
   if (ISLES) { (await import("./isles-skin.js")).ensureIslesStyles(); }
 
+  onGraphBusy(setPending);
   let loaded;
   try {
     loaded = await graph;
   } catch (err) {
-    showState(err instanceof LoadError && err.kind === "session" ? "session" : "data");
+    showState(err instanceof LoadError && err.kind === "session" ? "session" : "data", err);
     return;
   }
   const recheck = watchChanges(loaded);
   onLang(showPending);
-  checkPending(loaded.user);
   if (reloading) { return; }
   // the figures chosen for people no longer listed go too (a cut listing does not say who is gone)
   const people = loaded.data.entities.filter((e) => e.type === "person").map((e) => e.id);
   if (!loaded.data.truncated) { dropChoices(loaded.user, people); }
   if (!loaded.data.memories.length || !loaded.data.range) {
-    $("screen").insertBefore($("forget-status"), $("screen-link"));
     showState("empty");
     attachAssistant({ changed: clearAndReload, user: () => loaded.user, lang: getLang, select() {} });
     showKeptResult(t("assist.name")); // the last memory may just have been forgotten
@@ -713,10 +732,10 @@ async function boot() {
     onLang(reason);
   }
   let mode = hash.mode || null; // the Universe's mode: the hash, else this viewer's last choice, else 2D
-  try { mode = mode || window.localStorage.getItem(MODE_KEY); } catch (e) { /* storage may be blocked */ }
+  try { mode = mode || QMPrefs.getItem(MODE_KEY); } catch (e) { /* storage may be blocked */ }
   if (mode === "2d" || mode === "3d") { state.universeMode = mode; }
   let wmode = hash.wmode || null; // the Memory web's mode: the hash, else this viewer's last choice, else 3D
-  try { wmode = wmode || window.localStorage.getItem(WEB_MODE_KEY); } catch (e) { /* storage may be blocked */ }
+  try { wmode = wmode || QMPrefs.getItem(WEB_MODE_KEY); } catch (e) { /* storage may be blocked */ }
   if (wmode === "2d" || wmode === "3d") { state.webMode = wmode; }
   const entity = data.findEntity(hash.entity);
   if (entity) { state.entityId = entity; }
@@ -728,10 +747,10 @@ async function boot() {
   // views does. #intro=0 (stills, the tour) turns both off and stays in the address.
   state.options.introOff = hash.intro === "0";
   let seen = false;
-  try { seen = window.sessionStorage.getItem(SEEN_KEY) === "1"; } catch (e) { seen = false; } // storage may be blocked
+  try { seen = QMPrefs.tab.getItem(SEEN_KEY) === "1"; } catch (e) { seen = false; } // storage may be blocked
   state.options.intro = !state.options.introOff && !seen;
   if (seen && !state.options.introOff && !lookSwitched) { shownOnce = true; } // another look of the same view: no fly-in
-  try { window.sessionStorage.setItem(SEEN_KEY, "1"); } catch (e) { /* storage may be blocked */ }
+  try { QMPrefs.tab.setItem(SEEN_KEY, "1"); } catch (e) { /* storage may be blocked */ }
   state.options.grain = hash.grain !== "0";
   const day = parseDay(hash.t);
   if (day !== null) { state.time = Math.max(data.range.from, Math.min(data.range.to, day)); }
@@ -770,10 +789,10 @@ async function boot() {
     state.emit("lang", getLang());
   });
 
-  state.on("view", (v) => { showView(state, v); recheck(false); });
+  state.on("view", (v) => { showView(state, v); recheck(); });
   await showView(state, state.view);
   assistantSelection(); // a panel opened before the view makes way for its controls
-  if (state.view !== "web" || !webContext) { $("screen").hidden = true; }
+  if (!reloading && (state.view !== "web" || !webContext)) { hideScreen(); }
   if (warm) { state.on("ready", () => warmViews(state)); }
   if (bench && webgl) {
     // #debug=1&bench=1: the scripted smoothness pass on this machine's GPU (a private dev module).
@@ -959,7 +978,7 @@ async function showView(state, name) {
   markLegend(name);
   updateTitle(name);
   document.body.dataset.ready = "0";
-  if (name !== "web" && webContext && !reloading) { $("screen").hidden = true; }
+  if (name !== "web" && webContext && !reloading) { hideScreen(); }
   const arriving = shownOnce && !staying;
   shownOnce = true;
   const left = onScreen !== name && !$("view-" + (onScreen || name)).hidden ? onScreen : null;
@@ -1357,14 +1376,16 @@ function wireAssistant(state, user) {
     selection: () => {
       const open = state.selection;
       const memory = open && open.kind === "memory" ? state.data.memory(open.id) : null;
-      if (memory) { return { memoryId: memory.id, label: memory.statement, saidMs: memory.created_at_ms }; }
+      if (memory) { return { memoryId: memory.id, label: memory.statement, saidMs: memory.told_at_ms }; }
       const ids = state.picks.length ? state.picks.map((p) => p.id) : open && open.kind === "entity" ? [open.id] : [];
       return ids.length ? { subjects: ids.map((id) => ({ id, name: state.data.displayName(id, 60).replace(/[\u2066-\u2069]/g, "") })) } : null;
     },
   });
   // after the card has drawn itself, whose place the panel keeps clear of
   ["select", "picks"].forEach((ev) => state.on(ev, () => window.setTimeout(assistantSelection, 0)));
-  ["ready", "view"].forEach((ev) => state.on(ev, () => window.setTimeout(placeAssistantButton, 0)));
+  ["ready", "view", "lang"].forEach((ev) => {
+    state.on(ev, () => window.setTimeout(placeAssistantButton, 0));
+  });
   addAssistantButton(() => ({ name: t("assist.name"), hint: t("assist.hint") }));
   onLang(() => assistantLang(getLang()));
 }

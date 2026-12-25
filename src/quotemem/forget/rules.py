@@ -31,12 +31,14 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence, Set
 from dataclasses import dataclass, field
 from typing import Final, get_args
 
+from quotemem.core.ended_parts import still_told
 from quotemem.core.entities import USER, QuoteSpanV1
 from quotemem.core.forget_consent import (
     PART_VERSIONS,
     VOTE_ASKED,
     VOTE_NOT_ASKED,
     VOTE_UNSURE,
+    EffectAnswer,
 )
 from quotemem.core.forget_cut import omitted_interval
 from quotemem.core.forget_left import (
@@ -55,25 +57,29 @@ from quotemem.core.forget_reword import assigns_only
 from quotemem.core.forgotten_names import tie_of, user_tie
 from quotemem.core.privacy import naming_value
 from quotemem.core.recall_agent import content_terms, request_sentences
-from quotemem.core.statement import canonical_statement, token_contained, token_seq
+from quotemem.core.statement import token_contained, token_seq
 from quotemem.core.technical_types import ReadKind
 from quotemem.core.written_names import misspelt_in
+from quotemem.decide.policy import as_votes, at_most, beside, is_refused, one_mind
 from quotemem.forget.request_record import (
     CUT,
     DROP_ASIDE,
     SENTENCE_ONLY,
     WHOLE,
-    EffectAnswer,
     ForgetRequestV1,
     UnitV1,
 )
 from quotemem.forget.request_record import (
-    rows_in_doubt as rows_in_doubt,
-)
-from quotemem.forget.request_record import (
     rows_refused as rows_refused,
 )
-from quotemem.forget.units import CandidateRow, lost_words, says_no_more, two_memories
+from quotemem.forget.units import (
+    CandidateRow,
+    lost_words,
+    said_exactly,
+    says_all,
+    says_no_more,
+    two_memories,
+)
 from quotemem.ingestion.forget_requests import direct_object
 
 type Votes = Mapping[tuple[int, str], tuple[EffectAnswer, ...]]
@@ -93,11 +99,14 @@ class Stored:
     alike: tuple[tuple[str, ...], ...] = ()
     """Groups of memories that are separate things of the person and that the request's words
     do not tell apart."""
-    unfollowed: bool = False
-    """The request asks for an old one of something and the store shows nothing that
-    followed it."""
+    standing: tuple[str, ...] = ()
+    """The memories the votes would take for an old value of the person's although each holds
+    now, as far as the store tells."""
     followers: tuple[str, ...] = ()
     """The memories that followed what was asked for, or stand beside it: never the old one."""
+    old: tuple[str, ...] = ()
+    """What the request names when all it asks for are old values of the person's
+    ("my old gym")."""
     meant: tuple[str, ...] = ()
     """The one bearer the request names by a tie only they have ("my cat"), where it spells a
     name no stored bearer has."""
@@ -150,10 +159,9 @@ class Facts:
     """A pure naming assignment the naming plan identified as the requested fact itself."""
     all_of: bool = False
     """The pick asks for all of a subject."""
-    keeps: bool = False
-    """The message says to keep something, also outside the words the record holds."""
-    earlier: Votes = field(default_factory=dict[tuple[int, str], tuple[EffectAnswer, ...]])
-    """The votes an earlier reading of the same request stored, when this is a later one."""
+    only_asked: bool = False
+    """The message says to keep something that no memory places (``limits.Limits.placed``): no
+    memory goes whole."""
     stored: Stored = field(default_factory=Stored)
     """What the store's own readers say of the request."""
 
@@ -384,7 +392,7 @@ def _mixed_up(
 
 def _quoted_fact(facts: Facts, mixed: set[str]) -> str | None:
     """A unique full quotation identifies the fact even if the name alone is ambiguous."""
-    if (facts.kind != _FACT or facts.keeps or facts.record.limits
+    if (facts.kind != _FACT or facts.only_asked or facts.record.limits
             or len(facts.statements) != 1):
         return None
     chosen = [unit for unit in facts.units if unit.n in facts.take]
@@ -439,7 +447,7 @@ def _separate_calls(facts: Facts, mixed: Set[str]) -> set[str]:
     # A missing reading leaves the person unresolved. Only an actual
     # refusal can put that row outside the dispute.
     eligible = {unit.row for unit in facts.units if unit.row in facts.rows
-                and (not unit.votes or set(unit.votes) != {VOTE_NOT_ASKED})}
+                and not one_mind(unit.votes, VOTE_NOT_ASKED)}
     if not name:
         return set()
     candidates = [facts.rows[key] for key in eligible]
@@ -484,7 +492,7 @@ def _separate_calls(facts: Facts, mixed: Set[str]) -> set[str]:
                   if len({row.entity_id, *row.about} - {USER, ""}) != 1}
     if touched & (mixed | unassigned) or any(
             unit.row in touched and unit.n not in facts.take
-            and set(unit.votes) != {VOTE_NOT_ASKED} for unit in facts.units):
+            and not one_mind(unit.votes, VOTE_NOT_ASKED) for unit in facts.units):
         return touched | pending
     return set()
 
@@ -505,7 +513,7 @@ def one_name_two_people(facts: Facts) -> Iterator[Verdict]:
     """
     open_ = dict.fromkeys(
         unit.row for unit in facts.units if unit.item is not None and unit.row in facts.rows
-        and (unit.n in facts.take or any(vote != VOTE_NOT_ASKED for vote in unit.votes)))
+        and (unit.n in facts.take or unit.votes and not one_mind(unit.votes, VOTE_NOT_ASKED)))
     mixed, others = _mixed_up(facts.statements, facts.rows.values(), open_.keys())
     if not any(unit.n in facts.take and unit.row in mixed for unit in facts.units):
         mixed = set[str]()
@@ -554,8 +562,8 @@ def what_it_contradicts_is_settled(facts: Facts) -> Iterator[Verdict]:
     for row, others in facts.contradicts.items():
         mine = whole.get(row)
         for other in others if mine is not None and mine.n in facts.take else ():
-            if other not in whole or len(set(whole[other].votes)) != 1 or (
-                    whole[other].votes[0] not in (VOTE_ASKED, VOTE_NOT_ASKED)):
+            if other not in whole or not (one_mind(whole[other].votes, VOTE_ASKED)
+                                          or one_mind(whole[other].votes, VOTE_NOT_ASKED)):
                 yield Verdict("what_it_contradicts_is_settled", row, whole=True)
 
 
@@ -591,13 +599,15 @@ def _asked_places(record: ForgetRequestV1) -> tuple[tuple[int, int], ...]:
 def _told_and_asked(record: ForgetRequestV1) -> tuple[str, str]:
     """What the message says beside the words it asks with, and those words.
 
-    Told are whole clauses that are no command themselves. They are read from the places of
-    the asked words, so no reader has to mark them (``told_words``).
+    Told are whole clauses that are no command themselves, without what they say is over ("I
+    left Elm Hall"). They are read from the places of the asked words, so no reader has to mark
+    them (``told_words``).
     """
     raw, marked = (record.words or "").encode("utf-8"), told_words(record)
     named = _asked_places(record)
     if not named:
-        return marked, (record.words or "").replace(marked, " ") if marked else ""
+        return still_told(marked), (
+            record.words or "").replace(marked, " ") if marked else ""
     taken = sorted({*named, *record.limits, *record.selects, *(
         place for place in record.asked
         if not any(place[0] <= low < place[1] for low, _ in named))})
@@ -613,7 +623,7 @@ def _told_and_asked(record: ForgetRequestV1) -> tuple[str, str]:
         at = max(at, high)
     told = [clause for text in found for start, end in request_sentences(text)
             if not direct_object(clause := text[start:end])]
-    return " ".join(told), " ".join(
+    return " ".join(map(still_told, told)), " ".join(
         raw[low:high].decode("utf-8", errors="ignore") for low, high in named)
 
 
@@ -769,7 +779,7 @@ def several_asked(units: Sequence[UnitV1], kind: ReadKind | None, *, decided: bo
     if alone and kind in (_FACT, None) and whole:
         # A fact may stand only in a sentence. A cut the votes refused is no alternative.
         units = [u for u in units if u.change != CUT or u.details
-                 or set(u.votes) != {VOTE_NOT_ASKED}]
+                 or not one_mind(u.votes, VOTE_NOT_ASKED)]
         # A sentence quoting the memory itself is not a second fact.
         sources = [s for u in units if u.change == WHOLE and u.asked for s in u.sources]
         if kind == _FACT and sources and any(
@@ -822,12 +832,21 @@ def _support_texts(row: CandidateRow) -> tuple[str, ...]:
     return tuple(dict.fromkeys((*texts, *together)))
 
 
+def _bearer(row: CandidateRow) -> tuple[str, ...]:
+    """The name of the one other than the user a memory is about. Outside the naming fact itself
+    it merely identifies the bearer: "my sister lives in Reykjavik" says all that "The user's
+    sister Ottilie lives in Reykjavik." does."""
+    return row.names if (row.entity_id not in ("", USER) and len(row.names) == 1
+                         and naming_value(row.statement) is None) else ()
+
+
 def _partly_named(facts: Facts) -> set[str]:
     """Even a request read as a fact or a subject can ask which value a memory gives.
 
     The asking words repeat only part of a value from the source. A vote for the
     whole cannot settle another value indexed in the statement or told by both
-    the statement and that support. Words used only to select a memory do not count.
+    the statement and that support. Words used only to select a memory do not count,
+    nor does the bearer's name (`_bearer`).
     """
     if not facts.statements or not (facts.selects or facts.kind in (_FACT, _ENTITY)):
         return set()
@@ -845,16 +864,17 @@ def _partly_named(facts: Facts) -> set[str]:
         if not row.readable:
             continue
         supports = _support_texts(row)
+        said = " ".join((asked, *_bearer(row)))
         for value in row.keywords:
             if token_contained(value, asked) or not content_terms(value) & terms:
                 continue
             found = [text for text in supports if token_contained(value, text)]
             if not found:
                 continue
-            other_terms = content_terms(row.statement) - content_terms(asked) - content_terms(value)
+            other_terms = content_terms(row.statement) - content_terms(said) - content_terms(value)
             if any(other_terms & content_terms(text) for text in found) or any(
                     not token_contained(other, value) and not token_contained(value, other)
-                    and token_contained(other, row.statement) and not token_contained(other, asked)
+                    and token_contained(other, row.statement) and not token_contained(other, said)
                     for other in row.keywords):
                 held.add(unit.row)
                 break
@@ -948,9 +968,7 @@ def _unsettled_detail(facts: Facts, divided: set[str]) -> set[str]:
         # assigned name can both be indexed without telling a second fact.
         if key in facts.assigned:
             continue
-        # Outside the naming fact itself the bearer's own name merely identifies it.
-        bearer = row.names if (row.entity_id not in ("", USER) and len(row.names) == 1
-                               and naming_value(row.statement) is None) else ()
+        bearer = _bearer(row)
         # The words that identify a field can occur in both its old and its new value.
         later = facts.rows.get(unit.followed_by) if unit.followed_by else None
         if (facts.kind in (_ATTRIBUTE, _VALUE) and not later and not row.earlier
@@ -1010,12 +1028,12 @@ def _refused_beside(facts: Facts) -> set[str]:
     """A selector does not ask for a second fact told by the same words.
 
     A value in the selected memory may be the entire subject of another memory on
-    the same quote. If every vote refused that other fact, the two votes disagree
+    the same quote. If most votes refused that other fact, the two votes disagree
     on taking the value, even when no cut was offered.
     """
     asked = " ".join(facts.statements)
     refused = [facts.rows[unit.row] for unit in facts.units
-               if _whole(unit) and unit.row in facts.rows and set(unit.votes) == {VOTE_NOT_ASKED}]
+               if _whole(unit) and unit.row in facts.rows and is_refused(unit.votes)]
     held: set[str] = set()
     for unit in facts.units:
         if not _whole(unit) or unit.n not in facts.take or unit.row not in facts.rows:
@@ -1037,6 +1055,10 @@ def scope_boundaries(facts: Facts) -> Iterator[Verdict]:
     Clarifications, explicit exceptions, prior versions and overlapping
     citations survive a later reading. An inferred extent only marks the
     row for review until its own original ballot can be checked.
+
+    With nobody there, a request for an old value takes such a row only where the row itself
+    calls its value the old one. No ballot can tell it from the one that holds now, so the row
+    stays with every piece, but for what it tells of the old one beside its own.
     """
     for row in sorted(facts.protected.intersection(unit.row for unit in facts.units)):
         yield Verdict("scope_boundaries", row, whole=True)
@@ -1048,15 +1070,14 @@ def scope_boundaries(facts: Facts) -> Iterator[Verdict]:
             if _whole(unit) and unit.followed_by and unit.followed_by in spellings and (
                     unit.n != spellings[unit.followed_by]):
                 yield Verdict("scope_boundaries", unit.row, whole=True)
-    keeps = facts.keeps or bool(facts.record.limits)
     partial = _partly_named(facts)
-    if not keeps and facts.selects:
+    if not facts.only_asked and facts.selects:
         for row in sorted((_refused_beside(facts) | partial) - facts.told - facts.listed
                           - facts.selected):
             yield Verdict("scope_boundaries", row, whole=True)
         return
     divided = {unit.row for unit in facts.units if not _whole(unit)}
-    several = not keeps and several_asked(
+    several = not facts.only_asked and several_asked(
         facts.units, facts.kind, decided=facts.limited or facts.alone, alone=facts.alone)
     # Sharing a word with an indexed phrase is not a request for that field when
     # several memories of a topic were asked for and the detail was read apart.
@@ -1077,25 +1098,27 @@ def scope_boundaries(facts: Facts) -> Iterator[Verdict]:
             part.update(facts.reached)
         if facts.kind in _DETAIL_KINDS:
             part.update(divided)
-    alone = set[str]() if keeps else _old_half_alone(facts) - divided
+    alone = set[str]() if facts.only_asked else _old_half_alone(facts) - divided
     part -= facts.theirs | facts.selected | facts.told
     held = dict.fromkeys(
         unit.row for unit in facts.units
         if unit.item is not None and _whole(unit) and unit.row not in alone and (
-            keeps or unit.row in part - facts.listed))
+            facts.only_asked and unit.row not in facts.told or unit.row in part - facts.listed))
+    old = facts.stored.old if facts.alone else ()
     for row in held:
         # A second vote on the very same undivided statements cannot
         # separate a repeated fact from what stands beside it.
         repeated = facts.kind == _FACT and row in unsettled
-        yield Verdict("scope_boundaries", row, whole=not repeated,
-                      inferred=not (keeps or repeated))
+        blind = bool(old) and (row not in facts.rows or not says_all(facts.rows[row], old))
+        yield Verdict("scope_boundaries", row, whole=not (repeated or blind), aside=blind,
+                      inferred=not (facts.only_asked or repeated or blind))
     # A row in doubt, by the pick or by the votes alone, keeps the words it rests on until the
     # person has answered: without them it would still tell what was asked. A name goes wherever
-    # it stands, and a row every vote refused holds nothing.
+    # it stands, and a row most votes refused holds nothing.
     doubted = [row for row in dict.fromkeys(
         unit.row for unit in facts.units if unit.item is not None and _whole(unit)
-        and (unit.row in held or unit.votes and set(unit.votes) != {VOTE_ASKED})
-        and set(unit.votes) != {VOTE_NOT_ASKED})
+        and (unit.row in held or unit.votes and not one_mind(unit.votes, VOTE_ASKED))
+        and not is_refused(unit.votes))
         if row in facts.rows and row not in divided and facts.kind != _NAMES]
     quotes = [quote for row in doubted for quote in facts.rows[row].quotes]
     for unit in facts.units:
@@ -1130,54 +1153,29 @@ def another_person_is_told_of_too(facts: Facts) -> Iterator[Verdict]:
             yield Verdict("another_person_is_told_of_too", unit.row, whole=True)
 
 
-def _retired_together(facts: Facts) -> dict[str, str]:
-    """A stored replacement can also identify the predecessor inside one agreed change."""
-    if not facts.stored.unfollowed or facts.keeps or facts.record.limits:
-        return {}
-    cuts = {(unit.n, unit.row) for unit in facts.units if unit.change == DROP_ASIDE
-            and unit.after and unit.asked and unit.n in facts.take}
-    ended: dict[str, str] = {}
-    for unit in facts.units:
-        next_id = unit.followed_by
-        if (unit.change != WHOLE or not unit.asked or not next_id
-                or (unit.n, next_id) not in cuts):
-            continue
-        before, after = facts.rows.get(unit.row), facts.rows.get(next_id)
-        if (before and after and before.readable and after.readable
-                and before.lifecycle == "superseded" and after.lifecycle == "active"
-                and before.memory_id in after.replaces and before.entity_id
-                and before.entity_id == after.entity_id and before.about == after.about):
-            ended[unit.row] = next_id
-    return ended
-
-
 def an_old_one_needs_a_successor(facts: Facts) -> Iterator[Verdict]:
-    """Rule 6. "My old car" takes nothing when the store cannot show that another followed.
+    """Rule 6. What holds now is never taken for the person's old one.
 
-    The only car on record may be the current one, so it is never taken for the old one. Where
-    another did follow, that one stays whatever a vote read: it is never the old one. What it
-    tells of the old one beside itself goes by the votes.
-
-    Old place: ``_old_car``, ``_has_grounded_old_car`` and ``_without_successors`` in
-    service/forget_statement.py, called by the prepare (service/forget_prepare.py, both places
-    skipped for a request with a record) and by the chat planner.
+    A vote reads "my old address" beside the only address on record and takes it, whichever
+    search found that memory. What followed the old one stays, and so does what holds now when
+    the votes take anything else: that is the old one. With nothing else to take, the only
+    gym on record may still be the one the person calls old: the person is asked, and it stays
+    when nobody is there. What it tells of the old one beside itself goes by the votes.
     """
-    followers = set(facts.stored.followers)
-    retired = _retired_together(facts)
-    current = set(retired.values())
+    standing = set(facts.stored.standing)
+    kept = set(facts.stored.followers)
+    if any(unit.n in facts.take and unit.row not in standing for unit in facts.units):
+        kept |= standing
     for row in _unit_rows(facts.units):
-        if row in retired:
-            continue
-        if facts.stored.unfollowed or row in followers:
-            yield Verdict("an_old_one_needs_a_successor", row, keep=True,
-                          aside=not facts.stored.unfollowed or row in current)
+        if row in kept or row in standing:
+            yield Verdict("an_old_one_needs_a_successor", row, keep=row in kept,
+                          offer=row not in kept, aside=True)
 
 
 def _alike(facts: Facts) -> frozenset[str]:
-    """The rows of the groups the request's words do not tell apart, where some vote did not
-    refuse one of the group: nobody asked for a group every vote refused."""
-    voted = {unit.row for unit in facts.units if any(vote != VOTE_NOT_ASKED for vote in (
-        facts.earlier.get((unit.n, unit.row)) or unit.votes))}
+    """The rows of the groups the request's words do not tell apart, where the votes did not
+    refuse one of the group: nobody asked for a group of which most votes refused each."""
+    voted = {unit.row for unit in facts.units if unit.votes and not is_refused(unit.votes)}
     return frozenset(memory_id for group in facts.stored.alike
                      if len(group) > 1 and voted.intersection(group) for memory_id in group)
 
@@ -1209,14 +1207,9 @@ def the_statement_itself(facts: Facts) -> Iterator[Verdict]:
     service/forget.py, now removed. The test is the same one, the
     canonical statement being equal, here over the candidates.
     """
-    said: set[str] = set()
-    for text in (*facts.statements, facts.record.words or ""):
-        try:
-            said.add(canonical_statement(text))
-        except ValueError:
-            continue
     memories = [key for key in _unit_rows(facts.units) if key in facts.rows]
-    exact = [key for key in memories if facts.rows[key].statement in said]
+    exact = said_exactly((facts.rows[key] for key in memories),
+                         (*facts.statements, facts.record.words or ""))
     if not exact:
         return
     for key in memories:
@@ -1232,7 +1225,8 @@ def maybe_the_same_person(facts: Facts) -> Iterator[Verdict]:
     An Add that could not settle whether "Maxx" is "Max" held the two apart and recorded it
     (``CandidateRow.maybe``). A vote sees one memory and the words, so it takes the near name
     for the asked one. The bearer the request names goes by the votes; the other is in doubt.
-    When it names neither, the one that was held apart is.
+    When it names neither, the one that was held apart is. Only the old half that gives the
+    asked name ("Stevan, not Stefan") goes by its own votes.
     """
     bearer: dict[str, str] = {}
     for key, row in facts.rows.items():
@@ -1248,9 +1242,14 @@ def maybe_the_same_person(facts: Facts) -> Iterator[Verdict]:
             linked.setdefault(other, {})[who] = None
     if not linked:
         return
-    said = {who for key, who in bearer.items()
-            for name in (*facts.rows[key].names, *facts.rows[key].labels)
-            if any(token_contained(name, text) for text in facts.statements)}
+    asked = {(who, name) for key, who in bearer.items()
+             for name in (*facts.rows[key].names, *facts.rows[key].labels)
+             if any(token_contained(name, text) for text in facts.statements)}
+    said = {who for who, _ in asked}
+    # "Stevan, not Stefan": what the old half tells is a spelling of the asked name.
+    spelt = {unit.row for unit in facts.units if unit.change == DROP_ASIDE and unit.now
+             and unit.after and any(token_contained(name, lost_words(unit.now, unit.after))
+                                    for _, name in asked)}
     going = {bearer[unit.row] for unit in facts.units
              if unit.n in facts.take and unit.row in bearer}
     for row in _unit_rows(facts.units):
@@ -1259,7 +1258,7 @@ def maybe_the_same_person(facts: Facts) -> Iterator[Verdict]:
             continue
         if any(other in said for other in linked.get(who, ())) or any(
                 other in going for other in apart.get(who, ())):
-            yield Verdict("maybe_the_same_person", row)
+            yield Verdict("maybe_the_same_person", row, aside=row in spelt)
 
 
 def a_wrong_spelling_is_not_the_right_one(facts: Facts) -> Iterator[Verdict]:
@@ -1317,21 +1316,19 @@ def judge(facts: Facts, rules: Sequence[Rule] = RULES) -> tuple[Verdict, ...]:
 
 
 def bound_votes(units: Sequence[UnitV1], votes: Votes, verdicts: Sequence[Verdict], *,
-                keeps: bool = False,
-                answered: bool = False) -> dict[tuple[int, str], tuple[EffectAnswer, ...]]:
+                keeps: bool = False) -> dict[tuple[int, str], tuple[EffectAnswer, ...]]:
     """The votes with every verdict written into them, so that the one table decides.
 
     A row that stays reads as refused. A row in doubt reads as a vote that was not sure, and a
     whole row with a smaller change beside it as one that tells more than was asked, so the
-    smaller change is what the votes may take.
+    smaller change is what the votes may take. What most readers refused is not in doubt: it
+    stays by their votes, and is shown only when the person has to choose (``Verdict.offer``).
 
     Args:
         units: The units the votes are of.
         votes: The votes of this reading, by number and row.
         verdicts: What ``judge`` held.
         keeps: The person expressly asked to keep something beside the request.
-        answered: The votes read the person's answer to a question. What was in doubt is theirs
-            to decide then, and only what stays is bound.
     """
     bound = dict(votes)
     # A row with details that is still asked whole had none of its pieces refused, what is left
@@ -1350,8 +1347,6 @@ def bound_votes(units: Sequence[UnitV1], votes: Votes, verdicts: Sequence[Verdic
         if unit.details and unit.asked:
             requested.setdefault(unit.row, set()).update(unit.details)
     for verdict in verdicts:
-        if answered and not verdict.keep:
-            continue
         if verdict.along is not None and verdict.along in under.get(
                 number.get(verdict.row, 0), set()):
             continue
@@ -1364,17 +1359,29 @@ def bound_votes(units: Sequence[UnitV1], votes: Votes, verdicts: Sequence[Verdic
                 continue
             key = (unit.n, unit.row)
             if verdict.keep:
-                if VOTE_NOT_ASKED not in bound.get(key, ()) or len(set(bound[key])) > 1:
-                    bound[key] = (VOTE_NOT_ASKED,)
+                if not one_mind(bound.get(key, ()), VOTE_NOT_ASKED):
+                    bound[key] = as_votes(VOTE_NOT_ASKED)
+            elif is_refused(bound.get(key, ())):
+                if verdict.offer and _whole(unit):
+                    bound[key] = as_votes(VOTE_UNSURE)
             elif VOTE_ASKED in bound.get(key, ()):
                 agreed = (verdict.rule == "scope_boundaries"
                           and MORE_THAN_ASKED in unit.votes
                           and len(requested.get(unit.row, ())) == 1)
-                bound[key] = (*bound[key], MORE_THAN_ASKED if verdict.whole
-                              and (unit.row in divided or agreed) else VOTE_UNSURE)
-            elif verdict.offer and _whole(unit) and set(bound.get(key, ())) == {VOTE_NOT_ASKED}:
-                bound[key] = (VOTE_UNSURE,)
+                bound[key] = beside(bound[key], MORE_THAN_ASKED if verdict.whole
+                                    and (unit.row in divided or agreed) else VOTE_UNSURE)
     return bound
+
+
+def by_a_rule(units: Sequence[UnitV1], votes: Votes,
+              verdicts: Sequence[Verdict]) -> tuple[UnitV1, ...]:
+    """The units, each saying where a rule and not its readers refused it. The reply names such
+    a memory as left: what was asked may still be in it."""
+    kept = {verdict.row for verdict in verdicts if verdict.keep}
+    return tuple(unit.model_copy(update={"basis": unit.basis.model_copy(update={"ruled": True})})
+                 if unit.basis and unit.row in kept
+                 and one_mind(votes.get((unit.n, unit.row), ()), VOTE_NOT_ASKED)
+                 and not at_most(unit.basis.effect, VOTE_NOT_ASKED) else unit for unit in units)
 
 
 def shows_asked(statement: str, words: Iterable[str]) -> bool:

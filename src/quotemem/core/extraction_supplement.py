@@ -50,7 +50,6 @@ from types import MappingProxyType
 from typing import Final, Literal
 
 from quotemem.core.extraction_template_v50 import WORKFLOW_EXTRACTION_TEMPLATE_V50
-from quotemem.core.identity import IntegrityDigest
 from quotemem.core.inference import ReasoningEffort
 
 SupplementRule = Literal["overview-assistant-rollup-health-v4"]
@@ -128,11 +127,6 @@ WORKFLOW_SUPPLEMENT_TEMPLATE_V2: Final = _insert_before(
 )
 """The supplement call's whole system message: template v50 with its four passages (v1, the
 same without the implied health passage, is retired)."""
-
-WORKFLOW_SUPPLEMENT_TEMPLATE_V2_DIGEST: Final = IntegrityDigest(
-    "452abf47dec9c4f91c0bacfbc3f88904dcb7b0b64bbe8e2c80cd17b731824182"
-)
-"""SHA-256 of ``WORKFLOW_SUPPLEMENT_TEMPLATE_V2`` in UTF-8."""
 
 SUPPLEMENT_REASONING_EFFORT: Final[ReasoningEffort] = "low"
 """The effort the supplement request binds; with its thinking disabled the gateway reads none.

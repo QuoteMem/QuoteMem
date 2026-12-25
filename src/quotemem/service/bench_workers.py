@@ -12,8 +12,10 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Literal
 
+from quotemem.core import service_log
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.failure_reason import FailureReason, describe, failure_reason
+from quotemem.providers.egress_guard import texts_of
 from quotemem.service.cost_attribution import attribute_cost, cost_count
 from quotemem.store.writer_mutex import ProgressCancellation
 
@@ -67,13 +69,14 @@ class BenchWork:
 
     Reception indexes only the selected saved Add through its original service.
     A semantic owner runs its label, judge and commit children itself, never as
-    separate pool work. Neither descriptor retains input or provider buffers.
+    separate pool work. A check follows an owner that read an Add again, under the
+    Evidence id of that Add. No descriptor retains input or provider buffers.
     A reception invocation never runs beside another invocation of its scope.
     """
 
     scope_id: str
     run_id: str
-    kind: Literal["finalize", "reception"]
+    kind: Literal["finalize", "reception", "check"]
 
 
 @dataclass(frozen=True)
@@ -89,11 +92,18 @@ class BenchWorkOutcome:
     reason: FailureReason | None = None
 
 
+def _own_id(_work: BenchWork) -> service_log.LogId:
+    return service_log.LogId()
+
+
 @dataclass
 class _OwnedWork:
+    """One owner's descriptor. The lines its work leaves in the log carry ``asked``."""
+
     work: BenchWork
     urgent: bool
     cancellation: WorkCancellation
+    asked: service_log.LogId
 
 
 @dataclass
@@ -147,6 +157,9 @@ class BenchWorkPool:
         execute: Actual application executor. Returning only proves that its
             invocation drained; durable completion is checked by the controller.
         on_failure: Content-free readiness withdrawal, invoked outside the lock.
+        asked_by: The id in the log that the lines of an owner's work carry, whoever submits
+            or resumes it; without it each descriptor has one of its own. Asked outside the
+            lock.
         workers: Total worker count including reserved workers.
         reserved: Workers that only take urgent owners, ones a request waits on.
         per_user: Maximum active owner invocations for one exact user scope.
@@ -168,6 +181,7 @@ class BenchWorkPool:
     def __init__(
         self, execute: Callable[[BenchWork, WorkCancellation], BenchWorkOutcome | None], *,
         on_failure: Callable[[], None],
+        asked_by: Callable[[BenchWork], service_log.LogId] = _own_id,
         workers: int = DEFAULT_BENCH_WORK_CAPACITY.workers,
         reserved: int = DEFAULT_BENCH_WORK_CAPACITY.reserved,
         per_user: int = DEFAULT_BENCH_WORK_CAPACITY.per_user,
@@ -177,7 +191,7 @@ class BenchWorkPool:
             workers, reserved, per_user, pending,
         )) or reserved >= workers:
             raise ValueError("Invalid bench worker capacity")
-        self._execute, self._on_failure = execute, on_failure
+        self._execute, self._on_failure, self._asked_by = execute, on_failure, asked_by
         self._workers, self._reserved = workers, reserved
         self._per_user, self._pending_limit = per_user, pending
         self._condition = threading.Condition(threading.Lock())
@@ -363,6 +377,14 @@ class BenchWorkPool:
         """
         if not work.scope_id or not work.run_id:
             raise ValueError("Invalid durable work locator")
+        owner = self._admit(work, urgent, self._asked_by(work))
+        if owner is None:
+            return False
+        service_log.work_waited(owner.asked)
+        return True
+
+    def _admit(self, work: BenchWork, urgent: bool, asked: service_log.LogId,
+               ) -> _OwnedWork | None:
         with self._condition:
             if not self._started or self._sealed or self._failed:
                 raise QuoteMemError(
@@ -373,14 +395,14 @@ class BenchWorkPool:
             if retired is not None:
                 if retired.work != work:
                     raise QuoteMemError("binding_mismatch", "Retired owner identity changed")
-                return False
+                return None
             paused = self._paused.get(work.run_id)
             if paused is not None:
                 if paused.work != work:
                     raise QuoteMemError("binding_mismatch", "Paused owner identity changed")
                 if urgent:
                     self._paused_urgent.add(work.run_id)
-                return False
+                return None
             continuation = self._continuations.get(work.run_id)
             existing = self._active.get(work.run_id) or self._queued.get(work.run_id) or (
                 None if continuation is None else continuation.owner
@@ -392,25 +414,26 @@ class BenchWorkPool:
                 if continuation is not None:
                     self._refresh_scopes()
                 self._condition.notify_all()
-                return True
+                return existing
             if len(self._retirement_reservations()) >= self._workers + self._pending_limit:
                 # Live operator join proofs consume their existing reservation.
                 # Do not admit work whose later failure could not be retired.
-                return False
+                return None
             if len(self._queued) + len(self._continuations) + len(self._resume_slots) \
                     >= self._pending_limit:
                 victim = next((key for key in reversed(self._queued) if (
                     not self._queued[key].urgent
                 )), None) if urgent else None
                 if victim is None:
-                    return False
+                    return None
                 self._queued.pop(victim)
                 self._refresh_scopes()
-            self._queued[work.run_id] = _OwnedWork(work, urgent, WorkCancellation())
+            admitted = self._queued[work.run_id] = _OwnedWork(
+                work, urgent, WorkCancellation(), asked)
             if work.scope_id not in self._scopes:
                 self._scopes.append(work.scope_id)
             self._condition.notify_all()
-            return True
+            return admitted
 
     def _take(self, reserved: bool) -> _OwnedWork | None:
         counts: dict[str, int] = {}
@@ -459,7 +482,8 @@ class BenchWorkPool:
                 failed: BaseException | None = None
                 outcome: BenchWorkOutcome | None = None
                 try:
-                    outcome = self._execute(selected.work, selected.cancellation)
+                    with service_log.working(selected.asked), texts_of(selected.work.scope_id):
+                        outcome = self._execute(selected.work, selected.cancellation)
                 except BaseException as error:
                     failed = error
                 finally:
@@ -596,6 +620,7 @@ class BenchWorkPool:
 
     def resume_owner(self, paused: BenchWorkPause) -> None:
         """Requeue the same drained owner with a fresh cancellation token after renewal."""
+        asked = self._asked_by(paused.work)
         with self._condition:
             key = paused.work.run_id
             if self._failed or self._paused.get(key) is not paused or (
@@ -608,6 +633,7 @@ class BenchWorkPool:
             self._resume_slots.remove(key)
             self._queued[key] = _OwnedWork(
                 paused.work, paused.urgent or key in self._paused_urgent, WorkCancellation(),
+                asked,
             )
             self._paused_urgent.discard(key)
             if paused.work.scope_id not in self._scopes:

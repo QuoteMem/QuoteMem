@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // The MCP server names its tool in x-quotemem-client: `mcp`, or
-// `mcp:<name>` once the MCP client named itself in `initialize`.
+// `mcp:<name>`, percent-encoded, once the MCP client named itself in `initialize`.
 //
 //   node --test integrations/dsh/test/client.test.mjs
 import assert from 'node:assert/strict';
@@ -63,20 +63,18 @@ async function clientOf(clientInfo, file = SERVER) {
   return search.headers['x-quotemem-client'];
 }
 
-test('MCP server: mcp until the client names itself, then mcp:<its name, made a plain id>', async () => {
+test('MCP server: mcp until the client names itself, then mcp:<its name as it said it, percent-encoded>', async () => {
   assert.equal(await clientOf(undefined), `mcp/${VERSION}`, 'no initialize');
   assert.equal(await clientOf(null), `mcp/${VERSION}`, 'initialize without clientInfo');
   assert.equal(await clientOf({ name: 'cursor', version: '1' }), `mcp:cursor/${VERSION}`);
   assert.equal(await clientOf({ name: 'claude-code', version: '2.0.0' }), `mcp:claude-code/${VERSION}`);
-  assert.equal(await clientOf({ name: 'Cursor Agent (beta)!', version: '1' }), `mcp:cursor-agent-beta/${VERSION}`);
-  assert.equal(await clientOf({ name: 'a:b/c\\d', version: '1' }), `mcp:a-b-c-d/${VERSION}`, 'no second colon, no slash');
-  assert.equal(await clientOf({ name: '  --Zed.Editor--  ', version: '1' }), `mcp:zed.editor/${VERSION}`);
-  assert.equal(await clientOf({ name: '客户端', version: '1' }), `mcp/${VERSION}`, 'nothing plain left: mcp');
+  assert.equal(await clientOf({ name: ' Cursor Agent (beta)! ', version: '1' }), `mcp:Cursor%20Agent%20(beta)!/${VERSION}`);
+  assert.equal(await clientOf({ name: 'a:b/c,d', version: '1' }), `mcp:a%20b%2Fc%2Cd/${VERSION}`, 'no second colon, no slash, no comma');
+  assert.equal(await clientOf({ name: 'Renée 客户端 \ud800', version: '1' }), `mcp:Ren%C3%A9e%20%E5%AE%A2%E6%88%B7%E7%AB%AF/${VERSION}`);
   assert.equal(await clientOf({ name: 42, version: '1' }), `mcp/${VERSION}`);
-  const long = await clientOf({ name: 'x'.repeat(200), version: '1' });
-  assert.equal(long, `mcp:${'x'.repeat(44)}/${VERSION}`, 'the tool id stays within 48 characters');
-  const tool = long.split('/')[0];
-  assert.match(tool, /^[a-z0-9][a-z0-9._:-]{0,47}$/);
+  assert.equal(await clientOf({ name: ' : ', version: '1' }), `mcp/${VERSION}`);
+  assert.equal(await clientOf({ name: '端'.repeat(100), version: '1' }), `mcp:${'%E7%AB%AF'.repeat(100)}/${VERSION}`);
+  assert.equal(await clientOf({ name: '端'.repeat(101), version: '1' }), `mcp/${VERSION}`, 'too long for a name');
 });
 
 test('the MCP server copies the plugins ship name themselves the same way', async () => {

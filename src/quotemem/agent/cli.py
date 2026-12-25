@@ -6,13 +6,15 @@ providers once and prints a JSON report; it exits 1 with ``"ok": false`` on any
 failed probe, including a reply from a model other than the configured one
 (``model_mismatch``). ``quotemem export`` writes a store's
 source journal (a backup and the input of a rebuild) and ``quotemem rebuild``
-makes a new store from one within the same release
+makes a new store from one this release opens
 (``quotemem.agent.rebuild``). ``quotemem repair`` and ``quotemem delete-user`` ask the
 running service, authenticated with its token, to repair one user's stopped Add owner or
 to erase one user's memories; deletion asks for the user id again unless ``--yes`` is
 given. ``quotemem memories`` lists one user's memories with their status and quotes, from
 the running service or, when none on this computer answers, read-only from the stopped
-store (``quotemem.agent.memories``). ``quotemem open`` asks the running service on this
+store (``quotemem.agent.memories``). ``quotemem report`` writes what the log of the service says
+into a text file for whoever repairs the program (``quotemem.core.service_log``); it needs no
+running service, and the person sends the file. ``quotemem open`` asks the running service on this
 computer for a one-time link to its memory console and opens it in a window
 (``quotemem.agent.tray.command``); it never starts a service. These four find the service
 and its token as the plugins do (``quotemem.agent.client``): ``--url``, else
@@ -25,6 +27,12 @@ OS account name, else ``default``), which is also the default user of ``quotemem
 ``--json`` prints the list, ``--html FILE`` writes one self-contained page. Keys and tokens
 come only from the environment, the file ``QUOTEMEM_TOKEN_FILE`` names or the data directory,
 and are never printed.
+
+``quotemem settings`` lists the switches and changes them, on the running service of this
+computer or in a stopped data folder (``quotemem.agent.settings_cli``).
+
+``quotemem remove-kept`` counts the privacy data that Off only hides, and removes it for good
+once that is confirmed (``quotemem.agent.removal_cli``).
 
 ``quotemem import <host>`` previews a tool's past conversations and, once confirmed, has the
 running service import them as a background job (``quotemem.agent.import_cli``).
@@ -40,21 +48,42 @@ import argparse
 import os
 import sys
 from collections.abc import Mapping
-from dataclasses import asdict, replace
+from dataclasses import asdict
 from pathlib import Path
 from typing import cast, get_args
 
 import httpx
 from pydantic import ValidationError
 
-from quotemem.api.interactive_search import SEARCH_PROFILES
+from quotemem.core.arguments import path_word, wait_seconds
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.extraction_policy import AddMode, ReviewMode
+from quotemem.core.settings_table import ON, SWITCH, TABLE, read_start
+from quotemem.core.storage_faults import storage_fault
+from quotemem.core.terminal import notice
 
 PLACE_COMMAND = "place"
 MODEL_ACTION = "model"
 PHONE_COMMAND = "phone"
+SETTINGS_COMMAND = "settings"
+REMOVAL_COMMAND = "remove-kept"
 FORGET_COMMAND = "forget"
+
+
+def _add_start_flags(command: argparse.ArgumentParser) -> None:
+    """The flags of the settings (``core.settings_table``), each taken as text for the one
+    parser of a start; a flag that turns something on may stand alone."""
+    for setting in TABLE.values():
+        if not setting.flag:
+            continue
+        other = " or ".join(f"${name}" for name in setting.variables)
+        default = setting.default or setting.otherwise.replace("`", "")
+        alone = setting.values is SWITCH
+        command.add_argument(
+            setting.flag, dest=setting.name, metavar="VALUE", nargs="?" if alone else None,
+            const=ON if alone else None,
+            help=f"{setting.doc} It takes {setting.words} "
+                 f"(default: {f'{other}, else ' if other else ''}{default})")
 
 
 def add_agent_commands(
@@ -74,61 +103,15 @@ def add_agent_commands(
     )
     check = operations.add_parser("check", help="Check configuration and probe the providers")
     for command in (serve, check):
-        command.add_argument(
-            "--data-dir", type=Path, default=None,
-            help="The store directory (default: $QUOTEMEM_DATA_DIR or ~/.local/share/quotemem)",
-        )
-        command.add_argument("--host", default="127.0.0.1")
-        command.add_argument("--port", type=int, default=DEFAULT_PORT,
-                             help="0 selects a free port, reported on stdout")
-        command.add_argument("--allow-remote", action="store_true",
-                             help="Permit a non-loopback --host")
-        command.add_argument(
-            "--user-id", default=None,
-            help="The main user: every request uses it, whatever user it names, unless "
-                 "--multi-user (default: $QUOTEMEM_USER_ID, else the one the first start "
-                 "chose: the OS user name, else default)",
-        )
-        command.add_argument(
-            "--multi-user", action="store_true",
-            help="Keep every user_id a separate user (default: $QUOTEMEM_MULTI_USER, else "
-                 "off: one main user)",
-        )
-        command.add_argument("--default-top-k", type=int, default=10)
-        command.add_argument("--request-timeout-seconds", type=float,
-                             default=DEFAULT_REQUEST_TIMEOUT)
-        command.add_argument("--embedding-dimensions", type=int, choices=(1024, 2048),
-                             default=None, help="Vector dimension of a new store (1024)")
-        command.add_argument("--add-mode", choices=get_args(AddMode), default=None,
-                             help="Add mode of a new store (default: agent)")
-        command.add_argument(
-            "--privacy-data", choices=("keep", "off"), default=None,
-            help="keep: store passwords, keys, tokens, ID and card numbers, email addresses "
-                 "and phone numbers as written and let Search find them; off: redact them "
-                 "and hide what was kept (default: $QUOTEMEM_PRIVACY_DATA, else the setting "
-                 "saved in the data directory, else off); either pins the console's switch",
-        )
-        command.add_argument(
-            "--review", choices=get_args(ReviewMode), default=None,
-            help="Review of a new agent store: fast (local rules, no judge model call), "
-                 "standard (the targeted judge) or full (the judge model for every new "
-                 "memory) (default: $QUOTEMEM_REVIEW, else standard); fixed per store",
-        )
-    serve.add_argument("--search-profile", choices=SEARCH_PROFILES, default="interactive",
-                       help="interactive (default): no model call besides the query "
-                            "embedding, compact hits, a deadline; bench: the benchmark Search")
-    serve.add_argument("--search-deadline-seconds", type=float, default=2.5,
-                       help="The interactive Search deadline (default 2.5)")
-    serve.add_argument("--concurrency", choices=("interactive", "bench"), default="interactive",
-                       help="interactive (default): Search never waits for an Add")
+        _add_start_flags(command)
     export = operations.add_parser(
         "export", help="Write the store's source journal (stop the service first)",
     )
     export.add_argument(
-        "--data-dir", type=Path, default=None,
+        "--data-dir", type=path_word, default=None,
         help="The store directory (default: $QUOTEMEM_DATA_DIR or ~/.local/share/quotemem)",
     )
-    export.add_argument("--out", type=Path, required=True,
+    export.add_argument("--out", type=path_word, required=True,
                         help="A new journal file (JSON Lines, mode 0600); never replaced")
     export.add_argument(
         "--passphrase-env", default=None, metavar="VAR",
@@ -140,32 +123,44 @@ def add_agent_commands(
                         "deleted words (stop the service first)",
     )
     compact.add_argument(
-        "--data-dir", type=Path, default=None,
+        "--data-dir", type=path_word, default=None,
         help="The store directory (default: $QUOTEMEM_DATA_DIR or ~/.local/share/quotemem)",
     )
-    rebuild = operations.add_parser(
-        "rebuild", help="Make a new store from a store or journal of this same release",
+    report = operations.add_parser(
+        "report", help="Write a report file about what the service did and what failed; you "
+                       "send it yourself",
     )
-    rebuild.add_argument("--from", dest="source", type=Path, required=True,
-                         help="A data directory or exported journal from this release")
-    rebuild.add_argument("--to", dest="target", type=Path, required=True,
+    report.add_argument(
+        "--data-dir", type=path_word, default=None,
+        help="The store directory (default: $QUOTEMEM_DATA_DIR or ~/.local/share/quotemem)",
+    )
+    report.add_argument("--out", type=path_word, default=None, metavar="FILE",
+                        help="Where to write it (default: quotemem-report-<today>.txt in this "
+                             "folder; - for standard output)")
+    rebuild = operations.add_parser(
+        "rebuild", help="Make a new store from one this release opens, or from a journal it wrote",
+    )
+    rebuild.add_argument("--from", dest="source", type=path_word, required=True,
+                         help="A data directory, or a journal that this release exported")
+    rebuild.add_argument("--to", dest="target", type=path_word, required=True,
                          help="A new, empty data directory, or this rebuild's unfinished one")
     rebuild.add_argument("--embedding-dimensions", type=int, choices=(1024, 2048),
                          default=None, help="Vector dimension (default: the old store's)")
     rebuild.add_argument("--add-mode", choices=get_args(AddMode), default=None,
-                         help="Add mode of the new store (default: agent)")
+                         help="Add mode of the new store (default: the old store's)")
     rebuild.add_argument("--review", choices=get_args(ReviewMode), default=None,
                          help="Review of the new store: fast, standard or full "
-                              "(default: $QUOTEMEM_REVIEW, else standard)")
-    rebuild.add_argument("--request-timeout-seconds", type=float,
+                              "(default: $QUOTEMEM_REVIEW, else the old store's)")
+    rebuild.add_argument("--request-timeout-seconds", type=wait_seconds,
                          default=DEFAULT_REQUEST_TIMEOUT)
-    rebuild.add_argument("--privacy-data", choices=("keep", "off"), default="off",
-                         help="keep: the new store keeps the privacy data the old one kept; "
-                              "off (default): it is hidden as each Add is replayed")
+    rebuild.add_argument("--privacy-data", choices=("keep", "off"), default=None,
+                         help="off: leave out the privacy data the old store kept, for good; "
+                              "keep: show it in the new one (default: as in the old one, and "
+                              "what is hidden there goes along, hidden)")
     rebuild.add_argument("--dry-run", action="store_true",
                          help="Export and print the plan and cost estimate, then stop")
     rebuild.add_argument(
-        "--key-file", type=Path, default=None,
+        "--key-file", type=path_word, default=None,
         help="The key of a journal file: the exporting data directory's journal.key, or "
              "that data directory",
     )
@@ -174,8 +169,7 @@ def add_agent_commands(
         help="The environment variable holding a journal file's passphrase",
     )
     repair = operations.add_parser(
-        "repair", help="Inspect, resume or skip one user's stopped or quarantined Add owner; "
-                       "a forget that needs repair runs again first",
+        "repair", help="Resume a user's stopped Add or inspect it with --inspect",
     )
     delete = operations.add_parser(
         "delete-user", help="Erase one user's memories and sources from the running service",
@@ -192,54 +186,60 @@ def add_agent_commands(
         command.add_argument("--user-id", required=True)
     for command in (repair, delete, forget):
         command.add_argument(
-            "--data-dir", type=Path, default=None,
+            "--data-dir", type=path_word, default=None,
             help="The service's store directory, for its token file (default: "
                  "$QUOTEMEM_DATA_DIR or ~/.local/share/quotemem)",
         )
         command.add_argument("--url", default=None, help=url_help)
-        command.add_argument("--timeout-seconds", type=float, default=900.0)
+        command.add_argument("--timeout-seconds", type=wait_seconds, default=900.0)
     memories = operations.add_parser(
         "memories", help="List one user's memories (from the service, else the stopped store)",
     )
     memories.add_argument(
-        "--data-dir", type=Path, default=None,
+        "--data-dir", type=path_word, default=None,
         help="The store directory (default: $QUOTEMEM_DATA_DIR or ~/.local/share/quotemem)",
     )
     memories.add_argument("--url", default=None, help=url_help)
     memories.add_argument(
         "--user", default=None,
-        help="The user (default: $QUOTEMEM_USER_ID, else the OS user name, else default)",
+        help="The user (default: $QUOTEMEM_USER_ID, else the name quotemem setup saved, else "
+             "the OS user name, else default)",
     )
     memories.add_argument("--status", default="all",
                           choices=("all", "current", "past", "possibly_outdated"))
     memories.add_argument("--limit", type=int, default=None,
                           help="The most memories (default 50; with --html every one)")
     memories.add_argument("--json", action="store_true", help="Print the list response")
-    memories.add_argument("--html", type=Path, default=None, metavar="FILE",
+    memories.add_argument("--html", type=path_word, default=None, metavar="FILE",
                           help="Write one read-only HTML snapshot (mode 0600)")
     console = operations.add_parser(
         "open", help="Open the memory console of the running service in a window",
     )
     console.add_argument(
-        "--data-dir", type=Path, default=None,
+        "--data-dir", type=path_word, default=None,
         help="The service's store directory, for its token file (default: "
              "$QUOTEMEM_DATA_DIR or ~/.local/share/quotemem)",
     )
     console.add_argument("--url", default=None, help=url_help)
     console.add_argument("--no-window", action="store_true",
                          help="Print the one-time console link instead of opening it")
-    console.add_argument("--timeout-seconds", type=float, default=10.0)
+    console.add_argument("--timeout-seconds", type=wait_seconds, default=10.0)
     phone = operations.add_parser(PHONE_COMMAND, help="Connect a phone on a private network")
     phone.add_argument("action", choices=(PhoneAction.ON, PhoneAction.OFF,
                                           PhoneAction.STATUS, PhoneAction.PAIR))
     phone.add_argument("--address", help="Private computer address shown by phone status")
-    phone.add_argument("--data-dir", type=Path)
+    phone.add_argument("--data-dir", type=path_word)
     phone.add_argument("--url", help=url_help)
     phone.set_defaults(agent_command=PHONE_COMMAND)
-    repair.add_argument("--skip", action="store_true",
-                        help="Skip the quarantined cycle instead of resuming its owner "
-                             "(a forget that needs repair is run again, never skipped)")
-    repair.add_argument("--inspect", action="store_true", help="Only report the owner's state")
+    from quotemem.agent.settings_cli import add_settings_command
+
+    add_settings_command(operations, url_help).set_defaults(agent_command=SETTINGS_COMMAND)
+    from quotemem.agent.removal_cli import add_removal_command
+
+    add_removal_command(operations, url_help).set_defaults(agent_command=REMOVAL_COMMAND)
+    repair.add_argument(
+        "--inspect", action="store_true", help="Show the Add's state without resuming it",
+    )
     delete.add_argument("--yes", action="store_true", help="Do not ask for confirmation")
     from quotemem.agent.import_cli import add_import_command
     from quotemem.agent.places import Action
@@ -256,50 +256,49 @@ def add_agent_commands(
     model = actions.add_parser("model", help="3D models of places from your own photos")
     model.set_defaults(place_action=MODEL_ACTION)
     add_model_commands(model, url_help)
-    for action in (None, Action.INSTALL, Action.REMOVE):
-        sub = actions.add_parser(action or "list")
+    for action, does in ((None, "List the places with their sizes"),
+                         (Action.INSTALL, "Download and install a place"),
+                         (Action.REMOVE, "Remove a place's files from this computer")):
+        sub = actions.add_parser(action or "list", help=does)
         sub.set_defaults(place_action=action)
-        sub.add_argument("--data-dir", type=Path)
+        sub.add_argument("--data-dir", type=path_word)
         if action is not None:
             sub.add_argument("place")
         if action == Action.INSTALL:
-            sub.add_argument("--file", type=Path, help="Install the official ZIP offline")
+            sub.add_argument("--file", type=path_word, help="Install the official ZIP offline")
 
     cloud = add_cloud_commands(operations, url_help)
     add_import_command(operations, url_help).set_defaults(agent_command="import")
     for name, command in (("serve", serve), ("check", check), ("export", export),
-                          ("compact", compact), ("rebuild", rebuild), ("repair", repair),
+                          ("compact", compact), ("report", report), ("rebuild", rebuild),
+                          ("repair", repair),
                           ("delete-user", delete), (FORGET_COMMAND, forget),
                           ("memories", memories), ("open", console)):
         command.set_defaults(agent_command=name)
     cloud.set_defaults(agent_command="cloud")
 
 
-def _options(options: argparse.Namespace) -> object:
-    from quotemem.agent.serve import AgentServeOptions
-    from quotemem.agent.settings import default_data_dir
-    from quotemem.agent.users import default_user_id, multi_user
+def _flags(options: argparse.Namespace) -> dict[str, str | None]:
+    return {name: cast(str | None, getattr(options, name))
+            for name, setting in TABLE.items() if setting.flag}
 
-    data_dir = cast(Path | None, options.data_dir) or default_data_dir(os.environ)
-    resolved = AgentServeOptions(
-        data_dir=data_dir.expanduser(), host=cast(str, options.host),
-        port=cast(int, options.port),
-        default_user_id=cast(str | None, options.user_id) or default_user_id(os.environ),
-        multi_user=cast(bool, options.multi_user) or multi_user(os.environ),
-        user_configured=bool(cast(str | None, options.user_id)
-                             or os.environ.get("QUOTEMEM_USER_ID")),
-        default_top_k=cast(int, options.default_top_k),
-        request_timeout_seconds=cast(float, options.request_timeout_seconds),
-        dimensions=options.embedding_dimensions, add_mode=options.add_mode,
-        review=options.review, allow_remote=cast(bool, options.allow_remote),
-        privacy_data=None if options.privacy_data is None else options.privacy_data == "keep",
-    )
-    if options.agent_command != "serve":
-        return resolved
-    return replace(
-        resolved, search_profile=options.search_profile, concurrency=options.concurrency,
-        search_deadline_seconds=cast(float, options.search_deadline_seconds),
-    )
+
+def _options(options: argparse.Namespace) -> object:
+    from quotemem.agent.serve import options_of
+
+    return options_of(read_start(_flags(options), os.environ), os.environ)
+
+
+def _serve(options: argparse.Namespace) -> int:
+    """Run the service. A start that a setting refuses is told in the log its folder has."""
+    from quotemem.agent.serve import AgentServeOptions, data_dir_of, run_agent
+    from quotemem.core import service_log
+
+    folder = data_dir_of(read_start(_flags(options), os.environ, only=("data_dir",)), os.environ)
+    with service_log.installed(data_dir=folder):
+        resolved = _options(options)
+    assert isinstance(resolved, AgentServeOptions)
+    return run_agent(resolved, os.environ)
 
 
 def check(
@@ -313,7 +312,7 @@ def check(
         environment: Provider and token variables.
         transport: A provider transport replacing the network (tests).
     """
-    from quotemem.agent.serve import AgentServeOptions, notice
+    from quotemem.agent.serve import AgentServeOptions
     from quotemem.agent.serve import check as check_store
 
     assert isinstance(options, AgentServeOptions)
@@ -331,7 +330,7 @@ def _operator(options: argparse.Namespace) -> int:
         unreachable,
         verify_listener,
     )
-    from quotemem.agent.serve import notice
+    from quotemem.agent.failures import refusal_in_words
     from quotemem.agent.settings import default_data_dir
 
     user_id = cast(str, options.user_id)
@@ -347,27 +346,33 @@ def _operator(options: argparse.Namespace) -> int:
                 return 1
         path, body = "/agent/admin/delete-user", {"user_id": user_id, "confirm": user_id}
     else:
-        action = "inspect" if options.inspect else "skip" if options.skip else "resume"
+        action = "inspect" if options.inspect else "resume"
         path, body = "/agent/admin/repair", {"user_id": user_id, "action": action}
     try:
         # The token goes only to a listener that holds it (another user may have the port),
         # on the connection the check proved.
         seconds = cast(float, options.timeout_seconds)
         with ListenerClient(timeout_seconds=seconds) as client:
-            target = verify_listener(url, token, timeout_seconds=seconds, client=client)
+            target = verify_listener(url, token, folder=data_dir, timeout_seconds=seconds,
+                                     client=client)
             response = client.post(target + path, json=body,
                                    headers={"Authorization": f"Bearer {token}"})
     except (httpx.ConnectError, httpx.ConnectTimeout):
-        raise unreachable(url) from None
+        raise unreachable(url, data_dir) from None
     except httpx.HTTPError:
-        raise QuoteMemError("service_unhealthy", "The service did not finish answering") from None
+        then = "" if options.agent_command == "repair" else (
+            ". A deletion that began goes on, also after a restart. "
+            "Run the same command again until it says done")
+        raise QuoteMemError("service_unhealthy",
+                            f"The service did not finish answering{then}") from None
     try:
         document = response.json()
     except ValueError:
         document = {"code": "invalid_response"}
     ok = response.status_code == 200
+    answer = cast(dict[str, object], document) if isinstance(document, dict) else {}
     notice({"status": "done" if ok else "failed", "http_status": response.status_code,
-            **(document if isinstance(document, dict) else {})}, error=not ok)
+            **(answer if ok else refusal_in_words(answer, response.status_code))}, error=not ok)
     return 0 if ok else 1
 
 
@@ -414,6 +419,7 @@ def _phone(options: argparse.Namespace) -> int:
         is_local,
         service_token,
         service_url,
+        unreachable,
         verify_listener,
     )
     from quotemem.agent.console.phone import PhoneAction
@@ -429,7 +435,10 @@ def _phone(options: argparse.Namespace) -> int:
         raise QuoteMemError("schema_invalid", "Use an interactive terminal for the QR code")
     token = service_token(url, data, os.environ)
     with ListenerClient(timeout_seconds=20) as client:
-        target = verify_listener(url, token, client=client)
+        try:
+            target = verify_listener(url, token, folder=data, client=client)
+        except (httpx.ConnectError, httpx.ConnectTimeout):
+            raise unreachable(url, data) from None
         response = client.post(target + CONSOLE_CODE_ROUTE, json={},
                                headers={"Authorization": f"Bearer {token}"})
         response.raise_for_status()
@@ -466,7 +475,6 @@ def _phone(options: argparse.Namespace) -> int:
 def _export(options: argparse.Namespace) -> int:
     from quotemem.agent.export import export_store
     from quotemem.agent.journal_key import passphrase_from
-    from quotemem.agent.serve import notice
     from quotemem.agent.settings import default_data_dir
 
     data_dir = cast(Path | None, options.data_dir) or default_data_dir(os.environ)
@@ -492,7 +500,6 @@ def _export(options: argparse.Namespace) -> int:
 def _compact(options: argparse.Namespace) -> int:
     from quotemem.agent.compact import compact_store
     from quotemem.agent.export import require_store_release
-    from quotemem.agent.serve import notice
     from quotemem.agent.settings import default_data_dir
 
     data_dir = cast(Path | None, options.data_dir) or default_data_dir(os.environ)
@@ -503,6 +510,39 @@ def _compact(options: argparse.Namespace) -> int:
         {"file": item.name, "bytes_before": item.before, "bytes_after": item.after}
         for item in done]})
     return 0
+
+
+def _report(options: argparse.Namespace) -> int:
+    from quotemem.agent.memories import write_private
+    from quotemem.agent.settings import default_data_dir
+    from quotemem.core import service_log
+
+    data_dir = (cast(Path | None, options.data_dir) or default_data_dir(os.environ)).expanduser()
+    try:
+        text = service_log.report(data_dir)
+    except OSError as error:
+        return _no_report(f"The log of {data_dir} could not be read", error,
+                          "Name another data folder with --data-dir <folder>.")
+    out = (cast(Path | None, options.out) or Path(service_log.report_name())).expanduser()
+    if out == Path("-"):
+        print(text, end="")
+        return 0
+    try:
+        write_private(out, text)
+    except OSError as error:
+        return _no_report(f"The report could not be written to {out.absolute()}", error,
+                          "Name another file with --out <file>, or print it with --out -.")
+    notice({"status": "report_written", "file": str(out.absolute()), "next": (
+        "Nothing was sent. Read the file, then attach it to an issue at "
+        f"{service_log.ISSUES_URL} . An issue on GitHub is public.")})
+    return 0
+
+
+def _no_report(what: str, error: OSError, repair: str) -> int:
+    reason = error.strerror or type(error).__name__
+    notice({"status": "failed", "code": "report_failed",
+            "message": f"{what} ({reason}). {repair}"}, error=True)
+    return 1
 
 
 def _rebuild(options: argparse.Namespace) -> int:
@@ -520,14 +560,14 @@ def _rebuild(options: argparse.Namespace) -> int:
         dimensions=options.embedding_dimensions, add_mode=options.add_mode,
         review=options.review, dry_run=cast(bool, options.dry_run),
         request_timeout_seconds=cast(float, options.request_timeout_seconds),
-        privacy_data=options.privacy_data == "keep",
+        privacy_data=options.privacy_data,
     ), os.environ, keys=keys)
 
 
 def _place(options: argparse.Namespace) -> int:
+    from quotemem.agent.failures import place_row
     from quotemem.agent.places import WATERFRONT, Action, Place, State, listing
     from quotemem.agent.places.local import build, lookup
-    from quotemem.agent.serve import notice
     from quotemem.agent.settings import default_data_dir
 
     if options.place_action == MODEL_ACTION:
@@ -539,17 +579,18 @@ def _place(options: argparse.Namespace) -> int:
         notice(listing(root))
         return 0
     if options.place_action is build:
-        row = build(root, options)
+        row = place_row(build(root, options))
         notice(row)
         return int(row["state"] != State.READY)
     pack = lookup(root, options.place)
     if pack is None or not pack.url and options.place_action != Action.REMOVE:
-        notice({"error": "built_in" if options.place == WATERFRONT["id"] else "unknown_place"},
-               error=True)
-        return 1
+        raise QuoteMemError("built_in", "The waterfront is built in, always there") if (
+            options.place == WATERFRONT["id"]) else QuoteMemError(
+            "invalid_request",
+            "There is no place of this name. `quotemem place list` names them")
     source = cast(Path | None, getattr(options, "file", None))
     local = source.expanduser() if source else None
-    row = Place(root, pack).change(options.place_action, local=local)
+    row = place_row(Place(root, pack).change(options.place_action, local=local))
     notice(row)
     expected = State.READY if options.place_action == Action.INSTALL else State.ABSENT
     return int(row["state"] != expected)
@@ -559,13 +600,13 @@ def run_agent_command(options: argparse.Namespace) -> int | None:
     """Dispatch ``quotemem``; None for other commands."""
     if getattr(options, "agent_command", None) is None:
         return None
-    from quotemem.agent.rebuild import describe_upgrade
-    from quotemem.agent.serve import AgentServeOptions, notice, run_agent
+    from quotemem.agent.failures import failure_line
+    from quotemem.agent.serve import AgentServeOptions
     from quotemem.core.platform_files import storage_path
 
     try:
-        if getattr(options, "data_dir", None) is not None:
-            options.data_dir = storage_path(options.data_dir)
+        if isinstance(data_dir := getattr(options, "data_dir", None), Path):
+            options.data_dir = storage_path(data_dir)
         if options.agent_command == PLACE_COMMAND:
             return _place(options)
         if options.agent_command == "export":
@@ -574,6 +615,8 @@ def run_agent_command(options: argparse.Namespace) -> int | None:
             return _rebuild(options)
         if options.agent_command == "compact":
             return _compact(options)
+        if options.agent_command == "report":
+            return _report(options)
         if options.agent_command in {"repair", "delete-user"}:
             return _operator(options)
         if options.agent_command == FORGET_COMMAND:
@@ -586,6 +629,14 @@ def run_agent_command(options: argparse.Namespace) -> int | None:
             return _phone(options)
         if options.agent_command == "open":
             return _open(options)
+        if options.agent_command == SETTINGS_COMMAND:
+            from quotemem.agent.settings_cli import run_settings
+
+            return run_settings(options, os.environ)
+        if options.agent_command == REMOVAL_COMMAND:
+            from quotemem.agent.removal_cli import run_removal
+
+            return run_removal(options, os.environ)
         if options.agent_command == "import":
             from quotemem.agent.import_cli import run_import
 
@@ -594,19 +645,15 @@ def run_agent_command(options: argparse.Namespace) -> int | None:
             from quotemem.cloud.cli import run_cloud
 
             return run_cloud(options)
-        resolved = _options(options)
-        assert isinstance(resolved, AgentServeOptions)
         if options.agent_command == "check":
+            resolved = _options(options)
+            assert isinstance(resolved, AgentServeOptions)
             return check(resolved, os.environ)
-        return run_agent(resolved, os.environ)
-    except (QuoteMemError, ValidationError, OSError, httpx.HTTPError) as error:
-        detail: dict[str, object] = {"status": "failed", "code": (
-            error.code if isinstance(error, QuoteMemError) else "configuration_failed"
-        )}
-        if isinstance(error, QuoteMemError):
-            # Agent configuration messages name variables and fixes, never values.
-            detail["message"] = str(error)
-            detail.update(describe_upgrade(error.code) or {})
-        notice(detail, error=True)
+        return _serve(options)
+    except Exception as error:
+        if storage_fault(error) is None and not isinstance(
+                error, QuoteMemError | ValidationError | OSError | httpx.HTTPError):
+            raise
+        notice(failure_line(error), error=True)
         return 1
 

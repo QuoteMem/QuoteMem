@@ -51,6 +51,9 @@ from quotemem.core.technical_types import (
 )
 from quotemem.store.metadata import OpaqueIdSpec, RefSpec, ScopeMembershipSpec, StrictModel
 
+type PrivacyPosition = Literal["keep", "off"]
+"""A position of the privacy-data switch (``core.settings``, ``PRIVACY_DATA``)."""
+
 
 class AbsentControlPreconditionV1(StrictModel):
     """Require create-if-absent for the targeted Control key."""
@@ -258,6 +261,14 @@ class SessionAdmissionRunInputV1(RunInputBaseV1):
         default=None, exclude_if=lambda value: value is None,
     )
     """Original admission-directory order, preserving same-millisecond ties at restart."""
+    privacy_data: PrivacyPosition | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
+    """The position of the privacy switch when the Add first arrived: a fact beside the request
+    and no part of its digest. At ``off`` what a model writes of the Add is stored without
+    values (``ingestion/model_words.py``). None for an Add that no switch received, as one of
+    an older version: its memories are stored as written, and a copy of its folder tells the
+    position by its words (``agent.privacy.Rules.written``)."""
     work_deadline_at: Timestamp | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
@@ -292,6 +303,9 @@ class SessionDurableRunInputV1(RunInputBaseV1):
     reception_sequence: PositiveInt | None = Field(
         default=None, exclude_if=lambda value: value is None,
     )
+    privacy_data: PrivacyPosition | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
     work_deadline_at: Timestamp | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
@@ -322,27 +336,6 @@ class SessionInventoryDurableRunInputV2(SessionDurableRunInputV1):
         """Require every accepted nonempty message to contribute a physical part."""
         if not self.message_count <= self.source_inventory.part_count or self.message_count > 256:
             raise ValueError("Durable inventory part count differs from the message boundary")
-        return self
-
-
-class EvidenceMemberBindingV1(StrictModel):
-    """Bind a source row and an optional physical byte window."""
-
-    evidence_id: Annotated[
-        ULID, RefSpec("evidence", ref_mode="snapshot_locator", target_forget_action="delete_owner")
-    ]
-    row_binding_digest: ContentDigest
-    byte_start: NonNegativeInt | None = None
-    byte_end: PositiveInt | None = None
-
-    @model_validator(mode="after")
-    def validate_window(self) -> Self:
-        """Require paired, increasing byte offsets when a window is used."""
-        if (self.byte_start is None) != (self.byte_end is None):
-            raise ValueError("Member byte windows require both offsets")
-        if self.byte_start is not None and self.byte_end is not None:
-            if self.byte_start >= self.byte_end:
-                raise ValueError("Member byte window must be nonempty")
         return self
 
 
@@ -714,6 +707,35 @@ class MemoryRetireRunInputV1(RunInputBaseV1):
         return self
 
 
+class RemoveKeptV1(StrictModel):
+    """Remove for good the privacy data one user's rows still hold (``store.value_removal``).
+
+    ``job`` names the removal of the whole folder; each of its runs in a scope has its own
+    request id. The request holds no value.
+    """
+
+    op: Literal["remove_kept"]
+    request_id: ExternalId
+    job: Annotated[ULID, OpaqueIdSpec("local")]
+
+
+class RemoveKeptRunInputV1(RunInputBaseV1):
+    """The frozen input of one ``entity_update`` run that removes kept values
+    (``remove_kept``)."""
+
+    run_kind: Literal["entity_update"]
+    source: Literal["remove_kept"]
+    business_key: EntityUpdateKeyV1
+    request: RemoveKeptV1
+
+    @model_validator(mode="after")
+    def validate_request(self) -> Self:
+        """Bind the request to its key."""
+        if self.request.request_id != self.business_key.request_id:
+            raise ValueError("A removal differs from its business key")
+        return self
+
+
 class PublishCommitSeedV1(StrictModel):
     """The component one ``publish`` child commits: its admission request.
 
@@ -781,6 +803,7 @@ RUN_INPUT_MODELS: dict[str, type[StrictModel]] = {
     "evaluate:source_labels:single": SourceLabelsRunInputV1,
     "entity_update:sdk": EntityUpdateSdkRunInputV1,
     "entity_update:retire": MemoryRetireRunInputV1,
+    "entity_update:remove_kept": RemoveKeptRunInputV1,
     "publish:commit": PublishCommitRunInputV1,
     "evaluate:judgment:single": JudgmentRunInputV1,
 }

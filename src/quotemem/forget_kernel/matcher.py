@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import unicodedata
 from bisect import bisect_left, bisect_right
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Final
@@ -266,10 +266,6 @@ class Matcher:
                     best[key_span] = hit
         return sorted(best.values(), key=lambda hit: (hit.start, hit.end, hit.needle_id))
 
-    def scan_all(self, rows: Iterable[Row]) -> list[Hit]:
-        """Every hit on every row."""
-        return [hit for row in rows for hit in self.scan(row)]
-
 
 def _digit_beside(text: str, start: int, end: int) -> bool:
     """Whether a digit touches the hit: it is then part of a longer number."""
@@ -288,8 +284,3 @@ def _cased_beside(text: str, start: int, end: int) -> bool:
 def _aligned(text: str, start: int, end: int) -> bool:
     return (start == 0 or text[start - 1] == SEPARATOR) and (
         end == len(text) or text[end] == SEPARATOR)
-
-
-Scanner = Callable[[Row], list[Hit]]
-"""What a surface reader hands each row to."""
-

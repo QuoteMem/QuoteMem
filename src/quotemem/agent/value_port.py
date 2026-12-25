@@ -49,6 +49,7 @@ from quotemem.agent.secrets import (
     value_if,
 )
 from quotemem.core import identity
+from quotemem.core.forgotten_values import Mark
 
 Part = Mapping[str, Any]
 type MessageKey = tuple[str, str, int]
@@ -324,7 +325,8 @@ class KeptValues:
 
     every: ScopeMarks
     chat: tuple[str, str] | None = None
-    """The command Add of an in-chat sweep. Its own words cannot authorize a split value."""
+    """The command Add of an in-chat sweep, None on the other routes, where the request is no
+    message. Its own words cannot authorize a split value."""
 
     def __call__(self, texts: Sequence[str]) -> set[str]:
         """The values ``texts`` read alone hold: registered long values by their own
@@ -360,15 +362,15 @@ class KeptValues:
     def located(self, message_key: MessageKey, message: Message,
                 spans: Iterable[tuple[int, int]], *, withheld: bool = False,
                 hits: Sequence[tuple[int, int, str]] | None = None,
-                require_coverage: bool = False) -> set[str]:
-        """Read each whole value crossing a span for discovery. For a final sweep require
-        full coverage by the union of the character ``spans`` in one message. Without
-        ``withheld``, an occurrence all of whose characters the message withholds already
-        counts no more."""
+                require_coverage: bool = False) -> set[tuple[int, int, str]]:
+        """Each occurrence (`hits`) of a whole value that crosses a span, for discovery. For a
+        final sweep require full coverage by the union of the character ``spans`` in one
+        message. Without ``withheld``, an occurrence all of whose characters the message
+        withholds already counts no more."""
         wanted = merge_spans(spans)
         if not wanted:
             return set()
-        return {value for start, end, value in (
+        return {(start, end, value) for start, end, value in (
                     self.hits(message_key, message) if hits is None else hits)
                 if any((low <= start and end <= high if require_coverage
                         else start < high and low < end) for low, high in wanted)
@@ -376,16 +378,18 @@ class KeptValues:
 
     def split_values(self, key: MessageKey, message: Message,
                      spans: Sequence[tuple[int, int]]) -> set[str]:
-        """A withheld sentence may end at a storage boundary inside a labeled value.
+        """A withheld sentence may end at a storage boundary inside a labeled value, or at the
+        last word before one ("Quokka" of "Quokka-", whose mark stays).
         Recover only the registered occurrence that the detector identifies in both the
         intact message and that sentence's own context. Never infer a value by prefix."""
-        if self.chat is None or key[:2] == self.chat:
-            return set()
-        starts = set(message.starts)
-        cuts = [(lo, hi) for lo, hi in spans if hi in starts and hi < message.known]
-        if not cuts:
+        if key[:2] == self.chat:
             return set()
         text = message.text
+        cuts = [(lo, hi) for lo, hi in spans if hi < message.known and any(
+            hi <= start and not any(c.isalnum() for c in text[hi:start])
+            for start in message.starts)]
+        if not cuts:
+            return set()
         registered = located(self.every, None, key, text, message.known)
         found: set[str] = set()
         for start, end, value in registered:
@@ -513,9 +517,12 @@ class MarkedValues:
 
     Args:
         key: The registry's digest key (for values held by digest alone).
+        words: Where a value stands in a text of a scope that a forget may not leave
+            (``Privacy.left_marks``); nowhere without it.
     """
 
     key: ValueKey | None = None
+    words: Callable[[str, str], Sequence[Mark]] | None = None
     _scopes: dict[str, ScopeMarks] = field(default_factory=dict[str, ScopeMarks])
     _lock: threading.Lock = field(default_factory=threading.Lock)
 
@@ -568,3 +575,6 @@ class MarkedValues:
             return False, {}
         checked = check_fact(marks, self.key, texts, quotes, parts)
         return checked.holds, dict(checked.withheld)
+
+    def left_marks(self, scope_id: str, text: str) -> Sequence[Mark]:
+        return () if self.words is None else self.words(scope_id, text)

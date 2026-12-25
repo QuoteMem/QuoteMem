@@ -9,6 +9,7 @@ from pydantic import ConfigDict, Field, field_validator, model_validator
 
 from quotemem.core.entities import QuoteSpanV1
 from quotemem.core.errors import QuoteMemError
+from quotemem.core.forget import ForgetAccountV1
 from quotemem.core.forget_outcome import Status
 from quotemem.core.identity import ULID, IntegrityDigest
 from quotemem.core.technical_types import ExternalId, Timestamp
@@ -139,6 +140,7 @@ class MemoryManyResponseV1(StrictModel):
     request_digest: IntegrityDigest
     status: Status
     outcomes: list[ManyOutcomeV1]
+    account: Annotated[ForgetAccountV1 | None, Field(exclude_if=lambda value: value is None)] = None
 
 
 @runtime_checkable

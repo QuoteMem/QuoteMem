@@ -32,6 +32,7 @@ from quotemem.agent.place_models.kinds import (
     DOWNLOAD_STATES,
     OFFER_STATES,
     EngineStatus,
+    InstallError,
     JobState,
 )
 from quotemem.agent.place_models.uploads import Uploads, decode
@@ -41,6 +42,7 @@ from quotemem.agent.place_models.vault import (
     ModelVault,
     VaultError,
 )
+from quotemem.core import service_log
 
 __all__ = ["MIN_PHOTOS", "SHOWN", "MemoryPhotos", "PlaceModels"]
 
@@ -50,7 +52,6 @@ PLACE_CENTER: Final = "place_center"
 RESTARTABLE_STATES: Final = frozenset({JobState.FAILED, JobState.CANCELLED})
 SHOWN: Final = "shown"
 MAX_NAME: Final = 80
-WATERFRONT: Final = "waterfront"
 
 
 @dataclass(frozen=True, slots=True)
@@ -171,26 +172,30 @@ class PlaceModels:
         if request.get("confirm_bytes") != wanted:
             raise VaultError("download_not_confirmed", "Confirm the download's size")
         self._install_cancel.clear()
-        self._install = threading.Thread(target=self._run_install,
+        self._install = threading.Thread(target=self._run_install, args=(service_log.asking(),),
                                          name="place-models-install", daemon=True)
         self._install_state = replace(state, state=EngineStatus.DOWNLOADING, percent=0.0)
         self._install.start()
         return {"engine": self.engine_state().public()}
 
-    def _run_install(self) -> None:
+    def _run_install(self, asked: service_log.LogId | None) -> None:
         engine = self.engine()
 
         def progress(stage: str, percent: float) -> None:
             # The engine's own state carries the bytes received and the rate.
             self._install_state = replace(engine.state(), state=stage, percent=percent)
 
-        try:
-            cast(Installable, engine).install(progress, self._install_cancel)
-        except EngineError as error:
-            # The engine's state keeps what a later call resumes from (bytes received).
-            self._install_state = replace(engine.state(), state=EngineStatus.DOWNLOAD_FAILED,
-                                          reason=error.code)
-            return
+        with service_log.working(asked):
+            try:
+                cast(Installable, engine).install(progress, self._install_cancel)
+            except EngineError as error:
+                if error.code != InstallError.CANCELLED:
+                    service_log.fault(service_log.Place.PLACE_MODELS, error, told=True)
+                # The engine's state keeps what a later call resumes from (bytes received).
+                self._install_state = replace(engine.state(), state=EngineStatus.DOWNLOAD_FAILED,
+                                              reason=error.code)
+                return
+            service_log.work(service_log.Place.PLACE_MODELS, done=1)
         self._install_state = None
 
     def add_engine_file(self, request: Mapping[str, object]) -> dict[str, object]:
@@ -430,14 +435,18 @@ class PlaceModels:
         ``items`` (the forget preview's ``model_fates``)."""
         return self.vault.models_from(user, items)
 
-    def sweep(self) -> tuple[int, int]:
-        """Remove what is left of removed places, then settle every user; (models removed,
-        users not readable now)."""
+    def sweep(self, stopped: threading.Event | None = None) -> tuple[int, int]:
+        """Remove what is left of removed places, then settle every user, but no other one
+        once ``stopped``; (models removed, users not readable now)."""
         removed = failed = 0
+        if stopped is not None and stopped.is_set():
+            return removed, failed
         for place in sorted(self.vault.places()):
             if self.place_removed(place):
                 removed += self.remove_place(place)["models"]
         for user in self.vault.users():
+            if stopped is not None and stopped.is_set():
+                break
             try:
                 removed += self.settle(user)
             except VaultError:

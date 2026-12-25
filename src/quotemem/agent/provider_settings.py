@@ -1,316 +1,411 @@
-"""The provider settings a running service shows and changes (the memory console).
+"""The models of a running service, as the memory console shows and changes them.
 
-``ProviderSettings.view`` shows each role (``chat``, ``judge``, ``embed``) as resolved
+The provider, model, address, key, options and prices of chat, judge and embeddings are one
+setting with three parts, `core.settings_table.MODELS`: a judge without a setting of its own is
+chat, and embeddings that name no address are served where chat is, so a change of one part can
+move another. A change names the parts that become another value; the others stay as they are,
+and the whole is checked, tested and kept as one value.
+
+`ProviderSettings.view` shows each role (``chat``, ``judge``, ``embed``) as resolved
 (``core/model_identity.resolve_role``): provider, model, base URL and whether a key is set,
-never the key; the catalog of presets, models and providers; and where a change is saved.
+never the key; the catalog of presets, models and providers; and what the other parts are.
 
-``ProviderSettings.change`` takes new settings for one or more roles, checks them as a start
-would, refuses a different embedding model (the store holds that model's vectors; a new one
-needs ``quotemem rebuild`` into a new data directory), probes the new endpoints with one call
-each, then saves them to ``~/.quotemem/service.env`` (mode 600, the file ``quotemem setup``
-writes and the plugins start the service from) and sends every later call to them. A key is
-written only when one is given; an empty value removes a setting, so its default applies.
-Without that file the change applies until the service stops, and the answer says so.
+`ProviderSettings.change` checks new models as a start would, then asks each new endpoint
+once, outside any lock, and only then lets `core.settings.Settings.change` save them in the
+data folder and put them in force (`Settings.follow`: the next model call takes them). The
+embedding model is no part of the setting: the folder holds that model's vectors, and another
+one needs ``quotemem rebuild`` into a new folder.
+
+**A key never goes to an address it was not given for.** A changed address needs its key typed
+again; an address on this computer needs none, and the earlier one is dropped. This holds for
+each role as resolved: a new chat address also moves a judge and embeddings that name no
+address of their own. A key typed for one of these is kept with the address it is for. No test
+call is made before this check.
+
+**A price belongs to a model.** Another model or address of a part drops the part's prices
+unless the same change names them. With a daily budget it must (``price_needed``): chat and
+embeddings have no other price, and a judge that loses a price of its own would be counted at
+chat's. Naming none for the judge says so; a judge that has none is counted at chat's.
 """
 
 from __future__ import annotations
 
-import os
 import threading
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass, replace
-from pathlib import Path
+from collections.abc import Collection, Mapping
+from dataclasses import replace
 from typing import Final, cast
+from urllib.parse import urlsplit
 
 import httpx
 
 from quotemem.agent.local_embedding import EmbeddingCommand, LocalModel
-from quotemem.agent.model_cache import LOCAL_MODEL, LOCAL_PROVIDER
+from quotemem.agent.model_cache import LOCAL_PROVIDER, LocalFiles
 from quotemem.agent.probe import ProbeResult, probe_providers
-from quotemem.agent.routing import ProviderRoutes, RoutedClient
+from quotemem.agent.routing import Models, ProviderRoutes, RoutedClient
 from quotemem.agent.settings import (
     EMBED_ROLE_NAME,
-    HOST_SETTINGS,
-    ChatEndpoint,
     EmbeddingEndpoint,
-    describe_endpoints,
+    embeds_here,
+    judge_apart,
     resolve_endpoints,
     resolve_judge,
+    resolve_roles,
 )
+from quotemem.agent.spend import Prices, unpriced
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.model_identity import (
-    MODELS,
+    DEFAULT_EMBEDDING_MODEL,
     PRESETS,
     PROVIDERS,
     ROLES,
+    endpoint_url,
+    on_this_computer,
     variable,
 )
-from quotemem.core.platform_files import open_private_file, validate_private_path
+from quotemem.core.model_identity import MODELS as CATALOG
+from quotemem.core.settings import CHOSEN, DEFAULT_SOURCE, Changed, Settings, Snapshot
+from quotemem.core.settings_table import MODELS, PARTS, TABLE, joined, parts_of
 
-SETTINGS: Final = ("provider", "model", "base_url", "api_key", "model_pattern")
-"""The settings of one role, each the ``QUOTEMEM_<ROLE>_<SETTING>`` variable."""
 MAX_VALUE: Final = 2_048
-"""The longest value a setting takes."""
+"""The longest value a part takes."""
+_IDENTITY: Final = ("provider", "model", "base_url", "model_pattern")
 
 
-def service_env_path() -> Path:
-    """``~/.quotemem/service.env``, where ``quotemem setup`` writes the settings."""
-    return Path.home() / ".quotemem" / "service.env"
+class ModelsRefused(QuoteMemError):
+    """Why new models were not taken; ``about`` says which part, for the words of the page."""
+
+    def __init__(self, code: str, message: str, **about: str) -> None:
+        super().__init__(code, message)
+        self.about = about
 
 
-def _variables() -> frozenset[str]:
-    return frozenset(variable(role, setting.upper()) for role in ROLES for setting in SETTINGS)
+class ServiceModels:
+    """The models of one service, by its settings.
+
+    Args:
+        environment: The variables the service started with.
+        bound: The model whose vectors the folder holds; None for a new one.
+    """
+
+    def __init__(self, environment: Mapping[str, str], bound: str | None) -> None:
+        self.environment = environment
+        self.bound = bound
+        self._local: LocalModel | None = None
+
+    def variables(self, settings: Snapshot) -> Mapping[str, str]:
+        """The variables the models resolve from: those of the start, or with a choice in force
+        its parts in place of the start's."""
+        if settings[MODELS].source != CHOSEN:
+            return self.environment
+        return self.with_parts(parts_of(settings[MODELS].value))
+
+    def with_parts(self, parts: Mapping[str, str]) -> dict[str, str]:
+        """The variables with these parts of the models and no other. The embedding model is the
+        one of the folder, or of a new folder the default, where the start names none, whoever
+        serves it now."""
+        own = {variable for part in PARTS for variable in TABLE[part].variables}
+        variables = {name: value for name, value in self.environment.items() if name not in own}
+        variables.update({TABLE[part].variables[0]: value for part, value in parts.items()})
+        if not embeds_here(variables) and not variables.get("QUOTEMEM_EMBED_MODEL", "").strip():
+            variables["QUOTEMEM_EMBED_MODEL"] = self.bound or DEFAULT_EMBEDDING_MODEL
+        return variables
+
+    def of(self, settings: Snapshot) -> Models:
+        """The models a service with these settings asks. The model on this computer is one
+        program, however often it is resolved.
+
+        Raises:
+            QuoteMemError: As `resolve_endpoints`.
+        """
+        variables = self.variables(settings)
+        chat, embedding = resolve_endpoints(variables)
+        if isinstance(embedding.command, LocalModel):
+            self._local = self._local or embedding.command
+            embedding = replace(embedding, command=self._local)
+        return Models(chat, embedding, resolve_judge(variables),
+                      Prices.of(settings, here=embedding.command is not None))
+
+    def budget_lacks(self, settings: Snapshot) -> QuoteMemError | None:
+        """The refusal of a budget that lacks the price of a model in use, or None."""
+        variables = self.variables(settings)
+        return unpriced(settings, judge=judge_apart(variables), here=embeds_here(variables))
+
+    def stop_unused(self, embedding: EmbeddingEndpoint) -> None:
+        """End the program of the model on this computer when ``embedding`` does not use it."""
+        if self._local is not None and embedding.command is not self._local:
+            self._local.close()
 
 
-def provider_environment(environment: Mapping[str, str]) -> dict[str, str]:
-    """The variables a role's resolution reads: every ``QUOTEMEM_<ROLE>_*`` setting, the
-    chat options and the providers' own variables."""
-    names = _variables() | HOST_SETTINGS | {
-        "QUOTEMEM_EMBED_COMMAND", "QUOTEMEM_EMBED_TIMEOUT_SECONDS", "QUOTEMEM_EMBED_WORKERS",
-        "QUOTEMEM_LOCAL_MODEL_SOURCE",
-    } | {
-        name for spec in PROVIDERS.values()
-        for name in (spec.api_key_variable, spec.base_url_variable) if name
-    } | {"QUOTEMEM_CHAT_STRUCTURED_OUTPUT", "QUOTEMEM_CHAT_REASONING",
-         "QUOTEMEM_CHAT_REASONING_TOKENS", "QUOTEMEM_CHAT_REASONING_SECONDS",
-         "QUOTEMEM_EMBED_SEND_DIMENSIONS"}
-    return {name: value for name, value in environment.items() if name in names}
+def _local_model(environment: Mapping[str, str]) -> str | None:
+    """The model that would run on this computer, or None while its settings are unusable."""
+    try:
+        return LocalFiles.from_environment(environment).model
+    except QuoteMemError:
+        return None
 
 
-def catalog() -> dict[str, object]:
+def catalog(environment: Mapping[str, str]) -> dict[str, object]:
     """The presets, models and providers a setting may name."""
     return {
-        "local_embedding": LOCAL_MODEL,
+        "local_embedding": _local_model(environment),
         "presets": [{"role": spec.role, "description": spec.description, "model": spec.model,
                      "provider": spec.provider, "follows": spec.follows}
                     for spec in PRESETS.values()],
         "models": [{"model": spec.key, "kind": spec.kind, "aliases": list(spec.aliases),
-                    "providers": sorted(spec.identifiers)} for spec in MODELS.values()],
+                    "providers": sorted(spec.identifiers)} for spec in CATALOG.values()],
         "providers": [{"provider": spec.name, "description": spec.description,
                        "base_url": spec.base_url} for spec in PROVIDERS.values()],
     }
 
 
-def _quoted(value: str) -> str:
-    """A value as a service.env line holds it: as written, unless the reader would take its
-    outer quotes off."""
-    if len(value) >= 2 and value[0] in "'\"" and value[-1] == value[0]:
-        return ("'" if value[0] == '"' else '"') + value + ("'" if value[0] == '"' else '"')
-    return value
-
-
-def _assigned(line: str) -> str | None:
-    """The variable a ``NAME=value`` line (``export`` allowed) sets, else None."""
-    head, equals, _ = line.partition("=")
-    words = head.split()
-    if words[:1] == ["export"]:
-        words = words[1:]
-    return words[0] if equals and len(words) == 1 else None
-
-
-def save_settings(path: Path, changes: Mapping[str, str | None]) -> None:
-    """Rewrite ``changes`` in the env file at ``path``, keeping every other line.
-
-    A value replaces the variable's line (or is added at the end); None removes it. The file
-    is replaced atomically by a mode-600 file in its private folder.
-
-    Raises:
-        QuoteMemError: ``workspace_unsafe`` when the file or its folder is not private.
-        OSError: When it cannot be read or written.
-    """
-    validate_private_path(path.parent, directory=True)
-    descriptor = open_private_file(path, os.O_RDONLY)
-    with os.fdopen(descriptor, "r", encoding="utf-8") as stream:
-        lines = stream.read().splitlines()
-    written: set[str] = set()
-    kept: list[str] = []
-    for line in lines:
-        name = _assigned(line)
-        if name is None or name not in changes:
-            kept.append(line)
-            continue
-        value = changes[name]
-        if value is not None and name not in written:
-            kept.append(f"{name}={_quoted(value)}")
-            written.add(name)
-    kept.extend(f"{name}={_quoted(value)}" for name, value in changes.items()
-                if value is not None and name not in written)
-    staged = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-    if staged.exists():
-        staged.unlink()
-    descriptor = open_private_file(staged, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            stream.write("\n".join(kept) + "\n")
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(staged, path)
-    except BaseException:
-        staged.unlink(missing_ok=True)
-        raise
-
-
-@dataclass(frozen=True)
-class Applied:
-    """The endpoints a change resolved to."""
-
-    chat: ChatEndpoint
-    embedding: EmbeddingEndpoint
-    judge: ChatEndpoint | None
-
-
 class ProviderSettings:
-    """The service's provider settings, shown and changed by the console.
+    """The models of a service, shown and changed by the console and ``quotemem settings``.
 
     Args:
-        environment: The variables the service started with; only ``provider_environment``
-            of them is kept.
-        routes: The service's routes, which a change moves to the new endpoints.
-        views: Further route views to move with them (the early check's, always without
-            extended thinking).
+        models: What the service's settings resolve to.
+        routes: The service's routes, for the health record and what a test call needs.
+        settings: The owner of the choice.
         embedding_model: The model whose vectors the store holds.
-        on_change: Called with the new endpoints after a change applied.
-        env_file: The settings file to save to; None for ``service_env_path``.
-        transport: The probe's transport (tests); None for the network.
+        transport: The test calls' transport (tests); None for the network.
     """
 
-    def __init__(
-        self, environment: Mapping[str, str], routes: ProviderRoutes, *,
-        views: tuple[ProviderRoutes, ...] = (), embedding_model: str,
-        on_change: Callable[[Applied], None] = lambda _applied: None,
-        env_file: Path | None = None, transport: httpx.BaseTransport | None = None,
-    ) -> None:
-        self._environment = provider_environment(environment)
+    def __init__(self, models: ServiceModels, routes: ProviderRoutes, settings: Settings, *,
+                 embedding_model: str, transport: httpx.BaseTransport | None = None) -> None:
+        self._models = models
         self._routes = routes
-        self._views = views
+        self._settings = settings
         self._embedding_model = embedding_model
-        self._on_change = on_change
-        self._env_file = env_file
-        self._transport = transport
-        self._lock = threading.Lock()
-
-    def _file(self) -> Path | None:
-        path = self._env_file if self._env_file is not None else service_env_path()
-        return path if path.is_file() else None
+        self.transport = transport
+        self._testing = threading.Lock()
 
     def view(self) -> dict[str, object]:
-        """Each role's settings with keys shown only as set or missing, the catalog, the
-        latest model each role's replies named, and the file a change is saved to."""
-        with self._lock:
-            roles = describe_endpoints(self._environment)
-        health = self._routes.health.snapshot()
-        chat = roles.get("chat")
-        if isinstance(chat, dict):
-            cast(dict[str, object], chat)["resolved_model"] = health["chat"].get(
-                "resolved_model")
-        judge_set = any(self._environment.get(variable("judge", setting.upper()))
-                        for setting in SETTINGS)
-        managed = self._routes.chat.managed
-        path = None if managed else self._file()
+        """Each role as it is used now with its key shown only as set or missing, the parts
+        somebody gave or chose by name, the value of each part that takes one of a few words
+        with these (``options``), the catalog, the latest model chat's replies named, and the
+        ``revision`` that a change of what is shown here names."""
+        now = self._settings.now()
+        variables = self._models.variables(now)
+        roles = {role: found.describe() for role, found in resolve_roles(variables).items()}
+        roles["chat"]["resolved_model"] = self._routes.health.snapshot()["chat"].get(
+            "resolved_model")
         return {
-            "roles": roles, "judge_follows_chat": managed or not judge_set,
-            "host_managed": managed,
-            "embedding_bound": self._embedding_model, "catalog": catalog(),
-            "saved_to": None if path is None else str(path),
+            "revision": now.revision, "roles": roles,
+            "judge_follows_chat": not judge_apart(variables),
+            "parts": {part: now.shown(part) for part in _in_force(now)},
+            "options": {part: {"value": now[part].value, "choices": choices} for part in PARTS
+                        if not part.endswith("_provider")
+                        and (choices := TABLE[part].takes.get("choices"))},
+            "embedding_bound": self._embedding_model, "catalog": catalog(variables),
         }
 
-    def change(self, request: Mapping[str, object]) -> dict[str, object]:
-        """Apply new settings: ``{"chat": {...}, "judge": {...}, "embed": {...}}``, each with
-        any of ``SETTINGS`` as text; an empty text removes the setting (an empty key keeps the
-        saved one). A judge whose other settings are all emptied follows chat again, and
-        its own key goes too.
+    def change(self, value: object, since: object) -> Changed:
+        """Replace the models, or drop the choice (``value`` None), so that those of the start
+        count again.
 
-        Returns:
-            ``view`` after the change, with ``saved``: whether the settings file holds it.
+        Args:
+            value: The parts that change (`PARTS`), each a text, or None for none; a judge whose
+                own settings are all taken away follows chat again, and its key goes too.
+            since: The ``revision`` of the `view` the change was made from.
 
         Raises:
-            QuoteMemError: ``invalid_request`` for a malformed body; ``schema_invalid`` or
-                ``provider_unavailable`` for settings a start would refuse (naming the
-                variable, never a value); ``workspace_binding_mismatch`` for another embedding
-                model; ``provider_unavailable`` when a new endpoint does not answer as its
-                model (its code and hint).
+            QuoteMemError: ``settings_locked``; ``invalid_request`` for a malformed value;
+                ``invalid_value`` and ``not_a_switch`` naming the part; ``schema_invalid`` or
+                ``provider_unavailable`` for models a start would refuse (naming the setting,
+                never a value); ``key_required`` when a key would go to an address it was not
+                given for or an address has none; ``price_needed``;
+                ``workspace_binding_mismatch`` for another
+                embedding model; ``provider_unavailable`` when a new endpoint does not answer
+                as its model (its code and hint); ``settings_changed`` when the models changed
+                after ``since``; ``settings_not_saved``.
         """
-        if self._routes.chat.managed or (
-                isinstance(self._routes.embedding.command, EmbeddingCommand)
-                and EMBED_ROLE_NAME in request):
-            raise QuoteMemError("invalid_request", "Change launch settings and restart QuoteMem")
-        changes = _changes(request)
-        if changes.get("QUOTEMEM_EMBED_PROVIDER") == LOCAL_PROVIDER:
-            changes["QUOTEMEM_EMBED_MODEL"] = LOCAL_MODEL
-            for field in ("BASE_URL", "API_KEY", "MODEL_PATTERN"):
-                changes["QUOTEMEM_EMBED_" + field] = None
-        with self._lock:
-            updated = dict(self._environment)
-            for name, value in changes.items():
-                if value is None:
-                    updated.pop(name, None)
-                else:
-                    updated[name] = value
-            chat, embedding = resolve_endpoints(updated)
-            judge = resolve_judge(updated)
-            if embedding.model != self._embedding_model:
-                raise QuoteMemError(
-                    "workspace_binding_mismatch",
-                    f"This store holds vectors of {self._embedding_model}; another embedding "
-                    "model needs a new store: run `quotemem rebuild --from <this data dir> "
-                    "--to <new data dir>` with the new model set, then use the new data dir",
-                )
-            current = self._routes.embedding.command
-            if isinstance(embedding.command, LocalModel):
-                if isinstance(current, LocalModel):
-                    embedding = self._routes.embedding
-                else:
-                    embedding.command.prepare(self._routes.dimensions)
-            routes = ProviderRoutes(chat, embedding, self._routes.dimensions, judge=judge,
-                                    calibration_dir=self._routes.calibration_dir)
-            with RoutedClient(routes, transport=self._transport) as client:
-                result = probe_providers(client, routes)
-            if not result.ok:
-                raise QuoteMemError("provider_unavailable", _failure(result))
-            path = self._file()
-            if path is not None:
-                save_settings(path, changes)
-            self._environment = updated
-            self._routes.use_endpoints(chat, embedding, judge)
-            for view in self._views:
-                view.use_endpoints(
-                    replace(chat, reasoning="off"), embedding,
-                    None if judge is None else replace(judge, reasoning="off"))
-        self._on_change(Applied(chat, embedding, judge))
-        return {**self.view(), "saved": path is not None}
+        self._settings.refuse_locked(MODELS)
+        if value is not None and type(since) is not int:
+            raise QuoteMemError("invalid_request", "Send the revision the models were read at")
+        at = since if type(since) is int else self._settings.now().revision
+        with self._testing:
+            self._settings.refuse_changed(MODELS, at)
+            chosen = None if value is None else joined(self._after(_named(value)))
+            try:
+                self._test(self._then(self._settings.would_be(MODELS, chosen, since=at)))
+                return self._settings.change(MODELS, chosen, since=at)
+            finally:
+                self._models.stop_unused(self._routes.embedding)
+
+    def _after(self, changes: dict[str, str | None]) -> dict[str, str]:
+        """Every part after ``changes``, each key with the address it was given for."""
+        if isinstance(self._routes.embedding.command, EmbeddingCommand) and any(
+                part.startswith(EMBED_ROLE_NAME) for part in changes):
+            raise QuoteMemError("invalid_request", "A program that the service starts makes the "
+                                "vectors (QUOTEMEM_EMBED_COMMAND). Start the service without it "
+                                "to change the embeddings")
+        if changes.get("embed_provider") == LOCAL_PROVIDER:
+            changes |= dict.fromkeys(("embed_base_url", "embed_api_key", "embed_model_pattern"))
+        if all(changes.get(f"judge_{name}", "") is None for name in _IDENTITY):
+            changes["judge_api_key"] = None  # a key of its own would keep it apart from chat
+        before = _in_force(self._settings.now())
+        now, after = resolve_roles(self._models.with_parts(before)), _merged(before, changes)
+        then = resolve_roles(self._models.with_parts(after))
+        dropped: set[str] = set()
+        for role in ROLES:
+            if (key := f"{role}_api_key") not in changes and then[role].base_url != (
+                    now[role].base_url) and on_this_computer(then[role].base_url):
+                after.pop(key, None)
+            if (then[role].base_url, then[role].model) != (now[role].base_url, now[role].model):
+                dropped |= {part for part in after
+                            if part not in changes and part.startswith(f"{role}_price_")}
+        after = {part: held for part, held in after.items() if part not in dropped}
+        after |= self._own_addresses(after, changes)
+        self._check_keys(before, after, changes)
+        self._check_judge_price(after, dropped)
+        return after
+
+    def _check_judge_price(self, after: Mapping[str, str], dropped: Collection[str]) -> None:
+        """Refuse to count a judge that had a price of its own at chat's without a word.
+
+        Raises:
+            ModelsRefused: ``price_needed``.
+        """
+        own = [name for name in PARTS if name.startswith("judge_price_")]
+        if (self._settings.now().amount("daily_budget_usd") is not None
+                and any(name in dropped for name in own)
+                and judge_apart(self._models.with_parts(after))):
+            raise ModelsRefused(
+                "price_needed", "The price of the judge belongs to the model and the address it "
+                f"had, and a daily budget counts by it. Name the new one in the same change "
+                f"({' and '.join(own)}), or null to count the judge at the price of chat",
+                role="judge")
+
+    def _then(self, settings: Snapshot) -> Models:
+        """The models under these settings, which must keep the folder's embedding model."""
+        models = self._models.of(settings)
+        if models.embedding.model != self._embedding_model:
+            raise QuoteMemError(
+                "workspace_binding_mismatch",
+                f"This folder holds vectors of {self._embedding_model}; another embedding "
+                "model needs a new one: run `quotemem rebuild --from <this data dir> "
+                "--to <new data dir>` with the new model set, then use the new data dir",
+            )
+        return models
+
+    def _test(self, models: Models) -> None:
+        """Ask each part once, unless every part is asked as before."""
+        now = self._routes.models
+        if (models.chat, models.embedding, models.judge) == (now.chat, now.embedding, now.judge):
+            return
+        if isinstance(models.embedding.command, LocalModel):
+            models.embedding.command.prepare()
+        routes = ProviderRoutes(models.chat, models.embedding, self._routes.dimensions,
+                                judge=models.judge, calibration_dir=self._routes.calibration_dir)
+        with RoutedClient(routes, transport=self.transport) as client:
+            result = probe_providers(client, routes)
+        if not result.ok:
+            raise _failure(result)
+
+    def _own_addresses(self, after: Mapping[str, str],
+                       changes: Mapping[str, str | None]) -> dict[str, str]:
+        """What each role a key is typed for that names no address takes from chat or the
+        defaults: its provider, model and address, and chat's reply pattern where it follows
+        chat. Kept with the key, so that a later change of chat leaves all of it where it is."""
+        found: dict[str, str] = {}
+        for role, resolved in resolve_roles(self._models.with_parts(after)).items():
+            if role == "chat" or not changes.get(f"{role}_api_key") or f"{role}_base_url" in after:
+                continue
+            own = {part: value for part, value in (
+                (f"{role}_provider", resolved.provider), (f"{role}_model", resolved.model),
+                (f"{role}_base_url", resolved.base_url)) if part in PARTS and part not in after}
+            alone = resolve_roles(self._models.with_parts({**after, **own}))[role]
+            if resolved.pattern is not None and alone.pattern != resolved.pattern:
+                own[f"{role}_model_pattern"] = resolved.pattern.pattern
+            found.update(own)
+        return found
+
+    def _check_keys(self, before: Mapping[str, str], after: Mapping[str, str],
+                    changes: Mapping[str, str | None]) -> None:
+        """Refuse a change that would send a key to an address it was not given for, or leave a
+        role without the key its address needs.
+
+        A key typed in this change is for its own role's address, and it replaces the earlier key
+        where that one is used while that address stays. Any other key goes where it goes now.
+
+        Raises:
+            ModelsRefused: ``key_required`` naming the role, the host and the variable to set.
+        """
+        earlier, later = self._models.with_parts(before), self._models.with_parts(after)
+        now, then = resolve_roles(earlier), resolve_roles(later)
+        given = {(role.api_key, role.base_url) for role in now.values()} | _to_providers(earlier)
+        given |= {(key, address) for key, address in _to_providers(later)
+                  if key in changes.values()}
+        for role in ROLES:
+            typed, address = changes.get(f"{role}_api_key"), then[role].base_url
+            if typed:
+                given.add((typed, address))
+                if address == now[role].base_url:
+                    given |= {(typed, other.base_url) for other in now.values()
+                              if other.sources.get("api_key") == variable(role, "API_KEY")}
+        refused = next((role for role in then.values() if (
+            (role.api_key, role.base_url) not in given if role.api_key else
+            not role.keyless and not (role.role == EMBED_ROLE_NAME and embeds_here(later)))), None)
+        if refused is None:
+            return
+        role, address = refused.role, refused.base_url
+        asked = f"First type a key for {role} in its own settings ({variable(role, 'API_KEY')})"
+        if any(part.startswith(role) for part in changes):
+            asked = f"Type the key for it in the same change ({variable(role, 'API_KEY')})" + (
+                "; any text will do if it needs none" if on_this_computer(address) else "")
+        lacks = "with a key given for another address" if refused.api_key else "without a key"
+        raise ModelsRefused(
+            "key_required", f"{role} would call {urlsplit(address).hostname} {lacks}. {asked}",
+            role=role)
 
 
-def _failure(result: ProbeResult) -> str:
-    return f"The {result.role or 'provider'} check failed ({result.code}): {result.hint or ''}"
+def _in_force(now: Snapshot) -> dict[str, str]:
+    """The parts somebody gave or chose; the others follow their default."""
+    return {part: now[part].value for part in PARTS if now[part].source != DEFAULT_SOURCE}
 
 
-def _changes(request: Mapping[str, object]) -> dict[str, str | None]:
-    """The variables a change body sets (a value) or removes (None).
+def _merged(before: Mapping[str, str], changes: Mapping[str, str | None]) -> dict[str, str]:
+    return {part: value for part in PARTS
+            if (value := changes[part] if part in changes else before.get(part)) is not None}
+
+
+def _to_providers(variables: Mapping[str, str]) -> set[tuple[str | None, str]]:
+    """Each provider's own key with the provider's address."""
+    return {(key, endpoint_url(variables.get(spec.base_url_variable or "") or spec.base_url,
+                               spec.base_url_variable or ""))
+            for spec in PROVIDERS.values() if spec.base_url is not None
+            and (key := variables.get(spec.api_key_variable or ""))}
+
+
+def _failure(result: ProbeResult) -> ModelsRefused:
+    part = result.part or "provider"
+    return ModelsRefused("provider_unavailable",
+                         f"The {part} check failed ({result.code}): {result.hint or ''}",
+                         role="embed" if part == "embedding" else part, why=str(result.code))
+
+
+def _named(value: object) -> dict[str, str | None]:
+    """The parts a change names, each in its one spelling, or None for none.
 
     Raises:
-        QuoteMemError: ``invalid_request`` naming the field that is not a role, a setting
-            or one line of printable text.
+        QuoteMemError: ``invalid_request`` for a malformed value, ``not_a_switch`` for a setting
+            that is no part.
+        ModelsRefused: ``invalid_value``, naming the part and what it takes.
     """
+    if not isinstance(value, dict) or not value:
+        raise QuoteMemError("invalid_request", "The models change by an object of their parts, "
+                                               'such as {"chat_model": "...", "judge_model": null}')
     changes: dict[str, str | None] = {}
-    for role, settings in request.items():
-        if role not in ROLES or not isinstance(settings, dict):
-            raise QuoteMemError("invalid_request",
-                                "The body maps chat, judge or embed to their settings")
-        for setting, value in cast(dict[str, object], settings).items():
-            if setting not in SETTINGS or not isinstance(value, str):
-                raise QuoteMemError("invalid_request",
-                                    f"{role} settings are text: {', '.join(SETTINGS)}")
-            text = value.strip()
-            if len(text) > MAX_VALUE or not all(0x20 <= ord(c) < 0x7F for c in text):
-                raise QuoteMemError("invalid_request",
-                                    f"{role}.{setting} is one line of printable text")
-            if setting == "api_key" and not text:
-                continue
-            changes[variable(role, setting.upper())] = text or None
-    if not changes:
-        raise QuoteMemError("invalid_request", "The body changes no setting")
-    key = variable("judge", "API_KEY")
-    own = {variable("judge", setting.upper()) for setting in SETTINGS} - {key}
-    if own <= {name for name, value in changes.items() if value is None}:
-        changes[key] = None  # the judge follows chat again: a key of its own would keep it apart
+    for part, text in cast(dict[str, object], value).items():
+        if part not in PARTS:
+            raise QuoteMemError("not_a_switch", f"{TABLE[part].label} is no part of the models "
+                                f"({' or '.join(TABLE[part].said)})" if part in TABLE
+                                else "The models have no part of this name")
+        if text is not None and not isinstance(text, str):
+            raise QuoteMemError("invalid_request", f"{part} is a text or null")
+        read = None if text is None else TABLE[part].read(text)
+        if text is not None and (read is None or len(read) > MAX_VALUE):
+            role, _, name = part.partition("_")
+            raise ModelsRefused("invalid_value", f"{TABLE[part].label} is {TABLE[part].words}",
+                                role=role, part=name)
+        changes[part] = read
     return changes

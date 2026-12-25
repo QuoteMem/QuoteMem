@@ -49,10 +49,35 @@ def unit_vector(vector: Sequence[float]) -> memoryview[float]:
         return memoryview(array("d", (value / norm for value in vector)).tobytes()).cast("d")
     # The same IEEE products, exact sum and divisions as the loop above, element for
     # element: float64 multiplication and division are correctly rounded either way.
-    norm = math.sqrt(math.fsum((values * values).tolist()))
+    norm = math.sqrt(_square_total(values * values))
     if not norm or not math.isfinite(norm):
         raise QuoteMemError("binding_mismatch", "An embedding vector is zero or not finite")
     return memoryview((values / norm).tobytes()).cast("d")
+
+
+_GRID = 1.5 * 2.0**10
+"""Adding this and taking it away rounds a number in [0, 512) to a multiple of 2**-42."""
+
+_REST_MARGIN = 2.0**-68
+"""More than the rounding error of summing ``_FAST_DIMENSIONS`` numbers of at most 2**-42."""
+
+
+def _square_total(squares: UnitArray) -> float:
+    """Return ``math.fsum`` of the squares, computed in array arithmetic where that is certain.
+
+    The multiples of 2**-42 below each square sum without rounding while their total stays
+    under 2**10. What is left of the squares sums with an error below ``_REST_MARGIN``, so
+    when both ends of that interval round to the same number, the exact total does too.
+    """
+    if len(squares) <= _FAST_DIMENSIONS:
+        coarse = (squares + _GRID) - _GRID
+        whole = float(coarse.sum())
+        if whole < 1024:
+            rest = float((squares - coarse).sum())
+            total = math.fsum((whole, rest - _REST_MARGIN))
+            if total == math.fsum((whole, rest + _REST_MARGIN)):
+                return total
+    return math.fsum(squares.tolist())
 
 
 def _float_values(vector: Sequence[float]) -> UnitArray | None:
@@ -67,7 +92,7 @@ def _float_values(vector: Sequence[float]) -> UnitArray | None:
         return None
     if isinstance(vector, np.ndarray):
         return None
-    if all(type(value) is float for value in vector):
+    if operator.countOf(map(type, vector), float) == len(vector):
         return np.fromiter(vector, dtype=np.float64, count=len(vector))
     return None
 
@@ -156,6 +181,10 @@ def _packed(unit: UnitVector) -> bool:
     """Whether a vector is immutable packed float64 storage (`unit_vector`'s own)."""
     return (isinstance(unit, memoryview) and isinstance(unit.obj, bytes)
             and unit.format == "d" and unit.ndim == 1 and unit.c_contiguous)
+
+
+SCORED_TOGETHER = 1024
+"""How many unit vectors a reader of a whole user stacks at a time (`UnitRows`), at 8 KiB each."""
 
 
 class UnitRows:

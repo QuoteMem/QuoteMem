@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import calendar
 import re
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Final
 
@@ -54,6 +54,11 @@ from quotemem.core.forget_match import (
     words_exclusion,
 )
 from quotemem.core.forget_parts import current_parts
+from quotemem.core.judge_structure import (
+    _CALENDAR,  # pyright: ignore[reportPrivateUsage]
+    _REPLACEMENT_JOINS,  # pyright: ignore[reportPrivateUsage]
+    _TIME_PHRASES,  # pyright: ignore[reportPrivateUsage]
+)
 from quotemem.core.recall_agent import name_question_rest
 from quotemem.core.statement import (
     canonical_statement,
@@ -64,6 +69,7 @@ from quotemem.core.statement import (
     token_seq,
     token_spans,
 )
+from quotemem.core.written_names import latin_words
 
 MAX_REWORDINGS: Final = 16
 """The most memories one forget rewords; the others are taken as before."""
@@ -337,12 +343,6 @@ def _named_tie(text: str) -> tuple[str, str] | None:
     return None
 
 
-def repeats_tie(statement: str, other: str) -> bool:
-    """Compare the full name and relationship in two naming assertions."""
-    tie = _named_tie(statement)
-    return tie is not None and tie[1] not in _NOT_TIES and tie == _named_tie(other)
-
-
 def tie_descriptions(statements: Sequence[str]) -> dict[str, str]:
     """The tie each name the ``statements`` give is borne under, as it reads after "the
     user's" ("wife", "best friend", "sister's husband"): from the statements that only tie a
@@ -495,9 +495,9 @@ _DATE: Final = re.compile(
     r"(?<!\d)(?:(?P<year>\d{4})\s*[-/.年]\s*(?P<month>\d{1,2})\s*[-/.月]\s*(?P<day>\d{1,2})日?"
     r"|(?P<first>\d{1,2})\s*[-/.]\s*(?P<second>\d{1,2})(?:\s*[-/.]\s*\d{2,4})?)(?!\d)")
 """A date ("2019-01-05", "05/01/2019", "01-05", "2019年1月5日"): its numbers are a date's."""
-_LETTERS: Final = re.compile(r"(?<![0-9A-Za-z])[A-Z]{1,3} $")
-"""One to three capital letters and a space right before a number ("BA " of "BA 2490"): part
-of its code, as "BA2490" writes it."""
+_LETTERS: Final = re.compile(r"(?<![0-9A-Za-z])[A-Z]{1,3}[ -]$")
+"""One to three capital letters and a space or a hyphen right before a number, as "BA " in
+"BA 2490": part of its code, as "BA2490" writes it."""
 _CODE_CONTRAST: Final = re.compile(
     r"(?:,\s*(?:not|no\s+longer)|\b(?:instead\s+of|rather\s+than))\s[^,;.，；。!?！？]*"
     r"|(?:不|没|非|以前|原来|之前|曾经|代替|取代|替代)[^,;，；、。！？!?\n]*", re.IGNORECASE)
@@ -778,8 +778,8 @@ def in_longer_number(text: str, start: int, end: int) -> bool | None:
     return True
 
 
-_OPENING_LETTERS: Final = re.compile(r"[A-Z]{1,3} (?=[0-9])")
-"""The capital letters a code opens with and their space ("BA " of "BA 249", `_LETTERS`)."""
+_OPENING_LETTERS: Final = re.compile(r"[A-Z]{1,3}[ -](?=[0-9])")
+"""The capital letters a code opens with, as `_LETTERS` writes them ("BA " of "BA 249")."""
 
 
 def is_code(value: str) -> bool:
@@ -952,7 +952,7 @@ def _request_object(text: str) -> str:
     return text.casefold().rstrip(" .。").removeprefix("forget ").removeprefix("忘掉")
 
 
-def _assignment(text: str) -> tuple[str, str, str] | None:
+def field_assignment(text: str) -> tuple[str, str, str] | None:
     """A single personal field, its value and the value it replaced, if recorded."""
     head, prior = contrast_tail(text) or (text, "")
     subject, sep, current = head.removesuffix(".").partition(_ASSIGNS)
@@ -966,7 +966,7 @@ def _assignment(text: str) -> tuple[str, str, str] | None:
 
 def assigns_only(text: str, value: str) -> bool:
     """Whether a personal field assigns exactly this value with no prior value."""
-    assignment = _assignment(text)
+    assignment = field_assignment(text)
     return bool(assignment and not assignment[2] and token_seq(assignment[1]) == token_seq(value))
 
 
@@ -1001,11 +1001,11 @@ def corrected_field(
     versions and the exact requested label in both quotes. The correction must
     retire the preceding value in both tracks, with no other clause.
     """
-    changed = _assignment(correction)
+    changed = field_assignment(correction)
     if not request or not changed:
         return False
     label, new, old = changed
-    if (not old or new == old or _assignment(prior) != (label, old, "")
+    if (not old or new == old or field_assignment(prior) != (label, old, "")
             or not {label, new, old}.issubset(keywords)):
         return False
     source = folded(source).rstrip(".。")
@@ -1029,6 +1029,18 @@ def corrected_field(
     return False
 
 
+def _without_time(value: str) -> Iterator[str]:
+    """A new value without the words that only say when it holds: a phrase that names no other
+    fact (`_TIME_PHRASES`), or a date with the word before it."""
+    for phrase in _TIME_PHRASES:
+        yield re.sub(rf"^{phrase}\s+|\s+{phrase}$", "", value, flags=re.IGNORECASE)
+    words = value.split()
+    for at in range(1, len(words) - 1):
+        if words[at].casefold() in _REPLACEMENT_JOINS and all(
+                word.casefold() in _CALENDAR or word.isdecimal() for word in words[at + 1:]):
+            yield " ".join(words[:at])
+
+
 @dataclass(frozen=True, slots=True)
 class ValueList:
     """An enumeration in the request, independent of the classifier's role votes."""
@@ -1037,17 +1049,34 @@ class ValueList:
     values: frozenset[str]
     inclusive: bool = False
 
+    def _names(self, value: str) -> bool:
+        """Whether the request lists a value, or says that it stays."""
+        value = value.casefold()
+        return value in self.values or any(
+            item.endswith(_kept_value(value)) for item in self.values)
+
+    def _assignment(self, text: str) -> tuple[str, str, str] | None:
+        """In a contrast, the time of the change is not part of the new value: a value the
+        request names is told by "currently violet" and by "violet since May"."""
+        assignment = field_assignment(text)
+        if not assignment:
+            return None
+        field, current, prior = assignment
+        if prior and not self._names(current):
+            current = next((value for value in _without_time(current) if self._names(value)),
+                           current)
+        return field, current, prior
+
     def selects(self, text: str, quotes: Sequence[str]) -> str | None:
         """An explicit field with examples includes the other values of that field."""
-        assignment = _assignment(text)
+        assignment = self._assignment(text)
         if assignment is None:
             return self.label if self.quoted(text, whole=True) else None
         field, current, prior = assignment
         for value in (current, prior):
             if not value or value.casefold() in self.values:
                 continue
-            if not self.inclusive or any(
-                    item.endswith(_kept_value(value.casefold())) for item in self.values):
+            if not self.inclusive or self._names(value):
                 return None
         if not self.label:
             return field if prior else None
@@ -1063,7 +1092,7 @@ class ValueList:
 
     def covers(self, text: str, quotes: Sequence[str]) -> bool:
         """Only the values the assignment itself states can establish full coverage."""
-        assignment = _assignment(text)
+        assignment = self._assignment(text)
         if assignment is None:
             return self.quoted(text, whole=True)
         return all(
@@ -1092,7 +1121,7 @@ class ValueList:
         """A remaining assignment needs only one listed value to block verification."""
         if self.quoted(text):
             return True
-        if assignment := _assignment(text):
+        if assignment := self._assignment(text):
             field, current, prior = assignment
             if field in fields or self.label == "my " + field.casefold():
                 return any(value.casefold() in self.values for value in (current, prior))
@@ -1127,7 +1156,7 @@ def selected_value(request: str, statements: Sequence[str]) -> str:
     if not rest:
         return request
     for text in statements:
-        assignment = _assignment(text)
+        assignment = field_assignment(text)
         if assignment is None:
             continue
         _, current, prior = assignment
@@ -1140,13 +1169,13 @@ def selected_value(request: str, statements: Sequence[str]) -> str:
 
 def correction_pair(request: str, prior: str, correction: str, retained: str) -> bool:
     """The request drops one assignment and explicitly keeps its successor."""
-    changed = _assignment(correction)
+    changed = field_assignment(correction)
     if changed is None:
         return False
     field, new, old = changed
     return bool(old and new and old.casefold() != new.casefold()
-                and _assignment(prior) == (field, old, "")
-                and _assignment(retained) == (field, new, "")
+                and field_assignment(prior) == (field, old, "")
+                and field_assignment(retained) == (field, new, "")
                 and selected_value(request, [correction]) == old
                 and request != old)
 
@@ -1169,6 +1198,8 @@ def listed_values(request: str, *, require_personal_label: bool = True) -> Value
         if items.startswith(("my ", "我")) and "," in items:
             label, _, items = items.partition(",")
     label = label.rstrip(" ,")
+    if require_personal_label and join.isascii() and "," not in items:
+        items = items.strip().removeprefix("both ")
     values = frozenset(x.strip() for x in [*items.split(","), last])
     if "" in values or len(values) < 2 or (
             require_personal_label and label and not label.startswith(("my ", "我"))):
@@ -1186,7 +1217,7 @@ def field_list_request(text: str) -> bool:
 
 def numbered_change(statement: str, request: str) -> bool:
     """An existing numeric field and exactly one different number in the request."""
-    assignment = _assignment(statement)
+    assignment = field_assignment(statement)
     if assignment is None:
         return False
     field, current, prior = assignment
@@ -2076,6 +2107,14 @@ def _without_value(text: str, value: str, *, keep_kind: bool = False,
     return None if value_pattern(value).search(text) else text
 
 
+def keeps_language(statement: str, result: str) -> bool:
+    """Whether the words a rewording adds stand in a sentence of their language. A tie, a kind
+    and "someone" are English: "学校叫a primary school。" keeps no English word of its own."""
+    own = set(latin_words(statement))
+    words = latin_words(result)
+    return own.issuperset(words) or any(word in own and word.islower() for word in words)
+
+
 def reworded_statement(statement: str, *, names: Mapping[str, str],
                        values: Collection[str], kinded: Collection[str] = (),
                        apposed: bool = False,
@@ -2130,7 +2169,7 @@ def reworded_statement(statement: str, *, names: Mapping[str, str],
     if any(match.group() not in {old.group() for old in entity_handle_spans(statement)}
            for match in entity_handle_spans(result)):
         return None
-    if _undenied(statement, result):
+    if _undenied(statement, result) or not keeps_language(statement, result):
         return None
     tie = next(iter(ties), None)
     forms = [form for form in left_out(statement, result)

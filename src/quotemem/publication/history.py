@@ -27,7 +27,8 @@ Reads go through `MemoryRows`, inside one pinned guard's scoped callback
 (`MemoryReads`): every storage read first rechecks the guard, everything read
 is recorded and rechecked before delivery, so a timeline is never assembled
 from two different states of the store, and the result is encoded inside the
-callback. Why reads through the same entry.
+callback. Beside an Add that holds the scope, a read tells the memory as it was
+before that Add, as Search and the listing do. Why reads through the same entry.
 """
 
 from __future__ import annotations
@@ -45,6 +46,7 @@ from pydantic import (
     model_validator,
 )
 
+from quotemem.core.back_reference import refers_back, shown_version
 from quotemem.core.delivery import diary_date
 from quotemem.core.entities import (
     REVISION_REASONS,
@@ -73,13 +75,22 @@ from quotemem.store.domain import (
     SupersedesLinkRowV2,
 )
 from quotemem.store.erasure_gate import Withheld, hold_generation, withheld_in
-from quotemem.store.indexed import MAX_PAGE_SIZE, IndexedQuery, LinkTargetRows, RevisionLinks
+from quotemem.store.indexed import (
+    MAX_PAGE_SIZE,
+    IndexedQuery,
+    LinkTargetRows,
+    RevisionLinks,
+    RunRevisionRows,
+)
 from quotemem.store.metadata import StrictModel
 from quotemem.store.read_model import SnapshotReadGuard, StoreReadModel
 from quotemem.store.writer import Writer
 
 MAX_HISTORY_LIMIT: Final = 128
 """The most entries one History read returns (``limit``)."""
+
+MAX_RUN_REVISIONS: Final = 8192
+"""The most versions of one Run a read of a date taken from another fact reads."""
 
 MAX_WALK_VERSIONS: Final = 512
 """The most revisions one walk reads; a longer past is reported ``truncated``."""
@@ -342,6 +353,10 @@ class MemoryRows:
     states. Rows of another scope or tenant are refused, never returned;
     Evidence of another scope simply fails ``p_src``.
 
+    A guard that reads the view kept before a running Add (``reads_baseline``)
+    gives a memory as that view holds it, and leaves out every version committed
+    since with its links, so a read never shows part of an Add.
+
     Args:
         writer (Writer): The sole Writer whose read model issued ``guard``.
         scope (ScopeV1): The exact read scope.
@@ -363,6 +378,8 @@ class MemoryRows:
         # as one an accepted forget takes.
         self._hidden = hidden
         self._ranges = masked
+        # The last commit a read beside a running Add may show; None reads the stored state.
+        self._until = guard.metadata.generation if guard.reads_baseline else None
         self._indexed = writer.indexed_reader()
         self._rows: dict[tuple[str, str], tuple[str | None, dict[str, Any] | None]] = {}
         self._pages: dict[str, tuple[_Lookup, list[dict[str, Any]]]] = {}
@@ -476,7 +493,15 @@ class MemoryRows:
     def memory(self, memory_id: str) -> MemoryRow | None:
         """Read one memory of the exact scope, or None when it does not exist."""
         raw = self.row("item", memory_id)
-        return None if raw is None else _parse(_MEMORY, raw, "Item")
+        if raw is None or self._until is None:
+            return None if raw is None else _parse(_MEMORY, raw, "Item")
+        kept = self.guard.memory_row(self.scope, memory_id)
+        return None if kept is None else MemoryRow.model_validate(
+            {name: getattr(kept, name) for name in MemoryRow.model_fields})
+
+    def _later(self, revision: Mapping[str, Any]) -> bool:
+        """Whether a running Add wrote this stored version after the view this read shows."""
+        return self._until is not None and revision["commit_seq"] > self._until
 
     def withheld(self, item: MemoryRow) -> bool:
         """Whether an accepted forget takes the memory (`quotemem.store.erasure_gate`): it then
@@ -497,7 +522,7 @@ class MemoryRows:
     def revision(self, revision_id: str) -> RevisionRowV2 | None:
         """Read one revision, or None when it does not exist."""
         raw = self.row("revision", revision_id)
-        return None if raw is None else _parse(_REVISION, raw, "revision")
+        return None if raw is None or self._later(raw) else _parse(_REVISION, raw, "revision")
 
     def head(self, item: MemoryRow) -> RevisionRowV2:
         """Read a memory's current head and prove that the memory agrees with it.
@@ -557,7 +582,11 @@ class MemoryRows:
             scope_kind=self.scope.scope_kind, scope_id=self.scope.scope_id,
             link_type=link_type, target_key=target,
         )
-        return tuple(_parse(_LINK, raw, "link") for raw in self.page(query))
+        links = tuple(_parse(_LINK, raw, "link") for raw in self.page(query))
+        return links if self._until is None else tuple(
+            link for link in links
+            if (source := self.row("revision", link.source_revision_id)) is None
+            or not self._later(source))
 
     def evidence(self, evidence_id: str) -> EvidenceRowV1 | None:
         """Read one Evidence part in any state and scope, or None when it does not exist.
@@ -872,6 +901,7 @@ class _Builder:
         self._corrections: dict[str, tuple[_Correction, ...]] = {}
         self._targets: dict[str, CorrectedVersionV1] = {}
         self._successors: list[tuple[SupersedesLinkRowV2, RevisionRowV2]] = []
+        self._told_with: list[RevisionRowV2] = []
 
     def prepare(self, memory_id: str, versions: Sequence[_Reached]) -> None:
         """Read every row the DTOs read, before `MemoryRows.finish` rechecks them."""
@@ -884,6 +914,38 @@ class _Builder:
                 if isinstance(link, CorrectsHistoryLinkRowV2):
                     self._targets[link.target_key] = self._corrected(link.target_key)
         self._successors = self._ending(memory_id)
+        if any(reached.revision.snapshot.time_granularity != "unanchored"
+               and refers_back(reached.revision.snapshot.time_expr) for reached in versions):
+            self._told_with = self._same_runs(versions)
+
+    def _same_runs(self, versions: Sequence[_Reached]) -> list[RevisionRowV2]:
+        """Read the dated versions of the memories written by the Runs that wrote the shown
+        memory: a date taken from another fact was read with it (`shown_version`). They are
+        those of ``MemoryCorpus.told_with``: the head, and what a ``revise`` replaced."""
+        runs: set[str] = set()
+        for reached in versions:
+            older: RevisionRowV2 | None = reached.revision
+            while older is not None:
+                runs.add(older.origin_run_id)
+                older = self.rows.previous(older)
+        told = {raw["memory_id"] for run in sorted(runs) for raw in self.rows.page(
+            RunRevisionRows(origin_run_id=run), cap=MAX_RUN_REVISIONS)}
+        found: list[RevisionRowV2] = []
+        for memory_id in sorted(told):
+            item = self.rows.memory(memory_id)
+            if item is None or item.lifecycle_state == "erased":
+                continue
+            chain = [self.rows.head(item)]
+            while (older := self.rows.previous(chain[-1])) is not None:
+                chain.append(older)
+            told_from = max(erased_through(chain) + 1, reworded_through(chain),
+                            item.history_from or 1)
+            for revision, later in zip(chain, (None, *chain), strict=False):
+                told = later is None or (later.op == "revise" and revision.version >= told_from)
+                if told and revision.snapshot.anchored_from.kind == "absolute_source_text":
+                    cite(self.rows, revision.snapshot)
+                    found.append(revision)
+        return found
 
     def _corrected(self, revision_id: str) -> CorrectedVersionV1:
         target = self.rows.revision(revision_id)
@@ -964,6 +1026,10 @@ class _Builder:
             and (at is None or correction.recorded_at <= at)
         ]
         quotes = () if redacted else version_quotes(snapshot, read, self.rows, self.speakers)
+        dated = snapshot if redacted else shown_version(
+            snapshot, self.rows.evidence, lambda _: [
+                other.snapshot for other in self._told_with if read.p_ver(other.snapshot)
+                and not self.rows.held_memory(other.memory_id)])
         return HistoryVersionV3(
             memory_id=revision.memory_id, revision_id=revision.object_id,
             version=revision.version, recorded_at=revision.recorded_at,
@@ -999,9 +1065,9 @@ class _Builder:
             redacted=redacted,
             statement=None if redacted else snapshot.statement,
             kind=None if redacted else snapshot.kind,
-            valid_from=None if redacted else snapshot.valid_from,
-            valid_to=None if redacted else snapshot.valid_to,
-            time_granularity=None if redacted else snapshot.time_granularity,
+            valid_from=None if redacted else dated.valid_from,
+            valid_to=None if redacted else dated.valid_to,
+            time_granularity=None if redacted else dated.time_granularity,
             quotes=quotes, source_removed=not redacted and bool(read.p_quote(snapshot).cut),
         )
 
@@ -1086,7 +1152,7 @@ def read_memory_history(
 
 
 _READ_ATTEMPTS = 3
-"""How often a memory read is built again because a forget was accepted meanwhile."""
+"""How often a memory read is built because a forget or another write met the last build."""
 
 
 class MemoryReads:
@@ -1095,7 +1161,8 @@ class MemoryReads:
     History, Why and add-items each read inside one exact-scope pin of the
     registered read model, under a grant resolved outside QuoteMem locks and
     revalidated at every hop and after delivery. An unfinished forget or
-    erasure closes the scope's pin with ``index_rebuilding``.
+    erasure closes the scope's pin with ``index_rebuilding``; a running Add does
+    not: the read shows the scope before it (`MemoryRows`).
 
     Args:
         writer (Writer): The sole persistence owner.
@@ -1137,7 +1204,8 @@ class MemoryReads:
         Raises:
             QuoteMemError: ``authorization_unavailable`` for an unregistered read
                 model; the provider's refusal; ``scope_denied`` or
-                ``index_rebuilding`` from the pin; or the read's refusal.
+                ``index_rebuilding`` from the pin; ``delivery_busy`` when a forget or a write
+                met every build; or the read's refusal.
         """
         exact = ScopeV1.model_validate(scope.model_dump(mode="json"))
         if StoreReadModel.get(self.writer) is not self.publisher:
@@ -1146,41 +1214,58 @@ class MemoryReads:
             )
         grant = self.auth.resolve(AuthRequest(requested_scope=exact, now_ms=self.clock()))
         check_add_grant(grant, exact, self.clock())
-        # A forget accepted while the result is built makes it build again, from what an
-        # agent read never shows read again too: a result never shows what a forget accepted
-        # before its delivery withholds, and a read that only met one forget still answers.
+        # A forget accepted or a row written while the result is built makes it build again,
+        # from what an agent read never shows read again too: a result never shows what a
+        # forget accepted before its delivery withholds and never mixes two states of the
+        # store, and a read that only met one change still answers.
         for _ in range(_READ_ATTEMPTS):
             if self._deliver(exact, grant, read, consumer, completions=completions):
                 return
-        raise QuoteMemError("delivery_busy", "Forgets kept changing the read")
+        raise QuoteMemError("delivery_busy", "The store kept changing during the read")
 
     def _deliver[T](
         self, exact: ScopeV1, grant: PrincipalGrant, read: Callable[[MemoryRows], T],
         consumer: Callable[[T], None], *, completions: bool,
     ) -> bool:
         """Build one read and deliver it; False, delivering nothing, when a forget of its
-        scope was accepted after the build began (`hold_generation`).
+        scope was accepted after the build began (`hold_generation`), a row it read has
+        changed since (`MemoryRows.finish`), or its pin or the view of what an agent read
+        never shows was revoked meanwhile, as an Add that takes the scope does.
 
         What an agent read never shows is read before the pin (it reads through a Search pin
         of its own), after the generation, so a forget accepted after it changes that.
         """
         shown_at = hold_generation(self.writer, exact.scope_id)
         ranges: list[tuple[str, int, int]] = []
-        hidden = (self.visibility(exact, ranges) if self.visibility is not None else
-                  frozenset[str]() if self.hidden is None else self.hidden(exact))
+        try:
+            hidden = (self.visibility(exact, ranges) if self.visibility is not None else
+                      frozenset[str]() if self.hidden is None else self.hidden(exact))
+        except QuoteMemError as error:
+            if error.code != "delivery_stale":
+                raise
+            return False
         delivered = False
         with self.publisher.pin([exact], completions=completions) as guard:
 
             def deliver() -> None:
                 nonlocal delivered
-                result = read(MemoryRows(self.writer, exact, grant, guard, self.clock, hidden,
-                                         tuple(ranges)))
+                try:
+                    result = read(MemoryRows(self.writer, exact, grant, guard, self.clock, hidden,
+                                             tuple(ranges)))
+                except QuoteMemError as error:
+                    if error.code != "reception_stale":
+                        raise
+                    return
                 if hold_generation(self.writer, exact.scope_id) == shown_at:
                     consumer(result)
                     check_add_grant(grant, exact, self.clock())
                     delivered = True
 
-            guard.consume_operation(exact, deliver)
+            try:
+                guard.consume_operation(exact, deliver)
+            except QuoteMemError as error:
+                if delivered or not guard.is_stale(error):
+                    raise
         return delivered
 
 
@@ -1219,8 +1304,8 @@ class MemoryHistoryReader:
             QuoteMemError: ``invalid_request`` for an invalid id, limit or instant;
                 ``scope_denied`` for a forgotten, absent or other-scope memory,
                 with identical public bytes; ``index_rebuilding`` during an
-                unfinished forget or erasure; ``reception_stale`` when the
-                store changed during the read; the shared entry's refusals.
+                unfinished forget or erasure; ``delivery_busy`` when the store
+                changed during every build; the shared entry's refusals.
         """
         try:
             selected = _ULID.validate_python(memory_id, strict=True)

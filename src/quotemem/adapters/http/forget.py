@@ -9,10 +9,8 @@ forget: they are mounted only for operations that implement them.
 from __future__ import annotations
 
 import json
-import logging
 from typing import Literal
 
-from pydantic import ValidationError
 from starlette.requests import ClientDisconnect, Request
 from starlette.responses import Response
 from starlette.routing import Route
@@ -20,7 +18,7 @@ from starlette.types import Receive, Scope, Send
 
 from quotemem.adapters.http._ownership import admit, discard_exception, submit
 from quotemem.adapters.http.auth import HTTPCredentials
-from quotemem.adapters.http.errors import forget_public_error
+from quotemem.adapters.http.errors import HTTPErrorCode, forget_public_error
 from quotemem.adapters.http.models import _object_body  # pyright: ignore[reportPrivateUsage]
 from quotemem.api.memory_forget import (
     ChoiceOperations,
@@ -50,6 +48,8 @@ from quotemem.api.memory_many import (
 )
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.forget import MAX_REMAINS
+from quotemem.core.identity import scope_id
+from quotemem.providers.egress_guard import texts_of
 from quotemem.service.request_key import MemoryForgetResponseV3
 
 type _Kind = Literal["prepare", "confirm", "statement_prepare", "statement", "statement_read"]
@@ -73,23 +73,6 @@ class _Response(Response):
 class _Disconnected(Response):
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         self.body = b""
-
-
-_log = logging.getLogger(__name__)
-
-
-def _unhealthy(kind: str, error: BaseException) -> None:
-    """Log why a forget route answers 503 ``service_unhealthy``: the internal code a route
-    has no public meaning for, or the type of an unexpected exception. The answer names no
-    reason (``PublicErrorV1``); without this line a 503 left nothing to look for. Never the
-    error's message, which may hold what the user asked to forget."""
-    reason = error.code if isinstance(error, QuoteMemError) else type(error).__name__
-    if isinstance(error, ValidationError):
-        # The model and each failing field and kind, never the input that failed.
-        reason += f" {error.title} " + ", ".join(
-            f"{'.'.join(str(part) for part in entry['loc'])}:{entry['type']}"
-            for entry in error.errors()[:3])
-    _log.warning("forget route %s answered service_unhealthy: %s", kind, reason)
 
 
 class MemoryForgetHTTP:
@@ -176,7 +159,7 @@ class MemoryForgetHTTP:
             statement = kind in ("statement_prepare", "statement", "statement_read")
             try:
                 credentials.verify(request.headers.raw)
-                admit(request.scope)
+                await admit(request.scope)
                 content_type = request.headers.get("content-type", "").partition(";")[0]
                 if content_type.strip().lower() != "application/json":
                     raise QuoteMemError("invalid_request", "Memory forget requires JSON content")
@@ -195,6 +178,7 @@ class MemoryForgetHTTP:
 
                 def execute() -> None:
                     nonlocal body, status
+                    refused: HTTPErrorCode | None = None
                     try:
                         if selected is None:
                             raise RuntimeError("Forget request was released before execution")
@@ -217,16 +201,16 @@ class MemoryForgetHTTP:
                         # routes' code here, where the internal one is still known
                         # (intent_expired, reception_stale, budget_exceeded).
                         try:
-                            code = forget_public_error(error, statement=statement).body.code
-                            if code == "service_unhealthy":
-                                _unhealthy(kind, error)
+                            refused = forget_public_error(error, statement=statement).body.code
                         finally:
                             discard_exception(error)
-                        raise QuoteMemError(code, code) from None
+                    if refused is not None:
+                        raise QuoteMemError(refused, refused)
 
                 # A lost response never cancels or repeats a possibly committed
                 # erasure. Existing ownership joins the actual worker on shutdown.
-                await submit(execute)
+                with texts_of(scope_id("user", selected.user_id)):
+                    await submit(execute)
                 if body is None:
                     raise QuoteMemError("service_unhealthy", "Memory forget returned no response")
                 return _Response(body, status_code=status, media_type="application/json")
@@ -238,10 +222,6 @@ class MemoryForgetHTTP:
                     # The forget routes' own code set and their
                     # resend-cannot-succeed mappings (the errors table).
                     mapped = forget_public_error(error, statement=statement)
-                    if mapped.body.code == "service_unhealthy" and not (
-                            isinstance(error, QuoteMemError) and error.code == "service_unhealthy"
-                            and error.__cause__ is None and error.__context__ is None):
-                        _unhealthy(kind, error)
                 finally:
                     discard_exception(error)
                 return _Response(

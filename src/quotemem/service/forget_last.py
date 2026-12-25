@@ -17,11 +17,14 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
-from quotemem.core.forget_outcome import EVIDENCE, Finding, Observed, Reading, judge_outcome
+from quotemem.core.entities import QuoteSpanV1
+from quotemem.core.forget_outcome import EVIDENCE, Finding
 from quotemem.core.forget_parts import Wish
 from quotemem.core.forget_reword import denied_list
 from quotemem.core.recall_agent import content_terms, request_sentences
 from quotemem.core.statement import token_contained, token_spans
+from quotemem.forget.account import staying
+from quotemem.forget.request_record import UNFINISHED
 from quotemem.forget.seams import OutcomeRow
 from quotemem.forget.units import cites_cut, lost_words
 from quotemem.forget_kernel.api import Surface
@@ -29,13 +32,14 @@ from quotemem.ingestion.early_parts import known_early
 from quotemem.ingestion.extraction_stage import withdrawn_memories
 from quotemem.service import forget_hooks
 from quotemem.service.forget_after import (
+    OWN_DAY,
     STILL_MENTIONS,
     CarriedOut,
     Found,
     memory_left,
     message_left,
 )
-from quotemem.service.forget_core import asked_words
+from quotemem.service.forget_core import asked_words, offered_rows
 from quotemem.service.forget_messages import MESSAGE, taken_facts
 from quotemem.service.forget_outcome import (
     Before,
@@ -51,7 +55,7 @@ from quotemem.store.entity_ops import TxnRows
 from quotemem.store.indexed import EvidenceRows
 
 if TYPE_CHECKING:
-    from quotemem.core.entities import QuoteSpanV1
+    from quotemem.service.forget_hooks import RemainRef
     from quotemem.service.forget_statement import StatementForget, _Candidate
 
 _UNCHECKED = "unchecked"
@@ -92,6 +96,7 @@ def look_before(forget: StatementForget, act: CarriedOut) -> SeenBefore:
         return SeenBefore()
     words = asked_words(record)
     going = [unit for unit in record.units if unit.n in act.taken]
+    offered = offered_rows(record)
     if forget_hooks.wants_facts():
         forget_hooks.prepared(prepare_facts(
             forget._writer, act.scope, clock=forget._clock, route="in_chat",
@@ -100,8 +105,8 @@ def look_before(forget: StatementForget, act: CarriedOut) -> SeenBefore:
                   if unit.item is not None and unit.item.part == "whole"],
             withheld=[span for unit in going for span in unit.sources],
             # What the votes or the person left is kept, and so is every name it needs.
-            kept=sorted({unit.row for unit in record.units if unit.item is not None}
-                        - {unit.row for unit in going}), requests=words, value_requests=words))
+            kept=sorted(offered - {unit.row for unit in going}), offered=offered,
+            requests=words, value_requests=words))
     ended: dict[str, frozenset[str]] = {}
     for text in words:
         for key, values in forget.ended_values(act.scope, text).items():
@@ -122,24 +127,22 @@ def look_before(forget: StatementForget, act: CarriedOut) -> SeenBefore:
         shared_citations(act.scope, forget._candidate_rows.heads, record.units, set(whole)))
 
 
-def _named(remains: Iterable[Finding], memories: Mapping[str, str]) -> Iterable[OutcomeRow]:
-    """Each finding by its ids: a memory by its own, any other row by its surface."""
+def _named(remains: Iterable[Finding | RemainRef],
+           memories: Mapping[str, str]) -> Iterable[OutcomeRow]:
+    """Each finding by its ids: a memory by its own, a message with the bytes that show it, any
+    other row by its surface."""
     for row in remains:
-        memory_id = memories.get(row.row_ref, "")
-        yield OutcomeRow(
-            0, memory_id, row.row_ref, "whole" if memory_id
-            else MESSAGE if row.surface in _MESSAGES else row.surface, reason=STILL_MENTIONS,
-            message=row.row_ref if not memory_id and row.surface in _MESSAGES else None)
-
-
-def _declined(act: CarriedOut) -> frozenset[str]:
-    """What the person was shown and did not pick: it stays by that choice, with its words."""
-    record = act.record
-    if record.answer is None or record.question is None:
-        return frozenset()
-    shown = {number for line in record.question.shown for number in line}
-    return frozenset(unit.row for unit in record.units if unit.n in shown) - {
-        unit.row for unit in record.units if unit.n in act.taken}
+        if memory_id := memories.get(row.row_ref, ""):
+            yield OutcomeRow(0, memory_id, row.row_ref, "whole",
+                             reason=OWN_DAY if row.kind == OWN_DAY else STILL_MENTIONS)
+        elif row.surface not in _MESSAGES:
+            yield OutcomeRow(0, "", row.row_ref, row.surface, reason=STILL_MENTIONS)
+        else:
+            for at in row.spans or (None,):
+                yield OutcomeRow(
+                    0, "", row.row_ref, MESSAGE, reason=STILL_MENTIONS, message=row.row_ref,
+                    span=None if at is None else QuoteSpanV1(
+                        evidence_id=row.row_ref, byte_start=at[0], byte_end=at[1]))
 
 
 def _answer_left(forget: StatementForget, act: CarriedOut,
@@ -273,39 +276,20 @@ def last_look(forget: StatementForget, act: CarriedOut) -> Found:
         veto = forget_hooks.verdict(forget_hooks.VerdictInput(
             "in_chat", "in_chat", act.scope.scope_id, plan_ref, (),
             forget_hooks.facts_of(plan_ref), store=store), True)
-        blocked = not veto.clear and not veto.remains
+        blocked = veto.silent
         remains += veto.remains
-    found = [Finding(row.surface, row.row_ref, row.kind, row.count, row.part_id)
-             for row in remains]
-    stated = check_outcome(
+    found = [*remains, *(check_outcome(
         forget._writer, act.scope, wish, rows, applied=True, clock=forget._clock,
-    ).remains if rows else ()
-    # An overview the forget withdrew is given out by no read: it neither still tells the fact
-    # nor keeps a message's words for itself.
+        refused=staying(record, act.taken)).remains if rows else ())]
+    # An overview the forget withdrew is given out by no read, so it tells nothing.
     withdrawn = withdrawn_memories(forget._writer, act.scope.scope_id)
     everything = forget._all_memories(act.scope, past=True)
     standing = [row for row in everything if row.memory_id not in withdrawn]
     silent = {key for row in everything if row.memory_id in withdrawn
               for key in (row.memory_id, row.revision_id)} | withdrawn
-    declined = _declined(act)
-    theirs = {quote.evidence_id for row in standing if row.memory_id in declined
-              for quote in row.quotes}
-    # A name the person gave to somebody they did not pick is readable there by their choice.
-    found = [row for row in found if row.row_ref not in theirs]
-    found += stated
-
-    def kept(ref: str) -> bool:
-        # What a standing memory quotes of a message belongs to that memory: the votes left it.
-        pieces = [Reading(EVIDENCE, ref, text, byte_start=quote.byte_start)
-                  for row in standing for quote in row.quotes if quote.evidence_id == ref
-                  for text in forget._quote_texts([quote])]
-        return bool(pieces) and any(row.surface == EVIDENCE for row in judge_outcome(
-            wish, rows, Observed(True, tuple(pieces))).remains)
-
     told = [row for row in dict.fromkeys(found)
-            if row.kind != _UNCHECKED and row.row_ref not in silent
-            and not (row.surface == EVIDENCE and rows and kept(row.row_ref))]
-    unread = sum(row.kind == _UNCHECKED for row in found) + blocked
+            if row.kind != _UNCHECKED and row.row_ref not in silent]
+    unfinished = blocked or any(row.kind == _UNCHECKED for row in found)
     memories = {key: row.memory_id for row in standing for key in (row.memory_id, row.revision_id)}
     others = _unoffered_detail(forget, act, before, standing)
     answers = _answer_left(forget, act, before.cuts)
@@ -313,9 +297,6 @@ def last_look(forget: StatementForget, act: CarriedOut) -> Found:
         act.scope, forget._candidate_rows.heads, before.links, forget._quote_texts)
     names = names_left(forget, act.scope, before.who)
     denied = _denied_left(forget, act, standing)
-    return Found(left=tuple(row for row in (*_named(told, memories), *answers, *others, *denied, *(
-        message_left(ref, text) for ref, text in joined.items()), *(
-        row for row in names.left if row.message not in theirs and not (
-            row.change == MESSAGE and row.revision_id in theirs)))
-        if row.memory_id not in declined), unread=unread,
-                 matches=names.matches)
+    return Found(left=(*_named(told, memories), *answers, *others, *denied, *(
+        message_left(ref, text) for ref, text in joined.items()), *names.left),
+                 stop=UNFINISHED if unfinished else None, matches=names.matches)

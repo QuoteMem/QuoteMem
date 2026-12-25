@@ -15,7 +15,7 @@ import path from 'node:path';
 import { after, test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 
-import { CORE, TOKEN, stubServer, tempDir, testSettings } from './helpers.mjs';
+import { CORE, DOWN_URL, TOKEN, listen, stubServer, tempDir, testSettings } from './helpers.mjs';
 
 delete process.env.QUOTEMEM_TOKEN;
 const core = await import(pathToFileURL(path.join(CORE, 'index.mjs')).href);
@@ -37,13 +37,7 @@ async function program(listener, host = '127.0.0.1', port = 0) {
       res.end(JSON.stringify(answer.body ?? {}));
     });
   });
-  await new Promise((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(port, host, () => {
-      server.off('error', reject);
-      resolve();
-    });
-  });
+  await listen(server, port, host);
   const handle = {
     url: `http://${host.includes(':') ? `[${host}]` : host}:${server.address().port}`,
     port: server.address().port,
@@ -72,16 +66,27 @@ const challengeOf = (req) => String(req.headers['x-quotemem-challenge']);
 const proving = (address) => (req, port) => ({ status: 200, body: { proof: listenerProof(TOKEN, address, port, challengeOf(req)) } });
 const quiet = () => {
   const lines = [];
-  return { lines, log: { warnOnce: (_key, line) => lines.push(line), warn: (line) => lines.push(line), debug() {} } };
+  return { lines, log: { warnOnce: (event) => lines.push(event), warn: (line) => lines.push(line), debug() {} } };
 };
 const add = { user_id: 'quei', messages: [{ role: 'user', content: 'My PIN is 4711.' }] };
+
+test('a listener retries when the system assigns a blocked port', async (t) => {
+  const server = net.createServer();
+  t.after(() => server.close());
+  const address = server.address.bind(server);
+  let attempts = 0;
+  t.mock.method(server, 'address', () => ++attempts === 1 ? { port: 6000 } : address());
+  const port = await listen(server);
+  assert.ok(attempts >= 2);
+  assert.equal(port, address().port);
+});
 
 test('buffered replies keep every byte up to the limit and reject longer answers', async () => {
   const server = http.createServer((_req, res) => {
     res.write('part');
     setImmediate(() => res.end('🙂'));
   });
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  await listen(server);
   try {
     const url = 'http://127.0.0.1:' + server.address().port;
     const reply = await core.requestOn(null, url, { maxBytes: 8 });
@@ -166,6 +171,22 @@ test('the user\'s own service proves the token for its address and port; the req
   assert.equal(listenerProof('t', '127.0.0.1', 1, 'ab'), '72352e279e06dcf5659876e33f053d90a5564135edc9e37941c04bbef440cf1f');
 });
 
+test('a token that the service made anew in its own file is taken up; one given to this program is kept', async () => {
+  const dataDir = tempDir();
+  const ours = await program((req, port) => (req.url === '/agent/listener'
+    ? { status: 200, body: { proof: listenerProof(TOKEN, '127.0.0.1', port, challengeOf(req)) } }
+    : { status: 200, body: { data: [] } }));
+  const earlier = { ...await local(ours.url), token: 'an-earlier-token-of-this-service', tokenSource: 'service',
+    localService: { configured: true, autostart: false, dataDir, envFile: path.join(dataDir, 'none.env') } };
+  assert.equal((await checkListener(earlier)).kind, 'foreign', 'its file holds no token');
+  fs.writeFileSync(path.join(dataDir, 'token'), `${TOKEN}\n`);
+  for (const tokenSource of ['env', 'file']) assert.equal((await checkListener({ ...earlier, tokenSource })).kind, 'foreign');
+  assert.equal(ours.tokenSeen(), false);
+  assert.equal((await postJson(earlier, '/memory/search', { user_id: 'quei', query: 'tea' }, AbortSignal.timeout(2000))).status, 200);
+  assert.equal(earlier.token, TOKEN);
+  assert.equal(ours.seen.at(-1).headers.authorization, `Bearer ${TOKEN}`);
+});
+
 test('a program on the port that does not prove the token gets no token and no content', async (t) => {
   // The real service on 127.0.0.2, at the port another program took on 127.0.0.1.
   let real = null;
@@ -199,7 +220,7 @@ test('a program on the port that does not prove the token gets no token and no c
       && error.autostart === (kind === 'older' ? 'older-hand' : 'listener'), name);
     // A queued batch is held, not counted as sent.
     assert.deepEqual(await core.sendAdd(settings, { request_id: 'r1', body: add }), { kind: 'held', why: `listener ${kind}` }, name);
-    assert.match(lines.join('\n'), /no token and no memory data were sent to .*is not shown to be this user's QuoteMem service/, name);
+    assert.match(lines.join('\n'), /listener/, name);
     assert.equal(squat.tokenSeen(), false, `${name}: the token never reached it`);
     assert.ok(squat.onlyChecks(), `${name}: only checks reached it, ${JSON.stringify(squat.seen.map((r) => r.url))}`);
     if (name === 'a relayed proof') {
@@ -318,10 +339,7 @@ test('localhost is 127.0.0.1 for the check and the request: a program on ::1 get
 });
 
 test('nothing listening: no request is sent; the call fails as refused', async () => {
-  const gone = await program(() => ({ status: 200, body: {} }));
-  const { url } = gone;
-  await gone.close();
-  const settings = await local(url);
+  const settings = await local(DOWN_URL);
   const verdict = await checkListener(settings);
   assert.equal(verdict.ok, false);
   assert.equal(verdict.refused?.code, 'ECONNREFUSED');
@@ -381,6 +399,11 @@ test('doctor\'s explanation of a refusal reads the owner of the port: this user\
   assert.match(await describeRefusal(settings, foreign, { ownerOf: theirs }), /It runs as another user \(uid 1001\): two people signed in at once need a port each\. Give this user its own: QUOTEMEM_URL=http:\/\/127\.0\.0\.1:2\d{4} /);
   const both = await describeRefusal(settings, older, { ownerOf: unread });
   assert.match(both, /Its owner could not be read\. If it is your own QuoteMem service from before an upgrade, stop the `quotemem serve`.*If it is another user's .* give this user a port of its own/);
+  // Another program on the port: every refusal names a way on, and no owner is read for these two.
+  const never = async () => { throw new Error('the owner was read'); };
+  const way = /stop it, or give QuoteMem a port of its own: QUOTEMEM_URL=http:\/\/127\.0\.0\.1:2\d{4} in ~\/\.quotemem\/env/;
+  for (const kind of ['no-token', 'no-answer']) assert.match(await describeRefusal(settings, { kind, why: 'w' }, { ownerOf: never }), way, kind);
+  assert.match(byHand, way);
   // The lookup gets doctor's own time, not a hook's.
   let given = null;
   await describeRefusal(settings, older, { ownerOf: async (_port, _address, options) => { given = options.timeoutMs; return null; } });
@@ -485,7 +508,7 @@ test('the request goes on the connection the check proved: a program that takes 
       sockets.add(socket);
       service.emit('connection', socket);
     });
-    await new Promise((resolve) => front.listen(0, '127.0.0.1', resolve));
+    await listen(front);
     servers.push({ close: async () => { for (const socket of sockets) socket.destroy(); front.close(); } });
     const settings = await local(`http://127.0.0.1:${front.address().port}`, {}, { QUOTEMEM_TOKEN: TOKEN });
     if (drop) {
@@ -537,11 +560,11 @@ test('the user\'s own service that stalls, or that cannot be checked yet, is "me
   const plain = await later('S2').prompt({ session: 'S2', turn: 't1', text: plainPrompt });
   assert.equal(plain.context, null, JSON.stringify(plain));
   assert.ok(Date.now() - t1 < core.LISTENER_NOTE_MS + 700, `${Date.now() - t1} ms`);
-  // While the breaker is open, a new session's first prompt checks nothing.
+  // The privacy check still precedes a write when recall's breaker is open.
   const checks = stall.seen.length;
   const third = await later('S3').prompt({ session: 'S3', turn: 't1', text: plainPrompt });
   assert.equal(third.context, null, JSON.stringify(third));
-  assert.equal(stall.seen.length, checks, 'no check while recall\'s breaker is open');
+  assert.equal(stall.seen.length, checks + 1, 'only the privacy check runs');
   // No token yet for the user's own service: no token and no memory data are sent, and memory is just unavailable.
   const service = await program(proving('127.0.0.1'));
   const tokenless = session(service.url);
@@ -581,16 +604,15 @@ test('the owner lookup keeps its time limit when the lookup program leaves a chi
   }
 });
 
-test('a refused extraction keeps the batch under its original request id', async () => {
+test('a batch whose messages the service reads again later is stored', async () => {
   const service = await stubServer({
-    '/memory/add': () => ({ body: { success: true, agent: { added: 1, refused_units: 1 } } }),
+    '/memory/add': () => ({ body: { success: true, agent: { added: 1, status: 'partial', waiting: { why: 'timeout' } } } }),
   });
   try {
     const settings = await testSettings(service.url, tempDir());
     const job = { request_id: 'refused-1', body: { messages: [{ role: 'user', content: 'hello' }] } };
     const sent = await core.sendAdd(settings, job);
-    assert.equal(sent.kind, 'held');
-    assert.equal(job.request_id, 'refused-1');
+    assert.equal(sent.kind, 'stored');
   } finally {
     await service.close();
   }

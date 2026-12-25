@@ -2,9 +2,9 @@ The Parallel City look's scene files (real-*.fbx, real-*.glb, real-*.webp, real-
 real-avatars.json in this folder) are converted from these sources; the conversion resampled
 the animations, reduced and quantized the meshes, and re-encoded the images as WebP.
 
-real-avatar-*, real-clip-*.glb, real-pet-*.glb and the images they name: the Microsoft
-Rocketbox avatar library (https://github.com/microsoft/Microsoft-Rocketbox): six people, their
-animations, the beagle, the German shepherd and the sparrow. MIT License:
+real-avatar-*, real-clip-*.glb, real-driver*, real-pet-*.glb and the images they name: the
+Microsoft Rocketbox avatar library (https://github.com/microsoft/Microsoft-Rocketbox): six people,
+their animations, the beagle, the German shepherd and the sparrow. MIT License:
 
 MIT License
 

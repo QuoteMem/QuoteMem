@@ -186,8 +186,16 @@ class EntityService:
         self._reads = reads
 
     def _read[T](self, scope: ScopeV1, read: Callable[[MemoryRows], T]) -> T:
+        """Read entities and their names as they are stored. No stored field tells which of
+        them a running Add wrote, so an Add that holds the scope refuses the read."""
         found: list[T] = []
-        self._reads.consume(scope, read, found.append)
+
+        def settled(rows: MemoryRows) -> T:
+            if rows.guard.reads_baseline:
+                raise QuoteMemError("index_rebuilding", "An Add of the scope is running")
+            return read(rows)
+
+        self._reads.consume(scope, settled, found.append)
         return found[0]
 
     def get(self, *, scope: ScopeV1, entity_id: str) -> EntityViewV1:

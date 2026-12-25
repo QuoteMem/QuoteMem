@@ -131,7 +131,7 @@ class CheckedBatch:
 
     @property
     def authority_keys(self) -> frozenset[RowKey]:
-        """The external dependencies (``normalized_batch_authority_keys``)."""
+        """The external keys absent from the batch."""
         return _external_keys(self.rows)
 
 
@@ -147,8 +147,7 @@ def check_normalized_batch(rows: Sequence[RowWriteLike], *, max_rows: int) -> Ch
         The validated batch.
 
     Raises:
-        QuoteMemError: For malformed, duplicate, empty or oversized input, exactly as
-            ``normalized_batch_authority_keys``.
+        QuoteMemError: For malformed, duplicate, empty or oversized input.
     """
     try:
         return CheckedBatch(rows, _checked_batch(rows, max_rows), max_rows)
@@ -156,26 +155,6 @@ def check_normalized_batch(rows: Sequence[RowWriteLike], *, max_rows: int) -> Ch
         raise
     except (TypeError, ValueError, AttributeError) as error:
         raise QuoteMemError("schema_invalid", "Normalized batch input is malformed") from error
-
-
-def normalized_batch_authority_keys(
-    rows: Sequence[RowWriteLike], *, max_rows: int,
-) -> frozenset[RowKey]:
-    """Name exactly the projection dependencies the Writer must supply from lookup.
-
-    Args:
-        rows: Complete strict V1 post-images in the intended write order.
-        max_rows: Existing caller-owned maximum input rows for this batch.
-
-    Returns:
-        External keys absent from the complete batch. Same-batch delivery rows
-        remain the selected projection authority.
-
-    Raises:
-        QuoteMemError: For malformed, duplicate, empty or oversized input. This is
-            neither a read nor closure validation for ordinary foreign references.
-    """
-    return check_normalized_batch(rows, max_rows=max_rows).authority_keys
 
 
 def encode_normalized_batch(
@@ -191,7 +170,7 @@ def encode_normalized_batch(
     Args:
         rows: Strict V1 post-images whose canonical input values remain unchanged.
         tenant_id: Trusted tenant from the verified workspace binding.
-        authorities: Actual lookup results for exactly normalized_batch_authority_keys.
+        authorities: Actual lookup results for exactly the checked batch authority keys.
             Keys bind both entity kind and object identity. None means missing
             authority and fails closed. Extra or shadowing keys are rejected.
         max_rows: Caller-owned input-row bound, normally the Writer's MAX_TX_ROWS.

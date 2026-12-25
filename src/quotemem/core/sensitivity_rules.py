@@ -17,7 +17,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from collections.abc import Iterable
-from typing import Final, Literal, get_args
+from typing import Final, Literal
 
 from quotemem.core.semantic import SecurityLevel
 from quotemem.core.sensitivity import SensitivityClass
@@ -27,7 +27,6 @@ Profile = Literal["product", "bench"]
 """The trusted deployment profile; model output never selects it."""
 
 CREDENTIALS: Final[SensitivityClass] = "credentials"
-SENSITIVITY_CLASSES: Final[tuple[SensitivityClass, ...]] = get_args(SensitivityClass)
 PROTECTED_CLASSES: Final = frozenset[SensitivityClass]({
     "health", "religion", "political_affiliation", "sexual_orientation", "gender_identity",
 })

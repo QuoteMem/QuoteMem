@@ -22,6 +22,8 @@ AboutAnswer = Literal["user", "other", "unclear", "none"]
 NoneAnswer = Literal["dismissal", "reminder", "question", "instruction", "plan", "report", "none",
                      "not_applicable"]
 """The answers a vote's reply may give (`ParseReplyV1`)."""
+VALUE: Final = "value"
+"""The kind of a request for one value (`KindAnswer`)."""
 
 PARSE_SCHEMA_ID: Final = "forget-parse-reply-v1"
 PREVIOUS: Final = "previous"

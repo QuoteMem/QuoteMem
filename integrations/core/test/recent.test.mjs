@@ -11,13 +11,15 @@ import path from 'node:path';
 import { after, test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-import { CORE, HIT, TOKEN, memoryLog, stubServer, tempDir, testSettings } from './helpers.mjs';
+import { CORE, DOWN_URL, HIT, TOKEN, memoryLog, stubServer, tempDir, testSettings } from './helpers.mjs';
 
 const core = await import(pathToFileURL(path.join(CORE, 'index.mjs')).href);
+const { secretReadCount } = await import(pathToFileURL(path.join(CORE, 'recent.mjs')).href);
+const { LABELS } = await import(pathToFileURL(path.join(CORE, 'redact.mjs')).href);
 const {
   DiskQueue, FORGOTTEN_KEEP_MS, RECENT_CHARS, RECENT_MAX, RECENT_MAX_AGE_MS, buildJobs,
   formatRecall, leansOnReplies, listStateFolder, mayAskToForget, namesSecret,
-  noteForgetTime, recentWords, runFlusher, sha16,
+  noteForgetTime, noteSecrets, recentWords, runFlusher, sha16, waitsElsewhere,
 } = core;
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -27,7 +29,7 @@ after(async () => { await Promise.all([...servers].map((s) => s.close())); });
 
 let seq = 0;
 // A home of its own with one state folder for `user`.
-async function world({ user = 'quei', every = '3', url = 'http://127.0.0.1:9', home } = {}) {
+async function world({ user = 'quei', every = '3', url = DOWN_URL, home } = {}) {
   seq += 1;
   const own = home ?? path.join(root, `home-${seq}`);
   const stateDir = path.join(own, '.quotemem', `host-${seq}`);
@@ -327,11 +329,16 @@ test('recent: kept as stored here, secrets removed, cut to their size', async ()
   const w = await world();
   const long = `I keep a diary. ${'Today was long and the train was late again. '.repeat(30)}`;
   const card = 'My card is 4111 1111 1111 1111 for the gym.';
-  chat(w, 'A', { pending: [user(long, now - 3000), user(card, now - 2000)] });
-  const [first, second] = given(w);
-  assert.equal(first.text, 'My card is [REDACTED:card_number] for the gym.');
+  const mail = 'My sister writes from ana@example.org.';
+  chat(w, 'A', { pending: [user(long, now - 3000), user(card, now - 2000), user(mail, now - 1000)] });
+  const [contact, first, second] = given(w);
+  assert.equal(contact.text, 'My sister writes from [redacted email].');
+  assert.equal(first.text, 'My card is [redacted credential] for the gym.');
   assert.ok(second.text.length <= RECENT_CHARS + 1 && second.text.endsWith('…'), second.text);
   assert.ok(second.text.startsWith('I keep a diary. Today was long'));
+  // As written once the service said it keeps privacy data.
+  noteSecrets(w.settings, 'kept');
+  assert.deepEqual(texts(given(w)).slice(0, 2), [mail, card]);
 });
 
 test('recent: the words of forgetting cover the usual requests; near misses keep the recent '
@@ -381,6 +388,32 @@ test('recent: names of a password, a key, a token or a code, in the languages th
     'I like tea.', 'My booking reference is 471-1180.', 'I passed the exam.', '我喜欢喝茶。',
     'the keynote', '我的pinball得了4821分', '买了spin 4821张',
   ]) assert.ok(!namesSecret(text), text);
+});
+
+test('recent: every label of the rule names a credential, in small letters and in capitals', () => {
+  for (const [language, { scheme, ...kinds }] of Object.entries(LABELS)) {
+    for (const label of Object.values(kinds).flat()) {
+      for (const said of [label, label.toLocaleUpperCase(language === 'tr' ? 'tr' : 'en')]) {
+        assert.ok(namesSecret(`${said}: tulip-42`), said);
+      }
+    }
+  }
+  for (const text of ['BANKA ŞİFREM TULIP-42', 'Banka ŞİFRESİ KESİNLİKLE TULIP-42', 'DOĞRULAMA KODU 482913', 'PAROLASI']) {
+    assert.ok(namesSecret(text), text);
+  }
+  // A key of each beginning that is cut, too short for the rule, and a word that only begins like
+  // one.
+  for (const [begin, rest] of [
+    ['sk-', 'a1B2c3D4e5F6'], ['sk-proj-', 'a1B2c3D4'], ['sk_live_', 'a1B2c3D'],
+    ['sk_test_', 'a1B2c3D4e'], ['rk_live_', 'a1B2c3D4'], ['rk_test_', 'a1B2c3D4e'],
+    ['hf_', 'AbCd1234EfGh56'], ['npm_', 'a1b2c3d4e5f6g7'], ['ghp_', 'a1b2c3d4e5f6'],
+    ['github_pat_', 'a1b2c3d4'], ['xoxb-', 'a1b2c3d4e5'], ['AIza', 'a1b2c3d4e5f6'],
+    ['AKIA', 'A1B2C3D4E5F'],
+  ]) {
+    assert.ok(namesSecret(`it was ${begin}${rest}`), begin);
+    assert.ok(!namesSecret(`it was ${begin}`), begin);
+  }
+  assert.ok(!namesSecret('Set npm_config_registry and use sk-learn-contrib.'));
 });
 
 test('recent: a message names a credential when it states or announces one, not when it '
@@ -574,7 +607,7 @@ test('recent: what leans on the assistant\'s words', () => {
   assert.equal(leansOnReplies(job([tea, noted], 't1-1:p2')), true, 'a later part of a batch');
   assert.equal(leansOnReplies(job([tea, noted], 't1-1:p1')), false);
   assert.equal(leansOnReplies({ request_id: 'test-host:A', body: { messages: [tea] } }), true);
-  const [built] = buildJobs({ userId: 'quei', url: 'http://127.0.0.1:9' }, 'test-host:A', 1, 3,
+  const [built] = buildJobs({ stateDir: root, userId: 'quei', url: DOWN_URL }, 'test-host:A', 1, 3,
     [tea, noted]);
   assert.equal(leansOnReplies(built), false);
 });
@@ -713,10 +746,7 @@ test('recall: a new chat\'s first question gets what another chat just said, sav
 
 test('recall: a memory question the service cannot answer gets its note and no recent '
   + 'message: no answer says the user has no forget on record', async () => {
-  const down = await stubServer({});
-  const url = down.url;
-  await down.close();
-  const call = hooks({ url });
+  const call = hooks({ url: DOWN_URL });
   await call('prompt', { session: 'A', turn: 'a1', text: 'I just adopted a ferret named Tobble.' });
   await call('reply', { session: 'A', turn: 'a1', text: 'Congratulations!' });
   const question = 'What is my ferret called?';
@@ -733,9 +763,55 @@ test('namesSecret: a door or gate code with its value counts, and each text is r
   }
   assert.ok(!namesSecret('The door is red and the code review is done.'), 'a door and a code apart name nothing');
   const text = `My alarm code is 5512, ${Math.random()}`;
-  const before = core.secretReadCount();
+  const before = secretReadCount();
   for (let i = 0; i < 5; i += 1) assert.ok(namesSecret(text));
-  assert.equal(core.secretReadCount() - before, 1, 'a prompt, its reply and the recent messages read the same words once');
+  assert.equal(secretReadCount() - before, 1, 'the same words are checked once');
+});
+
+test('recent: whether something said in another chat waits to be stored is told without its '
+  + 'words, also where no message may be given', async () => {
+  const now = Date.now();
+  const waits = (w, options = {}) => waitsElsewhere({
+    settings: w.settings, env: w.env, ...options,
+  });
+  const w = await world();
+  assert.equal(waits(w), false, 'an empty computer');
+  const pin = [user('My bank PIN is 4821 and my cat is Miso.', now - 5000)];
+  // The asking chat's own words are in front of the model.
+  const asking = chat(w, 'C', { pending: pin, open: turn('What is my cat called?', now) });
+  assert.equal(waits(w, { session: asking }), false);
+  assert.equal(waits(w, { session: 'test-host:D' }), true, 'a turn to send');
+  assert.deepEqual(given(w), [], 'and no recent message: the chat named a code');
+  chat(w, 'C', { pending: [answer('Noted.', now)], open: { turn: 't', at: now, users: [] } });
+  assert.equal(waits(w), false, 'nothing the user said');
+  chat(w, 'C', { open: turn('My cat is Miso.', now) });
+  assert.equal(waits(w), true, 'an open turn');
+  chat(w, 'C', { running: [turn('My cat is Miso.', now)] });
+  assert.equal(waits(w), true, 'a running turn');
+  chat(w, 'C');
+  // A forget holds the recent messages back, not the answer to this.
+  noteForgetTime(w.env, w.settings);
+  queued(w, 'A', [user('My cat is Miso.', now - 9000)], { accepted: true });
+  assert.equal(waits(w), true, 'a batch the service saved');
+  assert.equal(waits(w, { session: 'test-host:A' }), false, 'its own chat asks');
+  assert.deepEqual(given(w), []);
+  const off = { ...w.settings, captureEvery: 0 };
+  assert.equal(waitsElsewhere({ settings: off, env: w.env }), false, 'capture off');
+  // Another agent's folder of the same user, and another user's.
+  const other = await world({ home: w.home });
+  for (const { file } of w.queue.entries()) fs.rmSync(file);
+  assert.equal(waits(other), false, 'stored');
+  chat(await world({ user: 'mira', home: w.home }), 'M', { pending: pin });
+  assert.equal(waits(other), false, 'another user\'s');
+  chat(w, 'B', { pending: pin });
+  assert.equal(waits(other), true, 'another agent\'s chat');
+  // A forget alone is no message to store.
+  const last = await world();
+  last.queue.enqueue([{
+    kind: 'forget', request_id: 'f1', body: { user_id: 'quei', request_id: 'f1' },
+    url: last.settings.url, created: now, attempts: 0, nextAt: 0,
+  }]);
+  assert.equal(waits(last), false);
 });
 
 test('recent: after a forget this computer knows of, no queue or chat is read at all', async () => {

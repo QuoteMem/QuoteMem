@@ -46,7 +46,6 @@ import {
   isMemoryRelated,
   isTrivial,
   makeLog as coreMakeLog,
-  newRecallMemo,
   redactText,
   resolveSettings as coreResolveSettings,
   textOf,
@@ -86,16 +85,16 @@ export const Config = Schema
     recallTimeoutMs: Schema.natural().description('Recall deadline in ms (QUOTEMEM_RECALL_TIMEOUT_MS).'),
     recallRepeatTurns: Schema.natural().description('User turns before an injected memory may be injected again (QUOTEMEM_RECALL_REPEAT_TURNS).'),
     searchOptions: Schema.array(Schema.string()).description('Search options sent to /memory/search (QUOTEMEM_SEARCH_OPTIONS).'),
-    forget: Schema.union(['auto', ...OFF_VALUES()]).description('Silent forget of a "forget …" request, or off to leave it to the tools (QUOTEMEM_FORGET).'),
+    forget: Schema.union(['auto', ...OFF_VALUES()]).description('Silent forget of a "forget …" request, or off: the plugin starts none (QUOTEMEM_FORGET).'),
     forgetTimeoutMs: Schema.natural().description('How long a turn waits for a silent forget before the note says it finishes in the background (QUOTEMEM_FORGET_TIMEOUT_MS).'),
     captureEvery: Schema.union([Schema.natural(), ...OFF_VALUES()]).description('User turns per capture batch; 0 or off turns capture off, but prefer QUOTEMEM_CAPTURE_EVERY=off (QUOTEMEM_CAPTURE_EVERY).'),
     idleFlushMs: Schema.union([Schema.natural(), ...OFF_VALUES()]).description('Idle time before a partial batch is sent; 0 or off disables (QUOTEMEM_IDLE_FLUSH_MS).'),
     captureAssistant: Schema.union(['final', 'none']).description('Assistant text captured (QUOTEMEM_CAPTURE_ASSISTANT).'),
     maxMessageChars: Schema.natural().description('Cap per captured message (QUOTEMEM_MAX_MESSAGE_CHARS).'),
     captureTimeoutMs: Schema.natural().description('Time limit of one /memory/add attempt (QUOTEMEM_CAPTURE_TIMEOUT_MS).'),
-    captureMaxAttempts: Schema.natural().description('Attempts before a batch is dropped (QUOTEMEM_CAPTURE_MAX_ATTEMPTS).'),
+    captureMaxAttempts: Schema.natural().description('Attempts before a batch lets the others go on (QUOTEMEM_CAPTURE_MAX_ATTEMPTS).'),
     captureMaxAgeMs: Schema.natural().description('Age after which an unsent batch is dropped (QUOTEMEM_CAPTURE_MAX_AGE_MS).'),
-    captureBusyMaxWaitMs: Schema.natural().description('How long a batch the service holds back as busy keeps waiting before it is dropped (QUOTEMEM_CAPTURE_BUSY_MAX_WAIT_MS).'),
+    captureBusyMaxWaitMs: Schema.natural().description('How long a forget the service holds back as busy keeps waiting before it is given up (QUOTEMEM_CAPTURE_BUSY_MAX_WAIT_MS).'),
     captureQueueMax: Schema.natural().description('Batches kept in the queue at most (QUOTEMEM_CAPTURE_QUEUE_MAX).'),
     retryBaseMs: Schema.natural().description('First retry delay of a failed /memory/add (QUOTEMEM_CAPTURE_RETRY_BASE_MS).'),
     flusherMaxWaitMs: Schema.natural().description('Longest retry wait the background sender sleeps through (QUOTEMEM_FLUSHER_MAX_WAIT_MS).'),
@@ -252,10 +251,10 @@ export function apply(ctx, config) {
   const settings = resolveSettings(config ?? {}, env, { profileDir });
   const log = makeLog(settings);
   if (settings.problem) {
-    log.warnOnce('off', `automatic memory is off: ${settings.problem}`);
+    log.warnOnce('problem', { code: settings.problemCode });
     return;
   }
-  for (const warning of settings.warnings) log.warnOnce(warning, warning);
+  for (const warning of settings.warnings) log.warnOnce('settings');
   if (settings.recall === 'off' && settings.captureEvery === 0 && settings.forget === 'off') return;
 
   const life = new AbortController();
@@ -328,7 +327,7 @@ export function apply(ctx, config) {
     if (typeof host?.createUserMessage !== 'function') {
       const loaded = await bounded(hostReady, 1000, [payload?.signal], null);
       if (typeof loaded?.createUserMessage !== 'function') {
-        log.warnOnce('no-llm', 'recall and forget notes are off: @deepseek-ai/dsh-llm could not be loaded');
+        log.warnOnce('no-llm');
         return decision;
       }
     }
@@ -349,7 +348,7 @@ export function apply(ctx, config) {
     try {
       return await preStep(payload, decision);
     } catch (error) {
-      log.warnOnce(`pre-step:${errKind(error)}`, `automatic memory skipped this turn (${errKind(error)})`);
+      log.warnOnce('pre-step', { code: errKind(error) });
       return decision;
     }
   }, { prepend: true });
@@ -375,7 +374,7 @@ export function apply(ctx, config) {
       if (payload?.source !== 'compact' && payload?.source !== 'clear') return;
       const key = agentKeyOf(payload?.agent);
       if (key === null || !live.get(key)?.used) return;
-      serial(key, () => memory.update(memory.sessionId(key), (state) => { state.recall = newRecallMemo(); }))
+      serial(key, () => memory.compacted({ session: key }))
         .catch(() => {});
     } catch {
       // never fail agent creation
@@ -435,7 +434,7 @@ export function apply(ctx, config) {
       try {
         onEvent(session, event);
       } catch (error) {
-        log.warnOnce(`capture-bug:${errKind(error)}`, `capture skipped (${errKind(error)})`);
+        log.warnOnce('capture-bug', { code: errKind(error) });
       }
     });
 
@@ -458,18 +457,18 @@ export function apply(ctx, config) {
           // now, so the tool runs at once (and answers that memory is off)
           // instead of the turn waiting for them.
           if (unreachable(waitFor)) {
-            log.debug('forget tool: the memory service refuses connections; not waiting for the queued jobs');
+            log.debug('forget-held', { code: 'ECONNREFUSED' });
             return decision;
           }
           await sleep(100);
         }
-        log.debug(`forget tool waited ${Date.now() - started} ms for ${waitFor.length} queued job(s)`);
+        log.debug('forget-wait', { count: waitFor.length, ms: Date.now() - started });
         if (/prepare$/i.test(String(exec.name)) && waitFor.some((file) => fs.existsSync(file)) && !exec?.signal?.aborted) {
-          log.debug('forget tool held: capture still pending');
+          log.debug('forget-held');
           return { kind: 'deny', reason: PENDING_CAPTURE };
         }
       } catch (error) {
-        log.warnOnce(`forget-tool:${errKind(error)}`, `could not save the conversation before a forget (${errKind(error)})`);
+        log.warnOnce('forget-tool', { code: errKind(error) });
       }
       return decision;
     });
@@ -504,7 +503,7 @@ export function apply(ctx, config) {
         if (live.get(key) === s) live.delete(key);
       });
     } catch (error) {
-      log.warnOnce(`end:${errKind(error)}`, `capture skipped (${errKind(error)})`);
+      log.warnOnce('end', { code: errKind(error) });
     }
   });
 
@@ -518,7 +517,7 @@ export function apply(ctx, config) {
       live.delete(key);
       if (s.used) queued += memory.endSync({ session: key });
     }
-    if (queued > 0) log.debug(`capture ${queued} batch(es) on ${why}`);
+    if (queued > 0) log.debug('queued', { count: queued });
     memory.flush({ sync: true });
   };
 
@@ -528,7 +527,7 @@ export function apply(ctx, config) {
   // Batches and turns an earlier run left (a crash, a quit before the
   // sender finished) are queued and sent again.
   memory.sweep().then(() => memory.flush()).catch((error) => {
-    log.warnOnce(`start:${errKind(error)}`, `could not resume saved memory batches (${errKind(error)})`);
+    log.warnOnce('start', { code: errKind(error) });
   });
 
   const dispose = () => {

@@ -30,7 +30,7 @@ failure is recorded by its kind, code and exception type only.
 
 from __future__ import annotations
 
-import logging
+import contextvars
 import random
 import secrets
 import threading
@@ -42,6 +42,7 @@ from pathlib import Path
 from time import monotonic
 from typing import Final, Literal, cast
 
+from quotemem.core import service_log
 from quotemem.core.early_check import (
     CHECK_TIMEOUT_MS,
     CHECK_VOTES,
@@ -69,8 +70,6 @@ from quotemem.core.errors import QuoteMemError
 from quotemem.core.identity import ContentBindingDigest
 from quotemem.core.inference import InferenceBindingV1, RetryPolicyV1
 from quotemem.providers.contracts import InferenceRequest, Message, StructuredInferenceProvider
-
-_LOG = logging.getLogger(__name__)
 
 SESSION_HOLD_MS: Final = 30 * 60_000
 """How long an Add held for what it says holds the other Adds of its session, before and
@@ -187,14 +186,12 @@ class CheckOutcome:
         calls: The calls sent.
         input_tokens: Their reported input tokens.
         output_tokens: Their reported output tokens.
-        steps: The calls' outcomes, per step, by reader (``sentence``/``word``) and result.
     """
 
     kind: AddKind
     calls: int = 0
     input_tokens: int = 0
     output_tokens: int = 0
-    steps: tuple[tuple[tuple[str, str], ...], ...] = ()
 
 
 def check_input(
@@ -280,7 +277,7 @@ class EarlyCheck:
             kind = self._step([self._sentence(add, index, vote) for vote in
                                range(2, CHECK_VOTES + 1) for index in add.judged], tally)
         return CheckOutcome(kind or "clear", tally.calls, tally.input_tokens,
-                            tally.output_tokens, tuple(tally.steps))
+                            tally.output_tokens)
 
     def _sentence(self, add: CheckInput, index: int, vote: int) -> tuple[str, CheckCall]:
         order = random.Random(self.bind("early-check-order", [add.run_id, vote, index]))
@@ -305,21 +302,21 @@ class EarlyCheck:
         futures: list[Future[CallResult | str]] = []
         for reader, call in calls:
             try:
-                futures.append(self._calls.submit(self._send, reader, call, tally))
+                futures.append(self._calls.submit(
+                    contextvars.copy_context().run, self._send, reader, call, tally))
             except RuntimeError:
                 return "failed"
         deadline = monotonic() + CHECK_TIMEOUT_MS / 1000 + STEP_GRACE_S
-        results: list[tuple[str, CallResult | str]] = []
-        for (reader, _), future in zip(calls, futures, strict=True):
+        results: list[CallResult | str] = []
+        for future in futures:
             try:
-                results.append((reader, future.result(timeout=max(0.0, deadline - monotonic()))))
+                results.append(future.result(timeout=max(0.0, deadline - monotonic())))
             except FutureTimeout:
-                results.append((reader, "failed"))
+                results.append("failed")
             except Exception:  # noqa: BLE001 - a call that raised holds the Add
-                results.append((reader, "failed"))
-        tally.steps.append(tuple((reader, _named(result)) for reader, result in results))
+                results.append("failed")
         kinds: list[str] = []
-        for _, result in results:
+        for result in results:
             if isinstance(result, str):
                 kinds.append(result)
             elif result.kind != "answered":
@@ -356,10 +353,10 @@ class EarlyCheck:
         try:
             result = self.settings.inference.infer(request)
         except QuoteMemError as error:
-            _LOG.info("early check: call failed: %s %s", type(error).__name__, error.code)
+            service_log.fault(service_log.Place.ADD_FORGETS, error, file=EarlyCheck)
             return "invalid" if error.code == "schema_invalid" else "failed"
         except Exception as error:  # noqa: BLE001 - any failure holds the Add
-            _LOG.info("early check: call failed: %s", type(error).__name__)
+            service_log.fault(service_log.Place.ADD_FORGETS, error, file=EarlyCheck)
             return "failed"
         tally.used(result.usage.input_tokens, result.usage.output_tokens)
         output = result.output
@@ -368,21 +365,12 @@ class EarlyCheck:
         return decide(output, call.layout)
 
 
-def _named(result: CallResult | str) -> str:
-    if isinstance(result, str):
-        return result
-    if result.kind != "answered":
-        return result.kind
-    return "clear" if result.clear else next(item for item in result.items if item != "clear")
-
-
 class _Tally:
     """The calls and tokens of one check, counted from the calls' threads."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self.calls = self.input_tokens = self.output_tokens = 0
-        self.steps: list[tuple[tuple[str, str], ...]] = []
 
     def sent(self) -> None:
         with self._lock:

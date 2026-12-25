@@ -82,13 +82,18 @@ from dataclasses import dataclass
 from itertools import groupby
 from typing import Final, Literal
 
+from quotemem.agent.cut_values import clip
 from quotemem.core import privacy_epoch
+from quotemem.core.ended_parts import over
+from quotemem.core.forget_left import OLD_EN, OLD_ZH
 from quotemem.core.forget_match import TIES, command_body, negated, prohibits_forget
 from quotemem.core.forget_pick import MAX_FORGET_STATEMENT_CHARS
 from quotemem.core.forget_reword import change_parts, code_ranges, reports_retirement, title_before
 from quotemem.core.recall_agent import CALENDAR, SENTENCE, request_sentences
+from quotemem.core.relearn import pronoun
 from quotemem.core.run_inputs import InputMessageV1
 from quotemem.core.sensitivity_rules import classify
+from quotemem.core.statement import token_seq
 from quotemem.ingestion.temporal_lexicon import DAYS, PERIODS
 
 MAX_CHAT_FORGETS: Final = 16
@@ -485,12 +490,14 @@ def _fold(text: str) -> str:
     return text.replace("’", "'").replace("ʼ", "'")
 
 
-def _bounded(text: str) -> str:
+def bounded_statement(text: str) -> str:
+    """The words of a request within ``MAX_FORGET_STATEMENT_CHARS`` characters, cut at a word
+    and never inside a value (`clip`). What is cut never comes back empty."""
     text = " ".join(text.split())
     if len(text) <= MAX_FORGET_STATEMENT_CHARS:
         return text
-    cut = text[:MAX_FORGET_STATEMENT_CHARS]
-    return cut[:cut.rfind(" ")] if " " in cut else cut
+    word = len(text[:MAX_FORGET_STATEMENT_CHARS].rsplit(" ", 1)[0])
+    return clip(text, end=word).rstrip() or "…"
 
 
 def _object(raw: str) -> str:
@@ -587,13 +594,14 @@ def _replaces(kept: str, rest: str, *, zh: bool) -> bool:
                 or (_NAME_WORD.search(kept) and (valued(_RENAMED_NOW) or valued(_RENAMED_NEW))))
 
 
-def _kept(target: str, *, zh: bool, marks: bool = False) -> str:
+def _kept(target: str, *, zh: bool, marks: bool = False, ended: bool = False) -> str:
     """What a request asks to forget of its object: the words before the first clear
     replacement after them (the comment above `_CUT`), else all of them. A target that opens
     with a subordinate clause ("when I was young, I lived in Paris") is never cut. With
     ``marks``, only a clause mark ends it, as the plugins cut (the request's own words, its
     request key); without, a conjunction or a Chinese clause without a mark does too (how
-    far the request reaches, so what the user told after it is stored)."""
+    far the request reaches, so what the user told after it is stored). With ``ended`` so does
+    what says that something is over (`over`): it tells what is asked for, and names no part."""
     if (_ZH_SUBORDINATE if zh else _SUBORDINATE).match(target) or (
             any(char.isupper() for char in target) and not any(char.islower() for char in target)):
         return target  # A sentence in capitals tells no value from a word: never cut.
@@ -608,7 +616,8 @@ def _kept(target: str, *, zh: bool, marks: bool = False) -> str:
     for start, end in sorted(cuts):
         kept = target[:start].strip(_ZH_EDGES if zh else None)
         if kept and (_replaces(kept, target[end:], zh=zh)
-                     or not marks and _separate(kept, target[end:], zh=zh)):
+                     or not marks and _separate(kept, target[end:], zh=zh)
+                     or ended and over(target[end:])):
             return kept
     return target
 
@@ -902,7 +911,7 @@ def forget_requests(
             else:
                 statement = hit.kept
             if statement:
-                statement = _bounded(f"{speaker}: {statement}" if speaker else statement)
+                statement = bounded_statement(f"{speaker}: {statement}" if speaker else statement)
                 if statement not in seen and len(found) < MAX_CHAT_FORGETS:
                     seen.add(statement)
                     found.append(ForgetRequest(index, statement))
@@ -915,10 +924,10 @@ def forget_requests(
 
 
 _OLD_EN = re.compile(
-    r"^(?P<owner>my|our)\s+(?:old|former|previous|earlier|prior|past)\s+"
+    rf"^(?P<owner>my|our)\s+(?:{OLD_EN})\s+"
     r"(?P<noun>[a-z][a-z'-]*(?: [a-z][a-z'-]*){0,2})$", re.IGNORECASE)
 _OLD_ZH = re.compile(
-    r"^我(?P<plural>们)?的?(?:以前|之前|原来|过去|旧|上一)的?(?:那|这)?"
+    rf"^我(?P<plural>们)?的?(?:{OLD_ZH})的?(?:那|这)?"
     r"(?:个|辆|只|条|部|台|套|份|家|位|任|款|间)?的?(?P<noun>[\u4e00-\u9fff]{1,6})$")
 _OLD_LIVED_EN = re.compile(
     r"^(?P<who>I|we) (?:lived|used to live|was living|were living) (?P<rest>(?:in|at|on|near) .+)$",
@@ -939,6 +948,9 @@ _ZH_FULL_NAME = re.compile(
     rf"[{_ZH_SURNAMES}乔柳温傅颜倪齐骆])[\u4e00-\u9fff]{{1,2}}$")
 _WHOLE_TIE_EN = re.compile(r"^(?:my|our)\s+(?P<tie>[a-z][a-z' -]*)$", re.IGNORECASE)
 _WHOLE_TIE_ZH = re.compile(r"^我们?的?(?P<tie>[\u4e00-\u9fff]{1,6})$")
+_AFTER_TIE = re.compile(
+    rf"(?:.*(?<![a-z]))?(?:{'|'.join(map(re.escape, sorted(TIES, key=len, reverse=True)))})"
+    r"(?![a-z'\u2019])\s*(?P<rest>\S.*)")
 
 
 def unlabelled(text: str) -> str:
@@ -965,6 +977,11 @@ def command_target(words: str, quote: str) -> bool:
 def points_back(words: str) -> bool:
     """A reference to another turn cannot be looked up as a stored name."""
     return bool(_reference(words) or _ZH_BACK.match(words) or _RETRACTION.match(words))
+
+
+def points_at(words: str) -> bool:
+    """Whether the words say whom or what they mean by pointing at it ("it", "his address")."""
+    return points_back(words) or pronoun(words, token_seq(words))
 
 
 def withdrawn(text: str) -> bool:
@@ -1011,10 +1028,11 @@ def old_value(statement: str, *, roles: bool = False) -> str | None:
     """The plain words of a request for an old value of the user's: "my old address" gives
     "my address" and "我以前那辆车" "我的车" (`StatementForget`'s old-value rule takes the
     memories of that kind a later one replaced); None for any other request, for where the user
-    lived (`lived_value`) and for a person ("my old friend" is a long-standing one). A whole
-    request sentence is read by its object (`_said_object`)."""
+    lived (`lived_value`) and, without ``roles``, for a person ("my old friend" may be a
+    long-standing one). A whole request sentence is read by its object (`_said_object`)."""
     text = _said_object(statement)
-    text = _kept(text, zh=not text.isascii())  # "my old address since I moved to ..."
+    # "my old address since I moved to ...", "my old gym, I left Elm Hall"
+    text = _kept(text, zh=not text.isascii(), ended=True)
     if (found := _OLD_EN.match(text)) is not None:
         if not roles and found["noun"].split()[-1].lower() in TIES:
             return None
@@ -1085,10 +1103,23 @@ def asks_all_of(words: str, whole: bool) -> bool:
     return whole or whole_referent(words) is not None
 
 
+def whole_object(words: str) -> str:
+    """What a request for everything about something names, else the words themselves."""
+    found = _WHOLE_EN.match(words) or _WHOLE_ZH.match(words)
+    return words if found is None else found["who"]
+
+
 def bare_tie(words: str) -> str | None:
     """Return the complete description in a possessive object, without its possessor."""
     match = _WHOLE_TIE_EN.fullmatch(words) or _WHOLE_TIE_ZH.fullmatch(words)
     return match["tie"] if match else None
+
+
+def after_tie(words: str) -> str | None:
+    """What a possessive object says after the person or animal word in it: "Tamsin" of "my
+    friend Tamsin", "豆豆" of "我的狗豆豆"."""
+    match = _AFTER_TIE.fullmatch(bare_tie(words) or "")
+    return match["rest"] if match else None
 
 
 def whole_words(words: str, whole: bool) -> str:

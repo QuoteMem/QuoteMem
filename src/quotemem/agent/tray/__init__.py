@@ -10,7 +10,7 @@
 
 from quotemem.agent.tray.browser import file_browser_argv, launch_detached, open_app_window
 from quotemem.agent.tray.controller import TrayController, tray_state
-from quotemem.agent.tray.session import gui_session, tray_mode, tray_wanted
+from quotemem.agent.tray.session import gui_session
 from quotemem.agent.tray.strings import ui_language
 
 __all__ = [
@@ -19,8 +19,6 @@ __all__ = [
     "gui_session",
     "launch_detached",
     "open_app_window",
-    "tray_mode",
     "tray_state",
-    "tray_wanted",
     "ui_language",
 ]

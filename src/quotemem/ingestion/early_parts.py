@@ -55,7 +55,8 @@ When the service starts, the scopes with saved Adds are prepared a few at a time
 (`EarlyParts.list_saved`, at most `MAX_STARTUP_SCOPES`, found in at most 64 pages of saved
 Adds, oldest first), so what a user said before a restart is shown again without waiting for
 their next Add; another scope is prepared by its next Add.
-``QUOTEMEM_EARLY_SEARCH=0`` turns all of this off.
+``QUOTEMEM_EARLY_SEARCH=0`` turns all of this off: with no check to clear them, the unreviewed
+stored parts of a user with a tombstone all wait for their review.
 """
 
 from __future__ import annotations
@@ -76,6 +77,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Protocol, cast
 
+from quotemem.core import service_log
+from quotemem.core.clock import now_ms as clock_now
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.platform_files import open_private_file
 from quotemem.core.recall_snapshot import ScopeFence, SourceRowV2
@@ -90,6 +93,7 @@ from quotemem.ingestion.early_check import (
     check_input,
 )
 from quotemem.ingestion.forget_requests import forget_requests
+from quotemem.providers.egress_guard import texts_of
 from quotemem.store.domain import EvidenceRowV1
 from quotemem.store.erasure_gate import hold_generation, known_gate
 
@@ -98,8 +102,6 @@ if TYPE_CHECKING:
 
 _LOG = logging.getLogger(__name__)
 
-EARLY_SEARCH_ENV: Final = "QUOTEMEM_EARLY_SEARCH"
-"""``0`` (or ``false``, ``no``, ``off``) turns early parts off."""
 MAX_RECEIPTS: Final = 32
 """Saved, unordered Adds one scope's early view covers; past it the scope shows none until
 its Adds are ordered down to it."""
@@ -192,18 +194,9 @@ _UNCHECKED: Final = frozenset({"failed", "reserve", "paused", "unsupported", "un
 """Held kinds that record no verdict: the Add is checked again later."""
 
 
-def early_search_enabled(environment: Mapping[str, str]) -> bool:
-    """Whether ``QUOTEMEM_EARLY_SEARCH`` leaves early parts on (the default)."""
-    value = environment.get(EARLY_SEARCH_ENV, "").strip().lower()
-    return value not in {"0", "false", "no", "off"}
-
-
-def asks_forget(messages: Sequence[InputMessageV1], rule: str | None) -> bool:
+def asks_forget(messages: Sequence[InputMessageV1]) -> bool:
     """Whether a user message of ``messages`` asks to forget something, as the in-chat forget
-    under ``rule`` reads it (``forget_requests``);
-    with no rule given, a request either form of the finder reads counts."""
-    if rule is None:
-        return any(forget_requests(messages, complete=complete) for complete in (True, False))
+    reads it (``forget_requests``)."""
     return bool(forget_requests(messages, complete=True))
 
 
@@ -319,8 +312,6 @@ class AddVerdict:
     kind: AddKind
     key: str
     entry: EarlyEntry
-    word_target: str = ""
-    """Keyed target of a single message whose only marked term and sentence both matched."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -631,6 +622,15 @@ class EarlyParts:
             for deferred in again:
                 self.submit(deferred)
 
+    def awaits(self, scope_id: str, run_id: str) -> None:
+        """An Add that an earlier process ordered asks to forget something, and its in-chat
+        forget has not run: it blocks the scope until `settled`."""
+        with self._guard("awaits", scope_id):
+            with self._lock:
+                state = self._scope(scope_id)
+                state.receipts[run_id] = _Receipt(run_id, state="ordered", request=True)
+                self._runs[run_id] = scope_id
+
     def settled(self, scope_id: str, run_id: str) -> None:
         """The in-chat forget of the Add's requests ran."""
         with self._guard("settled", scope_id):
@@ -911,7 +911,8 @@ class EarlyParts:
         while True:
             retry: float | None = None
             try:
-                self._refresh(scope_id)
+                with texts_of(scope_id):
+                    self._refresh(scope_id)
             except _ProviderWait as wait:
                 # No timer: an Add, a storing, a drop or a successful embedding asks again.
                 self._provider_wait(scope_id, called=wait.called)
@@ -1043,7 +1044,9 @@ class EarlyParts:
             if receipt.state == "ready" and receipt.entry is not None:
                 chain.setdefault(session, []).extend(_spans(receipt.entry.rows))
                 continue
-            entry = self._prepare(writer, preparer, scope_id, receipt, chain.get(session, []))
+            with service_log.working(self._asked_by(receipt.run_id)):
+                entry = self._prepare(
+                    writer, preparer, scope_id, receipt, chain.get(session, []))
             with self._lock:
                 if entry is None or state.receipts.get(receipt.run_id) is not receipt or (
                         receipt.state != "noted"):
@@ -1059,6 +1062,11 @@ class EarlyParts:
                 receipt.entry, receipt.state = entry, "ready"
             chain.setdefault(session, []).extend(_spans(entry.rows))
         self._schedule_checks(scope_id)
+
+    def _asked_by(self, run_id: str) -> service_log.LogId | None:
+        """The id in the log of the request that brought an Add."""
+        writer = self._writer_ref()
+        return None if writer is None else writer.add_admission.asked_by(run_id)
 
     def _prepare(
         self, writer: Writer, preparer: EarlyPreparer, scope_id: str, receipt: _Receipt,
@@ -1111,26 +1119,6 @@ class EarlyParts:
                 if entry.scope_id == scope_id and entry.tombstone_seq == tombstone_seq
                 and now < entry.keep_until and not (
                     state is not None and _marked(state, entry.session_id, entry.received_at)))
-
-    def word_match(self, row: EvidenceRowV1, target: str) -> bool:
-        """Confirm both early readers matched this Add's only message and target."""
-        with self._lock:
-            state = self._scopes.get(row.scope_id)
-            if not state or not target:
-                return False
-            now = self._clock()
-            for receipt in state.receipts.values():
-                verdict = _current(receipt)
-                if (not verdict or verdict.word_target != target or len(verdict.entry.rows) != 1
-                        or not receipt.consumed or receipt.state != "ordered"
-                        or now - receipt.ordered_at > ORDERED_KEEP_MS):
-                    continue
-                part, = verdict.entry.rows
-                if (part.object_id == row.object_id and part.content_hash == row.content_hash
-                        and part.session_id == row.session_id
-                        and part.request_id == row.request_id):
-                    return True
-            return False
 
     def check_status(self) -> dict[str, object]:
         """The early check's counts and pauses for ``/agent/status`` (content-free)."""
@@ -1255,7 +1243,8 @@ class EarlyParts:
             while True:
                 read_at = self._clock()
                 try:
-                    self._check_once(scope_id)
+                    with texts_of(scope_id):
+                        self._check_once(scope_id)
                 except Exception as error:  # noqa: BLE001 - the scope's Adds stay held
                     _LOG.warning("early_parts: check failed: %s %s", type(error).__name__,
                                  getattr(error, "code", ""))
@@ -1355,7 +1344,7 @@ class EarlyParts:
                 not shown[index] and now - cast(SavedAdd, other.saved).received_at <= MAX_AGE_MS
                 for index, (other, _, _) in enumerate(group[:position]))
             kind: AddKind | None
-            key = word_target = ""
+            key = ""
             statements = None if _covered(marks, saved.received_at) or late else forgotten.get()
             if _covered(marks, saved.received_at):
                 kind = "session"
@@ -1371,7 +1360,7 @@ class EarlyParts:
             else:
                 if context is None:
                     context = preparer.early_context(first, now_ms=now)
-                kind, key, word_target = self._judge_one(
+                kind, key = self._judge_one(
                     check, scope_id, receipt, saved, statements, context, cleared, previous)
             shown.append(kind == "clear")
             if kind == "clear":
@@ -1382,7 +1371,7 @@ class EarlyParts:
                 with self._lock:
                     self._counters["failed" if kind in _PAUSING else "held_without_call"] += 1
             elif kind is not None:
-                verdicts.append((receipt, AddVerdict(kind, key, entry, word_target)))
+                verdicts.append((receipt, AddVerdict(kind, key, entry)))
                 if kind in _MARKING:
                     marks.append(saved.received_at)
         return verdicts
@@ -1391,18 +1380,18 @@ class EarlyParts:
         self, check: EarlyCheck, scope_id: str, receipt: _Receipt, saved: SavedAdd,
         forgotten: ForgottenSet, context: CheckContext, cleared: list[tuple[str, str]],
         previous: AddVerdict | None,
-    ) -> tuple[AddKind, str, str]:
+    ) -> tuple[AddKind, str]:
         """One Add's kind and key: a hold without a call, the verdict of an earlier
         preparation of it with the same key (no call), or a check."""
         if context.order:
-            return "order", "", ""
+            return "order", ""
         if context.over or context.participant:
-            return "bounds", "", ""
+            return "bounds", ""
         # A masked continuation can answer a question in a previously
         # cleared turn. The provider cannot judge that link after blanking.
         # Keep the session held until the local review reads both turns.
         if context.withheld_recent or (saved.projected and (cleared or context.messages)):
-            return "withheld", "", ""
+            return "withheld", ""
         settings = check.settings
         messages = _messages(saved)
         prepared = check_input(
@@ -1411,7 +1400,7 @@ class EarlyParts:
                             for message in getattr(saved.request, "messages", ())),
             scrub=settings.scrub, pii=settings.pii)
         if isinstance(prepared, str):
-            return prepared, "", ""
+            return prepared, ""
         key = check.bind("early-check-verdict", {
             "tombstone_seq": forgotten.tombstone_seq, "forgotten": forgotten.digest,
             "context": context.key, "cleared": [list(item) for item in cleared],
@@ -1420,21 +1409,18 @@ class EarlyParts:
             "votes": 3,
         })
         if previous is not None and previous.key == key:
-            return previous.kind, key, previous.word_target
+            return previous.kind, key
         if settings.thinking_refused():
-            return "unsupported", key, ""
+            return "unsupported", key
         wait = self._check_wait(scope_id)
         if wait > 0:
             # Checked again as soon as the pause ends or the hourly windows have room.
             self._check_later(wait + 0.05, scope_id)
-            return "paused", key, ""
-        outcome = check.judge(prepared)
+            return "paused", key
+        with service_log.working(self._asked_by(receipt.run_id)):
+            outcome = check.judge(prepared)
         self._spent(scope_id, outcome.calls, outcome.kind)
-        target = ""
-        if (len(prepared.statements) == len(prepared.terms) == len(messages) == 1
-                and outcome.steps == ((("sentence", "touch"), ("word", "touch")),)):
-            target = forgotten.digest
-        return outcome.kind, key, target
+        return outcome.kind, key
 
     def _check_wait(self, scope_id: str) -> float:
         """The seconds before a check of the scope may send its calls: 0 when it may now (no
@@ -1872,7 +1858,7 @@ def early_parts(writer: Writer, *, clock: Callable[[], int] | None = None) -> Ea
         found = _REGISTRIES.get(writer)
         if found is None:
             found = _REGISTRIES[writer] = EarlyParts(
-                writer, clock=clock or (lambda: time.time_ns() // 1_000_000))
+                writer, clock=clock or clock_now)
         return found
 
 

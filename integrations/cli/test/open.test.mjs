@@ -9,12 +9,13 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
-import net from 'node:net';
 import path from 'node:path';
 import { after, test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-import { TOKEN, stubServer, tempDir } from '../../core/test/helpers.mjs';
+import {
+  DOWN_URL, TOKEN, freePort, listen, stubServer, tempDir,
+} from '../../core/test/helpers.mjs';
 
 const INTEGRATIONS = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const CLI = path.join(INTEGRATIONS, 'cli', 'quotemem.mjs');
@@ -172,7 +173,32 @@ test('start shares the wait a caller set for its asks (QUOTEMEM_START_DEADLINE);
   assert.match(err.text(), /not serving yet after [12] s; it may still be starting \(see .*service\.log\)/);
 });
 
-test('a report of start and open carries a code and the address, the log file and the seconds, nothing else', async () => {
+test('start and open wait past their limit while the service downloads the local model', async () => {
+  const home = freshHome();
+  const file = path.join(home, '.quotemem-models', 'download.json');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  let received = 0;
+  const news = setInterval(() => { received += 1; fs.writeFileSync(file, JSON.stringify({ received })); }, 50);
+  try {
+    for (const run of [
+      (env) => open.cmdStart(env, { release: VERSION, out: sink(), err: sink(), bundle: null, waitMs: 500, pollMs: 50 }),
+      async (env) => (await openWith(env, { readyWaitMs: 500, pollMs: 50 })).code,
+    ]) {
+      const from = Date.now();
+      const server = await service({ ready: () => Date.now() - from > 1500 });
+      assert.equal(await run(envFor(server, home)), 0);
+      assert.ok(Date.now() - from > 1500);
+    }
+  } finally {
+    clearInterval(news);
+  }
+  const slow = await service({ ready: () => false });
+  const from = Date.now();
+  assert.equal(await open.cmdStart(envFor(slow, home), { release: VERSION, out: sink(), err: sink(), bundle: null, waitMs: 500, pollMs: 50 }), 1);
+  assert.ok(Date.now() - from < 5000, 'without news the limit holds');
+});
+
+test('a report of start and open carries a code and the address, the log file, the seconds and the service\'s reason, nothing else', async () => {
   const secret = 'test-provider-placeholder';
   const home = freshHome();
   fs.appendFileSync(path.join(home, '.quotemem', 'service.env'), `QUOTEMEM_EMBED_API_KEY=${secret}\n`);
@@ -180,7 +206,7 @@ test('a report of start and open carries a code and the address, the log file an
   const report = (given) => {
     seen.push(given.code);
     assert.ok(open.SERVICE_CODES.includes(given.code), given.code);
-    assert.deepEqual(Object.keys(given).filter((name) => !['code', 'url', 'log', 'seconds'].includes(name)), []);
+    assert.deepEqual(Object.keys(given).filter((name) => !['code', 'url', 'log', 'seconds', 'reason'].includes(name)), []);
     const text = JSON.stringify(given);
     for (const word of [secret, TOKEN, CODE, 'user-name', 'a-query']) assert.ok(!text.includes(word), `${given.code} carries ${word}`);
   };
@@ -191,9 +217,20 @@ test('a report of start and open carries a code and the address, the log file an
   await start({ ...envFor(slow, home), QUOTEMEM_URL: 'https://example.com' });
   await start({ ...envFor(slow, freshHome({ setUp: false })) });
   assert.deepEqual(seen.splice(0), ['slow', 'settings', 'remote', 'no-setup']);
-  const closed = 'http://127.0.0.1:1';
+  const closed = DOWN_URL;
   for (const state of ['failed', 'no-uvx', 'other-url', 'paused', 'backoff', undefined]) await start({ ...envFor(slow, home), QUOTEMEM_URL: closed }, { autostart: () => ({ state }) });
   assert.deepEqual(seen.splice(0), ['failed', 'no-uvx', 'other-url', 'paused', 'stopped', 'failed']);
+  const log = path.join(home, '.quotemem', 'service.log');
+  fs.writeFileSync(log, `${JSON.stringify({ status: 'failed', code: 'schema_invalid', message: 'QUOTEMEM_TRAY is on or off' })}\n`);
+  const reasons = [];
+  const why = (given) => { report(given); reasons.push([given.code, given.reason]); };
+  await start({ ...envFor(slow, home), QUOTEMEM_URL: closed }, { report: why, autostart: () => ({ state: 'backoff' }) });
+  fs.writeFileSync(path.join(home, '.quotemem', 'service.lock'), JSON.stringify({ pid: 2 ** 22 + 1, startedAt: Date.now(), nonce: 'gone' }));
+  const gone = await openWith({ ...envFor(slow, home), QUOTEMEM_URL: closed }, { report: why, autostart: () => ({ state: 'started' }) });
+  assert.match(gone.err, /stopped while it was starting; see .*service\.log\. It says why: QUOTEMEM_TRAY is on or off\.\n$/);
+  assert.deepEqual(reasons, [['stopped', 'QUOTEMEM_TRAY is on or off.'], ['stopped', 'QUOTEMEM_TRAY is on or off.']]);
+  assert.deepEqual(seen.splice(0), ['stopped', 'stopped']);
+  for (const name of ['service.log', 'service.lock']) fs.rmSync(path.join(home, '.quotemem', name));
   await openWith(envFor(slow, home), { report, readyWaitMs: 600 });
   await openWith({ ...envFor(slow, home), QUOTEMEM_URL: closed }, { report, autostart: () => ({ state: 'no-uvx' }) });
   const server = await service();
@@ -231,24 +268,34 @@ test('a service that is starting: one progress line, then the console once it se
   assert.equal(run.launched.length, 1);
 });
 
+test('start and open say which model a service that does not serve waits for, and start says it at once', async () => {
+  const probe = { attempts: 1, ok: false, role: 'chat', code: 'http_401', hint: 'The chat provider refused the key; check QUOTEMEM_CHAT_API_KEY', at_ms: 1 };
+  const server = await service({ ready: () => false });
+  server.handlers['/agent/status'] = () => ({ body: { phase: 'probing', probe } });
+  const home = freshHome();
+  const waits = 'It waits for the chat model. The chat provider refused the key; check QUOTEMEM_CHAT_API_KEY (http_401). It asks again by itself; '
+    + 'after you change its settings, run `quotemem stop`, then `quotemem start`.';
+  const [out, err, told] = [sink(), sink(), []];
+  assert.equal(await open.cmdStart(envFor(server, home), { release: VERSION, out, err, bundle: null, waitMs: 900, pollMs: 20, report: (given) => told.push(given) }), 1);
+  assert.equal(out.text(), `The memory service does not serve yet. ${waits}\n`, 'told once');
+  assert.match(err.text(), /not serving yet after 1 s; it may still be starting \(see .*service\.log\)\. It says why: It waits for the chat model\./);
+  assert.deepEqual([told[0].code, told[0].reason], ['slow', waits]);
+  const run = await openWith(envFor(server, home), { readyWaitMs: 150 });
+  assert.ok(run.err.includes(waits), run.err);
+  // Once the providers answered, the store is being opened: nothing is waited for.
+  server.handlers['/agent/status'] = () => ({ body: { phase: 'opening', probe: { ...probe, ok: true } } });
+  assert.doesNotMatch((await openWith(envFor(server, home), { readyWaitMs: 150 })).err, /It says why/);
+});
+
 test('a service that does not serve within the wait: no code is asked, nothing is opened', async () => {
   const server = await service({ ready: () => false });
   const run = await openWith(envFor(server, freshHome()), { readyWaitMs: 150 });
   assert.equal(run.code, 1);
   assert.match(run.err, /not serving yet after 0 s|not serving yet after \d+ s/);
-  assert.match(run.err, /service\.log/);
+  assert.match(run.err, /service\.log.*`quotemem doctor` looks for the reason\n$/);
   assert.equal(server.of('/agent/console/code').length, 0);
   assert.deepEqual(run.launched, []);
 });
-
-/** A free loopback port (nothing listens there afterwards). */
-async function freePort() {
-  const probe = net.createServer();
-  await new Promise((resolve) => probe.listen(0, '127.0.0.1', resolve));
-  const { port } = probe.address();
-  await new Promise((resolve) => probe.close(resolve));
-  return port;
-}
 
 test('nothing listening and automatic start allowed: the service is started once, then waited for', async () => {
   const port = await freePort();
@@ -350,7 +397,7 @@ test('another program on the port: says so at once, starts nothing and opens not
     res.writeHead(200, { 'content-type': 'text/html' });
     res.end('<!doctype html><title>dev server</title>');
   });
-  await new Promise((resolve) => squatter.listen(0, '127.0.0.1', resolve));
+  await listen(squatter);
   try {
     const home = freshHome();
     const started = Date.now();
@@ -391,5 +438,5 @@ test('quotemem open is listed, has its help, and takes no arguments', async () =
   assert.match(own.out, /^usage: quotemem open/);
   const extra = await cli(['open', 'now'], env);
   assert.equal(extra.code, 2);
-  assert.match(extra.err, /usage: quotemem open/);
+  assert.match(extra.err, /`quotemem open --help` shows how it is used/);
 });

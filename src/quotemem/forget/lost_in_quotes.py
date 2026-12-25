@@ -15,11 +15,13 @@ from dataclasses import dataclass
 from types import MappingProxyType
 
 from quotemem.core.entities import QuoteSpanV1
+from quotemem.core.forget_consent import VOTE_NOT_ASKED, VOTE_PART
 from quotemem.core.privacy import clause_pieces
 from quotemem.core.recall_agent import request_sentences
 from quotemem.core.shared_clause import only_words
+from quotemem.decide.policy import at_least, verdict
 from quotemem.forget.effect import Effect
-from quotemem.forget.request_record import CUT, DROP_ASIDE, EffectAnswer, UnitV1
+from quotemem.forget.request_record import CUT, DROP_ASIDE, EffectAnswer, LeftOpen, UnitV1
 from quotemem.forget.units import CandidateRow
 
 type _Key = tuple[int, str]
@@ -95,34 +97,32 @@ def settle_lost(
     votes: Callable[[Sequence[Effect]], Mapping[str, Sequence[EffectAnswer]]],
     retold: Mapping[str, Sequence[tuple[QuoteSpanV1, str]]] = MappingProxyType({}),
     sure: Collection[int] = (),
-) -> tuple[tuple[UnitV1, ...], int]:
-    """The changes with the words their quotes lose too, and how many clauses stay in doubt.
+) -> tuple[tuple[UnitV1, ...], LeftOpen]:
+    """The changes with the words their quotes lose too, and the words that stay in doubt.
 
-    Two readings of every clause. "asked" and "part" both say that what was asked for is in it,
-    and only the words of the change go, so three of four of either take them. Without them the
-    clause stays, and the answer says that something is left, unless every vote refused it and
-    the change took its words elsewhere in the same quote.
+    "asked" and "part" both say that what was asked for is in a clause, and only the words of
+    the change go, so a majority of either takes them. Without it the clause stays, and the
+    answer says that something is left, unless a majority refused it and the change took its
+    words elsewhere in the same quote.
     """
     found = lost_in_quotes(units, numbers, rows, retold, sure)
     if not found:
-        return tuple(units), 0
+        return tuple(units), LeftOpen()
     shown = {lost.clause: f"lost-{at}" for at, lost in enumerate(found)}
-    page = [Effect(key, clause) for clause, key in shown.items()]
-    first, again = votes(page), votes(page)
+    given = votes([Effect(key, clause) for clause, key in shown.items()])
     more: dict[_Key, list[QuoteSpanV1]] = {}
-    doubt: set[str] = set()
+    doubt: dict[str, LeftOpen] = {}
     for lost in found:
         key = shown[lost.clause]
-        given = (*first.get(key, ()), *again.get(key, ()))
-        told = sum(vote in ("asked", "part") for vote in given)
-        if given and 4 * told >= 3 * len(given):
+        ballot = given.get(key, ())
+        if at_least(ballot, VOTE_PART):
             more.setdefault(lost.unit, []).extend(lost.spans)
-        elif lost.open or told or not given:
-            doubt.add(key)
+        elif lost.open or verdict(ballot) != VOTE_NOT_ASKED:
+            doubt.setdefault(key, LeftOpen.voted(ballot, None, lost.spans))
     return tuple(unit.model_copy(update={
         "sources": tuple(dict.fromkeys((*unit.sources, *more[unit.n, unit.row]))),
         "exact_sources": True}) if (unit.n, unit.row) in more else unit for unit in units
-    ), len(doubt)
+    ), LeftOpen().joined(*doubt.values())
 
 
 def _clauses(text: str) -> list[tuple[int, int]]:

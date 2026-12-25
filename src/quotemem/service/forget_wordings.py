@@ -12,6 +12,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Final
 
+from quotemem.agent.cut_values import clip
 from quotemem.core.forget_consent import PART_WHOLE
 from quotemem.core.forget_reword import shows
 from quotemem.core.forget_state import ForgetRewordV1
@@ -42,7 +43,7 @@ def named_words(record: ForgetRequestV1) -> str:
 
 def _statement(text: str) -> str:
     try:
-        return canonical_statement(text[:MAX_STATEMENT_CHARS])
+        return canonical_statement(clip(text, end=MAX_STATEMENT_CHARS))
     except ValueError:
         return ""
 
@@ -52,7 +53,7 @@ def part_text(words: str, units: Sequence[UnitV1]) -> str | None:
     words the sentence that goes. None when a whole memory goes: its own tombstone stands."""
     if any(unit.change == PART_WHOLE for unit in units) or not units:
         return None
-    return _statement(tombstone_text(words, units).removeprefix(" — ") if words or any(
+    return _statement(tombstone_text(words, units) if words or any(
         unit.item is not None for unit in units) else next(
             (unit.now for unit in units if unit.now), "")) or None
 

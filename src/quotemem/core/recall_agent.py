@@ -43,7 +43,7 @@ byte as before.
    `COVERED_SHARE` of (`unstated_parts`) is shown whole with the delivered memory
    quoting it and takes no place of its own.
 6. **A status from the store.** Each delivered memory's status (`Status`) is read from the
-   whole scope by `standing`, never from the other hits of the Search; a memory that
+   whole scope by `StandingReader.read`, never from the other hits of the Search; a memory that
    replaces or may replace another goes directly above it when both are delivered.
 7. **No near-duplicates** (`collapse`).
 
@@ -67,18 +67,15 @@ from typing import Final, Literal
 from quotemem.core import privacy_epoch
 from quotemem.core.calibration import calibration
 from quotemem.core.recall_corpora import sparse_terms
-from quotemem.core.statement import own_token, token_seq
+from quotemem.core.statement import keeps_signs, own_token, token_seq, whole_numbers
 from quotemem.core.vector_score import UnitVector, cosine
 from quotemem.core.written_names import latin_words, name_words
-
-AGENT_VARIANT: Final = "agent-v2"
-"""The ranking variant name the interactive profile's ranking digest carries."""
 
 SHADOW_PURPOSE: Final = "forget-shadow-term"
 """The keyed-digest purpose of a forget shadow term (``forget_shadow:{s}``)."""
 
 type Status = Literal["current", "past", "possibly_outdated"]
-"""Whether a delivered memory still holds, read from the whole scope (`standing`).
+"""Whether a delivered memory still holds, read from the whole scope (`StandingReader.read`).
 
 - ``current``: nothing in the store ends or questions it. A past event that stays true
   ("The user moved from Shanghai to Hangzhou last week") is current: it still happened.
@@ -160,12 +157,13 @@ best match is weak keeps what lies near that match."""
 CORRECTION_COSINE: Final = 0.55
 """Cosine from which a newer live state memory of its anchor holds what a ``past`` memory
 held, when the judge linked only the event of the change, and from which a newer user part
-no memory quotes that states a change may correct a state memory (`standing`)."""
+no memory quotes that states a change may correct a state memory (`StandingReader.read`)."""
 SHADOW_COSINE: Final = 0.86
 """Cosine to a forgotten statement's vector from which a memory restates it."""
 NEAR_SAME_JACCARD: Final = 0.85
-"""Content-term Jaccard from which two memories of one anchor and kind are the same; the
-older one is not delivered."""
+"""Content-term Jaccard from which two memories of one anchor and kind are the same, unless the
+older one writes a value the newer one does not (`written_values`) or writes with another sign
+(`keeps_signs`); the older one of the same is not delivered."""
 COVERED_SHARE: Final = 0.7
 """Share of an Evidence part's bytes delivered memories quote from which it is not delivered."""
 ECHO_JACCARD: Final = 0.8
@@ -260,6 +258,8 @@ _OWN_QUESTION: Final = re.compile(
 _CLAUSE_BREAK: Final = re.compile(r"(?<=[.!?;])\s+|(?<=[。！？；])|\n")
 """Where a sentence ends: Latin end punctuation before white space (not the dot of
 "data.csv"), Chinese end punctuation, or a line break."""
+_AROUND: Final = "\"'“”‘’()[]（）【】「」『』 "
+"""Quotation marks and brackets around a sentence: they say nothing of what it does."""
 _HAN_CUES: Final = ("更正", "搬到", "现在", "已经", "不再", "改成")
 _LATIN_CUES: Final = re.compile(r"\b(?:now|moved|no longer|switched|actually|instead)\b",
                                 re.IGNORECASE)
@@ -282,6 +282,11 @@ named so ("A person is named Tom.", "The user's dog is called Bo."), as the subj
 Lucas") and as the owner of a name ("Ben's name"). A short capitalized word anywhere else ("Go",
 "Up", ``LA``) is no name: it would hide every hit holding that word."""
 _SENTENCE_END: Final = frozenset(".!?:;\n。！？：；")
+CONTRACTED: Final = re.compile(r"(?:['’](?:s|t|m|d|ll|ve|re)|n['’]t)\b", re.IGNORECASE)
+"""The ending of a contraction or a possessive."""
+_SINGLE: Final = re.compile(r"(?<![A-Za-z0-9])[A-Za-z0-9](?![A-Za-z0-9])")
+_FULL_STOP: Final = frozenset(".!?。！？")
+_WORD: Final = re.compile(r"\w+")
 _LATIN_LETTER: Final = re.compile(r"[A-Za-z]")
 _QUOTED_LINE: Final = re.compile(r"^>\s?(.*)$", re.MULTILINE)
 _SIX: Final = Decimal("0.000001")
@@ -328,6 +333,38 @@ def content_terms(text: str) -> frozenset[str]:
     return frozenset(term for term in sparse_terms(text) if term not in STOP and len(term) > 1)
 
 
+def single_details(text: str) -> frozenset[str]:
+    """A text's one-character details, which `content_terms` leaves out: each letter or digit
+    standing alone ("type O", "vitamin D", "plan A", "2 cats"), once the endings of
+    contractions and possessives ("'s", "n't", "'d") are cut, but the pronoun "I", a
+    lowercase "a" or "i" and a sentence's opening "A" (an article)."""
+    cut = CONTRACTED.sub(" ", text)
+    found: set[str] = set()
+    for single in _SINGLE.finditer(cut):
+        letter = single.group()
+        before = cut[:single.start()].rstrip()
+        if letter in ("I", "a", "i") or letter == "A" and (
+                not before or before[-1] in _FULL_STOP):
+            continue
+        found.add(letter.casefold())
+    return frozenset(found)
+
+
+@privacy_epoch.memo(maxsize=1 << 16)
+def written_values(statement: str) -> frozenset[str]:
+    """The numbers and names of a statement, as `word_stem` of its content: each term with a
+    digit, each word written with a capital but the first, and each word a Latin statement
+    writes in Han, Kana or Hangul ("3 May", "80 percent", "size M", "Celsius", "Mira",
+    "梧桐路"). Statements that differ in one of them state two facts, however much of their
+    other words they share."""
+    capitals = {token for word in _WORD.findall(statement)[1:] if word[0].isupper()
+                for token in token_seq(word)}
+    latin = _LATIN_LETTER.match(statement) is not None
+    return frozenset(word_stem(term) for term in _statement_terms(statement)
+                     if term in capitals or latin and own_token(term[0])
+                     or any(letter.isdigit() for letter in term))
+
+
 def word_stem(term: str) -> str:
     """A Latin term without a plural or third-person ``s`` ("orders" -> "order", "lives" ->
     "live"), so a query and a statement in another inflection still share it; any other
@@ -345,6 +382,12 @@ def word_forms(stem: str) -> tuple[str, ...]:
         stem,)
 
 
+def _pieces(text: str) -> list[str]:
+    """The sentences of a text (`_CLAUSE_BREAK`), without the marks around them (`_AROUND`)."""
+    bare = (piece.strip().strip(_AROUND) for piece in _CLAUSE_BREAK.split(text))
+    return [piece for piece in bare if piece]
+
+
 def asked_terms(query: str) -> frozenset[str]:
     """The term stems (`word_stem`) of a query that a matching fact holds.
 
@@ -352,7 +395,7 @@ def asked_terms(query: str) -> frozenset[str]:
     `GENERIC`; a request sentence ("One sentence, no tools.") is left out unless the query
     is nothing else, since a fact never holds how its answer should look.
     """
-    pieces = [piece.strip() for piece in _CLAUSE_BREAK.split(query) if piece.strip()]
+    pieces = _pieces(query)
     asked = [piece for piece in pieces if _question(piece) or not _request(piece)] or pieces
     return frozenset(word_stem(term) for term in content_terms(" ".join(asked))
                      if term not in ASKING and term not in HAN_STOP and term not in GENERIC)
@@ -483,7 +526,8 @@ def fact_free(text: str) -> bool:
     "你还记得我住在哪里吗") or a request ("One sentence, no tools.", "请...", "一句话..."). A plain
     statement opening with the letters of a request word ("Now I live in Suzhou.", "No, my
     sister is 林雪.", "Justin is my brother.", "写作是我的爱好。") states a fact, and so does a
-    question with a stating clause ("我上周搬到苏州了，附近有什么好吃的？").
+    question with a stating clause ("我上周搬到苏州了，附近有什么好吃的？"). A message in
+    quotation marks does what it does without them.
 
     Args:
         text: A user part's text.
@@ -491,7 +535,7 @@ def fact_free(text: str) -> bool:
     Returns:
         True for a part with at least one sentence, none of them stating a fact.
     """
-    said = [piece.strip() for piece in _CLAUSE_BREAK.split(text) if piece.strip()]
+    said = _pieces(text)
     return bool(said) and not any(states_fact(piece) for piece in said)
 
 
@@ -755,14 +799,6 @@ def distinct_name_head(asked: str, replacement: str) -> str | None:
     return terms[0] if len(terms) == 1 and terms[0] not in token_seq(replacement) else None
 
 
-def forgotten_name_shown(text: str, shadow: ForgetShadow) -> bool:
-    """Whether a text shows a name made only of the shadow's name terms ("Wutong Road",
-    "Wutong"), not one a forgotten term is only a word of ("Yinxing Road" beside a forgotten
-    "Wutong Road")."""
-    return bool(shadow.names) and any(
-        all(shadow.digest(term) in shadow.names for term in unit) for unit in name_units(text))
-
-
 @dataclass(frozen=True, slots=True)
 class ForgetShadowTerms:
     """The plain shadow terms of forgotten texts, before they are digested.
@@ -926,10 +962,6 @@ class ForgetShadow:
         return replace(self, topics=tuple(topic for topic in self.topics if mark in topic),
                        vectors=(), topic_times={}, topic_seen={})
 
-    def without_names(self, kept: Iterable[str]) -> ForgetShadow:
-        """This shadow less the name keys in ``kept``."""
-        return replace(self, names=self.names - frozenset(kept))
-
 
 def whole_shadow_name(
     name: str, keys: frozenset[str], runs: Sequence[frozenset[str]],
@@ -1081,8 +1113,10 @@ def _least_shared(jaccard: float, size: int) -> int:
 
 @privacy_epoch.memo(maxsize=1 << 16)
 def _statement_terms(text: str) -> frozenset[str]:
-    """`content_terms` of a statement, memoized: every Search reads the scope's statements."""
-    return content_terms(text)
+    """`content_terms` and `single_details` of a statement, each number one term ("3.11"),
+    memoized: every Search reads the scope's statements."""
+    text = whole_numbers(text)
+    return content_terms(text) | single_details(text)
 
 
 def asks_back(query: str) -> bool:
@@ -1116,39 +1150,6 @@ class Standing:
     replacers: Mapping[str, tuple[str, ...]]
 
 
-def standing(
-    asked: Sequence[AgentHit], memories: Sequence[AgentHit], parts: Sequence[AgentHit],
-    cosines: Cosines,
-) -> Standing:
-    """Read each asked memory's `Status` from the whole scope.
-
-    A memory is ``past`` when the store no longer holds it (`AgentHit.current`) or when a
-    current memory of the scope ``supersedes`` it; what replaces it is those memories, and,
-    when none of them is a state (the judge linked only the event of the change, "moved from
-    Hangzhou to Suzhou"), every newer live state memory of its anchor within
-    `CORRECTION_COSINE` of it: what holds now. A state memory that is not past is
-    ``possibly_outdated`` when a newer live memory that does not only add a value
-    (`AgentHit.adds`) ``contradicts`` it, or when a newer user part that no memory of the
-    scope quotes states a change (`AgentHit.cue`) within `CORRECTION_COSINE` of it. A live
-    memory is current and not past (`ended`): a retracted or replaced memory questions
-    nothing. Every other memory is ``current``: shared words, a change cue in a judged
-    memory or a close meaning never question a memory by themselves (see `Status`), so
-    "我还喜欢爬泰山" leaves "我喜欢爬黄山" current. The other hits of a Search play no part,
-    so a memory has one status at one pin.
-
-    Args:
-        asked: The memories whose status is wanted.
-        memories: Every memory of the scope the Search may read.
-        parts: Every user part of the scope the Search may read that states a fact
-            (not `fact_free`).
-        cosines: The cosine of a memory with each of several memories or parts.
-
-    Returns:
-        The statuses and replacers.
-    """
-    return StandingReader(memories, parts, cosines).read(asked)
-
-
 def _places_of(places: Mapping[str, int], keys: Collection[str]) -> list[int]:
     """The places of the ``keys`` that ``places`` holds, ascending, walking the smaller of
     the two: a memory's reach can hold a few hundred keys where only a handful are cued
@@ -1159,7 +1160,7 @@ def _places_of(places: Mapping[str, int], keys: Collection[str]) -> list[int]:
 
 
 class StandingReader:
-    """The scope's links and unjudged changes, read once per Search, for `standing`.
+    """The scope's links and unjudged changes, read once per Search.
 
     Building it reads every memory and user part of the scope once; `read` then costs only
     the memories asked about, so a Search that asks twice (for what it selected, then for
@@ -1175,7 +1176,15 @@ class StandingReader:
                  cosines: Cosines,
                  reach: Callable[[AgentHit], Collection[str]] | None = None, *,
                  correction_cosine: float = CORRECTION_COSINE) -> None:
-        """Index the scope; see `standing` and the class docstring for the arguments."""
+        """Index the scope for status reads.
+
+        Args:
+            memories: Every memory the Search may read in the scope.
+            parts: Every user part it may read that states a fact.
+            cosines: The cosine of a memory with each of several memories or parts.
+            reach: The keys that may reach the correction threshold for a memory.
+            correction_cosine: The minimum similarity for a correction.
+        """
         gone = ended(memories)
         self._cosines = cosines
         self._correction_cosine = correction_cosine
@@ -1211,7 +1220,28 @@ class StandingReader:
         self._cued_sorted = [self._cued_supports[place] for place in self._cued_order]
 
     def read(self, asked: Sequence[AgentHit]) -> Standing:
-        """The status and replacers of each asked memory (`standing`)."""
+        """Read each asked memory's `Status` from the whole scope.
+
+        A memory is ``past`` when the store no longer holds it (`AgentHit.current`) or when a
+        current memory of the scope ``supersedes`` it; what replaces it is those memories, and,
+        when none of them is a state (the judge linked only the event of the change, "moved from
+        Hangzhou to Suzhou"), every newer live state memory of its anchor within
+        `CORRECTION_COSINE` of it: what holds now. A state memory that is not past is
+        ``possibly_outdated`` when a newer live memory that does not only add a value
+        (`AgentHit.adds`) ``contradicts`` it, or when a newer user part that no memory of the
+        scope quotes states a change (`AgentHit.cue`) within `CORRECTION_COSINE` of it. A live
+        memory is current and not past (`ended`): a retracted or replaced memory questions
+        nothing. Every other memory is ``current``: shared words, a change cue in a judged
+        memory or a close meaning never question a memory by themselves (see `Status`), so
+        "我还喜欢爬泰山" leaves "我喜欢爬黄山" current. The other hits of a Search play no part,
+        so a memory has one status at one pin.
+
+        Args:
+            asked: The memories whose status is wanted.
+
+        Returns:
+            The statuses and replacers.
+        """
         status: dict[str, Status] = {}
         replacers: dict[str, tuple[str, ...]] = {}
         for memory in asked:
@@ -1314,7 +1344,7 @@ def draw_quoting(
     Args:
         parts: The delivered user parts with their scores, in rank order.
         quoting: The open memories quoting each part.
-        status: The status of every memory in ``quoting`` (`standing`).
+        status: The status of every memory in ``quoting`` (`StandingReader.read`).
         relevances: Each memory's own `relevance`.
         chosen: The memories already delivered.
 
@@ -1359,7 +1389,7 @@ def recency_order(
 
     Args:
         hits: The candidates, any order; assistant parts must already be dropped.
-        replacers: What replaces or may replace each memory (`standing`).
+        replacers: What replaces or may replace each memory (`StandingReader.read`).
         statements_first: Put every memory before every Evidence part.
 
     Returns:
@@ -1485,9 +1515,12 @@ def collapse(ranked: Sequence[AgentHit], count: int) -> list[AgentHit]:
     """Deliver at most ``count`` hits in rank order without near-duplicates.
 
     - A memory is passed over when a higher-ranked kept memory overlaps every one of
-      its quote spans and states every content term it states (less `GENERIC`).
+      its quote spans and states every content term it states (less `GENERIC`), with the
+      signs it is written with (`keeps_signs`).
     - Of memories with the same anchor and kind whose content terms reach
-      `NEAR_SAME_JACCARD`, only the one with the newest support is delivered.
+      `NEAR_SAME_JACCARD`, only the one with the newest support is delivered, and beside it
+      an older one that writes a value it does not hold (`written_values`) or writes with
+      another sign.
     - An Evidence part is passed over when the quotes of the memories delivered before
       it cover `COVERED_SHARE` of its bytes (a memory delivered after it, or not at all,
       hides nothing).
@@ -1509,6 +1542,7 @@ def collapse(ranked: Sequence[AgentHit], count: int) -> list[AgentHit]:
     # The near-same check compares only memories of one anchor and kind holding one of a
     # memory's rarest terms: a Jaccard of `NEAR_SAME_JACCARD` shares ``_least_shared`` of its
     # terms, so one of any ``n - _least_shared + 1`` of its ``n`` terms (prefix filtering).
+    # The same one also holds each of its `written_values`: the shorter list is read.
     postings: dict[tuple[str, bool], dict[str, list[AgentHit]]] = {}
     for hit in memories:
         group = postings.setdefault((hit.anchor, hit.state), {})
@@ -1520,11 +1554,15 @@ def collapse(ranked: Sequence[AgentHit], count: int) -> list[AgentHit]:
         terms = words[hit.key]
         group = postings[(hit.anchor, hit.state)]
         rarest = sorted(terms, key=lambda term: (len(group.get(term, ())), term))
+        values = written_values(hit.text)
+        holding = [rarest[:len(terms) - _least_shared(NEAR_SAME_JACCARD, len(terms)) + 1],
+                   *(word_forms(value) for value in values)]
+        fewest = min(holding, key=lambda held: sum(len(group.get(term, ())) for term in held))
         return not any(other.key != hit.key and other.support > hit.support
                        and _jaccard(words[other.key], terms) >= NEAR_SAME_JACCARD
-                       for term in rarest[:len(terms) - _least_shared(NEAR_SAME_JACCARD,
-                                                                       len(terms)) + 1]
-                       for other in group.get(term, ()))
+                       and values <= {word_stem(held) for held in words[other.key]}
+                       and keeps_signs(hit.text, other.text)
+                       for term in fewest for other in group.get(term, ()))
 
     # The restatement check compares a memory only with the statements above it quoting the
     # part of its first quote: one overlapping every quote of it overlaps that one. A memory
@@ -1534,7 +1572,7 @@ def collapse(ranked: Sequence[AgentHit], count: int) -> list[AgentHit]:
     def stated(hit: AgentHit) -> bool:
         if not newest(hit) or hit.quotes and any(
                 all(overlaps(quote, other.quotes) for quote in hit.quotes)
-                and words[hit.key] <= words[other.key]
+                and words[hit.key] <= words[other.key] and keeps_signs(hit.text, other.text)
                 for other in quoting.get(hit.quotes[0][0], ())):
             return False
         for evidence_id in dict.fromkeys(quote[0] for quote in hit.quotes):

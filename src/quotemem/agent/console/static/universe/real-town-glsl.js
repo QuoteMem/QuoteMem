@@ -1,4 +1,4 @@
-/* QuoteMem memory universe: the real skin's town shaders (imported by real-town.js only).
+/* The real skin's town shaders (imported by real-town.js only).
 
    The town draws with a handful of materials that share these shader parts: every surface reads
    its colour and relief from two texture arrays (real-town-tex.js) by a per-vertex layer, carries
@@ -8,22 +8,12 @@
    warm when someone is home. Farther facades are flat walls whose windows, reveals, frames,
    shutters and sills are found by the same ray inside the shader (no geometry). */
 
-// declarations shared by every town material (fragment shader)
-export const COMMON = /* glsl */ `
-uniform highp sampler2DArray qmAlb;
-uniform highp sampler2DArray qmSrf;
-uniform float qmTile[16];
+// the sun's visibility from the town's two shadow maps, for the town and the cars in its streets
+export const SUN_MAPS = /* glsl */ `
 uniform highp sampler2D qmShN; uniform mat4 qmShNM; uniform vec4 qmShNP;
 uniform highp sampler2D qmShW; uniform mat4 qmShWM; uniform vec4 qmShWP;
 uniform vec3 qmSunL;
-uniform vec3 qmCamL;
-varying vec4 vMat; varying float vAO; varying vec2 vUvM; varying vec3 vTP; varying vec3 vTN;
 float qmSun = 1.0;
-float qmNS = 1.0;
-vec4 qmS = vec4(0.5, 0.5, 0.9, 1.0);
-vec2 qmUv = vec2(0.0);
-float qmHash(vec2 p) { p = fract(p * vec2(0.1031, 0.1030)); p += dot(p, p.yx + 33.33); return fract((p.x + p.y) * p.x); }
-vec3 qmUnpack(float c) { return vec3(floor(c / 1024.0), mod(floor(c / 32.0), 32.0), mod(c, 32.0)) / 31.0; }
 float qmTap(highp sampler2D m, vec2 uv, float z) { return step(z, texture(m, uv).r); }
 // one shadow map: -1 outside it, else the lit fraction of nine taps
 float qmShadowMap(highp sampler2D m, mat4 M, vec4 P, vec3 p) {
@@ -45,6 +35,20 @@ float qmSunVis(vec3 p, vec3 n) {
   if (s < 0.0 && qmShWP.z > 0.5) { s = qmShadowMap(qmShW, qmShWM, qmShWP, q); }
   return s;
 }
+`;
+
+// declarations shared by every town material (fragment shader)
+export const COMMON = SUN_MAPS + /* glsl */ `
+uniform highp sampler2DArray qmAlb;
+uniform highp sampler2DArray qmSrf;
+uniform float qmTile[16];
+uniform vec3 qmCamL;
+varying vec4 vMat; varying float vAO; varying vec2 vUvM; varying vec3 vTP; varying vec3 vTN;
+float qmNS = 1.0;
+vec4 qmS = vec4(0.5, 0.5, 0.9, 1.0);
+vec2 qmUv = vec2(0.0);
+float qmHash(vec2 p) { p = fract(p * vec2(0.1031, 0.1030)); p += dot(p, p.yx + 33.33); return fract((p.x + p.y) * p.x); }
+vec3 qmUnpack(float c) { return vec3(floor(c / 1024.0), mod(floor(c / 32.0), 32.0), mod(c, 32.0)) / 31.0; }
 // a room behind a window: pw the point on the pane (metres from its lower left), size the pane,
 // e the view ray in the window's frame (x right, y up, z into the room), sill the pane's height
 // over the room's floor; lit: someone is home; shop: a deeper, brighter room with shelves
@@ -162,7 +166,6 @@ export const SURFACE = /* glsl */ `
     qmUv = vUvM / qmTile[qmL];
     vec3 qmAl = texture(qmAlb, vec3(qmUv, float(qmL))).rgb;
     qmS = texture(qmSrf, vec3(qmUv, float(qmL)));
-    if (abs(vMat.w - 7.0) < 0.5) { qmAl = vec3(1.0); qmS = vec4(0.5, 0.5, 0.42, 1.0); } // clean paint (cars)
     diffuseColor.rgb *= qmAl;
     bool wall = abs(vTN.y) < 0.5;
     vec2 mUv = (wall ? vUvM + vec2(vTP.x + vTP.z, 0.0) * 0.37 : vTP.xz) / 64.0;

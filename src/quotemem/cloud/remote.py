@@ -36,6 +36,8 @@ LABEL = b"quotemem-cloud request v1"
 class Removed(TargetDenied):
     """The recovery signer has enrolled a different home."""
 
+    code = "cloud_replaced"
+
 
 def digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
@@ -161,12 +163,17 @@ class RemoteTarget:
                     result = response.read(MAX_MANIFEST_BYTES + 1)
                     if len(result) > MAX_MANIFEST_BYTES:
                         raise TargetDenied
+                    if response.length:
+                        # http.client returns what came of an answer that broke off.
+                        raise http.client.IncompleteRead(result, response.length)
                     free = response.getheader("X-Free")
                     if free is not None:
                         self.free = int(free)
                 finally:
                     connection.close()
                 if status == 200:
+                    if free is None:
+                        raise http.client.HTTPException  # Another program's page.
                     return result
                 if status == 404:
                     raise BlobMissing
@@ -175,7 +182,8 @@ class RemoteTarget:
                 if status == 410:
                     raise Removed
                 if status < 500 and status != 429:
-                    raise TargetDenied("The server refused the request")
+                    raise TargetDenied("The server refused the request. Ask its operator whether "
+                                       "the account is still open")
             except (OSError, http.client.HTTPException, ValueError):
                 pass
             if attempt < 2:

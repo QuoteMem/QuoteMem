@@ -20,6 +20,7 @@ from typing import Literal, cast
 
 from pydantic import ValidationError
 
+from quotemem.agent.cut_values import clip
 from quotemem.api.bench import SearchRequest
 from quotemem.core.delivery import MemoryMode
 from quotemem.core.errors import QuoteMemError
@@ -63,6 +64,13 @@ preferences. Shares 0.5 and 1.0 behaved about the same; the mean of separately
 embedded choices did worse. A Search without choices keeps the query's own vector."""
 
 
+def around_omission(query: str, keep: int) -> str:
+    """The first quarter and the last three quarters of ``keep`` codepoints of a query around
+    `QUERY_OMISSION`, less a value either cut divides or parts from its label (`clip`)."""
+    head = keep // 4
+    return clip(query, end=head) + QUERY_OMISSION + clip(query, len(query) - (keep - head))
+
+
 def _bounded_query(query: str, budget: int) -> str:
     """Fit JSON string bytes, keeping 1/4 head and 3/4 tail codepoints.
 
@@ -73,19 +81,19 @@ def _bounded_query(query: str, budget: int) -> str:
     if len(canonical_json(query).encode("utf-8")) <= budget:
         return query
 
-    def reduced(keep: int) -> str:
+    def fits(keep: int) -> bool:
         head = keep // 4
-        tail = keep - head
-        return query[:head] + QUERY_OMISSION + (query[-tail:] if tail else "")
+        kept = query[:head] + QUERY_OMISSION + query[len(query) - (keep - head):]
+        return len(canonical_json(kept).encode("utf-8")) <= budget
 
     low, high = 0, len(query)
     while low < high:
         keep = (low + high + 1) // 2
-        if len(canonical_json(reduced(keep)).encode("utf-8")) <= budget:
+        if fits(keep):
             low = keep
         else:
             high = keep - 1
-    return reduced(low)
+    return around_omission(query, low)
 
 
 def search_mode(profile: Literal["product", "bench"], as_of: AsOfV1 | None) -> MemoryMode:
@@ -301,7 +309,7 @@ def prepare_bench_query(
     embedding_space: str,
     embedding_epoch: IntegrityDigest,
     query_time: int,
-    embedding: EmbeddingProvider,
+    embedding: EmbeddingProvider | None,
     previous: PreparedBenchQuery | None = None,
     vector_cache: QueryVectorCache | None = None,
     vector_isolation: IntegrityDigest | None = None,
@@ -317,7 +325,8 @@ def prepare_bench_query(
         embedding_epoch: Its complete embedding-state token.
         query_time: Trusted initial/recompute pin time, never external input.
             A retry caused only by contention must preserve the original time.
-        embedding: Actual provider boundary with a fully bound request.
+        embedding: Actual provider boundary with a fully bound request; None only with
+            ``lexical_only``.
         previous: This Search's earlier frozen result after a delivery retry,
             retaining at most two exact provider outcomes (one stale recompute).
         vector_cache: Optional bounded cache owned by this service and provider.
@@ -326,8 +335,9 @@ def prepare_bench_query(
             and erase/consent bindings, excluding grant issuance and expiry times.
         lexical_only: Freeze the policy's routes without the vector routes and call no
             provider. Only the interactive Search profile asks for it, after its query
-            embedding missed the deadline (``interactive_search``); ``recall_pure``
-            accepts such a bundle only when told the same.
+            embedding missed the deadline (``interactive_search``) or for a Search without
+            an embedding provider; ``recall_pure`` accepts such a bundle only when told the
+            same.
 
     Returns:
         An immutable bundle with the routes ``select_query_routes`` permits for
@@ -436,6 +446,8 @@ def prepare_bench_query(
     if vector_required:
         vector = None if previous is None else previous.embedding_for(identity)
         if vector is None:
+            if embedding is None:
+                raise QuoteMemError("schema_invalid", "A vector route needs an embedding provider")
             if len(outcomes) >= _MAX_EMBEDDING_OUTCOMES:
                 raise QuoteMemError("delivery_busy",
                                     "Search exhausted its provider recompute budget")

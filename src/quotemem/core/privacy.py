@@ -104,17 +104,20 @@ def tombstone_evidence(row: EvidenceRowV1, bind_row: _RowBinder) -> EvidenceTomb
     )
 
 
-def expire_candidate(row: Mapping[str, Any], *, commit_seq: int, now: int) -> dict[str, Any]:
+def expire_candidate(row: Mapping[str, Any], *, commit_seq: int, now: int,
+                     key: Callable[[str], str]) -> dict[str, Any]:
     """The post-image of a pending candidate whose cited Evidence is erased.
 
     The candidate becomes ``expired`` with reason ``evidence_invalidated``,
     releases its hold and records the expiring transaction's time and
-    ``commit_seq``; its position, proposal, citations and re-entry state stay.
+    ``commit_seq``; its position, proposal, citations and re-entry state stay. Its statement
+    digest is keyed: the digest of a short statement could confirm a guess of erased words.
 
     Args:
         row: The stored pending candidate.
         commit_seq: The expiring transaction's ``commit_seq``.
         now: The expiring transaction's time in epoch milliseconds.
+        key: Keys a digest with the store's key (``WithheldSeal.forgotten_key``).
 
     Returns:
         The candidate's strict post-image.
@@ -127,7 +130,7 @@ def expire_candidate(row: Mapping[str, Any], *, commit_seq: int, now: int) -> di
     return CandidateRowV2.model_validate({
         **row, "status": "expired", "reason_code": "evidence_invalidated",
         "hold_evidence": False, "held_evidence_ids": None, "terminal_at": now,
-        "commit_seq": commit_seq,
+        "commit_seq": commit_seq, "statement_digest": key(row["statement_digest"]),
     }).model_dump(mode="json")
 
 
@@ -377,7 +380,7 @@ def word_runs(text: str, words: frozenset[str]) -> tuple[tuple[int, int], ...]:
             continue
         if first is not None and last is not None:
             lead = first
-            while lead and compared[lead - 1] is None and tokens[lead - 1][0] in _LEAD:
+            while lead and compared[lead - 1] is None and leads(tokens[lead - 1][0]):
                 lead -= 1
             runs.append((tokens[lead][1], tokens[last][2]))
         first = last = None
@@ -389,9 +392,14 @@ _HAN_LIGHT: Final = frozenset("我你您他她它们的地得了着过吗呢吧�
 English: personal pronouns and 们, the structural and aspect particles, 是 and 在, and the
 adverbs 也 都 就 还 又 很."""
 
+HAN_USER: Final = ("用户", "用戶", "使用者")
+"""The user, as a Chinese statement of either script names them."""
+_HAN_USER: Final = re.compile("|".join(HAN_USER))
+
 _CLAUSE_CUT: Final = re.compile(
     r"\s*(?:[，；;、。！？!?]|[,：:](?!(?<=\d.)\d)"
-    r"|(?:而且|并且|但是|可是|不过|同时|所以|因为|还有|和|还|也|但)(?=我|你|您|他|她|它|用户)"
+    r"|(?:而且|并且|但是|可是|不过|同时|所以|因为|还有|和|还|也|但)"
+    rf"(?=我|你|您|他|她|它|{_HAN_USER.pattern})"
     r"|\b(?:and|but|so)\b)\s*",
     re.IGNORECASE,
 )
@@ -401,10 +409,15 @@ connective (和, 并且, 而且, 还, 也, 但是 …) only where a subject foll
 clauses, not two nouns; "and", "but" and "so" in a mixed quote."""
 
 
+def without_user(text: str) -> str:
+    """A text without the Han words for the user (``HAN_USER``), as "user" is light in English."""
+    return _HAN_USER.sub(" ", text)
+
+
 def clause_words(text: str) -> frozenset[str]:
-    """``support_words`` of a text as the clause cut compares them in any script: "用户" (the
-    user) and the Han light characters (``_HAN_LIGHT``) are no words. Of an ASCII text,
-    exactly its ``support_words``.
+    """``support_words`` of a text as the clause cut compares them in any script: the user
+    (``HAN_USER``) and the Han light characters (``_HAN_LIGHT``) are no words. Of an ASCII
+    text, exactly its ``support_words``.
 
     Args:
         text: A statement, quote or clause.
@@ -412,16 +425,16 @@ def clause_words(text: str) -> frozenset[str]:
     Returns:
         The stems and Han characters that may carry a fact.
     """
-    return support_words(text.replace("用户", " ")) - _HAN_LIGHT
+    return support_words(without_user(text)) - _HAN_LIGHT
 
 
 def _own_runs(text: str) -> list[list[str]]:
-    """The runs of adjacent Han, Kana or Hangul characters of a text, "用户" and the Han light
-    characters (``_HAN_LIGHT``) cutting them."""
+    """The runs of adjacent Han, Kana or Hangul characters of a text, the user (``HAN_USER``)
+    and the Han light characters (``_HAN_LIGHT``) cutting them."""
     runs: list[list[str]] = []
     run: list[str] = []
     last = -1
-    for token, start, end in token_spans(text.replace("用户", " ")):
+    for token, start, end in token_spans(without_user(text)):
         if not own_token(token) or token in _HAN_LIGHT:
             run = _flushed(runs, run)
             continue
@@ -440,6 +453,7 @@ def _flushed(runs: list[list[str]], run: list[str]) -> list[str]:
     return []
 
 
+@privacy_epoch.derived
 def fact_terms(text: str) -> frozenset[str]:
     """The terms a forgotten text forbids a kept clause to show, in any script.
 
@@ -459,6 +473,12 @@ def fact_terms(text: str) -> frozenset[str]:
     for run in _own_runs(text):
         found |= {run[0]} if len(run) == 1 else {a + b for a, b in zip(run, run[1:], strict=False)}
     return frozenset(found)
+
+
+def leads(token: str) -> bool:
+    """Whether a light ``token`` leads up to the words after it: a determiner or a pronoun, and
+    of the Han characters every light one."""
+    return token in _LEAD or token in _HAN_LIGHT
 
 
 @privacy_epoch.derived

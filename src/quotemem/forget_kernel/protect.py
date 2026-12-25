@@ -8,7 +8,7 @@ A forget's prepare records, by ids only, the memories its take must not lose sil
 - while the reading is unbound, the user's primary naming memories grouped by name;
 - every memory the prepare's judge kept, with the judge's reason code;
 - every memory the prepare marked as only partly about the request (``part``);
-- the plan's own takes and the entities they are about (its referents).
+- the plan's own takes.
 
 The forget is then checked twice:
 
@@ -17,21 +17,19 @@ The forget is then checked twice:
   answer is a terminal ``incomplete`` of kind ``protected``. A forget by memory id names
   its memory directly and skips this refusal;
 - in every transaction of its apply (``on_apply_txn``), on what it actually takes: a
-  ``part`` memory taken whole remains ``bundled``. Lost unasked name rows, judge-kept
-  memories, and memories off the plan's referents remain ``protected``. A memory a unanimous
-  pick vote named with a quote span is not off the referents.
+  ``part`` memory taken whole remains ``bundled``. Lost unasked name rows and judge-kept
+  memories remain ``protected``.
 
 Remains change no take: what the forget takes stays taken, and its answer is ``incomplete``
 instead of ``verified``: the remains of a committed apply transaction reach every verdict.
-Every decision reads ids, anchors and recorded votes; no text is read.
+Every decision reads ids; no text is read.
 """
 
 from __future__ import annotations
 
-import logging
 import threading
 from collections import OrderedDict
-from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -65,16 +63,6 @@ from quotemem.store.metadata import StrictModel
 KEPT_PLANS: Final = 4096
 _ACTIVE_MEMORY_STATE: Final[MemoryLifecycle] = "active"
 """Plans whose protected sets this process keeps, newest first."""
-
-_log = logging.getLogger(__name__)
-
-
-class RuleMode(StrEnum):
-    """Whether a rule's remains answer ``incomplete`` (``enforce``) or are only logged by
-    count (``shadow``)."""
-
-    ENFORCE = "enforce"
-    SHADOW = "shadow"
 
 
 class ProtectKind(StrEnum):
@@ -131,8 +119,6 @@ class ProtectSetV1(StrictModel):
         kept: The memories the prepare's judge kept.
         bundled: The memories the prepare marked as only partly about the request.
         taken: The memories the plan takes whole.
-        referents: The entities the plan is about: its referents and its takes' anchors.
-        voted: The memories a unanimous pick vote named with a quote span.
     """
 
     plan_ref: Annotated[str, Field(min_length=1, max_length=512)]
@@ -144,8 +130,6 @@ class ProtectSetV1(StrictModel):
     kept: list[KeptMemoryV1] = []
     bundled: list[_Id] = []
     taken: list[_Id] = []
-    referents: list[_Id] = []
-    voted: list[_Id] = []
 
 
 # Outputs ---------------------------------------------------------------------------
@@ -165,21 +149,7 @@ class ProtectRemain:
         return RemainRef(self.surface.value, self.row_ref, self.kind.value, self.count)
 
 
-@dataclass(frozen=True, slots=True)
-class Anchors:
-    """What one taken memory's head is about: its primary anchor and its other entities."""
-
-    anchor: str | None
-    about: tuple[str, ...] = ()
-
-
 # Build and check -------------------------------------------------------------------
-
-
-def _unanimous(votes: Iterable[forget_hooks.PickVote]) -> set[str]:
-    return {vote.memory_id for vote in votes
-            if vote.votes_total > 0 and vote.votes_for == vote.votes_total
-            and (vote.has_quote_span or vote.quote is not None)}
 
 
 PROTECTED_NAME_KIND: Final = "name"
@@ -214,9 +184,6 @@ def build(facts: forget_hooks.PrepareFacts) -> ProtectSetV1:
             if name.name_row_id not in requested
         ]
     taken = {take.memory_id for take in facts.take if take.whole}
-    referents = {*facts.referent_entity_ids,
-                 *(take.anchor_entity_id for take in facts.take
-                   if take.anchor_entity_id is not None)}
     kept = {item.memory_id: item.reason for item in facts.kept}
     return ProtectSetV1(
         plan_ref=facts.plan_ref, read_seq=facts.read_seq,
@@ -229,8 +196,7 @@ def build(facts: forget_hooks.PrepareFacts) -> ProtectSetV1:
         kept=[KeptMemoryV1(memory_id=memory_id, reason=reason)
               for memory_id, reason in sorted(kept.items())],
         bundled=sorted(set(facts.part_marked)),
-        taken=sorted(taken), referents=sorted(referents),
-        voted=sorted(_unanimous(facts.pick_votes)),
+        taken=sorted(taken),
     )
 
 
@@ -268,41 +234,22 @@ def refusal(protect: ProtectSetV1) -> Refusal | None:
     return Refusal(ProtectKind.PROTECTED.value, [remain.ref() for remain in remains])
 
 
-def off_referents(protect: ProtectSetV1, taken: Collection[str],
-                  anchors: Mapping[str, Anchors]) -> list[str]:
-    """The memories taken beyond the plan's own takes that are about none of its referents
-    and that no unanimous vote named (a memory whose head is not known counts as off)."""
-    planned = {*protect.taken, *protect.voted}
-    referents = set(protect.referents)
-    off: list[str] = []
-    for memory_id in sorted(set(taken) - planned):
-        about = anchors.get(memory_id)
-        if about is None or not ({about.anchor, *about.about} & referents):
-            off.append(memory_id)
-    return off
-
-
 def check_txn(
     protect: ProtectSetV1, taken: Collection[str], *,
-    anchors: Mapping[str, Anchors] | None = None,
     removed_name_rows: Collection[str] = (),
-    bundled_mode: RuleMode = RuleMode.ENFORCE, anchor_mode: RuleMode = RuleMode.ENFORCE,
 ) -> list[ProtectRemain]:
     """What an apply loses of the protected set.
 
     Args:
         protect: The plan's protected set.
         taken: Every memory the apply took or takes now, in this and earlier transactions.
-        anchors: The heads of the taken memories beyond the plan's own takes.
         removed_name_rows: The name row IDs deleted by this transaction.
-        bundled_mode: Whether a part memory taken whole counts.
-        anchor_mode: Whether takes about none of the referents count.
 
     Returns:
         The remains, by row (empty: nothing protected is lost).
     """
     remains: dict[str, ProtectRemain] = {}
-    for memory_id in protect.bundled if bundled_mode is RuleMode.ENFORCE else ():
+    for memory_id in protect.bundled:
         if memory_id in taken:
             remains[memory_id] = ProtectRemain(ProtectSurface.MEMORY_HEAD, memory_id,
                                                ProtectKind.BUNDLED)
@@ -310,30 +257,8 @@ def check_txn(
         if kept.memory_id in taken:
             remains.setdefault(kept.memory_id, ProtectRemain(
                 ProtectSurface.MEMORY_HEAD, kept.memory_id, ProtectKind.PROTECTED))
-    if anchor_mode is RuleMode.ENFORCE:
-        for memory_id in off_referents(protect, taken, anchors or {}):
-            remains.setdefault(memory_id, ProtectRemain(
-                ProtectSurface.MEMORY_HEAD, memory_id, ProtectKind.PROTECTED))
     return _lost_name_rows(protect, taken, removed_name_rows) + [
         remains[key] for key in sorted(remains)]
-
-
-def read_anchors(store: HookStore, memory_ids: Sequence[str]) -> dict[str, Anchors]:
-    """The heads' anchors of ``memory_ids`` as the store holds them now (absent: unknown)."""
-    items = store.get_rows("item", list(memory_ids))
-    heads = [None if item is None else str(item["current_revision_id"]) for item in items]
-    revisions = store.get_rows("revision", [head for head in heads if head is not None])
-    by_id = {str(row["object_id"]): row for row in revisions if row is not None}
-    found: dict[str, Anchors] = {}
-    for memory_id, head in zip(memory_ids, heads, strict=True):
-        row = None if head is None else by_id.get(head)
-        if row is None:
-            continue
-        snapshot = row["snapshot"]
-        found[memory_id] = Anchors(str(snapshot.get("entity_id") or "") or None,
-                                   tuple(str(entity) for entity in
-                                         snapshot.get("about_entity_ids") or ()))
-    return found
 
 
 # Kept-plan evidence -------------------------------------------------------------------
@@ -456,17 +381,9 @@ def kept_name_guard(event: ArmEvent) -> Iterator[None]:
 
 
 class Protector:
-    """The protected set on the forget hooks, for one process.
+    """The protected set on the forget hooks, for one process."""
 
-    Args:
-        bundled_mode: Whether a part memory taken whole answers ``incomplete``.
-        anchor_mode: Whether takes about none of the plan's referents answer ``incomplete``.
-    """
-
-    def __init__(self, *, bundled_mode: RuleMode = RuleMode.ENFORCE,
-                 anchor_mode: RuleMode = RuleMode.ENFORCE) -> None:
-        self._bundled_mode = bundled_mode
-        self._anchor_mode = anchor_mode
+    def __init__(self) -> None:
         self._lock = threading.Lock()
         self._sets: OrderedDict[str, ProtectSetV1] = OrderedDict()
         self._taken: OrderedDict[str, frozenset[str]] = OrderedDict()
@@ -531,20 +448,11 @@ class Protector:
             taken = self._taken.get(effects.intent_key, frozenset()) | set(
                 effects.taken_memory_ids)
         self._keep(self._taken, effects.intent_key, taken)
-        extra = sorted(set(effects.taken_memory_ids) - set(protect.taken))
-        anchors = {} if not extra or effects.store is None else read_anchors(
-            effects.store, extra)
-        if self._anchor_mode is RuleMode.SHADOW and (
-                off := len(off_referents(protect, taken, anchors))):
-            _log.info("Protected set, shadow: %d taken memories about none of the referents", off)
         return tuple(remain.ref() for remain in check_txn(
-            protect, taken, anchors=anchors, removed_name_rows=set(effects.name_rows_removed),
-            bundled_mode=self._bundled_mode, anchor_mode=self._anchor_mode))
+            protect, taken, removed_name_rows=set(effects.name_rows_removed)))
 
     def on_loss(self, ids: frozenset[str]) -> Sequence[RemainRef]:
         """Report facts lost with a target, including shadows outside the apply transaction."""
-        if self._bundled_mode is RuleMode.SHADOW:
-            return ()
         return [ProtectRemain(ProtectSurface.MEMORY_HEAD, mid, ProtectKind.BUNDLED).ref()
                 for mid in sorted(ids)]
 
@@ -558,13 +466,6 @@ class Protector:
         hooks.on_loss.append(self.on_loss)
 
 
-BUNDLED_MODE: Final = RuleMode.ENFORCE
-"""A part memory taken whole answers ``incomplete`` (``bundled``)."""
-ANCHOR_MODE: Final = RuleMode.SHADOW
-"""A taken memory about none of the plan's referents is logged by count only: a cascade
-may take one legitimately."""
-
-
 def install(hooks: ForgetHooks) -> None:
     """Register the protected set on the forget hooks (`Protector.install`)."""
-    Protector(bundled_mode=BUNDLED_MODE, anchor_mode=ANCHOR_MODE).install(hooks)
+    Protector().install(hooks)

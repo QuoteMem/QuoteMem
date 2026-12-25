@@ -407,7 +407,7 @@ class RevisionRowV2(StrictModel):
         if self.reason_code == "rewording" and self.source_candidate_id is not None:
             raise ValueError("A rewording names no candidate")
         if isinstance(info.context, ProjectionSnapshots):
-            info.context.record(self.snapshot, self.content_hash)
+            info.context.prove(self.snapshot, self.content_hash)
         elif self.content_hash != integrity_digest(self.snapshot):
             raise ValueError("content_hash is the integrity digest of the snapshot")
         if self.evidence_ids != sorted({span.evidence_id for span in self.snapshot.quote_spans}):

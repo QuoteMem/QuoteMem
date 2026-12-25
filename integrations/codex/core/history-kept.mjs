@@ -145,6 +145,13 @@ function applyKeep(user, rec) {
     user.entries[key] = next;
     changed = true;
   }
+  // These messages are checked now: a later one without a check is told of again.
+  const told = toldOf(user);
+  const left = late ? told : told.filter((key) => !keys.includes(key));
+  if (left.length < told.length) {
+    user.told.keys = left;
+    changed = true;
+  }
   // Room is made from what this request does not use: first entries with
   // nothing to mask, then the least recently used.
   const all = Object.keys(user.entries);
@@ -175,8 +182,24 @@ function applyForget(user, rec) {
   return { changed };
 }
 
+// The messages without a fresh check that the user was told of.
+const toldOf = (user) => (Array.isArray(user.told?.keys) ? user.told.keys.filter(validKey) : []);
+
+function noteTold(user, keys, at) {
+  const told = toldOf(user);
+  const next = [...new Set([...told, ...keys.filter(validKey)])].slice(-MAX_ENTRIES);
+  if (next.length === told.length && next.every((key, i) => key === told[i])) return false;
+  user.told = { at, keys: next };
+  return true;
+}
+
 // Messages went out without a fresh check (noteUnchecked).
 function applyNotice(user, rec) {
+  // Every request of a chat carries its old messages again: one that holds a
+  // message the user was told of is that chat again, and is not told anew.
+  const keys = [rec.unchecked, rec.stale].filter(Array.isArray).flat();
+  const told = new Set(toldOf(user));
+  if (keys.some((key) => told.has(key))) return { changed: noteTold(user, keys, Number(rec.now) || 0) };
   // The same message in a later request is the same message: count it once.
   const before = user.notice && typeof user.notice === 'object' ? user.notice : {};
   const join = (old, more) => [...new Set([...(Array.isArray(old) ? old : []), ...(Array.isArray(more) ? more : [])])]
@@ -234,6 +257,7 @@ function prune(users, own, now) {
   for (const [key, entry] of Object.entries(entries)) {
     if (!validEntry(entry) || !(now - Number(entry.u) < KEEP_MS)) delete entries[key];
   }
+  if (!toldOf(users[own]).length || !(now - Number(users[own].told.at) < KEEP_MS)) delete users[own].told;
 }
 
 // Write the folded state and remove the records it now holds. Only the
@@ -425,7 +449,7 @@ export async function noteUnchecked(settings, { unchecked, stale, held, unchecke
   if (typeof settings?.stateDir !== 'string' || !settings.stateDir) return;
   const why = codeOf(reason);
   makeLog(settings, fileSink(path.join(settings.stateDir, 'quotemem.log'))).warn(
-    `old messages were not checked for forgotten text (${why}): ${unchecked} sent unchecked, ${stale} masked from an earlier or unfinished check, ${held - stale} masked from current ranges`);
+    'unchecked', { code: why, count: unchecked, stale, held });
   if (!usable(settings)) return;
   try {
     await commit(settings, KEEP_LOCK_MS, {
@@ -449,6 +473,7 @@ export async function takeUncheckedNotice(settings, now = Date.now()) {
     const notice = state.user.notice;
     if (!notice || !lockOwned(handle)) return null;
     delete state.user.notice;
+    noteTold(state.user, [notice.unchecked, notice.stale].filter(Array.isArray).flat(), now);
     write(settings, state, now);
     const count = (list) => (Array.isArray(list) ? list.length : 0);
     return { unchecked: count(notice.unchecked), stale: count(notice.stale), why: codeOf(notice.why) };
@@ -476,7 +501,7 @@ export function uncheckedNote({ unchecked, stale, why }) {
  * Remove what is kept in one state folder: the file and the changes waiting
  * beside it. The lock is its holder's to release.
  */
-export function dropKept(stateDir) {
+function dropKept(stateDir) {
   fs.rmSync(path.join(stateDir, KEPT_FILE), { force: true });
   fs.rmSync(path.join(stateDir, WAITING_DIR), { recursive: true, force: true });
   waiting.delete(stateDir);

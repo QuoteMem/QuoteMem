@@ -377,16 +377,17 @@ def _check_candidate(row: Mapping[str, Any], *, latest: RowLookup, stored: RowLo
                      rekeyed: bool = False) -> None:
     """A settled candidate never changes, except once: the records scrub stores its statement
     digest keyed with the store's key, in the transaction that writes the position's
-    accounting (``rekeyed``, which the Writer proves: ``Writer._rekeyed_candidates``); every
-    other field stays."""
+    accounting; every other field stays. A pending one gets its digest keyed when it expires
+    with its erased source. The Writer proves both (``rekeyed``:
+    ``Writer._rekeyed_candidates``)."""
     old = stored("candidate", row["object_id"])
     if old is not None and rekeyed:
-        if {**row, "statement_digest": old["statement_digest"]} != dict(old) or (
-            old["status"] == "pending"
-        ):
-            raise QuoteMemError("immutable_field",
-                                "A keyed candidate changes only its statement digest")
-        return
+        old = {**old, "statement_digest": row["statement_digest"]}
+        if old["status"] != "pending":
+            if old != dict(row):
+                raise QuoteMemError("immutable_field",
+                                    "A keyed candidate changes only its statement digest")
+            return
     if old is not None:
         if old["status"] != "pending":
             raise QuoteMemError("immutable_field", "A settled candidate never changes")

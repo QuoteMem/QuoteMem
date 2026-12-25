@@ -29,9 +29,10 @@
    and continues its release from it.
 
 The session never grants storage authority: every Writer call re-proves the
-lease, the epochs and the grant. A refusal and a provider pause are durable
-owner stops (``refuse_budget``; ``owner_pause.pause_owner``). A pause records
-the stage that failed: extraction, statement embedding or the judge.
+lease, the epochs and the grant. A provider pause is a durable owner stop
+(``owner_pause.pause_owner``). It records the stage that failed: extraction,
+statement embedding or the judge. Every model call goes through the session's
+``ProviderWatch``, which decides whether a missing answer is the provider's fault.
 """
 
 from __future__ import annotations
@@ -54,17 +55,17 @@ from quotemem.core.add_outcome import (
     Round2CensusV1,
     UnitRefusalV1,
     attribute_outcomes,
+    with_earlier_items,
 )
 from quotemem.core.add_read_view import AddReadView, EvidenceRecord, MessageKey, MessageRecord
+from quotemem.core.clock import now_ms as _wall_clock
 from quotemem.core.errors import QuoteMemError
-from quotemem.core.extraction_bounds import ExtractionRefusalDetailV1
 from quotemem.core.extraction_policy import ExtractionPolicyConfigV2
-from quotemem.core.extraction_structure import observe_commit, shadow_enabled
 from quotemem.core.identity import ScopeId, vector_encodings
 from quotemem.core.query import ScopeV1
 from quotemem.core.readability import Readability
 from quotemem.core.recall_snapshot import AddViewCarry
-from quotemem.core.run_inputs import FinalizeOwnerRunInputV1
+from quotemem.core.run_inputs import FinalizeOwnerRunInputV1, PrivacyPosition
 from quotemem.core.technical_types import MessageRangeKeyV2
 from quotemem.core.timing import FinalizeCompletion
 from quotemem.ingestion.add_read_index import add_read_index
@@ -91,13 +92,16 @@ from quotemem.ingestion.sources import LabelView, word_count
 from quotemem.ingestion.speaker_labels import dialogue_labels
 from quotemem.ingestion.tombstone_index import TombstoneIndex
 from quotemem.ingestion.units import StorageBudget, Unit
+from quotemem.ingestion.unread import ProviderWatch, TextTries, WatchedEmbedder
 from quotemem.providers.adapters import ProviderError
 from quotemem.providers.auth import AuthProvider, AuthRequest, PrincipalGrant
 from quotemem.providers.contracts import EmbeddingProvider, StructuredInferenceProvider
 from quotemem.store.add_outcome import (
     completion_requests,
     owner_positions,
+    received_privacy,
     record_add_completion,
+    retried_add,
     stored_completion,
 )
 from quotemem.store.extraction_budget import OwnerUnitAccounting
@@ -108,9 +112,9 @@ from quotemem.store.owner_lease import (
     persist_finalize_input,
     release_finalize,
 )
-from quotemem.store.owner_pause import OwnerStageKind, pause_owner
+from quotemem.store.owner_pause import PauseKind, pause_owner, pauses
 from quotemem.store.read_model import SnapshotReadGuard, StoreReadModel
-from quotemem.store.request_completion import read_budget, refuse_budget
+from quotemem.store.request_completion import read_budget
 from quotemem.store.source_labels import (
     SourceLabelsKeyRefused,
     SourceLabelsPaused,
@@ -123,10 +127,6 @@ type Measure = Callable[[ExtractionOwner, Unit, int], StorageBudget]
 """Measure a unit's worst admission transaction on the Writer."""
 
 _LOG = logging.getLogger(__name__)
-
-
-def _wall_clock() -> int:
-    return time.time_ns() // 1_000_000
 
 
 def _receipt_message_keys(receipts: Sequence[FinalizeReceipt]) -> tuple[MessageKey, ...]:
@@ -267,11 +267,12 @@ class _WriterExtractionOwner:
 
     @property
     def provider(self) -> StructuredInferenceProvider:
-        return self.session.sessions.require_provider()
+        return self.session.watched(self.session.sessions.require_provider())
 
     @property
     def embedder(self) -> EmbeddingProvider:
-        return self.session.sessions.require_embedder()
+        sessions = self.session.sessions
+        return WatchedEmbedder(sessions.require_embedder(), self.session.watch, sessions.tries)
 
     def measure(self, unit: Unit, facts: int) -> StorageBudget:
         self._built = None
@@ -293,6 +294,9 @@ class _WriterExtractionOwner:
             built = build_unit_context(self, unit)
         self._built = unit.unit_no, parts, built
         return built
+
+    def privacy(self, unit: Unit) -> PrivacyPosition | None:
+        return received_privacy(self.writer, self.session.scope, unit.session_id, unit.request_id)
 
     def previous_batch(self, unit: Unit) -> PreviousBatch | None:
         return self.session.previous_batch(unit)
@@ -343,7 +347,7 @@ class _LabelOwner:
 
     @property
     def provider(self) -> StructuredInferenceProvider:
-        return self.session.sessions.require_provider()
+        return self.session.watched(self.session.sessions.require_provider())
 
     def grant(self) -> PrincipalGrant:
         return self.session.grant()
@@ -370,6 +374,8 @@ class _WriterSession:
     whole_run: bool
     cancellation: ProgressCancellation
     keys: tuple[MessageKey, ...]
+    read: frozenset[str]
+    """The Evidence parts of a request read again that an earlier owner finished."""
     view: AddReadView = field(init=False)
     messages: tuple[MessageRecord, ...] = ()
     prefix: tuple[EvidenceRecord, ...] = ()
@@ -387,6 +393,15 @@ class _WriterSession:
     view_carry: AddViewCarry = field(default_factory=AddViewCarry)
     """The records the views of this scope reuse: this invocation's from each other, and
     from the scope's earlier owners (``StoreReadModel.add_view_carry``)."""
+    watch: ProviderWatch = field(init=False)
+    """Whether a model call that got no answer failed for its provider or its message."""
+
+    def __post_init__(self) -> None:
+        self.watch = ProviderWatch(self.check, [
+            index for _, index in pauses(self.sessions.writer, self.owner_run_id)])
+
+    def watched(self, provider: StructuredInferenceProvider) -> StructuredInferenceProvider:
+        return self.watch.over(provider)
 
     @property
     def owner_run_id(self) -> str:
@@ -424,8 +439,10 @@ class _WriterSession:
                 raise QuoteMemError("binding_mismatch",
                                     "A frozen prefix message left the owner pin")
             messages.append(message)
-        self.messages = tuple(messages)
-        self.prefix = tuple(part for message in messages for part in message.parts)
+        self.messages = tuple(message for message in messages if any(
+            part.object_id not in self.read for part in message.parts))
+        self.prefix = tuple(part for message in self.messages for part in message.parts
+                            if part.object_id not in self.read)
 
     def grant(self) -> PrincipalGrant:
         return self.sessions.grant(self.scope)
@@ -540,9 +557,8 @@ class _WriterSession:
         self.sessions.publisher.publish_commit(self.sessions.writer, committed)
         self.review_parts.update(row["object_id"] for kind, row in committed.written
                                  if kind == _EVIDENCE and any(
-                                     span.get("review") for span in row["withheld_spans"]))
-        if shadow_enabled():
-            observe_commit(committed.written)
+                                     span.get("review") or span.get("echoes")
+                                     for span in row["withheld_spans"]))
 
     def read_view(self, consumer: Callable[[AddReadView], None]) -> None:
         """Run ``consumer`` on a fresh publication pin: the current root, after
@@ -590,31 +606,24 @@ class _WriterSession:
         )
         return _WriterExtractionOwner(self, labels, accounting, mark_phase, replies)
 
-
-    def refuse(self, unit_no: int, refusal: ExtractionRefusalDetailV1) -> None:
-        refuse_budget(
-            self.sessions.writer, self.ticket, unit_no=unit_no, refusal=refusal,
-            clock=self.sessions.clock,
-        )
-
     def pause(self, cause: ProviderError | SourceLabelsPaused, *, judge: bool = False) -> None:
+        kind: PauseKind
+        failure: ProviderError | None
         if isinstance(cause, SourceLabelsPaused):
             # The failed label child wrote its own index; the owner only
-            # stops. A refused key leaves the child running, so the owner
-            # indexes the refusal for its resume.
-            pause_owner(
-                self.sessions.writer, self.ticket,
-                cause.error if isinstance(cause, SourceLabelsKeyRefused) else None,
-                kind="source_labels", clock=self.sessions.clock,
-            )
-            _LOG.warning("Add owner paused: owner=%s stage=source_labels", self.run_id)
-            return
-        kind: OwnerStageKind = (
-            "judge" if judge else "embedding" if self.stage == "embedding" else "extract"
-        )
-        pause_owner(self.sessions.writer, self.ticket, cause, kind=kind, clock=self.sessions.clock)
-        _LOG.warning("Add owner paused: owner=%s stage=%s error_class=%s", self.run_id, kind,
-                     cause.error_class)
+            # stops. An outage or a refused key leaves the child running, so the
+            # owner indexes the failure for its resume.
+            kind = "source_labels"
+            failure = cause.error if isinstance(cause, SourceLabelsKeyRefused) else None
+        else:
+            kind = "judge" if judge else "embedding" if self.stage == "embedding" else "extract"
+            failure = cause
+        pause_owner(self.sessions.writer, self.ticket, failure, kind=kind,
+                    clock=self.sessions.clock)
+        detail = None if failure is None else failure.diagnostics
+        _LOG.warning("Add owner paused: owner=%s stage=%s error_class=%s status=%s", self.run_id,
+                     kind, cause.code if failure is None else failure.error_class,
+                     None if detail is None else detail.attempts[-1].status_code)
 
     def complete(self, phases: OwnerPhaseSecondsV1, outcome: ExtractionOutcome,
                  rounds: RoundsCensus | None = None) -> FinalizeCompletion:
@@ -665,6 +674,7 @@ class WriterOwnerSessions:
         embedder: The statement embedding provider.
         measure: the unit measurement (``owner_measure.measure_unit``).
         clock: Epoch milliseconds.
+        tries: The texts the embedder failed for, over all owners.
     """
 
     writer: Writer
@@ -674,6 +684,7 @@ class WriterOwnerSessions:
     embedder: EmbeddingProvider | None
     measure: Measure
     clock: Callable[[], int] = _wall_clock
+    tries: TextTries = field(default_factory=TextTries)
 
     def require_ready(self) -> None:
         """Refuse to run without the providers the owner calls."""
@@ -716,8 +727,9 @@ class WriterOwnerSessions:
         """
         del concurrency
         self.require_ready()
-        # The owner canonicalizes its scope's Evidence rows in every stage below.
-        with vector_encodings():
+        # The owner canonicalizes its scope's Evidence rows in every stage below, and the
+        # scope's next owner reads the same values again.
+        with vector_encodings(), self.writer.binding_memo().fitted():
             return self._run(owner_run_id, body, cancellation)
 
     def _run[T](
@@ -805,7 +817,7 @@ class WriterOwnerSessions:
         index = TombstoneIndex.load(
             writer.indexed_reader(), scope,
             sequence=partial(writer.get_counter, f"tombstone_seq:{scope.scope_id}"), check=check,
-            seal=writer.withheld_seal(),
+            seal=writer.withheld_seal(), runs=partial(writer.get_rows, "run"),
         )
         try:
             yield index
@@ -835,8 +847,11 @@ class WriterOwnerSessions:
             check=lambda: None,
         )
         # The prefix is the requests no earlier owner completed (frozen
-        # prefix): a request whose first result froze is not re-extracted.
-        split = completion_requests(writer, scope, census.past, check=lambda: None)
+        # prefix): a request whose first result froze is not re-extracted. Of a request
+        # it reads again, only the waiting parts are.
+        retried = retried_add(writer, scope, ticket.owner_run_id)
+        split = completion_requests(writer, scope, census.past, check=lambda: None,
+                                    retried=retried)
         keys = tuple(key for key in _receipt_message_keys(census.past)
                      if split.keys[(key.session_id, key.request_id)] in split.pending)
         _, _, write_ticket = writer._finalize_identity(ticket)  # pyright: ignore[reportPrivateUsage]
@@ -846,6 +861,8 @@ class WriterOwnerSessions:
             _extraction_policy(writer, selected.extraction_policy_release_ref),
             attempt=int(run["attempt"]), deadline_at=int(value["deadline_at"]),
             whole_run=whole_run, cancellation=cancellation, keys=tuple(keys),
+            read=frozenset() if retried is None else frozenset(
+                split.parts_of(retried.request_key)) - frozenset(retried.evidence_ids),
             view_carry=self.publisher.add_view_carry(scope.scope_id),
         )
 
@@ -856,16 +873,28 @@ class WriterOwnerSessions:
             writer, scope, receipt_high_watermark=session.selected.receipt_high_watermark,
             check=lambda: None,
         )
-        split = completion_requests(writer, scope, census.past, check=lambda: None)
+        retried = retried_add(writer, scope, ticket.owner_run_id)
+        split = completion_requests(writer, scope, census.past, check=lambda: None,
+                                    retried=retried)
         outcome = completed.outcome
         positions = owner_positions(
             writer, ticket.owner_run_id, split, admitted=outcome.proposals.keys(),
             refused=[(item.position_key, item.code, item.sources) for item in outcome.refused],
         )
+        unread: dict[str, set[str]] = {}
+        for unit in outcome.spent:
+            if not unit.replied:
+                for part in unit.sources:
+                    unread.setdefault(split.sources[part], set()).add(part)
         record = AddCompletionRecordV1(
-            completed_requests=attribute_outcomes(
+            completed_requests=[with_earlier_items(
+                request.model_copy(update={
+                    "unread": sorted(unread.get(request.request_key, ()))}),
+                retried if retried is not None
+                and retried.request_key == request.request_key else None,
+            ) for request in attribute_outcomes(
                 positions, pending=split.pending, finished=split.finished, cause=split.cause,
-            ),
+            )],
             owner_run_id=ticket.owner_run_id,
             recovery_count=self._recovery_count(scope, ticket.owner_run_id),
             census=_census(completed.phases, completed.rounds),

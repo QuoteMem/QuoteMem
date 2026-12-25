@@ -1,4 +1,4 @@
-/* QuoteMem memory universe: a real place's pictures made small for the graphics card, in a worker
+/* A real place's pictures made small for the graphics card, in a worker
    (real-twin-worker.js runs these jobs for real-twin.js).
 
    A facade atlas is 16 million pixels: 89 MB as plain colours with its smaller levels, an eighth of

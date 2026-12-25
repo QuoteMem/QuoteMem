@@ -14,7 +14,6 @@ from typing import Annotated, TypeAliasType, Union, cast, get_args, get_origin
 
 from pydantic import BaseModel, ValidationError
 
-from quotemem.core.identity import canonical_json
 from quotemem.core.provider_diagnostics import (
     OUTPUT_DIAGNOSTIC_DEPTH,
     OUTPUT_DIAGNOSTIC_ISSUES,
@@ -159,31 +158,4 @@ def describe_output_validation(
     return ProviderOutputValidationV1(
         schema_id=cast(ProviderOutputSchema, schema_id), issues=issues,
         truncated=error.error_count() > OUTPUT_DIAGNOSTIC_ISSUES,
-    )
-
-
-def maximum_output_validation(
-    schema_id: ProviderOutputSchema | None = None,
-) -> ProviderOutputValidationV1:
-    """Size the largest allowed projection, never a persisted observation or schema decision."""
-    def paths(nodes: Sequence[object], prefix: list[str]) -> Iterator[list[str]]:
-        yield prefix
-        if len(prefix) < OUTPUT_DIAGNOSTIC_DEPTH:
-            for token, child in _children(nodes).items():
-                yield from paths(child, [*prefix, token])
-
-    categories = get_args(ProviderOutputErrorCategory.__value__)
-    category = cast(ProviderOutputErrorCategory, max(categories, key=len))
-    frames: list[ProviderOutputValidationV1] = []
-    for candidate in get_args(ProviderOutputSchema.__value__):
-        selected = cast(ProviderOutputSchema, candidate)
-        longest = max(paths((_model(selected),), []), key=lambda path: len(canonical_json(path)))
-        frames.append(ProviderOutputValidationV1(
-            schema_id=selected, issues=[ProviderOutputIssueV1(
-                category=category, field_path=longest, path_limited=False,
-            ) for _ in range(OUTPUT_DIAGNOSTIC_ISSUES)], truncated=False,
-        ))
-    return max(
-        (frame for frame in frames if schema_id is None or frame.schema_id == schema_id),
-        key=lambda frame: len(canonical_json(frame)),
     )

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Annotated, Literal
 
-from pydantic import Field, TypeAdapter
+from pydantic import Field
 
 from quotemem.core.identity import ULID, ArtifactId, ContentBindingDigest, IntegrityDigest
 from quotemem.core.semantic import HistoricalTimestamp as HistoricalTimestamp
@@ -24,9 +24,6 @@ PolicyReleaseRef = Annotated[
 ]
 EvidenceSnapshotRef = Annotated[
     ULID, RefSpec("evidence", ref_mode="snapshot_locator", target_forget_action="delete_owner")
-]
-RunSnapshotRef = Annotated[
-    ULID, RefSpec("run", ref_mode="snapshot_locator", target_forget_action="retain_locator")
 ]
 
 
@@ -67,18 +64,6 @@ class MessageRangeKeyV2(StrictModel):
 
 
 MessageRangeKey = MessageRangeKeyV1 | MessageRangeKeyV2
-_MESSAGE_KEY: TypeAdapter[MessageRangeKey] = TypeAdapter(
-    Annotated[MessageRangeKey, Field(discriminator="key_kind")],
-)
-
-
-def parse_message_key(raw: object) -> MessageRangeKey:
-    """Read an exact frozen coordinate variant without upgrading V1 bytes."""
-    return (
-        _MESSAGE_KEY.validate_json(raw)
-        if isinstance(raw, str)
-        else _MESSAGE_KEY.validate_python(raw)
-    )
 
 
 class SupportRangeKeyV1(StrictModel):
@@ -88,11 +73,6 @@ class SupportRangeKeyV1(StrictModel):
     trust_tier: Literal["verified", "reported", "inferred", "untrusted"]
     observed_at: HistoricalTimestamp
     evidence_id: EvidenceSnapshotRef
-
-
-RangeKeyV1 = Annotated[
-    MessageRangeKeyV1 | MessageRangeKeyV2 | SupportRangeKeyV1, Field(discriminator="key_kind"),
-]
 
 
 class GoverningExtractionV1(StrictModel):

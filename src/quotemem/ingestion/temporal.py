@@ -15,7 +15,8 @@ nor the system clock is an input to this module. An expression in another
 language gets the window its English equivalent gets when it is one of the
 closed phrases or forms of `temporal_lexicon`; a year of 2400 or more is never
 read as Gregorian. A day with a time of day ("next Tuesday at 3 pm") gets that
-day's window on the sender's calendar; the hour is not anchored.
+day's window on the sender's calendar; the hour is not anchored. "At that time" and
+"that year" name no date themselves: `quotemem.core.back_reference` reads them.
 """
 
 from __future__ import annotations

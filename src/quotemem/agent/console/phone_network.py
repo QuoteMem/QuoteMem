@@ -6,7 +6,6 @@ import hashlib
 import ipaddress
 import json
 import os
-import secrets
 import shutil
 import string
 import subprocess
@@ -20,7 +19,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
-from quotemem.core.platform_files import open_private_file, sync_directory
+from quotemem.core.platform_files import read_private, replace_private
 
 _ULA = ipaddress.IPv6Network("fd00::/8")
 _CAPTIVE = "captive"
@@ -234,27 +233,6 @@ def addresses() -> dict[str, Link]:
         return links
     except (OSError, ValueError, subprocess.SubprocessError):
         return {}
-
-
-def read_private(path: Path) -> bytes:
-    """Read an owner-only regular file without following links."""
-    with os.fdopen(open_private_file(path, os.O_RDONLY), "rb") as stream:
-        return stream.read()
-
-
-def replace_private(path: Path, data: bytes) -> None:
-    """Replace a private file without a window of broader access."""
-    stage = path.with_suffix("." + secrets.token_hex(12))
-    descriptor = open_private_file(stage, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
-    try:
-        with os.fdopen(descriptor, "wb") as stream:
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
-        stage.replace(path)
-        sync_directory(path.parent)
-    finally:
-        stage.unlink(missing_ok=True)
 
 
 def certificate(folder: Path, address: str) -> tuple[tuple[str, str], str]:

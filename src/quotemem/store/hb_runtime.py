@@ -22,7 +22,6 @@ import heavenbase as hb
 from heavenbase._initialization import configure_explicit_context
 from sqlalchemy import event
 
-from quotemem.core.errors import QuoteMemError
 from quotemem.core.platform_files import OWNER_LOCK_NAME as OWNER_LOCK_NAME
 from quotemem.core.platform_files import (
     ensure_private_directory,
@@ -32,6 +31,7 @@ from quotemem.core.platform_files import (
     validate_private_path,
 )
 from quotemem.store.log_checkpoint import LogCheckpoint
+from quotemem.store.store_witness import StoreWitness
 
 configure_explicit_context()
 
@@ -166,6 +166,24 @@ def verify_privacy(config: ConfigManager) -> None:
             raise RuntimeError(f"Unsafe HeavenBase configuration: {key} must be Boolean false")
 
 
+def default_privacy(config: ConfigManager) -> None:
+    """Turn the plaintext features and the extensions off in the defaults, in memory only."""
+    defaults = config.default["heavenbase"]
+    defaults["llm"]["cache"]["enabled"] = False
+    defaults["dashboard"]["assistant"]["session_log"] = False
+    defaults["extensions"]["default"] = []
+
+
+def reader_privacy(config: ConfigManager) -> None:
+    """Default and read back a configuration that only reads a store.
+
+    Its registry lives in the process and holds no saved setting, so the defaults decide
+    in every scope.
+    """
+    default_privacy(config)
+    verify_privacy(config)
+
+
 def force_privacy(config: ConfigManager, workspace_id: str) -> None:
     """Set and read back both actual scopes before any application workspace use."""
     for scope in (config.base_scope, f"{config.base_scope}.{workspace_id}"):
@@ -198,10 +216,13 @@ class _RuntimeCleanup:
     context_closed: bool = False
     terminal_failure: bool = False
     log: LogCheckpoint | None = None
+    witness: StoreWitness | None = None
 
     def close(self) -> None:
         if self.log is not None:
             self.log.close()
+        if self.witness is not None:
+            self.witness.close()
 
         def close_context() -> None:
             if self.terminal_failure:
@@ -245,6 +266,7 @@ class HBRuntime:
         workspace: Registered HeavenBase workspace using only memory.db.
         owner: Optional borrowed process owner, held beyond runtime shutdown.
         log: The checkpoints that empty ``memory.db``'s write-ahead log after a forget.
+        witness: Reads from ``memory.db`` itself whether it still is this owner's store.
     """
 
     root: Path
@@ -253,10 +275,12 @@ class HBRuntime:
     _keepers: list[sqlite3.Connection] = field(repr=False)
     owner: StorageOwner | None = field(default=None, repr=False)
     log: LogCheckpoint | None = field(default=None, repr=False)
+    witness: StoreWitness | None = field(default=None, repr=False)
     _cleanup: _RuntimeCleanup = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
-        self._cleanup = _RuntimeCleanup(self.context, self._keepers, log=self.log)
+        self._cleanup = _RuntimeCleanup(
+            self.context, self._keepers, log=self.log, witness=self.witness)
 
     def close(self) -> None:
         """Attempt Context and every keeper; retain each failed resource for retry."""
@@ -291,6 +315,7 @@ def open_runtime(
         The runtime whose lifetime the caller must close.
 
     Raises:
+        QuoteMemError: ``workspace_unsafe`` when the folder or a database cannot be private.
         RuntimeError: If privacy, SQLite mode, or database path checks fail.
         ValueError: If HeavenBase rejects the bootstrap or workspace identity.
     """
@@ -298,35 +323,14 @@ def open_runtime(
         raise ValueError("QuoteMem forbids HeavenBase plaintext cache and assistant-log workspaces")
     if owner is None:
         root = root.resolve()
-        if os.name == "nt":
-            root.parent.mkdir(parents=True, exist_ok=True)
-            try:
-                ensure_private_directory(root)
-            except QuoteMemError as error:
-                raise RuntimeError("QuoteMem storage root must have private permissions") from error
-        else:
-            root.mkdir(parents=True, exist_ok=True, mode=0o700)
-            if root.stat().st_mode & 0o077:
-                raise RuntimeError("QuoteMem storage root must have private permissions")
+        root.parent.mkdir(parents=True, exist_ok=True)
+        ensure_private_directory(root)
         for filename in ("hb-system.db", "memory.db"):
             path = root / filename
-            if os.name == "nt":
-                if path.exists():
-                    try:
-                        validate_private_path(path)
-                    except QuoteMemError as error:
-                        raise RuntimeError(
-                            f"QuoteMem database must have private permissions: {filename}"
-                        ) from error
-                else:
-                    descriptor = open_private_file(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-                    os.close(descriptor)
+            if path.exists():
+                validate_private_path(path)
             else:
-                if path.exists() and path.stat().st_mode & 0o077:
-                    raise RuntimeError(
-                        f"QuoteMem database must have private permissions: {filename}")
-                if not path.exists():
-                    path.touch(mode=0o600, exist_ok=False)
+                os.close(open_private_file(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
     else:
         root = root.parent.resolve() / root.name
         if owner.root != root:
@@ -338,9 +342,7 @@ def open_runtime(
     config = ConfigManager(root=str(root), setup=True)
     # Apply before binding the deferred Registry, so even initial defaults are safe.
     # QuoteMem never relies on HeavenBase's own defaults for these settings.
-    config.default["heavenbase"]["llm"]["cache"]["enabled"] = False
-    config.default["heavenbase"]["dashboard"]["assistant"]["session_log"] = False
-    config.default["heavenbase"]["extensions"]["default"] = []
+    default_privacy(config)
     pin_sqlite_provider(cast(dict[str, Any], config.default["heavenbase"]["db"]))
     context = Context(
         BootstrapSpec(str(root), workspace_id, backend, bootstrap["registry"]), config=config
@@ -391,7 +393,8 @@ def open_runtime(
         log.request()
         if owner is not None:
             owner.validate()
-        runtime = HBRuntime(root, context, workspace, keepers, owner, log)
+        witness = cleanup.witness = StoreWitness(root / "memory.db")
+        runtime = HBRuntime(root, context, workspace, keepers, owner, log, witness)
         runtime._cleanup = cleanup  # pyright: ignore[reportPrivateUsage]
         return runtime
     except BaseException:

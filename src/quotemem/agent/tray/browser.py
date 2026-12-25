@@ -32,6 +32,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final
 
+from quotemem.core.settings_table import child_environment
+
 WINDOW_SIZE: Final = "--window-size=1240,820"
 
 WINDOWS_BROWSERS: Final[tuple[tuple[str, tuple[str, ...]], ...]] = (
@@ -154,7 +156,8 @@ def file_browser_argv(
 
 
 def launch_detached(argv: Sequence[str]) -> None:
-    """Start ``argv`` on its own, with no standard streams and nothing waiting for it.
+    """Start ``argv`` on its own, with no standard streams, none of the service's keys and
+    nothing waiting for it.
 
     Raises:
         OSError: When the program cannot be started.
@@ -162,12 +165,13 @@ def launch_detached(argv: Sequence[str]) -> None:
     if sys.platform == "win32":
         subprocess.Popen(
             list(argv), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL, close_fds=True,
+            stderr=subprocess.DEVNULL, close_fds=True, env=child_environment(),
             creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP)
     else:
         subprocess.Popen(
             list(argv), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL, close_fds=True, start_new_session=True)
+            stderr=subprocess.DEVNULL, close_fds=True, env=child_environment(),
+            start_new_session=True)
 
 
 def can_show_window(environ: Mapping[str, str], *, platform: str | None = None) -> bool:

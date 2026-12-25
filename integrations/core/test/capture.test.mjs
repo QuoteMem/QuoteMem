@@ -14,7 +14,8 @@ import { CORE } from './helpers.mjs';
 
 const { buildJobs, localOffset, wireMessage } = await import(pathToFileURL(path.join(CORE, 'index.mjs')).href);
 
-const settings = { maxMessageChars: 4000, userId: 'quei', url: 'http://127.0.0.1:9' };
+import { tempDir } from './helpers.mjs';
+const settings = { stateDir: tempDir(), maxMessageChars: 4000, userId: 'quei', url: 'http://127.0.0.1:9' };
 const SAID = Date.UTC(2026, 10, 27, 23, 30); // Saturday 07:30 in Shanghai
 
 function inZone(zone, body) {

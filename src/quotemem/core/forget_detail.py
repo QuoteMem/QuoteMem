@@ -691,8 +691,8 @@ def breed_remainder(text: str, values: Sequence[str],
     return runs
 
 
-_EN_PLAIN: Final = frozenset({"i", "me", "my", "mine", "we", "us", "our", "ours", "a", "an",
-                              "the", "now"})
+EN_PLAIN: Final = frozenset({"i", "me", "my", "mine", "we", "us", "our", "ours", "a", "an",
+                             "the", "now"})
 """English words a quote may keep beside what a rewording states: who speaks, articles, "now"."""
 _HAN_PLAIN: Final = frozenset("我们的叫是有家名字养了只个位条")
 """Han characters a quote may keep beside what a rewording states: who speaks, and how a quote
@@ -716,7 +716,7 @@ def rest_told(text: str, ranges: Sequence[tuple[int, int]], statements: Sequence
         at = max(at, end)
     rest.append(text[at:])
     told = " ".join(statements)
-    english = {word.casefold() for word in re.findall(r"[A-Za-z0-9]+", told)} | _EN_PLAIN
+    english = {word.casefold() for word in re.findall(r"[A-Za-z0-9]+", told)} | EN_PLAIN
     _, chinese = _thing_words(detail.thing)
     others = {char for char in told if not char.isascii()} | _HAN_PLAIN | set("".join(chinese))
     return all(token.casefold() in english if token.isascii() else token in others

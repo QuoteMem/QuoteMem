@@ -11,9 +11,14 @@
     section: null,
     overview: null,
     overviewError: null,
+    revision: null,
     clients: null,
     users: null,
     user: null,
+    /* The rows of memories that any view has read, by id, and the number of times they were
+       dropped; an answer asked for under an earlier number is not kept (universe/media.js). */
+    memoryCache: {},
+    memoryGen: 0,
     events: [],
     lastSeq: 0,
     activityLoaded: false,
@@ -28,11 +33,9 @@
 
   /* Preferences ------------------------------------------------------------- */
   function pref(key, value) {
-    try {
-      if (value === undefined) { return window.localStorage.getItem("quotemem.console." + key); }
-      if (value === null) { window.localStorage.removeItem("quotemem.console." + key); }
-      else { window.localStorage.setItem("quotemem.console." + key, value); }
-    } catch (e) { /* storage may be unavailable */ }
+    var name = "quotemem.console." + key;
+    if (value === undefined) { return QMPrefs.getItem(name); }
+    QMPrefs.setItem(name, value);
     return null;
   }
   QM.pref = pref;
@@ -198,22 +201,28 @@
   }
 
   /* The picker. A one-user service (the default): its user, the one every app saves under,
-     then, in a group of their own, the other users the store holds that have memories ("not
-     written by your apps"), with their counts; with no such user (and none shown) the picker
-     is hidden. A multi-user service, or one that names no default user: every stored user. */
+     then, in groups of their own and with their counts, the datasets and the other users ("not
+     written by your apps") that hold memories: the store also keeps the name of one that was
+     erased or only asked for. With neither (and none shown) the picker is hidden. A multi-user
+     service, or one that names no default user: every stored user, then the datasets. */
+  function isDataset(u) { return QM.datasetOf(u.user_id) !== null; }
   function pickerUsers() {
     var def = state.multiUser ? null : state.defaultUser;
     var counts = state.otherCounts || {};
-    var others = (state.users || []).filter(function (u) {
-      return u.user_id !== def && (!def || counts[u.user_id] > 0 || u.user_id === state.user);
+    var datasets = [], others = [];
+    (state.users || []).forEach(function (u) {
+      if (u.user_id === def) { return; }
+      if (!(counts[u.user_id] > 0 || (state.chatDatasets && state.chatDatasets.has(u.user_id))
+          || u.user_id === state.user || (!def && !isDataset(u)))) { return; }
+      (isDataset(u) ? datasets : others).push(u);
     });
-    return { def: def, others: others, counts: counts };
+    return { def: def, datasets: datasets, others: others, counts: counts };
   }
   function updatePicker() {
     var name = state.section || "overview";
     var noUser = name === "agents" || name === "activity" || name === "cloud" || name === "settings";
     var listed = pickerUsers();
-    document.getElementById("user-pick").hidden = noUser || (listed.def ? !listed.others.length : listed.others.length < 2);
+    document.getElementById("user-pick").hidden = noUser || (!listed.datasets.length && (listed.def ? !listed.others.length : listed.others.length < 2));
   }
   QM.updatePicker = updatePicker;
 
@@ -221,18 +230,20 @@
     var select = document.getElementById("user-select");
     QM.clear(select);
     var listed = pickerUsers();
-    if (listed.def) {
-      var shown = (state.users || []).filter(function (u) { return u.user_id === listed.def; })[0];
-      select.appendChild(el("option", { value: listed.def, text: ((shown && shown.label) || listed.def) + " · " + t("user.default") }));
-      if (listed.others.length) {
-        select.appendChild(el("optgroup", { label: t("user.others") }, listed.others.map(function (u) {
-          var n = listed.counts[u.user_id];
-          return el("option", { value: u.user_id, text: (u.label || u.user_id) + (n > 0 ? " · " + QM.tn("user.n_memories", n) : "") });
-        })));
-      }
-    } else {
-      listed.others.forEach(function (u) { select.appendChild(el("option", { value: u.user_id, text: u.label || u.user_id })); });
+    function group(label, users) {
+      if (!users.length) { return; }
+      select.appendChild(el("optgroup", { label: label }, users.map(function (u) {
+        var n = listed.counts[u.user_id];
+        return el("option", { value: u.user_id, text: QM.userName(u.user_id) + (n > 0 ? " · " + QM.tn("user.n_memories", n) : "") });
+      })));
     }
+    if (listed.def) {
+      select.appendChild(el("option", { value: listed.def, text: QM.userName(listed.def) + " · " + t("user.default") }));
+    } else {
+      listed.others.forEach(function (u) { select.appendChild(el("option", { value: u.user_id, text: QM.userName(u.user_id) })); });
+    }
+    group(t("user.datasets"), listed.datasets);
+    if (listed.def) { group(t("user.others"), listed.others); }
     if (state.user) { select.value = state.user; }
     updatePicker();
   }
@@ -245,56 +256,109 @@
   function showUser(id) {
     state.user = id;
     try {
-      if (id) { window.sessionStorage.setItem(VIEW_USER, id); } else { window.sessionStorage.removeItem(VIEW_USER); }
+      if (id) { QMPrefs.tab.setItem(VIEW_USER, id); } else { QMPrefs.tab.removeItem(VIEW_USER); }
     } catch (e) { /* storage may be unavailable */ }
   }
   function shownBefore() {
-    try { return window.sessionStorage.getItem(VIEW_USER); } catch (e) { return null; }
+    try { return QMPrefs.tab.getItem(VIEW_USER); } catch (e) { return null; }
   }
 
   function setUser(id) {
     if (!id || id === state.user) { return; }
     showUser(id);
     pref("user", id);
-    var select = document.getElementById("user-select");
-    if (select.value !== id) { select.value = id; }
+    if (document.getElementById("user-select").value !== id) { renderUsers(); }
     QM.emit("user", id);
   }
   QM.setUser = setUser;
 
-  /* How many memories each other user holds (one listing each, read again when the users change
-     or after five minutes; at most OTHER_COUNTED users). */
+  /* How many memories each dataset and each other user holds (one listing each, read again when
+     the users change, one is erased, or after five minutes; at most OTHER_COUNTED other
+     users). A dataset that held none is counted at every read of the users: an import of the
+     command may be filling it, and an empty listing costs little. */
   var OTHER_COUNTED = 50;
+  function held(counts) {
+    var c = counts || {};
+    return (c.current || 0) + (c.past || 0) + (c.possibly_outdated || 0);
+  }
+  /* Every listing tells what its user holds now, so the picker never shows an older number
+     beside the list itself. */
+  function listed(told) {
+    var counts = state.otherCounts || {}, count = held(told.counts);
+    if (!(told.user in counts) || counts[told.user] === count) { return; }
+    counts[told.user] = count;
+    renderUsers();
+    QM.emit("users");
+  }
   var COUNTS_EVERY_MS = 300000;
   var countedFor = null;
   var countedAt = 0;
   function countOthers() {
     var def = state.multiUser ? null : state.defaultUser;
-    var others = (state.users || []).map(function (u) { return u.user_id; }).filter(function (id) {
-      return id !== def;
-    }).slice(0, OTHER_COUNTED);
-    var key = others.join("\n");
-    if (!def || (key === countedFor && Date.now() - countedAt < COUNTS_EVERY_MS)) { return Promise.resolve(); }
-    countedFor = key;
-    countedAt = Date.now();
-    return Promise.all(others.map(function (id) {
+    var users = state.users || [];
+    var counted = users.filter(isDataset).concat(!def ? [] : users.filter(function (u) {
+      return u.user_id !== def && !isDataset(u);
+    }).slice(0, OTHER_COUNTED));
+    var key = JSON.stringify(counted.map(function (u) { return [u.user_id, u.erased || 0]; }));
+    var all = key !== countedFor || performance.now() - countedAt >= COUNTS_EVERY_MS;
+    if (all) {
+      countedFor = key;
+      countedAt = performance.now();
+    } else {
+      var known = state.otherCounts; // null while the first count is under way
+      counted = !known ? [] : counted.filter(function (u) { return isDataset(u) && !known[u.user_id]; });
+      if (!counted.length) { return Promise.resolve(); }
+    }
+    return Promise.all(counted.map(function (u) {
+      var id = u.user_id;
       return QM.api.memories({ user_id: id, status: "all", limit: 1 }).then(function (data) {
-        var c = (data && data.counts) || {};
-        return [id, (c.current || 0) + (c.past || 0) + (c.possibly_outdated || 0)];
+        var count = held(data && data.counts);
+        if (count || !isDataset(u)) { return [id, count]; }
+        // A dataset can hold original messages even when none made a memory.
+        var request = { schema_version: 1, user_id: id, limit: 1 };
+        return QM.api.source("sessions", request).then(function (page) {
+          return [id, 0, page.sessions.length > 0];
+        }, function () { return [id, 0]; });
       }, function () { return [id, null]; });
     })).then(function (pairs) {
-      var counts = {};
-      pairs.forEach(function (p) { if (p[1] !== null) { counts[p[0]] = p[1]; } });
-      state.otherCounts = counts;
+      if (key !== countedFor) { return; }
+      if (all) {
+        state.otherCounts = {};
+        state.chatDatasets = new Set();
+      }
+      pairs.forEach(function (p) {
+        if (p[1] !== null) { state.otherCounts[p[0]] = p[1]; }
+        if (p[2]) { state.chatDatasets.add(p[0]); } else { state.chatDatasets.delete(p[0]); }
+      });
       renderUsers();
       QM.emit("users");
     });
   }
 
   var lastUsers = 0;
-  function loadUsers() {
-    lastUsers = Date.now();
+  /* A save or another read can answer first. Revisions grow within one service run. */
+  function overtaken(requested, revision) {
+    return requested !== state.revision &&
+      typeof revision === "number" && revision < state.revision;
+  }
+
+  /* The settings' revision, which the overview or a phone's user list brings. A new one means
+     that a switch was turned elsewhere: what the page holds may be hidden or shown now, so an
+     open drawer closes and every view reads again, as in `onPageShow`. */
+  function settingsAt(revision) {
+    if (typeof revision !== "number" || revision === state.revision) { return; }
+    var known = state.revision !== null;
+    state.revision = revision;
+    if (known) { QM.closeIdleOverlays(); QM.emit("page-restored"); }
+  }
+
+  /* With `count`, what each dataset and each other user holds is counted again at once. */
+  function loadUsers(count) {
+    var requested = state.revision;
+    lastUsers = performance.now();
+    if (count === true) { countedFor = null; }
     return QM.api.users().then(function (data) {
+      if (!overtaken(requested, data.revision)) { settingsAt(data.revision); }
       /* The store's users; the default user is listed too, first, before it has memories. */
       var stored = Array.isArray(data.users) ? data.users.filter(function (u) {
         return u && typeof u.user_id === "string";
@@ -324,40 +388,62 @@
   }
   QM.loadUsers = loadUsers;
 
-  /* Service state, shared by the banner, the rail and the overview */
+  /* Service state, shared by the banner, the rail and the overview: what stops it now, before
+     what an earlier answer said of it. `help` is the first cause's: where a person learns more
+     of it ("faults") or changes it ("caps"). */
   QM.serviceState = function (doc, error) {
-    if (error && error.code === "network_error") { return { kind: "unreachable" }; }
+    if (error && error.status !== 401) {
+      return { kind: error.starting ? "starting" : error.status ? "attention" : "unreachable",
+        reasons: [QM.describeError(error)] };
+    }
     if (!doc) { return { kind: "unknown" }; }
     var phase = doc.phase;
     if (phase === "probing" || phase === "opening") {
       var why = null;
       var probe = doc.probe || {};
       if (probe.ok === false && probe.code) {
-        why = t("state.probe_failed", { role: t("provider." + (probe.role === "embedding" ? "embedding" : "chat")), code: probe.code });
-        if (probe.hint) { why += " " + probe.hint; }
+        /* The hint is English. In another language its cause and the settings it names are said. */
+        why = t("state.check_failed", { role: t("provider." + (probe.part || "chat")), code: probe.code,
+          why: probe.hint && QM.i18n.lang === "en" ? probe.hint.replace(/\.?$/, ".")
+            : QM.faultText([probe.told]) + (probe.settings && probe.settings.length
+              ? t("state.look_at", { settings: probe.settings.join(", ") }) : "") });
       } else { why = t(phase === "probing" ? "state.probing" : "state.opening"); }
       return { kind: "starting", reasons: [why] };
     }
     if (phase === "stopping") { return { kind: "stopping", reasons: [t("state.stopping_line")] }; }
-    var reasons = [];
+    var reasons = [], help = null;
+    function because(why, where) { reasons.push(why); help = help || where || null; }
     var providers = doc.providers || {};
     ["chat", "embedding"].forEach(function (role) {
       var p = providers[role];
       if (p && p.consecutive_failures > 0) {
-        reasons.push(t("state.provider_failing", { role: t("provider." + role), code: p.last_failure || "?" }));
+        because(t("state.provider_failing", { role: t("provider." + (p.last_failure_part || role)), why: QM.faultText([p.last_failure_told]) }), "faults");
       }
     });
-    var spend = doc.spend;
-    if (spend && spend.exhausted) { reasons.push(t("state.spend_reached")); }
+    if (doc.spend && doc.spend.exhausted) { because(QM.capReached(doc.spend), "caps"); }
     var store = doc.store || {};
-    if (store.unavailable) { reasons.push(t("state.store_unavailable", { code: store.unavailable })); }
+    if (storeTrouble(store)) { because(storeTrouble(store), "faults"); }
     if (Array.isArray(store.quarantined_users) && store.quarantined_users.length) {
-      reasons.push(QM.tn("state.quarantined", store.quarantined_users.length));
+      because(QM.tn("state.quarantined", store.quarantined_users.length));
     }
     if (Array.isArray(store.forget_attention_users) && store.forget_attention_users.length) {
-      reasons.push(QM.tn("state.forget_attention", store.forget_attention_users.length));
+      because(QM.tn("state.forget_attention", store.forget_attention_users.length));
     }
-    return { kind: reasons.length ? "attention" : "running", reasons: reasons };
+    return { kind: reasons.length ? "attention" : "running", reasons: reasons, help: help };
+  };
+  /* What a reached cap of the day stops: Search embeds its question, and does so under a budget. */
+  QM.capReached = function (spend) { return t(spend.embeddings_spent ? "state.embeds_reached" : "state.spend_reached"); };
+  /* The store that cannot be read, or whose disk takes nothing new; null for a sound one. */
+  function storeTrouble(store) {
+    return store.unavailable ? t("state.store_unavailable", { why: QM.faultText([store.unavailable]) })
+      : store.disk ? t("state.store_refuses", { why: QM.faultText([store.disk]) }) : null;
+  }
+  QM.storeTrouble = storeTrouble;
+  function starting() { return state.starting || QM.serviceState(state.overview, state.overviewError).kind === "starting"; }
+  /* A page without a user: the store is still opening, or nobody has saved anything yet. */
+  QM.noUser = function (sign, title, line) {
+    return starting() ? QM.emptyState("refresh", t("state.starting"), t("memories.starting_line"))
+      : QM.emptyState(sign, title, line);
   };
 
   function renderRail() {
@@ -380,18 +466,18 @@
 
   function renderBanner() {
     var slot = QM.clear(document.getElementById("banner-slot"));
+    var s = QM.serviceState(state.overview, state.overviewError);
     if (state.overviewError && state.overviewError.status !== 401) {
       // The service can exit before reporting why the store did not open.
       var lostOpening = state.overviewError.code === "network_error" &&
         state.overview && state.overview.phase === "opening";
       slot.appendChild(el("div.banner.banner-danger", { role: "status" },
         el("div.banner-icon", icon("alert")),
-        el("div.banner-body", el("div.banner-title", { text: t("state.unreachable") }),
-          el("div.banner-line", { text: lostOpening ? t("state.opening_lost") : QM.describeError(state.overviewError) }))));
+        el("div.banner-body", el("div.banner-title", { text: t("state." + s.kind) }),
+          el("div.banner-line", { text: lostOpening ? t("state.opening_lost") : s.reasons[0] }))));
       return;
     }
     if (state.section === "overview") { return; }
-    var s = QM.serviceState(state.overview);
     if (s.kind === "starting" || state.starting) {
       slot.appendChild(el("div.banner.banner-starting", { role: "status" },
         el("div.banner-icon", el("span.spinner")),
@@ -403,27 +489,29 @@
 
   /* Polling ------------------------------------------------------------------- */
   var timer = null;
-  var lastOverview = 0, lastActivity = 0, lastTimes = 0;
+  var lastOverview = 0, lastActivity = 0, lastTimes = -Infinity;
   var inflight = { overview: false, activity: false };
 
   function refreshOverview() {
     if (inflight.overview) { return Promise.resolve(); }
+    var requested = state.revision;
     inflight.overview = true;
     return Promise.all([
       QM.api.overview().then(function (doc) {
-        if (typeof doc.now_ms === "number") { QM.clockSkew = doc.now_ms - Date.now(); }
+        if (doc.settings && overtaken(requested, doc.settings.revision)) { return; }
         var wasStarting = state.starting || QM.serviceState(state.overview).kind === "starting";
         state.overview = doc;
         state.overviewError = null;
+        if (doc.settings) { settingsAt(doc.settings.revision); }
         var kind = QM.serviceState(doc).kind;
         if (kind !== "starting") { state.starting = false; }
         if (wasStarting && kind !== "starting") { QM.emit("serving"); }
         /* Users the store could not list while it opened, and users that agents add later. */
-        if (kind !== "starting" && (!state.user || Date.now() - lastUsers >= 30000)) {
+        if (kind !== "starting" && (!state.user || performance.now() - lastUsers >= 30000)) {
           loadUsers().then(null, function () { return null; });
         }
       }, function (error) { state.overviewError = error; }),
-      QM.api.clients().then(function (data) { state.clients = data; }, function () { /* kept */ }),
+      QM.api.clients().then(function (data) { state.clients = data; lookForAdds(data); }, function () { /* kept */ }),
     ]).then(function () {
       inflight.overview = false;
       if (state.ended) { return; }
@@ -433,6 +521,20 @@
     });
   }
   QM.refreshOverview = refreshOverview;
+
+  /* "added": an agent, a command or an import has ended an Add since the last look; a phone,
+     which is told no numbers, takes every return to the page for one. `back`: the page was out
+     of sight meanwhile. Only then is a list on the screen read again, so that no row moves under
+     its reader; else it is read again when its section is opened next. */
+  var addsHeld = null, away = false;
+  function lookForAdds(data) {
+    var listed = Array.isArray(data.clients), back = away;
+    var ended = listed ? data.clients.reduce(function (sum, c) { return sum + (c.counts && c.counts.add || 0); }, 0) : null;
+    var more = listed ? addsHeld !== null && ended !== addsHeld : back;
+    addsHeld = ended;
+    away = false;
+    if (more) { QM.emit("added", back); }
+  }
 
   function refreshActivity() {
     if (inflight.activity) { return Promise.resolve(); }
@@ -459,7 +561,7 @@
   function tick(force) {
     if (state.ended) { return; }
     if (document.visibilityState !== "visible" && !force) { return; }
-    var now = Date.now();
+    var now = performance.now();
     if (force || now - lastOverview >= 5000) { lastOverview = now; refreshOverview(); }
     if ((state.section === "activity" || state.section === "overview") && (force || now - lastActivity >= 3000)) {
       lastActivity = now; refreshActivity();
@@ -469,7 +571,7 @@
   function startPolling() { if (!timer) { timer = setInterval(function () { tick(false); }, 1000); } }
   function stopPolling() { if (timer) { clearInterval(timer); timer = null; } }
   document.addEventListener("visibilitychange", function () {
-    if (document.visibilityState === "visible") { tick(true); }
+    if (document.visibilityState === "visible") { tick(true); } else { away = true; }
   });
 
   /* Coming back --------------------------------------------------------------- */
@@ -527,6 +629,7 @@
     warmShell();
     QM.api.on("session", sessionEnded);
     if (QM.memoryPhotos) { QM.memoryPhotos.wire(); }
+    QM.followAdds();
     QM.api.on("starting", function () {
       if (!state.starting) { state.starting = true; renderBanner(); }
     });
@@ -561,9 +664,8 @@
     }).then(function (doc) {
       state.linkRefused = false;
       state.overview = doc;
-      if (typeof doc.now_ms === "number") { QM.clockSkew = doc.now_ms - Date.now(); }
       return Promise.all([
-        QM.api.clients().then(function (c) { state.clients = c; }, function () { return null; }),
+        QM.api.clients().then(function (c) { state.clients = c; lookForAdds(c); }, function () { return null; }),
         loadUsers().then(null, function () { state.users = []; return null; }),
       ]);
     }).then(function () {
@@ -582,7 +684,7 @@
       if (error && error.status === 401) { sessionEnded(); return; }
       showScreen(function (card) {
         card.appendChild(el("img.screen-mark", { src: "logo.svg", alt: "", width: 64, height: 64 }));
-        card.appendChild(el("h1.screen-title", { text: t("state.unreachable") }));
+        card.appendChild(el("h1.screen-title", { text: t("state." + (error ? QM.serviceState(null, error).kind : "unreachable")) }));
         card.appendChild(el("p.screen-line", { text: QM.describeError(error) }));
         card.appendChild(el("button.btn.btn-primary", { type: "button", on: { click: function () { location.reload(); } } },
           icon("refresh"), el("span", { text: t("common.retry") })));
@@ -590,6 +692,7 @@
     });
   }
 
+  QM.on("listed", listed);
   QM.on("lang", function () {
     updateTitle();
     renderUsers();

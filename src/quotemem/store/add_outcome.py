@@ -3,7 +3,9 @@
 A request's first result is the copied ``add_outcome:{scope}:{request_key}``
 control, written by its completing owner before release and visible only
 once that owner succeeded. It never changes after that first completion, so an
-exact resend returns the same six counts. ``completion_requests`` splits
+exact resend returns the same six counts; only a request whose messages wait
+(``add_waiting``, ``store.set_aside``) gets another result, from the owner that reads
+them again. ``completion_requests`` splits
 an owner's frozen prefix into the requests it completes and those an earlier
 owner froze; ``owner_positions`` reads every position the owner settled from its
 durable records; the attribution (``core/add_outcome.attribute_outcomes``)
@@ -15,24 +17,31 @@ interrupted invocation stored but never attached, which its owner then attaches.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from itertools import batched
+from itertools import batched, chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
-from quotemem.core.add_outcome import AddCompletionRecordV1, CompletedAddOutcomeV1, PositionOutcome
+from quotemem.core.add_outcome import (
+    AddCompletionRecordV1,
+    AddWaitingV1,
+    CompletedAddOutcomeV1,
+    PositionOutcome,
+)
+from quotemem.core.admission import session_request_family
 from quotemem.core.commit_plan import CommitJournalV1
 from quotemem.core.controls import ControlRowV1
 from quotemem.core.entities import MemorySnapshotV2, PositionKey, QuoteSpanV1, ReasonCode
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.extraction_records import ErasedProposalV1
+from quotemem.core.forget_remainder import remainder_text
 from quotemem.core.identity import ArtifactId, ContentBindingDigest, control_id
 from quotemem.core.outcome_table import outcome_rule
 from quotemem.core.proposal import ProposalV2
 from quotemem.core.query import ScopeV1
 from quotemem.core.readmission import admitted_request_ids
-from quotemem.core.run_inputs import SessionDurableRunInputV1
+from quotemem.core.run_inputs import PrivacyPosition, SessionDurableRunInputV1
 from quotemem.ingestion.authorization import check_add_grant
 from quotemem.store.extraction_erasure import erased_extraction_records
 from quotemem.store.metadata import StrictModel
@@ -86,12 +95,95 @@ def _result_is_visible(
     ):
         raise QuoteMemError("binding_mismatch", "Add result lost its completion owner")
     if value.state == "skipped":
-        # An operator skipped the owner's quarantined cycle: the owner failed
-        # ``input_abandoned`` in the same transaction (``store.quarantine_skip``).
+        # The owner was set aside: it failed ``input_abandoned`` in the same transaction
+        # (``store.set_aside``).
         if (owner["status"], owner["failure_code"]) != ("failed", "input_abandoned"):
             raise QuoteMemError("binding_mismatch", "A skipped Add result lost its skipped owner")
         return True
     return (owner["status"], owner["stage"]) == ("succeeded", "release")
+
+
+def waiting_add(writer: Writer, scope: ScopeV1, key: str) -> AddWaitingV1 | None:
+    """What of a request waits to be read again (``store.set_aside``), or None."""
+    raw = writer.get_control(f"add_waiting:{scope.scope_id}:{key}")
+    return None if raw is None else waiting_value(raw)
+
+
+def waiting_value(raw: Mapping[str, Any]) -> AddWaitingV1:
+    """The waiting record of one stored ``add_waiting`` row."""
+    value = ControlRowV1.model_validate(raw).value
+    if not isinstance(value, AddWaitingV1):
+        raise QuoteMemError("binding_mismatch", "A waiting record changed its contract")
+    return value
+
+
+def words_left(writer: Writer, waiting: AddWaitingV1) -> bool:
+    """Whether anything of the waiting parts may still be read, or a deletion or a forget
+    took all of it."""
+    return any(
+        row is not None and row["state"] == "active" and remainder_text(
+            row["text"], row["byte_start"],
+            ((span["byte_start"], span["byte_end"]) for span in row["withheld_spans"] or ()))
+        for row in writer.get_rows("evidence", waiting.evidence_ids))
+
+
+def words_taken_since(writer: Writer, scope_id: str, at: int) -> bool:
+    """Whether a deletion or a forget changed what may be read of the scope at ``at`` or
+    later."""
+    return any(row is not None and row["updated_at"] >= at for row in (
+        writer.get_control(f"erase_epoch:{scope_id}"),
+        writer.get_control(f"consent_epoch:{scope_id}")))
+
+
+def _waiting_rows(writer: Writer, scope: ScopeV1) -> Iterator[dict[str, Any]]:
+    reader = writer.indexed_reader()
+    after: str | None = None
+    while rows := reader.scope_family_controls("add_waiting", scope.scope_id, after=after):
+        yield from rows
+        after = rows[-1]["key"]
+
+
+def waiting_of(writer: Writer, scope: ScopeV1) -> list[AddWaitingV1]:
+    """The user's requests with messages that wait to be read again or to be checked."""
+    return [waiting_value(raw) for raw in _waiting_rows(writer, scope)]
+
+
+def left_unread(writer: Writer, scope: ScopeV1, owner_run_id: str) -> bool:
+    """Whether the owner ended with messages it could not read."""
+    return any(raw["updated_by_run_id"] == owner_run_id and raw["value"]["evidence_ids"]
+               for raw in _waiting_rows(writer, scope))
+
+
+def later_add_read(writer: Writer, scope: ScopeV1, since: int) -> bool:
+    """Whether the owner that completed last began after ``since`` and read a new Add: one
+    whose first result it wrote, and nothing of which waits."""
+    raw = writer.get_control(f"add_completion:{scope.scope_id}")
+    if raw is None:
+        return False
+    owner = writer.get_row("run", raw["value"]["owner_run_id"])
+    if owner is None or owner["status"] != "succeeded" or owner["created_at"] <= since:
+        return False
+    record = writer.read_logical(raw["value"]["result_ref"], "result_index")
+    return isinstance(record, AddCompletionRecordV1) and any(
+        not request.unread and result is not None and result["version"] == 0
+        for request in record.completed_requests
+        for result in [writer.get_control(f"add_outcome:{scope.scope_id}:{request.request_key}")])
+
+
+def retried_add(writer: Writer, scope: ScopeV1, owner_run_id: str) -> AddWaitingV1 | None:
+    """The waiting request the owner was admitted to read again, or did, or None for an owner
+    of newly ordered requests."""
+    return next((waiting_value(raw) for raw in _waiting_rows(writer, scope)
+                 if raw["value"]["owner_run_id"] == owner_run_id), None)
+
+
+def completes(writer: Writer, scope: ScopeV1, key: str, owner_run_id: str) -> bool:
+    """Whether a request is the owner's to complete: it has no visible result, or the owner
+    was admitted to read what waits of it."""
+    if completed_result(writer, scope, key) is None:
+        return True
+    waiting = waiting_add(writer, scope, key)
+    return waiting is not None and waiting.owner_run_id == owner_run_id
 
 
 def read_add_outcome(
@@ -115,6 +207,17 @@ def read_add_outcome(
         ):
             raise QuoteMemError("binding_mismatch", "Add result changed its durable receipt")
         return completed_result(writer, scope, selected.request_key)
+
+
+def is_read_again(writer: Writer, scope: ScopeV1, receipt: AddReceipt) -> bool:
+    """Whether the owner that read the request's waiting messages has written its next result
+    and not released yet: the earlier one is replaced, the next one not visible."""
+    with writer.mutex:
+        run = writer.get_row("run", receipt.run_id)
+        selected = None if run is None else writer.read_logical(run["input_ref"], "run_input")
+        return isinstance(selected, SessionDurableRunInputV1) and writer.get_control(
+            f"add_outcome:{scope.scope_id}:{selected.request_key}") is not None and (
+            completed_result(writer, scope, selected.request_key) is None)
 
 
 def read_completed_add(
@@ -144,6 +247,35 @@ def read_admitted_add(
     return None
 
 
+def read_waiting_add(
+    writer: Writer, scope: ScopeV1, session_id: str, request_id: str,
+) -> AddWaitingV1 | None:
+    """What of one acknowledged Add waits to be read again, under its own id or a
+    re-admission's, also while its next result has no reader yet. The caller holds the
+    Writer mutex and has already checked its grant."""
+    return next((found for admitted in admitted_request_ids(request_id) if (
+        found := waiting_add(writer, scope, request_key(
+            writer, scope, session_id, admitted))) is not None), None)
+
+
+def received_privacy(
+    writer: Writer, scope: ScopeV1, session_id: str, request_id: str,
+) -> PrivacyPosition | None:
+    """The position of the privacy-data switch that the receipt of an ordered Add keeps; None
+    when it keeps none.
+
+    Raises:
+        QuoteMemError: ``binding_mismatch`` when the request has no receipt.
+    """
+    with writer.mutex:
+        run = writer.indexed_reader().latest_run(
+            "session_ingestion", session_request_family(scope, session_id, request_id))
+        receipt = None if run is None else writer.read_logical(run["input_ref"], "run_input")
+        if not isinstance(receipt, SessionDurableRunInputV1):
+            raise QuoteMemError("binding_mismatch", "An extracted Add lost its receipt")
+        return receipt.privacy_data
+
+
 type RequestCoordinate = tuple[str, str]
 """One accepted request: ``(session_id, request_id)``."""
 
@@ -157,7 +289,8 @@ class OwnerRequests:
         order: Each request's reception position, its ordering commit and
             coordinates, by receipt identity.
         sources: Each prefix Evidence row's request, by Evidence id.
-        pending: The requests without a visible result: this owner completes them.
+        pending: The requests without a visible result, and the one it reads again: this
+            owner completes them.
         finished: The requests whose first result an earlier owner froze.
         cause: The newest pending request in reception order, the Add whose
             processing caused this owner's effects; None when it completes none.
@@ -169,6 +302,10 @@ class OwnerRequests:
     pending: frozenset[ContentBindingDigest]
     finished: frozenset[ContentBindingDigest]
     cause: ContentBindingDigest | None
+
+    def parts_of(self, key: str) -> list[str]:
+        """The Evidence parts of one prefix request."""
+        return [part for part, request in self.sources.items() if request == key]
 
     def newest(self, evidence_ids: Iterable[str]) -> ContentBindingDigest:
         """Return the newest request among one position's own source spans.
@@ -193,15 +330,75 @@ class OwnerRequests:
         return max(requests, key=self.order.__getitem__)
 
 
+def _with_visible_results(
+    writer: Writer, scope: ScopeV1, keys: Iterable[ContentBindingDigest], *,
+    check: Callable[[], None],
+) -> set[ContentBindingDigest]:
+    """The requests among ``keys`` that have a visible result, read outside the Writer mutex.
+
+    Whether a request's result is visible is a function of its result row and that
+    row's owner Run. It is kept per request while the journal proves both unchanged,
+    so an Add reads the rows of the requests whose state may have changed, not the
+    result of every earlier request of its scope.
+    """
+    finished: set[ContentBindingDigest] = set()
+    memo = writer.binding_memo()
+    unread: list[ContentBindingDigest] = []
+    for key in keys:
+        kept = memo.lookup(("add-result-visible", scope.scope_kind, scope.scope_id, key))
+        if kept is MISSING:
+            unread.append(key)
+        elif kept:
+            finished.add(key)
+    for batch in batched(unread, 128):
+        check()
+        token = writer.storage_epoch
+        identities = [control_id(f"add_outcome:{scope.scope_id}:{key}") for key in batch]
+        controls = writer.get_rows("control", identities)
+        results = {key: _bound_result(row, key)
+                   for key, row in zip(batch, controls, strict=True) if row is not None}
+        owner_ids = list(dict.fromkeys(result.completed_by_run_id for result in results.values()))
+        owners = dict(zip(owner_ids, writer.get_rows("run", owner_ids), strict=True))
+        for key, identity in zip(batch, identities, strict=True):
+            result = results.get(key)
+            visible = result is not None and _result_is_visible(
+                scope, result, owners[result.completed_by_run_id])
+            proof = [MEMBERSHIP_ANY, ("control", identity)]
+            if result is not None:
+                proof.append(("run", result.completed_by_run_id))
+            memo.store(("add-result-visible", scope.scope_kind, scope.scope_id, key),
+                       token, proof, visible, value_bytes=64)
+            if visible:
+                finished.add(key)
+    return finished
+
+
+def stored_adds(
+    writer: Writer, scope: ScopeV1, requests: Iterable[RequestCoordinate],
+) -> set[RequestCoordinate]:
+    """Those acknowledged Adds of one scope that have a result, as `read_admitted_add` finds
+    it; read outside the Writer mutex. The caller has already checked its grant."""
+    writer.probe_storage_owner()
+    keys = {(session_id, request_id): [
+        request_key(writer, scope, session_id, admitted)
+        for admitted in admitted_request_ids(request_id)]
+        for session_id, request_id in requests}
+    visible = _with_visible_results(
+        writer, scope, dict.fromkeys(chain.from_iterable(keys.values())),
+        check=writer.probe_storage_owner)
+    return {request for request, own in keys.items() if not visible.isdisjoint(own)}
+
+
 def completion_requests(
     writer: Writer, scope: ScopeV1, receipts: Iterable[FinalizeReceipt], *,
-    check: Callable[[], None],
+    check: Callable[[], None], retried: AddWaitingV1 | None = None,
 ) -> OwnerRequests:
     """Split an owner's frozen prefix into the requests it completes and frozen ones.
 
     A request without a visible first result is pending: this owner completes
     it. A request an earlier succeeded owner completed keeps its result, which
-    froze at that first completion.
+    froze at that first completion. A request set aside keeps its result for every
+    owner but the one admitted to read it again.
 
     Args:
         writer: The sole Writer, read outside its mutex.
@@ -209,6 +406,7 @@ def completion_requests(
         receipts: Every accepted request at or below the owner's receipt cutoff
             (``inspect_finalize_receipts(...).past``).
         check: Caller lifetime check between reads.
+        retried: The waiting request this owner was admitted for (`retried_add`).
 
     Returns:
         The split, with each request's reception order and Evidence rows.
@@ -235,39 +433,9 @@ def completion_requests(
         for part in receipt.parts:
             if sources.setdefault(part.object_id, key) != key:
                 raise QuoteMemError("parity_mismatch", "Owner prefix repeats a source row")
-    finished: set[ContentBindingDigest] = set()
-    # Whether a request's result is visible is a function of its result row and that
-    # row's owner Run. It is kept per request while the journal proves both unchanged,
-    # so an Add reads the rows of the requests whose state may have changed, not the
-    # result of every earlier request of its scope.
-    memo = writer.binding_memo()
-    unread: list[ContentBindingDigest] = []
-    for key in order:
-        kept = memo.lookup(("add-result-visible", scope.scope_kind, scope.scope_id, key))
-        if kept is MISSING:
-            unread.append(key)
-        elif kept:
-            finished.add(key)
-    for batch in batched(unread, 128):
-        check()
-        token = writer.storage_epoch
-        identities = [control_id(f"add_outcome:{scope.scope_id}:{key}") for key in batch]
-        controls = writer.get_rows("control", identities)
-        results = {key: _bound_result(row, key)
-                   for key, row in zip(batch, controls, strict=True) if row is not None}
-        owner_ids = list(dict.fromkeys(result.completed_by_run_id for result in results.values()))
-        owners = dict(zip(owner_ids, writer.get_rows("run", owner_ids), strict=True))
-        for key, identity in zip(batch, identities, strict=True):
-            result = results.get(key)
-            visible = result is not None and _result_is_visible(
-                scope, result, owners[result.completed_by_run_id])
-            proof = [MEMBERSHIP_ANY, ("control", identity)]
-            if result is not None:
-                proof.append(("run", result.completed_by_run_id))
-            memo.store(("add-result-visible", scope.scope_kind, scope.scope_id, key),
-                       token, proof, visible, value_bytes=64)
-            if visible:
-                finished.add(key)
+    finished = _with_visible_results(writer, scope, order, check=check)
+    if retried is not None:
+        finished.discard(retried.request_key)
     pending = order.keys() - finished
     return OwnerRequests(
         keys=MappingProxyType(keys), order=MappingProxyType(order),
@@ -438,8 +606,10 @@ def record_add_completion(
     ``add_completion:{scope}`` bookkeeping that release validates, and the owner
     Run's ``result_ref``; the owner moves to ``release``. The results stay
     invisible until release settles the owner (``completed_result``), and a result
-    an earlier owner froze is never replaced. Repeating the same record writes
-    nothing.
+    an earlier owner froze is never replaced, except the one of a request this owner was
+    admitted to read again. What the owner could not read either is written beside its
+    request's result (``add_waiting``); what it read waits no more. Repeating the same
+    record writes nothing.
 
     Args:
         writer: The sole Writer.
@@ -461,7 +631,9 @@ def record_add_completion(
             ``lease_lost`` for a lost cycle.
     """
     from quotemem.core.controls import AddCompletionV1, FinalizeBudgetV2, HeldFinalizeLeaseV1
+    from quotemem.store.owner_pause import paused_index
     from quotemem.store.request_completion import read_budget
+    from quotemem.store.set_aside import waiting_row
     from quotemem.store.writer import RowWrite
 
     staged: ArtifactId | None = None
@@ -515,9 +687,23 @@ def record_add_completion(
         owner = ticket.owner_run_id
         rows: list[RowWrite] = []
         for request in record.completed_requests:
-            if completed_result(writer, scope, request.request_key) is not None:
+            if not completes(writer, scope, request.request_key, owner):
                 raise QuoteMemError("operation_conflict",
                                     "An earlier owner already froze this result")
+            held = writer.get_control(f"add_waiting:{scope.scope_id}:{request.request_key}")
+            earlier = None if held is None else waiting_value(held)
+            if request.unread or earlier is not None:
+                pause = paused_index(writer, owner) if request.unread else None
+                failure = None if pause is None else pause[1].provider_failure
+                rows.append(waiting_row(writer, scope, AddWaitingV1(
+                    request_key=request.request_key, evidence_ids=request.unread,
+                    since=run["created_at"] if earlier is None else earlier.since, tried_at=now,
+                    tries=1 if earlier is None else earlier.tries, stage="extract",
+                    error_class=None if failure is None else failure.error_class,
+                    status=None if failure is None else failure.attempts[-1].status_code,
+                    owner_run_id=None if earlier is None else owner, items=request.items,
+                    unchecked=None if earlier is None else earlier.any_part,
+                ), owner, now))
             rows.append(_owned_control(
                 writer, f"add_outcome:{scope.scope_id}:{request.request_key}",
                 CompletedAddOutcomeV1(

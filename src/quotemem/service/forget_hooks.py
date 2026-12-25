@@ -11,7 +11,6 @@ Payloads hold ids and coordinates, never stored text, unless a field says so.
 from __future__ import annotations
 
 import logging
-import os
 import threading
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
@@ -27,16 +26,18 @@ from quotemem.core.technical_types import (
     ReadSource,
     UserReadSubject,
 )
+from quotemem.decide.book import DECISION_FAMILY
 from quotemem.forget.parse_reply import RequestAnswer
 
 if TYPE_CHECKING:
+    from quotemem.core.controls import ForgetAddRangeV1
     from quotemem.core.identity import ContentBindingDigest
     from quotemem.core.message_offsets import MessageOffsets
     from quotemem.forget.request_record import ParsedRequest
+    from quotemem.service.request_key import RequestSpan
     from quotemem.store.forget_ledger import TurnRequestV1
     from quotemem.store.indexed import IndexedReader
     from quotemem.store.metadata import StrictModel
-    from quotemem.store.writer import CommittedRows
 
 _log = logging.getLogger(__name__)
 
@@ -104,9 +105,9 @@ class HookStore(Protocol):
         ...
 
 
-CONTROL_FAMILIES: set[str] = set()
-"""The Control key prefixes (``<family>:``) a hook may write through `HookStore`; the runtime's
-registration fills it."""
+CONTROL_FAMILIES: set[str] = {f"{DECISION_FAMILY}:"}
+"""The Control key prefixes (``<family>:``) written through `HookStore`: the readings of a
+decision (``decide.book``), which no hook owns, and what the runtime's registration adds."""
 
 
 # Payloads ---------------------------------------------------------------------------------
@@ -127,8 +128,6 @@ class Take:
     revision_id: str | None
     whole: bool
     withheld: tuple[SpanRef, ...] = ()
-    anchor_entity_id: str | None = None
-    """The entity the memory is anchored to."""
     about_entity_ids: tuple[str, ...] = ()
     """The other entities the memory is about."""
 
@@ -139,17 +138,6 @@ class Kept:
 
     memory_id: str
     reason: str
-
-
-@dataclass(frozen=True, slots=True)
-class PickVote:
-    """The pick votes on one memory: votes for taking it, of all votes cast."""
-
-    memory_id: str
-    votes_for: int
-    votes_total: int
-    quote: SpanRef | None = None
-    has_quote_span: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -177,8 +165,10 @@ class PrepareFacts:
     withheld: tuple[SpanRef, ...] = ()
     """The sentences the plan withholds apart from any memory it takes."""
     kept: tuple[Kept, ...] = ()
+    offered: tuple[str, ...] = ()
+    """The memories the request offers a change of. Its votes, and not the kernel, say whether a
+    value they give is what was asked."""
     part_marked: tuple[str, ...] = ()
-    pick_votes: tuple[PickVote, ...] = ()
     name_row_ids: tuple[str, ...] = ()
     secret_refs: tuple[str, ...] = ()
     user_names: tuple[UserName, ...] = ()
@@ -230,15 +220,6 @@ class ArmEvent:
 
 
 @dataclass(frozen=True, slots=True)
-class RowRef:
-    """One stored row: its table, id and the commit that wrote it."""
-
-    table: str
-    object_id: str
-    seq: int
-
-
-@dataclass(frozen=True, slots=True)
 class ArmResult:
     """What an ``on_arm`` hook found at the arm point."""
 
@@ -255,6 +236,8 @@ class RemainRef:
     kind: str
     count: int = 1
     part_id: str | None = None
+    spans: tuple[tuple[int, int], ...] = ()
+    """The bytes of the message that show it. Empty: somewhere in it."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -290,7 +273,15 @@ class Veto:
 
     clear: bool = True
     remains: tuple[RemainRef, ...] = ()
+    """What the hook names; beside a clear verdict only what stays as another fact."""
     kind: IncompleteKind | None = None
+    unsaid: bool = False
+    """One hook did not clear and named nothing, beside others that did (`silent`)."""
+
+    @property
+    def silent(self) -> bool:
+        """Whether a hook gave no answer: it did not clear and named nothing."""
+        return not self.clear and (self.unsaid or not self.remains)
 
 
 VETO_CLEAR = Veto()
@@ -311,86 +302,6 @@ class VerdictInput:
     store: HookStore | None = None
     kept_values: tuple[SpanRef, ...] = ()
     """Exact byte ranges of short numbers the confirmation found belong to other facts."""
-
-
-@dataclass(frozen=True, slots=True)
-class Rewording:
-    """A memory's statement replaced by a substitution, by id."""
-
-    memory_id: str
-    substitution: str
-    """The new statement (text)."""
-
-
-@dataclass(frozen=True, slots=True)
-class ApplyRequest:
-    """What a plan executor asks the apply to do, all by id."""
-
-    take: tuple[str, ...] = ()
-    withheld: tuple[SpanRef, ...] = ()
-    rewordings: tuple[Rewording, ...] = ()
-    asks: tuple[str, ...] = ()
-    which_one: tuple[str, ...] = ()
-
-
-@dataclass(frozen=True, slots=True)
-class PlanInput:
-    """The forget request a planner plans."""
-
-    scope_id: str
-    route: Route
-    request_ref: str
-    """The request's own reference: ``<client session>:<request id>``."""
-    read_seq: int
-    statements: tuple[str, ...]
-    """The request's statements (text)."""
-    store: HookStore | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class AnchorSlot:
-    """A slot of a row about to be written that names an entity, with the resolved one."""
-
-    row_ref: str
-    slot: str
-    entity_id: str | None
-
-
-@dataclass(frozen=True, slots=True)
-class CandidateSlots:
-    """An extraction candidate a component commit writes: where the extraction reply put it,
-    and the entity each anchor slot of its proposal resolved to, in slot order."""
-
-    position_key: tuple[str, int, int]
-    """(owner run id, unit number, position)."""
-    extraction_ref: str
-    position: int
-    anchors: tuple[str | None, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class CommitFieldsInput:
-    """The rows a commit is about to write, for field builders (run before the transaction)."""
-
-    scope_id: str
-    rows: tuple[RowRef, ...]
-    anchors: tuple[AnchorSlot, ...]
-    quote_text: Callable[[SpanRef], str]
-    """Reads the text of a quote span (text, for builders that need it)."""
-    user_names: Callable[[], tuple[str, ...]]
-    """Reads the user's names (text), when a builder needs them."""
-    candidates: tuple[CandidateSlots, ...] = ()
-    """The candidates of a component commit (empty for any other commit)."""
-    revision_positions: Mapping[str, tuple[str, int, int]] = field(
-        default_factory=dict[str, tuple[str, int, int]])
-    """By revision row ref, the position of the candidate it writes, when that candidate's row
-    is in the same commit."""
-    written: tuple[tuple[str, Mapping[str, object]], ...] = ()
-    """The post-image of every row the commit writes, by kind, in write order (entity and
-    entity_name rows with their mint keys, items, revisions, candidates with their proposal
-    refs)."""
-    store: HookStore | None = None
-    """The store, for reads (a builder writes nothing itself)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -427,18 +338,6 @@ class CommitFilterInput:
 
 
 @dataclass(frozen=True, slots=True)
-class LocalInput:
-    """The forget answer whose ``local`` field a hook fills."""
-
-    route: Route
-    scope_id: str
-    plan_ref: str | None
-
-
-type LocalValue = Literal["checked", "unchecked", "hits"]
-
-
-@dataclass(frozen=True, slots=True)
 class SentenceParse:
     """What an Add does with the facts of one sentence the request readers picked in a fresh
     user source: none stored (``refuses``: a settled request), stored hidden from recall
@@ -451,7 +350,7 @@ class SentenceParse:
     hidden: bool = False
     decision_id: str | None = None
     asked: tuple[tuple[int, int], ...] = ()
-    """The characters of other sentences in which the source gives what a request asks about."""
+    """The targets and limits the request marks in this source, in its sentence or outside it."""
     unanswered: bool = False
     """No reader answered this sentence. Admission must wait for a reading."""
 
@@ -489,9 +388,6 @@ class AddReadSource:
     request_id: str
     ordinal: int
     previous: Callable[[], str | None] = field(repr=False)
-
-    include_pending: bool = False
-    """Only recall asks for a pending sentence's own range, without any asked quotes."""
 
     def slot(self, bind: Callable[[str, object], str]) -> str:
         """The Add position its reading was admitted at (`add_read_slot`)."""
@@ -539,6 +435,38 @@ class AskedWords:
     """Message in the Add that supplied this request."""
     at: AskedAt | None = field(default=None, repr=False)
     """Where that message says it; None when no parse read it."""
+    reading: ReadRequest | None = field(default=None, repr=False)
+    """What the parse read of it; None when nothing but its words is known."""
+    command: str | None = field(default=None, repr=False)
+    """The part of its message it is made with; None when its words do not all stand there."""
+    context: str | None = field(default=None, repr=False)
+    """Its message, when it says more of this request than the sentence that asks."""
+    record: str | None = None
+    """The forget record it was opened under."""
+
+    @property
+    def part_only(self) -> bool:
+        return self.reading is not None and self.reading.part_only
+
+    @property
+    def separate(self) -> bool:
+        """Whether a limit stands outside its words: it limits what may be taken."""
+        return self.command is not None and self.at is not None and bool(self.at.places.limits)
+
+    @property
+    def selects(self) -> bool:
+        """Whether a limit inside the words of a whole object says which memories are meant.
+
+        Such a time, place or person is no detail of a row: the rows it selects go to the
+        effect votes as they are, and nothing is cut from them.
+        """
+        return (self.whole and self.command is not None and self.reading is not None
+                and bool(self.reading.scope) and not self.separate)
+
+    def asks_at(self, ordinal: int, start: int, end: int) -> bool:
+        """Whether these bytes of a message of its Add are among those it asks with."""
+        return ordinal == self.ordinal and self.at is not None and any(
+            low < end and start < high for low, high in self.at.places.asked)
 
 
 @dataclass(frozen=True, slots=True)
@@ -642,6 +570,27 @@ class ReadRequest:
     """The votes did not agree on ``kind``: the store chose it (``rules.chosen_kind``)."""
     mostly_whole: bool = False
     """More votes read it as asking for all of a thing than for one detail of it."""
+    siblings: tuple[tuple[int, int], ...] = ()
+    """The bytes of what the other requests of its sentence ask for."""
+    target: int | None = None
+    """The first byte of what a later request of its sentence asks for; None for the first."""
+    repeats: RequestSpan | None = None
+    """The ``span`` of the request of its message that already asks for the same."""
+    again: tuple[tuple[int, int], ...] = ()
+    """The bytes with which later requests of its message ask for the same."""
+    unheard: bool = False
+    """Unsettled as the provider gave no answer, and no reader called it a request."""
+
+    @property
+    def refused(self) -> bool:
+        """Whether the provider refuses to read it, so that no later read hears more."""
+        return self.unheard and self.reason == "refused"
+
+    @property
+    def span(self) -> RequestSpan:
+        """What its key is minted over: its sentence, and which request of it this is."""
+        sentence = self.sentence.byte_start, self.sentence.byte_end
+        return sentence if self.target is None else (*sentence, self.target)
 
     @property
     def settled(self) -> bool:
@@ -681,6 +630,7 @@ class AddReadRequest:
         entry: Its kept reading.
         context: The context coordinate the message was read in.
         reading: What the planner reads; None when its words can no longer be read.
+        beside: Its sentence asks for something else too, settled or not.
     """
 
     message_ordinal: int
@@ -689,6 +639,7 @@ class AddReadRequest:
     entry: TurnRequestV1
     context: ContentBindingDigest
     reading: ReadRequest | None
+    beside: bool
 
 
 # Hook signatures ----------------------------------------------------------------------------
@@ -714,60 +665,24 @@ class ReadRequests(Protocol):
     ) -> tuple[str, tuple[ReadRequest, ...]] | None: ...
 
 
-@dataclass(frozen=True, slots=True)
-class RequestRange:
-    """A request or pending sentence in one user message, as UTF-8 byte offsets in it:
-    ``[start, end)`` the request, ``[end, stop)`` what the user told with it in its sentence,
-    ``asked`` its asked quotes (empty for a pending sentence), ``separate`` a
-    qualifier outside those quotes in the same authenticated message. ``topic``: it asks
-    for all of a thing, or the readers did not agree what it asks for (``rules.asks_topic``);
-    ``kind``: what they agreed on; ``mostly_whole``: more of them read it as asking for all of
-    a thing than for one detail of it."""
-
-    start: int
-    end: int
-    stop: int
-    asked: tuple[tuple[int, int], ...] = ()
-    part_only: bool = False
-    scoped: bool = False
-    separate: bool = False
-    pending: bool = False
-    topic: bool = False
-    kind: ReadKind | None = None
-    mostly_whole: bool = False
-    split: bool = False
-
-
 type RequestRanges = Callable[
-    [str, str, AddReadSource, HookStore], tuple[RequestRange, ...] | None]
-"""(scope id, a user message, its place in its Add, the store) -> the ranges the parse withheld
-in it (none for a message it read as asking nothing); None when no reading is available."""
-type WholeAsks = Callable[[str], bool | None]
-"""(a request's words) -> whether its settled parse asks for everything about who or what
-they name; None when no parse of those words is known."""
-type PlanOverride = Callable[[PlanInput], object | None]
-type PlanExecutor = Callable[[object], ApplyRequest]
+    [str, str, AddReadSource, HookStore], tuple[tuple[ForgetAddRangeV1, ...], bool] | None]
+"""(scope id, a user message, its place in its Add, the store) -> where the parse found it to
+ask (nowhere in a message it read as asking nothing), and whether a sentence of it is
+unsettled; None when no reading is available."""
 type OnArm = Callable[[ArmEvent], ArmResult | None]
 type OnApplyTxn = Callable[[ApplyEffects], Sequence[RemainRef]]
 type OnLoss = Callable[[frozenset[str]], Sequence[RemainRef]]
 type VerdictVeto = Callable[[VerdictInput], Veto]
 type VerdictAuthority = Callable[[VerdictInput, bool], Veto]
-type RowUpdates = Mapping[str, Mapping[str, object]]
-"""By row ref (``<kind>:<object id>``), field values to write with that row."""
-type CommitFields = Callable[[CommitFieldsInput], RowUpdates]
-"""-> the optional field values of the rows; a value the row's model refuses is dropped."""
 type WithheldRanges = Mapping[str, Sequence[tuple[int, int]]]
 """By row ref (``evidence:<object id>``), message byte ranges ``[start, end)`` to withhold."""
 type CommitFilter = Callable[[CommitFilterInput], WithheldRanges]
 """-> the message bytes to withhold, by row. The commit withholds them beside the row's own
 withheld spans (their union, as ``memory_commit.withhold_spans`` keeps them) as
 ``restated_forgotten`` under the Add's run, filled and sealed in the same commit."""
-type PublishedListener = Callable[[CommittedRows], None]
 type EgressFilter = Callable[[str, dict[str, object]], dict[str, object]]
 """(request path, request body) -> the body to send."""
-type RecallFilter = Callable[[str, tuple[str, ...]], frozenset[str]]
-"""(scope id, the memory ids a read path is about to return) -> the ones to leave out."""
-type LocalState = Callable[[LocalInput], LocalValue | None]
 
 
 @dataclass(slots=True)
@@ -780,23 +695,14 @@ class ForgetHooks:
     chat_requests: list[ChatRequests] = field(default_factory=list[ChatRequests])
     chat_add_requests: list[ChatAddRequests] = field(default_factory=list[ChatAddRequests])
     read_requests: list[ReadRequests] = field(default_factory=list[ReadRequests])
-    whole_asks: list[WholeAsks] = field(default_factory=list[WholeAsks])
-    attribute_asks: list[WholeAsks] = field(default_factory=list[WholeAsks])
     request_ranges: list[RequestRanges] = field(default_factory=list[RequestRanges])
-    plan_override: list[PlanOverride] = field(default_factory=list[PlanOverride])
-    plan_executor: list[PlanExecutor] = field(default_factory=list[PlanExecutor])
     on_arm: list[OnArm] = field(default_factory=list[OnArm])
     on_apply_txn: list[OnApplyTxn] = field(default_factory=list[OnApplyTxn])
     on_loss: list[OnLoss] = field(default_factory=list[OnLoss])
     verdict_veto: list[VerdictVeto] = field(default_factory=list[VerdictVeto])
     verdict_authority: list[VerdictAuthority] = field(default_factory=list[VerdictAuthority])
-    commit_fields: list[CommitFields] = field(default_factory=list[CommitFields])
     commit_filters: list[CommitFilter] = field(default_factory=list[CommitFilter])
-    published_listeners: list[PublishedListener] = field(
-        default_factory=list[PublishedListener])
     egress_filters: list[EgressFilter] = field(default_factory=list[EgressFilter])
-    recall_filters: list[RecallFilter] = field(default_factory=list[RecallFilter])
-    local_state: list[LocalState] = field(default_factory=list[LocalState])
 
     def empty(self) -> bool:
         """Whether no hook is registered."""
@@ -811,25 +717,6 @@ HOOKS = ForgetHooks()
 _FACTS: OrderedDict[str, PrepareFacts] = OrderedDict()
 _FACTS_KEPT = 4096
 _FACTS_LOCK = threading.Lock()
-_COMPONENT: ContextVar[tuple[CandidateSlots, ...]] = ContextVar("forget_component", default=())
-
-
-@contextmanager
-def component_slots(slots: tuple[CandidateSlots, ...]) -> Iterator[None]:
-    """Make ``slots`` the candidates of the commits made in the ``with`` body
-    (`CommitFieldsInput.candidates`)."""
-    token = _COMPONENT.set(slots)
-    try:
-        yield
-    finally:
-        _COMPONENT.reset(token)
-
-
-def component_candidates() -> tuple[CandidateSlots, ...]:
-    """The candidates `component_slots` set for this context."""
-    return _COMPONENT.get()
-
-
 _RUNNING: ContextVar[PrepareFacts | None] = ContextVar("forget_running", default=None)
 
 
@@ -884,13 +771,6 @@ def parsed[T](request: str, old: T, *, store: HookStore | None = None,
     return old
 
 
-def unattended_server() -> bool:
-    """Whether the service requires every Add to finish without a person present."""
-    from quotemem.service.forget_answers import UNATTENDED_ENV
-
-    return os.environ.get(UNATTENDED_ENV, "0").strip() not in {"", "0"}
-
-
 def add_parsed(request: AddParseInput) -> dict[str, tuple[SentenceParse, ...]]:
     """By source id, the parsed sentences of a unit's fresh user sources; empty with no hook."""
     for hook in HOOKS.add_parse:
@@ -935,48 +815,6 @@ def read_requested(
             return value
     return None
 
-
-def asks_attribute(words: str) -> bool:
-    """Whether the parse settled on an attribute request."""
-    return next((value for hook in HOOKS.attribute_asks
-                 if (value := hook(words)) is not None), False)
-
-
-def asks_whole(words: str) -> bool:
-    """Whether a request's words ask for everything about who or what they name, as the first
-    ``whole_asks`` hook knows them; False with no hook or no reading."""
-    for hook in HOOKS.whole_asks:
-        value = hook(words)
-        if value is not None:
-            return value
-    return False
-
-_PLANS: OrderedDict[str, ApplyRequest] = OrderedDict()
-
-
-def planned(request: PlanInput) -> ApplyRequest | None:
-    """The executor's request for the first plan an override returns; None keeps the old
-    path. A plan with no registered executor keeps the old path too. A planned forget by
-    statement is kept for its confirmation (`plan_for`)."""
-    if not HOOKS.plan_executor:
-        return None
-    for hook in HOOKS.plan_override:
-        plan = hook(request)
-        if plan is not None:
-            applied = HOOKS.plan_executor[0](plan)
-            if request.route == STATEMENT_ROUTE:
-                with _FACTS_LOCK:
-                    _PLANS[f"{request.scope_id}:{request.request_ref}"] = applied
-                    while len(_PLANS) > _FACTS_KEPT:
-                        _PLANS.popitem(last=False)
-            return applied
-    return None
-
-
-def plan_for(scope_id: str, request_ref: str) -> ApplyRequest | None:
-    """The executor's request a prepare of this request kept (`planned`)."""
-    with _FACTS_LOCK:
-        return _PLANS.get(f"{scope_id}:{request_ref}")
 
 
 def armed(event: ArmEvent) -> None:
@@ -1052,7 +890,7 @@ def verdict(request: VerdictInput, old: bool) -> Veto:
     remains this context's apply transactions returned (`applied_remains`): any stops it."""
     left = () if request.site in PER_TARGET_SITES else applied_remains()
     vote = hook_verdict(request, old)
-    return Veto(False, (*vote.remains, *left), vote.kind) if left else vote
+    return Veto(False, (*vote.remains, *left), vote.kind, vote.silent) if left else vote
 
 
 def hook_verdict(request: VerdictInput, old: bool) -> Veto:
@@ -1064,27 +902,13 @@ def hook_verdict(request: VerdictInput, old: bool) -> Veto:
         answers.append(VETO_CLEAR if old else Veto(clear=False))
     answers += [veto(request) for veto in HOOKS.verdict_veto]
     stopped = [answer for answer in answers if not answer.clear]
+    named = tuple(r for answer in answers for r in answer.remains)
     if not stopped:
-        return VETO_CLEAR
+        return Veto(remains=named) if named else VETO_CLEAR
     kinds: list[IncompleteKind] = [answer.kind for answer in stopped if answer.kind is not None]
     kind = kinds[0] if kinds else None
-    return Veto(clear=False, remains=tuple(r for answer in stopped for r in answer.remains),
-                kind=kind)
-
-
-def commit_fields(request: CommitFieldsInput) -> dict[str, dict[str, object]]:
-    """The field values the builders give, by row. A builder that raises gives none; the
-    commit goes on without its fields."""
-    fields: dict[str, dict[str, object]] = {}
-    for builder in HOOKS.commit_fields:
-        try:
-            built = builder(request)
-        except Exception:  # a builder never aborts the commit
-            _log.warning("A commit field builder failed; its fields are dropped", exc_info=True)
-            continue
-        for row_ref, values in built.items():
-            fields.setdefault(row_ref, {}).update(values)
-    return fields
+    return Veto(clear=False, remains=named, kind=kind,
+                unsaid=bool(named) and any(answer.silent for answer in stopped))
 
 
 def commit_filtered(request: CommitFilterInput) -> dict[str, tuple[tuple[int, int], ...]]:
@@ -1098,16 +922,6 @@ def commit_filtered(request: CommitFilterInput) -> dict[str, tuple[tuple[int, in
     return {row_ref: tuple(sorted(ranges)) for row_ref, ranges in found.items() if ranges}
 
 
-def published(rows: CommittedRows) -> None:
-    """Tell every listener what a commit published. A listener's error never reaches the
-    publisher."""
-    for listener in HOOKS.published_listeners:
-        try:
-            listener(rows)
-        except Exception:  # a listener cannot raise into the publisher
-            _log.warning("A published-rows listener failed", exc_info=True)
-
-
 def egress(path: str, body: dict[str, object]) -> dict[str, object]:
     """The request body after every egress filter (no exemption)."""
     for hook in HOOKS.egress_filters:
@@ -1115,21 +929,10 @@ def egress(path: str, body: dict[str, object]) -> dict[str, object]:
     return body
 
 
-def recall_hidden(scope_id: str, memory_ids: tuple[str, ...]) -> frozenset[str]:
-    """The memory ids the ``recall_filters`` leave out of a read path's answer."""
-    return frozenset(memory_id for hook in HOOKS.recall_filters
-                     for memory_id in hook(scope_id, memory_ids))
-
-
-def local(request: LocalInput) -> LocalValue | None:
-    """The ``local`` field of a forget answer; None (absent) with no hook registered."""
-    return HOOKS.local_state[0](request) if HOOKS.local_state else None
-
-
 def request_ranges(scope_id: str, text: str, source: AddReadSource,
-                   store: HookStore) -> tuple[RequestRange, ...] | None:
-    """The ranges to withhold in one user message, as the first ``request_ranges``
-    hook reads them; None with no hook or when there was no reading."""
+                   store: HookStore) -> tuple[tuple[ForgetAddRangeV1, ...], bool] | None:
+    """The ranges to withhold in one user message and whether a sentence of it is unsettled,
+    as the first ``request_ranges`` hook reads them; None without a hook or a reading."""
     for hook in HOOKS.request_ranges:
         value = hook(scope_id, text, source, store)
         if value is not None:

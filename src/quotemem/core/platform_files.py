@@ -1,22 +1,32 @@
 """Private workspace files and process ownership on POSIX and Windows.
 
-Windows privacy is checked against the handle's owner and DACL, not chmod bits.
-Reparse points and multiply linked files are rejected. Anchored native operations
-use retained NT directory handles; write-capable file and directory handles use
-FlushFileBuffers. Unsupported flushes fail closed, never silently succeed.
+One predicate says who may open a file or folder of QuoteMem's: this user, and what may open
+everything anyway (root; on Windows the system and the administrators). `_reason` checks it on
+a held object, by its owner and mode or by its owner and DACL. What is QuoteMem's and lets
+others in is closed to them through the same held object, and checked again; its content is not
+touched. That holds at a start and in the middle of a run, whoever opened it: the program that
+made the folder, a copy, a sandbox, a backup. What belongs to somebody else, is a link, has a
+second name, or lies in a folder that holds other things than QuoteMem's and is open to others
+is refused, with its reason (`WorkspaceUnsafe`).
+
+Anchored native operations use retained NT directory handles; write-capable file and directory
+handles use FlushFileBuffers. Unsupported flushes fail closed, never silently succeed.
 """
 
 from __future__ import annotations
 
 import errno
 import os
+import shlex
 import stat
 import struct
-from collections.abc import Iterator
-from contextlib import contextmanager
+import threading
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager, suppress
+from functools import cache
 from importlib import import_module
 from pathlib import Path, WindowsPath
-from typing import Any
+from typing import Any, Final, Literal
 from urllib.parse import quote
 
 from quotemem.core.errors import QuoteMemError
@@ -24,6 +34,9 @@ from quotemem.core.errors import QuoteMemError
 OWNER_LOCK_NAME = "memory.db.lock"
 NEW_FILES_NOT_OWNED = ("New files would not be owned by this Windows user; run QuoteMem "
                        "from a normal, non-elevated terminal")
+
+_REPLACING = threading.Lock()
+"""Held while `replace_private` writes: its unfinished copy has one name per file."""
 
 _EXTENDED = "\\\\?\\"
 # Reserve a separator and 64 code units for the Windows wide-character API.
@@ -72,8 +85,183 @@ def sqlite_uri(path: Path, query: str = "") -> str:
     return path.absolute().as_uri() + ("?" + query if query else "")
 
 
-def _unsafe() -> QuoteMemError:
-    return QuoteMemError("workspace_unsafe", "Private path has unsafe identity or permissions")
+def in_shell(path: Path | str) -> str:
+    """``path`` in a command that a message tells the user to run, quoted for this computer's
+    shell. On Windows a backslash separates folders and escapes nothing, and a name holds no
+    quotation mark."""
+    return f'"{path}"' if os.name == "nt" else shlex.quote(str(path))
+
+
+STORE_IN_USE = ("Another QuoteMem process is using this data directory; stop it (`quotemem stop` "
+                "stops the memory service), or name another folder with --data-dir")
+"""What a command or a start says of a folder whose lock another process holds."""
+
+
+type UnsafeReason = Literal[
+    "link", "other_owner", "shared", "no_access", "no_rights", "network_drive", "elevated",
+    "sandboxed", "path_too_long",
+]
+"""Why QuoteMem does not keep memories somewhere:
+
+- ``link``: a link, a file with a second name, another kind of entry, or one put in its place;
+- ``other_owner``: it belongs to another account;
+- ``shared``: other accounts may open it, and it is not QuoteMem's to close;
+- ``no_access``: this account may not read, write and protect it;
+- ``no_rights``: its file system keeps no access rights;
+- ``network_drive``: it is on a network or distributed file system;
+- ``elevated``: the files of this process would not belong to its user;
+- ``sandboxed``: this process may not open what only its user may;
+- ``path_too_long``: the system takes no path of this length.
+"""
+
+
+class WorkspaceUnsafe(QuoteMemError):
+    """``workspace_unsafe`` with its reason and place, for a program that shows it to a person.
+
+    Attributes:
+        reason: What is wrong.
+        path: The file or folder; None when the message is not about one.
+    """
+
+    def __init__(self, reason: UnsafeReason, message: str, path: Path | None = None) -> None:
+        super().__init__("workspace_unsafe", message)
+        self.reason: UnsafeReason = reason
+        self.path = None if path is None else local_path(path)
+
+
+def _refused(reason: UnsafeReason, path: Path | None = None, *,
+             directory: bool = False) -> WorkspaceUnsafe:
+    """The refusal of a file or folder, with what is wrong with it and what to do."""
+    kind = "folder" if directory else "file"
+    what = f"a {kind} of the memory" if path is None else str(local_path(path))
+    name = in_shell("<the folder>" if path is None else local_path(path))
+    if reason == "link":
+        said = f"{what} is a link, has a second name or is no ordinary {kind}. " + (
+            "Put the folder itself in its place. When it is the one that you named with "
+            "--data-dir, you can name the folder behind the link instead" if directory
+            else "Put a copy of the file itself in its place")
+    elif reason == "shared":
+        said = f"{what} can be opened by other accounts of this computer" + (
+            " and holds files that are not QuoteMem's, so its rights were left as they are"
+            if directory else "")
+        if os.name != "nt":
+            said += f". Close it to them with {_chmod(name, directory)}"
+    elif reason == "other_owner":
+        said = f"{what} belongs to another account. " + (
+            _icacls(name, directory, owner=True) if os.name == "nt"
+            else f'Make yours its owner: `sudo chown -R "$USER" {name}`')
+    elif reason == "no_access":
+        said = f"Your account lacks rights to {what}" + (
+            f", or an entry there denies some. {_icacls(name, directory)}" if os.name == "nt"
+            else f". Give them back with {_chmod(name, directory)}")
+    elif reason == "sandboxed":
+        said = ("QuoteMem runs in the sandbox of another program, and that sandbox may not open "
+                f"what only your account can open, as {what} would be. Its rights were left as "
+                "they are. Start QuoteMem outside the sandbox")
+    else:
+        said = (f"The rights of {what} cannot be changed, as on a disk formatted as FAT or exFAT "
+                "and on some network drives, so other accounts of this computer could read the "
+                "memories")
+    if reason == "no_rights":
+        said += ". Name a folder on a disk of this computer that keeps rights with --data-dir"
+    elif reason not in ("link", "sandboxed"):
+        alone = reason == "shared" and os.name == "nt"  # No command comes before it.
+        said += (". Name" if alone else ". Or name") + (
+            " an empty folder for the memories with --data-dir")
+    return WorkspaceUnsafe(reason, said if path is not None else said[0].upper() + said[1:], path)
+
+
+_BEFORE_THE_LOCK: Final = frozenset({"workspace", "log", "token", "rebuild"})
+"""What a data folder can hold before the store in it was locked for the first time."""
+_BESIDE_A_REBUILD: Final = frozenset({"main-user", "settings.json", "kept-secrets.json"})
+"""What the preparation of a rebuild takes along of the old folder, before it makes a store."""
+OF_THE_SYSTEM: Final = frozenset({".DS_Store", "desktop.ini", "Thumbs.db"})
+"""The files that a file manager leaves in the folders it shows."""
+_STORE_FILES: Final = (OWNER_LOCK_NAME, "hb-system.db")
+
+
+def _is_ours(folder: Path) -> bool:
+    """Whether a folder is QuoteMem's to close: it holds nothing yet, or it or a folder above it
+    holds the store.
+
+    The user named every folder that is asked about as the place of the memories, and it was
+    found to be the user's own. A folder with other things in it stays as it is: somebody may
+    share it on purpose. The home folder, what is above it and the root of a disk hold other
+    things even with a store in them; on Windows the rights of all of these would change.
+    """
+    try:
+        names = set(os.listdir(folder)) - OF_THE_SYSTEM
+        if names <= _BEFORE_THE_LOCK | (_BESIDE_A_REBUILD if "rebuild" in names else set()):
+            return True
+    except OSError:
+        pass
+    folder = storage_path(local_path(folder).resolve())
+    home = Path(os.path.expanduser("~"))
+    if home.is_absolute():  # Without a home the name stays "~", which is no folder here.
+        home = home.resolve()
+    for place in (folder, *folder.parents):
+        if place == place.parent or home.is_relative_to(local_path(place)):
+            break
+        for name in _STORE_FILES:
+            for file in (place / name, place / "workspace" / name):
+                try:
+                    if stat.S_ISREG(file.lstat().st_mode):
+                        return True
+                except OSError:
+                    pass
+    return False
+
+
+_CLOSABLE: Final[frozenset[UnsafeReason]] = frozenset(
+    {"shared", "no_access"} if os.name == "nt" else {"shared"})
+"""What `_close` repairs. On Windows it writes the whole DACL, also this user's own part; on
+POSIX a right that the user took from themselves is not given back."""
+_closings = 0
+
+_SYSTEM: Final = "S-1-5-18"
+_ADMINISTRATORS: Final = "S-1-5-32-544"
+_OWNER_RIGHTS: Final = "S-1-3-4"
+_CREATOR_OWNER: Final = "S-1-3-0"
+
+
+def _access_reason(
+    user: str, owner: str, entries: Sequence[tuple[int, int, int, str]] | None,
+) -> UnsafeReason | None:
+    """Why a Windows file or folder is not this user's alone; None when it is.
+
+    The system and the administrators may own it and have rights to it: they can open every
+    file of the computer anyway, and an elevated program makes folders that belong to them.
+    Any other account, group, capability or unfamiliar entry is somebody else. This user holds
+    every right, by an own entry or as the owner.
+
+    Args:
+        user: The SID of this user.
+        owner: The SID of the owner.
+        entries: Type, flags, mask and SID of each entry of the DACL; None without a DACL, which
+            lets everybody in.
+    """
+    trusted = (user, _SYSTEM, _ADMINISTRATORS)
+    if owner not in trusted:
+        return "other_owner"
+    if entries is None:
+        return "shared"
+    granted = 0
+    for kind, flags, mask, sid in entries:
+        only_children = bool(flags & 0x08)  # INHERIT_ONLY_ACE
+        if kind == 1:
+            return "no_access"  # A denial, maybe of a group this user is in.
+        if kind != 0 or sid not in (*trusted, _OWNER_RIGHTS) and not (
+                sid == _CREATOR_OWNER and only_children):
+            return "shared"
+        if not only_children and (sid == user or sid == _OWNER_RIGHTS and owner == user):
+            granted |= mask
+    return None if granted & 0x001F01FF == 0x001F01FF else "no_access"  # FILE_ALL_ACCESS
+
+
+def closings() -> int:
+    """How many files and folders of QuoteMem's this process closed to other accounts; a folder
+    counts once with everything in it."""
+    return _closings
 
 
 if os.name == "nt":
@@ -86,6 +274,7 @@ if os.name == "nt":
     _types = import_module("pywintypes")
     _nt = ctypes.WinDLL("ntdll")
     _kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    _access_check = ctypes.WinDLL("advapi32").AccessCheck
 
     class _UnicodeString(ctypes.Structure):
         _fields_ = [("Length", ctypes.c_ushort), ("MaximumLength", ctypes.c_ushort),
@@ -117,6 +306,14 @@ if os.name == "nt":
     _kernel.SetFileInformationByHandle.argtypes = [ctypes.c_void_p, ctypes.c_int,
         ctypes.c_void_p, ctypes.c_ulong]
     _kernel.SetFileInformationByHandle.restype = ctypes.c_int
+    _kernel.GetVolumeInformationByHandleW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p,
+        ctypes.c_ulong, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong),
+        ctypes.c_wchar_p, ctypes.c_ulong]
+    _kernel.GetVolumeInformationByHandleW.restype = ctypes.c_int
+    _access_check.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong),
+        ctypes.POINTER(ctypes.c_int)]
+    _access_check.restype = ctypes.c_int
 
     def _status(status: int) -> None:
         if status < 0:
@@ -129,17 +326,26 @@ if os.name == "nt":
         # One basename only: the retained RootDirectory is the namespace anchor.
         if not name or name in {".", ".."} or any(c in name for c in "/\\:\x00"):
             raise ValueError("Anchored native open requires one ordinary basename")
-        encoded = name.encode("utf-16-le")
-        if len(encoded) > 65532:
+        if len(name.encode("utf-16-le")) > 65532:
             raise ValueError("Native basename is too long")
+        security = None if disposition == 1 else ctypes.create_string_buffer(  # FILE_OPEN
+            bytes(_private_attributes(directory).SECURITY_DESCRIPTOR))
+        return _descriptor(_nt_open(
+            msvcrt.get_osfhandle(parent), name, access, disposition, directory=directory,
+            sharing=sharing, security=None if security is None else ctypes.addressof(security),
+        ), access)
+
+    def _nt_open(
+        root: Any, name: str, access: int, disposition: int = 1, *, directory: bool = False,
+        sharing: int = 7, security: int | None = None,
+    ) -> Any:
+        """Open ``name`` below the held object ``root``, or with no name that object again."""
+        encoded = name.encode("utf-16-le")
         buffer = ctypes.create_string_buffer(encoded + b"\0\0")
         unicode = _UnicodeString(len(encoded), len(encoded) + 2, ctypes.addressof(buffer))
-        security = ctypes.create_string_buffer(
-            bytes(_private_attributes(directory).SECURITY_DESCRIPTOR),
-        )
         attributes = _ObjectAttributes(
-            ctypes.sizeof(_ObjectAttributes), msvcrt.get_osfhandle(parent),
-            ctypes.pointer(unicode), 0x40, ctypes.addressof(security), None,
+            ctypes.sizeof(_ObjectAttributes), int(root), ctypes.pointer(unicode), 0x40, security,
+            None,
         )
         result, io = ctypes.c_void_p(), _IOStatus()
         _status(_nt.NtCreateFile(
@@ -147,7 +353,10 @@ if os.name == "nt":
             None, 0x80, sharing, disposition,
             0x00200000 | 0x20 | (1 if directory else 0), None, 0,
         ))
-        handle = _types.HANDLE(result.value)
+        return _types.HANDLE(result.value)
+
+    def _descriptor(handle: Any, access: int) -> int:
+        """A descriptor that owns ``handle``."""
         try:
             descriptor = msvcrt.open_osfhandle(
                 int(handle), (os.O_RDWR if access & 0x40000000 else os.O_RDONLY)
@@ -183,10 +392,56 @@ if os.name == "nt":
             finally:
                 token.Close()
         except _types.error as error:
-            raise QuoteMemError("workspace_unsafe", NEW_FILES_NOT_OWNED) from error
+            raise WorkspaceUnsafe("elevated", NEW_FILES_NOT_OWNED) from error
         return sid
 
-    def _private_attributes(directory: bool = False) -> Any:
+    def _opens_private(token: Any) -> bool:
+        """Whether a process with ``token`` may open what is this user's alone.
+
+        One in an AppContainer or with a restricted token may not: each file needs an entry for
+        the sandbox as well. A low integrity level is no such limit: what the process makes
+        takes its level.
+        """
+        sid, rights, label = _current_sid(), _security.ACL(), _security.ACL()
+        rights.AddAccessAllowedAce(2, 0x001F01FF, sid)
+        label.AddMandatoryAce(2, 0, 0x01, _security.ConvertStringSidToSid("S-1-16-4096"))
+        descriptor = _security.SECURITY_DESCRIPTOR()
+        descriptor.SetSecurityDescriptorOwner(sid, False)
+        descriptor.SetSecurityDescriptorGroup(sid, False)
+        descriptor.SetSecurityDescriptorDacl(True, rights, False)
+        descriptor.SetSecurityDescriptorSacl(True, label, False)
+        asked = _security.DuplicateTokenEx(token, 1, 0x0008, 2)  # To identify, TOKEN_QUERY.
+        try:
+            mapping = (ctypes.c_ulong * 4)(0x00120089, 0x00120116, 0x001200A0, 0x001F01FF)
+            used, size = ctypes.create_string_buffer(256), ctypes.c_ulong(256)
+            granted, allowed = ctypes.c_ulong(), ctypes.c_int()
+            if not _access_check(bytes(descriptor), int(asked), 0x001F01FF, mapping, used,
+                                 ctypes.byref(size), ctypes.byref(granted),
+                                 ctypes.byref(allowed)):
+                raise ctypes.WinError()
+            return bool(allowed.value)
+        finally:
+            asked.Close()
+
+    @cache
+    def _in_a_sandbox() -> bool:
+        token = _security.OpenProcessToken(  # TOKEN_QUERY | TOKEN_DUPLICATE
+            _api.GetCurrentProcess(), 0x0008 | 0x0002)
+        try:
+            return not _opens_private(token)
+        finally:
+            token.Close()
+
+    def _private_attributes(directory: bool = False, path: Path | None = None) -> Any:
+        """The rights of what is made or closed here. What is only opened needs none: a sandbox
+        may let a command read the token.
+
+        Raises:
+            WorkspaceUnsafe: ``sandboxed``, before anything is changed, when they would shut this
+                process out, and with it the program that started it.
+        """
+        if _in_a_sandbox():
+            raise _refused("sandboxed", path, directory=directory)
         sid = _current_sid()
         acl = _security.ACL()
         # FILE_ALL_ACCESS; directories propagate privacy to newly created children.
@@ -199,6 +454,22 @@ if os.name == "nt":
         attributes.SECURITY_DESCRIPTOR = descriptor
         return attributes
 
+    def _native_error(error: Any, path: Path) -> OSError:
+        """The failure of a native call as Python raises it, with the file it is about."""
+        return OSError(None, ctypes.FormatError(error.winerror).strip(), str(path), error.winerror)
+
+    def _icacls(name: str, directory: bool, *, owner: bool = False) -> str:
+        """What gives this user its rights to ``name``, and nobody loses any.
+
+        It names the user by the SID: a name can lead to another account or to none. The entry
+        that a folder hands down goes to folders only, so the files need the plain one too.
+        """
+        user = "*" + _security.ConvertSidToStringSid(_current_sid())
+        own = f'`icacls {name} /setowner "{user}" /T /C` and then ' if owner else ""
+        down = f' "{user}:(OI)(CI)F"' if directory else ""
+        return (f"In a terminal opened as administrator run {own}`icacls {name} /grant "
+                f'"{user}:F"{down} /T /C`, then start again')
+
     def _win_open(
         path: Path, access: int, disposition: int, *, directory: bool = False,
         private: bool = True,
@@ -206,111 +477,258 @@ if os.name == "nt":
         try:
             return _file.CreateFile(
                 str(path), access, 0x01 | 0x02,
-                _private_attributes(directory) if private else None, disposition,
+                _private_attributes(directory, path) if private and disposition != 3 else None,
+                disposition,  # 3 is OPEN_EXISTING.
                 # OPEN_REPARSE_POINT prevents following links; BACKUP_SEMANTICS opens dirs.
                 0x00200000 | (0x02000000 if directory else 0x80000000), None,
             )
         except _types.error as error:
-            raise ctypes.WinError(error.winerror) from error
+            raise _native_error(error, path) from error
 
-    def _validate_windows_handle(
-        handle: Any, *, directory: bool = False, single_link: bool = True,
-        allow_cpython_private: bool = False,
-    ) -> None:
-        information = _file.GetFileInformationByHandle(handle)
+    def _keeps_rights(held: Any) -> bool:
+        """Whether the volume stores access rights (FILE_PERSISTENT_ACLS); FAT and exFAT answer
+        with invented ones and take every change without an error."""
+        flags = ctypes.c_ulong()
+        if not _kernel.GetVolumeInformationByHandleW(
+                int(held), None, 0, None, None, ctypes.byref(flags), None, 0):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return bool(flags.value & 0x08)
+
+    def _reason(
+        held: Any, *, directory: bool = False, single_link: bool = True, partial: bool = False,
+    ) -> UnsafeReason | None:
+        """Why a held object is not this user's alone (`_access_reason`); None when it is.
+        ``partial`` has no meaning here."""
+        information = _file.GetFileInformationByHandle(held)
         attributes, links = information[0], information[7]
         if (attributes & 0x400 or bool(attributes & 0x10) != directory
                 or (not directory and single_link and links != 1)):
-            raise _unsafe()
-        descriptor = _security.GetSecurityInfo(handle, 1, 0x01 | 0x04)
-        sid = _current_sid()
-        if descriptor.GetSecurityDescriptorOwner() != sid:
-            raise _unsafe()
-        acl = descriptor.GetSecurityDescriptorDacl()
-        if acl is None or not acl.GetAceCount():
-            raise _unsafe()
-        if allow_cpython_private and acl.GetAceCount() == 3:
-            # CPython v3.12.13 posixmodule.c:5370 uses exactly this protected
-            # inheritable 0700 DACL. Only an anchored HB artifact caller opts in;
-            # database/root/sidecar admission retains the current-SID predicate.
-            aces = [acl.GetAce(index) for index in range(3)]
-            flags = {ace[0][1] for ace in aces}
-            canonical_flags = (
-                flags == {0x13} or (
-                    flags == {0x03} and descriptor.GetSecurityDescriptorControl()[0] & 0x1000
-                )
-            ) if directory else flags == {0x10}
-            if canonical_flags and all(ace[0][0] == 0 and ace[1] == 0x001F01FF for ace in aces):
-                principals = {_security.ConvertSidToStringSid(ace[2]) for ace in aces}
-                if principals == {"S-1-5-18", "S-1-5-32-544", "S-1-3-4"}:
-                    return
-        allowed = 0
-        for index in range(acl.GetAceCount()):
-            ace = acl.GetAce(index)
-            # Accept only ordinary grants to this exact account. Fail closed on
-            # foreign principals and unfamiliar/object/callback ACE semantics.
-            if ace[0][0] != 0 or ace[2] != sid:
-                raise _unsafe()
-            if not ace[0][1] & 0x08:  # INHERIT_ONLY_ACE grants no access to this object.
-                allowed |= ace[1]
-        if allowed & 0x001F01FF != 0x001F01FF:
-            raise _unsafe()
+            return "link"
+        descriptor, text = _security.GetSecurityInfo(held, 1, 0x05), _security.ConvertSidToStringSid
+        owner, acl = (descriptor.GetSecurityDescriptorOwner(),
+                      descriptor.GetSecurityDescriptorDacl())
+        reason = _access_reason(
+            text(_current_sid()), "" if owner is None else text(owner),
+            None if acl is None else [_entry(acl, index) for index in range(acl.GetAceCount())])
+        if (reason == "other_owner" or acl is None) and not _keeps_rights(held):
+            return "no_rights"
+        return reason
+
+    def _entry(acl: Any, index: int) -> tuple[int, int, int, str]:
+        """Type, flags, mask and SID of one entry; type -1 for one with more to it, such as a
+        condition or an object type."""
+        try:
+            (kind, flags), mask, sid = acl.GetAce(index)
+            return kind, flags, mask, _security.ConvertSidToStringSid(sid)
+        except (NotImplementedError, ValueError, _types.error):
+            return -1, 0, 0, ""
+
+    def _close(held: Any, *, directory: bool) -> None:
+        """Give the rights of a held object, and of everything in a folder, to this user alone.
+
+        What lies in the folder comes first: a run that is cut off finds the folder still open
+        and closes everything again. What was made meanwhile took its rights from the open
+        folder, so the folder is gone through once more. An entry of another owner, a link and a
+        file with a second name keep their rights; whatever opens one refuses it.
+        """
+        if directory:
+            with suppress(PermissionError):  # This user may not list it yet.
+                _close_children(held)
+        _set_private(held, directory)
+        if directory:
+            _close_children(held)
+
+    def _set_private(held: Any, directory: bool) -> None:
+        try:
+            # READ_CONTROL | WRITE_DAC on the same object, whatever its name leads to now.
+            writer = _nt_open(held, "", 0x00060000, directory=directory)
+        except PermissionError as error:
+            raise lacks_rights(directory=directory) from error
+        try:
+            _security.SetKernelObjectSecurity(  # The DACL, without what the parent hands down.
+                writer, 0x80000004 - (1 << 32), _private_attributes(directory).SECURITY_DESCRIPTOR)
+        except _types.error as error:
+            raise _refused("no_rights", directory=directory) from error
+        finally:
+            writer.Close()
+
+    def _close_children(held: Any) -> None:
+        folder = _descriptor(_nt_open(held, "", 0x80020000, directory=True), 0x80020000)
+        try:
+            for name in list_directory(folder):
+                try:
+                    child = _open_at(folder, name, 0x00020080)
+                except FileNotFoundError:
+                    continue
+                except PermissionError as error:
+                    if name not in list_directory(folder):  # Deleted while it was still open.
+                        continue
+                    raise lacks_rights(directory=True) from error
+                try:
+                    handle = msvcrt.get_osfhandle(child)
+                    directory = bool(_file.GetFileInformationByHandle(handle)[0] & 0x10)
+                    reason = _reason(handle, directory=directory)
+                    if reason in _CLOSABLE:
+                        _set_private(handle, directory)
+                    if directory and (reason is None or reason in _CLOSABLE):
+                        _close_children(handle)
+                finally:
+                    os.close(child)
+        finally:
+            os.close(folder)
 else:
     import fcntl
+
+    def _chmod(name: str, directory: bool) -> str:
+        return f"`chmod {700 if directory else 600} {name}`"
+
+    def _reason(
+        held: int | os.stat_result, *, directory: bool = False, single_link: bool = True,
+        partial: bool = False,
+    ) -> UnsafeReason | None:
+        """Why an object is not this user's alone; None when it is.
+
+        The set-group bit that a folder can take from its parent lets nobody in. ``partial``
+        admits an object that lacks some of its owner's rights: SQLite gives its companions the
+        rights of the moment.
+        """
+        metadata = held if isinstance(held, os.stat_result) else os.fstat(held)
+        expected_type = stat.S_ISDIR if directory else stat.S_ISREG
+        if not expected_type(metadata.st_mode) or (
+                not directory and single_link and metadata.st_nlink != 1):
+            return "link"
+        if metadata.st_uid != os.geteuid():
+            return "other_owner"
+        own = 0o700 if directory else 0o600
+        if not partial and metadata.st_mode & own != own:
+            return "no_access"
+        return "shared" if metadata.st_mode & 0o077 else None
+
+    def _close(held: int, *, directory: bool) -> None:
+        """Take every right of other accounts to a held object away.
+
+        A folder without them closes everything in it, whatever rights that has. The bits of the
+        group also bound every named entry of an access list.
+        """
+        try:
+            os.fchmod(held, stat.S_IMODE(os.fstat(held).st_mode) & ~0o077)
+        except OSError as error:
+            if error.errno in (errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS):
+                raise _refused("no_rights", directory=directory) from error
+            raise
 
 
 def own_new_files() -> None:
     """Make this user the owner of every file this process creates from now on.
 
-    Windows only: under an elevated administrator token the files SQLite and
-    HeavenBase create would otherwise be owned by BUILTIN\\Administrators, which
-    the privacy checks refuse. A POSIX file is always owned by the process's user.
+    Windows only: under an elevated administrator token the folders HeavenBase creates would
+    otherwise belong to BUILTIN\\Administrators and give their rights to the owner, so the same
+    user could not open them from a normal terminal. A POSIX file is always owned by the
+    process's user.
 
     Raises:
-        QuoteMemError: ``workspace_unsafe`` when the token refuses the change; the
-            message tells the user to run from a normal, non-elevated terminal.
+        WorkspaceUnsafe: When the token refuses the change; the message tells the user to run
+            from a normal, non-elevated terminal.
     """
     if os.name == "nt":
         _current_sid()
 
 
-def _validate_posix(metadata: os.stat_result, *, directory: bool = False) -> None:
-    if os.name == "nt":
-        raise RuntimeError("POSIX permission validation is unavailable on Windows")
-    expected_type = stat.S_ISDIR if directory else stat.S_ISREG
-    if (not expected_type(metadata.st_mode) or metadata.st_uid != os.geteuid()
-            or stat.S_IMODE(metadata.st_mode) != (0o700 if directory else 0o600)
-            or (not directory and metadata.st_nlink != 1)):
-        raise _unsafe()
+def _held(descriptor: int) -> Any:
+    """What the native checks take of a descriptor."""
+    return msvcrt.get_osfhandle(descriptor) if os.name == "nt" else descriptor
+
+
+def _made_private(
+    held: Any, path: Path, *, directory: bool, single_link: bool = True, partial: bool = False,
+) -> bool:
+    """`close_to_others` for what the native checks take."""
+    global _closings
+    reason = _reason(held, directory=directory, single_link=single_link, partial=partial)
+    if reason is None:
+        return False
+    if reason not in _CLOSABLE:
+        raise _refused(reason, path, directory=directory)
+    try:
+        _close(held, directory=directory)
+    except WorkspaceUnsafe as error:
+        raise _refused(error.reason, path, directory=directory) from error
+    except OSError as error:
+        raise OSError(error.errno, error.strerror, str(path)) from error
+    reason = _reason(held, directory=directory, single_link=single_link, partial=partial)
+    if reason is not None:  # The file system took the change and kept nothing of it.
+        raise _refused("no_rights" if reason in _CLOSABLE else reason, path, directory=directory)
+    _closings += 1
+    return True
+
+
+def _admit(held: Any, path: Path, *, directory: bool) -> None:
+    """Require that what is held at ``path`` is this user's alone; one of QuoteMem's that others
+    may open is closed to them first (`_is_ours`)."""
+    reason = _reason(held, directory=directory)
+    if reason is None:
+        return
+    if reason not in _CLOSABLE or not _is_ours(path if directory else path.parent):
+        raise _refused(reason, path, directory=directory)
+    _made_private(held, path, directory=directory)
 
 
 def validate_private_path(path: Path, *, directory: bool = False) -> None:
-    """Require a private current-user regular file or directory without links."""
+    """Require a regular file or folder that is this user's alone, and no link.
+
+    One of QuoteMem's that other accounts may open is closed to them.
+
+    Raises:
+        WorkspaceUnsafe: It is not private and cannot be made so; the reason and the repair are
+            named, and its rights are left as they are.
+        OSError: It does not exist, or its rights cannot be read or written.
+    """
     if os.name == "nt":
-        handle = _win_open(path, 0x00020080, 3, directory=directory)
         try:
-            _validate_windows_handle(handle, directory=directory)
+            handle = _win_open(path, 0x00020080, 3, directory=directory)
+        except PermissionError as error:
+            raise lacks_rights(path, directory=directory) from error
+        try:
+            _admit(handle, path, directory=directory)
         finally:
             handle.Close()
-    else:
-        _validate_posix(path.lstat(), directory=directory)
+        return
+    reason = _reason(path.lstat(), directory=directory)
+    if reason is None:
+        return
+    if reason not in _CLOSABLE:
+        raise _refused(reason, path, directory=directory)
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+                         | (os.O_DIRECTORY if directory else 0))
+    try:
+        _admit(descriptor, path, directory=directory)
+    finally:
+        os.close(descriptor)
 
 
 def ensure_private_directory(path: Path) -> None:
-    """Create one private directory, or validate an existing one without repair."""
+    """Create one private directory, or require that an existing one is (`validate_private_path`).
+
+    Raises:
+        WorkspaceUnsafe: The folder there cannot hold memories.
+        OSError: It cannot be created.
+    """
     if os.name == "nt":
         try:
-            _file.CreateDirectory(str(path), _private_attributes(directory=True))
+            _file.CreateDirectory(str(path), _private_attributes(True, path))
         except _types.error as error:
             if error.winerror != 183:  # ERROR_ALREADY_EXISTS
-                raise ctypes.WinError(error.winerror) from error
+                raise _native_error(error, path) from error
     else:
         path.mkdir(mode=0o700, parents=False, exist_ok=True)
     validate_private_path(path, directory=True)
 
 
 def open_private_file(path: Path, flags: int) -> int:
-    """Open/create a private single-link file and return an owning binary fd."""
+    """Open/create a private single-link file and return an owning binary fd.
+
+    A file of QuoteMem's that other accounts may open is closed to them.
+    """
     if os.name == "nt":
         access = 0x80000000 | 0x00020000
         if flags & (os.O_WRONLY | os.O_RDWR):
@@ -318,9 +736,8 @@ def open_private_file(path: Path, flags: int) -> int:
         disposition = 1 if flags & os.O_EXCL else (4 if flags & os.O_CREAT else 3)
         handle = _win_open(path, access, disposition)
         try:
-            _validate_windows_handle(handle)
             descriptor = msvcrt.open_osfhandle(
-                int(handle), (flags & (os.O_WRONLY | os.O_RDWR))
+                int(handle), (flags & (os.O_WRONLY | os.O_RDWR | os.O_APPEND))
                 | os.O_BINARY | os.O_NOINHERIT,
             )
             handle.Detach()
@@ -336,23 +753,57 @@ def open_private_file(path: Path, flags: int) -> int:
         raise
 
 
+def read_private(path: Path) -> bytes:
+    """Read an owner-only regular file without following links."""
+    with os.fdopen(open_private_file(path, os.O_RDONLY), "rb") as stream:
+        return stream.read()
+
+
+class NotFlushed(OSError):
+    """A file holds its new bytes, but its folder could not be flushed: every reader finds
+    them, and only a power cut could still bring the old ones back."""
+
+
+def replace_private(path: Path, data: bytes) -> None:
+    """Replace a private file whole: after a crash it holds the old bytes or the new ones.
+
+    The unfinished copy has one name, so a crash leaves at most one and the next write takes
+    it away. One writer at a time in this process; the data folder's owner excludes others.
+
+    Raises:
+        NotFlushed: The new bytes are in place. After any other error the old ones are.
+    """
+    stage = path.with_name(path.name + ".tmp")
+    with _REPLACING:
+        stage.unlink(missing_ok=True)
+        try:
+            with os.fdopen(open_private_file(stage, os.O_WRONLY | os.O_CREAT | os.O_EXCL),
+                           "wb") as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(stage, path)
+        except BaseException:
+            stage.unlink(missing_ok=True)
+            raise
+        try:
+            sync_directory(path.parent)
+        except (OSError, QuoteMemError) as error:
+            raise NotFlushed(f"{path.name}: its folder could not be flushed") from error
+
+
 def validate_private_file(descriptor: int, path: Path) -> None:
     """Revalidate a retained private file's ACL/mode, links and no-follow identity.
 
-    The caller owns the descriptor throughout validation. Windows checks the
-    handle's current owner/DACL each time; a pathname-only ACL check cannot
-    establish the identity of a previously opened file.
+    The caller owns the descriptor throughout validation. The rights are read from the held
+    file; a pathname alone cannot establish the identity of a previously opened file.
     """
-    metadata = os.fstat(descriptor)
-    if os.name == "nt":
-        _validate_windows_handle(msvcrt.get_osfhandle(descriptor))
-    else:
-        _validate_posix(metadata)
-    located = path.lstat()
+    _admit(_held(descriptor), path, directory=False)
+    metadata, located = os.fstat(descriptor), path.lstat()
     if not stat.S_ISREG(located.st_mode) or (
         metadata.st_dev, metadata.st_ino
     ) != (located.st_dev, located.st_ino):
-        raise _unsafe()
+        raise _refused("link", path)
 
 
 def open_regular_file(path: Path, flags: int) -> int:
@@ -436,13 +887,13 @@ def open_directory(path: Path, *, private: bool = True) -> int:
         try:
             handle = _file.CreateFile(str(path), 0xC0020000, 7, None, 3, 0x02200000, None)
         except _types.error as error:
-            raise ctypes.WinError(error.winerror) from error
+            raise _native_error(error, path) from error
         try:
             attributes = _file.GetFileInformationByHandle(handle)[0]
-            if attributes & 0x400 or not attributes & 0x10:
-                raise _unsafe()
-            if private:
-                _validate_windows_handle(handle, directory=True)
+            reason = _reason(handle, directory=True) if private else (
+                "link" if attributes & 0x400 or not attributes & 0x10 else None)
+            if reason is not None:
+                raise _refused(reason, path, directory=True)
             descriptor = msvcrt.open_osfhandle(
                 int(handle), os.O_RDWR | os.O_BINARY | os.O_NOINHERIT,
             )
@@ -488,32 +939,52 @@ def stat_at(parent: int, name: str) -> os.stat_result:
 
 def validate_private_descriptor(
     descriptor: int, *, directory: bool = False, single_link: bool = True,
-    allow_cpython_private: bool = False,
 ) -> None:
-    """Check retained ownership, ACL/type and optional single-link admission.
+    """Check that a retained object is this user's alone, without changing it.
 
     Args:
-        descriptor: Borrowed no-follow handle to validate without mutation.
+        descriptor: Borrowed no-follow handle.
         directory: Require a directory rather than a regular file.
         single_link: Require one link for file admission.
-        allow_cpython_private: Also accept the exact CPython 3.12.13 Windows
-            0700 DACL or its directory/file inheritance. Restricted to explicitly
-            anchored owned artifact trees; never root, database or lock admission.
-
-    Returns:
-        None: The current native security descriptor satisfied the predicate.
 
     Raises:
-        QuoteMemError: Owner, ACL, type, reparse or link validation failed.
+        WorkspaceUnsafe: Owner, rights, type, reparse or link validation failed.
         OSError: The retained descriptor could not be queried.
     """
-    if os.name == "nt":
-        _validate_windows_handle(
-            msvcrt.get_osfhandle(descriptor), directory=directory, single_link=single_link,
-            allow_cpython_private=allow_cpython_private,
-        )
-    else:
-        _validate_posix(os.fstat(descriptor), directory=directory)
+    reason = _reason(_held(descriptor), directory=directory, single_link=single_link)
+    if reason is not None:
+        raise _refused(reason, directory=directory)
+
+
+def close_to_others(
+    descriptor: int, path: Path, *, directory: bool = False, single_link: bool = True,
+    partial: bool = False,
+) -> bool:
+    """Require that a retained object of QuoteMem's is this user's alone, closing it to others.
+
+    Args:
+        descriptor: Borrowed no-follow handle of an object that is known to be QuoteMem's.
+        path: Its place, for the words of a refusal; it is not opened.
+        directory: Require a directory rather than a regular file.
+        single_link: Require one link for file admission.
+        partial: Admit a file that lacks some of its owner's rights (POSIX).
+
+    Returns:
+        Whether others had been able to open it.
+
+    Raises:
+        WorkspaceUnsafe: It is not, and closing it does not make it so.
+        OSError: Its rights could not be read or written.
+    """
+    return _made_private(_held(descriptor), path, directory=directory, single_link=single_link,
+                         partial=partial)
+
+
+def lacks_rights(path: Path | None = None, *, directory: bool = False) -> WorkspaceUnsafe:
+    """The refusal of a file or folder of QuoteMem's that the system does not let this user open.
+    In a sandbox no new right of the user helps."""
+    return _refused("sandboxed" if os.name == "nt" and _in_a_sandbox() else "no_access", path,
+                    directory=directory)
 
 
 def sync_descriptor(descriptor: int) -> None:
@@ -557,7 +1028,6 @@ def list_directory(parent: int) -> list[str]:
 def _unlink_at(
     parent: int, name: str, expected: tuple[int, int], *, directory: bool = False,
     allow_readonly: bool = False,
-    allow_cpython_private: bool = False,
     expected_links: int = 1,
 ) -> None:
     """Delete the exact opened entry beneath an anchor; never a replacement path.
@@ -568,9 +1038,9 @@ def _unlink_at(
     if os.name != "nt":
         value = os.stat(name, dir_fd=parent, follow_symlinks=False)
         if (value.st_dev, value.st_ino) != expected:
-            raise _unsafe()
+            raise _refused("link", directory=directory)
         if not directory and value.st_nlink != expected_links:
-            raise _unsafe()
+            raise _refused("link", directory=directory)
         os.rmdir(name, dir_fd=parent) if directory else os.unlink(name, dir_fd=parent)
         return
     # Omit FILE_SHARE_DELETE to exclude competing delete/rename handles. NTFS
@@ -579,14 +1049,11 @@ def _unlink_at(
     try:
         value = os.fstat(descriptor)
         if (value.st_dev, value.st_ino) != expected:
-            raise _unsafe()
+            raise _refused("link", directory=directory)
         if not directory and value.st_nlink != expected_links:
-            raise _unsafe()
-        _validate_windows_handle(
-            msvcrt.get_osfhandle(descriptor), directory=directory,
-            single_link=expected_links == 1,
-            allow_cpython_private=allow_cpython_private,
-        )
+            raise _refused("link", directory=directory)
+        validate_private_descriptor(descriptor, directory=directory,
+                                    single_link=expected_links == 1)
         flags = ctypes.c_ulong(0x03 | (0x10 if allow_readonly else 0))
         if not _kernel.SetFileInformationByHandle(
             msvcrt.get_osfhandle(descriptor), 21, ctypes.byref(flags), ctypes.sizeof(flags),
@@ -595,14 +1062,14 @@ def _unlink_at(
         if not directory and os.fstat(descriptor).st_nlink != expected_links - 1:
             # A link created after the first check must never produce successful
             # purge evidence. Namespace removal may already be partial.
-            raise _unsafe()
+            raise _refused("link", directory=directory)
     finally:
         os.close(descriptor)
 
 
 def unlink_at(
     parent: int, name: str, expected: tuple[int, int], *, directory: bool = False,
-    allow_readonly: bool = False, allow_cpython_private: bool = False,
+    allow_readonly: bool = False,
 ) -> None:
     """Remove an identity-checked entry; terminal files must have exactly one link.
 
@@ -612,7 +1079,6 @@ def unlink_at(
         expected: Required device and inode of the deletion handle.
         directory: Require a directory rather than a regular file.
         allow_readonly: Permit terminal removal of immutable artifact copies.
-        allow_cpython_private: Exact native 0700 equivalence for anchored HB artifacts only.
 
     Returns:
         None: The namespace operation completed; caller must sync the parent.
@@ -621,8 +1087,7 @@ def unlink_at(
         QuoteMemError: Identity, link count, type or ACL changed.
         OSError: Native deletion or exclusive sharing failed.
     """
-    _unlink_at(parent, name, expected, directory=directory, allow_readonly=allow_readonly,
-               allow_cpython_private=allow_cpython_private)
+    _unlink_at(parent, name, expected, directory=directory, allow_readonly=allow_readonly)
 
 
 def unlink_probe_at(parent: int, name: str, expected: tuple[int, int], links: int) -> None:
@@ -703,30 +1168,31 @@ def exclusive_owner(root: Path) -> Iterator[None]:
     try:
         if os.name == "nt":
             directory = _win_open(root, 0x00020080, 3, directory=True)
-            _validate_windows_handle(directory, directory=True)
+            _admit(directory, root, directory=True)
             descriptor = open_private_file(root / OWNER_LOCK_NAME, os.O_CREAT | os.O_RDWR)
             try:
                 lock_exclusive(descriptor)
             except BlockingIOError as error:
-                raise QuoteMemError("workspace_locked",
-                                    "Another process owns this workspace") from error
+                raise QuoteMemError("workspace_locked", STORE_IN_USE) from error
             locked = True
         else:
             directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-            descriptor = os.open(
-                OWNER_LOCK_NAME, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC,
-                0o600, dir_fd=directory,
-            )
+            try:
+                descriptor = os.open(
+                    OWNER_LOCK_NAME, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    0o600, dir_fd=directory,
+                )
+            except PermissionError as error:
+                raise lacks_rights(root / OWNER_LOCK_NAME) from error
+            _admit(descriptor, root / OWNER_LOCK_NAME, directory=False)
             metadata = os.fstat(descriptor)
-            _validate_posix(metadata)
             located = os.stat(OWNER_LOCK_NAME, dir_fd=directory, follow_symlinks=False)
             if (metadata.st_dev, metadata.st_ino) != (located.st_dev, located.st_ino):
-                raise _unsafe()
+                raise _refused("link", root / OWNER_LOCK_NAME)
             try:
                 lock_exclusive(descriptor)
             except BlockingIOError as error:
-                raise QuoteMemError("workspace_locked",
-                                    "Another process owns this workspace") from error
+                raise QuoteMemError("workspace_locked", STORE_IN_USE) from error
             locked = True
             os.fsync(directory)
         yield

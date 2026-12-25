@@ -48,6 +48,7 @@ from quotemem.core.forget_reword import (
     named_part,
     year_at,
 )
+from quotemem.core.judge_structure import ended_parts
 from quotemem.core.statement import token_contained
 
 _CODE: Final = re.compile(
@@ -55,7 +56,7 @@ _CODE: Final = re.compile(
     + CODE_RUN.pattern)
 """A number or a code with the capital letters a short number opens with ("BA 249"): runs of
 Latin letters and digits, each with a digit, joined by single spaces or hyphens."""
-_EMAIL: Final = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
+LATIN_EMAIL: Final = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
 """An e-mail address, its characters Latin letters, digits and signs: one written right after
 Chinese text is read without that text (the address alone of the Han "my e-mail is ...")."""
 _LATIN_WORD: Final = re.compile(r"(?<![0-9A-Za-z])[A-Za-z][A-Za-z0-9]{2,}(?![0-9A-Za-z])")
@@ -310,6 +311,8 @@ _AUXILIARIES: Final = {
                      "may", "might", "must", "won", "wouldn", "couldn", "shouldn"), "modal"),
 }
 """The words before a verb that carry its tense or mood, by the verb they are a form of."""
+_PAST: Final = frozenset({"was", "wasn", "were", "weren", "had", "hadn", "did", "didn"})
+"""The words of `_AUXILIARIES` that tell what was the case."""
 _MODIFIERS: Final = frozenset({
     "still", "now", "currently", "also", "just", "recently", "once", "already", "never", "not",
     "no", "longer", "t", "later", "finally", "really", "often", "sometimes", "usually",
@@ -330,7 +333,8 @@ _IRREGULAR: Final = {
     "began": "begin", "swam": "swim", "sang": "sing", "sung": "sing", "won": "win",
     "sat": "sit", "stood": "stand", "built": "build", "sent": "send", "spent": "spend",
     "heard": "hear", "held": "hold", "led": "lead", "broke": "break", "chose": "choose",
-    "wore": "wear", "ate": "eat", "drank": "drink", "rode": "ride", "taking": "take"}
+    "wore": "wear", "ate": "eat", "drank": "drink", "rode": "ride", "taking": "take",
+    "forgot": "forget", "forgotten": "forget"}
 """Verb forms whose stem the rules of `verb_stem` do not give."""
 _PARTICIPLES: Final = frozenset({
     "gone", "been", "done", "seen", "taken", "given", "written", "driven", "known", "grown",
@@ -368,7 +372,7 @@ def _is_code(value: str) -> bool:
 
 
 def _addresses(text: str) -> Iterator[re.Match[str]]:
-    return _EMAIL.finditer(text)
+    return LATIN_EMAIL.finditer(text)
 
 
 def mail_domains(text: str) -> list[tuple[int, int]]:
@@ -500,6 +504,11 @@ def currency_anchors(text: str) -> Iterator[tuple[str, int, int]]:
     for name, sign in _CURRENCIES:
         for match in sign.finditer(text):
             yield name, match.start(), match.end()
+
+
+def sum_ranges(text: str) -> list[tuple[int, int]]:
+    """Where a text gives an amount of money, with its currency (`_SUMS`)."""
+    return [match.span() for pattern in _SUMS for match in pattern.finditer(text)]
 
 
 def _sums(text: str) -> list[tuple[str, _Sum]]:
@@ -1177,6 +1186,36 @@ def user_verb(text: str) -> str | None:
     them ("The user works at ...") or as they tell of themself ("I worked at ...", "I'm
     moving ..."): None when it opens with anyone else ("The user's sister lives ...")."""
     return _subject_verb(text, _USER_SUBJECT)
+
+
+OLD_EN: Final = "old|former|previous|earlier|prior|past"
+OLD_ZH: Final = "以前|之前|原来|过去|旧|上一"
+"""The words that call a thing of the user's an old one, in a request and in a statement."""
+_CALLED_OLD: Final = re.compile(
+    rf"\b(?:user['\u2019]s|my|our)\s+(?:{OLD_EN}|ex)\b|(?:用户|我们?)的?(?:{OLD_ZH})",
+    re.IGNORECASE)
+
+
+def tells_now(statement: str) -> bool:
+    """Whether a stated text tells what it says as the case now, by the tense of its main
+    clause: "The user's address today is 27 Birch Lane." and "The user lives at 27 Pine Lane
+    now, not 14 Oak Street." do; "The user used to live at 14 Elm Street.", "The user no longer
+    works at Northwind.", "The user parked in the basement." and one that calls its own thing
+    an old one ("The user's old gym is Elm Hall.") do not."""
+    clause = re.split(r"[,;]|[.!?](?:\s|$)", statement, maxsplit=1)[0]
+    if ended_parts(clause) or _CALLED_OLD.search(clause):
+        return False
+    words = re.findall(r"[a-z]+(?:['\u2019]s\b)?", clause.casefold())
+    for word in words:
+        if word in _MODIFIERS:
+            continue
+        if word in _AUXILIARIES:
+            return word not in _PAST
+        if word.endswith("ed") or word in _IRREGULAR and not word.endswith(("s", "ing")):
+            return False
+        if word.endswith("s") and words[:2] == ["the", "user"]:
+            return True
+    return True
 
 
 _CLAUSE_CUT: Final = re.compile(

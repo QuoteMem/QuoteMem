@@ -15,9 +15,12 @@ import { bundledRuntime, capLog } from './autostart.mjs';
 import { DiskQueue, runFlusher } from './diskqueue.mjs';
 import { runIdleWaiter } from './hooks.mjs';
 import { lifecycleDir, watchWorker, workerProgram } from './lifecycle.mjs';
-import { adoptLock, releaseLock } from './lock.mjs';
+import { adoptLock, releaseLock, whileFilesBusy } from './lock.mjs';
 import { fileSink, makeLog } from './log.mjs';
 import { STARTED_DIRECTLY_VAR } from './proc.mjs';
+
+// How long one started directly waits for a batch or a file: a program waits for it.
+const DIRECT_WAIT_MS = 120_000;
 
 let settings;
 try {
@@ -36,28 +39,39 @@ for (const name of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
   try { process.on(name, () => stop.abort()); } catch { /* not on this platform */ }
 }
 const direct = process.env[STARTED_DIRECTLY_VAR] === '1';
+if (direct) settings.flusherMaxWaitMs = Math.min(settings.flusherMaxWaitMs, DIRECT_WAIT_MS);
 if (direct && settings.idleWait === true) {
   // The lock the hook took for a waiting flusher goes back: a later hook may
   // start one through PowerShell.
   releaseLock(adoptLock(new DiskQueue(settings, log).idleLockFile, process.env.QUOTEMEM_IDLE_LOCK));
-  log.debug('started directly: sends the queue only, no wait for idle chats');
+  log.debug('flusher-direct');
 }
 let done;
 try {
-  done = watchWorker(lifecycleDir(), {
-    id: process.env.QUOTEMEM_WORKER_ID, epoch: process.env.QUOTEMEM_WORKER_EPOCH,
-    program: workerProgram(import.meta.url), stateDir: settings.stateDir, runtime: bundledRuntime()?.python,
-  }, () => stop.abort());
-  if (!stop.signal.aborted) {
+  const run = () => {
+    done ??= watchWorker(lifecycleDir(), {
+      id: process.env.QUOTEMEM_WORKER_ID, epoch: process.env.QUOTEMEM_WORKER_EPOCH,
+      program: workerProgram(import.meta.url), stateDir: settings.stateDir, runtime: bundledRuntime()?.python,
+    }, () => stop.abort());
+    if (stop.signal.aborted) return 'stopped';
     // A service started on demand appends to its log for as long as it runs.
     if (settings.localService?.dir) capLog(path.join(settings.localService.dir, 'service.log'));
-    const outcome = settings.idleWait === true && !direct
-      ? await runIdleWaiter(settings, log, { signal: stop.signal, env: process.env })
-      : await runFlusher(settings, log, { signal: stop.signal });
-    log.debug(`flusher exit: ${outcome}`);
-  }
+    return settings.idleWait === true && !direct
+      ? runIdleWaiter(settings, log, { signal: stop.signal, env: process.env })
+      : runFlusher(settings, log, { signal: stop.signal });
+  };
+  // On Windows another program (a virus scanner) can hold a file of the queue for a while.
+  const outcome = await whileFilesBusy(run, {
+    signal: stop.signal, held: (error) => log.warnOnce('file-held', { code: error.code }),
+    ...(direct ? { limitMs: DIRECT_WAIT_MS } : {}),
+  });
+  const code = outcome.endsWith(', no idle chat left') ? 'idle-empty'
+    : outcome === 'idle life over, handed over' ? 'handed-over'
+    : outcome === 'idle life over' ? 'idle-limit' : outcome;
+  log.debug('flusher-exit', { code });
+  log.flush();
 } catch (error) {
-  log.warnOnce('flusher', `background flusher error (${error?.code ?? error?.name ?? 'error'})`);
+  log.warnOnce('flusher', { code: error?.code });
 } finally {
   done?.();
 }

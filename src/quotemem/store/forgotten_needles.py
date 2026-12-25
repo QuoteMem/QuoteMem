@@ -12,7 +12,9 @@ value whose fold equals a name of the user's own entity is never armed: a name s
 after a forget is a matter for the review of that later Add, never a withheld word.
 
 The values are sealed in the store (Control family ``forget_armed``) and armed again when
-the store opens (`rearm`), so a restart keeps them. The port runs inside the Writer's
+the store opens (`rearm`), so a restart keeps them. A value the removal of kept privacy data
+takes out (`take_out`) leaves a keyed digest of itself (`GuardV1`), which knows it where it is
+written the same way and stands apart from the words around it. The port runs inside the Writer's
 commit of user text (``commit_filters``) and gives the byte ranges to withhold. The egress
 guard (``providers.egress_guard``) masks the same values in every provider request. Both act
 everywhere except on the ``agent`` Add mode's own exception: a user message that the
@@ -24,16 +26,18 @@ caller can ask for an exemption.
 
 from __future__ import annotations
 
+import functools
 import hashlib
-import logging
+import re
 import threading
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import TYPE_CHECKING, Annotated, Final, Protocol
+from typing import TYPE_CHECKING, Annotated, Any, Final, Protocol
 
 from pydantic import Field
 
+from quotemem.core import privacy_rule, service_log
 from quotemem.forget_kernel.api import NeedleKind, NeedleSetV1
 from quotemem.forget_kernel.needles import NeedleBuilder, open_needles
 from quotemem.store.metadata import StrictModel
@@ -45,10 +49,13 @@ if TYPE_CHECKING:
         FilterMessage,
         ForgetHooks,
     )
+    from quotemem.store.value_rows import Finder
     from quotemem.store.writer import Writer
 
 ARMED_FAMILY: Final = "forget_armed"
 """The Control family of a plan's armed values: ``forget_armed:{scope}:{plan digest}``."""
+NEEDLES_FAMILY: Final = "forget_needles"
+"""The Control family of what a plan's own check looks for."""
 
 
 class AddMode(StrEnum):
@@ -74,7 +81,6 @@ class RestatementPolicy(StrEnum):
 
     FOLLOW_EXCEPTION = "follow_exception"
     ARMED = "armed"
-
 
 
 class Matcher(Protocol):
@@ -114,6 +120,14 @@ class ArmedValue:
     text: str = field(repr=False)
 
 
+class GuardV1(StrictModel):
+    """One armed value known by its digest alone, keyed with the store's key (`value_key`), and
+    how many words it is written in."""
+
+    digest: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+    words: Annotated[int, Field(ge=1)]
+
+
 @dataclass(frozen=True, slots=True)
 class ArmedPlan:
     """The armed values of one confirmed forget.
@@ -124,6 +138,8 @@ class ArmedPlan:
         armed_seq: The commit sequence at which it was armed.
         armed_at: The service's clock at the arm point, in milliseconds.
         values: The armed values.
+        guards: The armed values known by their digest alone.
+        key: The store's keyed digest of a value's fold, for ``guards``.
     """
 
     scope_id: str
@@ -131,6 +147,8 @@ class ArmedPlan:
     armed_seq: int
     armed_at: int
     values: tuple[ArmedValue, ...]
+    guards: tuple[GuardV1, ...] = ()
+    key: Callable[[str], str] | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -202,6 +220,29 @@ class _Armed:
     plan: ArmedPlan
 
 
+def _bare(text: str, start: int, end: int) -> tuple[int, int]:
+    """A range without the signs around its letters and digits."""
+    while start < end and not text[start].isalnum():
+        start += 1
+    while start < end and not text[end - 1].isalnum():
+        end -= 1
+    return start, end
+
+
+def _written(text: str, sizes: Iterable[int]) -> set[tuple[int, int]]:
+    """Where a value that is known by its digest can stand in a text: each run of as many
+    words, and each privacy value the rule reads."""
+    words = [word.span() for word in _WORD.finditer(text)]
+    found = {(value.start, value.end) for value in privacy_rule.find(text)}
+    for size in sizes:
+        found |= {(first[0], last[1])
+                  for first, last in zip(words, words[size - 1:], strict=False)}
+    return {_bare(text, start, end) for start, end in found}
+
+
+_WORD: Final = re.compile(r"\S+")
+
+
 class _Segment:
     """The matchers of some armings' values, over the raw text and its fold."""
 
@@ -212,6 +253,11 @@ class _Segment:
                  for arming in armings for index, value in enumerate(arming.plan.values)]
         self.raw = build(keyed)
         self.folded = build([(key, fold(text).text) for key, text in keyed])
+        self._fold = fold
+        self.guards = {(guard.digest, arming.generation): arming.plan.key
+                       for arming in armings for guard in arming.plan.guards}
+        self.sizes = frozenset(guard.words for arming in armings
+                               for guard in arming.plan.guards)
 
     def hits(self, text: str, view: MappedView) -> Iterator[tuple[int, int, int]]:
         """(raw start, raw end, generation) of every hit in either view."""
@@ -220,6 +266,12 @@ class _Segment:
         for start, end, key in self.folded.find(view.text):
             if end > start:
                 yield view.starts[start], view.ends[end - 1], int(key.partition(":")[0])
+        if self.guards:
+            for start, end in _written(text, self.sizes):
+                written = self._fold(text[start:end]).text
+                for (digest, generation), key_of in self.guards.items():
+                    if written and key_of is not None and key_of(written) == digest:
+                        yield start, end, generation
 
 
 @dataclass(slots=True)
@@ -355,10 +407,7 @@ class ForgottenNeedles:
 
 
 
-
 # The store's armed values, sealed ------------------------------------------------------
-
-_log = logging.getLogger(__name__)
 
 
 class ArmedValuesV1(StrictModel):
@@ -368,11 +417,20 @@ class ArmedValuesV1(StrictModel):
         arm_seq: The commit sequence at which they were armed.
         armed_at: The service's clock at the arm point, in milliseconds.
         needles: The values, sealed under the store's key for the plan.
+        guards: The values a removal of kept privacy data took out (`take_out`).
     """
 
     arm_seq: Annotated[int, Field(ge=0)]
     armed_at: Annotated[int, Field(ge=0)]
     needles: NeedleSetV1
+    guards: Annotated[list[GuardV1], Field(exclude_if=lambda value: not value)] = Field(
+        default_factory=list[GuardV1])
+
+
+def value_key(bind_content: Callable[[str, object], object], fold: str) -> str:
+    """The digest of a value's fold, keyed with the store's key: without it nobody can try a
+    guessed value."""
+    return hashlib.sha256(str(bind_content("armed-value", fold)).encode()).hexdigest()
 
 
 def armed_key(scope_id: str, plan_ref: str) -> str:
@@ -406,10 +464,12 @@ def port() -> ForgottenNeedles:
 
 
 def _armed_plan(scope_id: str, record: ArmedValuesV1, needles: Iterable[tuple[str, str]],
-                ) -> ArmedPlan:
+                bind_content: Callable[[str, object], object]) -> ArmedPlan:
     return ArmedPlan(scope_id, record.needles.plan_ref, record.arm_seq, record.armed_at,
                      tuple(ArmedValue(needle_id, NeedleKind.VALUE.value, text)
-                           for needle_id, text in needles))
+                           for needle_id, text in needles),
+                     tuple(record.guards), functools.lru_cache(4096)(
+                         functools.partial(value_key, bind_content)))
 
 
 def on_arm(event: ArmEvent) -> None:
@@ -429,10 +489,11 @@ def on_arm(event: ArmEvent) -> None:
                            needles=builder.sealed(event.store.bind_content))
     try:
         event.store.write_control(armed_key(event.scope_id, event.plan_ref), record)
-    except Exception:  # the forget goes on; this process keeps them armed
-        _log.warning("The armed values of a forget were not stored", exc_info=True)
+    except Exception as error:  # This process keeps them armed.
+        service_log.fault(service_log.Place.FORGET, error, file=ArmedValuesV1)
     port().arm(_armed_plan(event.scope_id, record,
-                           ((needle.id, needle.text) for needle in builder.needles)))
+                           ((needle.id, needle.text) for needle in builder.needles),
+                           event.store.bind_content))
     return None
 
 
@@ -459,16 +520,109 @@ def rearm(writer: Writer) -> int:
             scope = record.needles.scope
             if (row["key"] != armed_key(scope, record.needles.plan_ref)
                     or record.arm_seq != record.needles.read_seq):
-                _log.warning("An armed-values record did not match its scope, plan or sequence")
+                service_log.fault(service_log.Place.FORGET_RECHECK, None, file=ArmedValuesV1)
                 continue
             needles = open_needles(record.needles, writer.bind_content)
-        except Exception:  # an unreadable record arms nothing and never blocks the start
-            _log.warning("An armed-values record did not open and was skipped", exc_info=True)
+        except Exception as error:  # An unreadable record never blocks the start.
+            service_log.fault(service_log.Place.FORGET_RECHECK, error, file=ArmedValuesV1)
             continue
         port().arm(_armed_plan(scope, record,
-                               ((needle.id, needle.text) for needle in needles)))
+                               ((needle.id, needle.text) for needle in needles),
+                               writer.bind_content))
         armed += 1
     return armed
+
+
+def take_out(writer: Writer, scope_id: str, finder: Finder, *, now: int) -> int:
+    """Take the privacy data out of what the scope's ended forgets keep sealed.
+
+    An armed value becomes its keyed digest and goes on guarding (`GuardV1`); an armed
+    sentence that holds one keeps guarding with the mark in it. A value the check of a forget
+    kept (``forget_needles``) goes: only that check reads it. The caller has made sure that no
+    forget of the scope is under way.
+
+    Returns:
+        How many records changed.
+    """
+    from quotemem.forget_kernel import views
+    from quotemem.store.value_rows import cleared
+    from quotemem.store.writer import RowWrite
+
+    changed: list[RowWrite] = []
+    armed: list[ArmedPlan] = []
+    with writer.write_scope():
+        for row in kept_values(writer, scope_id):
+            key, value = row["key"], row["value"]
+            if key.startswith(ARMED_FAMILY + ":"):
+                record = ArmedValuesV1.model_validate(value, strict=False)
+                needles = open_needles(record.needles, writer.bind_content)
+                builder = NeedleBuilder(record.needles.plan_ref, scope_id, record.arm_seq)
+                guards = {guard.digest: guard for guard in record.guards}
+                for needle in needles:
+                    found = finder.find(needle.text)
+                    low, high = _bare(needle.text, 0, len(needle.text))
+                    if found and found[0].start <= low and found[-1].end >= high:
+                        digest = value_key(writer.bind_content,
+                                           views.fold_mapped(needle.text[low:high]).text)
+                        guards.setdefault(digest, GuardV1(
+                            digest=digest, words=len(needle.text[low:high].split())))
+                    else:
+                        builder.add(cleared(needle.text, finder), NeedleKind.VALUE,
+                                    record.needles.plan_ref)
+                if not any(finder.find(needle.text) for needle in needles):
+                    continue
+                after = record.model_copy(update={
+                    "needles": builder.sealed(writer.bind_content),
+                    "guards": sorted(guards.values(), key=lambda guard: guard.digest)})
+                armed.append(_armed_plan(scope_id, after, (
+                    (needle.id, needle.text) for needle in builder.needles),
+                    writer.bind_content))
+                image = after.model_dump(mode="json")
+            else:
+                kept = NeedleSetV1.model_validate(value, strict=False)
+                gone = {needle.id for needle in open_needles(kept, writer.bind_content)
+                        if finder.find(needle.text)}
+                if not gone:
+                    continue
+                image = kept.model_copy(update={"needles": [
+                    needle for needle in kept.needles if needle.id not in gone]},
+                ).model_dump(mode="json")
+            changed.append(RowWrite("control", writer.materialize_control(
+                key, image, row["version"] + 1, now)))
+        if changed:
+            _, plan = writer.plan_rows(changed, None)
+            writer.write_plan(plan)
+    for plan in armed:
+        port().arm(plan)
+    return len(changed)
+
+
+def kept_values(writer: Writer, scope_id: str) -> Iterator[dict[str, Any]]:
+    """The records in which the scope's ended forgets keep values sealed: what they guard, and
+    what their checks looked for."""
+    from quotemem.store.indexed import MAX_PAGE_SIZE
+
+    reader = writer.indexed_reader()
+    for family in (ARMED_FAMILY, NEEDLES_FAMILY):
+        after: str | None = None
+        while True:
+            page = reader.scope_family_controls(family, scope_id, after=after,
+                                                limit=MAX_PAGE_SIZE)
+            yield from page
+            if len(page) < MAX_PAGE_SIZE:
+                break
+            after = str(page[-1]["key"])
+
+
+def opened_kept(writer: Writer, scope_id: str) -> Iterator[tuple[str, str]]:
+    """Each text of those records, opened, with its record's key."""
+    for row in kept_values(writer, scope_id):
+        value = row["value"]
+        record = ArmedValuesV1.model_validate(value, strict=False).needles \
+            if row["key"].startswith(ARMED_FAMILY + ":") \
+            else NeedleSetV1.model_validate(value, strict=False)
+        for needle in open_needles(record, writer.bind_content):
+            yield row["key"], needle.text
 
 
 def _mode(value: str | None) -> AddMode:

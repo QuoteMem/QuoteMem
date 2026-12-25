@@ -56,6 +56,7 @@ NOTIFICATIONS = "org.freedesktop.Notifications"
 ICON_SIZES = (16, 22, 24, 32, 48, 64)
 """The IconPixmap sizes; the tray picks the one that fits its panel."""
 POLL_SECONDS = 0.25
+STOP_SECONDS = 2.0
 
 
 def send(payload: dict[str, object]) -> None:
@@ -230,6 +231,10 @@ class XembedIcon(View):
             return
         self.quitting = True
         send({"event": "closed"})
+        # The icon stops through the X server. The host ends even if that never answers.
+        ending = threading.Timer(STOP_SECONDS, os._exit, (0,))
+        ending.daemon = True
+        ending.start()
         self.icon.stop()
 
     def run(self) -> None:

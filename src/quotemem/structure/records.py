@@ -17,7 +17,7 @@ statement, other quotes or other anchors no longer matches it, and readers then 
 structure as absent (``structure.read``). That keeps a copied structure harmless without any
 check inside the snapshot's own validation.
 
-The tie and value codes are the closed enums the extraction call names them from.
+The tie and value codes are closed enums.
 """
 
 from __future__ import annotations
@@ -41,7 +41,6 @@ TIE_KINDS: Final[tuple[TieKind, ...]] = get_args(TieKind)
 
 ValueKind = Literal["place", "time", "number", "money", "contact", "id", "other"]
 """What kind of value a statement span states."""
-VALUE_KINDS: Final[tuple[ValueKind, ...]] = get_args(ValueKind)
 
 StructureSource = Literal["extraction", "backfill", "admission"]
 """How the structure was located: extraction, one-time backfill or admitted evidence."""
@@ -89,8 +88,6 @@ MAX_QUOTE_INDEX: Final = 255
 MAX_MESSAGE_BYTES: Final = 1_048_576
 
 _Char = Annotated[int, Field(ge=0, le=MAX_STATEMENT_CHARS)]
-_Byte = Annotated[int, Field(ge=0, le=MAX_MESSAGE_BYTES)]
-_QuoteIndex = Annotated[int, Field(ge=0, le=MAX_QUOTE_INDEX)]
 
 StatementSpan = Annotated[list[_Char], Field(min_length=2, max_length=2)]
 """``[start, end]``: a half-open character range of the statement."""

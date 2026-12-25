@@ -1,5 +1,5 @@
-/* QuoteMem memory universe: the worker that makes the real skin's town and plants (real-grow.js starts
-   it; the jobs are real-grow-jobs.js). A message {id, job, args} is answered by {id, out} with its
+/* The worker that makes the real skin's town, cars and plants (real-grow.js
+   starts it; the jobs are real-grow-jobs.js). A message {id, job, args} is answered by {id, out} with its
    arrays handed over, not copied, or by {id, error}. */
 
 import { JOBS } from "./real-grow-jobs.js";

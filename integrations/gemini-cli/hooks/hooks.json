@@ -39,6 +39,19 @@
         ]
       }
     ],
+    "PreCompress": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "name": "quotemem-compact",
+            "description": "QuoteMem: memories may be shown again after a compression",
+            "command": "node \"${extensionPath}${/}quotemem-hook.mjs\" gemini PreCompress",
+            "timeout": 5000
+          }
+        ]
+      }
+    ],
     "SessionEnd": [
       {
         "hooks": [

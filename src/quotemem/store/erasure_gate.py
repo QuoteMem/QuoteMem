@@ -412,6 +412,7 @@ class ErasureGate:
         self._verifying: set[tuple[str, int]] = set()
         self._series: dict[str, dict[str, Withheld]] = {}
         self._adding: dict[str, set[object]] = {}
+        self._shut: dict[str, int] = {}
         self._requested: set[str] = set()
 
     # Turns -------------------------------------------------------------------------------
@@ -846,11 +847,28 @@ class ErasureGate:
                                                *(hold.memory_ids for hold in holds)),
                         (*attended.spans, *(span for hold in holds for span in hold.spans)))
 
+    def unfinished(self, scope_id: str, plan: str) -> bool:
+        """Whether the accepted selection of this plan still has something to erase."""
+        with self._cond:
+            return any(key.endswith(plan) for key in self._series.get(scope_id, ()))
+
     @contextmanager
-    def adding(self, scope_id: str) -> Iterator[None]:
-        """Mark an Add before it can meet an erasure fence, including a refused attempt."""
+    def adding(self, scope_id: str, *, let_in: bool = False) -> Iterator[None]:
+        """Mark an Add before it can meet an erasure fence, including a refused attempt.
+
+        Args:
+            scope_id: The Add's scope.
+            let_in: Whether the Add was received before and goes on in the background.
+
+        Raises:
+            QuoteMemError: ``erasure_in_progress`` while the scope's door is shut (`shut`) for
+                an Add that was not let in.
+        """
         ticket = object()
         with self._cond:
+            if scope_id in self._shut and not let_in:
+                raise QuoteMemError("erasure_in_progress",
+                                    "A removal writes this scope now; send the message again")
             if self._series.get(scope_id):
                 self._requested.add(scope_id)
             self._adding.setdefault(scope_id, set()).add(ticket)
@@ -862,6 +880,26 @@ class ErasureGate:
                 self._adding[scope_id].remove(ticket)
                 if not self._adding[scope_id]:
                     del self._adding[scope_id]
+                self._cond.notify_all()
+
+    def adds(self, scope_id: str) -> bool:
+        """Whether an Add of ``scope_id`` is in progress (`adding`)."""
+        with self._cond:
+            return scope_id in self._adding
+
+    @contextmanager
+    def shut(self, scope_id: str) -> Iterator[None]:
+        """Refuse new Adds of one scope for the body; one that was let in goes on. For work
+        that needs a moment without an open Add and that Adds without a gap never leave one."""
+        with self._cond:
+            self._shut[scope_id] = self._shut.get(scope_id, 0) + 1
+        try:
+            yield
+        finally:
+            with self._cond:
+                self._shut[scope_id] -= 1
+                if not self._shut[scope_id]:
+                    del self._shut[scope_id]
                 self._cond.notify_all()
 
     def yield_to_adds(

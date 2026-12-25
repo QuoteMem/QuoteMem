@@ -1,4 +1,4 @@
-/* QuoteMem memory universe: the real skin's trees and plants, grown in code (imported by
+/* The real skin's trees and plants, grown in code (imported by
    real-veg.js only). Plain JavaScript with no DOM and no three.js, so Node runs and tests it.
 
    growTree(kind, seed) grows one plant. A trunk and its scaffold limbs come first (or a leader
@@ -16,7 +16,7 @@
 
 const TAU = Math.PI * 2;
 
-/* Random numbers and noise --------------------------------------------------------------------- */
+/* Random numbers and noise ---- */
 export function rng(seed) {
   let a = seed >>> 0;
   return () => {
@@ -59,11 +59,10 @@ export function noise3(seed) {
   };
 }
 const clamp = (x, a, b) => (x < a ? a : x > b ? b : x);
-const lerp = (a, b, t) => a + (b - a) * t;
 const smooth = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
 const span = (r, [a, b]) => a + (b - a) * r();
 
-/* Species ------------------------------------------------------------------------------------ */
+/* Species ---- */
 // Lengths in metres. shape: the crown's outline; leader: the height (of the total) a central
 // stem reaches, 0 when the trunk forks into scaffold limbs; lateral: branches set along a leader;
 // stems: a shrub's stems from the ground; pendulous: the share of tips that hang in strands.
@@ -126,7 +125,7 @@ function envelope(shape, h) {
   }
 }
 
-/* Growing ------------------------------------------------------------------------------------- */
+/* Growing ---- */
 export function growTree(kind, seed, opts = {}) {
   const sp = SPECIES[kind];
   if (!sp) { throw new Error("unknown plant: " + kind); }
@@ -401,7 +400,7 @@ export function growTree(kind, seed, opts = {}) {
   return tree;
 }
 
-/* Leaves --------------------------------------------------------------------------------------- */
+/* Leaves ---- */
 // each leaf: its base, its axis (base to tip), its blade's normal, its size, its atlas cell, its
 // tint and whether it is a shade leaf; on the twigs within reach of a tip, more toward the tip
 function placeLeaves(tree, r, count) {
@@ -473,7 +472,7 @@ function placeLeaves(tree, r, count) {
   return leaves;
 }
 
-/* Baked light ------------------------------------------------------------------------------------ */
+/* Baked light ---- */
 // the sun's bearings the transmittance is baked at (its height: SUN_ELEVATION), and the sky's
 const SUN_ELEVATION = 0.22;
 const SKY_DIRS = (() => {
@@ -530,7 +529,7 @@ function lightField(tree) {
   };
 }
 
-/* Meshes ------------------------------------------------------------------------------------- */
+/* Meshes ---- */
 // the bark's tile: metres round and along
 const BARK_TILE = { plane: [0.9, 1.1], lime: [0.6, 1.0], maple: [0.6, 1.0], birch: [0.8, 0.8] };
 const LOD = [

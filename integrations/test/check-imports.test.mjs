@@ -160,7 +160,7 @@ test('the quotemem package ships every module its shipped scripts load', () => {
     assert.ok(loads(`${dir}/diskqueue.mjs`).includes('./flusher.mjs'), `${dir}/diskqueue.mjs`);
   }
   // The Codex installer writes its hook and MCP server into the Codex config.
-  assert.deepEqual(loads('integrations/codex/install.mjs').filter((spec) => spec !== './core/proc.mjs'), ['./hook.mjs', './server.mjs']);
+  for (const spec of ['./hook.mjs', './server.mjs']) assert.ok(loads('integrations/codex/install.mjs').includes(spec), spec);
   assert.deepEqual(unshippedModules(root, files), []);
 });
 

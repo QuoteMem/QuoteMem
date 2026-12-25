@@ -27,7 +27,6 @@ from quotemem.core.controls import (
     PreparingFinalizeLeaseV1,
 )
 from quotemem.core.errors import QuoteMemError
-from quotemem.core.provider_diagnostics import access_refused
 from quotemem.core.query import ScopeV1
 from quotemem.core.request_budget import MAX_OWNER_RESUMES
 from quotemem.ingestion.authorization import check_add_grant
@@ -35,9 +34,15 @@ from quotemem.ingestion.owner_recovery import explicit_resume_allowance, provide
 from quotemem.providers.auth import AuthProvider, AuthRequest
 from quotemem.service.bench_workers import RetiredOwnerJoined
 from quotemem.store.extraction_budget import resumed_call_allowance, resumed_outage_allowances
-from quotemem.store.owner_pause import PROVIDER_PAUSE_FAILURE_CODE, paused_index, provider_outage
+from quotemem.store.owner_pause import (
+    PROVIDER_PAUSE_FAILURE_CODE,
+    paused_index,
+    provider_outage,
+    unread_call,
+)
 from quotemem.store.request_completion import (
     REFUSED_OWNER_FAILURE_CODE,
+    next_attempt,
     read_budget,
     resume_refused_budget_row,
 )
@@ -94,13 +99,13 @@ class WriterRecoveryStore:
         child = self._label_child(owner)
         if child is None:
             raise QuoteMemError("binding_mismatch", "A provider pause has no stored proof")
-        # A refused key leaves the child running and indexes the pause on the
-        # owner with the refused call's diagnostics; any other
+        # An outage or a refused key leaves the child running and indexes the
+        # pause on the owner with the call's diagnostics; any other
         # label failure is the failed child's own.
         refused = child["status"] == "running"
-        if refused and (own is None or not access_refused(own[1].provider_failure)):
+        if refused and (own is None or not unread_call(own[1])):
             raise QuoteMemError("binding_mismatch",
-                                "A running label child paused without a key refusal")
+                                "A running label child paused without a provider outage")
         return provider_failure(owner, child, "source_labels", key_refused=refused)
 
     def commit_provider_resume(
@@ -136,7 +141,7 @@ class WriterRecoveryStore:
             )
             active = FinalizeBudgetV2.model_validate({
                 **value.model_dump(mode="json"), "state": "active",
-                "owner_attempt": owner["attempt"] + 1, "admitted_at": allowance.admitted_at,
+                "owner_attempt": next_attempt(owner), "admitted_at": allowance.admitted_at,
                 "deadline_at": allowance.deadline_at,
                 "recovery_count": value.recovery_count if outage else allowance.recovery_count,
             })
@@ -233,7 +238,7 @@ class WriterRecoveryStore:
             )
             active = FinalizeBudgetV2.model_validate({
                 **value.model_dump(mode="json"), "state": "active",
-                "owner_attempt": owner["attempt"] + 1, "admitted_at": allowance.admitted_at,
+                "owner_attempt": next_attempt(owner), "admitted_at": allowance.admitted_at,
                 "deadline_at": allowance.deadline_at,
                 "recovery_count": allowance.recovery_count,
             })
@@ -326,7 +331,7 @@ class WriterRecoveryStore:
             **lease.value.model_dump(mode="json"), "heartbeat_at": now,
         }, lease.version + 1, now, owner["object_id"])
         resumed = writer.parse_row("run", dict(
-            owner, status="running", failure_code=None, attempt=owner["attempt"] + 1,
+            owner, status="running", failure_code=None, attempt=next_attempt(owner),
             updated_at=now, finished_at=None,
         ))
         _, plan = writer.plan_rows(

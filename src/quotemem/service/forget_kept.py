@@ -6,7 +6,8 @@
 from __future__ import annotations
 
 import unicodedata
-from collections.abc import Sequence, Set
+from collections.abc import Mapping, Sequence, Set
+from itertools import batched
 from typing import Final
 
 from quotemem.api.memory_forget import ForgetStatementEarlierV1
@@ -29,21 +30,33 @@ from quotemem.core.entities import MemorySnapshotV2, QuoteSpanV1
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.forget_match import probe, tied_name
 from quotemem.core.forget_outcome import rollup_repeat
+from quotemem.core.forget_pick import MAX_FORGET_CANDIDATES
+from quotemem.core.forget_receipts import StayV1
 from quotemem.core.forget_reword import MAX_REWORDINGS
 from quotemem.core.forget_state import ForgetIntentV1, ForgetRewordV1
 from quotemem.core.identity import ContentBindingDigest
 from quotemem.core.naming_syntax import bare_naming
+from quotemem.core.privacy import clause_words
 from quotemem.core.query import ScopeV1
 from quotemem.core.recall_agent import content_terms
 from quotemem.core.statement import MAX_KEYWORDS, token_contained, token_seq
 from quotemem.core.technical_types import ContentDigest
+from quotemem.forget.footprint import Settled, Support, divided, passages, rests_apart, together
+from quotemem.forget.guard import bound_spans
+from quotemem.forget.request_record import SupportedV1
+from quotemem.forget.retold import SUPPORT, Answer, Page, Retold, retold, support_page
+from quotemem.forget.units import subtract_spans
 from quotemem.ingestion.forget_requests import requested
 from quotemem.service.forget_base import StatementForgetBase
 from quotemem.service.forget_parts import BoundWish, seal_wish
 from quotemem.store.entity_ops import TxnRows
+from quotemem.store.forget_guard import kept_words
 from quotemem.store.forget_ledger import WriterControls, kept_key, open_statement_plan
 from quotemem.store.indexed import RevisionRows
 from quotemem.store.writer import RowWrite
+
+type ClauseReadings = dict[tuple[str, QuoteSpanV1], Retold]
+"""What readers found of a statement in one clause of a message."""
 
 
 class StatementKept(StatementForgetBase):
@@ -111,9 +124,7 @@ class StatementKept(StatementForgetBase):
 
     def _earlier(self, scope: ScopeV1, key: str | None = None, *,
                  asked: _Asked | None = None) -> ForgetStatementEarlierV1 | None:
-        """What both paths did for a request, as a response reports it (complete only)."""
-        if not self._complete():
-            return None
+        """What both paths did for a request, as a response reports it."""
         entry = self._entry(scope, key=key, asked=asked)
         return None if entry is None else ForgetStatementEarlierV1(
             statement=entry.statement, in_chat=entry.in_chat, forgotten=entry.forgotten,
@@ -127,16 +138,13 @@ class StatementKept(StatementForgetBase):
         withheld: int = 0,
         request_key: ContentDigest | None = None, open_plan: bool = True,
     ) -> None:
-        """Record what a path did for one request (complete forgets only): a prepare's or a
-        confirmation's result and the commit it read, an in-chat forget's forgets. A prepare
-        opens its plan at the commit it read unless it already reserved the plan
-        (``open_plan=False``)."""
+        """Record what a path did for one request: a prepare's or a confirmation's result and
+        the commit it read, an in-chat forget's forgets. A prepare opens its plan at the commit
+        it read unless it already reserved the plan (``open_plan=False``)."""
         if (open_plan and statement == "prepared" and asked is not None
                 and statement_seq is not None):
             open_statement_plan(self._writer, scope.scope_id, asked[2], statement_seq,
                                 self._clock, request_key=request_key)
-        if not self._complete():
-            return
         writer = self._writer
         control_key = f"forget_handled:{scope.scope_id}"
         with writer.write_scope():
@@ -380,6 +388,154 @@ class StatementKept(StatementForgetBase):
             row.memory_id for row in self._memories(scope) if row.memory_id != memory_id])
         return {key for key, head in others.items() if token_contained(tie[1], head.statement)
                 and not (about and _about(head) and about.isdisjoint(_about(head)))}
+
+    def told_clauses(
+        self, scope: ScopeV1, memory_id: str, quotes: Sequence[QuoteSpanV1],
+        others: Mapping[str, MemorySnapshotV2], leaving: Sequence[MemorySnapshotV2],
+        cuts: Sequence[QuoteSpanV1], readings: ClauseReadings,
+    ) -> Settled:
+        """What the forget judge finds of a selected memory in the clauses of ``quotes``, where
+        words alone do not part it from ``others``, the memories that stay: one of them, or the
+        selected one, is told there in other words or in another language.
+
+        The judge is asked about the selected memory, and about each that stays and whose words
+        are not found (`divided`). It is not asked where the words of all are found, nor about a
+        single clause that is all a memory without words of its own rests on. No answer could
+        part that one. It stays for that memory where the words of the selected one are found,
+        and is unread otherwise.
+
+        Citations can tell the selected memory only together, none of them by itself. Where the
+        judge finds it in no clause, it reads all of them as one text. Where that text tells the
+        whole memory, each clause does.
+
+        Args:
+            scope: The scope of the memories.
+            memory_id: The selected memory.
+            quotes: Its citations to read.
+            others: The memories that stay, by ID.
+            leaving: The heads of all memories that go.
+            cuts: What the forget hides already.
+            readings: Takes what the judge finds in each clause.
+        """
+        target = self._heads(scope, [memory_id]).get(memory_id)
+        if target is None:
+            return Settled()
+        statements = [head.statement for head in leaving]
+        asked = [*cuts, *(span for head in leaving for span in head.quote_spans)]
+        apart: set[str] = set()
+        names: dict[QuoteSpanV1, str] = {}
+        texts: dict[str, dict[str, str]] = {memory_id: {}}
+        parts: list[tuple[list[QuoteSpanV1], list[str]]] = []
+        settled: list[Settled] = []
+        for quote, text in zip(quotes, self._quote_texts(quotes), strict=True):
+            clauses = {span: words for span, words in passages(quote, text) if clause_words(words)}
+            left = [span for span in clauses if any(map(clause_words, self._quote_texts(
+                subtract_spans([span], cuts))))]
+            if not left:
+                continue
+            unnamed = [key for key, head in others.items() if quote in head.quote_spans
+                       and self._unnamed(head, quote, statements)]
+            for key in tuple(unnamed):
+                head = others[key]
+                groups = [[head.quote_spans[i] for i in group] for group in head.support_groups]
+                if rests_apart(groups, asked, lambda span: self._quote_texts([span])[0]):
+                    unnamed.remove(key)
+                elif len(head.quote_spans) > 1:
+                    # The complete selection checks the surviving passages together.
+                    apart.add(key)
+            if not unnamed and bound_spans(target.statement, text, quote):
+                continue
+            if len(clauses) < 2 and (whole := [key for key in unnamed if key not in apart]):
+                settled.append(Settled(unread=tuple(left)) if self._unnamed(target, quote, ())
+                               else Settled(stays=tuple(StayV1(span=span, memory_id=key)
+                                                        for key in whole for span in left)))
+                continue
+            parts.append((list(clauses), unnamed))
+            for span, words in clauses.items():
+                name = names.setdefault(span, f"clause-{len(names)}")
+                for key in (memory_id, *unnamed):
+                    texts.setdefault(key, {})[name] = words
+        if parts:
+            facts = {memory_id: target.statement} | {
+                key: head.statement for key, head in others.items()}
+            found = self._clause_answers(scope, memory_id, facts, texts)
+            readings.update({(facts[key], span): found[key, name] for key in texts
+                             for span, name in names.items() if (key, name) in found})
+            if len(names) > 1 and all(
+                    found[memory_id, name].answer == "no" for name in names.values()):
+                joint, = self._read_whole(scope, [Page(target.statement, {SUPPORT: together(
+                    names, lambda span: self._quote_texts([span])[0])})])
+                if joint.whole or joint.answer == "unavailable":
+                    found.update({(memory_id, name): joint for name in names.values()})
+            for clauses, unnamed in parts:
+                answers: dict[str, dict[QuoteSpanV1, Answer]] = {
+                    key: {span: found[key, names[span]].answer for span in clauses}
+                    for key in (memory_id, *unnamed)}
+                settled.append(divided(answers.pop(memory_id), answers, apart))
+        return Settled(
+            tuple(span for part in settled for span in part.withheld),
+            tuple(stay for part in settled for stay in part.stays),
+            tuple(span for part in settled for span in part.unread))
+
+    def supported(
+        self, scope: ScopeV1, checks: Sequence[Support], readings: ClauseReadings,
+    ) -> tuple[SupportedV1, ...]:
+        """The memories that stay and that the judge finds told whole in what a cut leaves of
+        their citations. A clause it has read (``readings``) is not read again: one that tells
+        the whole is enough, and one that is all that is left gives the answer."""
+        found: list[SupportedV1] = []
+        open_checks: list[Support] = []
+        for check in checks:
+            read = {span: one for (claim, span), one in readings.items() if (
+                claim == check.claim and not subtract_spans([span], check.spans))}
+            if whole := [span for span, one in read.items() if one.whole]:
+                found.append(check.found(whole[:1]))
+            elif len(read) != 1 or "unavailable" in {one.answer for one in read.values()} or any(
+                    map(clause_words, self._quote_texts(subtract_spans(check.spans, read)))):
+                open_checks.append(check)
+        told = self._read_whole(scope, [support_page(check) for check in open_checks])
+        return (*found, *(check.found() for check, one in zip(open_checks, told, strict=True)
+                          if one.whole))
+
+    def _read_whole(self, scope: ScopeV1, pages: Sequence[Page]) -> list[Retold]:
+        """What the forget judge finds of the fact of each page in its one text."""
+        book = self._readings()
+        readings = retold(
+            pages, send=self._retold_sender(self._pick_sender()), bind=self._writer.bind_content,
+            book=book, scope_id=scope.scope_id, operation=self._writer.bind_content(
+                "decide-operation", ["support", *(page.fact for page in pages)]),
+            store_version=self._commit_seq())
+        if not readings.waiting:
+            book.finish(scope.scope_id)
+        return [page[SUPPORT] for page in readings.pages]
+
+    def _clause_answers(
+        self, scope: ScopeV1, memory_id: str, facts: Mapping[str, str],
+        texts: Mapping[str, Mapping[str, str]],
+    ) -> dict[tuple[str, str], Retold]:
+        """Whether the forget judge finds each of the ``facts`` in each of its ``texts``."""
+        asked = [(key, Page(facts[key], dict(page))) for key, each in texts.items()
+                 for page in batched(each.items(), MAX_FORGET_CANDIDATES)]
+        book = self._readings()
+        readings = retold(
+            [page for _, page in asked],
+            send=self._retold_sender(self._pick_sender()), bind=self._writer.bind_content,
+            book=book, scope_id=scope.scope_id,
+            operation=self._writer.bind_content("decide-operation", ["quote", memory_id]),
+            store_version=self._commit_seq())
+        found = {(key, name): one for (key, _), page in zip(
+            asked, readings.pages, strict=True) for name, one in page.items()}
+        if not readings.waiting:
+            book.finish(scope.scope_id)
+        return found
+
+    def _unnamed(
+        self, head: MemorySnapshotV2, quote: QuoteSpanV1, leaving: Sequence[str],
+    ) -> bool:
+        """Whether the words that tell a memory are not found in its citation, where the
+        memories ``leaving`` go."""
+        texts = dict(zip(head.quote_spans, self._quote_texts(head.quote_spans), strict=True))
+        return kept_words(head, quote, texts.get, leaving, apart=False) is None
 
     def read_point(self) -> int:
         """The commit a prepare reads the scope after (`remember_memory_plan`)."""

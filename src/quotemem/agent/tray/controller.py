@@ -34,9 +34,9 @@ console, or "Set up cloud copy" while it is off. "Hide this icon" ends only the 
 service keeps running, and `show` (``quotemem open``) or the next start of the service
 brings the icon back. The icon shows one notification the first time it shows for a data
 folder, and one each time the cloud copy starts to need attention or is taken over by
-another computer. The controller never raises into the service: a failure is
-written once as a JSON line (``{"event": "tray", ...}``) and leaves the icon unavailable
-with a reason.
+another computer. The controller never raises into the service: a failure leaves one line in
+the log of the service (``core.service_log``, place ``tray``) and the icon unavailable with a
+reason. What a host says of itself is free text, so only the terminal shows it.
 """
 
 from __future__ import annotations
@@ -55,8 +55,11 @@ from pathlib import Path
 from typing import IO, Final, Literal, cast
 
 from quotemem.agent.tray.browser import file_browser_argv, open_app_window
-from quotemem.agent.tray.session import gui_session, tray_mode
+from quotemem.agent.tray.session import gui_session
 from quotemem.agent.tray.strings import SEPARATOR, STRINGS, Language, text, ui_language
+from quotemem.core import service_log
+from quotemem.core.settings_table import OFF, child_environment, start_value
+from quotemem.core.terminal import notice
 
 type TrayState = Literal["starting", "running", "syncing", "attention", "stopping"]
 
@@ -71,12 +74,12 @@ MAX_RESTARTS: Final = 3
 QUIT_WAIT_SECONDS: Final = 3.0
 MAX_EVENT_BYTES: Final = 65_536
 CREATE_NO_WINDOW: Final = 0x08000000
-NOT_AGENTS: Final = frozenset({"console", "quotemem-cli"})
-"""Clients that are not agents: the console's own reads and the command line."""
+COMMANDS: Final = "quotemem-cli"
+"""The owner's own commands, `quotemem open` for one, are no agent either."""
 LINUX_EXTRA: Final = "install quotemem[tray]"
 
 _ATTENTION_ORDER: Final = ("chat_failing", "embedding_failing", "spend_cap", "quarantined",
-                           "forget_attention", "store_unavailable", "cloud")
+                           "forget_attention", "store_unavailable", "disk", "cloud")
 CLOUD_ALERTS: Final = frozenset({"attention", "replaced"})
 """Cloud copy states that turn the icon to ``attention`` and show a notification."""
 
@@ -105,8 +108,8 @@ def tray_state(snapshot: Mapping[str, object] | None) -> tuple[TrayState, str | 
     """The icon's state for a ``/agent/status`` document, and why it needs attention.
 
     The reason is one of ``chat_failing``, ``embedding_failing``, ``spend_cap``,
-    ``quarantined``, ``forget_attention``, ``store_unavailable`` and ``cloud`` (the first
-    that holds), else None. The service's own reasons come before the cloud copy's; a
+    ``quarantined``, ``forget_attention``, ``store_unavailable``, ``disk`` and ``cloud`` (the
+    first that holds), else None. The service's own reasons come before the cloud copy's; a
     document without a cloud summary counts as the copy being off.
     """
     status = _mapping(snapshot)
@@ -130,6 +133,8 @@ def tray_state(snapshot: Mapping[str, object] | None) -> tuple[TrayState, str | 
         reasons.add("forget_attention")
     if store.get("unavailable"):
         reasons.add("store_unavailable")
+    if store.get("disk"):
+        reasons.add("disk")
     cloud = cloud_summary(status)
     cloud_state = _mapping(cloud).get("state")
     if cloud_state in CLOUD_ALERTS:
@@ -144,14 +149,14 @@ def tray_state(snapshot: Mapping[str, object] | None) -> tuple[TrayState, str | 
 
 def active_agents(clients: Mapping[str, object] | None) -> int:
     """How many agents use the memory now, from the console's clients document
-    (``{"clients": [Client...]}``, the console and the command line not counted) or its
+    (``{"clients": [Client...]}``, the service's own and the command line not counted) or its
     summary (``{"active": n}``)."""
     document = _mapping(clients)
     listed = document.get("clients")
     if isinstance(listed, list):
         return sum(1 for client in cast(list[object], listed)
                    if _mapping(client).get("state") == "active"
-                   and _mapping(client).get("id") not in NOT_AGENTS)
+                   and not _mapping(client).get("own") and _mapping(client).get("id") != COMMANDS)
     summary = _mapping(cast(object, listed)) if isinstance(listed, Mapping) else document
     active = summary.get("active")
     return active if isinstance(active, int) and active >= 0 else 0
@@ -279,14 +284,6 @@ def host_command(platform: str, environ: Mapping[str, str]) -> tuple[list[str] |
     return None, f"no tray icon on {platform}"
 
 
-def _log_line(fields: dict[str, object]) -> None:
-    try:
-        print(json.dumps({"event": "tray", **fields}, sort_keys=True), file=sys.stderr,
-              flush=True)
-    except (OSError, ValueError):
-        pass
-
-
 class TrayController:
     """The tray icon of one running service (module docstring); a ``TrayLike``.
 
@@ -301,7 +298,6 @@ class TrayController:
         gui: Whether this is a desktop session; None detects it at `start`.
         command: The host program instead of the platform's (tests).
         refresh_seconds: How often the icon is brought up to date.
-        log: Writes one failure line (default: a JSON line on standard error).
         sync_now: Starts a cloud copy now ("Sync now"); None leaves that item disabled.
         section_link: A fresh one-time console link that opens a section of the console,
             such as ``cloud``; None opens the console's first page with `link`.
@@ -313,7 +309,6 @@ class TrayController:
         stop: Callable[[], None], data_dir: Path, environ: Mapping[str, str],
         platform: str | None = None, gui: bool | None = None,
         command: Sequence[str] | None = None, refresh_seconds: float = REFRESH_SECONDS,
-        log: Callable[[dict[str, object]], None] = _log_line,
         sync_now: Callable[[], object] | None = None,
         section_link: Callable[[str], str] | None = None,
     ) -> None:
@@ -327,7 +322,6 @@ class TrayController:
         self._gui = gui
         self._command = list(command) if command is not None else None
         self._refresh_seconds = refresh_seconds
-        self._log = log
         self._sync_now = sync_now
         self._section_link = section_link
         self._language: Language = "en"
@@ -351,7 +345,7 @@ class TrayController:
         self._sent: dict[str, object] | None = None
         self._cloud_state: object = None
         """The cloud copy state the last notification decision saw."""
-        self._logged: set[str] = set()
+        self._logged: set[tuple[str, int | None]] = set()
         self._refresher: threading.Thread | None = None
         self._stderr_tail: deque[str] = deque(maxlen=8)
 
@@ -365,8 +359,8 @@ class TrayController:
                     return
                 self._started = True
                 self._language = ui_language(self._environ, platform=self._platform)
-                mode = tray_mode(self._environ)
-                if mode == "off":
+                mode = start_value("tray", self._environ)
+                if mode == OFF:
                     self._disable("turned off by QUOTEMEM_TRAY")
                     return
                 if mode == "auto":
@@ -483,7 +477,7 @@ class TrayController:
         try:
             process = subprocess.Popen(
                 command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                close_fds=True, cwd=str(PACKAGE),
+                close_fds=True, cwd=str(PACKAGE), env=child_environment(),
                 creationflags=CREATE_NO_WINDOW if self._platform == "win32" else 0)
         except OSError as error:
             self._fail_once("spawn", error)
@@ -551,7 +545,7 @@ class TrayController:
                 try:
                     event: object = json.loads(line)
                 except ValueError:
-                    self._log_once("unreadable", {"status": "unreadable_event"})
+                    self._fail_once("unreadable_event")
                     continue
                 if isinstance(event, dict):
                     self._on_event(process, cast(dict[str, object], event))
@@ -587,9 +581,8 @@ class TrayController:
                 self._unavailable = None
                 return
             self._restarts += 1
-            self._log_once(f"exit-{self._restarts}", {
-                "status": "host_exited", "code": code, "restarts": self._restarts,
-                "stderr": list(self._stderr_tail)[-3:]})
+            self._fail_once("host_exited", exit_code=code, restarts=self._restarts,
+                            said=list(self._stderr_tail)[-3:])
             if self._restarts > MAX_RESTARTS:
                 self._available = False
                 self._reason = "the tray host stopped"
@@ -625,11 +618,10 @@ class TrayController:
                                          else "unavailable")
             elif kind == "error":
                 message = event.get("message")
-                self._log_once("host-error", {
-                    "status": "host_error",
-                    "message": message[:300] if isinstance(message, str) else None})
+                self._fail_once("host_error",
+                                said=[message[:300]] if isinstance(message, str) else [])
         except Exception as error:  # noqa: BLE001
-            self._fail_once(f"event-{kind}", error)
+            self._fail_once("event", error)
 
     # Menu ---------------------------------------------------------------------------
     def _menu(self, item: object) -> None:
@@ -761,16 +753,16 @@ class TrayController:
                 self._fail_once("refresh", error)
 
     # Logging ------------------------------------------------------------------------
-    def _log_once(self, key: str, fields: dict[str, object]) -> None:
+    def _fail_once(self, stage: str, error: BaseException | None = None, *,
+                   exit_code: int | None = None, restarts: int | None = None,
+                   said: Sequence[str] = ()) -> None:
+        """Write a failure at ``stage`` (``core.log_words.TRAY_STAGES``) to the log, once, or
+        once for each restart. ``said``: the host's own words, for the terminal only."""
         with self._lock:
-            if key in self._logged:
+            if (stage, restarts) in self._logged:
                 return
-            self._logged.add(key)
-        try:
-            self._log(fields)
-        except Exception:  # noqa: BLE001
-            pass
-
-    def _fail_once(self, where: str, error: BaseException) -> None:
-        self._log_once(f"failed-{where}", {"status": "failed", "where": where,
-                                           "error": type(error).__name__})
+            self._logged.add((stage, restarts))
+        service_log.fault(service_log.Place.TRAY, error, stage=stage, exit_code=exit_code,
+                          restarts=restarts)
+        if said:
+            notice({"event": "tray", "stage": stage, "host": list(said)}, error=True)

@@ -1,8 +1,4 @@
-"""The original extraction's durable deadline and physical-send reservations.
-
-A provider child keys its allowance by its own Run; an Add owner's extraction
-call has no child and keys it by unit and logical call (``OwnerUnitAccounting``).
-"""
+"""The Add owner reserves extraction sends by unit and logical call."""
 
 from __future__ import annotations
 
@@ -20,13 +16,14 @@ from quotemem.core.name_check import MAX_UNIT_CALLS, NAME_CHECK_ATTEMPTS, NAME_C
 from quotemem.core.provider_budget import (
     EXTRACTION_REQUEST_CAP,
     NAME_VOTE_COORDINATE,
+    UNREAD_TRIES,
     CallAllowanceEnded,
     ExtractionOwnerBudgetV1,
     ProviderCallBudgetV2,
     SendsSpent,
     UnitCallEndV1,
 )
-from quotemem.core.provider_diagnostics import access_refused, access_refused_sends
+from quotemem.core.provider_diagnostics import access_refused_sends
 from quotemem.core.request_budget import (
     MAX_OWNER_RESUMES,
     RequestBudget,
@@ -38,215 +35,7 @@ from quotemem.providers.attempts import provider_attempts
 
 if TYPE_CHECKING:
     from quotemem.ingestion.extract import ExtractionAllowance
-    from quotemem.store.indexed import IndexedReader
     from quotemem.store.writer import RowWrite, Writer
-
-
-def _key(run: Mapping[str, Any]) -> str:
-    return f"extraction_budget:{run['scope_id']}:{run['object_id']}"
-
-
-def _read(
-    writer: Writer, run: Mapping[str, Any], binding: InferenceBindingV1,
-) -> tuple[ControlRowV1, ExtractionOwnerBudgetV1] | None:
-    raw = writer.get_control(_key(run))
-    if raw is None:
-        return None
-    control = ControlRowV1.model_validate(raw)
-    value = control.value
-    if not isinstance(value, ExtractionOwnerBudgetV1) or (
-        value.source_run_id != run["object_id"]
-        or value.policy_digest != integrity_digest(binding)
-        or control.version < value.attempts_reserved
-        or not value.started_at <= control.updated_at <= value.deadline_at
-    ):
-        raise QuoteMemError("binding_mismatch",
-                            "Extraction budget changed its original source owner")
-    return control, value
-
-
-def has_foreign_controls(writer: Writer, reader: IndexedReader, run_id: str) -> bool:
-    """Whether a Run last updated any Control except the extraction allowance it spends.
-
-    An extraction Run creates its own allowance immediately before inference
-    and reserves every physical send against that row. The row survives
-    failure by design, so zero-effect proofs exempt only this exact stored
-    allowance; every other Control remains a durable effect.
-    """
-    controls = reader.control_provenance(run_id, limit=2)
-    return len(controls) > 1 or any(
-        not _is_spent_allowance(writer, run_id, raw) for raw in controls
-    )
-
-
-def has_direct_effects(writer: Writer, reader: IndexedReader, run_id: str) -> bool:
-    """Whether a Run has direct domain effects or a Control other than its spent allowance.
-
-    Both probes enumerate rows by their producer, which no row or membership
-    key names, so they stay out of every recorded read set: a zero-effect proof
-    reruns them before its action whenever another write may have intervened.
-    """
-    from quotemem.store.row_cache import suspended_reads
-
-    with suspended_reads():
-        return reader.run_effects(run_id, include_children=False) or (
-            has_foreign_controls(writer, reader, run_id)
-        )
-
-
-def _is_spent_allowance(writer: Writer, run_id: str, raw: Mapping[str, Any]) -> bool:
-    if not str(raw["key"]).startswith("extraction_budget:"):
-        return False
-    control = ControlRowV1.model_validate(raw)
-    value = control.value
-    if not isinstance(value, ExtractionOwnerBudgetV1) or control.updated_by_run_id != run_id or (
-        run_id != value.source_run_id
-    ):
-        return False
-    owner = writer.get_row("run", value.source_run_id)
-    stored = writer.get_control(control.key)
-    if owner is None or owner["input_ref"] is None or control.key != _key(owner) or (
-        stored is None or ControlRowV1.model_validate(stored) != control
-    ):
-        return False
-    actual = writer.read_logical(owner["input_ref"], "run_input").model_dump(mode="json")
-    if actual.get("inference_binding") is None:
-        return False
-    binding = InferenceBindingV1.model_validate(actual["inference_binding"])
-    return _read(writer, owner, binding) is not None
-
-
-def ensure_budget(
-    writer: Writer, run_id: str, binding: InferenceBindingV1, *, clock: Callable[[], int],
-) -> ExtractionOwnerBudgetV1:
-    """Create once per child attempt immediately before inference, capped by the Add owner.
-
-    Within one attempt the allowance is never reset or extended. The first
-    inference of an explicitly retried attempt replaces the spent allowance of
-    the earlier attempt with its own; the original owner's deadline still bounds it.
-    """
-    from quotemem.store.writer import RowWrite
-
-    if binding.purpose != "extract" or binding.call_budget is None:
-        raise QuoteMemError("binding_mismatch", "Extraction requires its frozen logical allowance")
-    with writer.write_scope():
-        run = writer.get_row("run", run_id)
-        if run is None or run["input_ref"] is None or run["commit_marker"] is not None:
-            raise QuoteMemError("binding_mismatch",
-                                "Extraction budget requires its actual active input")
-        selected = writer.read_logical(run["input_ref"], "run_input")
-        actual_binding = selected.model_dump(mode="json").get("inference_binding")
-        if actual_binding != binding.model_dump(mode="json"):
-            raise QuoteMemError("binding_mismatch", "Extraction budget changed its admitted policy")
-        writer.check_ticket(writer.issue_ticket(run_id))
-        previous = None
-        if (existing := _read(writer, run, binding)) is not None:
-            previous, spent = existing
-            if spent.source_attempt == run["attempt"]:
-                return spent
-            if spent.source_attempt > run["attempt"]:
-                raise QuoteMemError("binding_mismatch",
-                                    "Extraction budget belongs to a later attempt")
-        now = clock()
-        deadline = now + binding.call_budget.logical_wall_ms
-        if (parent_budget := current_budget()) is not None:
-            parent_budget.check()
-            deadline = min(deadline, now + int(parent_budget.remaining() * 1000))
-        parent = run
-        seen: set[str] = set()
-        while True:
-            identity = parent["object_id"]
-            if identity in seen:
-                raise QuoteMemError("binding_mismatch", "Extraction budget owner contains a cycle")
-            seen.add(identity)
-            if parent["run_kind"] == "finalize":
-                original = writer.get_control(f"finalize_budget:{parent['scope_id']}")
-                if original is not None and original["value"]["owner_run_id"] == identity:
-                    deadline = min(deadline, original["value"]["deadline_at"])
-            if parent["parent_run_id"] is None:
-                break
-            parent = writer.get_row("run", parent["parent_run_id"])
-            if parent is None:
-                raise QuoteMemError("reference_missing", "Extraction lost its original Add owner")
-        if deadline <= now:
-            raise QuoteMemError("delivery_busy", "Original extraction allowance is exhausted")
-        value = ExtractionOwnerBudgetV1(
-            purpose="extract", source_run_id=run_id, source_attempt=run["attempt"],
-            policy_digest=integrity_digest(binding), started_at=now, deadline_at=deadline,
-        )
-        row = writer.materialize_control(
-            _key(run), value, 0 if previous is None else previous.version + 1, now, run_id,
-        )
-        _, plan = writer.plan_rows(
-            [RowWrite("control", row)], writer.issue_ticket(run_id),
-        )
-        writer.write_plan(plan)
-        return value
-
-
-def reserve_attempt(
-    writer: Writer, run_id: str, binding: InferenceBindingV1, *, clock: Callable[[], int],
-) -> ExtractionOwnerBudgetV1:
-    """Reserve before the physical HTTP send; interruption never refunds a send."""
-    from quotemem.store.writer import RowWrite
-
-    with writer.write_scope():
-        run = writer.get_row("run", run_id)
-        if run is None:
-            raise QuoteMemError("reference_missing", "Extraction budget lost its source")
-        actual = _read(writer, run, binding)
-        if actual is None:
-            raise QuoteMemError("binding_mismatch", "Extraction send has no original allowance")
-        control, value = actual
-        if value.source_attempt != run["attempt"]:
-            raise QuoteMemError("binding_mismatch",
-                                "Extraction send has another attempt's allowance")
-        now = clock()
-        if now < value.started_at:
-            raise QuoteMemError("binding_mismatch", "Extraction clock preceded its original start")
-        if now >= value.deadline_at or value.attempts_reserved >= min(
-            EXTRACTION_REQUEST_CAP, binding.retry_policy.max_attempts,
-        ):
-            raise QuoteMemError("delivery_busy", "Original extraction send allowance is exhausted")
-        ticket = writer.issue_ticket(run_id)
-        writer.check_ticket(ticket)
-        writer._execution_fences(run)  # pyright: ignore[reportPrivateUsage]
-        updated = value.model_copy(update={"attempts_reserved": value.attempts_reserved + 1})
-        row = writer.materialize_control(control.key, updated, control.version + 1, now, run_id)
-        _, plan = writer.plan_rows(
-            [RowWrite("control", row)], ticket,
-        )
-        writer.write_plan(plan)
-        return updated
-
-
-@contextmanager
-def extraction_allowance(
-    writer: Writer, run_id: str, binding: InferenceBindingV1, *, clock: Callable[[], int],
-) -> Iterator[None]:
-    """Bind transport time and retries to the persisted original allowance."""
-    value = ensure_budget(writer, run_id, binding, clock=clock)
-    now = clock()
-    if now >= value.deadline_at or value.attempts_reserved >= min(
-        EXTRACTION_REQUEST_CAP, binding.retry_policy.max_attempts,
-    ):
-        raise QuoteMemError("delivery_busy", "Original extraction allowance is exhausted")
-    parent = current_budget()
-    seconds = (value.deadline_at - now) / 1000
-    if parent is not None:
-        parent.check()
-        seconds = min(seconds, parent.remaining())
-    limited = RequestBudget(seconds)
-
-    def reserve() -> None:
-        reserve_attempt(writer, run_id, binding, clock=clock)
-
-    with (nullcontext() if parent is None else parent.on_cancel(limited.cancel)):
-        with request_budget(limited), provider_attempts(reserve):
-            yield
-            limited.check()
-            if parent is not None:
-                parent.check()
 
 
 def unit_call_key(
@@ -393,11 +182,12 @@ def ensure_unit_call(
             owner["scope_id"], owner_run_id, unit_no, 0,
         ), binding) is None:
             raise QuoteMemError("binding_mismatch", "A fresh call needs the unit's first call")
-        previous, reserved, outage_resumes, ended = None, 0, 0, None
+        previous, reserved, outage_resumes, unread_tries, ended = None, 0, 0, 0, None
         if (existing := _read_unit_call(writer, owner, key, binding)) is not None:
             previous, spent = existing
             reserved = spent.attempts_reserved
             outage_resumes = spent.outage_resumes
+            unread_tries = spent.unread_tries
             ended = spent.ended
             if spent.source_attempt == owner["attempt"]:
                 return spent
@@ -419,6 +209,7 @@ def ensure_unit_call(
             policy_digest=integrity_digest(binding), started_at=now, deadline_at=deadline,
             attempts_reserved=reserved,
             outage_resumes=outage_resumes,
+            unread_tries=unread_tries,
             ended=ended,
         )
         row = writer.materialize_control(
@@ -589,6 +380,7 @@ def resumed_call_allowance(
         attempts_reserved=min(spent.attempts_reserved, _send_cap(binding) + granted - 1)
         if outage else 0,
         outage_resumes=granted if outage else 0,
+        unread_tries=spent.unread_tries if outage else 0,
     )
     return RowWrite("control", writer.materialize_control(
         keys[call], value, control.version + 1, now, owner["object_id"],
@@ -721,8 +513,6 @@ def end_unit_call(
             for the allowance checks of ``ensure_unit_call``; the Writer's fences
             for a lost owner.
     """
-    from quotemem.store.writer import RowWrite
-
     with writer.write_scope():
         owner = _owner(writer, owner_run_id)
         key = unit_call_key(owner["scope_id"], owner_run_id, unit_no, call)
@@ -735,17 +525,61 @@ def end_unit_call(
             if value.ended != end:
                 raise QuoteMemError("binding_mismatch", "A unit call already ended another way")
             return
-        # The mark keeps the allowance's window invariant (started_at <= updated_at <=
-        # deadline_at); a reply can arrive in the window's last millisecond.
-        now = min(max(clock(), value.started_at), value.deadline_at)
-        row = writer.materialize_control(
-            key, value.model_copy(update={"ended": end}), control.version + 1, now,
-            owner_run_id,
-        )
-        _, plan = writer.plan_rows(
-            [RowWrite("control", row)], writer.issue_ticket(owner_run_id),
-        )
-        writer.write_plan(plan)
+        _mark_unit_call(writer, control, value.model_copy(update={"ended": end}), clock)
+
+
+def _mark_unit_call(
+    writer: Writer, control: ControlRowV1, value: ExtractionOwnerBudgetV1,
+    clock: Callable[[], int],
+) -> None:
+    """Rewrite a call's allowance inside its window (started_at <= updated_at <=
+    deadline_at): a reply can arrive in the window's last millisecond."""
+    from quotemem.store.writer import RowWrite
+
+    owner_run_id = value.source_run_id
+    row = writer.materialize_control(
+        control.key, value, control.version + 1,
+        min(max(clock(), value.started_at), value.deadline_at), owner_run_id,
+    )
+    _, plan = writer.plan_rows([RowWrite("control", row)], writer.issue_ticket(owner_run_id))
+    writer.write_plan(plan)
+
+
+def count_unread_try(
+    writer: Writer, owner_run_id: str, unit_no: int, call: int, binding: InferenceBindingV1, *,
+    clock: Callable[[], int],
+) -> bool:
+    """Count one try of a unit call that stayed without an answer while the provider answers.
+
+    The count is written before the stage acts on it, so a crash never gives a try back.
+
+    Args:
+        writer: The sole Writer.
+        owner_run_id: The held Add owner.
+        unit_no: The unit within the owner.
+        call: 0 or 1.
+        binding: The call's frozen extraction binding.
+        clock: Trusted millisecond action clock.
+
+    Returns:
+        True when this was the call's last try (``UNREAD_TRIES``).
+
+    Raises:
+        QuoteMemError: The allowance checks of ``ensure_unit_call``; the Writer's
+            fences for a lost owner.
+    """
+    with writer.write_scope():
+        ensure_unit_call(writer, owner_run_id, unit_no, call, binding, clock=clock)
+        owner = _owner(writer, owner_run_id)
+        found = _read_unit_call(
+            writer, owner, unit_call_key(owner["scope_id"], owner_run_id, unit_no, call), binding)
+        assert found is not None
+        control, value = found
+        tries = min(value.unread_tries + 1, UNREAD_TRIES)
+        if tries != value.unread_tries:
+            _mark_unit_call(writer, control, value.model_copy(update={"unread_tries": tries}),
+                            clock)
+        return tries == UNREAD_TRIES
 
 
 @dataclass(frozen=True, slots=True)
@@ -755,12 +589,13 @@ class OwnerUnitAccounting:
     Each logical extraction call of a unit holds its own allowance, keyed
     ``extraction_budget:{scope}:{owner_run_id}:{unit_no}:{call}``: initially at most three physical
     sends inside its 600 s, within the owner's deadline. Each explicit outage resume can add one
-    send. A granted send that fails ends the unit, unless the provider
-    refused the key for access or quota (401/403/429): that keeps the owner
-    paused, so an Add never completes on a unit its provider never evaluated.
+    send. A call without an answer pauses the owner until it has one, or until it failed
+    ``UNREAD_TRIES`` times while the provider answered others (``unread``), so an Add never
+    completes on a unit its provider never evaluated.
     A call whose own window ends without a reply raises ``CallAllowanceEnded``,
     in that invocation and in every later one of the same attempt: only the
-    owner's next counted resume renews the window.
+    owner's next counted resume renews the window. Its cause is the ``ProviderError``
+    when the provider was asked and answers others (``ingestion.unread``).
     A fresh call starts only while that deadline still covers its
     first send and the reserve for the stages after extraction (``fresh_call_fits``).
 
@@ -803,8 +638,11 @@ class OwnerUnitAccounting:
                 parent.check()
                 seconds = min(seconds, parent.remaining())
             limited = RequestBudget(seconds)
+            sent = 0
 
             def reserve() -> None:
+                nonlocal sent
+                sent += 1
                 if name_vote is None:
                     reserve_unit_send(
                         self.writer, self.owner_run_id, unit_no, call, binding, clock=self.clock,
@@ -823,22 +661,16 @@ class OwnerUnitAccounting:
                     except ProviderError as error:
                         if name_vote is not None:
                             raise
-                        if access_refused(error.diagnostics):
-                            # An outage never spends the unit: its sends are given back, and
-                            # the owner stays paused until the provider works again.
+                        if refused := min(sent, access_refused_sends(error.diagnostics)):
+                            # The provider read none of these sends: they are given back.
                             refund_unit_sends(
-                                self.writer, self.owner_run_id, unit_no, call, binding,
-                                access_refused_sends(error.diagnostics), clock=self.clock,
+                                self.writer, self.owner_run_id, unit_no, call, binding, refused,
+                                clock=self.clock,
                             )
-                            raise
-                        current = ensure_unit_call(
-                            self.writer, self.owner_run_id, unit_no, call, binding,
-                            clock=self.clock,
-                        )
-                        if current.outage_resumes and current.attempts_reserved >= (
-                            _send_cap(binding) + current.outage_resumes
-                        ):
-                            raise SendsSpent from error
+                        if (error.error_class == "timeout" and not error.waits
+                                and limited.cancelled
+                                and not (parent is not None and parent.cancelled)):
+                            raise CallAllowanceEnded from error
                         raise
                     except QuoteMemError as error:
                         # The call's own window, not the owner's, cancelled it:
@@ -865,6 +697,15 @@ class OwnerUnitAccounting:
         """Mark the unit call ended for good before acting on it (``end_unit_call``)."""
         end_unit_call(self.writer, self.owner_run_id, unit_no, call, binding, end,
                       clock=self.clock)
+
+    def unread(self, unit_no: int, call: Literal[0, 1], binding: InferenceBindingV1) -> bool:
+        """Count one unanswered try of the call; True for its last (``count_unread_try``)."""
+        return count_unread_try(self.writer, self.owner_run_id, unit_no, call, binding,
+                                clock=self.clock)
+
+    def settled(self) -> bool:
+        """Whether the owner stored its settlement, after which no unit calls again."""
+        return settled(self.writer, self.owner_run_id)
 
     def admits_piece(self, need_ms: int) -> bool:
         """Tell whether the owner's current deadline still fits one piece's call and the reserve.

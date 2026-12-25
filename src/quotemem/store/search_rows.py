@@ -18,6 +18,11 @@ row that fails this is dropped and counted, never written: its Search delivered
 before the erasure, and the erasure would have removed it. A row written earlier
 is durable when the erasure admits, so the erasure's own scan finds and removes it.
 
+A forget that erases nothing changes no epoch, and still the words of its request leave the
+Search rows (``store/records_scrub.queue_queries``). A row stays here until its batch is
+committed, so whoever holds the Writer finds each row either in the store or here, where
+`DeferredRecallRows.hide_words` takes its words out.
+
 What this costs, and what the plugin profile documents: a crash or a drain that
 misses its deadline loses the rows still queued (at most a short flush delay of
 Searches), and a Search that overlapped an erasure of its scope leaves no row.
@@ -28,6 +33,7 @@ from __future__ import annotations
 
 import threading
 import time
+import weakref
 from collections import deque
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -52,13 +58,11 @@ crash can lose.
 MAX_BATCH_ROWS = 256
 """Rows written in one Writer scope."""
 
-MAX_QUEUED_ROWS = 4096
-"""Rows that may wait; a full queue makes the enqueuing Search write its batch itself."""
 
-
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class _Queued:
     row: ReplayableRecallRowV1
+    """Changed only by a holder of the Writer (`DeferredRecallRows.hide_words`)."""
     erase_epoch: int
     consent_epoch: int
 
@@ -71,7 +75,8 @@ class DeferredRecallRows:
         publisher: That Writer's registered read model.
         delay: Seconds between a row's arrival and its batch write.
 
-    Construction starts no thread; the first ``enqueue`` starts the flusher.
+    Construction starts no thread; the first ``enqueue`` starts the flusher. `queue_of` finds
+    the queue by its Writer.
     """
 
     def __init__(
@@ -82,6 +87,8 @@ class DeferredRecallRows:
         self._delay = delay
         self._condition = threading.Condition(threading.Lock())
         self._queue: deque[_Queued] = deque()
+        self._batch: list[_Queued] = []
+        """The rows whose write is under way."""
         self._flush_lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._closed = False
@@ -91,6 +98,7 @@ class DeferredRecallRows:
         """Rows dropped because an erasure of their scope began before their write."""
         self.failed: QuoteMemError | None = None
         """The first write failure; later rows keep being attempted."""
+        _QUEUES[writer] = weakref.ref(self)
 
     def enqueue(self, row: ReplayableRecallRowV1, *, erase_epoch: int, consent_epoch: int) -> None:
         """Queue one delivered Search's row without taking the Writer mutex.
@@ -123,6 +131,16 @@ class DeferredRecallRows:
         with self._condition:
             return len(self._queue)
 
+    def hide_words(self, scope_id: str) -> None:
+        """Take the words of the query and its answer choices out of every row of a scope that
+        is not yet in the store, as a Search after a forget keeps none
+        (``QueryBundleV1.without_words``)."""
+        with self._writer.mutex, self._condition:
+            for queued in (*self._batch, *self._queue):
+                if queued.row.scope_id == scope_id:
+                    queued.row = queued.row.model_copy(update={
+                        "query_bundle": queued.row.query_bundle.without_words()})
+
     def flush(self) -> int:
         """Write every row queued now, in batches; return how many were written.
 
@@ -132,8 +150,9 @@ class DeferredRecallRows:
         with self._flush_lock:
             while True:
                 with self._condition:
-                    batch = [self._queue.popleft()
-                             for _ in range(min(MAX_BATCH_ROWS, len(self._queue)))]
+                    batch = self._batch = [
+                        self._queue.popleft()
+                        for _ in range(min(MAX_BATCH_ROWS, len(self._queue)))]
                 if not batch:
                     return written
                 written += self._write(batch)
@@ -211,3 +230,13 @@ class DeferredRecallRows:
             self._writer.get_counter(f"erase_epoch:{row.scope_id}"),
             self._writer.get_counter(f"consent_epoch:{row.scope_id}"),
         ) != epochs
+
+
+_QUEUES: weakref.WeakKeyDictionary[Writer, weakref.ReferenceType[DeferredRecallRows]] = (
+    weakref.WeakKeyDictionary())
+
+
+def queue_of(writer: Writer) -> DeferredRecallRows | None:
+    """The queue of a store whose Searches deliver without the Writer; None for every other."""
+    found = _QUEUES.get(writer)
+    return None if found is None else found()

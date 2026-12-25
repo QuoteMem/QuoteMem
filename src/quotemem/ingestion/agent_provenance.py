@@ -2,8 +2,9 @@
 
 A plugin and a past-history import name an Add's session ``<host>:<host session>``
 (``integrations/core/hooks.mjs`` ``sessionId``, ``agent/history_import.py``), with ``<host>``
-one of `quotemem.core.tool_names.KNOWN_AGENTS`. In such a session the assistant is an AI
-agent, never a second person, so ``extraction_admission`` applies two rules there:
+one of `quotemem.core.tool_names.KNOWN_AGENTS`. A script that saves a chat with an AI names it
+``qm-ai-chat:<id>`` (`quotemem.core.tool_names.AI_CHAT_HOST`). In such a session the assistant
+is an AI, never a second person, so ``extraction_admission`` applies two rules there:
 
 1. The agent's words, and a tool's output, support a memory only as the question that the
    user's words answer. What the agent reports it did or found (a login that worked, tests
@@ -24,13 +25,13 @@ from __future__ import annotations
 import re
 from typing import Final
 
-from quotemem.core.tool_names import KNOWN_AGENTS
+from quotemem.core.tool_names import AI_CHAT_HOST, KNOWN_AGENTS, after_reserved
 
 CODING_HOSTS: Final = frozenset({
     "claude-code", "codex", "cursor", "gemini-cli", "cline", "opencode", "continue",
     "devin", "goose"})
 """The coding agents among `KNOWN_AGENTS`: their chats are about a code base and its
-machines. ``openclaw`` (a personal assistant) and ``dsh`` keep rule 1 only."""
+machines. ``openclaw`` (a personal assistant), ``dsh`` and ``qm-ai-chat`` keep rule 1 only."""
 
 _REQUEST: Final = re.compile(
     r"^\s*(?:please|pls|can\s+you|could\s+you|would\s+you|will\s+you|let'?s|help\s+me"
@@ -56,16 +57,20 @@ the server again.", "The assistant could not reach the server."."""
 
 
 def session_host(session_id: str) -> str | None:
-    """The agent that names a session, or None.
+    """The host of a session whose assistant is an AI, or None.
 
     Args:
         session_id (str): An Add's session id.
 
     Returns:
-        str | None: ``<host>`` of ``<host>:<rest>`` when it is one of `KNOWN_AGENTS`.
+        str | None: ``<host>`` of ``<host>:<rest>`` when it is one of `KNOWN_AGENTS`, which
+        programs write; `AI_CHAT_HOST`, which people write, in any spelling
+        (`after_reserved`), also with nothing after the colon.
     """
-    host, colon, rest = session_id.partition(":")
-    return host if colon and rest and host in KNOWN_AGENTS else None
+    host, _, rest = session_id.partition(":")
+    if rest and host in KNOWN_AGENTS:
+        return host
+    return None if after_reserved(session_id, AI_CHAT_HOST) is None else AI_CHAT_HOST
 
 
 def coding_host(host: str | None) -> bool:

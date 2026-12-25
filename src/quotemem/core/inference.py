@@ -34,6 +34,7 @@ from quotemem.core.judge_timeout import (
     JUDGE_TIMEOUT_POLICY_ID,
 )
 from quotemem.core.name_check import NameCheckOutputV3
+from quotemem.core.plain_names import PlainNamesReplyV1
 from quotemem.core.pool_rerank import RerankOrderV1
 from quotemem.core.premise_judge import PremiseVerdictV1
 from quotemem.core.provider_budget import (
@@ -46,7 +47,6 @@ from quotemem.core.provider_diagnostics import ProviderAttemptV1, regenerable_re
 from quotemem.core.reader_note import ReaderNoteV1
 from quotemem.core.session_rollup import SessionRollupV1
 from quotemem.core.source_labels import SourceLabelsOutputV1
-from quotemem.forget.ask import AskReplyV1
 from quotemem.forget.effect import EffectReplyV1
 from quotemem.forget.parse_reply import ParseReplyV1, ScreenReplyV1
 from quotemem.forget.wish import WishReplyV1
@@ -55,7 +55,6 @@ from quotemem.store.metadata import OpaqueIdSpec, StrictModel
 MAX_JUDGE_CONCURRENCY = 16
 """Upper bound of ``judge_concurrency`` = min(16, per_user)."""
 NonNegativeInt = Annotated[int, Field(ge=0)]
-PositiveInt = Annotated[int, Field(gt=0)]
 ProviderTimeoutMs = Annotated[int, Field(ge=1, le=300000)]
 InferenceTimeoutMs = Annotated[int, Field(ge=1, le=JUDGE_FIRST_TIMEOUT_MS)]
 DEFAULT_PROVIDER_TIMEOUT_MS = 30000
@@ -63,7 +62,6 @@ Digest = Annotated[IntegrityDigest, OpaqueIdSpec("digest")]
 # Canonical retry class order. ``unavailable`` is a transport failure other than
 # a timeout, such as a refused connection; the published initializer omits it.
 RetryError = Literal["rate_limited", "server_error", "timeout", "unavailable"]
-InferencePurpose = Literal["extract", "judge"]
 ReasoningEffort = Literal["low", "medium", "high"]
 
 
@@ -283,8 +281,8 @@ InferenceOutput = (SourceLabelsOutputV1 | ExtractOutputV12 | JudgeBatchOutputV8 
                    | ForgetPickClassifyV1 | ForgetPickRemaindersV1 | ForgetPickTellsV1
                    | PremiseVerdictV1 | RerankOrderV1 | ConflictVerdictV1 | ReaderNoteV1
                    | SessionRollupV1 | EarlyCheckReplyV1 | EarlyWordReplyV1
-                   | ForgetFormsV1 | NameCheckOutputV3 | AskReplyV1 | ParseReplyV1 | ScreenReplyV1
-                   | WishReplyV1 | EffectReplyV1)
+                   | ForgetFormsV1 | NameCheckOutputV3 | ParseReplyV1 | ScreenReplyV1
+                   | WishReplyV1 | EffectReplyV1 | PlainNamesReplyV1)
 """Every model registered with `quotemem.providers.contracts.register_output`."""
 
 InferenceRecord = ExtractionAdmissionV2

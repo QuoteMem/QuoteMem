@@ -1,121 +1,531 @@
-// Client-side secret redaction: best-effort and pattern based. The service
-// refuses to make a memory of a secret as a second line of defence.
+// The one rule of what counts as privacy data, as the plugins read it: secrets (passwords,
+// keys, tokens, ID and card numbers) and contacts (email addresses, phone numbers).
+//
+// What a value looks like is the service's table, privacy-forms.json, which
+// `python -m quotemem.core.privacy_rule` writes. That module says what each part of the table
+// means and how a text is read. This one reads a text the same way, step by step, so a text
+// hidden here is the text the service alone would have written. A test there runs the same
+// texts through both.
+import fs from 'node:fs';
 
-// Text beyond the per-message (or query) cap is cut before redaction, so a
-// huge paste costs no regex time; this margin keeps a secret that straddles
-// the cut detectable.
+// Without the table nothing would count as privacy data. So a plugin that cannot read it does
+// not load, and nothing is saved or sent.
+const TABLE = JSON.parse(fs.readFileSync(new URL('./privacy-forms.json', import.meta.url), 'utf8'));
+
+if (!Array.isArray(TABLE.forms) || !TABLE.forms.length) {
+  throw new Error('The privacy rule has no forms');
+}
+
+/** What is written in place of a value of each group: secret, email, phone. */
+export const MARKS = TABLE.marks;
+/** The labels that tell a value, as words, by language and kind. */
+export const LABELS = TABLE.labels;
+
+// How many characters past the end of a text that is cut are read for a value
+// that stands across it (headOf).
 export const REDACT_MARGIN = 512;
 
-function luhn(digits) {
+// The patterns -------------------------------------------------------------------------------
+const compiled = (pattern, flags = '', classes = TABLE.classes) => new RegExp(
+  pattern.replace(/\{\{([a-z]+)\}\}/g, (_, name) => classes[name]), `u${flags}`);
+
+/**
+ * A text as labels are looked for in it: in small letters, each case of i, s and k one letter.
+ * @param {string} text
+ * @returns {string}
+ */
+export const folded = (text) => text.toLowerCase()
+  .replaceAll('i\u0307', 'i').replaceAll('\u0131', 'i').replaceAll('\u017f', 's');
+
+// Each label as the words it is made of, the longest first, with its accents composed and apart.
+const inWords = (labels) => [...new Set(labels.flatMap(
+  (label) => ['NFC', 'NFD'].map((form) => folded(label.normalize(form)))))]
+  .map((label) => label.split(' ').sort((a, b) => b.length - a.length));
+// Whether a text in small letters holds all words of one of the labels.
+function inText(labels, small) {
+  for (const words of labels) {
+    if (!small.includes(words[0])) continue;
+    if (words.length === 1 || words.every((word) => small.includes(word))) return true;
+  }
+  return false;
+}
+
+// A form with the words of its labels and its patterns, each compiled when a text first needs
+// it: `search` finds a value, `behind` one right behind another of the same form (a contact).
+function reading(form, classes) {
+  let search;
+  let behind;
+  return {
+    form,
+    labels: form.labels.join(),
+    words: inWords(form.labels),
+    search: () => (search ??= compiled(form.before + form.pattern, 'dg', classes)),
+    behind: () => (behind ??= form.before ? compiled(form.pattern, 'dy', classes) : null),
+  };
+}
+const readings = (step, classes) => TABLE.forms.filter((form) => form.step === step)
+  .map((form) => reading(form, classes));
+
+const STATED = readings('stated');
+const VALUES = [...STATED, ...readings('loose')];
+const NUMBERS = readings('number');
+const TOKENS = readings('token');
+
+// What asks at every character whether it is a digit. The digits beyond the first 65,536
+// characters each cost a comparison there, so they are left out for a text without such a
+// character. `enough` matches a text of as many digits as the shortest number has.
+function digits(digit) {
+  const classes = { ...TABLE.classes, digit };
+  const contacts = readings('contact', classes);
+  const [emails, phones] = ['email', 'phone'].map(
+    (group) => contacts.filter(({ form }) => form.group === group));
+  return { enough: compiled('^(?:[^{{digit}}]*[{{digit}}]){8}', '', classes), emails, phones };
+}
+const ALL_DIGITS = digits(TABLE.classes.digit);
+const FIRST_DIGITS = digits(TABLE.classes.digit.replace(/[\ud800-\udfff][^]*/, ''));
+const digitsOf = (text) => (/[\ud800-\udfff]/.test(text) ? ALL_DIGITS : FIRST_DIGITS);
+
+const SPACES = compiled('[{{space}}]+', 'g');
+const SPACE = compiled('^[{{space}}]$');
+// What already stands in a value's place; its first group is the mark of a contact.
+const MARKER = compiled(TABLE.marker, 'g');
+// What a text read holds in place of each character of a value found before, or of a mark.
+const { secret: SECRET, email: CONTACT } = TABLE.blanks;
+const STOOD = compiled(`[${SECRET}${CONTACT}]+|${TABLE.begun}`, 'g');
+
+// Without all words of one label no form of a label is tried. Of the English ones only those of
+// the loose forms (`credential`) count within a word: "mapping" holds no PIN.
+const { en: { credential: LOOSE, ...ENGLISH }, ...OTHERS } = LABELS;
+const LABEL_WORDS = inWords(
+  [...LOOSE, ...Object.values(OTHERS).flatMap((kinds) => Object.values(kinds).flat())]);
+const ASCII_LABELS = LABEL_WORDS.filter(([longest]) => /^[\x00-\x7f]+$/.test(longest));
+const BEGINNINGS = inWords(Object.values(ENGLISH).flat());
+const BEGINNING = compiled(TABLE.beginning);
+function holdsLabel(text) {
+  const small = folded(text);
+  const labels = /^[\x00-\x7f]*$/.test(small) ? ASCII_LABELS : LABEL_WORDS;
+  return inText(labels, small) || (inText(BEGINNINGS, small) && BEGINNING.test(text));
+}
+
+// What a match must pass besides ------------------------------------------------------------
+const MIN_VALUE_CHARS = 4;
+const EDGES = new Set(TABLE.copies.edges);
+const TRAILING = new Set(TABLE.copies.trailing);
+const DISTINCT = compiled(TABLE.copies.distinct);
+// A character that a value's comparable form keeps wherever it stands.
+const OWN = compiled(
+  `[^{{space}}${[...EDGES, ...TRAILING].join('').replace(/[\]\[\\^-]/g, '\\$&')}]`);
+// More characters than this are enough for a value however many of them compose to one. A long
+// run of combining marks is so never composed, which takes a time by the square of its length.
+const LONG_ENOUGH = 64;
+
+/**
+ * A value's comparable form: composed, outer quotes, brackets and Markdown
+ * marks (` * _ ~) and trailing sentence punctuation removed ("hunter22.",
+ * "hunter22," and "**hunter22**" are one value).
+ * @param {string} text
+ * @returns {string}
+ */
+export const normalizeValue = (text) => bared(String(text ?? '').normalize('NFC'));
+
+function bared(value) {
+  const chars = [...value];
+  let start = 0;
+  let end = chars.length;
+  while (start < end && SPACE.test(chars[start])) start += 1;
+  while (start < end && SPACE.test(chars[end - 1])) end -= 1;
+  let before = -1;
+  while (end - start !== before) {
+    before = end - start;
+    while (start < end && EDGES.has(chars[start])) start += 1;
+    while (start < end && (EDGES.has(chars[end - 1]) || TRAILING.has(chars[end - 1]))) end -= 1;
+  }
+  return chars.slice(start, end).join('');
+}
+
+const VARIABLE = /^\$\{[A-Z_][A-Z0-9_]*\}$/;
+const PLAIN = /^[A-Za-z][a-z]{0,6}$/;
+const GOES_ON = /[ \t]+[A-Za-z]/y;
+
+function luhn(number) {
   let sum = 0;
-  for (let i = 0; i < digits.length; i += 1) {
-    let d = digits.charCodeAt(digits.length - 1 - i) - 48;
-    if (i % 2 === 1) {
-      d *= 2;
-      if (d > 9) d -= 9;
-    }
-    sum += d;
+  for (let i = 0; i < number.length; i += 1) {
+    const digit = Number(number[number.length - 1 - i]) * (1 + (i % 2));
+    sum += digit > 9 ? digit - 9 : digit;
   }
   return sum % 10 === 0;
 }
 
-function prcIdValid(id) {
+function prcId(number) {
   const weights = [7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2];
-  const checks = '10X98765432';
-  let sum = 0;
-  for (let i = 0; i < 17; i += 1) sum += (id.charCodeAt(i) - 48) * weights[i];
-  return checks[sum % 11] === id[17].toUpperCase();
+  const sum = weights.reduce((total, weight, i) => total + Number(number[i]) * weight, 0);
+  return '10X98765432'[sum % 11] === number[17].toUpperCase();
 }
 
-function entropy(text) {
+const JOINED_WORDS = compiled(TABLE.joinedWords);
+
+// Whether a run of characters reads as a random one: letters of both cases and digits, with an
+// entropy of more than 4.5 bits a character.
+function random(value) {
+  if (/^[0-9a-fA-F]+$/.test(value)
+    || ![/[a-z]/, /[A-Z]/, /[0-9]/].every((kind) => kind.test(value))) return false;
+  if (JOINED_WORDS.test(value)) return false;
   const counts = new Map();
-  for (const ch of text) counts.set(ch, (counts.get(ch) ?? 0) + 1);
-  let h = 0;
-  for (const n of counts.values()) {
-    const p = n / text.length;
-    h -= p * Math.log2(p);
+  for (const sign of value) counts.set(sign, (counts.get(sign) ?? 0) + 1);
+  let entropy = 0;
+  for (const count of counts.values()) {
+    entropy -= (count / value.length) * Math.log2(count / value.length);
   }
-  return h;
+  return entropy > 4.5;
 }
 
-const SECRET_RULES = [
-  ['private_key', /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g],
-  ['aws_key', /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g],
-  ['github_token', /\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{50,})\b/g],
-  ['api_key', /\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}/g],
-  ['stripe_key', /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{10,}\b/g],
-  ['huggingface_token', /\bhf_[A-Za-z0-9]{30,}\b/g],
-  ['npm_token', /\bnpm_[A-Za-z0-9]{36,}\b/g],
-  ['slack_token', /\bxox[abposr]-[A-Za-z0-9-]{10,}/g],
-  ['google_key', /\bAIza[0-9A-Za-z_-]{35}\b/g],
-  ['jwt', /\beyJ[\w-]{10,}\.[\w-]{10,}\.[\w-]{10,}/g],
-  ['bearer', /\b(?:Bearer|Token|Basic)\s+[A-Za-z0-9._~+/=-]{16,}/g],
-];
+const CHECKS = {
+  // A value after a label is not the name of a variable (`${API_KEY}`), nor, without quotation
+  // marks (`bare`), the first word of ordinary text: "password: what do I use".
+  value: (value, text, end, bare) => {
+    GOES_ON.lastIndex = end;
+    return !(VARIABLE.test(value) || (bare && PLAIN.test(value) && GOES_ON.test(text)));
+  },
+  prc_id: prcId,
+  random,
+  digits8: (value) => ALL_DIGITS.enough.test(value),
+};
 
-const ASSIGNMENT = /((?:password|passwd|passphrase|pwd|secret|api[_ -]?key|access[_ -]?key|access[_ -]?token|auth[_ -]?token|token|private[_ -]?key|client[_ -]?secret|密码|口令|密钥|令牌)\s*(?:[:=：]|is\s+|是|为)\s*)(["']?)([^\s"'，。,;；]{4,})\2/giu;
-const URL_CREDENTIALS = /\b([a-z][a-z0-9+.-]*:\/\/)([^\s/:@]+):([^\s/@]+)@/gi;
-const CARD = /(?<![\d-])\d(?:[ -]?\d){12,18}(?![\d-])/g;
-// A US social security number in its usual 3-2-4 form; never area 000, 666
-// or 9xx, group 00 or serial 0000.
-const SSN = /(?<![\d-])(?!000|666|9\d\d)\d{3}-(?!00)\d{2}-(?!0000)\d{4}(?![\d-])/g;
-const PRC_ID = /(?<![0-9A-Za-z])\d{17}[\dXx](?![0-9A-Za-z])/g;
-const LONG_TOKEN = /[A-Za-z0-9+/_=-]{40,}/g;
+// Where the card number ends that begins at `start`, or `start` when none does. What stands
+// behind it, its expiry or its check number, reads as more groups of it. So the last group is
+// left out until the check digit is right.
+const LEAST_CARD = 13;
+function cardEnd(text, start, end) {
+  for (let last = end; ;) {
+    const digits = text.slice(start, last).replace(/[ -]/g, '');
+    if (digits.length < LEAST_CARD) return start;
+    if (luhn(digits)) return last;
+    last = Math.max(text.lastIndexOf(' ', last - 1), start);
+  }
+}
 
-const asciiLetter = (code) => (code >= 97 && code <= 122) || (code >= 65 && code <= 90);
+// Where the value ends that a pattern matched from `start` to `end`; `start` when it is none.
+// One without quotation marks (`bare`) does not hold the full stop of its sentence.
+function valueEnd(check, value, text, start, end, bare) {
+  if (check === 'luhn') return cardEnd(text, start, end);
+  if (check && !CHECKS[check](value, text, end, bare)) return start;
+  return check === 'value' && bare && end > start + 1 && '.。'.includes(text[end - 1])
+    ? end - 1 : end;
+}
+
+// Reading a text ----------------------------------------------------------------------------
+const matchAt = (pattern, text, at) => {
+  pattern.lastIndex = at;
+  return pattern.exec(text);
+};
+
+// What the forms find in a text, form by form, as {form, start, end}. The value of a match is
+// its first group that matched, else the whole match; the second group is one without
+// quotation marks.
+function hits(reads, text) {
+  let [label, enough, small] = [];
+  const told = new Map();
+  const holds = ({ form: { needs }, labels, words }) => {
+    if (needs === 'label') {
+      if (!(label ??= holdsLabel(text))) return false;
+      if (!told.has(labels)) told.set(labels, inText(words, small ??= folded(text)));
+      return told.get(labels);
+    }
+    if (needs === 'digits') return (enough ??= digitsOf(text).enough.test(text));
+    return needs === null || needs.some((part) => text.includes(part));
+  };
+  const found = [];
+  for (const read of reads) {
+    if (!holds(read)) continue;
+    const { form, search, behind } = read;
+    const next = (at) => (behind() && (matchAt(behind(), text, at)
+      ?? (text[at] === ' ' ? matchAt(behind(), text, at + 1) : null)))
+      ?? matchAt(search(), text, at);
+    for (let match = matchAt(search(), text, 0); match;) {
+      const group = Math.max(0, match.findIndex((part, index) => index > 0 && part !== undefined));
+      const [start, stop] = match.indices[group];
+      const end = valueEnd(form.check, match[group], text, start, stop, group === 2);
+      if (end > start) found.push({ form, start, end });
+      match = next(Math.max(end, match.indices[0][1]));
+    }
+  }
+  return found;
+}
+
+// A text as the forms read it: blank where a mark stands. A blank of its own is an ordinary
+// character.
+const readFrom = (text) => text.replace(/[\0\x01]/g, '\ufffd')
+  .replace(MARKER, (mark, contact) => (contact ? CONTACT : SECRET).repeat(mark.length));
+
+// The index of the first of ascending numbers that is greater than `limit`.
+function firstOver(numbers, limit) {
+  let low = 0;
+  let high = numbers.length;
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    if (numbers[middle] > limit) high = middle;
+    else low = middle + 1;
+  }
+  return low;
+}
+
+// What gives the pieces of a value of a text (readFrom) outside the marks in it. A value that
+// begins with a mark, or with fewer than MIN_VALUE_CHARS characters before one, was taken out
+// before: nothing of it is left. What reads as a mark only begun right after a character of the
+// value is the value's own ("Tiger77[s]").
+function piecesOf(text) {
+  const stood = [...text.matchAll(STOOD)].map((mark) => [mark.index, mark.index + mark[0].length]);
+  if (stood.length === 0) return (start, end) => [[start, end]];
+  const lows = stood.map(([low]) => low);
+  const highs = stood.map(([, high]) => high);
+  const enough = ([start, end]) => {
+    let value = text.slice(start, end);
+    if (value.length > LONG_ENOUGH) value = bared(value);
+    return value.length > LONG_ENOUGH || [...normalizeValue(value)].length >= MIN_VALUE_CHARS;
+  };
+  return (start, end) => {
+    let inside = stood.slice(firstOver(highs, start), firstOver(lows, end - 1));
+    if (inside.length > 0) {
+      const own = text.slice(start, end).search(OWN);
+      inside = inside.filter(([low]) => text[low] === SECRET || text[low] === CONTACT
+        || own < 0 || start + own >= low || SPACE.test(text[low - 1]));
+    }
+    if (inside.length === 0) return [[start, end]];
+    if (!enough([start, inside[0][0]])) return [];
+    return [...inside.map(([low], index) => [index ? inside[index - 1][1] : start, low]),
+      [inside.at(-1)[1], end]].filter(enough);
+  };
+}
+
+// Values in order, secrets that overlap or touch made one, which the first kind names.
+function merged(found) {
+  const out = [];
+  for (const one of [...found].sort((a, b) => a.start - b.start || b.end - a.end)) {
+    const last = out.at(-1);
+    if (last && one.group === 'secret' && last.group === 'secret' && one.start <= last.end) {
+      last.end = Math.max(last.end, one.end);
+    } else out.push({ ...one });
+  }
+  return out;
+}
+
+// A text with `mark(value)` in the place of each value; the values are apart and in order.
+function written(text, found, mark) {
+  let out = '';
+  let cursor = 0;
+  for (const one of found) {
+    out += text.slice(cursor, one.start) + mark(one);
+    cursor = one.end;
+  }
+  return out + text.slice(cursor);
+}
+const blanked = (text, found) => written(text, found,
+  ({ group, start, end }) => TABLE.blanks[group].repeat(end - start));
+
+const valued = ({ form, start, end }) => ({ kind: form.kind, group: form.group, start, end });
+const foundBy = (reads, text) => hits(reads, text).map(valued);
+
+// The keys of a known form and the values after labels. A value after a loose label gives way
+// to a key that starts at the same place.
+function valuesIn(text) {
+  const known = new Set();
+  const found = hits(VALUES, text).filter(({ form, start }) => {
+    if (!form.check) known.add(start);
+    return form.step !== 'loose' || !known.has(start);
+  });
+  if (found.length === 0) return [];
+  const pieces = piecesOf(text);
+  return merged(found.flatMap(({ form, start: from, end: to }) => pieces(from, to)
+    .map(([start, end]) => valued({ form, start, end }))));
+}
+
+// The same substring search as the service's Automaton. Each state remembers the
+// longest match ending there. It covers every suffix that ends at the same place.
+function occurrences(text, values) {
+  const state = () => ({ next: new Map(), fail: null, hit: null });
+  const root = state();
+  for (const [value, kind] of values) {
+    let at = root;
+    for (const sign of value) {
+      if (!at.next.has(sign)) at.next.set(sign, state());
+      at = at.next.get(sign);
+    }
+    at.hit = { length: value.length, kind };
+  }
+  const step = (at, sign) => {
+    while (at !== root && !at.next.has(sign)) at = at.fail;
+    return at.next.get(sign) ?? root;
+  };
+  const queue = [...root.next.values()];
+  for (const child of queue) child.fail = root;
+  for (const at of queue) {
+    for (const [sign, child] of at.next) {
+      child.fail = step(at.fail, sign);
+      child.hit ??= child.fail.hit;
+      queue.push(child);
+    }
+  }
+  let at = root;
+  let end = 0;
+  const found = [];
+  for (const sign of text) {
+    at = step(at, sign);
+    end += sign.length;
+    if (at.hit) {
+      found.push({ kind: at.hit.kind, group: 'secret', start: end - at.hit.length, end });
+    }
+  }
+  return found;
+}
+
+function withCopies(text, found) {
+  const values = new Map();
+  for (const { start, end, kind } of found) {
+    const piece = text.slice(start, end);
+    if (!DISTINCT.test(piece)) continue;
+    for (const [low, high] of [[0, piece.length], ...candidateTokens(piece)]) {
+      const raw = bared(piece.slice(low, high));
+      const value = [...raw].length <= TABLE.copies.compose ? normalizeValue(raw) : raw;
+      if (!DISTINCT.test(value)) continue;
+      const form = piece.slice(low, high);
+      if (!values.has(form)) values.set(form, kind);
+      if (!values.has(raw)) values.set(raw, kind);
+      if (!values.has(value)) values.set(value, kind);
+    }
+  }
+  return values.size ? merged([...found, ...occurrences(text, values)]) : found;
+}
+
+// The secrets of a text. A long random token is looked for around a value that begins within a
+// word, too. A phone number of which one of them is a part belongs to it whole.
+function secretsIn(text) {
+  const values = valuesIn(text);
+  const apart = values.filter(({ start }) => !/[A-Za-z0-9_]/.test(text[start - 1] ?? ''));
+  const found = merged(
+    [...values, ...foundBy(NUMBERS, text), ...foundBy(TOKENS, blanked(text, apart))]);
+  if (found.length === 0) return found;
+  const ends = found.map(({ end }) => end);
+  const whole = foundBy(digitsOf(text).phones, text).flatMap(({ start, end }) => {
+    const first = found[firstOver(ends, start)];
+    return first && first.start < end ? [{ ...first, start, end }] : [];
+  });
+  return withCopies(text, merged([...found, ...whole]));
+}
+
+function contactsIn(text) {
+  const { emails, phones } = digitsOf(text);
+  const found = merged(foundBy(emails, text));
+  return merged([...found, ...foundBy(phones, blanked(text, found))]);
+}
 
 /**
- * Whether a value said bare after a label (`text.slice(start, end)`, not quoted) is
- * hidden: unless it reads as the first word of ordinary text, a plain word (fewer than 8
- * characters, ASCII letters only, no capital after the first) that more words follow
- * (spaces or tabs, then an ASCII letter): "password: what do I use". A single token is
- * hidden whatever it is ("password: kitten"). The service applies the same test
- * (quotemem.ingestion.boundary.bare_value_counts).
- * @param {string} text - the text the value is in.
- * @param {number} start - the value's first UTF-16 index.
- * @param {number} end - the index after the value.
- * @returns {boolean} whether it counts as a secret.
+ * Every value of a text, apart and in order. The text is read again without what was found, as
+ * that can leave the next value readable: as often as `readings` of the table says, and more
+ * often until `readUpTo` characters are read.
+ * @param {string} text
+ * @returns {{kind: string, group: 'secret'|'email'|'phone', start: number, end: number}[]}
+ *   `start` and `end` in UTF-16 units.
  */
-export function bareValueCounts(text, start, end) {
-  if ([...text.slice(start, end)].length >= 8) return true;
-  for (let index = start; index < end; index += 1) {
-    const code = text.charCodeAt(index);
-    if (!asciiLetter(code) || (code <= 90 && index > start)) return true;
+export function find(text) {
+  const read = readFrom(text);
+  let found = [];
+  const enough = (reading) => reading >= TABLE.readings
+    && reading * [...read].length >= TABLE.readUpTo;
+  for (let reading = 0; !enough(reading); reading += 1) {
+    const left = blanked(read, found);
+    const secrets = secretsIn(left);
+    const more = [...secrets, ...contactsIn(blanked(left, secrets))];
+    if (more.length === 0) break;
+    found = merged([...found, ...more]);
   }
-  let after = end;
-  while (after < text.length && (text[after] === ' ' || text[after] === '\t')) after += 1;
-  return !(after > end && after < text.length && asciiLetter(text.charCodeAt(after)));
+  return found;
+}
+
+/** How a key of a known form begins. */
+export const KEY_STARTS = [...new Set(STATED.filter(({ form }) => form.kind === 'api_key'
+  && Array.isArray(form.needs)).flatMap(({ form }) => form.needs))];
+
+/**
+ * Whether a text states a key of a known form, or a value after a label that is no ordinary word
+ * (quotemem.core.privacy_rule.stated).
+ * @param {string} text
+ * @returns {boolean}
+ */
+export const statesSecret = (text) => hits(STATED, readFrom(text)).length > 0;
+
+/**
+ * A text with the mark of its group in place of each value of the groups.
+ * @param {string} input - message or query text.
+ * @param {string[]} groups - what is hidden.
+ * @returns {string}
+ */
+export function hide(input, groups = Object.keys(MARKS)) {
+  const text = String(input ?? '');
+  return written(text, find(text).filter(({ group }) => groups.includes(group)),
+    ({ group }) => MARKS[group]);
 }
 
 /**
- * Replace secrets and credentials with `[REDACTED:<kind>]` markers.
+ * Hide every secret and contact of a text. A mark is no value, so a hidden text is hidden
+ * unchanged.
  * @param {string} input - message or query text.
- * @returns {{text: string, secretOnly: boolean, kinds: string[]}} the redacted text;
- *   `secretOnly` means too little non-secret text is left to be worth storing.
+ * @returns {{text: string, secretOnly: boolean, kinds: string[]}} the hidden text; `secretOnly`:
+ *   it holds a private key, or too little stands beside its secrets to be worth saving; `kinds`:
+ *   what was found. A contact never makes a text `secretOnly`.
  */
 export function redactText(input) {
-  let text = String(input ?? '');
-  const kinds = new Set();
-  const mark = (kind) => {
-    kinds.add(kind);
-    return `[REDACTED:${kind}]`;
+  const text = String(input ?? '');
+  const found = find(text);
+  const left = written(text, found, () => '').replace(MARKER, '').replace(SPACES, '');
+  return {
+    text: written(text, found, ({ group }) => MARKS[group]),
+    secretOnly: found.some(({ kind }) => kind === 'private_key')
+      || (found.some(({ group }) => group === 'secret') && [...left].length < 8),
+    kinds: [...new Set(found.map(({ kind }) => kind))],
   };
-  for (const [kind, pattern] of SECRET_RULES) text = text.replace(pattern, () => mark(kind));
-  text = text.replace(URL_CREDENTIALS, (_m, scheme) => `${scheme}${mark('url_credentials')}@`);
-  text = text.replace(ASSIGNMENT, (match, prefix, quote, value, offset, string) => (value.startsWith('[REDACTED:') || (!quote && !bareValueCounts(string, offset + prefix.length, offset + match.length)) ? match : `${prefix}${quote}${mark('credential')}${quote}`));
-  text = text.replace(SSN, () => mark('id_number'));
-  text = text.replace(CARD, (match) => {
-    const digits = match.replace(/\D/g, '');
-    return digits.length >= 13 && digits.length <= 19 && luhn(digits) ? mark('card_number') : match;
-  });
-  text = text.replace(PRC_ID, (match) => (prcIdValid(match) ? mark('id_number') : match));
-  text = text.replace(LONG_TOKEN, (match) => {
-    if (/^[0-9a-fA-F]+$/.test(match)) return match; // hashes such as git SHAs
-    const classes = [/[a-z]/, /[A-Z]/, /\d/].filter((re) => re.test(match)).length;
-    return classes >= 3 && entropy(match) > 4.5 ? mark('token') : match;
-  });
-  const rest = text.replace(/\[REDACTED:[a-z_]+\]/g, '').replace(/\s+/g, '');
-  const secretOnly = kinds.has('private_key') || (kinds.size > 0 && [...rest].length < 8);
-  return { text, secretOnly, kinds: [...kinds] };
+}
+
+/**
+ * Whether a hidden text says anything beside the marks of its values.
+ * @param {string} text - a text of redactText or hide.
+ * @returns {boolean}
+ */
+export const saysMore = (text) => /[\p{L}\p{N}]/u.test(text.replace(MARKER, ''));
+
+// A text with BLANK in place of every character of its values and marks.
+const BLANK = '\0';
+const taken = (text) => written(text, find(text), ({ start, end }) => BLANK.repeat(end - start))
+  .replace(MARKER, (mark) => BLANK.repeat(mark.length));
+
+/**
+ * The first `max` characters of a text, less a value that is recognized in the text and would
+ * not be in them: one that goes on after the cut, or that only what follows it tells (the `@`
+ * after a password in an address). A marker counts as a value. Every text a plugin shortens
+ * for the service is cut here, as the service cuts with quotemem.agent.cut_values.clip.
+ * @param {string} input - message or query text.
+ * @param {number} max - the most characters kept.
+ * @returns {string} the beginning of the text.
+ */
+export function headOf(input, max) {
+  const text = String(input ?? '');
+  if (text.length <= max) return text;
+  const near = text.slice(0, max + REDACT_MARGIN).replaceAll(BLANK, ' ');
+  const values = taken(near);
+  const startOf = (last) => {
+    let start = last;
+    while (start > 0 && values[start - 1] === BLANK) start -= 1;
+    return start;
+  };
+  let end = values[max] === BLANK ? startOf(max) : max;
+  while (end > 0) {
+    const last = values.lastIndexOf(BLANK, end - 1);
+    if (last < 0 || end - last > REDACT_MARGIN) break;
+    const start = startOf(last);
+    const alone = taken(near.slice(0, end)).slice(start, last + 1);
+    if (alone === BLANK.repeat(alone.length)) break;
+    end = start;
+  }
+  return text.slice(0, end);
 }
 
 // The tokens of a text that may be a secret value, as the service finds them
@@ -124,11 +534,9 @@ export function redactText(input) {
 // delimiters (brackets among them), or a whole word (WORD: brackets inside);
 // within either each segment without Han, Kana or Hangul; and the part after
 // its last `=` or `:` when 4 or more characters long.
-const RUN = /[^\t\n\v\f\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"'\uff0c\u3002,;\uff1b\uff1a\u3001\uff08\uff09\u300c\u300d()[\]{}<>\x00\x85\x1c-\x1f]+/gu;
-const WORD = /[^\t\n\v\f\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"'\uff0c\u3002,;\uff1b\x00\x85\x1c-\x1f]+/gu;
-const HAN_FREE = /[^\u2e80-\u2fdf\u3005\u3007\u3021-\u3029\u3038-\u303b\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff\u{20000}-\u{3134f}]+/gu;
-const EDGES = new Set([...'"\'\u201c\u201d\u2018\u2019\u00ab\u00bb()[]{}<>\u300c\u300d\u300e\u300f\uff08\uff09\u3010\u3011`*_~']);
-const TRAILING = new Set([...'.,;:!?\u3002\uff0c\uff1b\uff1a\uff01\uff1f\u3001\u2026']);
+const RUN = compiled(TABLE.copies.run, 'g');
+const WORD = compiled(TABLE.copies.word, 'g');
+const HAN_FREE = compiled(TABLE.copies.hanFree, 'g');
 
 /**
  * The [start, end) spans of the candidate value tokens of `text`, sorted.
@@ -155,7 +563,6 @@ export function candidateTokens(text) {
 const SPLIT = /\]\(|[&?\/=\\#]/g;
 const JOINED = 4;
 const CUT_UP_TO = 2048;
-const MIN_VALUE_CHARS = 4;
 
 /**
  * The [start, end) spans of the tokens of `text` a known value is looked for in
@@ -185,22 +592,4 @@ export function matchTokens(text) {
     });
   }
   return [...found.values()].sort((a, b) => a[0] - b[0] || a[1] - b[1]);
-}
-
-/**
- * A value's comparable form: composed, outer quotes, brackets and Markdown
- * marks (` * _ ~) and trailing sentence punctuation removed ("hunter22.",
- * "hunter22," and "**hunter22**" are one value).
- * @param {string} text
- * @returns {string}
- */
-export function normalizeValue(text) {
-  let chars = [...String(text ?? '').normalize('NFC').trim()];
-  let previous = -1;
-  while (chars.length !== previous) {
-    previous = chars.length;
-    while (chars.length && EDGES.has(chars[0])) chars.shift();
-    while (chars.length && (EDGES.has(chars[chars.length - 1]) || TRAILING.has(chars[chars.length - 1]))) chars.pop();
-  }
-  return chars.join('');
 }

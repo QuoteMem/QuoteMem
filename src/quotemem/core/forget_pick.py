@@ -157,6 +157,18 @@ _ABOUT: Final = frozenset((_SAME, PART, IDENTITY))
 Stage = Literal["classify", "remainders", "tells"]
 Method = Literal["same_fact", "minimal", "minimal_identity", "joint_fallback"]
 
+
+def telling(thing: bool) -> Stage:
+    """The question that finds what tells a target, for the forget and for what is told later.
+
+    A statement makes a claim, and ``classify`` gives a text its role for it. What a request only
+    names (a ``thing``: "my job") claims nothing: ``classify`` calls a text that tells of it
+    ``unrelated``, one more fact about the same subject. ``tells`` asks whether the text states or
+    presupposes it. It needs a reader who sees the whole name: of "my [value]" nobody can say
+    what presupposes it, so a name with a hidden word is asked about as a statement is."""
+    return "tells" if thing else "classify"
+
+
 _DETAIL_RULE = """\
 A target may ask for a detail of a thing instead of stating a claim: what colour or breed \
 it is, or which place (an employer, a workplace, a school, a venue) it is ("what colour my \
@@ -424,6 +436,13 @@ def named_by_one(pick: ForgetPickV1) -> set[int]:
     return found
 
 
+def left_split(pick: ForgetPickV1) -> set[int]:
+    """The candidates one vote at least named and no majority settled."""
+    return named_by_one(pick) & {
+        int(item.key.partition(":")[2]) for stage in pick.stages for item in stage.decisions
+        if item.fallback and item.key.startswith("role:")}
+
+
 def _sequential(calls: Sequence[Callable[[], ForgetPickOutput | None]]) -> list[
         ForgetPickOutput | None]:
     return [call() for call in calls]
@@ -680,7 +699,7 @@ def _picked(
         named=also)
     roles: tuple[Role, ...] = tuple(
         cast(Role, decided[index]) for index in range(len(statements)))
-    if whole:
+    if telling(whole) == "tells":
         # Classification has already folded all about roles into same_fact. Preserve
         # the origin of each extra match: presence alone says nothing about its extent.
         told, tally = _poll(_tells_ballot(target, statements), send, rounds)

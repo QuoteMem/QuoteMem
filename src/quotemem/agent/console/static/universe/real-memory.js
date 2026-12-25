@@ -1,4 +1,4 @@
-/* QuoteMem memory universe: the real skin's memory layer (imported by real.js only).
+/* The real skin's memory layer (imported by real.js only).
 
    What smart glasses would add to the plaza, a hologram layer kept calm and readable:
    - Arcs: a soft golden arc of light rises from chest to chest between two subjects who share
@@ -44,7 +44,7 @@
 
 import * as THREE from "./three.js";
 import { buildDecks, cardState, reindex, flipTo, wheelSteps, wheelRoute, saidBy, position, declutter, autoPace, autoStart, autoStep, RESUME_S, wrapText, deal, cardFields, stackSlot, dealPose, scrollPlan, boardPlace, touches } from "./real-deck.js";
-import { t as say, getLang } from "./i18n.js";
+import { t as say, getLang, memoryDate } from "./i18n.js";
 import { labelBoxes } from "./web-kit.js";
 import { GRADE_GLSL } from "./real-post.js";
 
@@ -350,7 +350,7 @@ function holoMaterial(grade, map, side = THREE.DoubleSide) {
 
 /* Arcs and beams: a soft strip of light along a rising curve, a few pixels wide at least, brighter
    in its core, with a slow bead of light running along it; additive, in the scene, so the people
-   hide it and the bloom softens it ------------------------------------------------------------- */
+   hide it and the bloom softens it ---- */
 const SEG = 40;
 const arcGeometry = (() => {
   const g = new THREE.BufferGeometry();
@@ -419,7 +419,7 @@ function createArc() {
   return { mesh, u };
 }
 
-/* The layer ------------------------------------------------------------------------------------ */
+/* The layer ---- */
 export function createMemoryLayer({ stage, post, hidden = () => false, arrive = () => {}, M, chestY, shoulder, open = () => {}, rehover = () => {}, phone = () => false, subject = () => ({}), bakeHidden = [], overlays = [] }) {
   const { camera } = stage;
   const host = stage.canvas.parentElement || stage.canvas;
@@ -491,7 +491,7 @@ export function createMemoryLayer({ stage, post, hidden = () => false, arrive = 
     layer.add(holder, tab);
     return {
       key: b.key, kind: b.kind, warm, tone, ks: b.ks, items: [], ids: [], idx: 0, target: 0, holder, plates: plateMeshes, front, hinge, turn, back, tab, stem, tc, tabSig: "",
-      face: null, turnFace: null, anim: null, lod: 0, wantCard: false, acc: 0, world: new THREE.Vector3(), tabAt: new THREE.Vector3(), widthW: 1, tabW: 1,
+      face: null, turnFace: null, anim: null, lod: 0, acc: 0, world: new THREE.Vector3(), tabAt: new THREE.Vector3(), widthW: 1, tabW: 1,
       px: 0, dist: 0, flipped: 0, manualAt: -Infinity, pace: null, autoLeft: 0, slow: false, autoActive: false, born: -1, bornAt: -1, bornId: null, pulse: -1, alpha: 0, visible: false, rect: null, scrollOk: false, scrollKey: "", scrollT0: 0, reading: false, scrollKeep: null,
       tabFade: 0, arch: 0,
       get rep() { return this.items[Math.min(this.idx, this.items.length - 1)]; },
@@ -636,7 +636,7 @@ export function createMemoryLayer({ stage, post, hidden = () => false, arrive = 
       const st = cardState(mm);
       const f = cardFields(mm.m, subjectsOf(mm), 3, shownAt);
       const box = drawFace(face.c, {
-        ...f, kindLabel: say("kind." + f.kind), when: dateOf(mm.m.created_at_ms), count: d.ids.length, index, flipping: d.flipping,
+        ...f, kindLabel: say("kind." + f.kind), when: mm.m.granularity ? memoryDate(mm.m) : dateOf(mm.m.created_at_ms), count: d.ids.length, index, flipping: d.flipping,
         own: st.own, past: st.past, outdated: st.outdated, warm: d.warm, hot, focus: d.focus, mode,
       });
       face.box = box.over > 0 ? box : null;
@@ -657,8 +657,8 @@ export function createMemoryLayer({ stage, post, hidden = () => false, arrive = 
     return p;
   }
 
-  /* per frame -------------------------------------------------------------------------------------- */
-  const tA = new THREE.Vector3(); const tB = new THREE.Vector3(); const tC = new THREE.Vector3();
+  /* per frame ---- */
+  const tA = new THREE.Vector3(); const tB = new THREE.Vector3();
   const camRight = new THREE.Vector3(); const camUp = new THREE.Vector3();
   const mid = new THREE.Vector3(); // over the middle of the people who stand together
   const pp = {};
@@ -667,7 +667,7 @@ export function createMemoryLayer({ stage, post, hidden = () => false, arrive = 
   const archOf = (len) => THREE.MathUtils.clamp(0.16 * len / M, 0.55, 1.3) * M;
   const smooth = (x) => x * x * (3 - 2 * x);
 
-  function frame(dt, { reduced, flat, talkers = [], together = [] }) {
+  function frame(dt, { reduced, flat, talkers = [], together = [], here = () => 1 }) { // here(k): how much of a subject's memories shows (0..1)
     if (!frozen) { mt += reduced ? 0 : dt; }
     const step = frozen ? 0 : reduced ? 1 : dt;
     camRight.setFromMatrixColumn(camera.matrixWorld, 0);
@@ -699,7 +699,7 @@ export function createMemoryLayer({ stage, post, hidden = () => false, arrive = 
     // subject beside its shoulder
     const info = [];
     for (const d of decks.values()) {
-      const pres = Math.min(...d.ks.map((k) => (E[k] ? E[k].presence : 0)));
+      const pres = Math.min(...d.ks.map((k) => (E[k] ? E[k].presence * here(k) : 0)));
       if (d.kind === "pair") {
         chest(d.ks[0], tA); chest(d.ks[1], tB);
         d.arch = archOf(tA.distanceTo(tB));
@@ -737,10 +737,10 @@ export function createMemoryLayer({ stage, post, hidden = () => false, arrive = 
     // a new card comes forward on its deck: the two nearest such decks at most (time play tells many)
     info.filter((d) => d.visible && d.bornAt >= 0 && mt - d.bornAt < 3.2 && d.dist < 30 * M).sort((a, b) => a.dist - b.dist).slice(0, 2).forEach((d) => { d.must = true; });
     // which decks show a card: the ones that must, then the nearest pairs and groups (a subject's own
-    // deck only when that subject is in focus); a deck pushed out by a crowd waits a moment
+    // deck also appears by default for the viewer); a crowded deck waits a moment
     const inFocus = (d) => d.ks.some((k) => focusK.has(k));
     const readPx = (onPhone ? 32 : 55) * stage.size().height / 900;
-    const shown = declutter(info.filter((d) => d.visible && (d.must || ((!focusing || inFocus(d)) && (d.kind !== "self" || inFocus(d)) && !inRow.includes(d) && !(d.crowded && mt - d.crowded < 3)))), onPhone ? FULL_PHONE : FULL, readPx, readPx * FLOOR); // near enough to read, at any window height; the best one at least, unless far off
+    const shown = declutter(info.filter((d) => d.visible && (d.must || ((!focusing || inFocus(d)) && (d.kind !== "self" || d.user || inFocus(d)) && !inRow.includes(d) && !(d.crowded && mt - d.crowded < 3)))), onPhone ? FULL_PHONE : FULL, readPx, readPx * FLOOR); // near enough to read, at any window height; the best one at least, unless far off
     // which decks keep a tab: the strongest and nearest (and every one in focus); the rest keep their line
     const tabbed = new Set(info.filter((d) => d.visible && (d.must || inFocus(d))).map((d) => d.key));
     info.filter((d) => d.visible && !tabbed.has(d.key)).map((d) => ({ d, s: (d.weight + 1) * (d.kind === "self" ? 0.5 : 1) / Math.max(1, d.dist / (6 * M)) }))
@@ -962,8 +962,9 @@ export function createMemoryLayer({ stage, post, hidden = () => false, arrive = 
     }
   }
 
-  /* pointer, wheel, keys, touch ------------------------------------------------------------------- */
+  /* pointer, wheel, keys, touch ---- */
   function pickCard(x, y) {
+    if (!layer.visible) { return null; }
     let best = null; let bestD = Infinity;
     for (const d of decks.values()) {
       if (d.alpha < 0.1) { continue; }
@@ -1019,6 +1020,7 @@ export function createMemoryLayer({ stage, post, hidden = () => false, arrive = 
     return null;
   }
   function onKey(ev) {
+    if (!layer.visible) { return; }
     if (ev.metaKey || ev.ctrlKey || ev.altKey) { return; }
     const dir = ev.key === "ArrowRight" || ev.key === "PageDown" ? -1 : ev.key === "ArrowLeft" || ev.key === "PageUp" ? 1 : 0; // right: the next card in time order
     if (!dir) { return; }
@@ -1063,7 +1065,7 @@ export function createMemoryLayer({ stage, post, hidden = () => false, arrive = 
   host.addEventListener("pointerup", onUp, true);
   host.addEventListener("pointercancel", onUp, true);
 
-  /* probes for the still shots ----------------------------------------------------------------------- */
+  /* probes for the still shots ---- */
   function probe() {
     const out = [];
     for (const d of decks.values()) {
@@ -1091,6 +1093,7 @@ export function createMemoryLayer({ stage, post, hidden = () => false, arrive = 
   }
 
   return {
+    setVisible(on) { layer.visible = on; lineLayer.visible = on; swipe = null; },
     setLooks, frame, pickCard, hoverCard, cardPoint, birth, flip, probe, dispose,
     freeze(on) { frozen = Boolean(on); },
     advance(sec) { const n = Math.ceil(sec * 30); for (let i = 0; i < n; i++) { mt += sec / n; autoAll(sec / n, stage.reducedMotion); decks.forEach((d) => stepAnims(d, sec / n)); } },

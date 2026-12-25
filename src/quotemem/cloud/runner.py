@@ -600,7 +600,7 @@ class Runner:
                          written_at_ms=now)
         if not self.target.cas_head(expected, new):
             raise CloudError("cloud_folder_foreign",
-                             "The folder's copy changed while this computer copied")
+                             "The copy changed while this computer copied")
         head = read_head(new)
         with service.lock:
             if state.head is None or state.head.epoch != epoch:

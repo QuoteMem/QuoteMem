@@ -1,30 +1,19 @@
-"""Create-once inference reuse through the one authoritative Writer interface."""
+"""Build and validate stored inference outputs for replay."""
 
 from __future__ import annotations
-
-from collections.abc import Callable
 
 from pydantic import ValidationError
 
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.identity import ContentBindingDigest, integrity_digest
 from quotemem.core.inference import (
-    InferenceBindingV1,
-    InferenceOutput,
     ProviderUsageV1,
+    StoredInferenceOutput,
     validate_output,
     validate_record,
 )
 from quotemem.core.provider_diagnostics import ProviderAttemptV1, regenerable_refusal
-from quotemem.providers.contracts import (
-    InferenceOutputStore,
-    InferenceRequest,
-    InferenceResult,
-    OutputIdentity,
-    StoredInferenceOutput,
-    StructuredInferenceProvider,
-    validate_binding,
-)
+from quotemem.providers.contracts import InferenceRequest, InferenceResult, OutputIdentity
 
 
 def stored_result(output: StoredInferenceOutput) -> InferenceResult:
@@ -137,59 +126,3 @@ def stored_output(
     except ValidationError as error:
         raise QuoteMemError("schema_invalid",
                             "Stored inference violates its complete schema") from error
-
-
-def infer_once(
-    identity: OutputIdentity,
-    binding: InferenceBindingV1,
-    request: InferenceRequest,
-    provider: StructuredInferenceProvider,
-    store: InferenceOutputStore,
-    *,
-    summary_context_digest: ContentBindingDigest | None = None,
-    validate_result: Callable[[InferenceOutput], None] | None = None,
-) -> StoredInferenceOutput:
-    """Reuse an exact durable output before crossing the actual provider boundary.
-
-    The caller supplies the already admitted Run's frozen binding. Workflow
-    recovery and Run admission remain outside this contract coordinator.
-
-    Args:
-        identity: Complete output lookup identity of an already admitted Run.
-        binding: Exact immutable provider/model/schema/retry policy.
-        request: Frozen complete request bytes and provenance digests.
-        provider: Actual structured-inference boundary, invoked only on a miss.
-        store: The sole Writer output interface.
-        summary_context_digest: Optional extraction-only summary provenance.
-        validate_result: Code-owned request validator receiving the whole typed
-            output before its first persistence and again on durable reuse.
-
-    Returns:
-        The completely validated create-once output with its original accounting.
-
-    Raises:
-        QuoteMemError: If identity, schema, request-specific validation, or reuse parity fails.
-    """
-    binding_digest = validate_binding(request, binding)
-    if identity.inference_binding_digest != binding_digest:
-        raise QuoteMemError("binding_mismatch", "Output lookup uses a different frozen binding")
-    if identity.purpose != request.purpose or identity.input_digest != request.input_digest:
-        raise QuoteMemError("binding_mismatch", "Output lookup uses a different inference input")
-    existing = store.get_output(identity)
-    if existing is None:
-        result = provider.infer(request)
-        if validate_result is not None:
-            validate_result(result.output)
-        existing = store.put_output_once(identity, request, result, summary_context_digest)
-    # Rebuild all parity fields from the frozen request while retaining the
-    # original resolved output/accounting. Summary context is provenance only.
-    expected = stored_output(
-        identity, request, stored_result(existing), existing.summary_context_digest,
-    )
-    if existing != expected:
-        raise QuoteMemError(
-            "binding_mismatch", "Stored output does not match its complete frozen binding"
-        )
-    if validate_result is not None:
-        validate_result(existing.output)
-    return existing

@@ -2,22 +2,25 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Iterable, Mapping, Sequence, Set
 from dataclasses import dataclass, field, replace
-from typing import cast, get_args
+from typing import Final, cast, get_args
 
-from quotemem.core.entities import GIVEN_KINDS, USER, MemorySnapshotV2, QuoteSpanV1, given_naming
+from quotemem.core.entities import USER, MemorySnapshotV2, QuoteSpanV1
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.forget import MAX_REMAINS, ForgetRemainV1, RemainKind
-from quotemem.core.forget_match import asks_name, tied_name
+from quotemem.core.forget_match import tied_name
 from quotemem.core.forget_outcome import (
     BUNDLED,
+    EVIDENCE,
     Finding,
     Observed,
     Outcome,
     Reading,
     Requested,
     judge_outcome,
+    parts_between,
 )
 from quotemem.core.forget_parts import BEARER, RELATION, TIME, WHOLE, Part, Parts, Target, Wish
 from quotemem.core.forget_reword import code_forms, codes_of, listed_values
@@ -25,20 +28,37 @@ from quotemem.core.forget_state import ForgetIntentV1
 from quotemem.core.privacy import clause_pieces
 from quotemem.core.query import ScopeV1
 from quotemem.core.recall_agent import content_terms, request_sentences
-from quotemem.core.statement import name_norm, token_contained, token_seq, token_spans
-from quotemem.forget.request_record import ForgetRequestV1, UnitV1, rows_refused
+from quotemem.core.statement import token_contained, token_seq, token_spans
+from quotemem.forget.account import Account
+from quotemem.forget.request_record import (
+    UNFINISHED,
+    ForgetRequestV1,
+    LeftOpen,
+    LeftV1,
+    Stop,
+    UnitV1,
+    rows_refused,
+)
 from quotemem.forget.source_clauses import shared_bearer
 from quotemem.forget.units import CandidateRow
-from quotemem.forget_kernel.api import Surface
+from quotemem.forget_kernel.api import PublicRemainKind, Surface
 from quotemem.forget_kernel.surfaces import BARRIER, StoreSurfaces
-from quotemem.service.forget_evidence import quote_texts
-from quotemem.service.forget_hooks import Refusal, RemainRef
+from quotemem.service.forget_hooks import Refusal, RemainRef, Veto
 from quotemem.service.forget_parts import BoundWish, bound_wish, read_sources
-from quotemem.service.forget_sequence import WriterStore, commit_seq
+from quotemem.service.forget_sequence import WriterStore, scope_seq
 from quotemem.store.erasure_gate import gate_for
-from quotemem.store.forget_run import asks_everything, naming_only
 from quotemem.store.session_labels import stored_labels
 from quotemem.store.writer import Writer
+
+_ID: Final = re.compile(r"[0-7][0-9A-HJKMNP-TV-Z]{25}")
+_PLAN: Final = "plan"
+NOT_CHECKED: Final = RemainRef(_PLAN, _PLAN, PublicRemainKind.UNCHECKED.value)
+"""A check that gave no answer and names no place."""
+_MEMORIES: Final = frozenset({Surface.MEMORY_HEAD.value, "memory"})
+_MESSAGES: Final = frozenset({Surface.EVIDENCE.value, "session"})
+_SHOWN: Final = frozenset({
+    Surface.REVISION.value, Surface.ENTITY_NAME.value, Surface.SEARCH_STATE.value})
+"""Surfaces that show a memory or a message (`_shown`)."""
 
 type Heads = Callable[[ScopeV1, Sequence[str]], Mapping[str, CandidateRow]]
 
@@ -164,46 +184,6 @@ def still_joined(
             if data[low:high] == value and token_seq((data[:low] + b" " + data[high:]).decode()):
                 found[role.evidence_id] = text.strip()
     return found
-
-
-def whole_primary(
-    request: str, head: MemorySnapshotV2, quotes: Sequence[str], owners: Mapping[str, set[str]],
-) -> bool:
-    """Require the one named subject, in both the request and its own evidence."""
-    if (not asks_everything(request) or asks_name(request) or not head.entity_id
-            or head.entity_id == USER or set(head.about_entity_ids) - {USER}):
-        return False
-    named = {entity for name, ids in owners.items() if token_contained(name, request)
-             for entity in ids}
-    if named != {head.entity_id}:
-        return False
-    return any(entry.entity_id == head.entity_id and entry.name_kind in GIVEN_KINDS
-               and token_contained(entry.name, request)
-               and any(token_contained(entry.name, text) for text in quotes)
-               for entry in given_naming(head.naming))
-
-
-def selected_name(
-    head: MemorySnapshotV2, withheld: Sequence[QuoteSpanV1],
-    text_of: Callable[[Sequence[QuoteSpanV1]], list[str]], *,
-    request: str, edits: Sequence[tuple[str, str]],
-) -> bool:
-    """Require an exact name in the request or a grounded edit removing it.
-
-    A span can cover an unrequested person's name when a joint event goes
-    whole. Its presence in that span alone cannot cancel the keep obligation.
-    """
-    if not naming_only(head) or len(head.quote_spans) != 1 or head.quote_spans[0] not in withheld:
-        return False
-    texts = text_of(head.quote_spans)
-    if len(texts) != 1:
-        return False
-    name = texts[0]
-    names = {name_norm(n.name) for n in given_naming(head.naming)}
-    return names == {name_norm(name)} and (
-        token_contained(name, request) or any(
-            token_contained(name, before) and not token_contained(name, after)
-            for before, after in edits))
 
 
 def _identifiers(text: str) -> tuple[str, ...]:
@@ -408,24 +388,130 @@ def from_selection(
 def refused_outcome(refused: Refusal, surface: str, row_ref: str) -> Outcome:
     """Declarations from an aborted transaction are evidence of failure only."""
     witnesses = refused.remains or (RemainRef(surface, row_ref, refused.kind),)
-    findings = tuple(Finding(r.surface, r.row_ref, r.kind, r.count, r.part_id)
-                     for r in witnesses)
+    findings = tuple(map(_finding, witnesses))
     return judge_outcome(Wish((), ()), (), Observed(False, findings=findings))
 
 
-def references(findings: Iterable[Finding]) -> tuple[RemainRef, ...]:
-    """Keep private evidence out of the public receipt."""
+def _finding(row: RemainRef) -> Finding:
+    return Finding(row.surface, row.row_ref, row.kind, row.count, row.part_id, row.spans)
+
+
+def readable_at(span: QuoteSpanV1) -> RemainRef:
+    """That these words of a message can still be read."""
+    return RemainRef(EVIDENCE, span.evidence_id, PublicRemainKind.READABLE.value,
+                     spans=((span.byte_start, span.byte_end),))
+
+
+def references(findings: Iterable[Finding | RemainRef]) -> tuple[RemainRef, ...]:
+    """Keep private evidence, and the bytes it stands in, out of the public receipt."""
     return tuple(dict.fromkeys(RemainRef(row.surface, row.row_ref, row.kind, row.count,
                                          row.part_id)
                                for row in findings))
 
 
+def places(
+    writer: Writer, findings: Iterable[Finding | RemainRef], *, voted: bool = False,
+) -> LeftOpen:
+    """Where findings stand, for the account to decide (``forget.account.close``).
+
+    One that names neither a memory nor a message is a check that gave no answer. The reading
+    of a plan's parts says nothing beside completed votes (``voted``).
+    """
+    left: list[LeftV1] = []
+    stop: Stop | None = None
+    for row in findings:
+        if not _names_a_place(row):
+            if row.surface != _PLAN or not voted:
+                stop = UNFINISHED
+            continue
+        why = {"tied": row.kind == "tied", "protected": row.kind == "protected",
+               "unread": row.kind == PublicRemainKind.UNCHECKED.value, "lost": row.kind == BUNDLED,
+               "own_day": row.kind == PublicRemainKind.OWN_DAY.value}
+        if place := _shown(writer, row):
+            left.extend(LeftV1.model_validate({**place, **at, **why}) for at in [
+                {"byte_start": start, "byte_end": end}
+                for start, end in _apart(row.spans)] or [{}])
+        else:
+            stop = UNFINISHED
+    return LeftOpen(tuple(left), stop)
+
+
+def _apart(spans: Iterable[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Byte ranges with those that overlap made one."""
+    found: list[tuple[int, int]] = []
+    for start, end in sorted(spans):
+        if found and start < found[-1][1]:
+            found[-1] = found[-1][0], max(end, found[-1][1])
+        else:
+            found.append((start, end))
+    return found
+
+
+def _shown(writer: Writer, row: Finding | RemainRef) -> dict[str, str]:
+    """The memory or the message a finding is about: a version and a name stand for the memory
+    that gives them, and Search shows a memory and a message under their own ids. Empty when
+    the store has none."""
+    ref = row.row_ref
+    if row.surface == Surface.REVISION.value:
+        head = writer.get_row("revision", ref)
+        return {} if head is None else {"memory_id": str(head["memory_id"])}
+    if row.surface == Surface.ENTITY_NAME.value:
+        name = writer.get_row("entity_name", ref)
+        return {} if name is None else {"memory_id": str(name["naming_memory_id"])}
+    if row.surface in _MEMORIES or row.surface not in _MESSAGES and (
+            writer.get_row("item", ref) is not None):
+        return {"memory_id": ref}
+    if row.surface in _MESSAGES or writer.get_row("evidence", ref) is not None:
+        return {"evidence_id": ref}
+    return {}
+
+
+def _names_a_place(row: Finding | RemainRef) -> bool:
+    """Whether a finding names a memory or a message, and not a whole surface or a hold of its
+    own."""
+    return _ID.fullmatch(row.row_ref) is not None and (
+        row.surface in _MEMORIES or row.surface in _SHOWN
+        or row.surface in _MESSAGES and row.kind != BUNDLED)
+
+
+def verdict_places(writer: Writer, verdict: Veto) -> LeftOpen:
+    """What the verdict hooks found. One that is not clear and names nothing gave no answer."""
+    return places(writer, verdict.remains).joined(
+        LeftOpen(stop=UNFINISHED if verdict.silent else None))
+
+
+def told_remains(
+    account: Account, findings: Iterable[Finding | RemainRef] = (),
+) -> tuple[RemainRef, ...]:
+    """The account's places as a receipt names them, with what ``findings`` say of each, and
+    the checks that gave no answer."""
+    findings = references(findings)
+    known: dict[tuple[bool, str], list[RemainRef]] = {}
+    for row in findings:
+        known.setdefault((row.surface in _MEMORIES, row.row_ref), []).append(row)
+    told: list[RemainRef] = []
+    for place in account.left:
+        surface = Surface.MEMORY_HEAD if place.memory_id else Surface.EVIDENCE
+        key = place.memory_id or place.evidence_id or ""
+        kind = PublicRemainKind.UNCHECKED.value if place.unread else place.kind
+        told.extend([row for row in known.get((place.memory_id is not None, key), ())
+                     if row.kind == kind] or [RemainRef(surface.value, key, kind)])
+    unchecked = PublicRemainKind.UNCHECKED.value
+    if account.unread:
+        told.append(RemainRef(EVIDENCE, EVIDENCE, unchecked, account.unread))
+    if account.reason == UNFINISHED or not told and not account.complete and not (
+            account.search and account.search.near and not account.reason):
+        told.extend([row for row in findings if not _names_a_place(row)]
+                    or [NOT_CHECKED])
+    return tuple(dict.fromkeys(told))
+
+
 def answer_remains(remains: Sequence[RemainRef]) -> list[ForgetRemainV1]:
-    """Hook remains as a forget answer names them."""
+    """Hook remains as a forget answer names them, each once."""
     return [ForgetRemainV1(surface=remain.surface, row_ref=remain.row_ref,
                            kind=_remain_kind(remain.kind), count=remain.count,
                            part_id=remain.part_id)
-            for remain in remains[:MAX_REMAINS]]
+            for remain in references(remains)[:MAX_REMAINS]]
 
 
 def _remain_kind(kind: str) -> RemainKind:
@@ -484,7 +570,7 @@ def _read(
     owners: dict[str, str] = {}
     versions = {key: row for row in rows for key in (row.memory_id, row.revision_id)}
     contexts: dict[str, tuple[str | None, str | None]] = {}
-    start = commit_seq(writer)
+    start = scope_seq(writer, scope)
     # System displays the session label on quoted lines. Use its post-turn
     # projection even if a pending erasure temporarily conceals every label.
     labels = stored_labels(writer, scope, pending=False)
@@ -518,12 +604,16 @@ def _read(
                     piece.surface.value, ref, body, byte_start=offset))
             if len(piece.parts) == 1 and piece.row_ref in supports:
                 continue
+        low = 0
         for text in piece.text.split(BARRIER):
+            high = low + len(text)
             if text:
-                readings.append(Reading(piece.surface.value, piece.row_ref, text, bearer,
-                                        relation=relation, time=when))
+                readings.append(Reading(
+                    piece.surface.value, piece.row_ref, text, bearer, relation=relation,
+                    time=when, parts=parts_between(piece.text, piece.places, low, high)))
+            low = high + 1
     gaps = tuple(surface.value for surface in surfaces.unchecked)
-    if commit_seq(writer) != start:
+    if scope_seq(writer, scope) != start:
         gaps += ("scope",)
     return tuple(readings), gaps
 
@@ -586,58 +676,22 @@ def _repeated_cuts(
                             yield Finding(Surface.MEMORY_HEAD.value, mid, "readable")
 
 
-def left_on_purpose(row: RemainRef, refused: Set[str]) -> bool:
-    """Whether a finding only says that a memory every vote refused can still be read."""
-    return (row.surface == Surface.MEMORY_HEAD.value and row.kind == "readable"
-            and row.row_ref in refused)
-
-
-def _without(
-    writer: Writer, readings: tuple[Reading, ...], refused: frozenset[str],
-    tells: Callable[[str], bool],
-) -> tuple[Reading, ...]:
-    """The readings without the memories in ``refused`` and their versions. The words of a
-    message they quote go too where the statement itself ``tells`` the value: then it is their
-    own. A quote that shows more than its memory says is read like any other."""
-    quoted: dict[str, list[str]] = {}
-    versions: set[str] = set()
-    with writer.write_scope():
-        for item in writer.get_rows("item", sorted(refused)):
-            head = None if item is None else writer.get_row(
-                "revision", item["current_revision_id"])
-            if item is None or head is None or not head.get("snapshot"):
-                continue
-            versions.add(str(item["current_revision_id"]))
-            snapshot = MemorySnapshotV2.model_validate(head["snapshot"])
-            spans = snapshot.quote_spans if tells(snapshot.statement) else []
-            for span, text in zip(spans, quote_texts(writer, spans), strict=True):
-                if text:
-                    quoted.setdefault(span.evidence_id, []).append(text)
-    kept: list[Reading] = []
-    for read in readings:
-        if read.surface == Surface.MEMORY_HEAD.value and read.row_ref in refused or (
-                read.surface == Surface.REVISION.value and read.row_ref in versions):
-            continue
-        text = read.text
-        for words in quoted.get(read.row_ref, ()):
-            text = text.replace(words, BARRIER * len(words.encode()))
-        kept.append(read if text == read.text else replace(read, text=text))
-    return tuple(kept)
-
-
 def check_outcome(
     writer: Writer, scope: ScopeV1, wish: Wish, rows: tuple[Parts, ...], *,
     applied: bool, clock: Callable[[], int], remains: Iterable[RemainRef] = (),
     announced: frozenset[str] = frozenset(), blocked: bool = False,
     unchecked: bool = False, request: Requested | None = None, literal: str | None = None,
-    linked: Iterable[tuple[str, str]] = (), refused: frozenset[str] = frozenset(),
+    linked: Iterable[tuple[str, str]] = (), refused: Set[str] = frozenset(),
 ) -> Outcome:
     """Judge once, after the sweep. No hook, count or worker can authorize success alone.
 
-    A memory in ``refused`` was voted not asked: that it can still be read is no finding.
+    A memory in ``refused`` stays on purpose. It is read whoever it is about, so that one
+    that tells what was asked is found, and the account names it (``forget.account.close``).
+    What only gives the day of what went as another fact's is handed on and judges nothing.
     """
-    findings = tuple(Finding(row.surface, row.row_ref, row.kind, row.count, row.part_id)
-                     for row in remains if not left_on_purpose(row, refused))
+    findings = tuple(map(_finding, remains))
+    days = tuple(row for row in findings if row.kind == PublicRemainKind.OWN_DAY.value)
+    findings = tuple(row for row in findings if row not in days)
     selected = {key for target in wish.targets for key in target.part_ids}
     probes = tuple(dict.fromkeys([
         *([literal] if literal else ()),
@@ -648,10 +702,10 @@ def check_outcome(
     ]))
     try:
         readings, gaps = _read(writer, scope, rows, clock, probes)
-        if refused:
-            readings = _without(writer, readings, refused, lambda statement: bool(judge_outcome(
-                wish, rows, Observed(applied, (Reading(Surface.EVIDENCE.value, "own", statement),)),
-                request=request).remains))
+        readings = tuple(
+            replace(read, bearer=None, relation=None, time=None)
+            if read.surface == Surface.MEMORY_HEAD.value and read.row_ref in refused else read
+            for read in readings)
         if request:
             findings += tuple(_repeated_cuts(writer, scope, rows, selected, request, readings))
     except QuoteMemError as error:
@@ -665,10 +719,11 @@ def check_outcome(
                           for piece in readings if piece.surface == Surface.MEMORY_HEAD.value
                           and (piece.row_ref, piece.text) in witnesses)
     if literal:
-        findings += tuple(Finding(piece.surface, piece.row_ref, "readable")
-                          for piece in readings if token_contained(literal, piece.text))
+        findings += tuple(found for piece in readings if token_contained(literal, piece.text)
+                          for found in piece.finds((literal,)))
     if unchecked or blocked and all(row.kind == BUNDLED and row.row_ref in announced
                                     for row in findings):
         gaps += ("plan",)
-    return judge_outcome(wish, rows, Observed(applied, readings, findings, announced, gaps),
-                         request=request)
+    judged = judge_outcome(wish, rows, Observed(applied, readings, findings, announced, gaps),
+                           request=request)
+    return replace(judged, remains=(*judged.remains, *days))

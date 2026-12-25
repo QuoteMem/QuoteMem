@@ -20,11 +20,13 @@ import uuid
 import warnings
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from functools import cached_property
 from importlib import import_module
 from pathlib import Path
 from types import TracebackType
 from typing import TYPE_CHECKING, Literal, Self, cast
 
+from quotemem.core import service_log
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.native_stat import (
     STANDARD_LIBRARY,
@@ -33,8 +35,13 @@ from quotemem.core.native_stat import (
     StatIdentity,
 )
 from quotemem.core.platform_files import (
+    WorkspaceUnsafe,
+    close_to_others,
+    closings,
+    lacks_rights,
     link_at,
     list_directory,
+    local_path,
     lock_exclusive,
     open_directory,
     open_file_at,
@@ -46,7 +53,9 @@ from quotemem.core.platform_files import (
     unlink_probe_at,
     unlock_file,
     validate_private_descriptor,
+    validate_private_path,
 )
+from quotemem.core.settings_table import child_environment
 from quotemem.store.hb_runtime import OWNER_LOCK_NAME, HBRuntime
 
 if TYPE_CHECKING:
@@ -115,37 +124,43 @@ _Identity = StatIdentity
 
 @dataclass(frozen=True)
 class _Pinned:
-    name: str
+    path: Path
     fd: int
     identity: _Identity
 
-
-def _regular_identity(fd: int, *, companion: bool = False) -> _Identity:
-    if os.name == "nt":
-        try:
-            validate_private_descriptor(fd)
-        except QuoteMemError as error:
-            raise OwnershipError("Storage file must have a private native identity") from error
-        return _Identity.read(os.fstat(fd))
-    identity = _Identity.read(os.fstat(fd))
-    mode_valid = identity.mode & ~0o600 == 0 if companion else identity.mode == 0o600
-    if (
-        identity.kind != stat.S_IFREG
-        or identity.links != 1
-        or identity.owner != os.geteuid()
-        or not mode_valid
-    ):
-        raise OwnershipError("Storage file must be private, singly linked and owned by this user")
-    return identity
+    @cached_property
+    def name(self) -> str:
+        return self.path.name
 
 
-def _pin(parent_fd: int, name: str, *, create: bool = False, companion: bool = False) -> _Pinned:
+def _private_identity(
+    fd: int, path: Path, *, directory: bool = False, companion: bool = False,
+) -> _Identity:
+    """The identity to retain of an object of the store, closed to other accounts first."""
+    try:
+        close_to_others(fd, path, directory=directory, partial=companion)
+    except QuoteMemError as error:
+        raise OwnershipError("Storage must be private to this user and singly linked") from error
+    return _Identity.read(os.fstat(fd))
+
+
+def _open_own(parent_fd: int, path: Path, flags: int) -> int:
+    """Open ``path`` in its open folder; a refusal names the whole path."""
+    try:
+        return open_file_at(parent_fd, path.name, flags)
+    except PermissionError as error:
+        if getattr(error, "winerror", 5) != 5:  # Another program holds it.
+            raise
+        raise lacks_rights(path) from error
+
+
+def _pin(parent_fd: int, path: Path, *, create: bool = False, companion: bool = False) -> _Pinned:
     flags = os.O_RDONLY | _FLAGS
     if create:
         flags = os.O_CREAT | os.O_EXCL | os.O_RDWR | _FLAGS
-    fd = open_file_at(parent_fd, name, flags)
+    fd = _open_own(parent_fd, path, flags)
     try:
-        result = _Pinned(name, fd, _regular_identity(fd, companion=companion))
+        result = _Pinned(path, fd, _private_identity(fd, path, companion=companion))
         _check(parent_fd, result)
         return result
     except BaseException:
@@ -153,19 +168,33 @@ def _pin(parent_fd: int, name: str, *, create: bool = False, companion: bool = F
         raise
 
 
+def _still_private(
+    fd: int, path: Path, retained: _Identity, reader: IdentityReader, *, directory: bool = False,
+) -> _Identity:
+    """What a retained object is now.
+
+    A sandbox, a backup or a virus scanner can let another account in while the service runs.
+    That is closed again, and the memory goes on; the caller refuses every other difference.
+    """
+    current = reader.descriptor(fd)
+    # A mode shows every right of POSIX; a DACL has to be read.
+    if os.name != "nt" and current.mode == retained.mode:
+        return current
+    try:
+        closed = close_to_others(fd, path, directory=directory, single_link=False, partial=True)
+    except QuoteMemError as error:
+        raise OwnershipError("Storage permissions changed") from error
+    return reader.descriptor(fd) if closed else current
+
+
 def _check(
     parent_fd: int, pinned: _Pinned, reader: IdentityReader = STANDARD_LIBRARY,
 ) -> None:
-    if os.name == "nt":
-        try:
-            validate_private_descriptor(pinned.fd, single_link=False)
-        except QuoteMemError as error:
-            raise OwnershipError("Storage file permissions changed") from error
     # The Writer rechecks both the retained descriptor and the no-follow
     # path state of every pinned object at each of its critical sections. The
     # owner passes the reader it verified at start; it keeps the interpreter
     # lock across both reads.
-    current = reader.descriptor(pinned.fd)
+    current = _still_private(pinned.fd, pinned.path, pinned.identity, reader)
     path = _Identity.read(stat_at(parent_fd, pinned.name)) if os.name == "nt" else (
         reader.anchored(parent_fd, pinned.name)
     )
@@ -283,8 +312,9 @@ def _child_lock(root: Path, pinned: _Pinned, expected: str) -> tuple[int, float]
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         close_fds=True,
-        env={**os.environ, "LC_ALL": "C", "PYTHONUTF8": "1", "PYTHONNOUSERSITE": "1",
-             "QUOTEMEM_ACCEPTANCE_REPORT": str(root / (".probe-" + uuid.uuid4().hex + ".json"))},
+        env=child_environment(
+            LC_ALL="C", PYTHONUTF8="1", PYTHONNOUSERSITE="1",
+            QUOTEMEM_ACCEPTANCE_REPORT=str(root / (".probe-" + uuid.uuid4().hex + ".json"))),
     )
     spawned = time.monotonic()
     try:
@@ -353,7 +383,8 @@ def _purge_tree(parent_fd: int, device: int, *, remove: bool, keep_lock: bool = 
         if before.device != device or before.owner != os.geteuid():
             raise OwnershipError("Purge refused another owner or filesystem")
         if before.kind == stat.S_IFDIR:
-            if before.mode & 0o7022 or before.mode & 0o500 != 0o500:
+            # A folder can take the set-group bit from its parent; it lets nobody in.
+            if before.mode & 0o5022 or before.mode & 0o500 != 0o500:
                 raise OwnershipError("Purge directory has unsafe permissions")
             child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | _FLAGS, dir_fd=parent_fd)
             try:
@@ -402,7 +433,6 @@ def _purge_tree(parent_fd: int, device: int, *, remove: bool, keep_lock: bool = 
 
 def _purge_windows_tree(
     parent: int, device: int, *, remove: bool, keep_lock: bool = False,
-    relative: tuple[str, ...] = (),
 ) -> None:
     """Validate each anchored native handle before terminal identity-bound removal."""
     for name in list_directory(parent):
@@ -412,24 +442,13 @@ def _purge_windows_tree(
         if before.device != device or before.kind not in {stat.S_IFDIR, stat.S_IFREG}:
             raise OwnershipError("Purge refused another filesystem or a special entry")
         directory = before.kind == stat.S_IFDIR
-        parts = (*relative, name)
-        # This relative chain is built only by recursively opening each checked
-        # ancestor beneath the retained workspace handle, never from an external
-        # path or a basename match. Limit CPython700 equivalence to HB captures.
-        artifact = (
-            len(parts) >= 6 and parts[:4] == ("artifacts", "modules", "objects", "sha256")
-            and re.fullmatch(r"[0-9a-f]{64}", parts[5]) is not None
-            and parts[4] == parts[5][:2]
-        )
         child = open_file_at(parent, name, os.O_RDONLY, directory=directory)
         try:
-            validate_private_descriptor(
-                child, directory=directory, allow_cpython_private=artifact,
-            )
+            validate_private_descriptor(child, directory=directory)
             if _Identity.read(os.fstat(child)) != before:
                 raise OwnershipError("Purge entry identity changed")
             if directory:
-                _purge_windows_tree(child, device, remove=remove, relative=parts)
+                _purge_windows_tree(child, device, remove=remove)
                 if remove:
                     sync_descriptor(child)
             current = _Identity.read(stat_at(parent, name))
@@ -437,7 +456,7 @@ def _purge_windows_tree(
                 raise OwnershipError("Purge entry identity changed")
             if remove:
                 unlink_at(parent, name, (before.device, before.inode), directory=directory,
-                          allow_readonly=True, allow_cpython_private=artifact)
+                          allow_readonly=True)
         except QuoteMemError as error:
             raise OwnershipError("Purge refused unsafe native ownership") from error
         finally:
@@ -450,7 +469,7 @@ class WorkspaceOwner:
     """Hold the exclusive owner lock for one canonical workspace directory.
 
     Args:
-        root: Existing directory owned by the effective user with exact 0700 mode.
+        root: Existing directory of the effective user; it is closed to other accounts.
         profile: Closed deployment profile; bench always rejects virtiofs.
         allow_virtiofs: Explicit product-only permission, still requiring a probe.
 
@@ -479,6 +498,7 @@ class WorkspaceOwner:
         self._closed = False
         self._prepared = False
         self._capabilities: StorageCapabilities | None = None
+        self._logged_closings = closings()
 
     def acquire(self) -> Self:
         """Acquire a private sidecar lock without opening either database.
@@ -494,17 +514,13 @@ class WorkspaceOwner:
         self._pid = os.getpid()
         try:
             self.root = self.root.parent.resolve(strict=True) / self.root.name
-            self._parent_fd = open_directory(self.root)
-            self._parent_identity = _Identity.read(os.fstat(self._parent_fd))
-            if os.name != "nt" and (
-                self._parent_identity.kind != stat.S_IFDIR
-                or self._parent_identity.owner != os.geteuid()
-                or self._parent_identity.mode != 0o700
-            ):
-                raise OwnershipError("Workspace parent must be owned by this user with mode 0700")
-            fd = open_file_at(self._parent_fd, LOCK_NAME, os.O_CREAT | os.O_RDWR)
+            validate_private_path(self.root, directory=True)
+            self._parent_fd = open_directory(self.root, private=False)
+            self._parent_identity = _private_identity(self._parent_fd, self.root, directory=True)
+            lock = self.root / LOCK_NAME
+            fd = _open_own(self._parent_fd, lock, os.O_CREAT | os.O_RDWR)
             try:
-                pinned = _Pinned(LOCK_NAME, fd, _regular_identity(fd))
+                pinned = _Pinned(lock, fd, _private_identity(fd, lock))
                 _check(self._parent_fd, pinned)
             except BaseException:
                 os.close(fd)
@@ -569,22 +585,25 @@ class WorkspaceOwner:
     def validate(self) -> None:
         """Recheck retained identities and pin newly observed SQLite companions.
 
+        An object that other accounts were let in to since the last check is closed to
+        them again (`_still_private`).
+
         Raises:
-            OwnershipError: On any missing, linked, replaced or permission-changed
-                object. A failed owner cannot later resume service.
+            OwnershipError: On any missing, linked or replaced object, on another owner,
+                and on rights that cannot be closed. A failed owner cannot later resume
+                service.
         """
         fd = self._directory()
         try:
-            if os.name == "nt":
-                validate_private_descriptor(fd, directory=True)
             reader = self._reader
-            held = reader.descriptor(fd)
+            if self._parent_identity is None:
+                raise OwnershipError("Workspace parent identity was never taken")
+            held = _still_private(fd, self.root, self._parent_identity, reader, directory=True)
             path = reader.path(self.root)
             # APFS increments directory nlink for ordinary entry creation. Retain
             # identity/security fields; compare the complete current FD/path tuple.
             if (
-                self._parent_identity is None
-                or held.links <= 0
+                held.links <= 0
                 or (os.name != "nt" and held.owner != os.geteuid())
                 or held != replace(self._parent_identity, links=held.links)
                 or held != path
@@ -598,10 +617,13 @@ class WorkspaceOwner:
                         name = database + suffix
                         if name not in self._files:
                             try:
-                                pinned = _pin(fd, name, companion=True)
+                                pinned = _pin(fd, self.root / name, companion=True)
                             except FileNotFoundError:
                                 continue
                             self._files[name] = pinned
+                if self._logged_closings != (closed := closings()):
+                    self._logged_closings = closed
+                    service_log.phase("closed_to_others")
         except (OSError, OwnershipError, QuoteMemError) as error:
             self._failed = True
             raise OwnershipError("Workspace lifecycle validation failed") from error
@@ -627,7 +649,10 @@ class WorkspaceOwner:
             self.validate()
             filesystem = _filesystem_name(fd, self.root)
             if any(part in _NETWORK_FILESYSTEMS for part in filesystem.split(".")):
-                raise OwnershipError("Network or distributed filesystems are unsupported")
+                raise WorkspaceUnsafe(
+                    "network_drive", f"{local_path(self.root)} is on a network drive, where two "
+                    "computers can open one store and break it. Name a folder on a disk of this "
+                    "computer with --data-dir", self.root)
             if filesystem.split(".")[-1] == "virtiofs":
                 if self.profile == "bench" or not self.allow_virtiofs:
                     raise OwnershipError("virtiofs requires explicit product-only permission")
@@ -650,7 +675,8 @@ class WorkspaceOwner:
 
         Retains readonly validation descriptors for existing files; creates only
         missing files using exclusive 0600 creation unless existing_only is true.
-        Never repairs files or creates companions. A preparation failure is
+        Closes what other accounts may open, changes no content and creates no
+        companions. A preparation failure is
         terminal; any pins acquired before failure remain held until owner close.
         This does not initialize HB or verify a job binding.
 
@@ -672,11 +698,11 @@ class WorkspaceOwner:
             for name in DATABASES:
                 created = False
                 try:
-                    pinned = _pin(fd, name)
+                    pinned = _pin(fd, self.root / name)
                 except FileNotFoundError:
                     if existing_only:
                         raise
-                    pinned = _pin(fd, name, create=True)
+                    pinned = _pin(fd, self.root / name, create=True)
                     created = True
                 self._files[name] = pinned
                 if created:
@@ -878,7 +904,7 @@ def _capability_probe(
     error: BaseException | None = None
     connection: sqlite3.Connection | None = None
     try:
-        lock = _pin(fd, prefix + "-lock", create=True)
+        lock = _pin(fd, root / (prefix + "-lock"), create=True)
         owned.append(lock)
         probe_bytes = b"aml-storage-probe-v1"
         if os.write(lock.fd, probe_bytes) != len(probe_bytes):
@@ -897,8 +923,8 @@ def _capability_probe(
         if blocked_pid == acquired_pid:
             raise OwnershipError("Lock probe did not use two independent processes")
 
-        alias = prefix + "-alias"
-        link_at(fd, lock.name, alias)
+        alias, original_path = root / (prefix + "-alias"), root / (prefix + "-original")
+        link_at(fd, lock.name, alias.name)
         try:
             _check(fd, lock)
         except OwnershipError:
@@ -909,12 +935,12 @@ def _capability_probe(
         _unlink_owned(fd, _Pinned(alias, lock.fd, alias_identity))
         _check(fd, lock)
         # Exclusive hardlink publication cannot overwrite a late destination.
-        link_at(fd, lock.name, prefix + "-original")
-        _check(fd, _Pinned(prefix + "-original", lock.fd, alias_identity))
-        _unlink_owned(fd, _Pinned(lock.name, lock.fd, alias_identity))
-        original = _Pinned(prefix + "-original", lock.fd, lock.identity)
+        link_at(fd, lock.name, original_path.name)
+        _check(fd, _Pinned(original_path, lock.fd, alias_identity))
+        _unlink_owned(fd, _Pinned(lock.path, lock.fd, alias_identity))
+        original = _Pinned(original_path, lock.fd, lock.identity)
         owned[-1] = original
-        replacement = _pin(fd, lock.name, create=True)
+        replacement = _pin(fd, lock.path, create=True)
         owned.append(replacement)
         try:
             _check(fd, lock)
@@ -930,7 +956,7 @@ def _capability_probe(
         else:
             raise OwnershipError("Unlink tampering was not detected")
 
-        database = _pin(fd, prefix + ".db", create=True)
+        database = _pin(fd, root / (prefix + ".db"), create=True)
         owned.append(database)
         validate()
         # SQLite's default VFS accepts canonical names, not portable dir_fd.
@@ -947,7 +973,7 @@ def _capability_probe(
         if connection.execute("SELECT value FROM probe").fetchall() != [(prefix,)]:
             raise OwnershipError("SQLite probe readback failed")
         for suffix in ("-wal", "-shm"):
-            owned.append(_pin(fd, database.name + suffix, companion=True))
+            owned.append(_pin(fd, root / (database.name + suffix), companion=True))
         checkpoint = connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
         if checkpoint != (0, 0, 0):
             raise OwnershipError("SQLite probe checkpoint did not finish")

@@ -11,12 +11,16 @@ from quotemem.core.ended_parts import replaced_part
 from quotemem.core.entities import QuoteSpanV1
 from quotemem.core.forget_cut import (
     _CARRIED,  # pyright: ignore[reportPrivateUsage]
+    bound_lists,
+    enumerations,
+    list_bounds,
     optional_details,
     statement_without,
 )
 from quotemem.core.forget_detail import (
     _EN_ORDINALS,  # pyright: ignore[reportPrivateUsage]
     _FIRST_PERSON,  # pyright: ignore[reportPrivateUsage]
+    _HAN_ONE,  # pyright: ignore[reportPrivateUsage]
     _LEAD,  # pyright: ignore[reportPrivateUsage]
     _MEMORY,  # pyright: ignore[reportPrivateUsage]
     _ZH_NUMBER,  # pyright: ignore[reportPrivateUsage]
@@ -49,7 +53,7 @@ from quotemem.core.forget_match import (
     tied_name,
     told_tie,
 )
-from quotemem.core.forget_parts import BEARER, NAME, RELATION, VALUE, Parts
+from quotemem.core.forget_parts import BEARER, NAME, RELATION, VALUE, Part, Parts
 from quotemem.core.forget_reword import (
     _ASSIGNS,  # pyright: ignore[reportPrivateUsage]
     _BARE,  # pyright: ignore[reportPrivateUsage]
@@ -88,6 +92,7 @@ from quotemem.core.judge_structure import (
     _SINGLE_ATTRIBUTE,  # pyright: ignore[reportPrivateUsage]
     _self_words,  # pyright: ignore[reportPrivateUsage]
 )
+from quotemem.core.placement import denying_more, place
 from quotemem.core.privacy import clause_pieces, clause_separator, clause_words
 from quotemem.core.recall_agent import request_sentences
 from quotemem.core.relearn import (
@@ -100,6 +105,7 @@ from quotemem.store.forget_admission import (
     _HAN_PLACE,  # pyright: ignore[reportPrivateUsage]
     _HAN_TIME,  # pyright: ignore[reportPrivateUsage]
 )
+from quotemem.store.readable_effect import remaining
 
 
 def _continuous(needle: list[str], haystack: list[str]) -> list[int] | None:
@@ -349,9 +355,14 @@ def _quoted_identifier(statement: str, quote: str) -> tuple[int, int] | None:
 
 
 def bound_spans(
-    statement: str, quote: str, span: QuoteSpanV1, *, protect: bool = False,
+    statement: str, quote: str, span: QuoteSpanV1, *, protect: bool = False, told: bool = True,
 ) -> tuple[QuoteSpanV1, ...]:
-    """Locate the assertion's own runs. Protection also has to cover the subject's role."""
+    """Locate the assertion's own runs. Protection also has to cover the subject's role.
+
+    The grammar reads the exact words. What it cannot align is placed by its stems, when the
+    quote shows all of them (`place`). Stems do not say of whom it is told, so that needs a
+    quote ``told`` to state the assertion: one its memory cites, or a voted repeat.
+    """
     if len(quote.encode()) != span.byte_end - span.byte_start:
         return ()
     if protect and (end := _role_end(statement, quote)):
@@ -397,7 +408,8 @@ def bound_spans(
         matches.append(runs)
     if not matches and not protect and (identifier := _quoted_identifier(statement, quote)):
         matches.append([identifier])
-    if not matches and not protect and not negated(quote) and (tie := tie_of(statement)):
+    tie = tie_of(statement)
+    if not matches and not protect and not negated(quote) and tie:
         # A pure naming can identify a single name in a list. It does not own
         # the shared description or any other participant in the citation.
         name, role = tie
@@ -411,13 +423,25 @@ def bound_spans(
         # A single cited assertion can itself cover several sentence ranges.
         # No partial or repeated occurrence authorizes the intervening bytes.
         return (span,)
+    if (told and not matches and tie is None
+            and not (placed := place(quote, statement)).missing):
+        return tuple(span.model_copy(update={
+            "byte_start": span.byte_start + start, "byte_end": span.byte_start + end})
+            for start, end in (placed.held if protect else placed.own))
     if len(matches) != 1:
         return ()
+    runs = matches[0]
+    if not protect:
+        # What denies something beside the claim as well stays: "never" of "I never drink wine
+        # or beer". So does, apart from the words it goes with, a pronoun.
+        runs = [(start + len(said) - len(said.lstrip()), start + len(said.rstrip()))
+                for start, end in remaining(runs, denying_more(quote, runs))
+                if clause_words(said := quote[start:end])] or runs
     return tuple(QuoteSpanV1(
         evidence_id=span.evidence_id,
         byte_start=span.byte_start + len(quote[:start].encode()),
         byte_end=span.byte_start + len(quote[:end].encode()),
-    ) for start, end in matches[0])
+    ) for start, end in runs)
 
 
 def contrast_cut(before: str, after: str) -> bool:
@@ -508,16 +532,26 @@ def _owned(description: str, name: str, text: str) -> bool:
         return False
     if _continuous(_words(USER_TIE_PREFIX + description), _words(text)):
         return True
-    # An existing unambiguous direct relationship can also identify one noun
-    # across scripts. No modifier or additional owner may be inferred this way.
+    return _direct_owner(description, text.partition(name)[0])
+
+
+def _direct_owner(description: str, prefix: str) -> bool:
+    """Match a direct relationship across scripts without inferring modifiers or owners."""
     roles = chain_ties(description)
     words = token_seq(description)
     if (not roles or not words or len(words) > 2 or len(words) == 2
             and (words[0] not in _ORDER or roles == chain_ties(words[1]))):
         return False
-    prefix = text.partition(name)[0]
     cited = direct_user_tie(prefix.rstrip() + " ")
     return bool(cited and cited <= roles)
+
+
+def names_bearer(tie: tuple[str, str], clause: str) -> bool:
+    """A name can follow the user's relationship directly or with a naming verb."""
+    description, name = tie
+    return not negated(clause) and any(
+        clause[start:end] == name and _direct_owner(description, _HAN_ONE.sub("", clause[:start]))
+        for start, end in occurrences(name, clause))
 
 
 def _attribute_support(before: str, after: str, quotes: Sequence[str]) -> bool:
@@ -720,7 +754,49 @@ def _paired_objects(before: str, after: str, quotes: Sequence[str]) -> bool:
         len(quotes) == 2 and same_statement(after, " ".join(quotes)))
 
 
-def _intact(before: str, after: str, positions: list[int]) -> bool:
+def _list_gap(
+    before: str, after: str, quotes: Sequence[str], positions: Sequence[int],
+) -> int | None:
+    """The first word of a list that ends the statement and loses some of its members. The
+    citation, whole or in the pieces an earlier cut left of it, or the writer's surviving
+    pieces must give the same list."""
+    tokens = token_spans(before, original=True)
+    gone = [at for at in range(len(tokens)) if at not in set(positions)]
+    if not gone:
+        return None
+    # The list starts at the first removed word or at a remaining member before it.
+    for first in range(gone[0], -1, -1):
+        offset = tokens[first][1]
+        text = before[offset:].rstrip(".。")
+        bounds = list_bounds(text)
+        if bounds is None:
+            continue
+        # A shared noun can follow the final member. No predicate may intervene at a comma.
+        if (any(len(token_seq(word)) != 1 for word in bounds.words[:-1])
+                or _CLAUSE_CUT.search(bounds.words[-1])
+                or len(bounds.words) == 2 and len(token_seq(bounds.words[-1])) != 1):
+            return None
+        lost = {at for at, (low, _) in enumerate(bounds.spans)
+                if any(tokens[word][1] == offset + low for word in gone)}
+        if not lost or len(lost) == len(bounds.words) or bounds.lends_noun(lost):
+            continue
+        cuts = bounds.without(lost)
+        edges = [0, *(offset + at for cut in cuts for at in cut), len(before)]
+        pieces = [before[low:high] for low, high in zip(edges[::2], edges[1::2], strict=True)]
+        if "".join(pieces) != after:
+            continue
+        spoken = [piece for piece in pieces if token_seq(piece)]
+        if any(q.rstrip(".。").endswith(text) and same_statement(before, q)
+               for q in (*quotes, " ".join(quotes))) or (
+                len(quotes) == len(spoken) > 1 and all(
+                    same_statement(piece, q) for piece, q in zip(spoken, quotes, strict=True))):
+            return first
+    return None
+
+
+def _intact(
+    before: str, after: str, positions: list[int], list_gap: int | None,
+) -> bool:
     """Keep all original joins and refuse a cut that creates a new attachment."""
     old = token_spans(before, original=True)
     new = token_spans(after, original=True)
@@ -740,7 +816,8 @@ def _intact(before: str, after: str, positions: list[int]) -> bool:
             if gap != join:
                 return False
         elif (negated(gap) or _DANGLING.search(before[:left]) and new[i - 1][0] not in _STARTS
-              or _CLAUSE_CUT.search(gap.strip())
+              or _CLAUSE_CUT.search(gap.strip()) and (
+                  list_gap is None or positions[i - 1] + 1 < list_gap)
               or new[i - 1][0] in _STARTS and new[i][0] in _CARRIED
               or _DANGLING.search(gap) and new[i][0] in _STARTS
               or new[i - 1][0].isnumeric() and not _time_before_place(before, left, start)):
@@ -891,10 +968,11 @@ def valid_edit(
                               and len(before[:end].encode()) <= b for a, b in details)]
         if [old[i] for i in indices] == new:
             positions = indices
+    list_gap = _list_gap(before, after, quotes, positions) if positions else None
     if positions is None:
         if not named or forget_reword.member_removed(before, after) is None:
             return False
-    elif not _intact(before, after, positions):
+    elif not _intact(before, after, positions, list_gap):
         return False
     verb = user_verb(before)
     # An adjunct between the subject and its verb can fool the first-word
@@ -907,12 +985,15 @@ def valid_edit(
     if verb and (not short and verb_stem(new[-1]) == verb or (
             user_verb(after) != verb and any(verb_stem(w) == verb for w in old[2:3]))):
         return False
+    # The verb of a relative clause that leaves with it is not the predicate.
     if positions and any(w in _AUXILIARIES and i not in positions
             and not (contrast and i > positions[-1]) and not (
             w in _WHEN and i and (old[i - 1] in _PREPOSITIONS or old[i - 1].isdecimal()))
+            and not (i and old[i - 1] in ("who", "which") and i - 1 not in positions)
             for i, w in enumerate(old)):
         return False
-    return bool(positions and (before in quotes or mapped)) or supported(after)
+    literal = before in quotes or mapped or list_gap is not None
+    return bool(positions and literal) or supported(after)
 
 
 def _literal_cut(raw: bytes, details: Sequence[tuple[int, int]], after: str) -> bool:
@@ -1062,6 +1143,54 @@ def _opening_contrast(
                 "byte_start": source.byte_start + start, "byte_end": source.byte_start + end}),))
 
 
+def _listed_cut(
+    unit: UnitV1, before: str, after: str, source: QuoteSpanV1, text: str,
+) -> bool:
+    """Some members of a list the statement and its citation both give leave both of them,
+    with the separators that joined them. Another detail leaves with them where it can leave
+    alone, and nothing else does."""
+    raw, quote = before.encode(), text.encode()
+    if (len(quote) != source.byte_end - source.byte_start or negated(text) != negated(before)
+            or not _partition(raw, [part.bounds for part in unit.bindings])):
+        return False
+    parts: list[Part] = []
+    for part in unit.bindings:
+        (start, end), cited = part.bounds, part.quote
+        low, high = cited.byte_start - source.byte_start, cited.byte_end - source.byte_start
+        if cited.evidence_id != source.evidence_id or not 0 <= low < high <= len(quote):
+            return False
+        words, said = raw[start:end].decode(), quote[low:high].decode(errors="ignore")
+        parts.append(Part(str(len(parts)), VALUE, words, start, end, cited, said, words, said))
+    selected = {part.id for part in parts if any(
+        low <= part.start and part.end <= high for low, high in unit.details)}
+    held = [part for part in parts if part.id not in selected]
+    if any(low < part.end and part.start < high for part in held for low, high in unit.details):
+        return False
+    taken = [(span.byte_start, span.byte_end) for span in unit.sources
+             if span.evidence_id == source.evidence_id]
+    row = Parts("", "", "", before, tuple(parts), (), ((source, text),))
+    for left, spans, others in bound_lists(row, selected):
+        told = [span for part, _ in others if (span := part.quote)]
+        gone = [(span.byte_start, span.byte_end) for span in (*spans, *told)]
+        if (left == after and not list(remaining(gone, taken)) and not any(
+                low < part.quote.byte_end and part.quote.byte_start < high
+                for low, high in remaining(taken, gone) for part in held if part.quote)
+                and all(_leaves_alone(unit, part, before, without, source, text)
+                        for part, without in others)):
+            return True
+    return False
+
+
+def _leaves_alone(
+    unit: UnitV1, part: Part, before: str, after: str, source: QuoteSpanV1, text: str,
+) -> bool:
+    """Whether the statement and its citation can lose this one phrase of a joint cut."""
+    place = (part.start, part.end)
+    alone = unit.model_copy(update={"details": (place,), "sources": (part.quote,)})
+    return (translated_cut(alone, before, after, source, text)
+            or valid_edit(before, after, (text,), details=(place,)))
+
+
 def translated_cut(
     unit: UnitV1, before: str, after: str, source: QuoteSpanV1, text: str,
 ) -> bool:
@@ -1069,7 +1198,10 @@ def translated_cut(
 
     Every word on either surface must have exactly one partner. The single voted
     detail must map to the exact mask, leaving all other partners untouched.
+    Of a list, several members can go, and another detail with them (`_listed_cut`).
     """
+    if unit.bindings and _listed_cut(unit, before, after, source, text):
+        return True
     if not unit.bindings:
         return (_place_cut(unit, before, after, source, text)
                 or _job_cut(unit, before, after, source, text)
@@ -1148,6 +1280,22 @@ def translated_cut(
     return valid_edit(before, after, [text], correspondence=after, details=unit.details)
 
 
+def _named_apart(row: Parts, left: Part, right: Part) -> bool:
+    """A complete cited object can precede a separate naming phrase ("a dog" | "named Juniper").
+    Some of these phrases name only together with the object ("a dog" | "called Juniper")."""
+    if (len(row.sources) != 1 or not left.quote or not right.quote or right.kind != NAME
+            or left.text != left.quoted or right.text != right.quoted
+            or right.value != right.quoted_value or left.quote.byte_end > right.quote.byte_start):
+        return False
+    span, quote = row.sources[0]
+    pair = row.statement.encode()[left.start:right.end]
+    return (pair == quote.encode()[left.quote.byte_start - span.byte_start:
+                                   right.quote.byte_end - span.byte_start]
+            and right.text != right.value and right.text.endswith(right.value)
+            and (gives_name(right.text, right.value, initial=True)
+                 or gives_name(pair.decode(), right.value)))
+
+
 def grounded_cut(row: Parts, details: Sequence[tuple[int, int]], after: str) -> bool:
     """Check the voted wording against the statement and all available citation evidence."""
     raw = row.statement.encode()
@@ -1193,17 +1341,25 @@ def grounded_cut(row: Parts, details: Sequence[tuple[int, int]], after: str) -> 
             return False
     if not literal:
         row, optional = optional_details(row)
-        selected = {p.id for p in optional if (p.start, p.end) in details}
-        if len(selected) != len(details) or statement_without(row, selected) != after:
+        selected = {p.id for p in optional if any(
+            low <= p.start and p.end <= high for low, high in details)}
+        if not selected or statement_without(row, selected) != after:
             return False
     else:
-        selected = {p.id for p in row.parts if (p.start, p.end) in details}
+        selected = {p.id for p in row.parts if any(
+            low <= p.start and p.end <= high for low, high in details)}
+    lists = [{part.id for part in listed.parts} for listed in enumerations(row)
+             if listed.members(selected)]
+    if lists and statement_without(row, selected) != after:
+        return False
     # An adjacent value can be a modifier of the named object. Removing the
     # head would turn that modifier into the object of the surviving predicate.
     for left, right in zip(row.parts, row.parts[1:], strict=False):
         if (left.kind == VALUE and right.kind in (NAME, VALUE)
                 and left.id not in selected and right.id in selected
-                and not raw[left.end:right.start].strip()):
+                and not raw[left.end:right.start].strip()
+                and not any({left.id, right.id} <= members for members in lists)
+                and not _named_apart(row, left, right)):
             return False
     # A statement-only split can verify a proposal. The caller checks it again
     # against the candidate's quotations and the writer's surviving evidence.

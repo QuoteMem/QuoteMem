@@ -15,6 +15,10 @@ something was taken. ``kept``: the person declined, or said something else. ``ex
 answered in time. ``failed``: it could not be carried out. Every end drops the words, the texts,
 the units and the votes; ids, the state, counts, the receipt and the request's place stay.
 
+A request that ends while an earlier message of the user still waits to be read
+(``store.set_aside``) leaves a copy in ``read`` (`AwaitedV1`), which is carried out on what that
+message tells once it is read. Its words stay sealed until then.
+
 `allowed` says which units a list may hold. It is the only rule for that, and
 ``store/forget_request.py`` is the only module that turns its answer into a ``ConsentV1`` and
 the only one that writes a record. Texts are stored sealed (`SealedText`). This module is pure.
@@ -22,13 +26,16 @@ the only one that writes a record. Texts are stored sealed (`SealedText`). This 
 
 from __future__ import annotations
 
-from collections.abc import Collection, Iterable, Mapping, Sequence, Set
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence, Set
+from dataclasses import dataclass
 from typing import Annotated, Final, Literal, Self, cast
 
 from pydantic import BeforeValidator, ConfigDict, Field, model_validator
 
 from quotemem.core.entities import QuoteSpanV1
 from quotemem.core.errors import QuoteMemError
+from quotemem.core.forget import ForgetRemainV1, TopicSearchV1
+from quotemem.core.forget import Stop as Stop
 from quotemem.core.forget_choice import parse_choice
 from quotemem.core.forget_consent import (
     PART_REWORD,
@@ -38,13 +45,16 @@ from quotemem.core.forget_consent import (
     VOTE_NOT_ASKED,
     AdminKind,
     ConsentOrigin,
+    ConsentV1,
+    EffectAnswer,
     ItemPart,
     ItemRef,
 )
-from quotemem.core.forget_receipts import ForgetChangedV1
+from quotemem.core.forget_receipts import ForgetChangedV1, StayV1
 from quotemem.core.identity import ULID
 from quotemem.core.statement import HexDigest
 from quotemem.core.technical_types import ContentDigest, ExternalId, NonNegativeInt, Timestamp
+from quotemem.decide.policy import contested, even, full, one_mind, unread, verdict
 from quotemem.store.metadata import OpaqueIdSpec, StrictModel
 
 RECORD_FAMILY: Final = "forget_request"
@@ -64,7 +74,6 @@ MAX_SEALED_TEXT: Final = 512 * 1024
 
 type Change = Literal["whole", "drop_aside", "cut", "reword", "versions", "sentence"]
 """``sentence``: words of a message no memory stands for; the unit has no item, only sources."""
-type EffectAnswer = Literal["asked", "part", "not_asked", "unsure"]
 type Route = Literal["chat", "plugin", "mcp", "console", "admin"]
 type SaidRole = Literal["user", "direct", "admin"]
 type Origin = Literal["person", "admin"]
@@ -89,6 +98,17 @@ EXPIRED: Final = "expired"
 FAILED: Final = "failed"
 BY_VOTES: Final = "votes"
 BY_ANSWER: Final = "answer"
+NOTHING_MATCHED: Final = "nothing_matched"
+REFUSED: Final = "refused"
+HELD: Final = "held"
+UNDECIDED: Final = "undecided"
+UNFINISHED: Final = "unfinished"
+UNCHECKED: Final = "unchecked"
+UNCLEAR: Final = "unclear"
+DECLINED: Final = "declined"
+_STOPS: Final[tuple[Stop, ...]] = (
+    UNFINISHED, HELD, UNDECIDED, NOTHING_MATCHED, REFUSED, UNCLEAR, DECLINED, EXPIRED)
+"""Of several reasons the first one here is told."""
 
 LIVE: Final[frozenset[RecordState]] = frozenset({READ, JUDGED, OPEN})
 ENDS: Final[frozenset[RecordState]] = frozenset({DONE, KEPT, EXPIRED, FAILED})
@@ -155,6 +175,10 @@ class BasisV1(_Frozen):
     majority: bool = Field(default=False, exclude_if=lambda value: not value)
     resolution: Literal["smaller", "whole"] | None = Field(
         default=None, exclude_if=lambda value: value is None)
+    ruled: bool = Field(default=False, exclude_if=lambda value: not value)
+    """A rule keeps what the readers did not refuse: the votes of the unit are the rule's."""
+    apart: bool = Field(default=False, exclude_if=lambda value: not value)
+    """The memory tells nothing of the one fact asked for (``Proposal.apart``)."""
 
 
 class UnitV1(_Frozen):
@@ -200,8 +224,12 @@ class UnitV1(_Frozen):
     exact_sources: bool = Field(default=False, exclude_if=lambda value: not value)
     """Even for a whole memory, only the listed bytes may leave its current quote."""
     choosable: bool = Field(default=False, exclude_if=lambda value: not value)
-    """A whole memory a refused detail alone would hold, freed only as a line the person picks:
-    no vote alone carries it out (`allowed`)."""
+    """A whole memory that only a refused detail holds, or no clause of whose quotes the votes
+    called asked: a line the person picks. No vote carries it out (`allowed`)."""
+    goes_with: Annotated[ULID, OpaqueIdSpec("local")] | None = Field(
+        default=None, exclude_if=_absent)
+    """The memory of the same number that alone tells of what this one only names
+    (`units.named_along`). The votes on that one decide about both."""
 
     @model_validator(mode="after")
     def says_what_stays(self) -> Self:
@@ -229,18 +257,23 @@ class UnitV1(_Frozen):
         if self.basis and self.basis.resolution:
             proof = self.basis
             if (self.protected or self.choosable or proof.blocked or not self.item
-                    or len(proof.context) != 4 or proof.context.count(ASKED) != 2
+                    or not contested(proof.context)
                     or self.votes != proof.effect):
                 return False
             if proof.resolution == WHOLE:
                 return self.change == WHOLE and proof.context == self.votes
-            return (self.change == CUT and proof.tied and len(self.details) == 1
-                    and bool(self.sources) and ASKED in self.votes)
+            return (self.change == CUT and len(self.details) == 1 and bool(self.sources)
+                    and (proof.tied and ASKED in self.votes or verdict(self.votes) == ASKED))
         if (self.basis is not None and self.basis.majority and not self.choosable
                 and not self.protected
-                and len(self.votes) == 4 and self.votes == self.basis.effect):
-            return self.votes.count(ASKED) >= 3
-        return bool(self.votes) and all(vote == ASKED for vote in self.votes)
+                and full(self.votes) and self.votes == self.basis.effect):
+            return verdict(self.votes) == ASKED
+        return one_mind(self.votes, ASKED)
+
+    @property
+    def refused(self) -> bool:
+        """Whether its readers refused it. What a rule keeps in their place, they did not."""
+        return verdict(self.votes) == VOTE_NOT_ASKED and not (self.basis and self.basis.ruled)
 
 
 class IssuedV1(_Frozen):
@@ -296,6 +329,9 @@ class ParsedRequest(_Frozen):
     # missing limit before opening this request.
     siblings: Annotated[tuple[_Range, ...], BeforeValidator(_array),
                         Field(max_length=MAX_RANGES, exclude=True)] = ()
+    # Where the message asks for the same once more: the command may mask these too.
+    again: Annotated[tuple[_Range, ...], BeforeValidator(_array),
+                     Field(max_length=MAX_RANGES, exclude=True)] = ()
 
 
 class QuestionV1(_Frozen):
@@ -341,11 +377,11 @@ class AnswerV1(_Frozen):
     """The one turn that answered.
 
     ``lines`` are the displayed lines it picked and ``numbers`` what they stand for; both are
-    empty for "nothing". ``other``: the turn was no answer at all, so it is read as any other
-    message. ``again``: it picked lines that exclude each other, so the same lines still wait,
-    with the same end. ``evidence`` is where it is stored (session, Add, message position) and
-    ``asked`` the byte ranges of it that tell what was taken: they belong to the request and
-    go with it. Both outlive the end, as the request's own place does.
+    empty for "nothing". ``other``: the turn says something in words, so it is read as any
+    other message as well. ``again``: it does not say for sure which lines it picks, so the
+    same lines still wait, with the same end. ``evidence`` is where it is stored (session, Add,
+    message position) and ``asked`` the byte ranges of it that tell what was taken: they belong
+    to the request and go with it. Both outlive the end, as the request's own place does.
     """
 
     turn: _Handle
@@ -360,26 +396,190 @@ class AnswerV1(_Frozen):
     asked: Annotated[tuple[_Range, ...], BeforeValidator(_array),
                      Field(max_length=MAX_RANGES, exclude_if=_absent)] = ()
 
+    @property
+    def unread(self) -> bool:
+        """Whether words still wait for their readers."""
+        return self.other and not (self.numbers or self.again)
+
 
 class LeftV1(_Frozen):
-    """One thing that still tells the fact after the forget, by id alone: a memory, or the
-    message part a sentence stands in."""
+    """One place a reply names, by id alone: a memory, or the message part a sentence stands
+    in, with the sentence's bytes where they are known."""
 
     memory_id: _Local | None = Field(default=None, exclude_if=_absent)
     evidence_id: _Local | None = Field(default=None, exclude_if=_absent)
+    byte_start: NonNegativeInt | None = Field(default=None, exclude_if=lambda value: value is None)
+    byte_end: NonNegativeInt | None = Field(default=None, exclude_if=lambda value: value is None)
     tied: bool = Field(default=False, exclude_if=lambda value: not value)
     protected: bool = Field(default=False, exclude_if=lambda value: not value)
+    unread: bool = Field(default=False, exclude_if=lambda value: not value)
+    """No completed vote said whether it tells what was asked."""
+    lost: bool = Field(default=False, exclude_if=lambda value: not value)
+    """It went although nobody asked: no open place, and no complete request either."""
+    own_day: bool = Field(default=False, exclude_if=lambda value: not value)
+    """It only gives the day of what went as the day of another fact, and no vote read it: for
+    the account that decides it, never stored."""
 
     @property
-    def kind(self) -> Literal["tied", "protected", "readable"]:
+    def kind(self) -> Literal["bundled", "tied", "protected", "unchecked", "readable"]:
         """Keep the reason available after the ballots and text have expired."""
-        return "tied" if self.tied else "protected" if self.protected else "readable"
+        if self.lost:
+            return "bundled"
+        return "tied" if self.tied else "protected" if self.protected else (
+            UNCHECKED if self.unread else "readable")
+
+    @property
+    def remain(self) -> ForgetRemainV1:
+        """The place as a receipt names it."""
+        return ForgetRemainV1(surface="evidence" if self.memory_id is None else "memory_head",
+                              row_ref=self.memory_id or self.evidence_id or "", kind=self.kind)
+
+    @property
+    def span(self) -> QuoteSpanV1 | None:
+        """The bytes of the sentence, for a place in a message that knows them."""
+        if self.evidence_id is None or self.byte_start is None or self.byte_end is None:
+            return None
+        return QuoteSpanV1(evidence_id=self.evidence_id, byte_start=self.byte_start,
+                           byte_end=self.byte_end)
 
     @model_validator(mode="after")
     def names_one(self) -> Self:
         if (self.memory_id is None) == (self.evidence_id is None):
             raise ValueError("What is left is a memory or a message")
+        if (self.byte_start is None) != (self.byte_end is None) or (
+                self.byte_start is not None and self.evidence_id is None):
+            raise ValueError("Only a message has a range, with both of its ends")
         return self
+
+
+class SupportedV1(_Frozen):
+    """Words of the citations of a memory that stays in which most readers found all it says.
+    A cut that leaves these words leaves the memory told."""
+
+    memory_id: _Local
+    statement_digest: Annotated[HexDigest, OpaqueIdSpec("digest")]
+    """What it said then."""
+    spans: Annotated[tuple[QuoteSpanV1, ...], BeforeValidator(_array), Field(min_length=1)]
+
+
+def left_span(span: QuoteSpanV1, *, tied: bool = False, unread: bool = False) -> LeftV1:
+    """One sentence of a message as a place."""
+    return LeftV1(evidence_id=span.evidence_id, byte_start=span.byte_start,
+                  byte_end=span.byte_end, tied=tied, unread=unread)
+
+
+@dataclass(frozen=True, slots=True)
+class LeftOpen:
+    """What the checks of one request left open.
+
+    Attributes:
+        left: Places that may tell what was asked, each with why it is open.
+        stop: Why a check gave no answer about a place: it did not run, or an asked thing is
+            nowhere.
+        given: The places among ``left`` that give the very words asked for, or taken elsewhere:
+            a refusal of the memory or the sentence they stand in does not settle them.
+        ruled_out: The places among ``left`` whose every word the votes refused, and the
+            memories that only say what somebody the request is about is called.
+        stays: Words that were asked for and stay, each with a memory that needs them.
+    """
+
+    left: tuple[LeftV1, ...] = ()
+    stop: Stop | None = None
+    given: tuple[LeftV1, ...] = ()
+    ruled_out: tuple[LeftV1, ...] = ()
+    stays: tuple[StayV1, ...] = ()
+
+    def __bool__(self) -> bool:
+        return bool(self.left or self.stop or self.stays)
+
+    @classmethod
+    def unread(cls, memories: Iterable[str] = (), spans: Iterable[QuoteSpanV1] = ()) -> LeftOpen:
+        """Places no completed vote read."""
+        return cls((*(LeftV1(memory_id=key, unread=True) for key in dict.fromkeys(memories)),
+                    *(left_span(span, unread=True) for span in dict.fromkeys(spans))))
+
+    @classmethod
+    def voted(cls, votes: Sequence[EffectAnswer], memory_id: str | None,
+              spans: Iterable[QuoteSpanV1] = ()) -> LeftOpen:
+        """A place that stays readable although its readings did not clear it. Without enough of
+        them its check gave no answer."""
+        stop = UNFINISHED if unread(votes) else None
+        if memory_id is not None:
+            return cls((LeftV1(memory_id=memory_id, tied=even(votes), unread=unread(votes)),), stop)
+        return cls(tuple(left_span(span, tied=even(votes), unread=unread(votes))
+                         for span in spans), stop)
+
+    @classmethod
+    def of(cls, units: Iterable[UnitV1], *, unread: bool) -> LeftOpen:
+        """The places of ``units``: a memory, or the sentences no memory stands for."""
+        found = [place for unit in units for place in (
+            (LeftV1(memory_id=unit.item.memory_id, unread=unread),) if unit.item is not None
+            else (left_span(span, unread=unread) for span in unit.sources))]
+        return cls(tuple(dict.fromkeys(found)))
+
+    def joined(self, *others: LeftOpen) -> LeftOpen:
+        """These and what ``others`` left open."""
+        every = (self, *others)
+        stops = {part.stop for part in every}
+        return LeftOpen(
+            tuple(dict.fromkeys(place for part in every for place in part.left)),
+            next((stop for stop in _STOPS if stop in stops), None),
+            tuple(dict.fromkeys(place for part in every for place in part.given)),
+            tuple(dict.fromkeys(place for part in every for place in part.ruled_out)),
+            tuple(dict.fromkeys(stay for part in every for stay in part.stays)))
+
+
+NOTHING_OPEN: Final = LeftOpen()
+
+
+class TopicProgressV1(_Frozen):
+    """How far the search of a request got, and what the same request need not read again."""
+
+    key: ContentDigest | None = None
+    """The words of the request: the same ones go on where the last search stopped."""
+    revisions: Annotated[tuple[_Local, ...], BeforeValidator(_array)] = ()
+    """What readers were shown and no vote or question was about."""
+    sentences: Annotated[tuple[QuoteSpanV1, ...], BeforeValidator(_array),
+                         Field(exclude_if=_absent)] = ()
+    """The sentences they were shown and did not name, where a search left some."""
+    search: TopicSearchV1 | None = None
+
+
+def searched(topic: TopicProgressV1 | None,
+             *beside: TopicSearchV1 | None) -> TopicProgressV1 | None:
+    """``topic`` with what the reply gives of its search and of those ``beside`` it."""
+    told = TopicSearchV1.told((topic.search if topic else None, *beside))
+    return topic if told is None else (topic or TopicProgressV1()).model_copy(
+        update={"search": told})
+
+
+@dataclass(frozen=True, slots=True)
+class Unread:
+    """What the readers of a request left: the sentences that may tell it, and how far they got
+    among the others."""
+
+    places: tuple[QuoteSpanV1, ...] = ()
+    search: TopicSearchV1 | None = None
+
+    def after(self, read: Set[QuoteSpanV1], left: Set[QuoteSpanV1]) -> Unread:
+        """The same once a later check got an answer about ``read`` and none about ``left``,
+        which the reply names. It counts every sentence once."""
+        search = self.search
+        if search is not None:
+            rest = search.remaining - len((read | left) - set(self.places))
+            search = search.model_copy(update={
+                "checked": search.checked + len(read), "remaining": rest}) if rest > 0 else None
+        return Unread(tuple(span for span in self.places if span not in read), search)
+
+
+class AwaitedV1(_Frozen):
+    """The messages a request waits for: it came after them, and nobody has read them yet
+    (``store.set_aside``)."""
+
+    add: ContentDigest
+    """The receipt key of their Add (``store.add_outcome.request_key``)."""
+    read_by: Annotated[ULID, OpaqueIdSpec("local")] | None = None
+    """The last owner that read some of them, if the request was carried out on what it learned."""
 
 
 class ForgetRequestV1(_Frozen):
@@ -406,18 +606,24 @@ class ForgetRequestV1(_Frozen):
         reply: What the person was told when it was carried out. The same request sent again
             says the same.
         reply_sentences: The count of sentences in that reply, kept when the units go.
-        left: What the steps after its forgets found still telling the fact, by ids
-            (``service.forget_after``). Both outlive the end, so an answer and a resend never
-            say more than the forget did, nor less.
+        left: Places that may still tell the fact, by ids: what the votes left open, then what
+            can still be read of it after the write. Both outlive the end, so an answer and a
+            resend never say more than the forget did, nor less.
+        kept: Places that show what was asked and that the votes refused or the person did not
+            pick, by ids: they are named, and the request is complete without them.
         refused: Once it ended, the memories every vote called not asked for: no later step of
             this request takes one of them.
         runs: The Runs of its forgets. A tombstone names its Run, so a fact told again is
             measured from this request's reading, not from the moment the forget was written.
         changed: What its finished forgets changed for a reader, by ids; it outlives the end.
-        unread: Places that may tell it and that no reading reached.
-        unseen: Sentences no reading reached, by place: what of them can still be read after the
-            write is counted with ``unread``.
+        stop: Why a check gave no answer, or why nothing went.
+        checking: The check of the whole store gave no answer; a later sweep checks again.
+        unread: How many places are open beyond the ones ``left`` and ``unseen`` have room for.
+        unseen: Sentences no reading reached, by place.
+        stays: Words the list asks for and leaves, each with a memory that needs them. What the
+            store itself left when it carried the list out is in ``changed``.
         reshown: The list moved on since it was shown, and was shown once more.
+        awaited: A request that ended and is carried out once more when these messages are read.
     """
 
     schema_version: Literal[1] = 1
@@ -455,6 +661,7 @@ class ForgetRequestV1(_Frozen):
     question: QuestionV1 | None = Field(default=None, exclude_if=_absent)
     answer: AnswerV1 | None = Field(default=None, exclude_if=_absent)
     reshown: bool = Field(default=False, exclude_if=lambda value: not value)
+    awaited: AwaitedV1 | None = Field(default=None, exclude_if=_absent)
     state: RecordState = READ
     taken: Annotated[tuple[_Number, ...], BeforeValidator(_array),
                      Field(max_length=MAX_UNITS, exclude_if=_absent)] = ()
@@ -464,17 +671,26 @@ class ForgetRequestV1(_Frozen):
     refused: Annotated[tuple[_Local, ...], BeforeValidator(_array),
                        Field(max_length=MAX_UNITS, exclude_if=_absent)] = ()
     reply: Literal["forgotten", "partly"] | None = Field(default=None, exclude_if=_absent)
+    topic: TopicProgressV1 | None = Field(default=None, exclude_if=_absent)
     reply_sentences: NonNegativeInt = Field(default=0, exclude_if=lambda value: not value)
     left: Annotated[tuple[LeftV1, ...], BeforeValidator(_array),
+                    Field(max_length=MAX_UNITS, exclude_if=_absent)] = ()
+    kept: Annotated[tuple[LeftV1, ...], BeforeValidator(_array),
                     Field(max_length=MAX_UNITS, exclude_if=_absent)] = ()
     runs: Annotated[tuple[Annotated[ULID, OpaqueIdSpec("local")], ...], BeforeValidator(_array),
                     Field(max_length=MAX_UNITS, exclude_if=_absent)] = ()
     changed: ForgetChangedV1 | None = Field(default=None, exclude_if=_absent)
     receipt: Annotated[str, Field(max_length=256), OpaqueIdSpec("local")] | None = Field(
         default=None, exclude_if=_absent)
+    stop: Stop | None = Field(default=None, exclude_if=_absent)
+    checking: bool = Field(default=False, exclude_if=lambda value: not value)
     unread: NonNegativeInt = Field(default=0, exclude_if=lambda value: not value)
     unseen: Annotated[tuple[QuoteSpanV1, ...], BeforeValidator(_array),
                       Field(max_length=MAX_UNITS, exclude_if=_absent)] = ()
+    supported: Annotated[tuple[SupportedV1, ...], BeforeValidator(_array),
+                         Field(exclude_if=_absent)] = ()
+    stays: Annotated[tuple[StayV1, ...], BeforeValidator(_array),
+                     Field(max_length=MAX_UNITS, exclude_if=_absent)] = ()
     created_at: Timestamp
     updated_at: Timestamp
     expires_at: Timestamp | None = Field(default=None, exclude_if=_absent)
@@ -530,10 +746,22 @@ class ForgetRequestV1(_Frozen):
     def live(self) -> bool:
         return self.state in LIVE
 
+    @property
+    def standing(self) -> bool:
+        """Whether it only waits for messages to be read (`awaited`) and nobody carries it out
+        now."""
+        return self.state == READ and self.awaited is not None
+
     def waits(self, now: int) -> bool:
-        """Whether the question can still be answered at ``now``."""
+        """Whether the question can still be answered at ``now``.
+
+        Words that no reader told yet hold it in a chat alone, where their stored Add is read
+        until a model answers. Nothing else is read again by itself: there the next message counts.
+        """
+        answer = self.answer
         return self.state == OPEN and self.question is not None and (
-            now < self.question.expires_at) and (self.answer is None or self.answer.again)
+            now < self.question.expires_at) and (
+                answer is None or answer.again or answer.unread and self.said.route != "chat")
 
     def of(self, number: int) -> tuple[UnitV1, ...]:
         """Every row of one number."""
@@ -554,7 +782,8 @@ class AdminFacts(_Frozen):
     the kind (``store.forget_request.admin_consent``):
 
     - ``user``: the scope's consent is withdrawn, and the memory was learned before that;
-    - ``conversation``: a memory with no readable group outside that conversation;
+    - ``conversation``: a memory with no readable group outside that conversation, or outside
+      the named message parts;
     - ``enforce``: a memory whose first version and every cited part are younger than the
       tombstone it restates, and bytes of the named Adds alone;
     - ``replay``: a memory that says a replayed tombstone's statement, or one from the
@@ -565,6 +794,8 @@ class AdminFacts(_Frozen):
     memory_ids: Annotated[tuple[_Local, ...], BeforeValidator(_array)] = ()
     spans: Annotated[tuple[QuoteSpanV1, ...], BeforeValidator(_array)] = ()
     conversation: Annotated[str | None, Field(max_length=256), OpaqueIdSpec("digest")] = None
+    message_parts: tuple[tuple[_Local, str], ...] = ()
+    """Evidence ids and their conversation handles in a confirmed message selection."""
     tombstone_ids: Annotated[tuple[_Local, ...], BeforeValidator(_array)] = ()
     adds: Annotated[tuple[_Add, ...], BeforeValidator(_array)] = ()
     """(session id, request id) of the Adds the act is bound to."""
@@ -575,6 +806,10 @@ class AdminFacts(_Frozen):
     """A replay whose tombstone the journal supplies and this store does not hold yet."""
     seeded_digest: HexDigest | None = None
     """The replayed assertion's digest. An Add identity alone cannot name an assertion."""
+
+
+type Lists = Callable[[AdminKind, AdminFacts], ConsentV1]
+"""Makes the lists of one act of an administration (``store.forget_request.administering``)."""
 
 
 class ConsentRefused(QuoteMemError):
@@ -612,8 +847,8 @@ def ended(record: ForgetRequestV1, state: RecordState, *, now: int,
     answer = record.answer
     return move(
         record, state, words=None, limits=(), selects=(), told=None, named=(), whole=False,
-        units=(),
-        sources=(), answer=None if answer is None else answer.model_copy(update={"words": None}),
+        units=(), supported=(), sources=(),
+        answer=None if answer is None else answer.model_copy(update={"words": None}),
         updated_at=now, taken=numbers, about=about(record, taken), refused=refused(record, numbers),
         forgotten=record.forgotten + counted(record, taken),
         receipt=receipt or record.receipt, expires_at=now + RECEIPT_TTL_MS)
@@ -629,23 +864,13 @@ def about(record: ForgetRequestV1, taken: Sequence[int] = ()) -> tuple[str, ...]
         if unit.item is not None and unit.n in numbers))))
 
 
-def rows_in_doubt(units: Iterable[UnitV1], gone: Set[str]) -> frozenset[str]:
-    """The rows that may have been asked for and stay: every one some vote did not call
-    "not asked", or that has no vote at all.
-
-    The answer names them and does not say "forgotten". A row in ``gone`` had one of its
-    changes carried out, so its other numbers are settled with it.
-    """
-    return frozenset(unit.row for unit in units if unit.row not in gone and (
-        not unit.votes or any(vote != VOTE_NOT_ASKED for vote in unit.votes)))
-
-
 def rows_refused(units: Iterable[UnitV1], gone: Set[str]) -> frozenset[str]:
-    """The rows every vote called "not asked", whole and in every smaller change. They stay on
+    """The rows a majority called "not asked", whole and in every smaller change. They stay on
     purpose: no answer names them as something left, whatever words they share with what went.
     """
     voted = tuple(units)
-    return frozenset(unit.row for unit in voted) - gone - rows_in_doubt(voted, gone)
+    open_ = {unit.row for unit in voted if verdict(unit.votes) != VOTE_NOT_ASKED}
+    return frozenset(unit.row for unit in voted) - gone - open_
 
 
 def refused(record: ForgetRequestV1, taken: Collection[int]) -> tuple[str, ...]:
@@ -675,23 +900,21 @@ def with_votes(record: ForgetRequestV1,
         if (unit.n, unit.row) in votes else unit for unit in record.units))
 
 
-def agreed(shown: Sequence[tuple[int, ...]]) -> frozenset[int]:
-    """The numbers that go with every line that takes something: every vote asked for them, and
-    they wait for the answer."""
-    taking = [frozenset(line) for line in shown if line]
-    return frozenset[int]().union(*taking[:1]).intersection(*taking)
+def asked_about(units: Iterable[UnitV1]) -> tuple[UnitV1, ...]:
+    """The units the votes and the answers are about. Each other one goes with one of them."""
+    return tuple(unit for unit in units if unit.goes_with is None)
 
 
 def displayed(shown: Sequence[tuple[int, ...]]) -> tuple[tuple[int, ...], ...]:
-    """What each line is about. What is agreed stands in the line that takes it alone, and the
-    other lines show what they take besides."""
-    clear = agreed(shown)
-    return tuple(tuple(n for n in line if n not in clear) or line for line in shown)
+    """What each line is about: what a line takes that another one takes alone stands there."""
+    return tuple(tuple(n for n in line if not any(
+        n in other and set(other) < set(line) for other in shown)) or line for line in shown)
 
 
-def exclusive(record: ForgetRequestV1) -> bool:
-    """Whether two shown lines change one memory: one answer then picks exactly one line."""
-    lines = () if record.question is None else displayed(record.question.shown)
+def exclusive(record: ForgetRequestV1, picked: Collection[int] = ()) -> bool:
+    """Whether two of the shown lines change one memory; with ``picked``, two of those."""
+    shown = () if record.question is None else displayed(record.question.shown)
+    lines = [line for n, line in enumerate(shown, 1) if not picked or n in picked]
     memories = [{unit.row for n in line for unit in record.of(n)} for line in lines]
     return any(memories[i] & memories[j]
                for i in range(len(memories)) for j in range(i + 1, len(memories))) or (
@@ -716,30 +939,52 @@ def answered(record: ForgetRequestV1, text: str, *, turn: str,
              words: str, now: int) -> ForgetRequestV1:
     """Read one turn against the shown lines. It can only pick from them.
 
-    Picking lines that exclude each other keeps them waiting, with the same end. Picking
-    nothing ends the request as ``kept``. Other words take the one chance to answer too: no
-    line waits any more, and the core may still ask the votes about them before it ends the
-    request. ``words`` is ``text`` sealed.
+    Lines about different memories go together. Picking lines that exclude each other keeps
+    them waiting, with the same end. After an answer that picks nothing no line waits, and the
+    core ends the request. Other words are the core's to read (`named`). ``words`` is ``text``
+    sealed.
     """
     question = record.question
     if question is None or question.preview or not record.waits(now):
         raise QuoteMemError("operation_conflict", "No question waits for an answer")
     picked = parse_choice(text, len(question.shown))
-    lines = picked or ()
-    if lines and len(lines) == len(question.shown) and not exclusive(record):
+    lines, alternatives = picked or (), exclusive(record)
+    if lines and len(lines) == len(question.shown) and not alternatives:
         # "All" of a list that also offers to change nothing means all that is offered.
         lines = tuple(n for n in lines if question.shown[n - 1]) if len(lines) > 1 else lines
-    if lines and (exclusive(record) and (
-            len(lines) != 1 or sum(c.isdecimal() for c in text) != 1)
+    answer = AnswerV1(turn=turn, words=words, other=picked is None)
+    # Where lines exclude each other, "all" and "two" do not say which: each needs its digit.
+    if lines and (alternatives and (
+            exclusive(record, lines) or sum(c.isdecimal() for c in text) != len(lines))
             or len(lines) > 1 and not all(question.shown[n - 1] for n in lines)):
-        return move(record, OPEN, updated_at=now,
-                    answer=AnswerV1(turn=turn, words=words, again=True))
-    numbers = tuple(dict.fromkeys(n for line in lines for n in question.shown[line - 1]))
-    answer = AnswerV1(turn=turn, words=words, lines=lines, numbers=numbers, other=picked is None)
-    if picked is not None and not numbers:
-        return ended(record.model_copy(update={"answer": answer}), KEPT, now=now)
+        return _again(record, question, answer, now)
     # The question was answered in time; what it allows may wait for the store's turn.
-    return move(record, OPEN, answer=answer, updated_at=now, expires_at=now + READ_TTL_MS)
+    return _picks(record, question, answer, lines, now)
+
+
+def named(record: ForgetRequestV1, lines: Sequence[int], *, now: int) -> ForgetRequestV1:
+    """The lines an answer in words names, as its readers found them: it takes what their
+    numbers take. Where it names none for sure, or lines that exclude each other, the lines
+    wait again."""
+    question, answer = record.question, record.answer
+    if question is None or answer is None or not answer.other or record.state != OPEN:
+        raise QuoteMemError("operation_conflict", "No answer in words waits to be read")
+    if not lines or exclusive(record, lines):
+        return _again(record, question, answer, now)
+    return _picks(record, question, answer, tuple(lines), now)
+
+
+def _again(record: ForgetRequestV1, question: QuestionV1, answer: AnswerV1,
+           now: int) -> ForgetRequestV1:
+    return move(record, OPEN, updated_at=now, expires_at=question.expires_at,
+                answer=answer.model_copy(update={"again": True}))
+
+
+def _picks(record: ForgetRequestV1, question: QuestionV1, answer: AnswerV1,
+           lines: tuple[int, ...], now: int) -> ForgetRequestV1:
+    return move(record, OPEN, updated_at=now, expires_at=now + READ_TTL_MS,
+                answer=answer.model_copy(update={"lines": lines, "numbers": tuple(dict.fromkeys(
+                    n for line in lines for n in question.shown[line - 1]))}))
 
 
 # What a list may hold ------------------------------------------------------------------------
@@ -767,6 +1012,6 @@ def allowed(record: ForgetRequestV1,
         return ADMIN, units
     if record.answer is not None and set(wanted) <= set(record.answer.numbers):
         return BY_ANSWER, units
-    if all(unit.asked and not unit.choosable for unit in units):
+    if all(unit.asked and not unit.choosable for unit in asked_about(units)):
         return BY_VOTES, units
     raise ConsentRefused("Not every vote called this asked, and nobody picked it")

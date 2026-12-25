@@ -18,9 +18,10 @@ import path from 'node:path';
 import { after, test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-import { IN_TURN_FORGET_MS, forgetTargetRefusal, listenerCheck, serviceRead } from '../../core/test/helpers.mjs';
+import {
+  DOWN_URL, IN_TURN_FORGET_MS, forgetTargetRefusal, listen, listenerCheck, logText, serviceRead,
+} from '../../core/test/helpers.mjs';
 import { SERVICE_RELEASE } from '../../core/autostart.mjs';
-import { sha16 } from '../../core/capture.mjs';
 import { lifecycleDir, shutdownLifecycle } from '../../core/lifecycle.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -114,6 +115,11 @@ async function stubServer(handlers, port = 0) {
     req.on('data', (c) => chunks.push(c));
     req.on('end', async () => {
       if (listenerCheck(req, res, handlers, TOKEN)) return;
+      if (req.url === '/agent/status' && !handlers[req.url]) {
+        res.writeHead(200, { connection: 'close' });
+        res.end('{}');
+        return;
+      }
       // A read of forget requests without a handler of the test's own: answered as the
       // service's parse would, not recorded (core/test/helpers.mjs stubServer does the same).
       if (req.url === '/memory/forget/read' && !handlers[req.url]) {
@@ -134,9 +140,8 @@ async function stubServer(handlers, port = 0) {
       res.end(JSON.stringify(answer.body ?? {}));
     });
   });
-  await new Promise((resolve) => server.listen(port, '127.0.0.1', resolve));
+  const bound = await listen(server, port);
   openServers.add(server);
-  const bound = server.address().port;
   return {
     url: `http://127.0.0.1:${bound}`,
     port: bound,
@@ -265,13 +270,8 @@ const sessionFiles = (stateDir) => {
 /** What the background senders logged (they write to the state folder, never to stderr). */
 function senderLogs() {
   const lines = [];
-  for (const name of fs.readdirSync(root)) lines.push(senderLog(path.join(root, name)));
+  for (const name of fs.readdirSync(root)) lines.push(logText(path.join(root, name)));
   return lines.join('');
-}
-/** What the background senders of one state folder logged so far. */
-function senderLog(stateDir) {
-  const file = path.join(stateDir, 'quotemem.log');
-  return fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
 }
 
 const HIT = (id, text, extra = {}) => ({
@@ -500,11 +500,8 @@ test('recall: deadline, down service and circuit breaker', async () => {
   ctx.dispose();
   await slow.close();
 
-  const down = await stubServer({});
-  const downUrl = down.url;
-  await down.close();
   const ctx2 = fakeCtx(root);
-  start(ctx2, downUrl, { captureEvery: 0, stateDir: newState() });
+  start(ctx2, DOWN_URL, { captureEvery: 0, stateDir: newState() });
   started = Date.now();
   unavailable(await ctx2.preStep(preStepPayload(sess), decision()));
   assert.ok(Date.now() - started < 1500);
@@ -574,7 +571,7 @@ test('capture: batches every N user turns, sent in the background with a determi
   await server.close();
 
   // The same content in the same turn range gives the same request_id.
-  const again = automem.buildJobs({ userId: 'alice' }, 'S1', 1, 4, add.messages);
+  const again = automem.buildJobs({ userId: 'alice', stateDir }, 'S1', 1, 4, add.messages);
   assert.equal(again[0].request_id, add.request_id);
 });
 
@@ -689,12 +686,9 @@ test('capture: short answers, failed turns and the explicit forget tools', async
   // batch cannot be stored, so the tool runs at once instead of the turn
   // waiting the whole wait for it (the real-CLI check: 20 s per tool call,
   // a 50 s turn with the service down).
-  const gone = await stubServer({});
-  const goneUrl = gone.url;
-  await gone.close();
   const ctx3 = fakeCtx(root);
   const s3State = newState();
-  start(ctx3, goneUrl, { recall: 'off', stateDir: s3State, captureEvery: 1 });
+  start(ctx3, DOWN_URL, { recall: 'off', stateDir: s3State, captureEvery: 1 });
   const s3 = session('S-down');
   // Two batches: the second waits behind the first and is not tried while
   // the first is refused, so one refused job is enough to stop waiting.
@@ -760,20 +754,19 @@ test('capture: secrets are redacted and secret-only messages are skipped', async
   await waitFor(() => server.adds().length === 1, 5000, 'one /memory/add');
   const body = JSON.stringify(server.adds()[0].body);
   assert.ok(!body.includes('sk-proj-AbCd') && !body.includes('hunter2xyz') && !body.includes('ghp_0123'));
-  assert.match(body, /\[REDACTED:api_key\]/);
-  assert.match(body, /\[REDACTED:credential\]/);
+  assert.match(body, /My OpenAI key is \[redacted credential\] and my password is \[redacted credential\], I work/);
   const users = server.adds()[0].body.messages.filter((m) => m.role === 'user');
   assert.equal(users.length, 2, 'the secret-only turn was skipped');
   ctx.dispose();
   await server.close();
 
   for (const [input, kind] of [
-    ['AKIAABCDEFGHIJKLMNOP', 'aws_key'],
-    ['eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U', 'jwt'],
+    ['AKIAABCDEFGHIJKLMNOP', 'api_key'],
+    ['eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U', 'session_token'],
     ['card 4111 1111 1111 1111 please', 'card_number'],
-    ['postgres://admin:s3cretpw@db.example.com/x', 'url_credentials'],
+    ['postgres://admin:s3cretpw@db.example.com/x', 'password'],
     ['-----BEGIN RSA PRIVATE KEY-----\nMIIabc\n-----END RSA PRIVATE KEY-----', 'private_key'],
-    ['我的密码是 abc12345xyz', 'credential'],
+    ['我的密码是 abc12345xyz', 'password'],
   ]) {
     const r = redactText(input);
     assert.ok(r.kinds.includes(kind), `${kind}: ${r.text}`);
@@ -932,7 +925,7 @@ test('queue: retry with backoff, Retry-After, conflict resend, drop after the ca
   ctx2.dispose();
   await conflict.close();
 
-  // A non-retryable answer drops the batch; repeated 500s drop it after the cap.
+  // A non-retryable answer drops the batch; repeated 500s leave it queued, and the others go on.
   const failing = await stubServer({
     '/memory/add': (body) => (body.messages[0].content.includes('invalid')
       ? { status: 422, body: { code: 'invalid_request' } }
@@ -944,16 +937,12 @@ test('queue: retry with backoff, Retry-After, conflict resend, drop after the ca
   await turn(ctx3, session('S-invalid'), 1, 'This is invalid content.', 'ok then.');
   await turn(ctx3, session('S-500'), 1, 'My gym is downtown.', 'Downtown gym.');
   await waitFor(() => failing.adds().length === 4, 8000, '1 + 3 attempts');
-  await waitFor(() => queueFiles(stateDir).length === 0, 3000, 'queue emptied');
-  // The sender removes a dropped batch's file before it logs the drop, so an
-  // empty queue does not yet mean a written line: wait for both lines.
-  const dropped = failing.adds().map(({ body }) => {
-    const reason = body.session_id === 'dsh:S-invalid' ? '422 invalid_request' : 'internal after 3 attempts';
-    return `batch ${sha16(body.request_id)} dropped: ${reason}\n`;
-  });
-  assert.equal(new Set(dropped).size, 2);
-  await waitFor(() => dropped.every((line) => senderLog(stateDir).includes(line)), 3000, () => `both drops logged in:\n${senderLog(stateDir)}`);
-  assert.doesNotMatch(senderLog(stateDir), /S-invalid|S-500/);
+  await waitFor(() => queueFiles(stateDir).length === 1, 3000, 'only the batch the service could not save is left');
+  // The sender removes a dropped batch's file before it logs the drop, so its
+  // absence does not yet mean a written line: wait for both lines.
+  const dropped = [/drop.*invalid_request/, /"passed".*internal.*"attempts":3/];
+  await waitFor(() => dropped.every((line) => line.test(logText(stateDir))), 3000, () => `both logged in:\n${logText(stateDir)}`);
+  assert.doesNotMatch(logText(stateDir), /S-invalid|S-500/);
   ctx3.dispose();
   await failing.close();
 });
@@ -1018,9 +1007,9 @@ test('settings: no token turns automatic memory off with one warning', () => {
   const before = logs.length;
   try {
     const ctx = fakeCtx(root);
-    start(ctx, 'http://127.0.0.1:9');
+    start(ctx, DOWN_URL);
     assert.equal(ctx.handlers.size, 0, 'no handlers registered');
-    assert.match(logs.slice(before).join('\n'), /automatic memory is off: no token/);
+    assert.match(logs.slice(before).join('\n'), /"event":"problem"/);
   } finally {
     process.env.QUOTEMEM_TOKEN = saved;
     if (savedDir === undefined) delete process.env.QUOTEMEM_DATA_DIR;
@@ -1035,7 +1024,9 @@ test('settings: no token turns automatic memory off with one warning', () => {
 
   // The URL, user id and auth mode come from the environment only, like the MCP server.
   const env = { QUOTEMEM_TOKEN: 'x', QUOTEMEM_URL: 'http://127.0.0.1:7000', QUOTEMEM_USER_ID: 'env-user' };
-  const fromRow = automem.resolveSettings({ url: 'http://127.0.0.1:9', userId: 'row-user', authMode: 'token' }, env);
+  const fromRow = automem.resolveSettings({
+    url: DOWN_URL, userId: 'row-user', authMode: 'token',
+  }, env);
   assert.equal(fromRow.url, 'http://127.0.0.1:7000');
   assert.equal(fromRow.userId, 'env-user');
   assert.equal(fromRow.authMode, 'bearer');

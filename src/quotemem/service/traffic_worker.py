@@ -10,11 +10,15 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Literal
 
+from quotemem.core import service_log
+from quotemem.core.service_log import Place
+from quotemem.core.storage_faults import is_passing
 from quotemem.service.traffic import JobTraffic, TrafficState
 
 
 class TrafficFailure(StrEnum):
-    """Closed content-free failures; exception messages and tracebacks are not retained."""
+    """Closed content-free failures; exception messages and tracebacks are not retained. The log
+    says what each one came from."""
 
     PERSISTENCE = "persistence_failed"
     OBSERVATION = "observation_failed"
@@ -133,7 +137,8 @@ class JobTrafficWorker:
             else:
                 try:
                     self._traffic.observe(self._clock_ms())
-                except BaseException:
+                except BaseException as error:
+                    service_log.fault(Place.TRAFFIC, error)
                     reason = TrafficFailure.OBSERVATION
         self._wake.set()
         if reason is not None:
@@ -169,8 +174,10 @@ class JobTrafficWorker:
                     failed = False
                     try:
                         self._traffic.flush_due()
-                    except Exception:
-                        failed = True
+                    except Exception as error:
+                        # A disk's fault keeps the watermark for the next interval.
+                        failed = not is_passing(error)
+                        service_log.not_done(Place.TRAFFIC, error)
                     if failed:
                         # Notify after leaving the exception handler so the
                         # callback cannot inherit a raw sys.exception traceback.
@@ -178,7 +185,8 @@ class JobTrafficWorker:
                     continue
                 delay = state.wait_seconds
                 self._wake.wait(None if delay is None else min(delay, threading.TIMEOUT_MAX))
-        except BaseException:
+        except BaseException as error:
+            service_log.fault(Place.TRAFFIC, error)
             crashed = True
         if crashed:
             self._fail(TrafficFailure.WORKER, fatal=True)

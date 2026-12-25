@@ -1,22 +1,59 @@
 # Commands and the memory list
 
+Every command explains itself with `--help`. The npm command `quotemem` (or
+`npx quotemem`) runs all of them. The Python command does not have the first
+three rows.
+
+| Command | What it does |
+|---|---|
+| `setup` | Set the models, the keys, the review and the memory name ([Quick start](agents.md)) |
+| `start`, `stop`, `status`, `doctor`, `autostart`, `uninstall` | The service in the background and its setup ([Quick start](agents.md)) |
+| `install`, `mcp`, `hook` | Connect a tool, or take QuoteMem out of it ([Install matrix](agents.md#install-matrix)) |
+| `open` | [Open the memory console](#open-the-memory-console) |
+| `memories` | [See what is remembered](#see-what-is-remembered) |
+| `forget` | Forget by `--statement TEXT`, `--id ID` or `--conversation HANDLE`. It shows the plan and asks first ([Forgetting](forgetting.md)) |
+| `import` | Bring in what a tool kept ([Import past conversations](service.md#import-past-conversations)) or [a chat file](chat-file.md) |
+| `settings` | [Show and change the settings](#show-and-change-the-settings) |
+| `place` | [Places](#manage-parallel-city-places) and [3D models](#build-3d-models-of-places-from-your-photos) of Parallel City |
+| `phone` | [Use QuoteMem on your phone](service.md#use-quotemem-on-your-phone) |
+| `cloud` | [Keep a cloud copy](#keep-a-cloud-copy) |
+| `serve`, `check` | Run the service; check its settings and models ([Run the memory service](service.md#quickstart-quotemem-serve)) |
+| `export`, `rebuild` | [Export and rebuild](#export-and-rebuild) |
+| `compact` | Clear the stopped store's free pages ([What stays in the store's files](forgetting.md#what-stays-in-the-stores-files)) |
+| `remove-kept` | [Remove hidden privacy data for good](#remove-hidden-privacy-data-for-good) |
+| `delete-user` | Erase one user ([Run the memory service](service.md#quickstart-quotemem-serve)) |
+| `repair --user-id ID` | Resume a stopped Add. Add `--inspect` to see its state without resuming it ([Messages that wait](service.md#messages-that-wait)) |
+| `report` | [Report a problem](service.md#report-a-problem) |
+| `bench` | [Benchmarks](benchmarks.md) |
+
 ## See what is remembered
 
 Ask any agent, for example "what do you remember about me?": it lists the
-memories with the `quotemem_memories` tool. In a terminal,
-`quotemem memories` (or `npx quotemem memories`) prints each memory's status,
-statement, dates and quotes; `--json` prints the same list as JSON, and
-`--status current|past|possibly_outdated|all` and `--user` choose what to list.
-`--user` selects an explicit user in either command. Without it, both use
-`QUOTEMEM_USER_ID` from the environment, then the memory name `quotemem setup`
-saved in the plugins' settings file (`~/.quotemem/env` by default), then your
-OS user name: the user the agents save under. A one-user service (the default)
-answers every name with its main user; the console reaches memories saved
-under other names ([Which user](service.md#which-user)).
-`quotemem memories --html memories.html` writes one local, read-only page
-with a search box: it holds no token, loads nothing from the network and only
-you can read it. These only read the memory, from the running service or,
-when it is stopped, from its data folder. The list omits memories marked forgotten.
+memories with the `quotemem_memories` tool. In a terminal:
+
+```bash
+quotemem memories                           # status, statement, dates and quotes
+quotemem memories --status current          # or past, possibly_outdated, all (the default)
+quotemem memories --user "dataset:Work"     # a dataset, or another user
+quotemem memories --json                    # the /memory/list answer, pages merged, with its source
+quotemem memories --html memories.html      # one read-only page with a search box
+```
+
+- Each memory shows the tool that saved it by [its own
+  name](service.md#name-your-tool) (`saved by claude-code <version>`, or `saved
+  by an unknown tool` for an Add that named none) and up to three quotes.
+- `--limit` is 50 by default; with `--html` every memory is listed.
+- `--html FILE` writes a file that only you can read (mode 0600). It holds no
+  token and loads nothing from the network. A file already at `FILE` is replaced.
+- Without `--user` it lists the user the agents save under: `QUOTEMEM_USER_ID`,
+  else the name `quotemem setup` saved in `~/.quotemem/env`, else your OS user
+  name. A running service answers every name with its main user, except a
+  dataset's and with several users ([Which user](service.md#which-user)). A
+  stopped store is read by exactly the name you give.
+- It changes nothing. It asks the running service, or reads the data folder of a
+  stopped one ([Reaching the service](#reaching-the-service)), where a quote
+  names only the speaker's role. It refuses while another process holds the store,
+  and after a crash until the service was started once.
 
 ## Open the memory console
 
@@ -35,7 +72,8 @@ quotemem open --no-window     # Python command only: print the one-time link ins
 - The npm command (`quotemem open` or `npx quotemem open`) starts the service
   when it is not running and automatic start is allowed (after
   `quotemem setup`, unless `QUOTEMEM_AUTOSTART=0`), the way the plugins do,
-  then waits up to 90 seconds until it serves. The first start downloads the
+  then waits up to 90 seconds until it serves. It says what the service waits
+  for, such as a model that does not answer. The first start downloads the
   service and can take longer; run `quotemem open` again once it is up.
 - The Python command (`uvx quotemem open`, or `quotemem open` from a `pip`
   install) does not start a service. It finds the service and its token as
@@ -278,6 +316,7 @@ bearer token as `/memory/search` (`TOKEN_FILE` is set as in the
 curl -s http://127.0.0.1:28765/memory/list \
   -H "Authorization: Bearer $(cat "$TOKEN_FILE")" \
   -H "Content-Type: application/json" \
+  -H "x-quotemem-client: my-tool" \
   -d '{"user_id": "u1", "status": "current", "limit": 50}'
 ```
 
@@ -300,11 +339,10 @@ curl -s http://127.0.0.1:28765/memory/list \
   ([Which tool saved a memory](service.md#which-tool-saved-a-memory)).
 - Each memory also carries every other stored field a person can read:
   - `subjects`: the user and the people, pets, places and other entities it is
-    about (`entity_id`, `entity_type`, `role` and `names`, as `/memory/graph`
-    names them, and `tie`: how the memory says each is tied to the user, such as
-    `sibling` or `colleague`, or `null`);
-  - `values`: the places, times, numbers, amounts, contacts and ids its
-    statement states (`kind` and `text`, the words as the statement shows them);
+    about, the one its statement is about first (`role` is `primary`) and the
+    others as the statement names them (`entity_id`, `entity_type`, `role` and
+    `names`, as `/memory/graph` names them, and `tie`: how the memory says each
+    is tied to the user, such as `sibling` or `colleague`, or `null`);
   - `time`: when the fact holds (`valid_from_ms`, `valid_to_ms`, `granularity`,
     `anchored_from`, `anchor_time_ms`, `utc_offset_minutes`), and the source's
     time words in `expression` when the statement or a listed quote shows them;
@@ -324,30 +362,7 @@ curl -s http://127.0.0.1:28765/memory/list \
 - The list omits memories marked forgotten and withholds removed passages.
   A new user with no memories gets an empty list.
 
-`quotemem memories` shows the same list in a terminal:
-
-```bash
-quotemem memories --user u1                       # text
-quotemem memories --user u1 --json                # the /memory/list answer, pages merged, with its source
-quotemem memories --user u1 --html memories.html  # one read-only HTML page
-```
-
-- The text shows each memory's status, statement, dates, the tool that saved
-  it as that tool named itself (for example `saved by claude-code <version>`, or
-  `saved by an unknown tool` for an Add that named none) and up to three
-  quotes, then the counts.
-- `--user` (default: `QUOTEMEM_USER_ID`, else your OS account name, else
-  `default`, the user the agents and `quotemem serve` use;
-  see [Which user](service.md#which-user)), `--status` (`all`, `current`, `past` or
-  `possibly_outdated`) and `--limit` choose what to list. `--limit` defaults
-  to 50; with `--html` every memory is listed.
-- It asks the running service, or reads the stopped store read-only
-  ([Reaching the service](#reaching-the-service)). It refuses while another
-  process holds the store. Read from the store, a quote names only the
-  speaker's role.
-- `--html FILE` writes one self-contained page with a filter box (mode 0600).
-  It holds no token and loads nothing from the network. A file already at
-  `FILE` is replaced.
+In a terminal, [`quotemem memories`](#see-what-is-remembered) shows the same list.
 
 ## Keep a cloud copy
 
@@ -408,30 +423,85 @@ the copy over and the old computer stops copying; `--no-continue` only tests
 the copy and leaves it with the old computer. `npx quotemem cloud ...` runs
 the same commands.
 
-## Export and rebuild within one release
+## Show and change the settings
+
+```console
+$ quotemem settings
+privacy data: off (the default)
+main user: Ana (QUOTEMEM_USER_ID in /home/ana/.quotemem/service.env)
+...
+chat calls a day at most: no cap (the default)
+$ quotemem settings set privacy_data keep
+$ quotemem settings set daily_chat_calls 500
+$ quotemem settings clear daily_chat_calls
+$ quotemem settings clear models
+```
+
+`quotemem settings` prints each setting that can be changed while the service runs, with its
+value and where it comes from, and every other setting that is not at its default
+([Settings](configuration.md#settings)). `set` changes one of the first at once, without a
+restart, and `clear` drops your choice, so that the value the service is started with counts
+([Changing a setting](configuration.md#changing-a-setting-while-the-service-runs)). Turning
+`privacy_data` to `keep` asks you to type `keep`; `--confirm` answers for a script. The models
+hold keys, so they are changed in the console or with `npx quotemem setup`; `clear models` goes
+back to those the service was started with, after a test call to each. With `--next-start` the
+choice is dropped for the next start, and a service that runs keeps it until then. That is
+refused when the next start would have a daily budget without the price of a model.
+
+Run it on the computer the service runs on. It asks the running service of the data
+directory. When none runs, it changes the data directory itself, and the next start uses the
+change. Settings that are locked cannot be changed. A service that listens only on a network
+address of this computer has no console page; name it with `--url`, for example
+`quotemem settings --url http://<address>:28765 set privacy_data off`.
+
+## Remove hidden privacy data for good
+
+```console
+$ quotemem remove-kept
+$ quotemem remove-kept --yes-for-good
+$ quotemem remove-kept --stop
+$ quotemem remove-kept --end
+```
+
+With privacy data at `off`, what was kept earlier is hidden and still stored. Without an option
+the command counts it, says what waits, and changes nothing. `--yes-for-good` asks you to type
+`remove` (`--confirm remove` answers for a script), replaces each value by its mark and follows
+the work until every entry and every file was read again
+([Remove for good what was kept](configuration.md#remove-for-good-what-was-kept)). It also goes
+on with a removal that stopped. `--stop` stops one after its next step, and `--end` gives up
+the rest: what is gone stays gone, and what is left stays hidden.
+
+Run it on the computer the service runs on. It asks the running service of the data directory
+(`--data-dir`, `--url`). When none runs, it opens the data directory itself with the settings
+that `quotemem serve` would use. It exits with 1 when the removal is not finished.
+
+## Export and rebuild
 
 `quotemem export --data-dir <data dir> --out <file>` writes a journal of the
 stopped store's messages and forgets. `quotemem rebuild --from <data dir or
 journal> --to <new data dir>` replays a store or a journal into a new, empty
-folder, for example to change the Add mode, review or embedding model
+folder, for example to change the Add mode, review or embedding model. What
+you do not name stays as in the old folder, and the plan (`--dry-run`) lists
+what goes along and what does not
 ([Export and rebuild](architecture.md#export-rebuild-and-deleting-a-user)).
 
-Both work within the same release only. A journal records the release that
-wrote it, and a store its store contract. `rebuild` refuses a journal that
-another release wrote, and `export` and `rebuild` refuse a store that another
-release made, before they write anything. A new release starts with a new,
-empty folder: bring your agent histories back with `quotemem import <host>`.
-What you asked QuoteMem to forget is not carried over: ask again after the
-import.
+Both take a store this release can open: one from 0.6.1 or later. A journal
+records the release that wrote it, and `rebuild` refuses one that another
+release wrote. Both refuse before they write anything. They also refuse a
+folder in which a forget or a user's deletion was broken off
+(`erasure_in_progress`): start the service on it for a minute, or longer for a
+user with many memories, which ends it, stop it and try again.
+From 0.6.0 or earlier, [start fresh](service.md#start-fresh).
 
 ## Reaching the service
 
-`quotemem memories`, `quotemem repair` and `quotemem delete-user` find the
-service as the plugins do.
+The commands that ask the running service (`memories`, `import`, `forget`,
+`phone`, `place`, `settings`, `remove-kept`, `cloud`, `repair` and
+`delete-user`) find it as the plugins do.
 
-- Use `--url` or `QUOTEMEM_URL` to choose the service address. With the default
-  settings, the command discovers the running local service or uses
-  `http://127.0.0.1:28765`.
+- Use `--url` or `QUOTEMEM_URL` to choose the service address. Without them,
+  the command uses the address that the running service of the data directory
+  recorded there, at whatever port, else `http://127.0.0.1:28765`.
 - The token is `QUOTEMEM_TOKEN` (`QUOTEMEM_HTTP_AUTH_SECRET` also works),
   then the file that `QUOTEMEM_TOKEN_FILE` names. For a service on this
   computer only, it is then `<data-dir>/token` (`--data-dir`, else
@@ -458,7 +528,9 @@ service as the plugins do.
   `127.1` and `2130706433` are refused). An IPv6 address must be in its
   shortest form (`[0:0:0:0:0:0:0:1]` is refused).
 - `npx quotemem <command>` hands these commands the plugins' settings
-  ([Install matrix](agents.md#install-matrix)).
+  ([Install matrix](agents.md#install-matrix)). For another data directory
+  than the agents' service has, it hands over no address and no token of that
+  service: the command finds the service of the directory you name.
 
 `quotemem memories` also decides where to read:
 

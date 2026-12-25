@@ -1,4 +1,4 @@
-/* QuoteMem memory universe: the real skin's place (imported by real.js only).
+/* The real skin's place (imported by real.js only).
 
    The environment of the waterfront plaza: the asset loaders, the golden-hour sky and sun, the
    ground, the quay and the water, trees, street furniture and the procedural subjects (a work
@@ -9,7 +9,8 @@
 
    The sky is a photographed sunset sky with nothing on its horizon (a CC0 sky-only panorama): its
    high dynamic range copy lights the scene and its tone-mapped copy is the backdrop. Everything on
-   the horizon is our own: the far shore across the water is buildFarShore(), the town real-town.js.
+   the horizon is our own: the far shore across the water is buildFarShore(), the town real-town.js,
+   the cars in its streets real-cars.js.
    Without the files the scene still draws, with a plain warm sky.
 
    createAssets() → assets: fbx(file), gltf(file), model(file), hdr(file), texture(file, srgb),
@@ -28,7 +29,10 @@ import { mergeGeometries } from "./three-buffer-geometry-utils.js";
 import { SunLight } from "./three-sun-light.js";
 import { LightProbeGridWebGL } from "./three-light-probe-grid-webgl.js";
 import { createRealPost } from "./real-post.js";
-import { createTown } from "./real-town.js";
+import { mappedCity, waterfront } from "./real-city.js";
+import { createTown, unitBench } from "./real-town.js";
+import { createFleet } from "./real-cars.js";
+import { loadDrivers } from "./real-seat.js";
 import { createCuller } from "./real-cull.js";
 import { createGrower, createArrivals, slices } from "./real-grow.js";
 import { createSunShadows } from "./real-shadows.js";
@@ -50,7 +54,7 @@ export const SKY = Object.freeze({
 const SUN_MIN_ELEVATION = THREE.MathUtils.degToRad(9);
 export const EXPOSURE = 0.92;
 
-/* Small helpers ---------------------------------------------------------------------------- */
+/* Small helpers ---- */
 export function hash(str, salt = 0) {
   let h = 2166136261 ^ salt;
   for (let i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = Math.imul(h, 16777619); }
@@ -70,7 +74,7 @@ function canvasTexture(c, srgb = true) {
   return t;
 }
 
-/* Assets: one loader set for the shipped files beside this module --------------------------- */
+/* Assets: one loader set for the shipped files beside this module ---- */
 export function createAssets() {
   const texMap = {};
   const manager = new THREE.LoadingManager();
@@ -126,7 +130,7 @@ export function createAssets() {
   };
 }
 
-/* Procedural textures ---------------------------------------------------------------------- */
+/* Procedural textures ---- */
 // a tileable normal map of many small crossing waves, drawn in a worker (real-grow-jobs.js waterWaves)
 function waterNormals(grower, ...args) {
   const t = new THREE.DataTexture(null, 1, 1); t.image = null;
@@ -222,7 +226,7 @@ function screenTexture() {
 
 const BLOCK = 44; // the street grid's cell (real-town.js townFrame): the park's far edge falls on it
 /* The colour grade: a three-dimensional lookup table made in code (real-grow-jobs.js
-   gradeTable): a gentle filmic contrast, cool shadows and warm highlights -------------------------- */
+   gradeTable): a gentle filmic contrast, cool shadows and warm highlights ---- */
 function gradeLut(grower, own) {
   const N = 32;
   const t = new THREE.Data3DTexture(null, N, N, N);
@@ -349,8 +353,8 @@ export function buildFarShore({ site, keep, quayZ, distance = 1450, air }) {
   site.add(blocks);
   return { buildings: list.length };
 }
-/* The environment --------------------------------------------------------------------------- */
-export function createEnvironment({ stage, assets, site, M, plazaR, awayDir, rightDir, flat, keep, disposed, bakeHidden = [], vegetation, twin = null }) {
+/* The environment ---- */
+export function createEnvironment({ stage, assets, site, M, plazaR, awayDir, rightDir, flat, keep, disposed, bakeHidden = [], figures = [], vegetation, twin = null }) {
   const { scene, renderer, camera } = stage;
   const culler = createCuller(camera); // copies of plants, lamps and benches out of view are not drawn
   const tierAtLoad = stage.detail || "high";
@@ -361,6 +365,11 @@ export function createEnvironment({ stage, assets, site, M, plazaR, awayDir, rig
   const arrivals = createArrivals({ renderer, scene, camera, target: () => post.sceneRT, gone: disposed });
   const lut = gradeLut(grower, twin ? { contrast: 0.08, warm: 0.35 } : {}); keep(lut.texture); // (a real place: hardly graded, as a camera shows it)
   const townGrown = twin ? Promise.resolve({ treeSpots: [] }) : grower.run("town", { plazaR, quayZ: -(plazaR + 4), quality: tierAtLoad, seed: 1 });
+  const carsGrown = grower.run("cars")
+    .catch((e) => { console.warn("real skin: no cars", e && e.message); return null; });
+  const driversReady = twin ? null : loadDrivers(assets, figures) // nobody else drives in a real place
+    .then((got) => { if (got) { keep(got.map); } return got; })
+    .catch((e) => { console.warn("real skin: no drivers", e && e.message); return null; });
   const parts = [];
   const add = (o) => { scene.add(o); parts.push(o); return o; };
   // a real place (real-twin.js, only with ?twin=<site>): its chunks, ground and trees in place of the
@@ -414,6 +423,7 @@ export function createEnvironment({ stage, assets, site, M, plazaR, awayDir, rig
     twinSky = lit.sky;
     if (twinDir.distanceToSquared(sunDir) > 1e-10) { aimSun(twinDir); }
     day.toward(sunDir);
+    fleet.night(lit.night);
     twinSkyLight();
   }
   function twinSkyLight() {
@@ -673,7 +683,7 @@ export function createEnvironment({ stage, assets, site, M, plazaR, awayDir, rig
   const zc = quayZ + 7.4; // the quay deck's back edge: the waterfront street starts here
   const parkX = 22 * Math.ceil((plazaR + 22) / 22) - 6; // the park's half width: streets on both sides fall on the grid
   const parkZ = zc + BLOCK * Math.ceil((plazaR + 10 - zc) / BLOCK); // its far edge, a street beyond it
-  const CITY_X = 1800; const CITY_Z = 1500; // metres of town to each side and inland, past the haze
+  const CITY_X = 1800; // metres of town to each side and inland, past the haze
   let cityCount = null;
   // a park of grass round the plaza on the land side (never over the water), the town round the park:
   // the region between the quay deck's back edge, the park's rectangle and the plaza's near arc
@@ -891,10 +901,14 @@ export function createEnvironment({ stage, assets, site, M, plazaR, awayDir, rig
     await slices(town.builds.length, 8, (i) => town.builds[i]());
     if (disposed()) { return; }
     cityCount = town.stats();
+    const [cars, drivers] = await Promise.all([carsGrown, driversReady]);
+    if (disposed()) { return; }
+    if (cars) { fleet.build(cars, town.sunlit, drivers); }
     await coreReady;
-    await arrivals.bring(town.group);
-    if (!disposed()) { await outOfTheHaze(town.meshes); }
-  }).catch((e) => { console.warn("real skin: no town", e && e.message); });
+    await arrivals.bring([town.group, fleet.group]);
+    if (!disposed()) { city.town(kit, town.meshes); }
+    if (!disposed()) { await outOfTheHaze([...town.meshes, ...fleet.group.children]); }
+  }).catch((e) => { if (city) { city.failed = true; } console.warn("real skin: no town", e && e.message); });
   const vegReady = townGrown.then((kit) => kit.treeSpots, () => []).then(async (spots) => {
     const rr = rng(31); const ROLE = { park: "park", court: "park" };
     for (const t of spots) { vegTrees.push({ x: t.x, z: t.z, role: ROLE[t.kind] || "street", scale: (0.72 + 0.3 * rr()) * t.r }); }
@@ -1016,6 +1030,58 @@ export function createEnvironment({ stage, assets, site, M, plazaR, awayDir, rig
     const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
     m.position.set(x, y, z); m.castShadow = true; m.receiveShadow = true;
     return m;
+  }
+  // every car in the streets, on the square or under the visitor (real-cars.js); left out of the bake
+  // and the water's mirror, like the town they stand in
+  const fleet = createFleet({ parent: place ? site : townHeld, camera });
+  bakeHidden.push(fleet.group);
+  const carsReady = !place ? townReady : Promise.all([carsGrown, coreReady]).then(([kit]) => {
+    if (kit && !disposed()) { fleet.build(kit); return arrivals.bring(fleet.group); }
+  });
+  const city = place ? mappedCity(site, place, fleet, unitBench, contactMat) : waterfront({
+    site, fleet, angle: site.rotation.y, props, trees: vegTrees, planters: vegPlanters, hedges: vegHedges,
+    fountain: { x: fountainAt.x, z: fountainAt.y, r: 2.45 }, plazaR, parkX, parkZ, quayZ,
+  });
+  // Two reading rooms on opposite lawns. The illuminated book and clock are
+  // visible even when the page language changes. No user text goes on a sign.
+  if (!place) {
+    const gold = keep(new THREE.MeshStandardMaterial({ color: 0xffcf80, emissive: 0xcd7e38, emissiveIntensity: 0.8 }));
+    const glass = keep(new THREE.MeshStandardMaterial({ color: 0x203e44, metalness: 0.3, roughness: 0.19 }));
+    for (const side of [-1, 1]) {
+      const hall = new THREE.Group();
+      const x = side * (plazaR + 10), z = 4, yaw = -side * Math.PI / 2;
+      hall.position.set(x, 0, z);
+      hall.rotation.y = yaw;
+      const trim = keep(new THREE.MeshStandardMaterial({ color: side > 0 ? 0x275f5c : 0xa34b36 }));
+      hall.add(box(5.8, 0.18, 4.4, stone, 0, 0.07),
+        box(5.4, 3.2, 3.5, plaster, 0, 1.7), box(5.1, 2.35, 0.12, glass, 0, 1.45, 1.77),
+        box(6.1, 0.32, 4.6, trim, 0, 3.3), box(5.9, 0.08, 4.5, gold, 0, 3.11),
+        box(5.3, 0.16, 3.5, darkMetal, 0, 3.52), box(1.25, 2.43, 0.1, wood, 0, 1.38, 1.85),
+        box(0.95, 1.68, 0.08, glass, 0, 1.62, 1.93), box(0.04, 0.45, 0.07, gold, 0.38, 1.2, 2));
+      for (const u of [-2.48, -1.62, -0.72, 0.72, 1.62, 2.48]) {
+        hall.add(box(0.1, 2.7, 0.14, wood, u, 1.52, 1.86));
+      }
+      for (const u of [-1.62, 1.62]) {
+        hall.add(box(1.73, 0.07, 0.12, gold, u, 2.36, 1.88), box(1.73, 0.14, 0.33, trim, u, 0.58, 1.91));
+      }
+      const badge = new THREE.Mesh(new THREE.CylinderGeometry(0.69, 0.69, 0.14, 32), trim);
+      badge.rotation.x = Math.PI / 2;
+      badge.position.set(0, 3.32, 2.34);
+      hall.add(badge);
+      if (side > 0) {
+        for (const s of [-1, 1]) {
+          const page = box(0.38, 0.5, 0.04, gold, s * 0.22, 3.31, 2.43);
+          page.rotation.z = s * 0.19;
+          hall.add(page);
+        }
+      } else {
+        const dial = new THREE.Mesh(new THREE.TorusGeometry(0.46, 0.035, 8, 32), gold);
+        dial.position.set(0, 3.32, 2.43);
+        hall.add(dial, box(0.055, 0.35, 0.04, gold, 0, 3.47, 2.44), box(0.24, 0.055, 0.04, gold, 0.1, 3.32, 2.44));
+      }
+      site.add(hall);
+      city.add(side > 0 ? "library" : "clock", x, z, yaw, 2.88, 2.14);
+    }
   }
   function makeThing(type, h) {
     const g = new THREE.Group();
@@ -1187,6 +1253,7 @@ export function createEnvironment({ stage, assets, site, M, plazaR, awayDir, rig
   if (place) { twinLight(); }
   stage.bloom.threshold = 2.4; // only real light sources (the lamp bulbs) bloom: the water is capped below it
   const offQ = stage.onQuality((q) => {
+    fleet.quality(q.name);
     const full = q.name !== "low"; // medium draws what high does, with fewer pixels
     if (scene.environment) { setSkyTier(q.name); }
     post.setAO(shown && full && !aloft);
@@ -1338,16 +1405,18 @@ export function createEnvironment({ stage, assets, site, M, plazaR, awayDir, rig
     if (bakeAt >= 0) { const n = bakePace.due(performance.now()); if (n) { bakeStep(n); } }
     if (town) { town.frame(camera, reduced); } // the window rooms face the camera; the town's own sun shadows when the sun moves; boats still under reduced motion
     veg.frame(dt, t, reduced); // wind and the plants' level of detail
-    tick = { walking, reduced, dist };
+    tick = { walking, reduced, dist, dt: tick.dt + dt };
   }
   // just before the scene is drawn, the camera where it will be: what is in view, which shadow maps are
   // drawn again, the water's mirror
-  let tick = { walking: false, reduced: false, dist: 1 };
+  let tick = { walking: false, reduced: false, dist: 1, dt: 0 };
   const offRender = stage.onRender(() => {
     camera.updateMatrixWorld();
     const moved = !mirror.last.equals(camera.matrixWorld) || mirror.fov !== camera.fov;
     if (moved) { mirror.last.copy(camera.matrixWorld); mirror.fov = camera.fov; mirror.stale = true; }
     culler.update();
+    if (shown) { fleet.update(tick.dt); }
+    tick.dt = 0;
     sunShadows.frame({ moving: moved, walking: tick.walking, still: tick.reduced && !tick.walking, dist: tick.dist });
     // the mirrored world is still but for the boats: redrawn when the view has moved, every second frame at
     // most, else twice a second; not at all while no water is in view
@@ -1364,6 +1433,7 @@ export function createEnvironment({ stage, assets, site, M, plazaR, awayDir, rig
     grower.stop();
     if (town) { town.dispose(); }
     if (place) { place.dispose(); day.dispose(); AERIAL.uGlow.value.copy(EVENING_GLOW); }
+    fleet.dispose();
     veg.dispose();
     post.dispose();
     parts.forEach((o) => scene.remove(o));
@@ -1374,10 +1444,10 @@ export function createEnvironment({ stage, assets, site, M, plazaR, awayDir, rig
   }
 
   return {
-    sun, sunDir, span, fog, metal, stone, quayZ, fountainAt, overlays, makeThing, box, frame, lineupLight, setVisible, dispose, twin: place,
-    ready: Promise.all([skyReady, propsReady, birdsReady, probesReady, vegReady, townReady, ...(place ? [place.ready] : [])]).then((x) => { grower.stop(); stage.holdTier(false); return x; }), coreReady, arrivals,
+    city, sun, sunDir, span, fog, metal, stone, quayZ, fountainAt, overlays, makeThing, box, frame, lineupLight, setVisible, dispose, twin: place,
+    ready: Promise.all([skyReady, propsReady, birdsReady, probesReady, vegReady, townReady, carsReady, ...(place ? [place.ready] : [])]).then((x) => { grower.stop(); stage.holdTier(false); return x; }), coreReady, arrivals,
     post, skyReady,
-    debug: { grid, sun, sunShadows, culler, post, mirror, camera, composer: stage.composer },
-    stats() { return { props: props.size, ao: post.ao, post: post.stats(), skyWidth: skyPlate?.image.width || 0, shadows: Boolean(sun.shadow.map), city: cityCount, town: Boolean(town && town.group.visible), veg: veg.stats(), farShore: farShore.buildings, probes: packed ? probeTotal : 0, baking: bakeAt >= 0 ? bakePass + ":" + bakeAt : "" }; },
+    debug: { grid, sun, sunShadows, culler, fleet, post, mirror, camera, composer: stage.composer },
+    stats() { return { props: props.size, ao: post.ao, post: post.stats(), skyWidth: skyPlate?.image.width || 0, shadows: Boolean(sun.shadow.map), city: cityCount, town: Boolean(town && town.group.visible), cars: fleet.stats(), veg: veg.stats(), farShore: farShore.buildings, probes: packed ? probeTotal : 0, baking: bakeAt >= 0 ? bakePass + ":" + bakeAt : "" }; },
   };
 }

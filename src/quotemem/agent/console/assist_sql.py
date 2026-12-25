@@ -34,6 +34,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Final, cast
 
+from quotemem.agent.cut_values import clip
+
 MAX_SQL_CHARS: Final = 4_000
 MAX_ROWS: Final = 100
 MAX_COLUMNS: Final = 32
@@ -90,6 +92,12 @@ def _time(ms: object, offset: int) -> str | None:
         return datetime.fromtimestamp(ms / 1000 + offset * 60, UTC).strftime("%Y-%m-%d %H:%M:%S")
     except (OverflowError, OSError, ValueError):
         return None
+
+
+def said_ms(row: Mapping[str, object]) -> object:
+    """When a listed memory was said, None when nobody knows. The listing then gives the time
+    the memory was recorded, to put it in an order (`memory_graph.ToldBasis`)."""
+    return None if row.get("told_basis") == "recorded" else row.get("told_at_ms")
 
 
 def _strs(value: object) -> list[str]:
@@ -186,11 +194,10 @@ class Projection:
         about: list[tuple[object, ...]] = []
         links: list[tuple[object, ...]] = []
         for memory_id, row in memories.items():
-            told = row.get("told_at_ms") if row.get("told_basis") != "recorded" else None
             successor = row.get("superseded_by")
             rows.append((
                 memory_id, str(row.get("statement", "")), str(row.get("status", "")),
-                str(row.get("kind", "")), _time(told, offset),
+                str(row.get("kind", "")), _time(said_ms(row), offset),
                 _time(row.get("created_at_ms"), offset) or "",
                 _time(row.get("updated_at_ms"), offset) or "",
                 _time(row.get("status_since_ms"), offset),
@@ -281,7 +288,7 @@ def _cell(value: object) -> object:
     if isinstance(value, bytes):
         return f"<{len(value)} bytes>"
     if isinstance(value, str) and len(value) > MAX_CELL_CHARS:
-        return value[:MAX_CELL_CHARS] + " [...]"
+        return clip(value, end=MAX_CELL_CHARS) + " [...]"
     return value
 
 
@@ -289,4 +296,4 @@ def _sqlite_message(error: BaseException) -> str:
     text = str(error)
     if "not authorized" in text or "prohibited" in text:
         return "Only reading the memory tables is allowed."
-    return text[:300]
+    return clip(text, end=300)

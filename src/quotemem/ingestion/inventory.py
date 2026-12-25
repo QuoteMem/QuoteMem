@@ -819,24 +819,6 @@ def load_request_coordinates(
         raise QuoteMemError("parity_mismatch", "Source metadata failed its strict proof") from None
 
 
-def load_request_boundaries(
-    writer: Writer, scope: ScopeV1, session_id: str, request_id: str, *, at_time: int,
-) -> Mapping[str, EvidenceBoundaryProof]:
-    """Prove message membership without materializing unrelated source content.
-
-    V2 receipts independently bind the complete immutable coordinate set. Their
-    geometry proof needs no text, vector, or action-time eligibility inventory.
-    The scoped caller still checks the actual selected rows, TTL and authority;
-    a boundary grants none of those rights.
-    Immutable coordinates may be reused while their exact row and request
-    membership keys remain current; no action authority is cached or persisted.
-    """
-    if type(at_time) is not int or at_time < 0:
-        raise QuoteMemError("invalid_request", "Request boundaries require a trusted attempt time")
-    proof = load_request_coordinates(writer, scope, session_id, [request_id])
-    return MappingProxyType(dict(proof.boundary_values))
-
-
 @dataclass(frozen=True)
 class InventoryPart:
     """One present immutable Add coordinate and its current source eligibility proof."""
@@ -967,5 +949,3 @@ def freeze_request_inventory(
         now_ms,
         tuple(sorted(parts, key=lambda part: (part.ordinal, part.part_no))),
     )
-
-

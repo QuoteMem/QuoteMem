@@ -29,37 +29,28 @@ CONSOLE_LINK: Final = re.compile(
 """The only kind of link the console route answers with, and the only one opened."""
 
 
-def not_running(url: str) -> QuoteMemError:
-    """``service_unreachable`` with the ways to start the service."""
-    return QuoteMemError(
-        "service_unreachable",
-        f"No QuoteMem service answers at {url}. It starts by itself when an agent tool with "
-        "the QuoteMem plugin first needs memory; `npx quotemem open` starts it and opens "
-        "the console; or start it yourself with `quotemem serve`")
-
-
 def console_link(
-    url: str, token: str, *, timeout_seconds: float = 10.0,
+    url: str, token: str, *, folder: Path | None = None, timeout_seconds: float = 10.0,
     transport: httpx.BaseTransport | None = None,
 ) -> str:
-    """Ask the service at ``url`` for a one-time console link.
+    """Ask the service of ``folder`` at ``url`` for a one-time console link.
 
     Raises:
-        QuoteMemError: ``service_unreachable`` when nothing answers; the listener check's
+        QuoteMemError: ``service_unreachable`` when nothing answers (`unreachable`); the check's
             refusals (`verify_listener`); ``schema_mismatch`` for a service without the console
             (an older release); ``service_unhealthy`` while it starts and for an answer
             that is not a console link of this service; else the service's code.
     """
-    from quotemem.agent.client import ListenerClient, verify_listener
+    from quotemem.agent.client import ListenerClient, unreachable, verify_listener
 
     try:
         with ListenerClient(timeout_seconds=timeout_seconds, transport=transport) as client:
-            target = verify_listener(url, token, timeout_seconds=timeout_seconds,
-                                     client=client)
+            target = verify_listener(url, token, folder=folder,
+                                     timeout_seconds=timeout_seconds, client=client)
             response = client.post(target + CONSOLE_CODE_ROUTE, json={"show_tray": True},
                                    headers={"Authorization": f"Bearer {token}"})
     except (httpx.ConnectError, httpx.ConnectTimeout):
-        raise not_running(url) from None
+        raise unreachable(url, folder) from None
     except httpx.HTTPError:
         raise QuoteMemError("service_unhealthy", "The service did not finish answering") from None
     try:
@@ -100,14 +91,15 @@ def open_console(
         OSError: When the window cannot be started.
     """
     from quotemem.agent.client import is_local, service_token
-    from quotemem.agent.serve import notice
+    from quotemem.core.terminal import notice
 
     report = say or notice
     if not is_local(url):
         raise QuoteMemError("schema_invalid", "The memory console opens only for a service on "
                             "this computer (localhost, 127.0.0.1 or [::1])")
     token = service_token(url, data_dir, environment)
-    link = console_link(url, token, timeout_seconds=timeout_seconds, transport=transport)
+    link = console_link(url, token, folder=data_dir, timeout_seconds=timeout_seconds,
+                        transport=transport)
     console = link.split("#", 1)[0]
     if not window:
         print(link, flush=True)

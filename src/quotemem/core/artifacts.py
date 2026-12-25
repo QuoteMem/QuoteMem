@@ -209,6 +209,9 @@ class SessionProviderFailureResultIndexV1(StrictModel):
     Run. An index's address is its content's digest, so neither the listing order
     nor an equal earlier body tells which pause is current: each pause writes its
     own index, and the latest ``paused_at`` names the current one (``paused_index``).
+
+    ``outage`` marks a failure of the provider itself: it left a fixed question without an
+    answer too (``ingestion.unread``), so the failure says nothing of the request.
     """
 
     input_ref: Annotated[ArtifactId, RefSpec("artifact", artifact_kinds=("run_input",))]
@@ -217,6 +220,7 @@ class SessionProviderFailureResultIndexV1(StrictModel):
     provider_call_kind: Literal["extract", "embedding", "source_labels", "judge"] | None = Field(
         default=None, exclude_if=lambda value: value is None,
     )
+    outage: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class ReceiptResultIndexV1(StrictModel):

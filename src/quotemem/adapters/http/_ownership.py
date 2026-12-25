@@ -9,10 +9,9 @@ from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass
 from threading import Event, Lock
-from typing import Literal, cast
+from typing import Final, Literal, cast
 
 import anyio
-from starlette.concurrency import run_in_threadpool
 from starlette.responses import Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -40,6 +39,14 @@ type _Stop = Literal[
     "cancelled", "keyboard_interrupt", "system_exit", "generator_exit", "budget_rejected", "failed",
 ]
 _SCOPE_KEY = "aml.http.ownership"
+ADD_WORKERS: Final = 40
+"""Worker threads of an application's Adds, which hold none of the 40 that every other request
+takes its thread from.
+
+A step of an Add waits in its thread for its session and for the Writer. After a restart twenty
+plugins that send again held all 40, and a Search, whose whole time is 2.5 s, first waited up to
+11 s for one. The bounds of the erasure gate (``MAX_WAITERS``) keep forgets and reads from the
+same."""
 _RESPONSE_SEND_RESERVE_SECONDS = 2.0
 """Time inside the receipt deadline for a retryable refusal and owned send cleanup."""
 
@@ -218,13 +225,23 @@ class _Call:
             self.finished.set()
 
 
-async def submit(operation: Callable[[], bool | None]) -> bool | None:
+async def run_in_threadpool[T, *A](
+    call: Callable[[*A], T], *args: *A, workers: anyio.CapacityLimiter | None = None,
+) -> T:
+    """Run ``call`` in one of ``workers``, or of the server's own worker threads."""
+    return await anyio.to_thread.run_sync(call, *args, limiter=workers)
+
+
+async def submit(
+    operation: Callable[[], bool | None], *, workers: anyio.CapacityLimiter | None = None,
+) -> bool | None:
     """Join actual call cleanup despite repeated native or AnyIO cancellation.
 
     The enclosing request owns its ServiceLifetime reservation before calling
     this function. No shutdown deadline can turn an unfinished call into drain.
     The callable must return only a content-free boolean or None; responses stay
     with the request/receiver owner until their send or discard completes.
+    ``workers`` are the threads that the call takes its own from (`ADD_WORKERS`).
     """
     observer = current_request_measurement()
     holder = _Call(
@@ -232,7 +249,7 @@ async def submit(operation: Callable[[], bool | None]) -> bool | None:
         submitted_at_ns=None if observer is None else time.monotonic_ns(),
     )
     del operation
-    task = asyncio.create_task(run_in_threadpool(holder))
+    task = asyncio.create_task(run_in_threadpool(holder, workers=workers))
     cancelled = False
     outcome: _Outcome | None = None
     with ExitStack() as notifications, anyio.CancelScope(shield=True):
@@ -286,11 +303,17 @@ class _RequestOwner:
         self._admitted = False
         self._observed = False
 
-    def admit(self) -> None:
+    async def admit(self, workers: anyio.CapacityLimiter | None = None) -> None:
         if self._admitted:
             raise RuntimeError("HTTP request admission cannot be repeated")
         if self._lifetime is not None:
-            self._contexts.enter_context(self._lifetime.admission())
+            admission = self._lifetime.admission()
+            if self._lifetime.verifier_waits():
+                # The other requests go on, and are told of the recovery, while it runs.
+                await run_in_threadpool(
+                    self._contexts.enter_context, admission, workers=workers)
+            else:
+                self._contexts.enter_context(admission)
         self._admitted = True
 
     def observe(self, observer: RequestMeasurementOwner) -> None:
@@ -303,12 +326,13 @@ class _RequestOwner:
         self._contexts.close()
 
 
-def admit(scope: Scope) -> None:
-    """Admit after credential validation and before body reads or worker submission."""
+async def admit(scope: Scope, *, workers: anyio.CapacityLimiter | None = None) -> None:
+    """Admit after credential validation and before body reads or worker submission; an
+    admission that waits does so in one of ``workers`` (`submit`)."""
     owner = cast(object, scope.get(_SCOPE_KEY))
     if not isinstance(owner, _RequestOwner):
         raise RuntimeError("HTTP request ownership was not installed")
-    owner.admit()
+    await owner.admit(workers)
 
 
 def observe(scope: Scope, observer: RequestMeasurementOwner) -> None:

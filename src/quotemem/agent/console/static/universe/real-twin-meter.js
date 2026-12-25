@@ -1,4 +1,4 @@
-/* QuoteMem memory universe: a light meter for a real place (imported by real-twin.js only).
+/* A light meter for a real place (imported by real-twin.js only).
 
    One exposure for an hour of the day leaves a shaded front black and a sunlit stone white when the
    camera stands before either. As a camera's own meter does, this one looks at the picture drawn last:
@@ -13,7 +13,7 @@
    METER: the band (stops), the share of what is past it, and the least and most it opens
    createMeter({ renderer, post }) → meter: look({ anchor, share, k }) once a frame (anchor: log2 of the
      brightness that needs no change; share: 0..1 of the stops, none at night; k: how far it moves in
-     this frame), read() → Promise of { level, opened } (a check, never part of a frame), dispose() */
+     this frame), dispose() */
 import * as THREE from "./three.js";
 
 export const METER = Object.freeze({ band: 0.6, share: 0.8, least: -0.9, most: 1.6 });
@@ -82,10 +82,6 @@ export function createMeter({ renderer, post }) {
       draw(bright, map); draw(level, next);
       [now, next] = [next, now]; open.value = now.texture;
       renderer.setRenderTarget(was); renderer.shadowMap.autoUpdate = shadows;
-    },
-    async read() {
-      const out = new Uint16Array(4); await renderer.readRenderTargetPixelsAsync(now, 0, 0, 1, 1, out);
-      return { opened: THREE.DataUtils.fromHalfFloat(out[0]), level: THREE.DataUtils.fromHalfFloat(out[1]) };
     },
     dispose() { last.fragmentShader = whole; delete last.uniforms.tOpen; last.needsUpdate = true; [map, now, next].forEach((rt) => rt.dispose()); bright.dispose(); level.dispose(); quad.geometry.dispose(); },
   };

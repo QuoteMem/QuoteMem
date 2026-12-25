@@ -40,7 +40,6 @@ from PIL import Image
 
 type MediaType = Literal["image/jpeg", "image/png", "image/webp"]
 
-MEDIA_TYPES: Final[frozenset[str]] = frozenset({"image/jpeg", "image/png", "image/webp"})
 PNG_SIGNATURE: Final = b"\x89PNG\r\n\x1a\n"
 PNG_KEPT: Final[frozenset[bytes]] = frozenset(
     {b"IHDR", b"PLTE", b"IDAT", b"IEND", b"tRNS", b"gAMA", b"cHRM", b"sRGB", b"pHYs",

@@ -15,7 +15,7 @@ benchmark Search contract.
 ```bash
 export DASHSCOPE_API_KEY=...          # embeddings (Alibaba Cloud Model Studio)
 export OPENAI_API_KEY=...             # chat model, through an OpenAI-compatible gateway
-export OPENAI_BASE_URL=https://<your-gateway>/v1
+export OPENAI_BASE_URL=https://<your-gateway>/v1   # an https address
 export QUOTEMEM_HTTP_AUTH_SECRET=...  # clients send "Authorization: Bearer <secret>"
 export QUOTEMEM_JOB_ID=local-1        # any non-empty identifier for this deployment
 
@@ -28,7 +28,7 @@ separate client shell to the same bearer token.
 
 `quotemem bench serve` creates and initializes the workspace on first start
 (`quotemem bench init --workspace DIR --profile bench` only initializes it). Stop it with
-Ctrl-C; it drains in-flight requests before it exits.
+Ctrl-C. An Add still in work goes on at the next start.
 
 ```bash
 curl -s http://127.0.0.1:8000/add \
@@ -65,7 +65,7 @@ uv run --extra bench python -m quotemem.bench.cli \
   --sources benchmarks/sources.json --dataset ./data/longmemeval_oracle.json --variant oracle download
 ```
 
-From a pip install, add the extra first: `pip install "quotemem[bench]>=0.3"`.
+From a pip install, add the extra first: `pip install "quotemem[bench]"`.
 
 Each dataset keeps its own licence (see [NOTICE](../NOTICE)). LoCoMo-Refined is
 CC BY-NC 4.0 (non-commercial) and BEAM data is CC BY-SA 4.0.

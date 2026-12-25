@@ -6,7 +6,6 @@ boundary.
 
 from __future__ import annotations
 
-import logging
 import math
 import os
 import random
@@ -18,7 +17,7 @@ from concurrent.futures import CancelledError as FutureCancelledError
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import cache
-from typing import Any, Final, Literal, cast, get_args
+from typing import Any, Literal, cast, get_args
 
 import httpx
 from pydantic import ValidationError
@@ -38,7 +37,12 @@ from quotemem.core.judge_timeout import (
     JUDGE_NON_READ_TIMEOUT_MS,
     judge_owner_wait_ms,
 )
-from quotemem.core.model_identity import PIPELINE_CHAT_MODEL, ChatModelProfile, ChatRole
+from quotemem.core.model_identity import (
+    PIPELINE_CHAT_MODEL,
+    PROFILE_EXTENSION,
+    ChatModelProfile,
+    ChatRole,
+)
 from quotemem.core.provider_budget import (
     EXTRACTION_REQUEST_CAP,
     JudgeTimeShortfall,
@@ -46,7 +50,6 @@ from quotemem.core.provider_budget import (
     SendsSpent,
 )
 from quotemem.core.provider_diagnostics import (
-    ACCESS_REFUSAL_STATUSES,
     ProviderAttemptV1,
     ProviderErrorClass,
     ProviderFailureDetailV1,
@@ -56,12 +59,15 @@ from quotemem.core.provider_diagnostics import (
     ProviderSchemaReason,
     ProviderSchemaRefusalV1,
     TimeoutPhase,
+    access_refused,
     regenerable_refusal,
 )
 from quotemem.core.provider_output_diagnostics import describe_output_validation
 from quotemem.core.request_budget import RequestBudget, current_budget
-from quotemem.core.semantic import CURRENT_EXTRACTION_PIPELINES
+from quotemem.core.semantic import CURRENT_EXTRACTION_PIPELINES, has_direction
+from quotemem.core.settings_table import start_value
 from quotemem.providers.attempts import check_provider_attempt
+from quotemem.providers.call_log import ModelCall, calling
 from quotemem.providers.contracts import (
     EmbeddingRequest,
     EmbeddingResult,
@@ -91,14 +97,9 @@ _INFERENCE_PURPOSE: ContextVar[CallPurpose | None] = ContextVar(
     "aml_inference_purpose", default=None,
 )
 
-EXTRACT_REQUEST_EFFORT_ENV: Final = "QUOTEMEM_EXTRACT_REQUEST_EFFORT"
-"""Environment variable that lowers the main extraction call's sent effort (see below)."""
-
 type ExtractRequestEffort = Literal["low", "none"]
 """The main extraction call's sent effort override: ``low`` sends reasoning effort
 ``low`` in place of the binding's, ``none`` sends it without reasoning."""
-
-_EXTRACT_REQUEST_EFFORTS = frozenset(get_args(ExtractRequestEffort.__value__))
 
 
 @cache
@@ -111,18 +112,14 @@ def extract_request_effort() -> ExtractRequestEffort | None:
     served with it reopens without it.
 
     Returns:
-        ExtractRequestEffort | None: The override, or None when the variable is unset
-        or empty.
+        ExtractRequestEffort | None: The override, or None when
+        ``QUOTEMEM_EXTRACT_REQUEST_EFFORT`` is unset or empty.
 
     Raises:
         QuoteMemError: schema_invalid for any other value.
     """
-    value = os.environ.get(EXTRACT_REQUEST_EFFORT_ENV, "")
-    if not value:
-        return None
-    if value not in _EXTRACT_REQUEST_EFFORTS:
-        raise QuoteMemError("schema_invalid", f"{EXTRACT_REQUEST_EFFORT_ENV} is low or none")
-    return cast(ExtractRequestEffort, value)
+    return cast(ExtractRequestEffort | None,
+                start_value("extract_request_effort", os.environ) or None)
 
 
 DEADLINE_HEADER = "x-aml-deadline-ms"
@@ -133,7 +130,7 @@ def current_inference_purpose() -> CallPurpose | None:
     """Name the role of the structured inference request this context is sending.
 
     Content-free attribution for an opted-in HTTP observer such as the benchmark call
-    census: ``extraction``, ``judge``, ``labels`` or ``names`` (the name check) inside
+    census: ``extraction``, ``judge``, ``labels`` or ``names`` (questions about names) inside
     ``ChatCompletionsInference.infer``, and None for every other send (embeddings,
     answers).
 
@@ -144,11 +141,11 @@ def current_inference_purpose() -> CallPurpose | None:
 
 
 def _call_purpose(request: InferenceRequest) -> CallPurpose:
-    """A source-label request is ``labels``, a name check ``names``; otherwise extraction or
-    the judge."""
+    """A source-label request is ``labels``, a name check and the question about names in small
+    letters ``names``; otherwise extraction or the judge."""
     if request.schema_id.startswith("source-labels-"):
         return "labels"
-    if request.schema_id.startswith("name-check-"):
+    if request.schema_id.startswith(("name-check-", "plain-names-")):
         return "names"
     return "extraction" if request.purpose == "extract" else "judge"
 
@@ -158,6 +155,10 @@ class ProviderError(QuoteMemError):
 
     An explicit deterministic embedding-input refusal uses ``invalid_request``;
     it retains the client-error diagnostic without becoming a retryable outage.
+
+    ``outage`` says whether the provider left a fixed question without an answer as well
+    (``ingestion.unread``): the failure is then the provider's, not the request's. It is None
+    for a call nobody asked that question after.
     """
 
     def __init__(
@@ -174,6 +175,13 @@ class ProviderError(QuoteMemError):
         self.schema_refusal = schema_refusal
         self.regenerable = regenerable
         self.diagnostics: ProviderFailureDetailV1 | None = None
+        self.outage: bool | None = None
+
+    @property
+    def waits(self) -> bool:
+        """Whether the request waits for its provider: an outage or, where no fixed question
+        told, a refused key or a host that was not reached."""
+        return access_refused(self.diagnostics) if self.outage is None else self.outage
 
 
 class ProviderContextLimitError(ProviderError):
@@ -206,6 +214,14 @@ _EMBEDDING_INPUT_MESSAGES = re.compile(
 )
 
 
+def _json(response: httpx.Response) -> object:
+    """The JSON of a reply; ValueError for one that is none, or that nests too deep to read."""
+    try:
+        return response.json()
+    except RecursionError:
+        raise ValueError("The reply nests too deep to read") from None
+
+
 def _embedding_input_error(response: httpx.Response) -> bool:
     """Recognize explicit input validation; generic InvalidParameter is inconclusive.
 
@@ -214,7 +230,7 @@ def _embedding_input_error(response: httpx.Response) -> bool:
     the unchanged request terminal; unknown failures remain transient.
     """
     try:
-        raw: object = response.json()
+        raw: object = _json(response)
     except ValueError:
         raw = response.text
     if isinstance(raw, str):
@@ -238,7 +254,7 @@ def _context_limit_response(response: httpx.Response, provider: ProviderName) ->
     if response.status_code != 400:
         return False
     try:
-        body: object = response.json()
+        body: object = _json(response)
     except ValueError:
         return False
     if not isinstance(body, dict):
@@ -315,9 +331,11 @@ class _ProviderObservation:
     until the adapter validates its complete result, including aggregate embedding
     shape/model checks. Rejected aggregate results do not publish successful
     provider results for the contributing HTTP responses. No response is retained.
+    ``call`` is the request's line in the log of the service.
     """
 
-    def __init__(self, snapshot: str) -> None:
+    def __init__(self, snapshot: str, call: ModelCall) -> None:
+        self.call = call
         self._context = current_resource_context()
         self._snapshot = snapshot
         self._current: ProviderInvocation | None = None
@@ -338,6 +356,7 @@ class _ProviderObservation:
                 pass
 
     def begin(self) -> None:
+        self.call.sending()
         context = self._context
         if self._current is not None:
             self._pending.append((self._current, self._usage, self._transport_attempt))
@@ -371,6 +390,7 @@ class _ProviderObservation:
             self._invalidate()
         if input_tokens is not None or output_tokens is not None:
             self._usage = ResourceUsage(input_tokens, output_tokens)
+            self.call.used(input_tokens, output_tokens)
 
     @property
     def observed_usage(self) -> ResourceUsage | None:
@@ -379,6 +399,7 @@ class _ProviderObservation:
 
     def transport_attempt(self, attempt: ProviderAttemptV1) -> None:
         """Keep only the current send's validated scalar observation."""
+        self.call.sent(attempt)
         if self._current is not None:
             if attempt.outcome == "timeout" and attempt.timeout_phase == "deadline" and (
                 attempt.status_code is None
@@ -419,26 +440,48 @@ class _ProviderObservation:
 
 
 @contextmanager
-def _observe_provider(snapshot: str) -> Iterator[_ProviderObservation]:
-    observation = _ProviderObservation(snapshot)
-    try:
-        yield observation
-    except (AsyncCancelledError, FutureCancelledError):
-        observation.finish("cancelled")
-        raise
-    except ProviderError as error:
-        if error.diagnostics is None and observation.transport_attempts:
-            error.diagnostics = ProviderFailureDetailV1(
-                error_class=error.error_class, attempts=observation.transport_attempts,
-                schema_refusal=error.schema_refusal,
-            )
-        observation.finish("failed")
-        raise
-    except BaseException:
-        observation.finish("failed")
-        raise
-    else:
-        observation.finish("succeeded")
+def observe_provider(snapshot: str, name: str, model: str) -> Iterator[_ProviderObservation]:
+    """Account for one request to a provider, its repeated sends included.
+
+    Args:
+        snapshot: The provider, model and contract, for the measurement of a run.
+        name: What the request is in the log (``core.log_words.MODEL_CALLS``).
+        model: The model name sent.
+
+    Yields:
+        _ProviderObservation: What `JsonTransport.post` reports each send to.
+    """
+    with calling(name, model) as call:
+        observation = _ProviderObservation(snapshot, call)
+        try:
+            yield observation
+        except (AsyncCancelledError, FutureCancelledError):
+            observation.finish("cancelled")
+            call.left("cancelled")
+            raise
+        except ProviderError as error:
+            if error.diagnostics is None and observation.transport_attempts:
+                error.diagnostics = ProviderFailureDetailV1(
+                    error_class=error.error_class, attempts=observation.transport_attempts,
+                    schema_refusal=error.schema_refusal,
+                )
+            observation.finish("failed")
+            refusal = error.schema_refusal
+            call.failed(error.error_class if refusal is None else refusal.reason)
+            raise
+        except BaseException as error:
+            observation.finish("failed")
+            if isinstance(error, ProviderDeadlineExpired):
+                call.failed("timeout")
+            elif isinstance(error, QuoteMemError) and (
+                    error.code == "delivery_busy" or call.failure is not None):
+                call.left(error.code)
+            else:
+                call.broke(error)
+            raise
+        else:
+            observation.finish("succeeded")
+            call.answered()
 
 
 def _provider_cost_digest(request: InferenceRequest | EmbeddingRequest) -> str | None:
@@ -569,11 +612,9 @@ class JsonTransport:
             try:
                 check_provider_attempt()
             except SendsSpent:
-                # A resumed extraction may have only one send. Its 429 still
-                # pauses the owner when the adapter cannot reserve a retry.
-                if failure is None or not attempts or (
-                    attempts[-1].status_code not in ACCESS_REFUSAL_STATUSES
-                ):
+                # A resumed extraction may have only one send: the failure that
+                # wanted a retry is then the call's own.
+                if failure is None or not attempts:
                     raise
                 attempts[-1] = attempts[-1].model_copy(update={
                     "decision": "exhausted", "backoff_ms": 0,
@@ -638,7 +679,7 @@ class JsonTransport:
                     # actual scalars on this physical attempt; absent usage stays
                     # unknown and is never replaced with an estimated zero.
                     try:
-                        error_body: object = response.json()
+                        error_body: object = _json(response)
                     except ValueError:
                         error_body = None
                     if isinstance(error_body, dict):
@@ -661,7 +702,7 @@ class JsonTransport:
                         raise ProviderContextLimitError()
                     raise ProviderError("client_error")
                 try:
-                    raw: object = response.json()
+                    raw: object = _json(response)
                 except ValueError:
                     raise _schema_failure("response_json", "$") from None
                 if not isinstance(raw, dict):
@@ -791,18 +832,11 @@ class JsonTransport:
                     schema_refusal=failure.schema_refusal,
                 )
                 raise failure from None
-            if path == "/embeddings":
-                logging.getLogger(__name__).warning(
-                    "Provider retry endpoint=%s attempt=%d max_attempts=%d "
-                    "status=%s error_class=%s backoff_ms=%d",
-                    path, attempt + 1, policy.max_attempts, status_code,
-                    failure.error_class, round(backoff),
-                )
             with cost_span("provider.backoff"):
-                if budget is None:
-                    self._sleep(backoff / 1000)
-                else:
+                if budget is not None:
                     wait_backoff(budget, backoff / 1000)
+                else:
+                    self._sleep(backoff / 1000)
             delay = min(float(policy.max_backoff_ms), delay * policy.multiplier)
         raise AssertionError("A validated retry policy always has at least one attempt")
 
@@ -929,7 +963,7 @@ class ChatCompletionsInference:
         digest = _provider_cost_digest(request)
         with cost_span(
             cast(CostOperation, f"provider.{request.purpose}"), logical_request_sha256=digest,
-        ), _observe_provider(snapshot) as observation:
+        ), observe_provider(snapshot, request.schema_id, chat.model) as observation:
             accepted: list[tuple[str, ProviderUsage, str | None, InferenceOutput]] = []
 
             def parse_output(raw: dict[str, Any]) -> InferenceOutput:
@@ -993,13 +1027,14 @@ class ChatCompletionsInference:
                     accept_response=accept_response,
                     retry_output_schema=request.retry_output_schema,
                     judge_attempt=request.judge_attempt,
-                    request_extensions=None if request.judge_attempt is None else {
-                        "aml_judge_attempt": request.judge_attempt,
-                        "aml_judge_timeout_policy_digest": request.judge_timeout_policy_digest,
-                        "aml_judge_request_timeout_ms": request.timeout_ms,
-                        "aml_judge_timeout_ms": request.timeout_ms,
-                        "aml_request_sha256": integrity_digest(request),
-                    },
+                    request_extensions={PROFILE_EXTENSION: chat, **(
+                        {} if request.judge_attempt is None else {
+                            "aml_judge_attempt": request.judge_attempt,
+                            "aml_judge_timeout_policy_digest": request.judge_timeout_policy_digest,
+                            "aml_judge_request_timeout_ms": request.timeout_ms,
+                            "aml_judge_timeout_ms": request.timeout_ms,
+                            "aml_request_sha256": integrity_digest(request),
+                        })},
                 )
             finally:
                 _INFERENCE_PURPOSE.reset(purpose)
@@ -1037,7 +1072,7 @@ class ModelStudioEmbedding:
         digest = _provider_cost_digest(request)
         with cost_span(
             "provider.embedding", logical_request_sha256=digest,
-        ), _observe_provider(snapshot) as observation:
+        ), observe_provider(snapshot, "embedding", request.requested_model) as observation:
             vectors: list[list[float]] = []
             models: set[str] = set()
             tokens = 0
@@ -1085,7 +1120,7 @@ class ModelStudioEmbedding:
                         converted = [float(value) for value in vector]
                     except OverflowError:
                         raise _schema_failure("response_shape", "data[].embedding") from None
-                    if any(not math.isfinite(value) for value in converted):
+                    if not has_direction(converted):
                         raise _schema_failure("response_shape", "data[].embedding")
                     ordered[index] = converted
                 vectors.extend(ordered[index] for index in range(len(texts)))

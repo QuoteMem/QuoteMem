@@ -10,11 +10,12 @@ machine every step of which is persisted, so a restart changes no outcome:
    memory of the user holds (``preread``, digests only), and where the user's forgets of
    sentences stood (the tombstone sequence and the marked sentences).
 2. ``marked``: once the forget has run, the values it took (``V``: those that stand in
-   the sentences it withheld or marked, each sentence read in its whole message, those of
-   the memories it ended or withdrew, and those a memory it reworded no longer holds; a
-   memory it only hides from reads gives none, whether the words of a forget request hide
-   it or a word the forget withholds in a sentence it quotes; a short value counts only
-   where it stands with its label, ``value_port.KeptValues``)
+   the sentences it withheld or marked, or was asked for and left to a memory that stays,
+   each sentence read in its whole message, those of the memories it ended or withdrew, and
+   those a memory it reworded no longer holds; a memory it only hides from reads gives
+   none, whether the words of a forget request hide it or a word the forget withholds in a
+   sentence it quotes; a short value counts only where it stands with its label,
+   ``value_port.KeptValues``)
    are closed over their registered aliases and marked in the registry. The marks are
    published to the store's commits (``value_port.MarkedValues``) under the Writer mutex, at
    the mark's time. From then on every commit of user text checks them
@@ -35,8 +36,13 @@ machine every step of which is persisted, so a restart changes no outcome:
    `MAX_ATTEMPTS` times, then ``incomplete``.
 4. A planned forget that did not take anything is ``abandoned`` (`abandon`: only a row
    still ``planned``; a row marked meanwhile stays marked). A confirmation answered without
-   its sweep (a hook may answer it ``incomplete`` after it took its targets) is resolved as at
-   a start (`settle`): marked when a target it read has ended, else abandoned.
+   its sweep (a hook may answer it ``incomplete`` after it took its targets, or an error may
+   stand in the place of its answer) is resolved as at a start (`settle`): marked when a
+   target it read has ended, else abandoned.
+
+A forget that was broken off may stand open, for its next request, the service or the next
+start to finish (``AgentStore.forget_open``). Its row stays ``planned`` until then: one resolved
+earlier would miss what the forget still takes (`_resolve`).
 
 Every ``planned`` row whose forget is not running (an earlier run's, or one whose reading
 failed; an in-chat forget's watch resolves its own row however long the forget runs) is
@@ -45,7 +51,8 @@ did it end, withdraw or reword what it read?) and every ``marked`` one runs agai
 step changes nothing when repeated.
 Answers only read the rows: an Add's answer, or a confirmation's, waits at most
 `SWEEP_WAIT_SECONDS` for its sweep and otherwise reports it ``pending``. Nothing here logs a
-value; the rows hold digests, counts and statements with every kept value hidden.
+value; the rows hold digests and counts, and the statements of the memories a sweep took,
+with every kept value hidden, sealed as the values are.
 """
 
 from __future__ import annotations
@@ -76,7 +83,9 @@ from quotemem.agent.secrets import (
     value_digest,
 )
 from quotemem.agent.value_port import KeptValues, MarkedValues, Place, ScopeMarks
-from quotemem.core import identity
+from quotemem.core import identity, service_log
+from quotemem.core.clock import now_ms as _now_ms
+from quotemem.core.errors import QuoteMemError
 from quotemem.service.forget_hooks import HOOKS, VerdictInput, verdict
 
 if TYPE_CHECKING:
@@ -100,8 +109,6 @@ WINDOW_BASE: Final = 131
 WINDOW_MODULUS: Final = 65521
 """The rolling hash of a forgotten value's window (`window_fingerprint`), as the plugins
 compute it: a 16-bit prefilter before the keyed digest."""
-
-type Log = Callable[[dict[str, object]], None]
 
 
 def window_fingerprint(value: str) -> int:
@@ -162,8 +169,10 @@ class SweepReport:
         return found
 
 
-def _now_ms() -> int:
-    return time.time_ns() // 1_000_000
+def _failed(error: Exception) -> None:
+    """A step of a sweep that is tried again: until then a forgotten value may still stand
+    somewhere."""
+    service_log.fault(service_log.Place.VALUE_SWEEP, error)
 
 
 class ValueSweeps:
@@ -173,16 +182,14 @@ class ValueSweeps:
         secrets: The service's secrets setting and registry.
         store: The open store's operations.
         port: The marks the store's commits read.
-        log: Where events go (never a value).
     """
 
     def __init__(self, secrets: KeptSecrets, store: AgentStore, port: MarkedValues, *,
-                 log: Log, clock_ms: Callable[[], int] = _now_ms,
+                 clock_ms: Callable[[], int] = _now_ms,
                  sleep: Callable[[float], None] = time.sleep) -> None:
         self.secrets = secrets
         self.store = store
         self.port = port
-        self.log = log
         self.clock_ms = clock_ms
         self.sleep = sleep
         self.wake = threading.Event()
@@ -199,6 +206,8 @@ class ValueSweeps:
         """The planned sweeps whose forget runs now, and since when (monotonic)."""
         self._unplanned: dict[tuple[str, str, str], float] = {}
         """The Adds whose in-chat forget did not run, its sweep unplanned (`chat_watch`)."""
+        self._askers = service_log.Askers()
+        """The request whose forget each sweep belongs to (`plan`)."""
 
     # Values ---------------------------------------------------------------------------
     def _registry(self) -> SecretRegistry | None:
@@ -302,6 +311,7 @@ class ValueSweeps:
             preread = {"memories": dict(preread or {}),
                        "sentences": self.store.sentences_read(user_id)}
         sweep_id = uuid.uuid4().hex
+        self._askers.of(sweep_id, service_log.asking())
         self._watching[sweep_id] = time.monotonic()
         registry.sweep_put(SweepRow(
             sweep_id=sweep_id, user_id=user_id, source="chat" if source == "chat" else "route",
@@ -325,22 +335,32 @@ class ValueSweeps:
         if registry is not None:
             registry.sweep_abandon(sweep_id)
 
-    def settle(self, sweep_id: str) -> bool:
-        """A confirmed forget's planned sweep once its answer does not sweep: a hook may
-        answer the forget ``incomplete`` after it took its targets (a veto by id, a statement
-        target its apply leaves readable, with its memory id). Marked when a target it read
-        has ended, as at a start (`_resolve_route`), else abandoned. Whether it is marked."""
+    def settle(self, sweep_id: str) -> None:
+        """A confirmed forget's planned sweep once its request ended, whatever it answered: a
+        hook may answer the forget ``incomplete`` after it took its targets, and an error may
+        stand between its work and its answer. Resolved as at a start (`_resolve`)."""
         self._watching.pop(sweep_id, None)
         try:
             row = self._row(sweep_id)
-            if row is not None and row.state == "planned":
-                self._resolve_route(row)
-                row = self._row(sweep_id)
+            if row is not None:
+                self._resolve(row)
         except Exception as error:  # noqa: BLE001 - the sweeper resolves it again
             # The row stays planned; the forget is answered as it was.
-            self.log({"event": "secret_sweep_unresolved", "error": type(error).__name__})
+            _failed(error)
+
+    def _resolve(self, row: SweepRow, find: KeptValues | None = None) -> bool:
+        """Mark a planned sweep with what its forget took, or abandon it when it took nothing.
+        A forget that stands open may still take more: its sweep stays planned, which hides
+        what went so far, and the sweeper comes back to it (`resume`). Whether it is resolved."""
+        if row.state != "planned":
+            return True
+        if self.store.forget_open(row.user_id, row.add_ids.get("plan", "")):
             return False
-        return row is not None and row.state not in {"planned", "abandoned"}
+        if row.source == "chat":
+            self._resolve_chat(row.sweep_id, find)
+        else:
+            self.mark_committed(row.sweep_id)
+        return True
 
     def mark_committed(self, sweep_id: str) -> bool:
         """Publish only the committed subset of a proposed route sweep, including on replay."""
@@ -390,9 +410,9 @@ class ValueSweeps:
     @contextmanager
     def chat_watch(self, user_id: str, session_id: str, request_id: str) -> Iterator[bool]:
         """Around one in-chat forget run of a user with kept values: before it, the kept
-        values each current memory of the user holds and where the user's forgets of
+        values each current memory of the user says itself and where the user's forgets of
         sentences stand (a ``planned`` sweep, which hides those values from every answer);
-        after it, ended or not, what it took is marked (`_resolve_chat`). Yields whether the
+        after it, ended or not, what it took is marked (`_resolve`). Yields whether the
         forget may run: False when that reading or plan fails, so no answer can see the
         forget commit before its values are hidden; the forget does not run then, and its
         Add answers the request ``not_done`` (`unplanned`). Never logs a value."""
@@ -412,7 +432,7 @@ class ValueSweeps:
                     sweep_id = self.plan(user_id, "chat", {
                         "session_id": session_id, "request_id": request_id}, [], preread)
         except Exception as error:  # noqa: BLE001 - the forget does not run
-            self.log({"event": "secret_values_unread", "error": type(error).__name__})
+            service_log.fault(service_log.Place.PRIVATE_VALUES_READ, error)
             with self._lock:
                 self._unplanned[(user_id, session_id, request_id)] = time.monotonic()
             yield False
@@ -422,10 +442,11 @@ class ValueSweeps:
         finally:
             if sweep_id is not None and find is not None:
                 try:
-                    self._resolve_chat(sweep_id, find)
+                    row = self._row(sweep_id)
+                    if row is not None:
+                        self._resolve(row, find)
                 except Exception as error:  # noqa: BLE001 - the sweeper resolves it again
-                    self.log({"event": "secret_sweep_unresolved",
-                              "error": type(error).__name__})
+                    _failed(error)
                 finally:
                     self._watching.pop(sweep_id, None)
                     self.wake.set()
@@ -442,14 +463,16 @@ class ValueSweeps:
 
     def _resolve_chat(self, sweep_id: str, find: KeptValues | None = None) -> None:
         """Mark what a chat sweep's forget took: the values that stand in the sentences it
-        withheld or marked (`AgentStore.sentence_values`, since the reading before it), the
-        values of the memories it read that are ended now or that it withdrew (a summary,
-        which the forget keeps out of every read instead of ending it), and those a memory
-        it read, now another version, no longer holds. A memory it only hides from reads gives no
+        withheld, marked or left to a memory that stays (`AgentStore.sentence_values`, since
+        the reading before it), the values that the memories it read say themselves and that
+        are ended now or that it withdrew (a summary, which the forget keeps out of every read
+        instead of ending it), and those a memory it read, now another version, no longer
+        says. What else stands in the quotes of such a memory is no part of what it tells: the
+        forget takes it only where it withholds it. A memory it only hides from reads gives no
         value: the words of a forget request, this one's or an earlier one's
-        (``forget_shadow:{s}``, the requests' own words), and a word the forget withholds in
-        a sentence the memory quotes (a forgotten name), name what the request asked to
-        forget, not the values that memory holds."""
+        (``forget_shadow:{s}``, the requests' own words), and a word the forget withholds in a
+        sentence the memory quotes (a forgotten name), name what the request asked to forget,
+        not the values that memory says."""
         registry, row = self._registry(), self._row(sweep_id)
         if registry is None or row is None or row.state != "planned" or row.preread is None:
             return
@@ -457,7 +480,8 @@ class ValueSweeps:
 
     def _lost_values(self, registry: SecretRegistry, row: SweepRow,
                      find: KeptValues | None = None) -> set[str]:
-        """Only actual losses can seed a sweep, also after interruption or partial success."""
+        """Only what a forget took, or was asked for and left to a memory that stays, can seed a
+        sweep, also after interruption or partial success."""
         if row.preread is None:
             return set()
         find = find or self.finder(row.user_id)
@@ -500,9 +524,9 @@ class ValueSweeps:
     def resume(self) -> bool:
         """Resolve every planned sweep whose forget does not run now (an earlier run's, or
         one whose reading failed), from the store (which sentences did its forget withhold
-        or mark, and did it end, withdraw or reword what it read?), then run what is
-        marked. True once none is left; the sweeper calls it on every pass (the store may
-        not serve yet)."""
+        or mark, and did it end, withdraw or reword what it read?); one it marks wakes the
+        sweeper (`mark`). True once none is left; the sweeper calls it on every pass (the
+        store may not serve yet)."""
         registry = self._registry()
         if registry is None:
             return True
@@ -515,24 +539,17 @@ class ValueSweeps:
             if row.next_ms > self.clock_ms():
                 left = True
                 continue
-            try:
-                if row.source == "chat":
-                    self._resolve_chat(row.sweep_id)
-                else:
-                    self._resolve_route(row)
-            except Exception as error:  # noqa: BLE001 - tried again after a pause
-                self.log({"event": "secret_sweep_unresolved", "error": type(error).__name__})
-                pause = min(FIRST_PAUSE_SECONDS * 2 ** row.attempts, MAX_PAUSE_SECONDS)
-                registry.sweep_put(_with(row, attempts=row.attempts + 1,
-                                         next_ms=self.clock_ms() + int(pause * 1000)))
-                left = True
-        self.wake.set()
+            with service_log.working(self._askers.of(row.sweep_id)):
+                try:
+                    left = not self._resolve(row) or left
+                except Exception as error:  # noqa: BLE001 - tried again after a pause
+                    _failed(error)
+                    pause = min(FIRST_PAUSE_SECONDS * 2 ** row.attempts, MAX_PAUSE_SECONDS)
+                    registry.sweep_put(_with(row, attempts=row.attempts + 1,
+                                             next_ms=self.clock_ms() + int(pause * 1000)))
+                    left = True
         self.resumed = not left
         return self.resumed
-
-    def _resolve_route(self, row: SweepRow) -> None:
-        """Reconstruct the same per-target loss as a live confirmation."""
-        self.mark_committed(row.sweep_id)
 
     def run(self, row: SweepRow) -> SweepRow:
         """One step of a marked sweep: remove, look again, and record the result."""
@@ -550,7 +567,7 @@ class ValueSweeps:
             result = self.store.sweep_values(row.user_id, marks, registry.key,
                                              FALLBACK_STATEMENT, remove=not scrubbing)
         except Exception as error:  # noqa: BLE001 - tried again after a pause
-            self.log({"event": "secret_sweep_failed", "error": type(error).__name__})
+            _failed(error)
             attempts = row.attempts + 1
             if attempts >= MAX_ATTEMPTS:
                 done = _with(row, state="incomplete", attempts=attempts, counts={
@@ -624,6 +641,8 @@ class ValueSweeps:
         other Adds. Its user is claimed for the step instead, so two steps never run over
         one user's values at once; a pass that finds the user claimed leaves the row due."""
         ran = 0
+        if stopped is not None and stopped.is_set():
+            return ran
         for row in self.due():
             if stopped is not None and stopped.is_set():
                 break
@@ -639,7 +658,8 @@ class ValueSweeps:
                     continue
                 if current.state == "planned":
                     continue
-                self.run(current)
+                with service_log.working(self._askers.of(row.sweep_id)):
+                    self.run(current)
             finally:
                 with self._lock:
                     self._running.discard(row.user_id)
@@ -712,8 +732,8 @@ class ValueSweeps:
         without any; ``user_id`` None: of every user). Between the forget's commit and its
         mark a read already hides actual losses (`_lost_values`). A
         short value is hidden only while its sweep runs: ordinary words hold it too. Cached
-        until the registry changes, or the store commits during a planned sweep, at most
-        a minute."""
+        until the registry changes, or the store opens, commits or stops during a planned
+        sweep, at most a minute."""
         registry = self._registry()
         if registry is None:
             return None
@@ -721,15 +741,34 @@ class ValueSweeps:
         cached = self._hidden.get(user_id)
         if (cached is not None and cached[0] == registry.generation
                 and now - cached[1] < 60_000
-                and (cached[3] is None or cached[3] == self.store.change_seq())):
+                and (cached[3] is None or cached[3] == self._commits())):
             return cached[2]
         generation = registry.generation
         # Before the mark, the store may commit a change without advancing the registry.
         planned = registry.sweeps(states={"planned"}, user_id=user_id)
-        seq = self.store.change_seq() if planned else None
+        seq = self._commits() if planned else None
         found = self._hidden_matcher(registry, user_id)
         self._hidden[user_id] = (generation, now, found, seq)
         return found
+
+    def _commits(self) -> int:
+        """The store's count of commits; -1 while it serves no read (it opens or stops)."""
+        try:
+            return self.store.change_seq()
+        except QuoteMemError as error:
+            if error.code != "service_unhealthy":
+                raise
+            return -1
+
+    def _maybe_lost(self, registry: SecretRegistry, row: SweepRow) -> set[str]:
+        """`_lost_values`; every value of the user while the store serves no read and cannot
+        say what the forget took. No answer holds stored text then."""
+        try:
+            return self._lost_values(registry, row)
+        except QuoteMemError as error:
+            if error.code != "service_unhealthy":
+                raise
+            return set(registry.user_values(row.user_id).values)
 
     def _hidden_matcher(self, registry: SecretRegistry, user_id: str | None,
                         ) -> SecretMatcher | None:
@@ -738,7 +777,7 @@ class ValueSweeps:
         planned: dict[str, set[str]] = {}
         for row in open_rows:
             if row.state == "planned":
-                lost = self._lost_values(registry, row)
+                lost = self._maybe_lost(registry, row)
                 planned.setdefault(row.user_id, set()).update(self._digests(registry, lost))
         if not marks and not planned:
             return None
@@ -801,8 +840,8 @@ def _with(row: SweepRow, **changes: Any) -> SweepRow:
 
 
 class ValueSweeper(threading.Thread):
-    """Runs the due sweeps of one service until ``stopped`` is set: at once when a sweep is
-    marked, else every second for those waiting their pause."""
+    """Runs the due sweeps of one service until ``stopped`` is set: at once at its start and
+    when a sweep is marked, else every second for those waiting their pause."""
 
     def __init__(self, sweeps: ValueSweeps, stopped: threading.Event) -> None:
         super().__init__(name="quotemem-value-sweeps", daemon=True)
@@ -810,21 +849,23 @@ class ValueSweeper(threading.Thread):
         self.stopped = stopped
 
     def run(self) -> None:
+        self.sweeps.wake.set()  # What an earlier run left marked waits for nothing.
         while not self.stopped.is_set():
             try:
                 self.sweeps.resume()
             except Exception as error:  # noqa: BLE001 - tried again on the next pass
-                self.sweeps.log({"event": "secret_sweep_unresolved",
-                                 "error": type(error).__name__})
+                _failed(error)
             self.sweeps.wake.wait(1.0)
             self.sweeps.wake.clear()
             if self.stopped.is_set():
                 return
             try:
                 self.sweeps.run_due(self.stopped)
+                if self.stopped.is_set():
+                    return
                 registry = self.sweeps.secrets.registry()
                 if registry is not None:
                     registry.expire()
             except Exception as error:  # noqa: BLE001 - the next pass retries
-                self.sweeps.log({"event": "secret_sweep_failed", "error": type(error).__name__})
+                _failed(error)
 

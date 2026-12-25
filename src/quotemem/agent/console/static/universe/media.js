@@ -1,11 +1,16 @@
 /* Memory photos in the console. Keep pixels only in open panels. Invalidate every
-   outstanding read before clearing those panels, even on a change for the same user. */
+   outstanding read before clearing those panels, even on a change for the same user.
+
+   It also watches the forget mark for the whole console (preload.js): "memories-changed" tells
+   every view of a forget made anywhere, and "mark" gives the mark that still holds, for a view
+   that knows the mark of its own answers. It listens before any view does, so what the page
+   holds of its memories (QM.state.memoryCache) is gone when the views read again. */
 (function () {
   "use strict";
   const QM = window.QM, el = QM.el, t = QM.t, tn = QM.tn;
   const dialogs = new Set();
   const FEW = 4;
-  let generation = 0, mark, pending = [], warned = false;
+  let generation = 0, pending = [], warned = false;
 
   function context() {
     const user = QM.state.user, start = generation;
@@ -25,43 +30,74 @@
       index: (ids, subject) => call("attachments/index", { memory_ids: ids, subject_id: subject }) };
   }
 
-  function forgetChanged() {
-    generation++;
-    pending = [];
-    mark = undefined;
-    dialogs.forEach(d => d.close());
-    document.querySelectorAll(".media-confirm").forEach(node => { node.disabled = true; });
-    document.querySelectorAll(".media-panel, .media-warning, .media-badge").forEach(node => {
+  function empty(selector) {
+    document.querySelectorAll(selector).forEach(node => {
       QM.clear(node);
       node.textContent = "";
       if (node.classList.contains("media-badge")) { node.removeAttribute("title"); }
     });
   }
 
+  function takeAway() {
+    generation++;
+    pending = [];
+    dialogs.forEach(d => d.close());
+    empty(".media-panel, .media-badge");
+  }
+
+  function forgetChanged() {
+    takeAway();
+    document.querySelectorAll(".media-confirm").forEach(node => { node.disabled = true; });
+    empty(".media-warning");
+  }
+
+  /* `held` is what the mark said as the views started to read (preload.js, markStale). A look that
+     fails says nothing of forgets, so the views stay; the photos leave the page once none has
+     answered for UNSEEN_MS, and come back with the mark. */
+  const UNSEEN_MS = 30000;
+  let held = null, failed = false, readAt = 0, seenAt = 0, away = false;
   async function checkMark() {
     const ctx = context();
-    if (!ctx.current() || document.hidden || QM.state.ended) { return; }
-    try {
-      const data = await QM.api.graphMark(ctx.user);
+    if (!ctx.current() || QM.state.ended) { return; }
+    let now;
+    try { now = await QM.api.graphMark(ctx.user); } catch (error) {
       if (!ctx.current()) { return; }
-      if (mark !== undefined && data.mark !== mark) { QM.emit("memories-changed"); }
-      mark = data.mark;
-    } catch (error) {
-      if (ctx.current()) { forgetChanged(); }
+      failed = true;
+      if (!away && Date.now() - seenAt >= UNSEEN_MS) { away = true; takeAway(); }
+      return;
+    }
+    if (!ctx.current()) { return; }
+    seenAt = Date.now();
+    if (!held && !failed) {
+      held = { mark: now.mark, during: now.pending_forget === true, at: readAt };
+    } else if (!held || window.QMUniverse.markStale(held, now)) { // or read under no known mark
+      QM.emit("memories-changed");
+    } else if (now.mark === held.mark) {
+      if (away) { away = false; redraw(); }
+      QM.emit("mark", held.mark);
     }
   }
 
   function wire() {
-    QM.on("user", forgetChanged);
-    QM.on("memories-changed", forgetChanged);
-    QM.on("page-restored", forgetChanged);
+    const look = window.QMUniverse.watchMark(checkMark);
+    const readAgain = () => {
+      readAt = Date.now();
+      held = null;
+      failed = away = false;
+      /* A row may name what was forgotten, hidden or changed: in its words, a link's statement
+         or a subject's name. */
+      QM.state.memoryCache = {};
+      QM.state.memoryGen = (QM.state.memoryGen || 0) + 1;
+      forgetChanged();
+      look();
+    };
+    ["user", "memories-changed", "page-restored"].forEach(change => QM.on(change, readAgain));
     QM.api.on("session", forgetChanged);
     window.addEventListener("pagehide", forgetChanged);
+    /* An Add, a forget or a user's deletion in another tab of this browser (api.js). */
     window.addEventListener("storage", event => {
-      if (event.key === "quotemem.console.changed") { forgetChanged(); }
+      if (event.key === "quotemem.console.changed") { QM.emit("memories-changed"); }
     });
-    document.addEventListener("visibilitychange", checkMark);
-    setInterval(checkMark, 30000);
   }
 
   /* Coalesce one render's list, search and system cells. The index has no images. */
@@ -220,6 +256,10 @@
 
   function changed() {
     try { window.localStorage.setItem("quotemem.console.changed", String(Date.now())); } catch (error) { /* tab only */ }
+    redraw();
+  }
+
+  function redraw() {
     pending = Array.from(document.querySelectorAll(".media-badge"));
     drawBadges();
     document.querySelectorAll(".media-panel").forEach(node => node.refresh());
@@ -238,16 +278,16 @@
   }
 
   function panel(memory, subject) {
-    const ctx = context(), node = el("section.drawer-section.photo-panel.media-panel");
+    const user = QM.state.user, node = el("section.drawer-section.photo-panel.media-panel");
     let version = 0;
     async function refresh() {
-      const draw = ++version;
-      const current = () => ctx.current() && draw === version && node.isConnected;
+      const ctx = context(), draw = ++version;
+      const current = () => ctx.current() && ctx.user === user && draw === version && node.isConnected;
       QM.clear(node);
       const head = el("div.media-head", el("h3", QM.icon("photo"), el("span", { text: t("media.title") })));
       node.appendChild(head);
       try {
-        if (mark === undefined) { await checkMark(); }
+        if (!held) { await checkMark(); }
         if (!current()) { return; }
         const data = await ctx.index(memory ? [memory] : [], subject);
         if (!current()) { return; }
@@ -390,7 +430,7 @@
 
   async function warning(plan) {
     const ctx = context();
-    if (mark === undefined) { await checkMark(); }
+    if (!held) { await checkMark(); }
     if (!ctx.current()) { throw new Error(t("media.changed")); }
     const rows = plan.photo_fates;
     if (!Array.isArray(rows)) { throw new Error(t("media.check_failed")); }

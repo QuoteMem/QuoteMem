@@ -7,8 +7,9 @@ listing's forget machinery, and answers in two routes:
 
 - ``/memory/sessions``: the user's conversations (one per ``session_id`` the client sent)
   that still show a message, each with its first words (``preview``), the first and last
-  time of a message it shows (the said time, else the time the service received it), its
-  message count, the listed memories that quote it and the tools that saved them. The
+  said time of a message it shows (of one that says no time, when the service received its
+  messages, and ``time_basis`` tells it), its message count, the listed memories that quote it
+  and the tools that saved them or it. The
   session id is a label the client chose that may hold words a forget took and no reading
   can withhold, so it is never returned or matched: each conversation is opened and paged
   by an opaque ``conversation`` handle (a keyed digest of the session id). Newest last
@@ -30,10 +31,11 @@ What a message shows, and never shows:
 - A part shows only when it passes ``p_src`` (active, indexed, unexpired, in the exact
   scope). A message still being processed (a part not indexed yet) is ``processing`` and
   carries no text; while any part of it is withheld (every part, while a forget is accepted)
-  it is ``withheld`` instead. A message nothing of which can be shown (erased by a user's
-  deletion, or every part withheld) is ``withheld``: one marker, with no role, speaker or
-  time. A withheld message gives a conversation no time either, and a conversation that shows
-  no message is not listed.
+  it is ``withheld`` instead. A message nothing of which can be shown (every part withheld)
+  is ``withheld``: one marker, with no role, speaker or time. A withheld message gives a
+  conversation no time either, and a conversation that shows no message is not listed.
+- A message the person deleted, or one of a life of the user that a deletion ended, is no
+  message of the conversation: it leaves no marker and is not counted.
 - Bytes a forget withheld are never rendered: each run of unreadable bytes is one withheld
   piece, so after the scrub no fill character is ever sent.
 - The erasure and review gates apply here and in Search. A pending candidate holds its
@@ -92,9 +94,9 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import cached_property
 from itertools import batched, pairwise
-from typing import Annotated, Any, Final, Literal, Self, cast
+from typing import Annotated, Final, Literal, Self, cast
 
-from pydantic import ConfigDict, Field, ValidationError, field_validator, model_validator
+from pydantic import ConfigDict, Field, field_validator, model_validator
 
 from quotemem.api.bench_search import (
     Hiding,
@@ -120,7 +122,7 @@ from quotemem.api.memory_neighbourhood import (
 from quotemem.core import privacy_epoch
 from quotemem.core.add_read_view import span_sigma
 from quotemem.core.delivery import delivery_projections
-from quotemem.core.entities import QuoteSpanV1
+from quotemem.core.entities import QuoteSpanV1, taken_whole
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.forget_state import CONVERSATION_PURPOSE
 from quotemem.core.identity import scope_id
@@ -129,12 +131,13 @@ from quotemem.core.readability import MaskedText, Readability
 from quotemem.core.recall import ListedMemory
 from quotemem.core.recall_agent import Status
 from quotemem.core.recall_snapshot import RecallSnapshot, SourceRowV2
+from quotemem.core.request_json import parsed
 from quotemem.core.statement import folded
 from quotemem.core.technical_types import ExternalId
-from quotemem.core.tool_names import shown_tool
+from quotemem.core.tool_names import NameCheck, shown_tool, unchecked
 from quotemem.providers.auth import AuthProvider, AuthRequest
 from quotemem.publication.add_items import item_key, item_ref
-from quotemem.store.add_review import decisions, positions
+from quotemem.store.add_review import decisions, positions, tool_of
 from quotemem.store.metadata import StrictModel
 from quotemem.store.read_model import StoreReadModel
 from quotemem.store.writer import Writer
@@ -160,6 +163,8 @@ _PAGE_ATTEMPTS: Final = 3
 type MessageState = Literal["shown", "processing", "withheld"]
 type MessageOrder = tuple[int, int, int, int, int, str, int]
 """A message's place in its conversation: its first part's σ, its request id and ordinal."""
+type AddKey = tuple[str, str]
+"""An Add's session id and request id."""
 
 
 def conversation_handle(bind: Callable[[str, object], str], scope: ScopeV1,
@@ -215,10 +220,7 @@ class HeldPage(StrictModel):
 
 def parse_held_request(body: bytes) -> HeldRequest:
     """Parse a held list request, rejecting bad pagination before reading the store."""
-    try:
-        return HeldRequest.model_validate_json(body)
-    except ValidationError:
-        raise QuoteMemError("invalid_request", "Held list request is invalid") from None
+    return parsed(HeldRequest, body, "Held list")
 
 
 class MemorySessionsRequestV1(StrictModel):
@@ -314,14 +316,17 @@ class SourceSessionV1(StrictModel):
     first shown message, as the conversation renders it, cut to `PREVIEW_CHARS`), the first
     and last time of a message it shows (a withheld message gives no time), how many messages
     it holds (in any state), the listed memories quoting it and the tools whose Adds saved
-    those memories. ``conversation`` is the opaque handle that opens and pages it; the session
-    id the client sent is a label that may hold forgotten words, and is never returned."""
+    those memories, or itself in an import. ``time_basis``: whether the times are when messages
+    were said or, as none of them says when it was, when they were received. ``conversation``
+    is the opaque handle that opens and pages it; the session id the client sent is a label
+    that may hold forgotten words, and is never returned."""
 
     model_config = ConfigDict(frozen=True)
     conversation: str
     preview: list[PreviewPieceV1]
     first_at_ms: int
     last_at_ms: int
+    time_basis: Literal["said", "received"]
     messages: int
     memories: int
     memory_ids: list[str]
@@ -410,18 +415,12 @@ class MemoryMessagesV1(StrictModel):
 
 def parse_sessions_request(body: bytes) -> MemorySessionsRequestV1:
     """Parse one ``/memory/sessions`` body; ``invalid_request`` for any it does not accept."""
-    try:
-        return MemorySessionsRequestV1.model_validate_json(body)
-    except ValidationError:
-        raise QuoteMemError("invalid_request", "Conversation list request is invalid") from None
+    return parsed(MemorySessionsRequestV1, body, "Conversation list")
 
 
 def parse_messages_request(body: bytes) -> MemoryMessagesRequestV1:
     """Parse one ``/memory/messages`` body; ``invalid_request`` for any it does not accept."""
-    try:
-        return MemoryMessagesRequestV1.model_validate_json(body)
-    except ValidationError:
-        raise QuoteMemError("invalid_request", "Conversation request is invalid") from None
+    return parsed(MemoryMessagesRequestV1, body, "Conversation")
 
 
 def _encode(value: list[object]) -> str:
@@ -522,14 +521,19 @@ class _Message:
         return (*span_sigma(first, first.byte_start), first.request_id, first.ordinal)
 
     @property
-    def live(self) -> bool:
-        """Whether a part is not erased."""
-        return any(part.state != "erased" for part in self.parts)
-
-    @property
     def at(self) -> int:
         """Its time: the first part's said time, else when the service received it."""
         return self.order[0]
+
+    @property
+    def said(self) -> bool:
+        """Whether `at` is when it was said."""
+        return self.parts[0].source_observed_at is not None
+
+    @property
+    def add(self) -> AddKey:
+        """The Add that brought it."""
+        return self.parts[0].session_id, self.parts[0].request_id
 
 
 @dataclass(frozen=True, slots=True)
@@ -567,7 +571,7 @@ class _Reading:
     def messages(self, session_id: str) -> list[_Message]:
         """A listed conversation's messages; ``invalid_request`` for any other."""
         messages = self.sessions.get(session_id)
-        if messages is None or not any(message.live for message in messages):
+        if messages is None:
             raise QuoteMemError("invalid_request", "No such conversation")
         return messages
 
@@ -740,7 +744,11 @@ class _Listed:
     handle: str
     first_at_ms: int
     last_at_ms: int
+    said: bool
+    """Whether the times are said times, and not when its messages were received."""
     messages: int
+    add: AddKey
+    """The Add of the first message it shows."""
     memory_ids: tuple[str, ...]
     runs: tuple[tuple[str | None, ...], ...]
     """Each message's text as runs (`_runs`); a processing message has none."""
@@ -835,9 +843,10 @@ class SourceCache:
             return self._kept is not None
 
 
-type ToolsOf = Callable[[Sequence[str]], Mapping[str, str]]
-"""The tool (client) that saved each of some listed memories, by memory id; a memory
-without a record is left out."""
+type ToolsOf = Callable[[Sequence[str], Sequence[AddKey]], Mapping[str | AddKey, str]]
+"""The tool that saved each of some listed memories, by memory id, and the one each of some
+Adds was imported from, as it is shown (`quotemem.core.tool_names.shown_tool`); what has no
+record is left out."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -928,9 +937,9 @@ def project(view: SessionsView | MessagesView | HeldPage | NeighbourhoodView, *,
       case, ``PrivacySnapshot.word_mask``).
     - A conversation list page: the filter matches the masked runs of each conversation, in
       list order, until the page and one more are found; each preview is cut from masked
-      runs; the tools that saved the listed memories (``tools``) are shown by
-      `quotemem.core.tool_names.shown_tool`: a known agent's id, else ``other``. The session
-      id the client sent is never returned or matched: it is a label that may hold
+      runs; ``tools`` names the tools that saved the listed memories, and those that the
+      page's conversations were imported from, as they are shown. The
+      session id the client sent is never returned or matched: it is a label that may hold
       forgotten words no reading can withhold.
 
     Both answers carry ``mark``, the digest of the view mark they were read under.
@@ -979,17 +988,19 @@ def project(view: SessionsView | MessagesView | HeldPage | NeighbourhoodView, *,
     page = found[:view.limit]
     last = page[-1] if page and len(found) > view.limit else None
     named = sorted({memory_id for entry in page for memory_id in entry.memory_ids})
-    saved: Mapping[str, str] = tools(named) if tools is not None and named else {}
+    saved: Mapping[str | AddKey, str] = {} if tools is None or not page else tools(
+        named, [entry.add for entry in page])
     return MemorySessionsV1(
         sessions=[SourceSessionV1(
             conversation=entry.handle,
             preview=[] if entry.lead is None else _preview(
                 [None if run is None else text(run) for run in entry.runs[entry.lead]]),
             first_at_ms=entry.first_at_ms, last_at_ms=entry.last_at_ms,
+            time_basis="said" if entry.said else "received",
             messages=entry.messages, memories=len(entry.memory_ids),
             memory_ids=list(entry.memory_ids),
-            tools=sorted({shown_tool(saved[memory_id]) for memory_id in entry.memory_ids
-                          if memory_id in saved}),
+            tools=sorted({saved[known] for known in (entry.add, *entry.memory_ids)
+                          if known in saved}),
         ) for entry in page],
         next_cursor=None if last is None else _encode([last.last_at_ms, last.handle]),
         pending_forget=view.listing.pending, view_mark=mark,
@@ -1065,10 +1076,8 @@ class SourceReading:
         return answers[0]
 
     def _hiding(self, root: RecallSnapshot, scope: ScopeV1, now: int) -> Hiding:
-        """What Search hides of the scope at this pinned read, and no less: a part that waits
-        for its review is hidden here with the early check off too (`scope_hiding`)."""
-        return scope_hiding(self._writer, root, scope, now=now, digest=self._shadow_key,
-                            reviewed_only=True)
+        """What Search hides of the scope at this pinned read (`scope_hiding`)."""
+        return scope_hiding(self._writer, root, scope, now=now, digest=self._shadow_key)
 
     def _reading(self, root: RecallSnapshot, scope: ScopeV1, now: int, hiding: Hiding,
                  ) -> _Reading:
@@ -1102,7 +1111,7 @@ class SourceReading:
         for row in rows:
             if (row.scope_kind, row.scope_id) != (scope.scope_kind, scope.scope_id):
                 raise QuoteMemError("service_unhealthy", "A part crossed its exact scope")
-            if any(span.whole_conversation for span in row.withheld_spans):
+            if row.state == "erased" or taken_whole(row.withheld_spans):
                 continue
             parts.setdefault((row.session_id, row.request_id, row.ordinal), []).append(row)
         sessions: dict[str, list[_Message]] = {}
@@ -1115,8 +1124,9 @@ class SourceReading:
 
     def held(self, request: HeldRequest, mask: Callable[[str], str] | None,
              origin: tuple[str, str] | None = None,
-             refs: frozenset[str] | None = None) -> SourceAnswer:
-        """Read only visible review locators. Apply the same test to an individual decision."""
+             refs: frozenset[str] | None = None, *, names: NameCheck = unchecked) -> SourceAnswer:
+        """Read only visible review locators. Apply the same test to an individual decision.
+        The tool of each is shown under ``names``."""
         scope = request.scope
         empty = HeldPage(total=0, limit=request.limit, next_offset=None, items=[])
 
@@ -1143,9 +1153,8 @@ class SourceReading:
                         continue
                     evidence = row["object_id"]
                     state = decisions(self._writer, scope.scope_id, evidence)
-                    details: Mapping[str, Any] = row.get("source_descriptor") or {}
-                    tool = (shown_tool(details["tool_name"]) if details.get("reviews")
-                            and details.get("tool_name") else state.tool)
+                    tool, _ = shown_tool(tool_of(self._writer.withheld_seal(), row, state),
+                                         None, names)
                     message, position = eligible[evidence]
                     head = message.parts[0]
                     for offset in positions(row, state):
@@ -1225,13 +1234,15 @@ class SourceReading:
                        if entry.state != "withheld"]
             if not visible:
                 continue
+            times = [message.at for message in visible if message.said]
+            said = bool(times)
+            times = times or [message.at for message in visible]
             memory_ids = sorted({memory_id for message in messages for part in message.parts
                                  for memory_id, _, _ in reading.quoted.get(part.object_id, ())})
             listed.append(_Listed(
                 handle=reading.handle(session),
-                first_at_ms=min(message.at for message in visible),
-                last_at_ms=max(message.at for message in visible), messages=len(messages),
-                memory_ids=tuple(memory_ids),
+                first_at_ms=min(times), last_at_ms=max(times), said=said,
+                messages=len(messages), add=visible[0].add, memory_ids=tuple(memory_ids),
                 runs=tuple(_runs(entry.pieces) for entry in rendered),
                 lead=_lead(rendered)))
         listed.sort(key=lambda entry: entry.key)
@@ -1436,19 +1447,18 @@ class SourceReading:
     @staticmethod
     def _message(reading: _Reading, message: _Message, position: int) -> SourceMessageV1:
         """One message as the view shows it (see the module docstring)."""
-        placed = [part for part in message.parts if part.state != "erased"]
         withheld = SourceMessageV1(
             position=position, role=None, speaker=None, said_at_ms=None, received_at_ms=None,
             utc_offset_minutes=None, state="withheld",
             pieces=[MessagePieceV1(text=None, withheld=True, memory_ids=[])], memory_ids=[])
         processing = any(part.state == "active" and part.route_state != "indexed"
-                         for part in placed)
-        if not placed or processing and any(part.object_id in reading.hidden for part in placed):
+                         for part in message.parts)
+        if processing and any(part.object_id in reading.hidden for part in message.parts):
             # A message still being processed shows only its role and times; one a forget or
             # a Search withholds any part of (every part while a forget is accepted) shows
             # nothing, not even those.
             return withheld
-        head = placed[0]
+        head = message.parts[0]
         if processing:
             return SourceMessageV1(
                 position=position, role=head.role, speaker=None,
@@ -1479,14 +1489,13 @@ class SourceReading:
         its shown text holds it, so a withheld label never names it."""
         wholes: dict[int, QuoteSpanV1] = {}
         for index, (message, entry) in enumerate(zip(messages, shown, strict=True)):
-            placed = [part for part in message.parts if part.state != "erased"]
-            if entry.state != "shown" or not placed:
+            if entry.state != "shown":
                 continue
-            low = min(part.byte_start for part in placed)
-            high = max(part.byte_end for part in placed)
+            low = min(part.byte_start for part in message.parts)
+            high = max(part.byte_end for part in message.parts)
             if low < high <= MAX_SPAN_BYTE:
-                wholes[index] = QuoteSpanV1(evidence_id=placed[0].object_id, byte_start=low,
-                                            byte_end=high)
+                wholes[index] = QuoteSpanV1(evidence_id=message.parts[0].object_id,
+                                            byte_start=low, byte_end=high)
         if not wholes:
             return shown
         found = quote_speakers(self._writer, reading.root, reading.scope,

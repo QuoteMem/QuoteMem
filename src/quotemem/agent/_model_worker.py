@@ -1,11 +1,16 @@
 """Supervise one llama-server with the lifetime of a pipe from QuoteMem.
 
-Run by absolute path with isolated Python. Only the selected port goes back to
-the service. The server gets no pipe handle whose presence could mask parent EOF.
+Run by absolute path with isolated Python. One line goes back to the service: the port the
+server listens on, or ``failed`` and why the server did not start. The server gets no pipe
+handle whose presence could mask parent EOF.
+
+The server is QuoteMem's pinned archive, unpacked afresh for every start, or a program of
+the person's own.
 """
 
 from __future__ import annotations
 
+import collections
 import os
 import subprocess
 import sys
@@ -13,17 +18,51 @@ import tarfile
 import tempfile
 import threading
 import zipfile
+from collections.abc import Iterable
+from contextlib import ExitStack
 from pathlib import Path
 
+_DLL_MISSING = 0xC0000135  # STATUS_DLL_NOT_FOUND, the exit code of a program Windows cannot load.
+_SHOWN = 300
 
-def _unpack(archive: Path, directory: Path) -> Path:
-    if archive.suffix == ".zip":
-        with zipfile.ZipFile(archive) as package:
-            package.extractall(directory)
-        return directory / "llama-server.exe"
-    with tarfile.open(archive) as package:
-        package.extractall(directory, filter="data")
-    return next(directory.glob("*/llama-server"))
+
+def _program(server: Path, stack: ExitStack) -> Path:
+    if server.name.endswith((".zip", ".tar.gz")):
+        directory = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=server.parent)))
+        if server.suffix == ".zip":
+            with zipfile.ZipFile(server) as package:
+                package.extractall(directory)
+            return directory / "llama-server.exe"
+        with tarfile.open(server) as package:
+            package.extractall(directory, filter="data")
+        return next(directory.glob("*/llama-server"))
+    return server
+
+
+def explain(lines: Iterable[str], code: int, hidden: Iterable[Path] = ()) -> str:
+    """Why a server ended before it listened, from what the system or the server printed.
+
+    Folder names in ``hidden`` are left out.
+    """
+    lines = [line for raw in lines if (line := raw.strip())]
+    versions = [line.split("version `", 1)[1].split("'", 1)[0] for line in lines
+                if "version `" in line and "' not found" in line]
+    if versions:
+        return ("the system libraries here are too old for it. It needs "
+                + ", ".join(dict.fromkeys(versions)))
+    for line in lines:
+        _, found, rest = line.partition("error while loading shared libraries: ")
+        if found:
+            return "a system library is missing: " + rest.split(":", 1)[0]
+    if code & 0xFFFFFFFF == _DLL_MISSING:
+        return "a Windows library is missing. Install the Microsoft Visual C++ x64 runtime"
+    if code < 0:
+        return f"the system stopped it (signal {-code}). Check the free memory"
+    errors = [line for line in lines if "error" in line.lower()] or lines
+    said = errors[-1] if errors else "it said nothing"
+    for folder in hidden:
+        said = said.replace(str(folder) + os.sep, "")
+    return f"it ended with code {code}: {said[:_SHOWN]}"
 
 
 def _watch(server: subprocess.Popen[bytes]) -> None:
@@ -38,34 +77,40 @@ def _watch(server: subprocess.Popen[bytes]) -> None:
                 server.kill()
 
 
-def run(archive: Path, weights: Path, model: str) -> None:
-    """Extract into a fresh directory every time, including offline starts."""
-    with tempfile.TemporaryDirectory(dir=archive.parent) as temporary:
-        binary = _unpack(archive, Path(temporary))
-        threads = str(min(os.cpu_count() or 1, 8))
-        args = [
-            str(binary), "-m", str(weights), "--alias", model, "--host", "127.0.0.1",
-            "--port", "0", "--embedding", "--pooling", "last", "--no-webui", "--no-slots",
-            "--parallel", "1", "-c", "8192", "-b", "8192", "-ub", "8192",
-            "--threads", threads, "--threads-batch", threads, "--no-warmup",
-        ]
-        with subprocess.Popen(
-            args, cwd=binary.parent, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT, close_fds=True,
-        ) as server:
-            threading.Thread(target=_watch, args=(server,), daemon=True).start()
-            assert server.stdout is not None
-            announced = False
-            for line in server.stdout:
-                if not announced and b"listening on http://127.0.0.1:" in line:
-                    port = line.split(b"http://127.0.0.1:")[1].split()[0].rstrip(b"/")
-                    try:
-                        number = int(port)
-                    except ValueError:
-                        continue
-                    print(number, flush=True)
+def _answer(line: str) -> None:
+    print(line.replace("\n", " "), flush=True)
+
+
+def run(server: Path, arguments: list[str]) -> None:
+    """Start the server with ``arguments`` until the pipe closes; none only tries it."""
+    with ExitStack() as stack:
+        binary = _program(server, stack)
+        tail: collections.deque[str] = collections.deque(maxlen=60)
+        announced = not arguments
+        try:
+            child = stack.enter_context(subprocess.Popen(
+                [str(binary), *(arguments or ["--version"])], cwd=binary.parent,
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                close_fds=True,
+            ))
+        except OSError as error:
+            return _answer(f"failed it cannot be run here: {error.strerror}")
+        threading.Thread(target=_watch, args=(child,), daemon=True).start()
+        assert child.stdout is not None
+        for raw in child.stdout:
+            if not announced and b"listening on http://127.0.0.1:" in raw:
+                port = raw.split(b"http://127.0.0.1:")[1].split()[0].rstrip(b"/")
+                if port.isdigit():
+                    _answer(str(int(port)))
                     announced = True
+            tail.append(raw.decode("utf-8", "replace"))
+        code = child.wait()
+        if not announced or (not arguments and code):
+            _answer("failed " + explain(tail, code, (binary.parent, *(
+                Path(value).parent for value in arguments[1:2]))))
+        elif not arguments:
+            _answer("0")
 
 
 if __name__ == "__main__":
-    run(Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3])
+    run(Path(sys.argv[1]), sys.argv[2:])

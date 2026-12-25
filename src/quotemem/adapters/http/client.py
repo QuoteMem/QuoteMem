@@ -22,7 +22,7 @@ import math
 import os
 import sys
 from pathlib import Path
-from typing import Literal, NamedTuple, cast, get_args
+from typing import Annotated, Literal, NamedTuple, cast, get_args
 
 import httpx
 from pydantic import Field, ValidationError
@@ -69,6 +69,7 @@ from quotemem.api.memory_forget import (
     MemoryForgetStatementRequestV1,
     MemoryForgetStatementResponseV1,
 )
+from quotemem.core.arguments import wait_seconds
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.identity import canonical_json, integrity_digest
 from quotemem.core.request_budget import PLATFORM_REQUEST_TIMEOUT_SECONDS
@@ -133,12 +134,26 @@ class _PhotoFate(StrictModel):
     added_ms: int
 
 
+class _Mention(StrictModel):
+    memory_id: str
+    statement: str
+
+
+class _Said(StrictModel):
+    """What the product server adds from the user's listing at delivery."""
+
+    still_mentions: list[_Mention] = Field(
+        default_factory=list[_Mention], exclude_if=lambda value: not value)
+    still_mentions_more: int | None = Field(
+        default=None, ge=1, exclude_if=lambda value: value is None)
+
+
 class _Preview(StrictModel):
     photo_fates: list[_PhotoFate] = Field(default_factory=list[_PhotoFate])
     photo_notice: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
-class _Report(StrictModel):
+class _Report(_Said):
     photos_removed: int | None = Field(default=None, ge=0, exclude_if=lambda value: value is None)
     photo_notice: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
@@ -152,10 +167,6 @@ class _ByIdPreview(_Preview, MemoryForgetPreparedV2):
 MemoryForgetStatementPreparedV1.model_rebuild()
 
 
-class _ByStatementPreview(_Preview, MemoryForgetStatementPreparedV1):
-    pass
-
-
 class _ByIdReport(_Report, MemoryForgetResponseV2):
     pass
 
@@ -166,6 +177,11 @@ class _ByIdReportV3(_Report, MemoryForgetResponseV3):
 
 class _ByStatementReport(_Report, MemoryForgetStatementResponseV1):
     pass
+
+
+class _ByStatementPreview(_Preview, _Said, MemoryForgetStatementPreparedV1):
+    receipt: Annotated[  # pyright: ignore[reportIncompatibleVariableOverride]
+        _ByStatementReport | None, Field(exclude_if=lambda value: value is None)] = None
 
 
 class _PhotosPending(StrictModel):
@@ -409,7 +425,8 @@ def main() -> int:
     parser.add_argument("--server", choices=get_args(Server), default="bench",
                         help="bench: quotemem bench serve routes; agent: quotemem serve routes")
     parser.add_argument("--request", type=Path, required=True)
-    parser.add_argument("--timeout-seconds", type=float, default=PLATFORM_REQUEST_TIMEOUT_SECONDS)
+    parser.add_argument("--timeout-seconds", type=wait_seconds,
+                        default=PLATFORM_REQUEST_TIMEOUT_SECONDS)
     options = parser.parse_args()
     try:
         endpoint = httpx.URL(options.url)

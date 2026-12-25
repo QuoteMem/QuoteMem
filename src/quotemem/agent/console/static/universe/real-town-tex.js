@@ -1,4 +1,4 @@
-/* QuoteMem memory universe: the real skin's town surfaces (imported by real-town.js only).
+/* The real skin's town surfaces (imported by real-town.js only).
 
    Every surface of the town is computed here at load time from seeded, tileable noise: no image
    files. Each surface is one layer of two texture arrays: its colour (sRGB) and its relief and
@@ -20,7 +20,7 @@ export const TILE = Object.freeze({
   zinc: 2.0, gravel: 2.0, granite: 1.2, paint: 1.0, louvre: 0.6, fabric: 1.0, garden: 3.0, macro: 64.0,
 });
 
-/* Seeded, periodic value noise ------------------------------------------------------------- */
+/* Seeded, periodic value noise ---- */
 function hash3(x, y, s) {
   let h = (Math.imul(x, 374761393) + Math.imul(y, 668265263) + Math.imul(s, 1442695041)) | 0;
   h = Math.imul(h ^ (h >>> 13), 1274126177);
@@ -61,7 +61,7 @@ const cell = (i, j, s) => hash3(i, j, s + 7919);
 const clamp01 = (x) => (x < 0 ? 0 : x > 1 ? 1 : x);
 const smooth = (a, b, x) => { const t = clamp01((x - a) / (b - a)); return t * t * (3 - 2 * t); };
 
-/* The layers: each returns [r, g, b, height, roughness] for a point (u, v) of its tile -------- */
+/* The layers: each returns [r, g, b, height, roughness] for a point (u, v) of its tile ---- */
 // a running-bond grid: column, row and the position inside the unit (0..1 each)
 function bond(u, v, cols, rows, stagger = 0.5) {
   const row = Math.floor(v * rows);
@@ -253,7 +253,7 @@ const NORMAL_STRENGTH = Object.freeze({
   zinc: 1.4, gravel: 2.0, granite: 1.0, paint: 0.6, louvre: 3.0, fabric: 0.8, garden: 1.2, macro: 0,
 });
 
-/* The texture data ------------------------------------------------------------------------- */
+/* The texture data ---- */
 // size: texels per layer side (a power of two); every byte depends on size and seed only
 export function townTextureData({ size = 256, seed = 11 } = {}) {
   const S = size; const P = S * S; const L = LAYERS.length;

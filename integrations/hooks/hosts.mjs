@@ -93,6 +93,8 @@ function gemini(input, eventArg) {
       // was already closed by the first AfterAgent.
       if (input.stop_hook_active === true) return ignore('continuation');
       return { action: 'reply', event, session, turn: null, text: text(input.prompt_response), completed: true };
+    case 'PreCompress':
+      return { action: 'compact', event, session };
     case 'SessionEnd':
       return { action: 'end', event, session };
     default:
@@ -173,8 +175,11 @@ function goose(input, eventArg) {
   const session = id(input?.session_id);
   if (!session) return ignore('no session');
   switch (event) {
-    case 'UserPromptSubmit':
-      return { action: 'prompt', event, session, turn: null, text: text(input.message) ?? text(input.prompt) ?? '' };
+    case 'UserPromptSubmit': {
+      const said = text(input.message) ?? text(input.prompt) ?? '';
+      // The task that goose gives a side agent begins with the id of the side agent's own session.
+      return { action: 'prompt', event, session, turn: null, text: said, subagent: said.startsWith(`Subagent ID: ${session}`) };
+    }
     case 'Stop':
       return { action: 'reply', event, session, turn: null, text: text(input.last_assistant_message), completed: true };
     case 'SessionEnd':

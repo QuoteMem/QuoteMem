@@ -72,15 +72,6 @@ class Reference:
 
 
 @dataclass(frozen=True)
-class ScopeMembership:
-    """Expose an authorized scope locator for privacy reverse lookup."""
-
-    path: str
-    scope_id: str
-    spec: ScopeMembershipSpec
-
-
-@dataclass(frozen=True)
 class TextLeaf:
     """One string a content scan inspects, located by its content-free schema path."""
 
@@ -320,7 +311,8 @@ class _ValueDeclaration:
     ignored: bool
     args: tuple[Any, ...]
     origin: Any
-    specs: tuple[RefSpec | None, ScopeMembershipSpec | None] | None = None
+    ref: RefSpec | None = None
+    ref_read: bool = False
     prune_plan: _ReferenceFreePlan | None = None
     prune_prepared: bool = False
 
@@ -440,7 +432,6 @@ def _walk_values(
     metadata: list[Any],
     path: str,
     references: list[Reference],
-    memberships: list[ScopeMembership],
     declarations: dict[tuple[int, tuple[int, ...]], _ValueDeclaration],
 ) -> None:
     if value is None:
@@ -464,7 +455,7 @@ def _walk_values(
     if origin in (Union, types.UnionType):
         candidate = _union_arm(value, args)
         if candidate is not None:
-            _walk_values(value, candidate, metadata, path, references, memberships, declarations)
+            _walk_values(value, candidate, metadata, path, references, declarations)
             return
     if not declaration.prune_prepared:
         declaration.prune_plan = _reference_free_plan(annotation, metadata)
@@ -473,17 +464,13 @@ def _walk_values(
             and _matches_reference_free(value, declaration.prune_plan)):
         return
     # Union-arm, derived and opaque rules must resolve first. Eagerly validating
-    # these specs would reject metadata on branches the original walk ignores.
-    if declaration.specs is None:
-        ref: RefSpec | None = _one(metadata, RefSpec)
-        member: ScopeMembershipSpec | None = _one(metadata, ScopeMembershipSpec)
-        declaration.specs = (ref, member)
-    ref, member = declaration.specs
+    # the reference spec would reject metadata on branches the original walk ignores.
+    if not declaration.ref_read:
+        declaration.ref = _one(metadata, RefSpec)
+        declaration.ref_read = True
     if isinstance(value, str):
-        if ref is not None:
-            references.append(Reference(path, value, ref))
-        if member is not None:
-            memberships.append(ScopeMembership(path, value, member))
+        if declaration.ref is not None:
+            references.append(Reference(path, value, declaration.ref))
         return
     if isinstance(value, BaseModel):
         for name, field in type(value).model_fields.items():
@@ -493,7 +480,6 @@ def _walk_values(
                 list(field.metadata),
                 f"{path}.{name}" if path else name,
                 references,
-                memberships,
                 declarations,
             )
         return
@@ -510,30 +496,19 @@ def _walk_values(
                 if leaf in walked_leaves:
                     continue
                 walked_leaves.add(leaf)
-            _walk_values(
-                item, child, metadata, f"{path}[{index}]", references, memberships, declarations,
-            )
+            _walk_values(item, child, metadata, f"{path}[{index}]", references, declarations)
     elif isinstance(value, dict):
         key_type, child = args if len(args) == 2 else (Any, Any)
         for key, item in cast(dict[Any, Any], value).items():
-            _walk_values(key, key_type, [], f"{path}{{key}}", references, memberships, declarations)
-            _walk_values(
-                item, child, metadata, f"{path}{{{key}}}", references, memberships, declarations,
-            )
+            _walk_values(key, key_type, [], f"{path}{{key}}", references, declarations)
+            _walk_values(item, child, metadata, f"{path}{{{key}}}", references, declarations)
 
 
 def extract_references(model: StrictModel) -> tuple[Reference, ...]:
     """Extract authoritative references without reading a handwritten path list."""
     references: list[Reference] = []
-    _walk_values(model, type(model), [], "", references, [], {})
+    _walk_values(model, type(model), [], "", references, {})
     return tuple(references)
-
-
-def extract_scope_memberships(model: StrictModel) -> tuple[ScopeMembership, ...]:
-    """Extract only explicitly declared authorization scope paths."""
-    memberships: list[ScopeMembership] = []
-    _walk_values(model, type(model), [], "", [], memberships, {})
-    return tuple(memberships)
 
 
 def extract_text_leaves(value: object) -> Iterator[TextLeaf]:

@@ -10,7 +10,9 @@ controller, even after a crash between its commit and the cursor write.
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Sequence
 from contextlib import ExitStack
+from functools import cache, partial
 from itertools import starmap
 from typing import TYPE_CHECKING, Final
 
@@ -31,29 +33,35 @@ from quotemem.api.memory_many import (
     SelectedSpanV1,
 )
 from quotemem.core import privacy_epoch
-from quotemem.core.controls import ForgetSeriesV1
+from quotemem.core.controls import SELECTED_IDS, ForgetSeriesV1
 from quotemem.core.entities import USER, MemorySnapshotV2, QuoteSpanV1, given_naming
 from quotemem.core.errors import QuoteMemError
-from quotemem.core.forget import ForgetRemainV1
+from quotemem.core.forget import ForgetRemainV1, TopicSearchV1
 from quotemem.core.forget_consent import ItemRef
-from quotemem.core.forget_outcome import INCOMPLETE, VERIFIED
-from quotemem.core.forget_state import ForgetIntentV1
+from quotemem.core.forget_outcome import INCOMPLETE, VERIFIED, Finding
+from quotemem.core.forget_receipts import StayV1
+from quotemem.core.forget_state import INTENT_TTL_MS, ForgetIntentV1
 from quotemem.core.forgotten_names import written_form
 from quotemem.core.identity import ContentBindingDigest, integrity_digest, new_ulid
 from quotemem.core.query import ScopeV1
+from quotemem.forget.account import FORGOTTEN, PARTLY, Account
+from quotemem.forget.request_record import Unread
 from quotemem.forget_kernel.surfaces import one_reading
 from quotemem.providers.auth import PrincipalGrant
 from quotemem.service import forget_hooks
 from quotemem.service.forget_evidence import _active_original, readable_pieces
 from quotemem.service.forget_outcome import (
+    NOT_CHECKED,
     Before,
     answer_remains,
     from_selection,
+    places,
     references,
     refused_outcome,
+    told_remains,
 )
 from quotemem.service.forget_parts import applying_parts
-from quotemem.service.forget_preview import ShownRow, selected_sources, within_sources
+from quotemem.service.forget_preview import ShownRow, within_sources
 from quotemem.service.forget_sequence import armed_run
 from quotemem.store.consent import PlanExceeds
 from quotemem.store.entity_ops import requoted_from
@@ -62,6 +70,7 @@ from quotemem.store.forget_run import ForgetOutcome
 
 if TYPE_CHECKING:
     from quotemem.service.forget import ForgetService
+    from quotemem.service.forget_kept import ClauseReadings
 
 
 def _grounded_name(
@@ -97,6 +106,10 @@ class _Step(BaseModel):
     cover: tuple[QuoteSpanV1, ...] = ()
     tells: tuple[ItemRef, ...] = ()
     """The memories the preview found still telling this member's fact."""
+    unseen: tuple[QuoteSpanV1, ...] = ()
+    """The sentences the preview left open about it."""
+    search: TopicSearchV1 | None = None
+    """How far its readers got among the others."""
     shared: set[str] = set()
     losses: set[str] = set()
     kept: tuple[forget_hooks.SpanRef, ...] = ()
@@ -116,16 +129,18 @@ class _Selection(BaseModel):
 
 
 _LEFT_ALONE: Final = frozenset({"consent_exceeded", "consent_refused", "operation_conflict"})
-"""Refusals of one member that change nothing: the admission's, before its first write."""
+"""Refusals of one member that another try would meet again: the admission's, before its first
+write, and that of a forget that ended on its way."""
+
+
+def _references(rows: Iterable[ForgetRemainV1]) -> tuple[forget_hooks.RemainRef, ...]:
+    """What an answer names, as the checks name it."""
+    return tuple(forget_hooks.RemainRef(row.surface, row.row_ref, row.kind, row.count, row.part_id)
+                 for row in rows)
 
 
 def _key(scope: ScopeV1, confirmation: MemoryManyConfirmV1) -> str:
-    return f"forget_series:{scope.scope_id}:ids.{confirmation.selection}"
-
-
-def _left(step: _Step) -> list[ForgetRemainV1]:
-    """A refused member stays as it was, and the answer names it."""
-    return [ForgetRemainV1(surface="memory", row_ref=step.request.memory_id, kind="readable")]
+    return f"forget_series:{scope.scope_id}:{SELECTED_IDS}{confirmation.selection}"
 
 
 class GroupedForget:
@@ -139,7 +154,7 @@ class GroupedForget:
 
     @staticmethod
     def owns(key: str) -> bool:
-        return key.rsplit(":", 1)[1].startswith("ids.")
+        return key.rsplit(":", 1)[1].startswith(SELECTED_IDS)
 
     def _check(self, scope: ScopeV1, request: MemoryManyPrepareV1) -> None:
         entries = request.memory_ids
@@ -244,8 +259,12 @@ class GroupedForget:
         steps: list[_Step] = []
         edits: list[OfferedEditV1] = []
         expiries: list[int] = []
+        stays: list[StayV1] = []
         ids = [entry.memory_id for entry in request.memory_ids]
         reserved = set(ids)
+        # One reading of the store answers for every member.
+        readings: ClauseReadings = {}
+        shares = cache(partial(service._shares, scope, request.reword, ids))
         for entry in request.memory_ids:
             head = heads.get(entry.memory_id)
             if head is None:
@@ -257,8 +276,11 @@ class GroupedForget:
                 schema_version=1, user_id=request.user_id, request_id=request.request_id,
                 client_session_id=request.client_session_id, memory_id=entry.memory_id,
                 expected_revision_id=entry.expected_revision_id, reword=request.reword)
+            unresolved: list[QuoteSpanV1] = []
+            searches: list[TopicSearchV1 | None] = []
             prepared, restating, tells = service._draft_memory(
-                scope, grant, single, selection=reserved)
+                scope, grant, single, selection=reserved, shares=shares,
+                unresolved=unresolved, stays=stays, searches=searches, readings=readings)
             reserved.update(edit.memory_id for edit in prepared.edits)
             edits.extend(prepared.edits)
             expiries.append(prepared.expires_at)
@@ -269,7 +291,8 @@ class GroupedForget:
             # Exactly the chosen memories go. Another one that repeats the fact, or that
             # replaced it, stays, and the answer names it.
             steps.append(_Step(
-                request=target, before=before, restating=list(restating), tells=tells))
+                request=target, before=before, restating=list(restating), tells=tells,
+                unseen=tuple(unresolved), search=TopicSearchV1.told(searches)))
         for step in steps:
             step.tells = tuple(row for row in step.tells if row.memory_id not in request.reword)
         fixed = {row.memory_id for step in steps for row in step.tells} - reserved
@@ -279,13 +302,18 @@ class GroupedForget:
         # A surviving support group for one cut can itself go with another.
         # Compute the combined cut with every selected head absent as a keeper.
         repeats = [span for step in steps for span in step.restating]
-        _, proposed = service._owner.preview_plan(
-            scope, ids, allowed=frozenset(), listed=frozenset(ids), restating=repeats)
         by_item: dict[str, tuple[QuoteSpanV1, ...]] = {}
-        cuts = selected_sources(self.writer, service._owner, scope, ids, proposed,
-                                repeats=repeats, edits=request.reword, by_item=by_item)
+        settled = service._selection_cuts(
+            scope, request.reword, repeats, ids, by_item, readings=readings)
+        cuts = settled.withheld
+        stays = [*settled.stays, *stays]
+        kept = [stay.span for stay in stays]
         for step in steps:
+            mid = step.request.memory_id
             step.restating = list(within_sources(step.restating, cuts))
+            step.unseen = service._left_open(
+                scope, mid, step.unseen, (*by_item.get(mid, ()), *step.restating, *kept),
+                (*cuts, *kept))
         confirmation = MemoryManyConfirmV1(
             schema_version=1, user_id=request.user_id, request_id=request.request_id,
             client_session_id=request.client_session_id, memory_ids=request.memory_ids,
@@ -308,7 +336,10 @@ class GroupedForget:
                       for row in chosen]
             request_record = self.series.previews.show(
                 scope, grant, key=confirmation.selection, rows=shown, expires=record.expires,
-                sources=tuple(span for step in steps for span in step.restating), exact=True)
+                sources=tuple(span for step in steps for span in step.restating), exact=True,
+                stays=stays, supported=settled.supported,
+                search=TopicSearchV1.told(step.search for step in steps),
+                unseen=tuple(dict.fromkeys(span for step in steps for span in step.unseen)))
             self.series._save(key, 0, record, _Selection(
                 confirmation=confirmation, epoch=marks[1], steps=steps,
                 request=request_record))
@@ -353,8 +384,7 @@ class GroupedForget:
         if record.started is None:
             if record.expires <= self.service._now():
                 self.store.delete([key])
-            return False
-        if record.result or record.remains:
+        if not record.unfinished(key):
             return False
         self._hold(key, _Selection.model_validate_json(self._open(key, record)))
         return True
@@ -362,7 +392,7 @@ class GroupedForget:
     def resume(self, key: str) -> None:
         with self.store.locked():
             _, record = self.series._read(key)
-            if record.started is None or record.result or record.remains:
+            if not record.unfinished(key):
                 return
             work = _Selection.model_validate_json(self._open(key, record))
         self.confirm(work.confirmation)
@@ -399,6 +429,30 @@ class GroupedForget:
             self.service._purge_early(scope)
             return self._run(scope, key, version, record, work, answering_add=answering_add)
 
+    def again(self, request: MemoryManyConfirmV1) -> MemoryManyResponseV1:
+        """The stored answer after a later sweep took values wherever they stood: of the places
+        it names, those that can still be read."""
+        answer = self.confirm(request)
+        scope, _ = self.service._scope(request.user_id)
+        record = self.series.previews.confirmed(scope, None, key=request.selection)
+        if answer.status == VERIFIED or not record:
+            return answer
+        named = _references(row for outcome in answer.outcomes for row in outcome.remains)
+        account = self.service._memory_account(
+            scope, record, [row for row in named if not places(self.writer, [row]).left])
+        left = {(place.memory_id, place.evidence_id) for place in account.left}
+        outcomes: list[ManyOutcomeV1] = []
+        for outcome in answer.outcomes:
+            remains = [row for row in outcome.remains if all(
+                (place.memory_id, place.evidence_id) in left
+                for place in places(self.writer, _references([row])).left)]
+            outcomes.append(outcome.model_copy(update={
+                "remains": remains, "status": INCOMPLETE if remains else VERIFIED}))
+        clear = account.complete and all(row.status == VERIFIED for row in outcomes)
+        return answer.model_copy(update={
+            "status": VERIFIED if clear else INCOMPLETE, "outcomes": outcomes,
+            "account": account.public})
+
     def _run(self, scope: ScopeV1, key: str, version: int, record: ForgetSeriesV1,
              work: _Selection, *, answering_add: bool) -> MemoryManyResponseV1:
         """Run the accepted selection as one operation for its readers.
@@ -410,18 +464,14 @@ class GroupedForget:
         those readings already follow by the Writer's row proofs within a single forget.
         So the whole selection shares them; a member's steps join them. What its sweeps
         and checks derive of the scope's messages is kept the same way, until the next
-        erasure advances the privacy epoch (``privacy_epoch.operation``).
+        erasure advances the privacy epoch (``Writer.reading_revisions``).
         """
-        from quotemem.service.forget_statement import _read_once
-
-        with privacy_epoch.operation(), self.writer.reading_revisions(), _read_once():
+        with self.series.unfinished(key), self.writer.reading_revisions():
             return self._members(scope, key, version, record, work,
                                  answering_add=answering_add)
 
     def _members(self, scope: ScopeV1, key: str, version: int, record: ForgetSeriesV1,
                  work: _Selection, *, answering_add: bool) -> MemoryManyResponseV1:
-        from quotemem.service.forget_statement import _read_once
-
         started = record.started
         assert started is not None
         gate = gate_for(self.writer)
@@ -444,52 +494,55 @@ class GroupedForget:
             _, grant = self.service._scope(work.confirmation.user_id)
             if record.principal != integrity_digest(grant.principal_id):
                 raise QuoteMemError("scope_denied", "The selection grant changed")
-            with self.store.locked():
-                if work.intent is not None:
-                    # A stopped service may have persisted the page just before
-                    # admission. Only an unconsumed, timed-out intent needs renewal.
-                    raw = self.store.read(work.intent)
-                    if raw is None:
-                        raise QuoteMemError("operation_conflict", "The page intent is missing")
-                    intent = ForgetIntentV1.model_validate(raw[1])
-                    if intent.controller_run_id is None and (
-                            self.service._now() >= intent.expires_at):
-                        work.intent = None
-                if work.intent is None:
+            # The scope's turn comes before the store's lock: nobody waits for it under
+            # that lock. One member holds it from its admission to its last write.
+            with self.service._owner.erasure_turn(scope):
+                with self.store.locked():
+                    if work.intent is not None:
+                        # A stopped service may have persisted the page just before
+                        # admission. Only an unconsumed, timed-out intent needs renewal.
+                        raw = self.store.read(work.intent)
+                        if raw is None:
+                            raise QuoteMemError("operation_conflict", "The page intent is missing")
+                        intent = ForgetIntentV1.model_validate(raw[1])
+                        if intent.controller_run_id is None and (
+                                self.service._now() >= intent.expires_at):
+                            work.intent = None
+                    if work.intent is None:
+                        try:
+                            work.intent = self._intent(
+                                scope, grant, work.request, step, started, workers)
+                        except QuoteMemError as error:
+                            if error.code not in _LEFT_ALONE:
+                                raise
+                            step.refused = self._left(step)
+                        if work.intent:
+                            version += 1
+                            self.series._save(key, version, record, work)
+                # A preceding target can take a second one as a restatement. It still has
+                # its original wish and witnesses, and gets the same final check.
+                if work.intent:
                     try:
-                        work.intent = self._intent(
-                            scope, grant, work.request, step, started, workers)
+                        with (self.writer.reading_revisions(),
+                              self.service._owner.refusing(work.intent), ExitStack() as parts,
+                              forget_hooks.applying(), armed_run(
+                                  self.writer, self.service._owner, scope, route="by_id",
+                                  plan_ref=step.request.intent_key, clock=self.service._now)):
+                            try:
+                                step.applied, step.cover, step.shared = self.service._apply_memory(
+                                    scope, grant, step.request, step.before, work.intent, parts)
+                            except PlanExceeds as exceeds:
+                                raise forget_hooks.Refusal("bundled") from exceeds
+                            step.findings = forget_hooks.applied_remains()
+                    except forget_hooks.Refusal as refused:
+                        outcome = refused_outcome(refused, "memory", step.request.memory_id)
+                        step.refused = answer_remains(references(outcome.remains))
                     except QuoteMemError as error:
                         if error.code not in _LEFT_ALONE:
                             raise
-                        step.refused = _left(step)
-                    if work.intent:
-                        version += 1
-                        self.series._save(key, version, record, work)
-            # A preceding target can take a second one as a restatement. It still has
-            # its original wish and witnesses, and gets the same final check.
-            if work.intent:
-                try:
-                    with (self.writer.reading_revisions(), _read_once(),
-                          self.service._owner.refusing(work.intent), ExitStack() as parts,
-                          forget_hooks.applying(), armed_run(
-                              self.writer, self.service._owner, scope, route="by_id",
-                              plan_ref=step.request.intent_key, clock=self.service._now)):
-                        try:
-                            step.applied, step.cover, step.shared = self.service._apply_memory(
-                                scope, grant, step.request, step.before, work.intent, parts)
-                        except PlanExceeds as exceeds:
-                            raise forget_hooks.Refusal("bundled") from exceeds
-                        step.findings = forget_hooks.applied_remains()
-                except forget_hooks.Refusal as refused:
-                    outcome = refused_outcome(refused, "memory", step.request.memory_id)
-                    step.refused = answer_remains(references(outcome.remains))
-                except QuoteMemError as error:
-                    if error.code not in _LEFT_ALONE:
-                        raise
-                    # Nothing of this member was written. The others go on, and the
-                    # selection ends: it never stays open with the page barred.
-                    step.refused = _left(step)
+                        # The others go on, and the selection ends: it never stays open with
+                        # the page barred.
+                        step.refused = self._left(step)
             if step.applied is not None:
                 workers.add(step.applied.receipt.worker_token)
             work.intent = None
@@ -507,29 +560,36 @@ class GroupedForget:
             handoff()
             if self.series.stop.is_set():
                 raise QuoteMemError("service_unhealthy", "The service is stopping")
-            with (self.writer.reading_revisions(), _read_once(), forget_hooks.applying(),
+            with (self.writer.reading_revisions(), forget_hooks.applying(),
                   applying_parts(step.before.reading), armed_run(
                       self.writer, self.service._owner, scope, route="by_id",
                       plan_ref=step.request.intent_key, clock=self.service._now)):
                 forget_hooks.applied(step.findings)
-                step.before, step.losses, step.kept = self.service._sweep_memory(
+                step.before, step.losses, step.kept, unread = self.service._sweep_memory(
                     scope, step.request, step.before, started, step.applied, step.cover,
-                    step.shared, enforces=started)
+                    step.shared, asked_at=record.expires - INTENT_TTL_MS, enforces=started,
+                    unread=Unread(step.unseen, step.search))
+                step.unseen, step.search = unread.places, unread.search
                 step.findings = forget_hooks.applied_remains()
         # Never let our own temporary read barrier supply evidence of erasure.
         gate.series(scope.scope_id, key, Withheld())
         # Every member is checked against the same final state: one reading of it.
-        with self.writer.reading_revisions(), _read_once(), one_reading():
-            outcomes = [self._judge(scope, step) for step in work.steps]
-        clear = all(outcome.status == VERIFIED for outcome in outcomes)
+        with self.writer.reading_revisions(), one_reading():
+            found = [self._found(scope, step) for step in work.steps]
+            account = self.service._memory_account(
+                scope, work.request, [row for rows in found for row in rows], unread=Unread(
+                    tuple(dict.fromkeys(span for step in work.steps for span in step.unseen)),
+                    TopicSearchV1.told(step.search for step in work.steps)))
+        outcomes = [self._outcome(step, rows, account)
+                    for step, rows in zip(work.steps, found, strict=True)]
+        clear = account.complete and all(row.status == VERIFIED for row in outcomes)
         answer = MemoryManyResponseV1(
             request_digest=integrity_digest(work.confirmation.model_dump(mode="json")),
-            status=VERIFIED if clear else INCOMPLETE, outcomes=outcomes)
+            status=VERIFIED if clear else INCOMPLETE, outcomes=outcomes, account=account.public)
         with self.store.locked():
             done = record.model_copy(update={"result": VERIFIED if clear else None,
                                              "remains": not clear})
             self.series._save(key, version + 1, done, answer)
-            self.series.previews.close(scope, [work.request], done=clear)
             self.service._lift_early(scope, key)
         return answer
 
@@ -584,20 +644,36 @@ class GroupedForget:
             })
         return intent.intent_key
 
-    def _judge(self, scope: ScopeV1, step: _Step) -> ManyOutcomeV1:
-        target = step.request
-        if step.refused is None:
-            with forget_hooks.applying():
-                forget_hooks.applied(step.findings)
-                result = self.service._judge_memory(
-                    scope, target, step.before, step.losses, step.kept, tells=step.tells)
-            remains = answer_remains(references(result.remains))
-            if result.status == VERIFIED and self.writer.get_row(
-                    "item", target.memory_id) is None:
-                return ManyOutcomeV1(memory_id=target.memory_id, status=VERIFIED, remains=[])
-        else:
-            remains = step.refused
+    def _left(self, step: _Step) -> list[ForgetRemainV1]:
+        """What the answer names of a refused member: the memory that stays, or, where its
+        forget took it before it ended, that nothing checked the rest."""
+        target = step.request.memory_id
+        return [ForgetRemainV1(surface="memory", row_ref=target, kind="readable")] if (
+            self.writer.get_row("item", target)) else answer_remains([NOT_CHECKED])
+
+    def _found(self, scope: ScopeV1,
+               step: _Step) -> tuple[Finding | forget_hooks.RemainRef, ...]:
+        """What the checks of one member found in the final state."""
+        if step.refused is not None:
+            return _references(step.refused)
+        with forget_hooks.applying():
+            forget_hooks.applied(step.findings)
+            return self.service._judge_memory(
+                scope, step.request, step.before, step.losses, step.kept,
+                tells=step.tells, unseen=step.unseen).remains
+
+    def _outcome(self, step: _Step, found: Sequence[Finding | forget_hooks.RemainRef],
+                 account: Account) -> ManyOutcomeV1:
+        """A member's share of the account of the selection."""
+        target = step.request.memory_id
+        mine = places(self.writer, found)
+        own = {(place.memory_id, place.evidence_id) for place in mine.left}
+        left = tuple(place for place in account.left if place.memory_id == target
+                     or (place.memory_id, place.evidence_id) in own)
+        remains = answer_remains(told_remains(
+            Account(PARTLY if left or mine.stop else FORGOTTEN, mine.stop, left=left), found))
+        gone = step.refused is None and self.writer.get_row("item", target) is None
         return ManyOutcomeV1(
-            memory_id=target.memory_id, status=INCOMPLETE,
-            remains=remains or [ForgetRemainV1(surface="memory", row_ref=target.memory_id,
-                                               kind="unchecked")])
+            memory_id=target, status=VERIFIED if gone and not remains else INCOMPLETE,
+            remains=remains or ([] if gone else [ForgetRemainV1(
+                surface="memory", row_ref=target, kind="unchecked")]))

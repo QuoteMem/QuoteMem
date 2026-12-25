@@ -13,8 +13,9 @@ from typing import Final
 
 from quotemem.agent.place_models.service import PlaceModels
 from quotemem.agent.place_models.vault import VaultError
+from quotemem.core import service_log
 
-__all__ = ["BODY_LIMIT", "CHANGING", "ERROR_STATUS", "GLB_ROUTE", "LIST_ROUTE", "ROUTES",
+__all__ = ["BODY_LIMIT", "ERROR_STATUS", "GLB_ROUTE", "LIST_ROUTE", "ROUTES",
            "answer", "error_body"]
 
 type Handler = Callable[[PlaceModels, str, Mapping[str, object]], dict[str, object]]
@@ -87,16 +88,15 @@ ROUTES: Final[Mapping[str, Handler]] = {
 ACCEPTED: Final = frozenset({"place-model/start", "place-model/restart",
                              "place-model/engine/install"})
 """The routes that answer 202."""
-CHANGING: Final = frozenset(ROUTES) - {LIST_ROUTE, "place-model/job", "place-model/engine"}
-"""The routes that change something (logged with counts only)."""
 ERROR_STATUS: Final[Mapping[str, int]] = {
     "invalid_request": 400, "capture_not_found": 404, "model_not_found": 404,
     "job_not_found": 404, "place_not_found": 404, "photo_not_found": 404,
     "job_finished": 409, "capture_busy": 409, "too_many_photos": 409,
     "model_space_full": 409, "engine_busy": 409, "upload_finishing": 409,
     "service_stopping": 409,
-    "photo_too_large": 413,
+    "photo_too_large": 413, "model_too_large": 413,
     "photo_type_refused": 422, "photo_unreadable": 422, "photo_size_refused": 422,
+    "model_invalid": 422,
     "too_few_photos": 422, "engine_not_ready": 422, "download_not_confirmed": 422,
     "engine_file_refused": 422,
     "store_unavailable": 503,
@@ -115,7 +115,8 @@ def answer(models: PlaceModels, user: str, route: str,
         result = ROUTES[route](models, user, request)
     except VaultError as error:
         return ERROR_STATUS.get(error.code, 503), error_body(error)
-    except (OSError, sqlite3.Error):
+    except (OSError, sqlite3.Error) as error:
+        service_log.hidden(error)
         return 503, {"code": "store_unavailable",
                      "message": "The place models cannot be read now"}
     return (202 if route in ACCEPTED else 200), result

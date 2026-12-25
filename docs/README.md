@@ -1,10 +1,8 @@
 # QuoteMem documentation
 
-**0.6.1 starts with an empty folder. Import your conversations.**
-
-[Start fresh](service.md#start-fresh) before replacing an earlier installation.
-Read [how to import saved chats](service.md#import-past-conversations)
-and [what to check after a forget](forgetting.md#before-you-confirm).
+**Upgrading?** From 0.6.1 or later, keep your folder and
+[update QuoteMem](agents.md#update-quotemem). From 0.6.0 or earlier,
+[start fresh](service.md#start-fresh).
 
 QuoteMem is an auditable long-term memory service for conversational agents.
 QuoteMem stores memories in English, whatever language you write in.
@@ -65,10 +63,11 @@ the conversation.
 |---|---|
 | [A conversation, step by step](how-it-works.md) | How a move, a correction and a forget change what an agent can recall |
 | [How QuoteMem works](architecture.md) | A store's files and tables, an Add, reads, forgets |
-| [Run the memory service](service.md) | Install, `quotemem serve`, the HTTP routes |
+| [Run the memory service](service.md) | Install, `quotemem serve`, the HTTP routes, the memory console, the phone, datasets, past chats, the cloud copy, reporting a problem |
 | [Configuration](configuration.md) | The review, and every setting of `quotemem serve` and `quotemem bench serve` |
 | [Forgetting](forgetting.md) | Questions in chat, prepare and confirm, tombstones, what stays, the limits |
-| [Commands and the memory list](cli.md) | The `quotemem` command, reaching the service, listing memories |
+| [Commands and the memory list](cli.md) | Every `quotemem` command, reaching the service, listing memories, places and 3D models |
+| [A chat file of your own](chat-file.md) | Import a chat from a file (JSON, JSON Lines, CSV or ZIP), with an AI or between people; how to write one |
 | [Use with your agents](agents.md) | Setup, the install matrix, what each agent does |
 | [The desktop app](desktop.md) | The Windows zip and the Mac app: no Python or Node; WorkBuddy, Claude Desktop, Cherry Studio |
 | [Benchmarks](benchmarks.md) | The AMLB result, the benchmark service and tools |

@@ -9,11 +9,10 @@ claim that earlier Evidence or dependent content has been erased.
 from __future__ import annotations
 
 import hashlib
-import re
 from array import array
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from typing import Annotated, Final, Literal, Self, cast
+from typing import Annotated, Literal, Self, cast
 
 from pydantic import ConfigDict, Field, ValidationError, field_validator, model_validator
 
@@ -32,25 +31,27 @@ from quotemem.core.ingestion_limits import (
     MAX_ADD_UTF8_BYTES,
     MAX_EVIDENCE_PART_BYTES,
 )
+from quotemem.core.privacy_rule import stated
 from quotemem.core.run_inputs import (
     MESSAGE_ROLE_ASSISTANT,
     MESSAGE_ROLE_TOOL,
     MESSAGE_ROLE_USER,
     InputMessageV1,
     MessagesRequestPayloadV1,
+    PrivacyPosition,
+    SessionAdmissionRunInputV1,
     SessionBusinessKeyV1,
 )
 from quotemem.core.semantic import UNTRUSTED, TrustTier
 from quotemem.core.source_participants import SourceMetadataVersion, SourceParticipantV1
 from quotemem.core.technical_types import ExternalId
-from quotemem.ingestion import credential_lexicon
+from quotemem.core.time_zone import in_calendar
 from quotemem.store.domain import SourceDescriptorV1
 from quotemem.store.metadata import StrictModel
 
 MAX_EVIDENCE_BYTES = MAX_EVIDENCE_PART_BYTES
 MAX_PRIOR_TAIL_BYTES = 512
 Profile = Literal["product", "bench"]
-SecretCategory = Literal["password", "api_key", "private_key", "session_token", "verification_code"]
 
 
 def _utf8(value: str) -> bytes:
@@ -95,6 +96,11 @@ class AddRequestV1(StrictModel):
     )
     unattended: bool = Field(default=False, exclude_if=lambda value: not value)
     """The sender says nobody reads the answer: a batch, an import, an experiment."""
+    privacy_data: PrivacyPosition | None = Field(default=None, repr=False, exclude=True)
+    """The position of the privacy switch as this request arrived, said by the service and never
+    by a client. The store keeps the first one with the Add (``Writer.receive_add_input``). It
+    is no part of what the request says, so no dump holds it: whoever binds a record to the
+    request finds that record in either position."""
     messages: Annotated[
         tuple[AddMessageV1, ...], Field(min_length=1, max_length=MAX_ADD_MESSAGES, repr=False)
     ]
@@ -126,8 +132,17 @@ class AddRequestV1(StrictModel):
         return self
 
 
+def _add_request(raw: object) -> AddRequestV1:
+    try:
+        return AddRequestV1.model_validate(raw)
+    except ValidationError:
+        raise QuoteMemError("invalid_request",
+                            "Add request fields or byte limits are invalid") from None
+
+
 def parse_add_request(raw: object) -> AddRequestV1:
-    """Validate the complete Add DTO without persistence or payload-bearing errors.
+    """Validate the complete Add DTO without persistence or payload-bearing errors. A time that
+    no date can show is refused here, before anything of the Add is saved.
 
     Args:
         raw: Decoded SDK request with only user_id, session_id, request_id, messages.
@@ -138,11 +153,20 @@ def parse_add_request(raw: object) -> AddRequestV1:
     Raises:
         QuoteMemError: ``invalid_request`` for unknown fields, types, bounds, or surrogates.
     """
-    try:
-        return AddRequestV1.model_validate(raw)
-    except ValidationError:
-        raise QuoteMemError("invalid_request",
-                            "Add request fields or byte limits are invalid") from None
+    request = _add_request(raw)
+    if not all(message.timestamp is None or in_calendar(
+            message.timestamp, message.utc_offset_minutes) for message in request.messages):
+        raise QuoteMemError("invalid_request", "A message time is outside the years 1 to 9999")
+    return request
+
+
+def received_request(user_id: str, saved: SessionAdmissionRunInputV1) -> AddRequestV1:
+    """The Add of ``user_id`` whose input the store saved, as it first arrived. What the store
+    took is finished, also with a time that `parse_add_request` refuses now."""
+    return _add_request({
+        "user_id": user_id, "privacy_data": saved.privacy_data,
+        **saved.request_payload.model_dump(mode="json", exclude={"profile"}),
+    })
 
 
 @dataclass(frozen=True)
@@ -358,7 +382,7 @@ class EvidenceByteSpan:
 class SecretMatch:
     """A detector category and original-source coordinates, never secret bytes."""
 
-    category: SecretCategory
+    category: str
     current_spans: tuple[MessageByteSpan, ...]
     prior_spans: tuple[EvidenceByteSpan, ...]
 
@@ -386,197 +410,41 @@ class _SourceRegion:
     evidence_id: str | None = None
 
 
-_LABEL_VALUE = (
-    r"""["']?\s*(?:[:=\uff1a\uff1d]|\bis\b)\s*"""
-    r"""(?:["'](?P<quoted>[^"'\r\n]+)["']|(?P<bare>[^\s"',;<>]+))"""
-)
-_LABELED: tuple[tuple[SecretCategory, re.Pattern[str]], ...] = (
-    (
-        "password",
-        re.compile(
-            r"(?<![A-Za-z0-9_])(?:password|passwd|pwd|" + "\u5bc6\u7801" + r")" + _LABEL_VALUE, re.I
-        ),
-    ),
-    (
-        "api_key",
-        re.compile(
-            r"(?<![A-Za-z0-9_])(?:api[ _-]?key|access[ _-]?key(?:[ _-]?secret)?|"
-            r"client[ _-]?secret|secret[ _-]?key|" + "\u5bc6\u94a5" + r")" + _LABEL_VALUE,
-            re.I,
-        ),
-    ),
-    (
-        "session_token",
-        re.compile(
-            r"(?<![A-Za-z0-9_])(?:session[ _-]?token|auth[ _-]?token|"
-            r"refresh[ _-]?token|access[ _-]?token)" + _LABEL_VALUE,
-            re.I,
-        ),
-    ),
-)
-_PATTERNS: tuple[tuple[SecretCategory, re.Pattern[str]], ...] = (
-    (
-        "private_key",
-        re.compile(
-            r"-----BEGIN (?:(?:RSA|EC|DSA|OPENSSH|ENCRYPTED) )?PRIVATE KEY-----"
-            r"[\s\S]*?(?:-----END (?:(?:RSA|EC|DSA|OPENSSH|ENCRYPTED) )?PRIVATE KEY-----|\Z)",
-            re.I,
-        ),
-    ),
-    (
-        "api_key",
-        re.compile(
-            r"(?<![A-Za-z0-9_-])(?:sk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{20,}|"
-            r"sk_(?:live|test)_[A-Za-z0-9]{16,}|(?:AKIA|ASIA)[A-Z0-9]{16}|"
-            r"gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|"
-            r"xox[baprs]-[A-Za-z0-9-]{10,})(?![A-Za-z0-9_-])"
-        ),
-    ),
-    (
-        "session_token",
-        re.compile(r"(?<![A-Za-z0-9_])Bearer\s+(?P<bare>[A-Za-z0-9._~+/-]{8,}=*)", re.I),
-    ),
-    (
-        "session_token",
-        re.compile(
-            r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\."
-            r"[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-])"
-        ),
-    ),
-    (
-        "verification_code",
-        re.compile(
-            r"(?<![A-Za-z0-9_])(?:otp|verification[ _-]?code|"
-            r"one[ _-]?time[ _-]?(?:password|code)|"
-            + "\u9a8c\u8bc1\u7801"
-            + r")\s*(?:[:=\uff1a\uff1d]|\bis\b)?\s*[\"']?(?P<bare>[0-9]{4,10})(?![0-9])",
-            re.I,
-        ),
-    ),
-)
-_PLACEHOLDERS: Final = ("[redacted]", "[redacted credential]", "[redacted:", "[removed]")
-"""What a placeholder that hid a value begins with, folded: ``[redacted]``, the service's
-``[redacted credential]`` and the plugins' ``[REDACTED:kind]``. A placeholder after a label
-is no value, so a text the service redacted ("password: [redacted credential]") holds no
-credential."""
+def _text(content: bytes) -> str:
+    """``content`` as text. A 512-byte tail can start inside one UTF-8 character: surrogate
+    escape preserves those boundary bytes, no replacement or normalization is used."""
+    return content.decode("utf-8", errors="surrogateescape")
 
 
-def placeholder_at(text: str, offset: int) -> bool:
-    """Whether a placeholder that hid a value (`_PLACEHOLDERS`) begins at ``offset``."""
-    return text[offset:offset + 21].lower().startswith(_PLACEHOLDERS)
-
-
-def _in_placeholder(text: str, start: int, end: int) -> bool:
-    """Whether ``text[start:end]`` begins or lies inside a placeholder (`placeholder_at`
-    up to its closing bracket): the colon of ``[REDACTED:credential]`` separates no value."""
-    opening = text.rfind("[", 0, start + 1)
-    return opening >= 0 and placeholder_at(text, opening) and (
-        text.find("]", opening) + 1 or len(text)) >= end
-
-
-def bare_value_counts(text: str, start: int, end: int) -> bool:
-    """Whether a value said bare after a label (``text[start:end]``, not quoted) is hidden.
-
-    It is, unless it reads as the first word of ordinary text: a plain word (fewer than 8
-    characters, ASCII letters only, no capital after the first) that more words follow (spaces
-    or tabs, then an ASCII letter): "password: what do I use", "api_key: which service". A
-    single token is hidden whatever it is ("password: kitten", "my password is long"), and so
-    is a value shaped like a secret that words follow ("my password is hunter2 for the gym").
-    The plugins' ``redact.mjs`` applies the same test (``bareValueCounts``)."""
-    value = text[start:end]
-    rest = text[end:]
-    after = rest.lstrip(" \t")
-    joined = value + after[:1]
-    letters = joined.isascii() and joined.isalpha()
-    plain = len(value) < 8 and value[1:] == value[1:].lower()
-    return not (letters and plain and after and len(after) < len(rest))
-
-
-def _value_span(match: re.Match[str]) -> tuple[int, int]:
-    """The span of a match's value: its ``quoted`` or ``bare`` group, else the whole match."""
-    groups = match.groupdict()
-    for name in ("quoted", "bare"):
-        if groups.get(name) is not None:
-            return match.span(name)
-    return match.span()
-
-
-def _matches(content: bytes, *, values: bool = False) -> list[tuple[SecretCategory, int, int]]:
-    # A 512-byte tail can start inside one UTF-8 character. Surrogate escape
-    # preserves those boundary bytes; no replacement or normalization is used.
-    text = content.decode("utf-8", errors="surrogateescape")
+def _stated(content: bytes) -> list[tuple[str, int, int]]:
+    """What ``content`` states by a credential (``core.privacy_rule.stated``), its label and
+    separator included, as (kind, first byte, end byte), in order."""
+    text = _text(content)
+    found = stated(text)
+    if not found:
+        return []
     offsets = array("I", [0])
     for character in text:
         offsets.append(offsets[-1] + len(character.encode("utf-8", errors="surrogateescape")))
-    found: set[tuple[SecretCategory, int, int]] = set()
-    for category, pattern in _PATTERNS:
-        for match in pattern.finditer(text):
-            start, end = _value_span(match) if values else match.span()
-            found.add((category, offsets[start], offsets[end]))
-    labeled = _LABELED
-    if credential_lexicon.has_label(text):
-        labeled += credential_lexicon.FORMS
-    for category, pattern in labeled:
-        for match in pattern.finditer(text):
-            groups = match.groupdict()
-            value = groups.get("quoted") or groups.get("bare") or ""
-            hidden = _in_placeholder(text, *_value_span(match))
-            if hidden or re.fullmatch(r"\$\{[A-Z_][A-Z0-9_]*\}", value):
-                continue
-            if groups.get("quoted") is None and not bare_value_counts(
-                    text, *match.span("bare")):
-                continue
-            start, end = _value_span(match) if values else match.span()
-            found.add((category, offsets[start], offsets[end]))
-    return sorted(found, key=lambda value: (value[1], value[2], value[0]))
+    return sorted({(one.kind, offsets[one.form_start], offsets[one.form_end]) for one in found},
+                  key=lambda one: (one[1], one[2], one[0]))
 
 
 def contains_recognized_credential(content: bytes) -> bool:
-    """Apply the same code-owned detector during the final privacy residual scan.
+    """Apply the privacy rule's strict question (``core.privacy_rule.stated``).
 
     Args:
         content: Transient UTF-8 source or serialized content; it is never logged.
 
     Returns:
-        Whether a supported credential signature matches. This does not certify
+        Whether the content states a credential. This does not certify
         arbitrary unrecognized text as safe or authorize skipping overlap checks.
     """
-    return bool(_matches(content))
-
-
-def recognized_credential_spans(content: bytes) -> list[tuple[SecretCategory, int, int]]:
-    """The byte spans of ``content`` that the same code-owned detector recognizes.
-
-    Args:
-        content: Transient UTF-8 text; it is never logged.
-
-    Returns:
-        Each match as (category, start byte, end byte), sorted by position. Spans
-        may overlap. As with ``contains_recognized_credential``, an empty result does
-        not certify the text as free of secrets.
-    """
-    return _matches(content)
-
-
-def recognized_credential_value_spans(
-    content: bytes,
-) -> list[tuple[SecretCategory, int, int]]:
-    """The byte spans of the values alone in what `recognized_credential_spans` finds.
-
-    A labeled form ("password is X") gives the span of X, without the label and its
-    separator; a form without a label gives the whole match.
-
-    Args:
-        content: Transient UTF-8 text; it is never logged.
-
-    Returns:
-        Each value as (category, start byte, end byte), sorted by position.
-    """
-    return _matches(content, values=True)
+    return bool(stated(_text(content)))
 
 
 def _source_match(
-    category: SecretCategory, start: int, end: int, regions: Sequence[_SourceRegion]
+    category: str, start: int, end: int, regions: Sequence[_SourceRegion]
 ) -> SecretMatch:
     current: list[MessageByteSpan] = []
     prior: list[EvidenceByteSpan] = []
@@ -672,7 +540,7 @@ def secret_preflight(
         current_regions.append(_SourceRegion(start, len(current_bytes), 0, ordinal=ordinal))
     found = [
         _source_match(category, start, end, current_regions)
-        for category, start, end in _matches(bytes(current_bytes))
+        for category, start, end in _stated(bytes(current_bytes))
     ]
     if old_bytes:
         regions = old_regions + [
@@ -686,7 +554,7 @@ def secret_preflight(
         ]
         found.extend(
             match
-            for category, start, end in _matches(old_bytes + current_bytes)
+            for category, start, end in _stated(old_bytes + current_bytes)
             if (match := _source_match(category, start, end, regions)).prior_spans
         )
     unique = tuple(dict.fromkeys(found))

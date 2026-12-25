@@ -1,0 +1,102 @@
+[
+  {
+    "software": "chatgpt",
+    "title": "ChatGPT",
+    "file_list": "export_manifest.json",
+    "reading": {
+      "messages": "[].mapping{}",
+      "text": "message.content.parts",
+      "speaker": "message.author.role",
+      "time": "message.create_time",
+      "id": "id",
+      "parent": "parent",
+      "conversation_id": "id",
+      "fallback_id": "conversation_id",
+      "title": "title",
+      "conversation_time": "create_time",
+      "shown_end": "current_node"
+    },
+    "unsaid": [
+      {"field": "message.content.content_type", "is": "thoughts"},
+      {"field": "message.recipient", "is_not": "all"},
+      {"field": "message.weight", "is": 0},
+      {"field": "message.metadata.is_visually_hidden_from_conversation", "is": true}
+    ],
+    "marks": [
+      {
+        "mark": "\\ue200entity\\ue202\\[\"[^\"\\ue200\\ue201]*\", ?\"([^\"\\ue200\\ue201]*)\"[^\\ue200\\ue201]*\\ue201",
+        "shown": "\\1"
+      },
+      {"mark": "\\ue200url\\ue202([^\\ue200-\\ue202]*)\\ue202[^\\ue200\\ue201]*\\ue201", "shown": "\\1"},
+      {"mark": " ?\\ue200[^\\ue200\\ue201]*\\ue201", "shown": ""},
+      {"mark": "[\\ue200-\\ue206]", "shown": ""}
+    ]
+  },
+  {
+    "software": "claude",
+    "title": "Claude",
+    "attached_text": "attachments[].extracted_content",
+    "file_list": "manifest.json",
+    "reading": {
+      "messages": "[].chat_messages[]",
+      "text": "text",
+      "speaker": "sender",
+      "time": "created_at",
+      "id": "uuid",
+      "parent": "parent_message_uuid",
+      "conversation_id": "uuid",
+      "title": "name",
+      "conversation_time": "created_at"
+    },
+    "marks": [
+      {
+        "mark": "(?m)^```\\nThis block is not supported on your current device yet\\.\\n```\\n?",
+        "shown": ""
+      }
+    ]
+  },
+  {
+    "software": "telegram",
+    "title": "Telegram",
+    "people": true,
+    "owner": "personal_information.user_id",
+    "owner_prefix": "user",
+    "reading": {
+      "messages": "{}.list[].messages[]",
+      "text": "text",
+      "speaker": "from_id",
+      "label": "from",
+      "time": "date_unixtime",
+      "fallback_time": "date",
+      "id": "id",
+      "conversation_id": "id",
+      "title": "name",
+      "signature": "type",
+      "inline": true
+    },
+    "unsaid": [{"field": "type", "is": "service"},
+               {"field": "forwarded_from", "given": true, "as": "forwarded"}]
+  },
+  {
+    "software": "telegram",
+    "title": "Telegram",
+    "people": true,
+    "owner": "personal_information.user_id",
+    "owner_prefix": "user",
+    "reading": {
+      "messages": "messages[]",
+      "text": "text",
+      "speaker": "from_id",
+      "label": "from",
+      "time": "date_unixtime",
+      "fallback_time": "date",
+      "id": "id",
+      "conversation_id": "id",
+      "title": "name",
+      "signature": "type",
+      "inline": true
+    },
+    "unsaid": [{"field": "type", "is": "service"},
+               {"field": "forwarded_from", "given": true, "as": "forwarded"}]
+  }
+]

@@ -23,7 +23,9 @@ JSON object per line, keys sorted. Lines in order:
    request as stored: ``user_id``, ``session_id``, ``request_id``,
    ``ingested_at_ms`` and ``messages`` (``role``, ``content``, and when present
    ``timestamp`` in Unix milliseconds, ``utc_offset_minutes`` (the sender's UTC
-   offset), ``speaker`` and ``source_participant``).
+   offset), ``speaker``, ``source_participant``, ``attributed`` and ``undated_import``), and
+   ``privacy_data``, ``keep`` or ``off``: the position of the privacy switch its words were
+   written under (``agent.privacy.Rules.written``), which the rebuilt store keeps with the Add.
    When a title contains a hidden value, the public IDs and retirement links
    use the withheld marker. The journal key seals their originals in ``sealed_ids``
    for replay, bound to the public record.
@@ -31,9 +33,14 @@ JSON object per line, keys sorted. Lines in order:
    part a privacy erasure emptied, is replaced by the read path's withheld marker
    (``quotemem.core.readability.WITHHELD_MARKER``). ``withheld``
    lists the withheld ranges by coordinates only (``ordinal``, the message's
-   position among the stored messages, and ``byte_start``/``byte_end`` in the
+   position in ``messages``, and ``byte_start``/``byte_end`` in the
    original message's UTF-8 bytes, with the ``reason``), and ``erased_parts``
-   counts the erased parts. A ``forgotten_value`` range is a kept value that a
+   counts the erased parts. A ``forgotten_message`` range is a part of a message the person
+   deleted on its own: a rebuild withholds that message whole again. A
+   ``forgotten_conversation`` range says that the person forgot the conversation: a rebuild
+   withholds every message of the Add. Journals of earlier releases, which have no
+   ``forgotten_message`` range, may count in ``ordinal`` messages they left out of
+   ``messages``. A ``forgotten_value`` range is a kept value that a
    forget marked, said in the Add before that forget (``quotemem.core.forgotten_values``);
    a rebuild withholds it again right after replaying the Add, as it does a
    ``restated_forgotten`` range. An earlier release would replay it as an ordinary
@@ -110,6 +117,7 @@ from quotemem.core.forget_forms import FormIndexV1
 from quotemem.core.identity import ULID
 from quotemem.core.platform_files import open_private_file
 from quotemem.core.readability import WITHHELD_MARKER as WITHHELD_MARKER
+from quotemem.core.run_inputs import PrivacyPosition
 from quotemem.store.add_review import HeldReview
 from quotemem.store.metadata import StrictModel
 
@@ -122,6 +130,10 @@ READABLE_VERSIONS: Final = frozenset({1, 2, 3})
 """The versions a reader opens; version 1 has no ``retired`` ranges, and neither 1 nor 2
 has a ``forgotten_value`` range."""
 FORGOTTEN_VALUE: Final = "forgotten_value"
+FORGOTTEN_CONVERSATION: Final = "forgotten_conversation"
+"""The reason of a part of a conversation the person forgot whole."""
+FORGOTTEN_MESSAGE: Final = "forgotten_message"
+"""The reason of a part of a message the person deleted on its own."""
 
 
 def running_release() -> str:
@@ -138,21 +150,29 @@ def require_release(header: JournalHeaderV1) -> None:
     Every journal version (1, 2 and 3) records the release that wrote it in ``aml_version``,
     so the release decides alone, by exact equality with `running_release`. A rebuild replays
     a journal through the running code, so one of another release would carry that release's
-    records (such as its session ids) into this one's store; this release starts with a new,
-    empty folder instead.
+    records (such as its session ids) into this one's store. When both have the same store
+    contract, this release opens the folder the journal came from, or one the release that
+    wrote it rebuilds from it. Earlier releases hide what was kept (``kept_secrets``) in a
+    rebuild that does not say ``--privacy-data keep``.
 
     Raises:
         QuoteMemError: ``schema_invalid`` naming the release that wrote the journal.
     """
-    running = running_release()
-    if header.aml_version != running:
+    running, wrote = running_release(), header.aml_version
+    if wrote != running:
+        kept = (f" The old folder kept privacy data: to keep it, add `--privacy-data keep` to the "
+                f"rebuild. Without it, QuoteMem {wrote} may leave that data out."
+                if header.kept_secrets else "")
         raise QuoteMemError("schema_invalid", (
-            f"This journal was written by QuoteMem {header.aml_version}, and this is QuoteMem "
-            f"{running}. A rebuild replays a journal of the same release only. Leave the "
-            f"journal as it is. QuoteMem {running} starts with a new, empty folder: pass "
-            "`--data-dir <new data dir>`. Then bring your agent histories back with "
-            "`quotemem import <host>`. What you asked QuoteMem to forget is not carried "
-            "over: ask again after the import."))
+            f"This journal was written by QuoteMem {wrote}, and this is QuoteMem {running}. "
+            "A rebuild replays a journal of the same release only. Leave the journal as it is. "
+            f"If QuoteMem {running} opens the folders of {wrote} (see `Start fresh` in "
+            f"docs/service.md), start it on the folder the journal came from. If that folder is "
+            f"gone, rebuild the journal with QuoteMem {wrote} into a new folder and start "
+            f"QuoteMem {running} on that one.{kept} If QuoteMem {running} does not open them, "
+            "it starts with a new, empty folder: pass `--data-dir <new data dir>`. Then bring "
+            "your agent histories back with `quotemem import <host>`. What you asked QuoteMem "
+            "to forget is not carried over: ask again after the import."))
 
 
 class _Record(StrictModel):
@@ -191,6 +211,8 @@ class JournalMessageV1(_Record):
         default_factory=list[int], exclude_if=lambda value: not value)
     """Zero-based occurrences inserted by export, excluding the person's own literal text."""
     timestamp: int | None = None
+    undated_import: bool = Field(default=False, exclude_if=lambda value: not value)
+    attributed: bool = Field(default=False, exclude_if=lambda value: not value)
     utc_offset_minutes: int | None = None
     speaker: str | None = None
     source_participant: dict[str, Any] | None = None
@@ -208,6 +230,7 @@ class JournalWithheldV1(_Record):
     """One withheld range, by coordinates only."""
 
     ordinal: Annotated[int, Field(ge=0)]
+    """The message's position in ``JournalAddV1.messages``."""
     byte_start: Annotated[int, Field(ge=0)]
     byte_end: Annotated[int, Field(ge=0)]
     reason: str
@@ -276,6 +299,10 @@ class JournalAddV1(_Record):
     """Both IDs and retirement links when a title is hidden. Open before replay."""
     _protect_ids: bool = PrivateAttr(default=False)
     ingested_at_ms: int
+    privacy_data: PrivacyPosition | None = Field(
+        default=None, exclude_if=lambda value: value is None)
+    """The position of the privacy switch its words were written under
+    (``agent.privacy.Rules.written``). A replay hands it on."""
     messages: Annotated[list[JournalMessageV1], Field(min_length=1)]
     withheld: list[JournalWithheldV1] = Field(default_factory=list[JournalWithheldV1])
     erased_parts: Annotated[int, Field(ge=0)] = 0

@@ -255,7 +255,11 @@ def compact_hit(content: str) -> str:
     text = " | ".join(line for line in lines
                       if line and not _QUOTE_LINE.match(line) and not _FORGET_MARK.match(line))
     text = " ".join(text.split())
-    return text if len(text) <= PREMISE_HIT_CHARS else text[:PREMISE_HIT_CHARS - 1] + "…"
+    if len(text) <= PREMISE_HIT_CHARS:
+        return text
+    from quotemem.agent.cut_values import clip
+
+    return clip(text, end=PREMISE_HIT_CHARS - 1) + "…"
 
 
 def premise_message(

@@ -6,7 +6,7 @@ from collections import deque
 from datetime import datetime
 from typing import Any, cast
 
-from .archive import Refusal
+from .archive import PlaceRefusal
 
 FEATURE = "Feature"
 POLYGON = "Polygon"
@@ -118,4 +118,4 @@ def convert(data: dict[str, Any]) -> dict[str, Any]:
         elements.sort(key=lambda e: (order[e["type"]], e["id"]))
         return dict(osm3s=dict(timestamp_osm_base=stamp), elements=elements)
     except (KeyError, TypeError, ValueError, OverflowError, AttributeError):
-        raise Refusal("invalid_map") from None
+        raise PlaceRefusal("invalid_map") from None

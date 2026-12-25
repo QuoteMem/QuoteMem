@@ -87,7 +87,7 @@ body.has-card #view-transit .transit-pane-system { visibility: hidden; }
    the lens's, whatever line is painted over it) */
 .transit-pane-line .transit-svg { touch-action: none; }
 .transit-title {
-  position: absolute; left: 16px; top: 9px; margin: 0; pointer-events: none;
+  position: absolute; left: 16px; top: 9px; margin: 0;
   font-size: 14px; font-weight: 500; line-height: 22px; color: var(--tm-text);
   max-width: calc(100% - 32px); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }

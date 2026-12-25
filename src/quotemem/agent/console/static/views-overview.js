@@ -6,7 +6,7 @@
   var el = QM.el, icon = QM.icon, t = QM.t, tn = QM.tn;
   var view = QM.views.overview = {};
   var dom = {};
-  var mem = { counts: null, newest: null, error: null, user: null, loading: false };
+  var mem = { counts: null, newest: null, error: null, user: null, loading: false, pending: false };
 
   view.mount = function (root) {
     dom.root = root;
@@ -26,8 +26,11 @@
     if (QM.importCard) { root.appendChild(QM.importCard("overview")); }  /* views-import.js */
     QM.on("overview", function () { if (!root.hidden) { render(); } });
     QM.on("activity", function () { if (!root.hidden) { renderSpark(); } });
-    QM.on("user", function () { mem.user = null; if (!root.hidden) { loadMemories(); } });
+    /* The numbers and the newest cards are one user's: another user's page starts without them. */
+    QM.on("user", function () { invalidateNewest(); if (!root.hidden) { render(); } });
     QM.on("memories-changed", invalidateNewest);
+    QM.on("page-restored", invalidateNewest);
+    QM.on("added", function () { mem.user = null; if (!root.hidden) { loadMemories(); } });
     QM.on("serving", function () { mem.user = null; if (!root.hidden) { loadMemories(); } });
     QM.on("lang", function () { render(); renderSpark(); renderNewest(); });
   };
@@ -40,13 +43,13 @@
   };
 
   /* A hidden Overview still owns the newest cards and their quotes. Drop both
-     the cards and any list response that started before the forget. */
+     the cards and any list response that started before the forget or for another user. */
   var newestRead = 0;
   function invalidateNewest() {
     mem.user = null;
     newestRead++;
     mem.newest = mem.counts = mem.error = null;
-    mem.loading = false;
+    mem.loading = mem.pending = false;
     QM.clear(dom.newest);
     if (!dom.root.hidden) { loadMemories(); }
   }
@@ -57,17 +60,21 @@
     if (!user) { mem.user = null; renderNewest(); return; }
     mem.loading = true;
     renderNewest();
-    QM.api.memories({ user_id: user, status: "all", limit: 5 }).then(function (data) {
-      if (read !== newestRead || user !== QM.state.user) { return; }
+    function wanted() { return read === newestRead && user === QM.state.user; }
+    QM.api.memories({ user_id: user, status: "all", limit: 5 }, wanted).then(function (data) {
+      if (!wanted()) { return; }
       mem.user = user;
       mem.counts = data.counts || null;
       mem.newest = Array.isArray(data.memories) ? data.memories : [];
-      QM.state.memoryCache = QM.state.memoryCache || {};
       mem.newest.forEach(function (m) { if (m && m.memory_id) { QM.state.memoryCache[m.memory_id] = m; } });
       mem.error = null; mem.loading = false;
+      /* A running forget withholds memories that may stay: counts and a list it empties say
+         nothing yet. The page reads again once the forget mark moves ("memories-changed"). */
+      mem.pending = window.QMUniverse.pendingForget(data);
+      if (mem.pending) { mem.counts = null; }
       render(); renderNewest();
     }, function (error) {
-      if (read !== newestRead || user !== QM.state.user) { return; }
+      if (!wanted()) { return; }
       mem.error = error; mem.loading = false; mem.counts = null;
       render(); renderNewest();
     });
@@ -93,8 +100,8 @@
   function renderBanner(doc) {
     var box = QM.clear(dom.banner);
     if (!doc) { box.appendChild(el("div.skeleton.sk-tile", { "aria-hidden": "true" })); return; }
-    var s = QM.serviceState(doc, QM.state.overviewError);
-    if (s.kind === "unreachable") { return; }  // The page already shows the connection error.
+    if (QM.state.overviewError) { return; }  // The page already shows why this one is old.
+    var s = QM.serviceState(doc);
     var cls = s.kind === "running" ? "" : s.kind === "attention" ? ".banner-warn" : ".banner-starting";
     var since = typeof doc.started_at_ms === "number" ? QM.duration(QM.now() - doc.started_at_ms) : null;
     var meta = [];
@@ -110,7 +117,13 @@
         s.reasons && s.reasons.length
           ? s.reasons.map(function (r) { return el("div.banner-line", { text: r }); })
           : el("div.banner-line", { text: meta.join(" · ") })),
-      el("a.btn.btn-secondary.btn-sm", { href: "#agents" }, el("span", { text: t("overview.see_agents") }), icon("chevron"))));
+      s.kind === "attention" && !s.help ? null : bannerLink(s.help)));
+  }
+
+  function bannerLink(help) {
+    return el("a.btn.btn-secondary.btn-sm", { href: help === "faults" ? "#activity" : help === "caps" ? "#settings" : "#agents",
+      on: { click: function () { if (help === "caps" && QM.showCaps) { QM.showCaps(); } } } },
+      el("span", { text: t(help === "faults" ? "overview.see_faults" : help === "caps" ? "overview.see_caps" : "overview.see_agents") }), icon("chevron"));
   }
 
   function tile(opts) {
@@ -129,7 +142,7 @@
     var c = mem.counts;
     var dash = mem.loading && !c ? "…" : "–";
     box.appendChild(tile({ icon: "memories", label: t("overview.current"), value: c ? QM.number(c.current || 0) : dash,
-      foot: QM.state.user ? t("overview.for_user", { user: QM.state.user }) : null, accent: "ok", href: "#memories" }));
+      foot: QM.state.user ? QM.tUser("overview.for_user", QM.state.user) : null, accent: "ok", href: "#memories" }));
     box.appendChild(tile({ icon: "history", label: t("overview.past"), value: c ? QM.number(c.past || 0) : dash,
       foot: t("overview.past_foot"), accent: "past", href: "#memories" }));
     box.appendChild(tile({ icon: "alert", label: t("overview.outdated"), value: c ? QM.number(c.possibly_outdated || 0) : dash,
@@ -137,10 +150,12 @@
     var cl = doc.clients || {};
     box.appendChild(tile({ icon: "agents", label: t("overview.agents_now"), value: QM.number(cl.active || 0),
       foot: tn("overview.connected", Math.max(0, (cl.connected || 0) - (cl.active || 0))), accent: "ink", href: "#agents" }));
-    box.appendChild(tile({ icon: "plus", label: t("overview.adds_today"), value: QM.number(sumToday("add")),
-      foot: t("overview.searches_today", { n: QM.number(sumToday("search")) }), accent: "hl", href: "#activity" }));
+    /* The last tile is what the day cost, where it has a cap, else the day's searches. */
     var spend = doc.spend;
-    if (spend && spend.limits && typeof spend.limits.budget_usd === "number") {
+    var capped = spend && spend.limits && typeof spend.limits.budget_usd === "number";
+    box.appendChild(tile({ icon: "plus", label: t("overview.adds_today"), value: QM.number(sumToday("add")),
+      foot: capped ? tn("overview.searches_today", sumToday("search")) : t("overview.adds_foot"), accent: "hl", href: "#activity" }));
+    if (capped) {
       var ratio = spend.limits.budget_usd > 0 ? Math.min(1, (spend.spent_usd || 0) / spend.limits.budget_usd) : 0;
       var fill = el("div.meter-fill" + (ratio >= 1 ? ".danger" : ratio > 0.8 ? ".warn" : ""));
       fill.style.setProperty("--w", Math.round(ratio * 100) + "%");
@@ -207,14 +222,16 @@
     var card = el("section.card", el("div.card-head", el("h2.card-title", icon("quote"), el("span", { text: t("overview.newest") })),
       el("a.card-link", { href: "#memories" }, el("span", { text: t("overview.all_memories") }), icon("chevron", "icon-sm"))));
     box.appendChild(card);
-    if (!QM.state.user) { card.appendChild(QM.emptyState("user", t("memories.no_user"), null)); return; }
+    if (!QM.state.user) { card.appendChild(QM.noUser("user", t("memories.no_user"), null)); return; }
     if (mem.error) {
-      card.appendChild(el("div.note" + (mem.error.status === 503 ? "" : ".note-danger"), icon(mem.error.status === 503 ? "info" : "alert"),
-        el("span", { text: mem.error.status === 503 ? t("memories.starting_line") : QM.describeError(mem.error) })));
+      card.appendChild(el("div.note" + (mem.error.starting ? "" : ".note-danger"), icon(mem.error.starting ? "info" : "alert"),
+        el("span", { text: mem.error.starting ? t("memories.starting_line") : QM.describeError(mem.error) })));
       return;
     }
     if (!mem.newest) { card.appendChild(QM.skeletonLines(5)); return; }
-    if (!mem.newest.length) {
+    if (mem.pending) {
+      card.appendChild(el("div.note", icon("info"), el("span", { text: t("notice.pending") })));
+    } else if (!mem.newest.length) {
       card.appendChild(QM.emptyState("quote", t("memories.empty"), t("overview.newest_empty"),
         el("button.btn.btn-primary.btn-sm", { type: "button", on: { click: function () { QM.openAdd(""); } } }, icon("plus"), el("span", { text: t("memories.add") }))));
       card.lastChild.classList.add("empty-sm");
@@ -253,7 +270,8 @@
         el("div.provider-head", el("span.provider-role", { text: t("provider." + role) }), chip),
         el("div.provider-model", { text: model }),
         el("div.provider-meta", { text: meta.join(" · ") }),
-        failing ? el("div.provider-meta", { text: t("provider.last_error", { code: p.last_failure || "?" }) }) : null));
+        failing ? el("div.provider-meta", { text: (p.last_failure_part && p.last_failure_part !== role ? t("provider." + p.last_failure_part) + " · " : "") +
+          t("provider.last_error", { when: QM.relTime(p.last_failure_ms), why: QM.faultText([p.last_failure_told]), code: p.last_failure || "?" }) }) : null));
     });
   }
 
@@ -266,7 +284,8 @@
       var cmd = "quotemem repair --user-id " + id;
       return el("div.screen-cmd.section-gap", el("span", { text: cmd }), QM.copyButton(cmd));
     }
-    return el("div.screen-cmd.section-gap", el("span", { text: "quotemem repair --user-id <" + t("health.user_id") + ">" }));
+    return el("div.screen-cmd.section-gap", el("span", { text: "quotemem repair --user-id <"
+      + (QM.datasetOf(id) === null ? "" : "dataset:") + t("health.user_id") + ">" }));
   }
 
   function renderHealth(doc) {
@@ -278,26 +297,33 @@
     var items = [];
     (Array.isArray(store.quarantined_users) ? store.quarantined_users : []).forEach(function (q) {
       items.push(el("div.health-item", icon("alert"), el("div",
-        el("div", { text: t("health.quarantined", { user: q.user_id || q.scope_id || "?" }) }),
+        el("div", { text: t("health.quarantined", { user: QM.userName(q.user_id) || q.scope_id || "?" }) }),
         el("div.small.muted", { text: t("health.quarantined_hint", { code: q.error_code || q.stage || "?" }) }),
         repairCommand(q.user_id))));
     });
     (Array.isArray(store.forget_attention_users) ? store.forget_attention_users : []).forEach(function (f) {
       items.push(el("div.health-item", icon("alert"), el("div",
-        el("div", { text: t("health.forget_attention", { user: f.user_id || f.scope_id || "?" }) }),
+        el("div", { text: t("health.forget_attention", { user: QM.userName(f.user_id) || f.scope_id || "?" }) }),
         el("div.small.muted", { text: t("health.forget_hint") }),
         repairCommand(f.user_id))));
     });
-    if (store.unavailable) {
-      items.push(el("div.health-item", icon("alert"), el("div", { text: t("state.store_unavailable", { code: store.unavailable }) })));
-    }
+    (Array.isArray(store.waiting) ? store.waiting : []).forEach(function (w) {
+      items.push(el("div.health-item", icon("history"), el("div",
+        el("div", { text: tn("health.waiting", w.saves, { when: QM.absTime(w.since_ms) }) }),
+        el("div.small.muted", { text: t(w.held ? "health.waiting_held" : w.later_stored ? "health.waiting_passed" : "health.waiting_aside", { why: QM.faultText([w.why]) }) }))));
+    });
+    var now = QM.serviceState(doc, QM.state.overviewError);
+    var trouble = QM.state.overviewError ? now.reasons[0] : QM.storeTrouble(store);
+    if (trouble) { items.push(el("div.health-item", icon("alert"), el("div", { text: trouble }))); }
     if (items.length) { items.forEach(function (n) { card.appendChild(n); }); }
+    else if (now.kind === "starting") { card.appendChild(el("div.note", icon("info"), el("span", { text: t("memories.starting_line") }))); }
     else { card.appendChild(el("div.health-ok", icon("shield"), el("span", { text: t("health.ok") }))); }
     var facts = el("dl.kv.section-gap");
     function fact(k, v) { if (v !== null && v !== undefined && v !== "") { facts.appendChild(el("dt", { text: t(k) })); facts.appendChild(el("dd", { text: String(v) })); } }
     fact("health.users", typeof store.users === "number" ? QM.number(store.users) : null);
-    fact("settings.add_mode", store.add_mode || (doc.console && doc.console.add_mode));
-    fact("settings.review", store.review || (doc.console && doc.console.review));
+    fact("user.datasets", store.datasets ? QM.number(store.datasets) : null);
+    var review = store.review || (doc.console && doc.console.review);
+    fact("settings.review", review && t("settings.review.value." + review));
     if (doc.adds && typeof doc.adds.in_flight === "number") { fact("health.adds_running", QM.number(doc.adds.in_flight)); }
     if (facts.childNodes.length) { card.appendChild(facts); }
   }

@@ -17,13 +17,16 @@ from typing import BinaryIO
 
 import httpx
 
+from quotemem.agent import downloads
 from quotemem.core import platform_files as fs
+from quotemem.core import service_log
 from quotemem.core.errors import QuoteMemError
 
-from .archive import BLOCK, Pack, Refusal, installed_size, places_directory, unpack
+from .archive import BLOCK, Pack, PlaceRefusal, installed_size, places_directory, unpack
 from .archive import PACKS as PACKS
 from .archive import asset as asset
-from .download import download as fetch_pack
+
+RELEASES = "https://github.com/QuoteMem/QuoteMem/releases/download/"
 
 
 class Action(StrEnum):
@@ -75,12 +78,12 @@ def _wait_lock(file: BinaryIO) -> None:
     end = time.monotonic() + 15
     while not try_lock(file):
         if time.monotonic() > end:
-            raise Refusal(Failure.REFUSED)
+            raise PlaceRefusal(Failure.REFUSED)
         time.sleep(0.025)
 
 
 def failure_code(error: Exception) -> str:
-    if isinstance(error, Refusal) and str(error) in Failure:
+    if isinstance(error, PlaceRefusal) and str(error) in Failure:
         return str(error)
     if isinstance(error, httpx.HTTPError):
         return Failure.NETWORK
@@ -208,8 +211,22 @@ class Place:
             return self._row(State.FAILED, failure_code(error))
 
     def _check(self) -> None:
-        if not self.status.exists():
-            raise Refusal(Failure.CANCELLED)
+        if self._stopped():
+            raise PlaceRefusal(Failure.CANCELLED)
+
+    def _stopped(self) -> bool:
+        return not self.status.exists()
+
+    def _fetch(self, file: BinaryIO) -> None:
+        """Fill ``file`` with the pack. Only a listed pack of a QuoteMem release is asked for."""
+        pack = self.pack
+        if pack != PACKS.get(pack.name) or not pack.url.startswith(RELEASES):
+            raise PlaceRefusal(Failure.REFUSED)
+        item = downloads.Download(pack.name, pack.size, pack.sha256, (downloads.github(pack.url),))
+        try:
+            downloads.fill(item, file, cancelled=self._stopped)
+        except downloads.DownloadError as error:
+            raise PlaceRefusal(Failure(error.problem)) from None
 
     def _recover(self, *, resume: bool = False) -> bool:
         """With both locks held, finish cleanup without discarding a resumable job."""
@@ -249,17 +266,17 @@ class Place:
             if local is not None:
                 file.truncate(0)
             if self._required() > shutil.disk_usage(self.folder).free:
-                raise Refusal(Failure.DISK_FULL)
+                raise PlaceRefusal(Failure.DISK_FULL)
             if local is None:
-                fetch_pack(self.pack, file, self._check)
+                self._fetch(file)
             else:
                 with os.fdopen(fs.open_regular_file(local, os.O_RDONLY), "rb") as source:
                     if os.fstat(source.fileno()).st_size != self.pack.size:
-                        raise Refusal(Failure.CHECKSUM)
+                        raise PlaceRefusal(Failure.CHECKSUM)
                     while piece := source.read(BLOCK):
                         self._check()
                         if file.tell() + len(piece) > self.pack.size:
-                            raise Refusal(Failure.CHECKSUM)
+                            raise PlaceRefusal(Failure.CHECKSUM)
                         file.write(piece)
             file.flush()
             fs.ensure_private_directory(self.stage)
@@ -278,13 +295,18 @@ class Place:
             status.write(code.ljust(32).encode("ascii"))
             status.truncate()
 
-    def _worker(self, job: BinaryIO, local: Path | None) -> dict[str, object]:
-        with job:
+    def _worker(
+        self, job: BinaryIO, local: Path | None, asked: service_log.LogId | None
+    ) -> dict[str, object]:
+        with job, service_log.working(asked):
             try:
                 self._transfer(local)
+                service_log.work(service_log.Place.PLACES, done=1)
                 return self._row(State.READY)
             except Exception as error:  # One content-free failure at the thread boundary.
                 code = failure_code(error)
+                if code != Failure.CANCELLED:
+                    service_log.fault(service_log.Place.PLACES, error, told=True)
                 with suppress(OSError, QuoteMemError):
                     if self.stage.exists():
                         fs.validate_private_path(self.stage, directory=True)
@@ -325,13 +347,13 @@ class Place:
                         retry_sharing(partial(shutil.rmtree, self.folder / ".retired"))
                     return self._row(State.READY if self._recover() else State.ABSENT)
                 if action != Action.INSTALL or (not self.pack.url and local is None):
-                    raise Refusal(Failure.REFUSED)
+                    raise PlaceRefusal(Failure.REFUSED)
                 if not try_lock(job):
                     return self._busy()
                 if self._recover(resume=True):
                     try:
                         current = self._row(State.READY, verify=True)
-                    except (FileNotFoundError, Refusal):
+                    except (FileNotFoundError, PlaceRefusal):
                         # The current generation is incomplete. Keep old generations
                         # until the replacement has passed all of its checks.
                         retry_sharing(partial(self.ready.rename, self.folder / ".retired"))
@@ -342,12 +364,13 @@ class Place:
                 if background:
                     row = self._busy()
                     threading.Thread(
-                        target=self._worker, args=(job, local), name="place-install", daemon=True
+                        target=self._worker, args=(job, local, service_log.asking()),
+                        name="place-install", daemon=True,
                     ).start()
                     owned.pop_all()
                     return row
                 owned.pop_all()
-            return self._worker(job, local)
+            return self._worker(job, local, service_log.asking())
         except (OSError, ValueError, RuntimeError) as error:
             return self._row(State.FAILED, failure_code(error))
 

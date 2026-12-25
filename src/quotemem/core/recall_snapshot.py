@@ -219,6 +219,11 @@ class CarriedRows:
         """End a view, keeping only the leaves it used."""
         self._previous = {}
 
+    def keep(self, rows: Iterable[object]) -> None:
+        """Let go of every row but ``rows``: a privacy change leaves what its root still holds."""
+        held = {id(row) for row in rows}
+        self._current = {name: entry for name, entry in self._current.items() if name in held}
+
     def leaf(self, key: str, row: object) -> RowLeaf:
         """Return the row's identity leaf, encoding and digesting the row only when new."""
         name = id(row)
@@ -363,6 +368,8 @@ def _complete_identity(
 
 def _identity_value(value: object) -> object:
     """Return the JSON value of a projection for a root identity digest."""
+    if value is None or isinstance(value, str | int | float):
+        return value
     if isinstance(value, BaseModel):
         return value.model_dump(mode="json")
     if is_dataclass(value) and not isinstance(value, type):
@@ -371,7 +378,7 @@ def _identity_value(value: object) -> object:
         entries = cast(Sequence[object], value)
         if countOf(map(type, entries), float) == len(entries):
             # A vector: each float is its own value, so it is not visited one by one.
-            return list(entries)
+            return entries
         return [_identity_value(entry) for entry in entries]
     return value
 
@@ -1904,6 +1911,13 @@ class RecallSnapshot:
             held=self.held_rows(scope_id),
             identity=identity,
         )
+
+    def scope_rows(self, scope_id: str) -> Iterator[object]:
+        """Every row that ``scope_view`` digests, the scope's fence among them."""
+        yield self.scope_fence(scope_id)
+        for rows in (self.scope_sources, self.memory_rows, self.entity_rows, self.spent_rows,
+                     self.entity_name_rows, self.held_rows):
+            yield from rows(scope_id)
 
     def holds_scope(self, scope_id: str) -> bool:
         """Whether this root projects the scope at all, in any state."""

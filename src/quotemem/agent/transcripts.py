@@ -1,6 +1,9 @@
-"""A host's own conversation files, read for the past-history import (``quotemem import``).
+"""The past conversations the import can read (``quotemem import``), and where they come from.
 
-Each supported host keeps its conversations on this computer, one file per session:
+A `Source` says all the import job needs to know of one kind of conversations; the job names
+none. One of them is the chat file of any program that a person hands over
+(`agent.chat_import`). Each of the others is a tool, called its host, that keeps its
+conversations in a `Folder` of this computer, one file per session:
 
 - ``claude-code``: ``~/.claude/projects/<project>/<session>.jsonl`` (``$CLAUDE_CONFIG_DIR``
   instead of ``~/.claude`` when set), one record per line: ``{"type": "user"|"assistant",
@@ -15,15 +18,12 @@ Each supported host keeps its conversations on this computer, one file per sessi
   a ``<user_query>`` part and a ``<timestamp>``, ``{"role": "assistant"}`` lines and
   ``{"type": "turn_ended"}`` lines.
 
-`turns_from_lines` is the port of the plugins' ``turnsFromLines`` (Claude Code's and Cursor's
-lines); the fixtures in ``tests/fixtures/transcripts`` are read by both. A turn is the user's
-message (more than one when the user added to a running turn) and the last assistant text
-after it, its final reply. Sidechains (a subagent's thread) are skipped, and so is a Codex
-session a subagent ran. Only regular files are read, a line of at most `MAX_LINE_BYTES`, and
-nothing here writes, logs or keeps a word of what it reads.
-
-``QUOTEMEM_IMPORT_ROOT_CLAUDE_CODE``, ``..._CODEX`` and ``..._CURSOR`` name another folder
-for a host (tests).
+`turns_from_records` is the port of the plugins' ``turnsFromRecords`` (Claude Code's and
+Cursor's lines); the fixture ``integrations/core/test/transcript-turns.json`` is read by both.
+A turn is the user's message (more than one when the user added to a running turn) and the
+last assistant text after it, its final reply. Sidechains (a subagent's thread) are skipped,
+and so is a Codex session a subagent ran. Only regular files are read, a line of at most
+`MAX_LINE_BYTES`, and nothing here writes, logs or keeps a word of what it reads.
 """
 
 from __future__ import annotations
@@ -40,12 +40,11 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import IO, Any, Final, Literal, cast
+from typing import IO, Any, Final, cast
 
-type Host = Literal["claude-code", "codex", "cursor"]
+from quotemem.core.errors import QuoteMemError
+from quotemem.core.tool_names import AI_CHAT_HOST
 
-HOSTS: Final[tuple[Host, ...]] = ("claude-code", "codex", "cursor")
-"""The hosts whose past conversations can be imported."""
 MAX_LINE_BYTES: Final = 16 * 1_048_576
 """A longer line (a pasted file, an image) is skipped."""
 MAX_FILE_BYTES: Final = 1 << 30
@@ -73,6 +72,7 @@ class Turn:
         users: What the user said, in order.
         assistant: The final assistant reply, None when there is none.
         ended: A later turn or an end marker follows, so the reply is final.
+        before: What was said right before it, where the turn before it does not say it.
     """
 
     key: str
@@ -80,27 +80,50 @@ class Turn:
     users: list[Said]
     assistant: Said | None = None
     ended: bool = False
+    before: str = ""
 
 
 @dataclass(slots=True)
 class Session:
-    """One conversation file of a host.
+    """One conversation file of a source.
 
     Attributes:
-        host: The host.
+        host: The source's key.
         session_id: The host's session id (the plugins send ``<host>:<session_id>``).
         path: The file.
         project: The project folder the session ran in, when the host records it.
         modified_ms: The file's modification time.
         turns: The session's turns, in order.
+        title: What the conversation is called in a list, where the source says it.
     """
 
-    host: Host
+    host: str
     session_id: str
     path: Path
     project: str | None
     modified_ms: int
     turns: list[Turn] = field(default_factory=list[Turn])
+    title: str | None = None
+
+
+class ImportRefused(Exception):
+    """An import action that is not taken. The import's own routes answer it
+    (`quotemem.agent.import_routes`); it never reaches the memory routes.
+
+    Attributes:
+        code: ``import_busy``, ``import_expired``, ``import_not_found``, ``import_state``,
+            ``user_deleting``, ``disk_full``, or for a chat file ``chat_too_large``,
+            ``chat_unreadable``, ``chat_field``, ``chat_speaker``, ``chat_people`` or
+            ``chat_nobody``.
+        message: The same in words.
+        details: What else the answer says.
+    """
+
+    def __init__(self, code: str, message: str, **details: object) -> None:
+        super().__init__(f"{code}: {message}")
+        self.code = code
+        self.message = message
+        self.details = details
 
 
 class Unreadable(Exception):
@@ -264,11 +287,6 @@ def _decoded(lines: Iterable[str | bytes]) -> Iterator[object]:
             continue
 
 
-def turns_from_lines(lines: Iterable[str], *, now_ms: int | None = None) -> list[Turn]:
-    """The user turns of JSONL lines (``turnsFromLines``)."""
-    return turns_from_records(_decoded(lines), now_ms=now_ms)
-
-
 # Codex ---------------------------------------------------------------------------------------
 def _codex_text(content: object) -> str:
     """The text of a Codex item content: ``text`` / ``Text`` / ``input_text`` /
@@ -385,22 +403,137 @@ def _subagent(meta: Mapping[str, object]) -> bool:
     return isinstance(source, str) and "subagent" in source.lower()
 
 
+def _codex_id(path: Path) -> str:
+    """A rollout's session id from its file name: its last 36 characters before the
+    extension (a UUID), else the whole stem."""
+    stem = path.name.split(".")[0]
+    return stem[-36:] if len(stem) > 36 and stem[-37] == "-" else stem
+
+
+# Sources -------------------------------------------------------------------------------------
+type Conversation = tuple[str, str | None, list[Turn]]
+"""What a file holds: its session id, the project folder when the source records one, and its
+turns."""
+type Reader = Callable[[Iterator[object], Path, int | None], Conversation | None]
+"""Reads a file's decoded records, its path and the present time (epoch ms; None: the clock's);
+None for a conversation that is not the user's."""
+
+
+@dataclass(frozen=True, slots=True)
+class Folder:
+    """Where a tool keeps its conversations.
+
+    Attributes:
+        home: The folder the tool keeps its files in, below the user's home folder.
+        variable: The tool's own environment variable that names another one, if it has one.
+        below: Where the conversations are in it.
+        patterns: The conversation files below that.
+        read: The reader of one file.
+    """
+
+    home: str
+    variable: str | None
+    below: str
+    patterns: tuple[str, ...]
+    read: Reader
+
+    def root(self, environment: Mapping[str, str], home: Path | None = None) -> Path:
+        """The folder the conversations are in."""
+        named = environment.get(self.variable) if self.variable else None
+        return (Path(named).expanduser() if named else (home or Path.home()) / self.home
+                ) / self.below
+
+
+@dataclass(frozen=True, slots=True)
+class Source:
+    """One kind of past conversations.
+
+    Attributes:
+        key: Its name in requests, in the job file and in the turn ledger.
+        title: Its name for people.
+        folder: Where the conversations are; None for files that a person hands over.
+        session_prefix: What the session ids of its Adds begin with.
+        client: The name its Adds are sent under (``x-quotemem-client``).
+        live: A plugin saves the turns of new conversations, so the turns said after its first
+            Add for a user are the plugin's there.
+        own_ids: A turn's id and its time are the same in every file that holds the turn.
+        named_turns: A turn's id is made from the turn itself (16 hex digits). The request id
+            of an Add names those of its turns, so a store without the notes of the import
+            still tells which turns it holds.
+        commands: The user's turns can be commands to the tool and acknowledgements of its
+            work, which are left out.
+    """
+
+    key: str
+    title: str
+    folder: Folder | None
+    session_prefix: str
+    client: str
+    live: bool = False
+    own_ids: bool = False
+    named_turns: bool = False
+    commands: bool = False
+
+
+def _claude_code(records: Iterator[object], path: Path, now_ms: int | None) -> Conversation:
+    folders: list[str] = []
+
+    def noted() -> Iterator[object]:
+        for raw in records:
+            record = _object(raw)
+            if not folders and record is not None and isinstance(record.get("cwd"), str):
+                folders.append(cast(str, record["cwd"]))
+            yield raw
+
+    turns = turns_from_records(noted(), now_ms=now_ms)
+    return path.stem, folders[0] if folders else path.parent.name, turns
+
+
+def _codex(records: Iterator[object], path: Path, now_ms: int | None) -> Conversation | None:
+    meta, turns = codex_turns(records, now_ms=now_ms)
+    if _subagent(meta):
+        return None
+    session, cwd = meta.get("id") or meta.get("session_id"), meta.get("cwd")
+    return (session if isinstance(session, str) and session else _codex_id(path),
+            cwd if isinstance(cwd, str) else None, turns)
+
+
+def _cursor(records: Iterator[object], path: Path, now_ms: int | None) -> Conversation:
+    return (path.parent.name, path.parent.parent.parent.name,
+            turns_from_records(records, now_ms=now_ms))
+
+
+def _tool(key: str, title: str, folder: Folder, *, own_ids: bool = False) -> Source:
+    """A tool with a plugin: its sessions are named as that plugin names them."""
+    return Source(key, title, folder, session_prefix=f"{key}:", client=f"import:{key}",
+                  live=True, own_ids=own_ids, commands=True)
+
+
+CHAT_FILE: Final = Source("chat-file", "Chat file", None, session_prefix=f"{AI_CHAT_HOST}:",
+                          client="import:chat-file", own_ids=True, named_turns=True)
+"""The chat files of any program. All of them share one key, so that a program which is only
+recognized later, or a file with another name, brings nothing twice."""
+SOURCES: Final[Mapping[str, Source]] = {source.key: source for source in (
+    _tool("claude-code", "Claude Code", Folder(
+        ".claude", "CLAUDE_CONFIG_DIR", "projects", ("*/*.jsonl",), _claude_code), own_ids=True),
+    _tool("codex", "Codex", Folder(
+        ".codex", "CODEX_HOME", "sessions",
+        ("*/*/*/rollout-*.jsonl", "*/*/*/rollout-*.jsonl.zst"), _codex)),
+    _tool("cursor", "Cursor", Folder(
+        ".cursor", None, "projects", ("*/agent-transcripts/*/*.jsonl",), _cursor)),
+    CHAT_FILE,
+)}
+"""The sources whose past conversations can be imported, by key."""
+
+
+def source_of(key: object) -> Source:
+    """The source a request names. Any other name is refused (``invalid_request``)."""
+    if not isinstance(key, str) or key not in SOURCES:
+        raise QuoteMemError("invalid_request", f"host is one of {', '.join(SOURCES)}")
+    return SOURCES[key]
+
+
 # Files ---------------------------------------------------------------------------------------
-def host_root(host: Host, environment: Mapping[str, str], home: Path | None = None) -> Path:
-    """The folder a host keeps its conversations in."""
-    override = environment.get("QUOTEMEM_IMPORT_ROOT_" + host.upper().replace("-", "_"))
-    if override:
-        return Path(override).expanduser()
-    base = home if home is not None else Path.home()
-    if host == "claude-code":
-        config = environment.get("CLAUDE_CONFIG_DIR")
-        return (Path(config).expanduser() if config else base / ".claude") / "projects"
-    if host == "codex":
-        codex = environment.get("CODEX_HOME")
-        return (Path(codex).expanduser() if codex else base / ".codex") / "sessions"
-    return base / ".cursor" / "projects"
-
-
 def _regular(path: Path) -> os.stat_result | None:
     try:
         info = path.lstat()
@@ -409,18 +542,18 @@ def _regular(path: Path) -> os.stat_result | None:
     return info if stat.S_ISREG(info.st_mode) else None
 
 
-def session_files(host: Host, root: Path) -> Iterator[tuple[Path, int]]:
-    """Each session file of a host under ``root`` with its modification time (epoch ms):
+def _folder(host: str) -> Folder:
+    folder = SOURCES[host].folder
+    assert folder is not None, "only a tool keeps its conversations in a folder"
+    return folder
+
+
+def session_files(host: str, root: Path) -> Iterator[tuple[Path, int]]:
+    """Each session file of a tool under ``root`` with its modification time (epoch ms):
     regular files only, never through a link."""
-    if host == "claude-code":
-        patterns = ("*/*.jsonl",)
-    elif host == "codex":
-        patterns = ("*/*/*/rollout-*.jsonl", "*/*/*/rollout-*.jsonl.zst")
-    else:
-        patterns = ("*/agent-transcripts/*/*.jsonl",)
     if not root.is_dir():
         return
-    for pattern in patterns:
+    for pattern in _folder(host).patterns:
         for path in sorted(root.glob(pattern)):
             info = _regular(path)
             if info is not None and within(path, root):
@@ -491,49 +624,21 @@ def _lines(path: Path) -> Iterator[bytes]:
             yield line
 
 
-def read_session(host: Host, path: Path, modified_ms: int, *,
+def read_session(host: str, path: Path, modified_ms: int, *,
                  now_ms: int | None = None) -> Session | None:
-    """One session file of a host; None for a session that is not the user's (a subagent's).
+    """One session file of a tool; None for a session that is not the user's (a subagent's).
 
     Raises:
         Unreadable: When the file cannot be read.
     """
-    # The records are read as a stream: only the turns' own words are kept.
-    folders: list[str] = []
-
-    def records() -> Iterator[object]:
-        for raw in _decoded(_lines(path)):
-            record = _object(raw)
-            if not folders and record is not None and isinstance(record.get("cwd"), str):
-                folders.append(cast(str, record["cwd"]))
-            yield raw
-
     try:
-        if host == "codex":
-            meta, turns = codex_turns(records(), now_ms=now_ms)
-        else:
-            meta, turns = {}, turns_from_records(records(), now_ms=now_ms)
+        # The records are read as a stream: only the turns' own words are kept.
+        found = _folder(host).read(_decoded(_lines(path)), path, now_ms)
     except Unreadable:
         raise
     except Exception:  # noqa: BLE001 - an unreadable file or a damaged compressed stream
         raise Unreadable("unreadable") from None
-    if host == "codex":
-        if _subagent(meta):
-            return None
-        session = meta.get("id") or meta.get("session_id")
-        session_id = session if isinstance(session, str) and session else _codex_id(path)
-        cwd = meta.get("cwd")
-        return Session(host, session_id, path, cwd if isinstance(cwd, str) else None,
-                       modified_ms, turns)
-    if host == "cursor":
-        return Session(host, path.parent.name, path, path.parent.parent.parent.name,
-                       modified_ms, turns)
-    return Session(host, path.stem, path, folders[0] if folders else path.parent.name,
-                   modified_ms, turns)
-
-
-def _codex_id(path: Path) -> str:
-    """A rollout's session id from its file name: its last 36 characters before the
-    extension (a UUID), else the whole stem."""
-    stem = path.name.split(".")[0]
-    return stem[-36:] if len(stem) > 36 and stem[-37] == "-" else stem
+    if found is None:
+        return None
+    session_id, project, turns = found
+    return Session(host, session_id, path, project, modified_ms, turns)

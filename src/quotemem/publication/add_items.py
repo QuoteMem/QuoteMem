@@ -414,7 +414,7 @@ class AddItemsReader:
 
         Raises:
             QuoteMemError: ``invalid_request`` for an invalid id, reference or limit;
-                ``reception_stale`` when the store changed during the read; the
+                ``delivery_busy`` when the store changed during every build; the
                 shared entry's other refusals.
         """
         try:

@@ -21,18 +21,26 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal, Protocol
 
 from quotemem.core.entities import QuoteSpanV1
-from quotemem.core.forget_consent import AdminKind, ConsentV1, ItemRef
-from quotemem.core.forget_receipts import ForgetChangedV1, sentence_count
+from quotemem.core.forget_consent import AdminKind, ConsentV1, EffectAnswer, ItemRef
+from quotemem.core.forget_pick import IDENTITY, UNRELATED
+from quotemem.core.forget_receipts import ForgetChangedV1
 from quotemem.core.technical_types import ReadKind
+from quotemem.decide.policy import NO_RULES, RuleName
+from quotemem.forget.account import NOTHING, Account, ReplyState
 from quotemem.forget.request_record import (
+    NOTHING_OPEN,
     AdminFacts,
-    EffectAnswer,
+    AnswerV1,
     ForgetRequestV1,
-    LeftV1,
+    LeftOpen,
+    Lists,
     ParsedRequest,
     QuestionV1,
     RecordState,
     SaidV1,
+    Stop,
+    SupportedV1,
+    TopicProgressV1,
     UnitV1,
 )
 from quotemem.forget.units import CandidateRow, Footprint, Offer
@@ -47,16 +55,16 @@ if TYPE_CHECKING:
     from quotemem.providers.auth import PrincipalGrant
     from quotemem.service.forget_after import Followed
 
-type ReplyState = Literal["forgotten", "partly", "asked", "left", "nothing", "failed"]
-
 
 class Judge(Protocol):
     """Every vote's answer for every offered row, in pages; ``()`` for a row whose page
-    failed. The prompt and its bytes are ``forget-effect-v1``'s."""
+    failed. The prompt and its bytes are ``forget-effect-v1``'s. ``rules`` names the vote rule of
+    a row that has another than ``forget_ask``'s."""
 
     def __call__(
         self, message: str, effects: Sequence[Effect], *, send: Send, bind: Bind,
         question: str | None = None, original: str | None = None,
+        rules: Mapping[str, RuleName] = NO_RULES,
     ) -> Mapping[str, tuple[EffectAnswer, ...]]: ...
 
 
@@ -117,23 +125,36 @@ class Records(Protocol):
     def link_turns(self, scope: ScopeV1, turns: Mapping[str, tuple[str, str, int]],
                    ) -> tuple[tuple[ForgetRequestV1, tuple[QuoteSpanV1, ...]], ...]: ...
     def close_units(self, scope: ScopeV1, record_id: str, units: Sequence[UnitV1],
-                    mentions: Sequence[ItemRef], unread: int = 0,
-                    unseen: Sequence[QuoteSpanV1] = ()) -> None: ...
+                    mentions: Sequence[ItemRef], left_open: LeftOpen = NOTHING_OPEN, *,
+                    unseen: Sequence[QuoteSpanV1] = (),
+                    topic: TopicProgressV1 | None = None) -> None: ...
     def record_votes(self, scope: ScopeV1, record_id: str,
                      votes: Mapping[tuple[int, str], Sequence[EffectAnswer]], *,
-                     unread_told: bool = False) -> None: ...
+                     stop: Stop | None = None) -> None: ...
+    def keep_supported(self, scope: ScopeV1, record_id: str,
+                       found: Sequence[SupportedV1]) -> None: ...
     def ask_told(self, scope: ScopeV1, record_id: str) -> None: ...
+    def ask_beside(self, scope: ScopeV1, record_id: str,
+                   ranges: Sequence[tuple[int, int]]) -> None: ...
     def ask(self, scope: ScopeV1, record_id: str, question: QuestionV1) -> None: ...
     def answer(self, scope: ScopeV1, record_id: str, turn: str,
                text: str) -> tuple[int, ...] | None: ...
+    def held(self, scope: ScopeV1, record_id: str, turn: str) -> AnswerV1 | None: ...
+    def name(self, scope: ScopeV1, record_id: str, turn: str,
+             lines: Sequence[int]) -> tuple[int, ...]: ...
     def place_answer(self, scope: ScopeV1, record_id: str,
                      evidence: tuple[str, str, int] | None,
                      ranges: Sequence[tuple[int, int]]) -> None: ...
-    def keep_reply(self, scope: ScopeV1, record_id: str, reply: Literal["forgotten", "partly"],
-                   left: Sequence[LeftV1], *, sentences: int) -> None: ...
+    def own_words(self, scope: ScopeV1, record: ForgetRequestV1) -> Sequence[QuoteSpanV1]:
+        """The bytes of stored messages that ask for what the request took."""
+        ...
+    def keep_account(self, scope: ScopeV1, record_id: str, account: Account) -> None:
+        """Keep what every reply about the request says (``forget.account``)."""
+        ...
     def consent(self, scope: ScopeV1, record_id: str, numbers: Sequence[int]) -> ConsentV1: ...
-    def admin_consent(self, scope: ScopeV1, kind: AdminKind,
-                      facts: AdminFacts) -> ConsentV1: ...
+    def administering(self, scope: ScopeV1) -> AbstractContextManager[Lists]:
+        """One act of an administration: its lists end with it."""
+        ...
     def end(self, scope: ScopeV1, record_id: str, state: RecordState,
             taken: Sequence[int], receipt: str | None) -> None: ...
 
@@ -230,10 +251,15 @@ class Proposal:
     Only then is a piece of a selected memory weighed against the rest (``_detail_meant``)."""
     keeps: bool = False
     """The message says to keep something beside what is asked, in this sentence or another."""
-    unread: int = 0
-    """Places that may tell it and that no reading reached, because a bound cut them off."""
+    topic: TopicProgressV1 | None = None
     unseen: tuple[QuoteSpanV1, ...] = ()
-    """The sentences among such places: one that went with its memory is no rest."""
+    """The sentences that may tell it and that no reading reached, because a bound cut them
+    off: one that went with its memory is no rest."""
+    judged: tuple[QuoteSpanV1, ...] = ()
+    """The sentences its readers judged."""
+    past: tuple[QuoteSpanV1, ...] = ()
+    """The sentences that stand past the pages in which they found nothing: the reply counts
+    them, and nothing is open there."""
     naming: bool = False
     """The request asks for a name: what bears it stays known (``forget.units.things_kept``)."""
     all_of: bool = False
@@ -243,6 +269,19 @@ class Proposal:
 
     classifications: tuple[Classification, ...] = ()
     split: bool = False
+    still_tells: frozenset[str] = field(default=frozenset(), repr=False)
+    """Wordings the readers found still tell this request, whoever proposes them."""
+
+    @property
+    def apart(self) -> frozenset[str]:
+        """The memories of which every reader of the search said that they tell nothing of what
+        was asked: they only name somebody or something of it, or have nothing to do with it.
+        Only a request that was read to ask for one fact has any. One for a name or for all of
+        a thing asks for every memory that says it."""
+        if self.kind not in ("attribute", "value", "fact"):
+            return frozenset()
+        return frozenset(slot.memory_id for slot in self.classifications if slot.calls > 1 and all(
+            role in (IDENTITY, UNRELATED) for role, count in slot.roles if count))
 
     def listed_in(self, rows: Container[str]) -> set[str]:
         """The listed memories that are candidates."""
@@ -264,6 +303,37 @@ class OutcomeRow:
     refusal's reason code."""
     message: str | None = None
     """The message part a sentence stands in, when no memory stands for it."""
+    span: QuoteSpanV1 | None = None
+    """The bytes of that sentence, where they are known."""
+
+
+type Takes = Literal["part", "whole", "nothing"]
+
+
+@dataclass(frozen=True, slots=True)
+class Line:
+    """One numbered line of a question (``service.forget_lines.question_lines``)."""
+
+    n: int
+    takes: Takes
+    text: str = field(repr=False)
+    """What the line says to a person: what stays for ``part``, what goes for ``whole``, what
+    is kept for ``nothing``."""
+    change: str = field(default="", repr=False)
+    """What it takes as it reads now and, after an arrow, what stays: an answer in other words
+    is read beside this."""
+    memory_id: str | None = None
+    """None where it takes only words of a message."""
+    subject_id: str | None = None
+    rows: tuple[OutcomeRow, ...] = ()
+    """What it takes. A row marked sensitive has no statement."""
+    stands: bool = True
+    """Every memory it takes still says what the question was made from."""
+
+    @property
+    def match(self) -> str:
+        """The first thing it takes, as it reads now, for a list of what was found."""
+        return next((row.statement for row in self.rows if row.statement), self.text)
 
 
 @dataclass(frozen=True, slots=True)
@@ -280,21 +350,22 @@ class Outcome:
     mentions: tuple[OutcomeRow, ...] = ()
     """Rows that still tell it: the reply names them."""
     question: QuestionV1 | None = None
-    lines: tuple[tuple[OutcomeRow, ...], ...] = ()
-    """The question's lines as rows to show, least loss first; ``()`` is "nothing"."""
+    lines: tuple[Line, ...] = ()
+    """The question's lines, least loss first."""
     receipts: tuple[str, ...] = ()
-    unread: int = 0
-    """Places nobody read to the end: "forgotten" is not said over them."""
+    account: Account = Account(NOTHING)
+    """What changed and what can still be read: every reply is made from it."""
     followed: Followed | None = None
     """What the steps after the carry-out found, by name (``service.forget_after``)."""
-    words_only: bool = False
-    """It took words of messages and no memory, nor an earlier version of one."""
     consumed: bool = True
     """False when an answer turn was no answer: the message is read as ordinary talk."""
-    changed: ForgetChangedV1 | None = None
-    """Net reader-visible changes of this request, including its earlier controllers."""
-    replayed_sentences: int = 0
-    """The sentence count from an ended reply. Its units are gone and no work is repeated."""
+    replayed: bool = False
+    """The record had ended before: it says what it said, and no work is repeated."""
+
+    @property
+    def changed(self) -> ForgetChangedV1 | None:
+        """Net reader-visible changes of this request, including its earlier controllers."""
+        return self.account.changed
 
     @property
     def removed(self) -> int:
@@ -305,11 +376,8 @@ class Outcome:
 
     @property
     def withheld(self) -> int:
-        """A message-only chat counts its sentences separately from its command.
-        The stored change includes every newly hidden range, including the command."""
-        if self.changed is not None and not self.changed.words_only:
-            return sentence_count(self.changed.withheld)
-        return self.replayed_sentences + sum(not row.memory_id for row in self.done)
+        """The sentences whose words were withheld, without the request's own words."""
+        return self.account.sentences
 
 
 class Core(Protocol):
@@ -337,6 +405,6 @@ class Core(Protocol):
 
 
 __all__ = [
-    "Carried", "Core", "EntryDiff", "EntryKind", "Guard", "Judge", "Outcome", "OutcomeRow",
-    "Owner", "Proposal", "Reach", "Records", "ReplyState",
+    "Carried", "Core", "EntryDiff", "EntryKind", "Guard", "Judge", "Line", "Outcome",
+    "OutcomeRow", "Owner", "Proposal", "Reach", "Records", "ReplyState", "Takes",
 ]

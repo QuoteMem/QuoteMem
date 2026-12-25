@@ -13,7 +13,7 @@ from collections import Counter
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Final
 
 import uvicorn
 from starlette.applications import Starlette
@@ -23,7 +23,21 @@ from uvicorn.protocols.utils import get_remote_addr
 
 from quotemem.core.errors import QuoteMemError
 
+_UVICORN_LOGGER = "uvicorn.error"
 _SHUTDOWN_TIMEOUT_REPORT = "Cancel %s running task(s), timeout graceful shutdown exceeded"
+
+
+def _nothing_cancelled(message: object, args: object) -> bool:
+    """Whether a log call is Uvicorn's shutdown-timeout error about no task."""
+    return message == _SHUTDOWN_TIMEOUT_REPORT and args == (0,)
+
+
+def told_by_the_listener(logger: str, message: object, args: object) -> bool:
+    """Whether a log call of Uvicorn adds nothing to what `UvicornListener` does: the
+    shutdown-timeout error about no task, and the error of an address it cannot bind, whose
+    message is the exception itself and which `UvicornListener.start` raises."""
+    return logger == _UVICORN_LOGGER and (
+        _nothing_cancelled(message, args) or isinstance(message, OSError))
 
 
 class _NothingCancelled(logging.Filter):
@@ -36,10 +50,10 @@ class _NothingCancelled(logging.Filter):
     """
 
     def filter(self, record: logging.LogRecord) -> bool:
-        return not (record.msg == _SHUTDOWN_TIMEOUT_REPORT and record.args == (0,))
+        return not _nothing_cancelled(record.msg, record.args)
 
 
-logging.getLogger("uvicorn.error").addFilter(_NothingCancelled())
+logging.getLogger(_UVICORN_LOGGER).addFilter(_NothingCancelled())
 
 _ACCEPT_TROUBLE = (
     "socket.accept() out of system resource",
@@ -160,8 +174,67 @@ connection surfaced as a read error with no response (seen in a run
 with 64 sessions). The value exceeds the bench client timeouts
 (45 s Add, 30 s Search) so an idle gap shorter than a request budget never
 meets a server-side close; it is a server resource setting, not a request or
-measurement timeout.
+measurement timeout. A client that begins a request has the same time to send its
+headers (`_TimedH11`).
 """
+
+
+class _TimedH11(H11Protocol):
+    """An H11 connection that ends when its client begins a request and does not send it.
+
+    Uvicorn closes only a connection that stands idle after an answer. One that never sent a
+    whole request, or stopped within the headers of the next, stayed as long as its client:
+    4,000 of them took every descriptor, and nobody else was served until they went. The
+    deadline runs from accept, and from the first byte of every later request, to the end of
+    the headers.
+    """
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.request_seconds: float = self.timeout_keep_alive
+        self._deadline: asyncio.TimerHandle | None = None
+        self._owed = True
+        self._started: object = None
+
+    def connection_made(self, transport: asyncio.Transport) -> None:  # type: ignore[override]
+        super().connection_made(transport)
+        if self._deadline is None:
+            self._arm()
+
+    def data_received(self, data: bytes) -> None:
+        super().data_received(data)
+        self._track(arrived=True)
+
+    def on_response_complete(self) -> None:
+        super().on_response_complete()
+        self._owed = True
+        self._track(arrived=False)
+
+    def connection_lost(self, exc: Exception | None) -> None:
+        self._disarm()
+        super().connection_lost(exc)
+
+    def _track(self, *, arrived: bool) -> None:
+        """Hold a deadline only while the client owes a started request's headers."""
+        if self.cycle is not self._started:
+            self._started = self.cycle
+            self._owed = False
+            self._disarm()
+        elif self._owed and arrived and self._deadline is None:
+            self._arm()
+
+    def _arm(self) -> None:
+        self._deadline = self.loop.call_later(self.request_seconds, self.end)
+
+    def _disarm(self) -> None:
+        if self._deadline is not None:
+            self._deadline.cancel()
+            self._deadline = None
+
+    def end(self) -> None:
+        """Abort the socket at once."""
+        self._disarm()
+        self.transport.abort()
 
 
 @dataclass(frozen=True)
@@ -221,7 +294,7 @@ class _Admission:
             connection.end()
 
 
-class _LimitedH11(H11Protocol):
+class _LimitedH11(_TimedH11):
     """Admit a plain TCP connection, then run TLS and HTTP on it under a deadline.
 
     Uvicorn's TLS server would start a handshake for every accepted socket and wait
@@ -233,12 +306,10 @@ class _LimitedH11(H11Protocol):
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
+        self.request_seconds = self.admission.limits.first_request_seconds
         self.client_address = ""
         self._raw: asyncio.Transport | None = None
         self._early: list[bytes] = []
-        self._deadline: asyncio.TimerHandle | None = None
-        self._owed = True
-        self._started: object = None
         self._made = False
 
     def connection_made(self, transport: asyncio.Transport) -> None:  # type: ignore[override]
@@ -264,7 +335,7 @@ class _LimitedH11(H11Protocol):
                 with contextlib.suppress(Exception):
                     secured = await self.loop.start_tls(
                         raw, self, self.admission.context, server_side=True,
-                        ssl_handshake_timeout=self.admission.limits.first_request_seconds,
+                        ssl_handshake_timeout=self.request_seconds,
                     )
         finally:
             if secured is None or self._raw is None:
@@ -283,35 +354,11 @@ class _LimitedH11(H11Protocol):
             self._early.append(data)
             return
         super().data_received(data)
-        self._track(arrived=True)
-
-    def on_response_complete(self) -> None:
-        super().on_response_complete()
-        self._owed = True
-        self._track(arrived=False)
 
     def connection_lost(self, exc: Exception | None) -> None:
         self.end()
         if self._made:
             super().connection_lost(exc)
-
-    def _track(self, *, arrived: bool) -> None:
-        """Hold a deadline only while the client owes a started request's headers."""
-        if self.cycle is not self._started:
-            self._started = self.cycle
-            self._owed = False
-            self._disarm()
-        elif self._owed and arrived and self._deadline is None:
-            self._arm()
-
-    def _arm(self) -> None:
-        self._deadline = self.loop.call_later(
-            self.admission.limits.first_request_seconds, self.end)
-
-    def _disarm(self) -> None:
-        if self._deadline is not None:
-            self._deadline.cancel()
-            self._deadline = None
 
     def end(self) -> None:
         """Release the admission slot and abort the socket at once; idempotent."""
@@ -330,6 +377,25 @@ def _limited(limits: ConnectionLimits, tls: tuple[str, str]) -> type[_LimitedH11
         admission = _Admission(limits, context)
 
     return Limited
+
+
+PEER_SCOPE: Final = "quotemem.peer"
+"""The scope key of the connection's own client, ``(address, port)``: what the socket says,
+where ``client`` is what a forwarding header of a proxy on this computer says instead."""
+
+
+class _Config(uvicorn.Config):
+    """Uvicorn's configuration, whose application is also told `PEER_SCOPE`."""
+
+    def load(self) -> None:
+        """Load as Uvicorn does. The peer is read before Uvicorn reads the forwarding headers."""
+        super().load()
+        loaded: ASGIApp = self.loaded_app
+
+        async def told(scope: Scope, receive: Receive, send: Send) -> None:
+            await loaded({**scope, PEER_SCOPE: scope.get("client")}, receive, send)
+
+        self.loaded_app = told
 
 
 class UvicornListener:
@@ -353,31 +419,45 @@ class UvicornListener:
         uvicorn_tls = tls if protocol is None else None
         self._tls = tls is not None
         self._admission = protocol.admission if protocol is not None else None
-        self._server = _Server(uvicorn.Config(
+        self._server = _Server(_Config(
             _measured_app(app), host=host, port=port, loop="asyncio",
-            http=protocol or "h11", ws="none", lifespan="off", access_log=False, log_config=None,
+            http=protocol or _TimedH11, ws="none", lifespan="off", access_log=False,
+            log_config=None,
             ssl_certfile=uvicorn_tls[0] if uvicorn_tls else None,
             ssl_keyfile=uvicorn_tls[1] if uvicorn_tls else None,
             proxy_headers=tls is None, backlog=limits.backlog if limits is not None else 2048,
             timeout_graceful_shutdown=0, timeout_keep_alive=KEEP_ALIVE_IDLE_SECONDS,
+            # A request that resumes a paused connection (a body over 64 KiB) leaves its context
+            # with the connection's reader, and the next request would start inside it.
+            reset_contextvars=True,
         ))
         self._task: asyncio.Task[None] | None = None
         self._withdrawn = False
         self._failed = False
+        self._refused: OSError | None = None
+        """Why the address could not be bound: the system's number alone."""
 
     async def _serve(self) -> None:
         try:
             await self._server.serve()
-        except BaseException:
+        except BaseException as error:
             # Retain a closed failure fact, not an exception with application or
             # server frames. Actual sockets/tasks must still positively drain.
             self._failed = True
+            # Uvicorn leaves with SystemExit while it handles the error of the bind.
+            bound = error.__context__ if isinstance(error, SystemExit) else None
+            if isinstance(bound, OSError):
+                self._refused = OSError(bound.errno, bound.strerror)
 
     async def start(self, deadline: float) -> None:
         """Start once and wait for actual bound sockets within the supplied budget.
 
         Any failed, cancelled or incomplete startup remains owned. Its caller
         must withdraw and drain before closing the application resource owner.
+
+        Raises:
+            QuoteMemError: ``service_unhealthy``; its cause is the operating system's error
+                when the address could not be bound.
         """
         _remaining(deadline)
         if self._task is not None or self._withdrawn:
@@ -386,7 +466,8 @@ class UvicornListener:
         while not self._server.started:
             if self._task.done() or not _remaining(deadline):
                 self.withdraw()
-                raise QuoteMemError("service_unhealthy", "HTTP listener did not start")
+                raise QuoteMemError(
+                    "service_unhealthy", "HTTP listener did not start") from self._refused
             await asyncio.sleep(min(0.01, _remaining(deadline)))
         if self._withdrawn or self._failed or self._task.done():
             raise QuoteMemError("service_unhealthy", "HTTP listener startup was withdrawn")

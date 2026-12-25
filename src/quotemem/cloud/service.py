@@ -37,7 +37,6 @@ import contextlib
 import errno
 import os
 import secrets
-import shlex
 import sqlite3
 import threading
 import time
@@ -82,7 +81,7 @@ from quotemem.cloud.runner import (
     new_receipt,
     receipt_kind,
 )
-from quotemem.cloud.snapshot import Snapshot, Waiting, fingerprint, take
+from quotemem.cloud.snapshot import Snapshot, Waiting, file_changes, fingerprint, take
 from quotemem.cloud.state import (
     INTERVALS,
     MODES,
@@ -101,7 +100,9 @@ from quotemem.cloud.target import (
     TargetFull,
     TargetUnavailable,
 )
+from quotemem.core import service_log
 from quotemem.core.errors import QuoteMemError
+from quotemem.core.platform_files import in_shell
 
 TICK_SECONDS: Final = 10.0
 SETUP_SECONDS: Final = 900
@@ -122,7 +123,7 @@ _ACTIONS: Final = {"cloud_folder_unavailable": "none", "cloud_folder_full": "ret
                    "cloud_folder_foreign": "turn_off", "cloud_takeover_conflict": "none",
                    "cloud_run_failed": "retry", "cloud_waiting_long": "none",
                    "cloud_folder_not_writable": "retry"}
-PRIVACY_LINE: Final = "The copy in the folder still holds what you forgot"
+PRIVACY_LINE: Final = "The copy there still holds what you forgot"
 
 
 class CloudStore(Protocol):
@@ -144,9 +145,8 @@ class CloudStore(Protocol):
 
 def restore_command(folder: str) -> str:
     """The restore command for ``folder``, quoted for this computer's shell."""
-    quoted = f'"{folder}"' if os.name == "nt" else shlex.quote(folder)
     source = "--server" if folder.startswith("https://") else "--folder"
-    return f"quotemem cloud restore {source} {quoted}"
+    return f"quotemem cloud restore {source} {in_shell(folder)}"
 
 
 class CloudService:
@@ -156,6 +156,8 @@ class CloudService:
         data_dir: The data folder.
         store: The open store's reads; None in a test without one.
         release: This release (``quotemem.__version__``); a copy names it.
+        main_user: The one user of the service, which a copy names; None with several users.
+        settle_photos: Checks the photos against the memories (``SubjectPhotos.sweep``).
         clock_ms: The wall clock in epoch milliseconds.
         target_factory: Builds the target of a chosen folder (tests replace it).
         tick_seconds: The scheduler's period.
@@ -163,6 +165,7 @@ class CloudService:
 
     def __init__(
         self, data_dir: Path, store: CloudStore | None, *, release: str,
+        main_user: str | None = None, settle_photos: Callable[[], object] | None = None,
         clock_ms: Callable[[], int] = lambda: time.time_ns() // 1_000_000,
         target_factory: Callable[[Path], StorageTarget] = FolderTarget,
         tick_seconds: float = TICK_SECONDS,
@@ -170,6 +173,8 @@ class CloudService:
         self.data_dir = data_dir.expanduser().resolve()
         self.store = store
         self.release = release
+        self.main_user = main_user
+        self._settle_photos = settle_photos
         self.clock_ms = clock_ms
         self.files = CloudFiles(self.data_dir)
         self.lock = threading.RLock()
@@ -186,6 +191,8 @@ class CloudService:
         self.approval_action_lock = threading.Lock()
         self._running: dict[str, Any] | None = None
         self._waiting: dict[str, Any] | None = None
+        self._unreached = False
+        """Whether the log says that the folder or the server cannot be reached (`_unreachable`)."""
         self._available: bool | None = None
         self._chosen_present: bool | None = None
         self._root: str | None = None
@@ -281,7 +288,7 @@ class CloudService:
         if store is None or not store.open:
             return None
         try:
-            return fingerprint(self.data_dir, store.cloud_fingerprint_seq())
+            return fingerprint(store.cloud_fingerprint_seq(), file_changes(self.data_dir))
         except QuoteMemError:
             return None
 
@@ -295,7 +302,8 @@ class CloudService:
         try:
             taken = store.cloud_snapshot(lambda capture: take(
                 capture, data_dir=self.data_dir, staging=self.files.staging,
-                add_wait_since_ms=self._add_wait_since))
+                add_wait_since_ms=self._add_wait_since, main_user=self.main_user,
+                settle_photos=self._settle_photos))
         except QuoteMemError:
             return Waiting("store_starting")
         with self.lock:
@@ -366,6 +374,7 @@ class CloudService:
             try:
                 self.tick()
             except Exception as error:  # noqa: BLE001 - the scheduler never dies of a run
+                service_log.fault(service_log.Place.CLOUD, error)
                 self._failed(None, "cloud_run_failed", type(error).__name__, privacy=False)
             self._wake.wait(self._tick_seconds)
             self._wake.clear()
@@ -521,7 +530,15 @@ class CloudService:
             return "sync"
         return None
 
+    def _unreachable(self) -> None:
+        """Say in the log that the copy waits for its folder or server, once until a run
+        reaches it."""
+        if not self._unreached:
+            self._unreached = True
+            service_log.work(service_log.Place.CLOUD, code=TargetUnavailable.code, waits=True)
+
     def _unavailable(self, now: int, chosen_present: bool) -> None:
+        self._unreachable()
         with self.lock:
             state, settings = self.state, self.settings
             assert state is not None and settings is not None
@@ -605,14 +622,18 @@ class CloudService:
         state = self.state
         assert state is not None
         runner = Runner(self, target, kind)
-        started = self.clock_ms()
         with self.lock:
+            # Read together with the request this run answers, so it began after it
+            # (`cloud.cli` compares the two).
+            started = self.clock_ms()
             self._cancel.clear()
             asked, self._queued = self._queued, False
             self._running = {"kind": kind, "phase": "snapshot", "done_bytes": 0,
                              "total_bytes": 0, "started_at_ms": started, "queued": False}
+            attention = None if state.attention is None else state.attention["code"]
         privacy = kind in ("rotation", "purge")
         result, code = "ok", None
+        failure: Exception | None = None
         try:
             self._steps(runner)
         except Waited as waited:
@@ -625,36 +646,40 @@ class CloudService:
             result, code = "aborted", "cloud_privacy_changed"
             self._abandon()
             self._check_marks(self.clock_ms())
-        except Removed:
-            result, code = "failed", "cloud_replaced"
+        except Removed as error:
+            # Another computer keeps the copy: the head showed its device, or the server said so.
+            result, code, failure = "failed", error.code, error
             with self.lock:
-                state.replaced = {"at_ms": self.clock_ms(), "device": None}
+                state.replaced = state.replaced or {"at_ms": self.clock_ms(), "device": None}
+                state.attention = None
+                state.last_run = self._last_run(started, result, code, runner)
                 self.save_state()
         except TargetDenied as error:
             # The folder is there but refuses this computer: not a disk to connect.
-            result, code = "failed", "cloud_folder_not_writable"
+            result, code, failure = "failed", error.code, error
             self._abandon()
             self._failed(started, code, str(error), privacy=privacy)
         except TargetUnavailable:
             result = "waiting"
+            self._unreachable()
             with self.lock:
                 if isinstance(self.target(), RemoteTarget):
                     self._back_off(state, privacy=privacy)
                 self._waiting = {"reason": "folder_unavailable", "since_ms": self.clock_ms()}
             self._abandon()
-        except EpochsExhausted:
-            result, code = "failed", "cloud_run_failed"
+        except EpochsExhausted as error:
+            result, code, failure = "failed", "cloud_run_failed", error
             self._abandon()
             self._failed(started, code, "EpochsExhausted", privacy=privacy)
         except TargetFull as error:
-            result, code = "failed", "cloud_folder_full"
+            result, code, failure = "failed", error.code, error
             self._abandon()
             self._failed(started, code, str(error), privacy=privacy)
-        except TargetBusy:
-            result, code = "failed", "cloud_folder_busy"
-            self._failed(started, "cloud_run_failed", "cloud_folder_busy", privacy=privacy)
+        except TargetBusy as error:
+            result, code, failure = "failed", error.code, error
+            self._failed(started, "cloud_run_failed", error.code, privacy=privacy)
         except CloudError as error:
-            result, code = "failed", error.code
+            result, code, failure = "failed", error.code, error
             self._abandon()
             if error.code in _BLOCKING:
                 self._attend(error.code, str(error))
@@ -669,7 +694,7 @@ class CloudService:
             with self.lock:
                 self._waiting = {"reason": "store_starting", "since_ms": self.clock_ms()}
         except (OSError, sqlite3.Error, BlobMissing, SealBroken, ValueError) as error:
-            result, code = "failed", "cloud_run_failed"
+            result, code, failure = "failed", "cloud_run_failed", error
             self._abandon()
             name = type(error).__name__
             if isinstance(error, OSError) and error.errno is not None:
@@ -695,6 +720,14 @@ class CloudService:
                 if self._queued_after:
                     self._queued, self._queued_after = True, False
                     self._wake.set()
+
+        if result != "waiting":
+            self._unreached = False
+        if result == "ok":
+            service_log.work(service_log.Place.CLOUD, done=runner.uploaded_chunks)
+        elif failure is not None and not (kind == "check" and code == attention):
+            # The look at a refused folder, once a minute, repeats no refusal.
+            service_log.fault(service_log.Place.CLOUD, failure)
 
     def _succeeded(self) -> None:
         """After a run that finished: clear the failures in a row, a run's attention and the
@@ -795,7 +828,7 @@ class CloudService:
             raise CloudError("cloud_takeover_conflict")
         if seen.kind == "replaced":
             self._replaced(seen)
-            return
+            raise Removed
         if seen.kind == "missing" and not reupload and keys.takeover is None \
                 and state.pending_delete:
             # A purge-only rotation swapped the head to nothing, then stopped (a crash):
@@ -946,7 +979,7 @@ class CloudService:
         except Cancelled:
             return  # The shutdown budget ended; the next start finishes it.
         except TargetDenied as error:
-            self._off_failed("cloud_folder_not_writable", str(error))
+            self._off_failed(error, error.code, str(error))
             return
         except TargetUnavailable:
             self._off_waits()
@@ -954,10 +987,10 @@ class CloudService:
         except OSError as error:
             name = errno.errorcode.get(error.errno, type(error).__name__) \
                 if error.errno is not None else type(error).__name__
-            self._off_failed("cloud_run_failed", name)
+            self._off_failed(error, "cloud_run_failed", name)
             return
         except (CloudError, TargetBusy, TargetFull) as error:
-            self._off_failed("cloud_run_failed", type(error).__name__)
+            self._off_failed(error, "cloud_run_failed", type(error).__name__)
             return
         finally:
             with self.lock:
@@ -977,11 +1010,12 @@ class CloudService:
 
     def _off_waits(self) -> None:
         """A turn-off that waits for the folder; the user may keep the copy instead."""
+        self._unreachable()
         with self.lock:
             self._available = False
         self._attend("cloud_folder_unavailable", action="turn_off")
 
-    def _off_failed(self, code: str, detail: str) -> None:
+    def _off_failed(self, error: Exception, code: str, detail: str) -> None:
         """A turn-off that could not delete the copy: tried again after a backoff, and the
         user may turn off keeping the copy instead."""
         with self.lock:
@@ -989,6 +1023,7 @@ class CloudService:
             assert state is not None
             self._back_off(state, privacy=True)
             self.save_state()
+        service_log.fault(service_log.Place.CLOUD, error)
         self._attend(code, detail=detail, action="turn_off")
 
     def _delete_copy(self, target: StorageTarget) -> bool:

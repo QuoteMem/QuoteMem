@@ -30,11 +30,12 @@ one. Set `QUOTEMEM_REVIEW` (or pass `--review`) to choose it for a new store:
   with another review is refused with `workspace_binding_mismatch`, which
   names the store's review.
   Leave `QUOTEMEM_REVIEW` unset (or set it to the store's review) to keep it.
-- To switch, stop the service and rebuild the store into a new data
-  directory:
+- To switch, stop the service and rebuild the store into a new data directory:
   `quotemem rebuild --from <old data dir> --to <new data dir> --review full`.
-  The rebuild takes `--review`, else `QUOTEMEM_REVIEW`, else `standard`; it
-  never copies the old store's review.
+  The rebuild takes `--review`, else `QUOTEMEM_REVIEW`, else the old store's
+  review. Everything else stays as the old folder has it. Then [name the new
+  folder to the service](architecture.md#export-rebuild-and-deleting-a-user)
+  and save its review for the next start: `npx quotemem setup --review full`.
 - `GET /agent/status` and `quotemem check` report the store's review as
   `store.review`.
 
@@ -59,22 +60,20 @@ Each role reads five variables, `QUOTEMEM_CHAT_*`, `QUOTEMEM_JUDGE_*` or
 
 | Variable | Meaning |
 |---|---|
-| `..._PROVIDER` | `dashscope` (Alibaba Cloud Model Studio, the default) or `custom` (an OpenAI-compatible service with a base URL and model). Embeddings also accept `local` for Qwen3 on this computer |
+| `..._PROVIDER` | `dashscope` (Alibaba Cloud Model Studio, the default) or `custom` (an OpenAI-compatible service with a base URL and model). Embeddings also accept `local` for [a model on this computer](#embeddings-on-this-computer) |
 | `..._MODEL` | A model QuoteMem knows (`deepseek-v4.1-flash`, `qwen3.7-flash`, `qwen3.7-plus`, `qwen3.7-text-embedding`, or an alias such as `ds-flash`), or the provider's own model name |
 | `..._BASE_URL` | The service root, `https`, or `http` on loopback; `DASHSCOPE_BASE_URL` moves the Model Studio provider |
-| `..._API_KEY` | The key; else the provider's own (`DASHSCOPE_API_KEY`), else the chat key |
+| `..._API_KEY` | The key; else the provider's own (`DASHSCOPE_API_KEY`), else the chat key. A server on this computer needs none. It gets only the role's own key, `DASHSCOPE_API_KEY` if you name `dashscope` or set `DASHSCOPE_BASE_URL` for it, or the chat key if chat is on this computer too |
 | `..._MODEL_PATTERN` | A regular expression that the model id of every reply must fully match; by default the model's own names (for `deepseek-v4.1-flash` also the gateway's dated snapshots), else the model, optionally with a date suffix |
 
 Nothing is guessed for `custom`. A judge or embedding role that names no
-provider and no base URL uses the chat role's when chat names one. Changing the
-chat or judge model applies to the next call, and the store records which
-model wrote each reply. The embedding model is bound to the store: to move a
-store to another one, run `quotemem rebuild --from <data dir> --to <new data
-dir>` with the new model set. The memory console's Settings shows these
-settings (keys only as set or not set) and changes them. A change is checked
-with one call to each model. If you set up the service with `quotemem setup`, changes
-are saved to `~/.quotemem/service.env` (mode 600). Without a settings file, they apply
-while the service runs.
+provider and no base URL uses the chat role's when chat names one. The store
+records which model wrote each reply. The embedding model is bound to the
+store: to move a store to another one, run `quotemem rebuild --from <data dir>
+--to <new data dir>` with the new model set.
+
+These variables are what the service starts with. The memory console's Settings
+[changes the models of a running service](#models).
 
 ### Launch from a desktop host
 
@@ -101,63 +100,114 @@ the host. The usual structured output and reasoning options apply. If the
 gateway reports a different model ID, set `QUOTEMEM_HOST_MODEL_PATTERN` to a
 regular expression matching the alias and the reported ID.
 
+The host need not prepare the data folder. QuoteMem makes it, or closes the one
+the host made to other accounts. A start that refuses the folder says why in
+`reason`, `path` and `message` of its JSON line on standard error ([Who can open
+the data folder](service.md#who-can-open-the-data-folder)).
+
 For local HTTP embeddings, point `QUOTEMEM_EMBED_BASE_URL` at the root before
-`/embeddings` on an OpenAI-compatible server such as llama.cpp. Give the model
-a stable name and use a server that returns the store's dimension. Set
-`QUOTEMEM_EMBED_SEND_DIMENSIONS=false` if it always returns that size. In host
-mode only `QUOTEMEM_EMBED_API_KEY` authenticates embeddings. It is optional
+`/embeddings` on an OpenAI-compatible server such as llama.cpp, and give the
+model a stable name. Its vectors may have [another
+size](#vectors-of-another-size) than the store. In host mode only `QUOTEMEM_EMBED_API_KEY` authenticates embeddings. It is optional
 on loopback and required for a remote HTTPS endpoint. With ordinary chat
 settings, the key defaults in the table above still apply.
 
-### Run Qwen3 embeddings on this computer
+### Embeddings on this computer
 
-Remote embeddings are the default. Choose **Local** in setup or run
-`quotemem setup --preset local` for DeepSeek chat on Model Studio and local
-embeddings. To choose your own chat endpoint, run
+Remote embeddings are the default. There are three ways to embed on this
+computer. Chat and review can still send text to your chat provider.
+
+| You have | Set |
+|---|---|
+| Nothing yet, or a GGUF embedding model | `QUOTEMEM_EMBED_PROVIDER=local`: QuoteMem runs the model |
+| An OpenAI-compatible server (llama.cpp, Ollama, LM Studio, vLLM) | `QUOTEMEM_EMBED_BASE_URL` (for example `http://127.0.0.1:11434/v1`) and `QUOTEMEM_EMBED_MODEL` |
+| A program that reads JSON and writes JSON | [`QUOTEMEM_EMBED_COMMAND`](#run-a-local-embedding-executable) |
+
+Whatever the model, it must tell related English and Chinese texts apart from
+unrelated ones. `quotemem check` and the first start of a store compare
+several hundred reference texts and refuse a model that cannot. `nomic-embed-text-v1.5`, for
+example, is refused for Chinese.
+
+**With `local`**, choose **Local** in setup or run `quotemem setup --preset
+local` for DeepSeek chat on Model Studio. To choose your own chat endpoint, run
 `quotemem setup --preset custom --local-embeddings` or select the local
-checkbox under Custom. Chat and review can still send text to your chat
-provider. You still need its key.
-
-In `~/.quotemem/service.env`, replace your existing `QUOTEMEM_EMBED_*`
-settings with this one line and restart the service.
+checkbox under Custom. Or replace the `QUOTEMEM_EMBED_*` settings in
+`~/.quotemem/service.env` with this one line and restart the service:
 
 ```text
 QUOTEMEM_EMBED_PROVIDER=local
 ```
 
-The first check or start downloads about 665 MB. Allow 1 GB of free
-disk space. The official llama.cpp b13304 builds
-cover Apple silicon, Windows x64 and Linux x64 or arm64 with recent
-system libraries. Older Linux distributions such as Ubuntu 22.04 may need
-a newer system or a separately installed executable. See `NOTICE` for the
-upstream licences.
+Without anything else this is Qwen3 Embedding 0.6B (Q8_0, 1,024 numbers,
+`quotemem-qwen3-0.6b-q8-v1` in the store). The first check or start downloads
+about 665 MB: the llama.cpp b13304 server from GitHub, and the weights from
+Hugging Face, or from ModelScope when Hugging Face does not answer or is slow.
+Allow 1 GB of free disk space. To use only ModelScope for the weights, set
+`QUOTEMEM_LOCAL_MODEL_SOURCE=modelscope` (default `huggingface`). See `NOTICE`
+for the upstream licences.
 
-QuoteMem downloads the server from GitHub. For the weights it starts
-with Hugging Face and switches between Hugging Face and ModelScope on
-network or HTTP errors. To use only ModelScope for the weights, add
-`QUOTEMEM_LOCAL_MODEL_SOURCE=modelscope` to `service.env` and restart.
-The default is `huggingface`. Both sites supply the same pinned model
-and share one cache and the same 1,024 dimensions.
-
-Both downloads share a 25-minute budget. After an interruption QuoteMem
-keeps the bytes it received and retries after 5, 10, 20, then 40 seconds,
-then once a minute. Keep the setup window open. If the download times
-out, check access to the sites above and run `quotemem check` to resume
-with saved settings, or try the check again in the setup window.
-
+Setup shows how far a download is and waits as long as it moves. After an
+interruption QuoteMem keeps the bytes it received and tries again after 5, 10,
+20, then 40 seconds, then once a minute. It gives up when no source has sent a
+new byte for 5 minutes; `quotemem check` or the next start goes on from there.
 QuoteMem checks the size and SHA-256 of both files in `~/.quotemem-models`
-before each launch. A complete cache works offline. A damaged file
-requires a new download. QuoteMem starts
-a temporary server on IPv4 loopback with a fresh key and stops it when the
-service exits. Embedding requests stay local even when a download fails.
+before each launch. A complete cache works offline, and a damaged file is
+downloaded again.
 
-The store uses `quotemem-qwen3-0.6b-q8-v1` (Qwen3 Embedding 0.6B Q8_0,
-1,024 dimensions). Settings in the memory console can select the local
-provider for that same model. To change models, stop the service, keep the
-source folder and choose a new folder. Set the local option in `service.env`,
-run `quotemem rebuild --from <source> --to <new folder>`, then point
-`QUOTEMEM_DATA_DIR` at the new folder. Save a copy of the old settings before
-starting the rebuild.
+**Another model.** Add the full path of any GGUF embedding model. This one has
+[longer vectors](#vectors-of-another-size) than the store:
+
+```text
+QUOTEMEM_EMBED_PROVIDER=local
+QUOTEMEM_LOCAL_MODEL=/models/Qwen3-Embedding-4B-Q4_K_M.gguf
+QUOTEMEM_EMBED_SHORTEN=true
+```
+
+The file itself says how the model pools and how much it reads. A chat or
+reranking model is refused. The store is bound to the model's bytes: you may
+rename or move the file, but another file needs a rebuild. The store calls it by
+the model's own name and the start of its SHA-256. If the file changes while the
+service runs, QuoteMem does not load the new one under the old name: embedding
+stops, and the service's log says why.
+
+**Another server.** The pinned server needs a processor and system that
+llama.cpp publishes a CPU build for: Apple silicon, Windows x64, or Linux x64 or
+arm64 with glibc 2.38 or newer (Ubuntu 24.04, Debian 13, Fedora 39). On an older
+Linux such as Ubuntu 22.04, QuoteMem says so before it downloads anything.
+Install llama.cpp another way that [its
+documentation](https://github.com/ggml-org/llama.cpp/blob/master/docs/install.md)
+names, or build it from source, and give QuoteMem the program:
+
+```text
+QUOTEMEM_LOCAL_SERVER=/home/me/llama.cpp/build/bin/llama-server
+```
+
+QuoteMem starts the server on IPv4 loopback with a fresh key and stops it when
+the service exits. Embedding requests stay local even when a download fails. A
+local model reads the first 2,048 tokens of a text, or fewer if it was made for
+fewer. Saved sentences are far shorter; only a very long search text is cut.
+
+**To change the model of a store**, stop the service, keep the source folder and
+choose a new folder. Set the new model in `service.env`, run `quotemem rebuild
+--from <source> --to <new folder>`, then point `QUOTEMEM_DATA_DIR` at the new
+folder. Save a copy of the old settings before starting the rebuild. Settings in
+the memory console can select the local provider for a store that already uses
+that model.
+
+#### Vectors of another size
+
+A store keeps vectors of 1,024 numbers, or of 2,048 when it is created with
+`--embedding-dimensions 2048`. The size stays fixed.
+
+- A shorter vector (384 or 768 numbers) is filled up with zeros, which changes
+  no similarity.
+- A vector of 1,025 to 2,048 numbers needs a store of 2,048.
+- A longer vector is refused, unless the model was trained so that the first
+  numbers of a vector work alone (Matryoshka, as Qwen3-Embedding and
+  `text-embedding-3`). For such a model, set `QUOTEMEM_EMBED_SHORTEN=true`.
+  QuoteMem then keeps the first 1,024 or 2,048 numbers.
+- Set `QUOTEMEM_EMBED_SEND_DIMENSIONS=false` for a server that refuses the
+  `dimensions` parameter.
 
 ### Run a local embedding executable
 
@@ -204,31 +254,224 @@ process. For example, on a large CPU server running Haidass BF16, use
 On a smaller computer, try INT8 or a local server that keeps the model loaded.
 
 Run `quotemem check` with the same data directory and dimension as `serve`.
-Look for `"ok": true`. The check embeds one text. The service also embeds
-32 reference texts before `/agent/ready` returns HTTP 200. If a probe fails,
-check the executable path, arguments, weights and output.
+Look for `"ok": true`. The check embeds about 370 texts and the first start of
+a store about 400, up to 32 at a time, before `/agent/ready` returns HTTP 200.
+The store keeps the first start's result: a later start embeds 33.
+Qwen3-Embedding-4B on 16 to 32 cores of a busy server took 4 to 13 minutes for
+the check, and a 32-text batch over a minute with BF16: raise the timeout
+first. If a probe fails, check the executable path, arguments, weights and
+output.
 
-### Other settings
+### Settings
 
-| Variable | Meaning | Default |
-|---|---|---|
-| `QUOTEMEM_CHAT_STRUCTURED_OUTPUT` | `json_schema` (strict schemas) or `json_object` (JSON mode) | `json_schema` |
-| `QUOTEMEM_CHAT_REASONING` | `off` asks every call for no extended thinking; `high` asks every call for thinking (see below); `none` sends no reasoning parameters, so the provider's default applies; `effort` sends only `reasoning_effort`; `passthrough` sends the service's own reasoning parameters | `off` |
-| `QUOTEMEM_CHAT_REASONING_TOKENS` | Under `high`: the reasoning tokens added to every call's output bound (1024 to 131072) | `24576` |
-| `QUOTEMEM_CHAT_REASONING_SECONDS` | Under `high`: the longest wait for one reasoning reply, in seconds (10 to 900) | `120` |
-| `QUOTEMEM_EMBED_SEND_DIMENSIONS` | Set `false` for embedding models without a `dimensions` parameter | `true` |
-| `QUOTEMEM_TOKEN` | HTTP bearer token (`QUOTEMEM_HTTP_AUTH_SECRET` also works) | generated into `<data-dir>/token` |
-| `QUOTEMEM_DATA_DIR` | Data directory | `$XDG_DATA_HOME/quotemem` or `~/.local/share/quotemem` |
-| `QUOTEMEM_USER_ID` | The main user: every request uses it, whatever user it names, and the console shows it ([Which user](service.md#which-user)); in multi-user mode, the user of requests that name none. `--user-id` overrides it | the memory name `quotemem setup` saved, else your OS account name, else `default` |
-| `QUOTEMEM_MULTI_USER` | `1` keeps every `user_id` a user of its own (multi-user mode, needed by OpenClaw's `userScope: sender`); `--multi-user` turns it on too | off: one main user |
-| `QUOTEMEM_DAILY_BUDGET_USD` | Most one UTC day may spend on provider calls; needs `QUOTEMEM_CHAT_PRICE_INPUT_PER_MTOK`, `QUOTEMEM_CHAT_PRICE_OUTPUT_PER_MTOK` and `QUOTEMEM_EMBED_PRICE_PER_MTOK` (US dollars per million tokens) | uncapped |
-| `QUOTEMEM_DAILY_CHAT_CALLS`, `QUOTEMEM_DAILY_EMBED_CALLS` | Most calls one role may make in one UTC day | uncapped |
-| `QUOTEMEM_AUTO_REPAIR` | `resume` or `skip`: repair quarantined users automatically | off |
-| `QUOTEMEM_PRIVACY_DATA` | `keep` stores the passwords, keys, tokens, ID and card numbers, email addresses and phone numbers you write, and Search finds them; `off` redacts them before they are stored and hides what was kept ([Privacy data](#privacy-data)); saved in the data directory; `--privacy-data keep\|off` overrides it; either pins the console's switch | `off`, or the setting saved in the data directory |
-| `QUOTEMEM_REVIEW` | The review of a new store: `fast`, `standard` or `full` ([Review](#review)); fixed per store; `--review` overrides it | `standard` |
-| `QUOTEMEM_UNATTENDED` | `1` says that nobody reads this service's answers (an experiment, a benchmark, a batch): a forget request is decided and what was decided is named, it never ends in a question. One Add or one `/memory/forget/prepare` can say it with `"unattended": true`. A conversation sent whole, an import and a message dated more than 30 days from its receipt are taken that way without it. `quotemem bench serve` starts with `1`; set `0` to be asked there | off |
-| `QUOTEMEM_FORGET_INDEX` | `on` lets a forget skip saved rows that cannot hold the words it looks for, and compares the result with a full scan now and then; `off` scans every row each time; `shadow` scans every row and logs where the two differ | `on` |
-| `QUOTEMEM_EARLY_SEARCH` | `0` shows a saved message only once it is stored (after the user's earlier Adds are read into memory); by default Search usually finds what the user said about a second after it is saved, marked `Status: not_reviewed`; for a user who has forgotten something, only after a short check by the chat model ([service](service.md)), and otherwise once read into memory | on |
+A setting is named on the command line, in an environment variable or, for a service that
+the plugins or `npx quotemem` start, in `~/.quotemem/service.env`, one `NAME=value` a line. A
+flag counts before a variable, and a line of `service.env` before the same variable of your
+shell. A service that a plugin, `quotemem start` or the setup page starts gets none of the
+shell's settings but the user the plugin saves for. A flag that turns something on may stand
+alone (`--multi-user`), and `--multi-user off` turns off what a variable says.
+
+`on` and `off` can also be written `1`, `0`, `true`, `false`, `yes` and `no`, everywhere, and
+words are read in any letter case. A value a setting does not have, or one that is not UTF-8,
+stops `quotemem serve` and `quotemem check` with `schema_invalid` before anything is written,
+also when nothing would use the setting. (Whether a file or a program is there is looked at when
+it is used.) The message names the setting, what it takes and where it stands (the command
+line, the environment, or the path of `service.env`), and never the value. A comment needs a
+line of its own: behind a value it is part of the value. An empty variable is not set; an empty
+flag (`--data-dir ""`) is a wrong value. A wrong word for the icon or its language stops
+nothing: a line says so, and the default counts.
+
+A name that begins with `QUOTEMEM_` and is no setting, a line of `service.env` that is no
+`NAME=value`, and a value that does nothing beside the others, such as the embedding key beside
+`QUOTEMEM_EMBED_COMMAND` or a chat model beside `QUOTEMEM_HOST_BASE_URL`, get a line each.
+`quotemem serve` at its start, `GET /agent/status`, `quotemem check` and `quotemem settings`
+show these lines, the switches, and every setting of the service that is not at its default, with
+where its value comes from; a key or a token only as `set`. In a name, an address or a path, what
+reads as a key or is the value of one is `[redacted credential]`, for a key can stand in the wrong
+line. The line of the start, which the log keeps, names none of these texts: each is only `set`.
+
+A service the plugins started in the background says why it stopped in
+`~/.quotemem/service.log`. The plugins tell you once in a chat, and `quotemem start`,
+`quotemem open`, `quotemem status`, `quotemem doctor` and the setup page repeat it, until
+`service.env` is changed.
+
+<!-- settings: written by python -m quotemem.core.settings --table -->
+#### What you may want to set
+
+| Name | Meaning | Values | Default |
+|---|---|---|---|
+| `--privacy-data`, `QUOTEMEM_PRIVACY_DATA` | Keep the passwords, keys, ID and card numbers, email addresses and phone numbers a message holds (keep), or redact the ones it recognizes before it is stored (off). | `keep`, `off` | `off` |
+| `--user-id`, `QUOTEMEM_USER_ID` | The main user: every request that names no dataset uses it, and with several users those that name none. | a name | the name `quotemem setup` saved, else the one the first start chose: your OS account name, else `default` |
+| `--review`, `QUOTEMEM_REVIEW` | The review of a new store: local rules only (fast), the judge for what needs it (standard) or for every new memory (full). | `fast`, `standard`, `full` | `standard` |
+| `DASHSCOPE_API_KEY` | The key of Alibaba Cloud Model Studio, for each model it serves that has no key of its own. | a key of visible ASCII characters without blanks | none |
+| `DASHSCOPE_BASE_URL` | Another address of Model Studio, such as its international one. | an https URL (or http on this computer) without credentials | `https://dashscope.aliyuncs.com/compatible-mode/v1` |
+| `QUOTEMEM_CHAT_PROVIDER` | Who serves extraction, labels, forgetting and Search. | `dashscope`, `custom` | `dashscope` |
+| `QUOTEMEM_CHAT_MODEL` | The model that serves extraction, labels, forgetting and Search, by the provider's name for it. | a model name | `deepseek-v4.1-flash` |
+| `QUOTEMEM_CHAT_BASE_URL` | The address of the service that serves extraction, labels, forgetting and Search. | an https URL (or http on this computer) without credentials | the provider's; `DASHSCOPE_BASE_URL` changes it |
+| `QUOTEMEM_CHAT_API_KEY` | The key for extraction, labels, forgetting and Search. | a key of visible ASCII characters without blanks | `DASHSCOPE_API_KEY` |
+| `QUOTEMEM_CHAT_MODEL_PATTERN` | What a reply may name as its model, matched against the whole name. | a regular expression | the model's name, or the name and a date |
+| `QUOTEMEM_CHAT_STRUCTURED_OUTPUT` | Ask for replies by a strict schema (json_schema) or in JSON mode (json_object). | `json_schema`, `json_object` | `json_schema` |
+| `QUOTEMEM_CHAT_REASONING` | Ask the chat calls for no thinking (off), or all but the small checks for thinking (high); send no parameter for it (none), only reasoning_effort (effort), or the service's own parameters (passthrough). | `off`, `high`, `none`, `effort`, `passthrough` | `off` |
+| `QUOTEMEM_JUDGE_PROVIDER` | Who serves the review of new memories. | `dashscope`, `custom` | as chat |
+| `QUOTEMEM_JUDGE_MODEL` | The model that serves the review of new memories, by the provider's name for it. | a model name | as chat |
+| `QUOTEMEM_JUDGE_BASE_URL` | The address of the service that serves the review of new memories. | an https URL (or http on this computer) without credentials | as chat |
+| `QUOTEMEM_JUDGE_API_KEY` | The key for the review of new memories. | a key of visible ASCII characters without blanks | as chat |
+| `QUOTEMEM_JUDGE_MODEL_PATTERN` | What a reply may name as its model, matched against the whole name. | a regular expression | the model's name, or the name and a date |
+| `QUOTEMEM_EMBED_PROVIDER` | Who serves the vectors of memories and searches. | `dashscope`, `custom`, `local` | as chat |
+| `QUOTEMEM_EMBED_MODEL` | The model that serves the vectors of memories and searches, by the provider's name for it. | a model name | `qwen3.7-text-embedding` |
+| `QUOTEMEM_EMBED_BASE_URL` | The address of the service that serves the vectors of memories and searches. | an https URL (or http on this computer) without credentials | as chat |
+| `QUOTEMEM_EMBED_API_KEY` | The key for the vectors of memories and searches. | a key of visible ASCII characters without blanks | as chat |
+| `QUOTEMEM_EMBED_MODEL_PATTERN` | What a reply may name as its model, matched against the whole name. | a regular expression | the model's name, or the name and a date |
+| `QUOTEMEM_EMBED_SEND_DIMENSIONS` | Send the size of a vector with each request; off for a server that refuses it. | `on`, `off` | `on` |
+| `QUOTEMEM_EMBED_SHORTEN` | Keep only the first numbers of a vector longer than the store's, for a model trained so that they stand alone. | `on`, `off` | `off` |
+| `QUOTEMEM_LOCAL_MODEL` | Your own GGUF embedding model for embeddings on this computer. | the full path of a GGUF file | Qwen3 Embedding 0.6B, downloaded once |
+| `QUOTEMEM_LOCAL_SERVER` | Your own llama-server for embeddings on this computer. | the full path of a llama-server program | the pinned llama.cpp build, downloaded once |
+| `QUOTEMEM_LOCAL_MODEL_SOURCE` | The site the local embedding model is downloaded from first. | `huggingface`, `modelscope` | `huggingface` |
+| `QUOTEMEM_DAILY_BUDGET_USD` | The most one UTC day may spend on provider calls; it needs the prices of the chat model and of embeddings. | a number of 0 or more, or none | no cap |
+| `QUOTEMEM_DAILY_CHAT_CALLS` | The most chat calls in one UTC day. | a whole number of 0 or more, or none | no cap |
+| `QUOTEMEM_DAILY_EMBED_CALLS` | The most embedding calls in one UTC day. | a whole number of 0 or more, or none | no cap |
+| `QUOTEMEM_CHAT_PRICE_INPUT_PER_MTOK` | US dollars for a million tokens sent to the chat model. | a number of 0 or more | not known |
+| `QUOTEMEM_CHAT_PRICE_OUTPUT_PER_MTOK` | US dollars for a million tokens the chat model answers with. | a number of 0 or more | not known |
+| `QUOTEMEM_JUDGE_PRICE_INPUT_PER_MTOK` | US dollars for a million tokens sent to the judge. | a number of 0 or more | as chat |
+| `QUOTEMEM_JUDGE_PRICE_OUTPUT_PER_MTOK` | US dollars for a million tokens the judge answers with. | a number of 0 or more | as chat |
+| `QUOTEMEM_EMBED_PRICE_PER_MTOK` | US dollars for a million embedded tokens. | a number of 0 or more | not known |
+| `QUOTEMEM_TRAY` | Show the icon in a desktop session (auto), never (off), or try it everywhere (on). | `auto`, `on`, `off` | `auto` |
+| `QUOTEMEM_LANG` | The language of the icon's menu and notices. | `en`, `zh` | the system's language, else `en` |
+
+#### Running a service
+
+| Name | Meaning | Values | Default |
+|---|---|---|---|
+| `QUOTEMEM_CHAT_REASONING_TOKENS` | The tokens added to each call's output bound for its thinking. | a whole number from 1024 to 131072 | `24576` |
+| `QUOTEMEM_CHAT_REASONING_SECONDS` | The longest wait for one reply with thinking. | a number from 10 to 900 | `120` |
+| `QUOTEMEM_EMBED_COMMAND` | A program on this computer that makes the vectors, in place of an address. | a JSON array that begins with an absolute path | none |
+| `QUOTEMEM_EMBED_WORKERS` | How many processes of the embedding command share one batch. | a whole number from 1 to 20 | `1` |
+| `QUOTEMEM_EMBED_TIMEOUT_SECONDS` | The time one batch may take, loading the model included. | a number from 0.01 to 900 | 30 with a command, 120 with a local model |
+| `--lock-settings`, `QUOTEMEM_LOCK_SETTINGS` | Lock every switch for this run: what the start says counts, and nobody can change a setting while the service runs. | `on`, `off` | `off` |
+| `--data-dir`, `QUOTEMEM_DATA_DIR` | The folder that holds the memories, the token and the log. | a path | `$XDG_DATA_HOME/quotemem`, else `~/.local/share/quotemem` |
+| `--host` | The address the service listens on; one that other computers reach needs --allow-remote. | an address of this computer | `127.0.0.1` |
+| `--port` | The port the service listens on; 0 picks a free one and prints it. | a whole number from 0 to 65535 | `28765` |
+| `--allow-remote` | Let --host name an address that other computers reach. | `on`, `off` | `off` |
+| `QUOTEMEM_TOKEN`, `QUOTEMEM_HTTP_AUTH_SECRET` | What a program must send with each request. | a random text of at least 24 visible ASCII characters without blanks | made once, in `<data-dir>/token` |
+| `--multi-user`, `QUOTEMEM_MULTI_USER` | Keep every user_id a user of its own; off, the service has one main user. | `on`, `off` | `off` |
+| `QUOTEMEM_UNATTENDED` | Say that nobody reads this service's answers (an experiment, a batch): a forget request is decided and never ends in a question. | `on`, `off` | `off` |
+| `--embedding-dimensions` | How many numbers a vector of a new store has. | `1024`, `2048` | `1024` |
+| `--default-top-k` | How many results a Search gives that names no number; the interactive profile gives at most 20. | a whole number from 1 to 100 | `10` |
+| `--request-timeout-seconds` | The time one Add or Search may take. | a number above 0, at most 1740 | `600` |
+| `--search-deadline-seconds` | The time a Search of the interactive profile may take. | a number above 0, at most 1740 | `2.5` |
+
+#### Experiments
+
+| Name | Meaning | Values | Default |
+|---|---|---|---|
+| `QUOTEMEM_EARLY_SEARCH` | Let Search find what the user said before it is stored. | `on`, `off` | `on` |
+| `QUOTEMEM_FORGET_TIE` | What a forget request takes when its votes are even: the smaller change, the whole memory, or nothing. | `smaller`, `whole`, `none` | `smaller` |
+| `QUOTEMEM_FORGET_WHOLE_THRESHOLD` | How many votes take a memory whole. | `2`, `3` | `3` |
+| `QUOTEMEM_FORGET_THINKING` | How a forget request thinks: as the other chat calls (off), or with the paper's room and waits (paper). The paper's effort goes with it only where QUOTEMEM_CHAT_REASONING is effort or passthrough. | `off`, `paper` | `off` |
+| `QUOTEMEM_EXTRACT_REQUEST_EFFORT` | Send the extraction of memories a lower reasoning effort (low) or none (none). | `low`, `none` | as the extraction asks |
+| `--add-mode` | How a new store makes memories. | `full`, `lean-local`, `agent` | `agent` |
+| `--search-profile` | How Search answers: no model call besides the query's vector, short results and a time limit (interactive), or the benchmark's Search (bench). | `interactive`, `bench` | `interactive` |
+| `--concurrency` | Search never waits for an Add (interactive), or the benchmark's order (bench). | `interactive`, `bench` | `interactive` |
+
+#### A desktop program that starts the service
+
+| Name | Meaning | Values | Default |
+|---|---|---|---|
+| `QUOTEMEM_HOST_BASE_URL` | The address of the desktop program's chat service, on this computer. | an https URL (or http on this computer) without credentials | none |
+| `QUOTEMEM_HOST_MODEL` | The model of that service. | a model name | none |
+| `QUOTEMEM_HOST_TOKEN` | The key for that service. | a key of visible ASCII characters without blanks | none |
+| `QUOTEMEM_HOST_MODEL_PATTERN` | What a reply of that service may name as its model. | a regular expression | the model's name, or the name and a date |
+
+#### Read by the agents' plugins and the commands
+
+| Name | Meaning |
+|---|---|
+| `QUOTEMEM_URL` | The address of the service. |
+| `QUOTEMEM_TOKEN_FILE` | A private file that holds only the service's token. |
+| `QUOTEMEM_AUTOSTART` | `0` keeps the plugins from starting the service. |
+| `QUOTEMEM_ENV_FILE` | The plugins' settings file, in place of `~/.quotemem/env`. |
+| `QUOTEMEM_STATE_DIR` | Where a plugin keeps its queue and session files. |
+| `QUOTEMEM_AUTO` | `1` hides `quotemem_add`, because an adapter saves each conversation. |
+| `QUOTEMEM_CAPTURE_EVERY` | How many user turns are saved together; `off` saves none. |
+| `QUOTEMEM_CAPTURE_ASSISTANT` | Save the agent's `final` reply of a turn, or `none`. |
+| `QUOTEMEM_MAX_MESSAGE_CHARS` | Longer messages are cut before they are saved. |
+| `QUOTEMEM_IDLE_FLUSH_MS` | Idle time before the last turns are saved. |
+| `QUOTEMEM_INCLUDE_SUBAGENTS` | Also save and recall in subagent sessions. |
+| `QUOTEMEM_CAPTURE_TIMEOUT_MS` | The time one save may take. |
+| `QUOTEMEM_CAPTURE_MAX_ATTEMPTS` | Failed tries before a save lets the others go on. |
+| `QUOTEMEM_CAPTURE_MAX_AGE_MS` | An older save that never got through is given up. |
+| `QUOTEMEM_CAPTURE_BUSY_MAX_WAIT_MS` | How long a forget waits for a busy service. |
+| `QUOTEMEM_CAPTURE_QUEUE_MAX` | How many saves wait at most. |
+| `QUOTEMEM_CAPTURE_RETRY_BASE_MS` | The first wait before a save is tried again. |
+| `QUOTEMEM_FLUSHER_MAX_WAIT_MS` | The longest wait the background sender sleeps through. |
+| `QUOTEMEM_RECALL` | Search before a turn: `gated`, `always` or `off`. |
+| `QUOTEMEM_RECALL_GATE` | What `gated` searches for: `questions` or `broad`. |
+| `QUOTEMEM_RECALL_MIN_CHARS` | A shorter message is not searched for. |
+| `QUOTEMEM_RECALL_MIN_SCORE` | Results below this relevance are left out. |
+| `QUOTEMEM_RECALL_REPEAT_TURNS` | Turns before the same memory is inserted again. |
+| `QUOTEMEM_RECALL_TIMEOUT_MS` | The time the search before a turn may take. |
+| `QUOTEMEM_TOP_K` | How many memories are inserted at most. |
+| `QUOTEMEM_MAX_INJECT_CHARS` | The size of the inserted memories at most. |
+| `QUOTEMEM_QUERY_MAX_CHARS` | A longer message is cut for the search. |
+| `QUOTEMEM_SEARCH_OPTIONS` | Options sent with each search before a turn. |
+| `QUOTEMEM_FORGET` | `off`: a plugin starts no forget. What a saved chat asks is still done. |
+| `QUOTEMEM_FORGET_TIMEOUT_MS` | How long a turn waits for a forget to finish. |
+| `QUOTEMEM_CURSOR_PROMPT_CONTEXT` | Whether a hook in Cursor adds notes to a prompt. |
+| `QUOTEMEM_TIMEOUT_MS` | The time one tool call may take. |
+| `QUOTEMEM_SESSION_ID` | The session of what `quotemem_add` saves. |
+| `QUOTEMEM_DEBUG` | Lines for finding a fault: counts and ids only. |
+| `QUOTEMEM_NODE` | The Node.js program that runs the tools in DSH. |
+| `QUOTEMEM_MCP_SERVER` | The program of the tools in DSH. |
+| `QUOTEMEM_SKILL_ROOT` | The folder of the skills in DSH. |
+| `QUOTEMEM_GOOSE_MOIM_FILE` | The file through which goose reads the notes of a hook. |
+| `QUOTEMEM_HOOK` | The program Cline's hooks run. |
+
+#### Read by the benchmark service
+
+| Name | Meaning |
+|---|---|
+| `QUOTEMEM_HTTP_AUTH_MODE` | How a program sends the token: `bearer`, `token` or `x-api-key`. The plugins read it too. |
+| `QUOTEMEM_JOB_ID` | The name of the deployment. |
+| `QUOTEMEM_BENCH_TOKEN` | The key that `replay` of the benchmark tools sends. |
+
+#### Names of other programs that the service follows
+
+| Name | Meaning |
+|---|---|
+| `HTTPS_PROXY` | The proxy for requests to providers; also `HTTP_PROXY`, `ALL_PROXY` and `NO_PROXY`. |
+| `XDG_DATA_HOME` | The folder that holds the data folder. |
+| `MALLOC_ARENA_MAX` | How glibc shares memory between threads; the service sets it. |
+<!-- settings: end -->
+
+- **Main user.** It cannot be a [dataset](service.md#datasets) ([Which
+  user](service.md#which-user)). OpenClaw's `userScope: sender` needs several users.
+- **Privacy data** and the lock: [Privacy data](#privacy-data), [Changing a
+  setting](#changing-a-setting-while-the-service-runs). A start that names no value for
+  privacy data leaves it as it was in the last run.
+- **Review** and the way of saving are fixed when a store is made ([Review](#review)), and so
+  are the embedding model and the vector size. Starting an existing store with another
+  embedding model is refused; use a new data directory or `quotemem rebuild`.
+- **Nobody answers** (`QUOTEMEM_UNATTENDED`). One Add or one `/memory/forget/prepare` can say it
+  with `"unattended": true`. Only an Add with [one live user turn](service.md#forget-replies)
+  can ask a question.
+- **Votes on a whole memory.** In a broad request, a threshold of `2` allows two of the
+  first four votes to take the whole memory. The tie setting then has no effect. With
+  the default threshold it applies only to an unresolved split with half the votes for
+  the whole. A smaller change still needs its own votes ([Forgetting](forgetting.md#when-readers-disagree)).
+- **Early search.** Search usually finds what the user said about a second after it is saved,
+  marked `Status: not_reviewed`; for a user who has forgotten something, only after a short
+  check by the chat model ([service](service.md)), and otherwise once read into memory. With
+  `off`, a saved message shows only once it is stored (after the user's earlier Adds are read
+  into memory), and one of a user who has forgotten something only once it has itself been
+  read into memory and checked against what was forgotten.
+
+One short message costs two chat requests and two embeddings, about 7,000 input
+tokens, with the review `fast` or `standard`. With `full` it costs three chat
+requests, about 11,000 tokens. A small further request, about 660 tokens, asks
+whom a name in small letters names; it is sent for nearly every message in
+German or Spanish and for English messages with uncommon words. With 200
+memories stored, a message costs about 500 to 1,700 input tokens more. A request
+to forget in the chat costs about ten chat requests and 14,000 tokens.
 
 The check that shows a recent message early for a user who has forgotten
 something counts toward `QUOTEMEM_DAILY_CHAT_CALLS` and
@@ -241,31 +484,21 @@ Thinking (`QUOTEMEM_CHAT_REASONING`):
 
 - `off` sends `thinking: {"type": "disabled"}` on every call.
 - `high` sends `thinking: {"type": "enabled"}` and
-  `reasoning_effort: "high"` on every call. Thinking counts toward the output
-  bound, so `QUOTEMEM_CHAT_REASONING_TOKENS` is added to it.
+  `reasoning_effort: "high"` on the calls that may think, first of all the one
+  that extracts memories. Thinking counts toward the output bound, so
+  `QUOTEMEM_CHAT_REASONING_TOKENS` is added to it. Most of the others are small
+  checks that QuoteMem itself sends without thinking, and they go as under
+  `off`. With `QUOTEMEM_FORGET_THINKING=paper` those of a forget request may
+  think too.
 - Under `off` and `high`, once the provider answers 400 naming `thinking`,
   later calls leave it out and that call is sent again without it. Under
-  `high`, `reasoning_effort` is still sent.
+  `high`, a call that may think still sends `reasoning_effort`.
 - Under `high`, a reasoning reply that its bound cuts off, or that takes longer
   than `QUOTEMEM_CHAT_REASONING_SECONDS`, is asked again without thinking.
   A cut-off or slow reasoning reply is never used.
 - A reasoning attempt also waits at most half of the call's remaining time,
   and leaves at least 30 seconds for the resend. A call with too little time
   for that goes without thinking.
-
-Flags: `--data-dir`, `--host`, `--port` (28765; 0 picks a free port and prints it),
-`--allow-remote`, `--user-id` (the main user, which every request uses;
-`QUOTEMEM_USER_ID`, else the one the first start chose, your OS account name),
-`--multi-user` (keep every `user_id` its own user; `QUOTEMEM_MULTI_USER`),
-`--default-top-k` (10), `--request-timeout-seconds` (the budget of one Add or
-Search, 600), `--search-deadline-seconds` (2.5),
-`--search-profile {interactive,bench}` (`interactive`), `--concurrency
-{interactive,bench}` (`interactive`: Search never waits for an Add) and, for a
-new store only, `--embedding-dimensions {1024,2048}`,
-`--add-mode {agent,lean-local,full}` (`agent`) and
-`--review {fast,standard,full}` (`QUOTEMEM_REVIEW`, else `standard`).
-Starting an existing store with another embedding model is refused; use a new
-data directory or `quotemem rebuild`.
 
 The service listens on `127.0.0.1:28765` by default. It records its address in
 `<data-dir>/service.json` while it runs. Clients check the listener on this computer
@@ -278,7 +511,7 @@ address. With the default settings, clients discover a running local service or 
 A port the service cannot bind stops it with `port_in_use`, naming the program
 that holds the port when the system tells, or Windows's reserved port ranges;
 start it with `--port <port>` and set `QUOTEMEM_URL=http://127.0.0.1:<port>`
-where the agents start.
+in `~/.quotemem/env`.
 
 ## Phone access
 
@@ -308,81 +541,320 @@ displace the oldest when full. Pairing codes are never saved. Off clears
 the device records and keeps the installation key. A new address or expiring
 certificate changes the fingerprint. Keep this folder private.
 
+## Changing a setting while the service runs
+
+A setting that can be changed while the service runs is a switch: privacy data, the caps of a
+day, and the models with their prices. The console's Settings and
+`quotemem settings set privacy_data off` ([the command](cli.md#show-and-change-the-settings))
+do the same: the change acts without a restart, privacy data on the next request and the others
+from the next model call on, is saved in the data directory, and can be made only on the
+computer the service runs on. A change of the models is made in the console, for a key does not
+belong on a command line.
+
+The last word counts. A start value (the variable or the flag) and your own choice are both
+remembered:
+
+- Your choice holds across restarts, also when the service is started again with the same
+  start value as before.
+- A start that names another value than the last start value that was given replaces your
+  choice; so does the first start that names one, when it differs from your choice. The start
+  line says so.
+- A start that names no value leaves privacy data as it was in the last run. A cap or a model
+  that nobody chose is then at its default.
+- `quotemem settings clear privacy_data` drops your choice, so that the start value counts.
+
+`GET /agent/status`, `quotemem check`, `quotemem settings`, `quotemem doctor` and the console
+show the value and where it comes from: the default, the variable or the flag, your choice
+with its day, or the last run.
+
+A command on the data directory of a stopped service, such as `quotemem memories` or
+`quotemem export`, follows the same rules as a start in that shell. After a run with locked
+settings it shows what that run showed, unless its shell names your choice.
+
+### Models
+
+Chat, the judge and the embeddings are one setting with three parts. Each part has a provider, a
+model, an address, a key, prices and options (what a reply may name as its model, thinking, the
+form of a reply). They are given, chosen and saved together: a choice in the console holds every
+part, and a start whose variables name other models than the last start replaces all of it.
+
+A change is tested first, with one call to each new model. If one does not answer, nothing
+changes. Then the next call uses the new models, also for messages that wait. A call that is on
+its way ends with the model it began with, and what is stored stays as it is. The embedding model
+itself is fixed by the data directory; its address, key and options can change.
+
+A saved key goes only to the address it was typed for:
+
+- A new address needs its key typed again. A server on this computer needs none, and the saved
+  key is dropped.
+- A judge or embeddings that name no provider and no address move with chat. If one of them would
+  take another key along, the change is refused and names the part: type its key in its own form
+  first, which also keeps the address it uses now.
+- Changing anything else about the same address does not ask for the key.
+
+`quotemem settings clear models`, or **Undo my choice** in the console, goes back to the models
+the service was started with. `npx quotemem setup` does the same for the next start, so that what
+it saved counts; a service that runs keeps its models until it is started again. The prices of a
+model are dropped when the model or its address changes, unless the same change gives new ones.
+With a daily budget the change must give them; for a review with prices of its own, `null` for
+both counts it at chat's. A setup does not know the prices of the models it writes, so a budget
+that lacks one is taken away, and setup says so.
+
+### Caps and prices
+
+`QUOTEMEM_DAILY_CHAT_CALLS`, `QUOTEMEM_DAILY_EMBED_CALLS` and `QUOTEMEM_DAILY_BUDGET_USD` cap
+one day, which ends at midnight UTC. The service counts every day's calls and tokens, capped or
+not, so a cap set at noon knows the morning. When a cap is reached, new messages wait until the
+next day, or until you raise or lift the cap: the plugins ask again about every minute. A start
+on such a day still checks its models with a few calls, so that Search can serve; they are
+counted. `none` lifts a cap that the start gives, until a start gives another one.
+
+A price belongs to the model it is for, in US dollars per million tokens: two for chat, two for
+the review and one for embeddings. A review without prices of its own uses chat's. Embeddings on
+this computer cost nothing. A budget needs these prices, and is refused with the names of the
+missing ones. Tokens of a model whose price was not known are shown apart, and count as soon as
+its price is given.
+
+What you chose is in `settings.json` in the data directory, which only your account can read.
+The cloud copy does not hold it. If that file cannot be read, the start is refused, and says
+which file it is and what helps.
+
+### Lock the settings
+
+`QUOTEMEM_LOCK_SETTINGS=on` or `quotemem serve --lock-settings on` is for a service whose
+settings must stay as it was started. Under the lock a value the start names counts whatever
+you chose before, and a setting it does not name stays as it was. The console's switches, the change of a
+model, the tray icon's switch, phone access and the actions that change the cloud copy
+answer 409 `settings_locked`; reading, the cloud copy itself and paired phones go on.
+
+A start with the lock leaves your choice and the remembered start value as they were. Your
+choice counts again in the next start without the lock, unless that start names another value
+than the last start without the lock did.
+
+Without the lock, a start with `QUOTEMEM_PRIVACY_DATA=off` can be changed in the console by
+anyone who can sign in there on that computer. Add the lock when that must not happen.
+
 ## Privacy data
 
-Privacy data is the passwords, keys, tokens, ID and card numbers (secrets) and the email
+Privacy data is the passwords, keys and tokens, ID and card numbers (secrets), email
 addresses and phone numbers people write. One setting decides whether QuoteMem keeps it:
-`QUOTEMEM_PRIVACY_DATA=keep|off`, `quotemem serve --privacy-data keep|off`, or the
-**Privacy data** switch in the console's Settings, under Privacy.
+`QUOTEMEM_PRIVACY_DATA=keep|off`, `quotemem serve --privacy-data keep|off`, the
+**Privacy data** switch in the console's Settings, under Privacy, or
+`quotemem settings set privacy_data keep|off`.
 
-### Off: privacy data is not stored (the default)
+### Off: recognized privacy data is not stored (the default)
 
-The plugins and the service replace what they recognize as a secret in the
-messages of an Add with a marker before the Add stores them: API keys and tokens
+The plugins and the service recognize privacy data by the same rule and replace it with the
+same markers: `[redacted credential]`, `[redacted email]` and `[redacted phone]`. A plugin
+does so on your computer, before it writes a turn to its own files or sends it. The service
+does so before an Add stores anything. They recognize as a secret API keys and tokens
 (GitHub, OpenAI-style `sk-`, Stripe, Hugging Face, npm, Slack, Google, AWS, JWT,
 `Bearer` and `Basic` values, long random tokens), private key blocks, user names and
 passwords in URLs, a value written after a label such as `password:`, `passwd`, `pwd=`,
 `secret`, `api key` or `token` (or the same label in Chinese or another supported
-language), US social security numbers, Chinese ID numbers and card numbers.
-The Add stores the marker in their place.
+language), a number of 4 to 10 digits after `PIN`, `passcode` or `verification code`, a
+card's check number after `CVV` or `CVC`, US social security numbers, Chinese ID numbers and
+card numbers. The code of a door, a garage or a locker is no privacy data, unless it is
+called a PIN or a passcode. A `PIN code` of a postal address reads like a PIN and is replaced,
+and so is a number right after the word (`pin 2024 goals`) or one stated of any other pin
+("set the pin to 1024").
 
-The service also replaces each email address and phone number of an Add, in its text and
-in a speaker's name, with `[redacted email]` or `[redacted phone]` before it stores it. A
-phone number is an international number (`+` and at least eight digits), a local number of
+Directly after "password is" any word can be the password, so "my password is strong" also
+hides "strong". A key or a token is no ordinary word: "the token is required" stays.
+
+A sentence can say more than that. In English it can say whose or for what the password is
+("the password for the studio was …", "the password that my wife uses is …"), hold a word
+like "now", "still" or "actually" beside "is", or tell a change ("I set my password to …").
+Other languages take such a word (`ahora`, `jetzt`, `现在`) and a past or a change (`era`, `war`,
+`改成`). The value then needs a digit, a symbol, mixed case or quotation marks, and a date or a
+version number is none. `PIN`, `passcode`, `verification code`, `CVV` and `CVC` take their
+digits in the same English sentences, `secret` and `token` only what stands directly after
+them. What another noun is about is no value: "the password manager is 1Password", "the
+password expiration date is …".
+
+A long file name made of words and numbers joined by hyphens or underscores alone does not
+count as a random token.
+
+A plugin replaces an exact copy of a recognized secret anywhere in the same message,
+even before the label or inside another word. The service also looks across the messages
+and speaker names of one Add. A copy has to match case, contain a digit and have at least
+eight characters, or twelve for digits alone. A short PIN or a plain word is replaced
+only where recognized. A label in one message does not tell the plugin what to hide in
+the next.
+
+Each email address and phone number is replaced too, by the service also in a speaker's name.
+A phone number is an international number (`+` and at least eight digits), a local number of
 at least eight digits in three groups (spaces, dots, hyphens or an area code in
 parentheses), a landline with a leading-zero area code (`010-12345678`), a North American
 number with its leading 1 (`1-800-555-0199`), or an 11-digit mainland China mobile number;
 a bare run of digits, or a group of a longer run of groups such as a card number, is not one.
-A Search query and a forget's statement have their secrets, email addresses and phone
-numbers hidden before the service runs them or stores them, so nothing stored holds privacy
-data.
+With only a space between, a number right behind another is recognized when it begins with
+`+` or an area code in parentheses.
+A Search query has its secrets, email addresses and phone numbers hidden before the service
+runs it or stores it, and so has a request to forget. Only a value that your messages or
+memories saved earlier still hold stays in the request while the forget runs, so that it can
+be [forgotten by writing it](forgetting.md#forget-an-address-a-number-or-a-key).
+
+What it does not recognize in a message is stored as you wrote it, and the memory made of the
+message can be read like the message:
+
+- A password without a label. "wifi: Marigold-77" stays readable in the message, and so does
+  the memory "The user's Wi-Fi password is Marigold-77". Only a data directory that kept
+  privacy data before hides the value in such a memory.
+- Words that say a value in another way. "dana at mail dot example dot org" and a number
+  told in two pieces stay in the message.
+- The other value of a sentence that holds two: of "I changed my password from … to …" only the
+  new one is replaced, and of "the password is not …, it is …" neither.
+- A value in an unusual format, and what stands in a photo.
+
+Keep such values out of the chats you save.
+
+What a model writes is held to the same rule. From "dana at mail dot example dot org" a model
+can write the address itself. The memory is then stored with `[redacted email]` in its place, in
+its statement, keywords, descriptions and names; nobody is called by an address. The setting
+counts that was in force when the message arrived, also after a restart, a change of the
+setting and a rebuild: a message that arrived under `keep` gets its memory as the model wrote
+it. These stay as the model wrote them:
+
+- A word after "password is" that no message gives as the password, with a label or in single
+  letters: "the password is rejected" says none. So a password that is an ordinary word stays
+  readable when a message tells it only in a riddle.
+- A value that the quoted message still shows, like the Wi-Fi password above, also a number
+  that the model writes without its spaces.
+- What the rule does not recognize. In a sentence without its label, a password that is an
+  ordinary word or a number of under eight digits is not recognized, and neither is a value
+  that the model spells in an unusual format.
+- A memory that an earlier release stored with such a value. Every answer hides the value while
+  the setting is off, and shows it after a change to `keep`.
 
 Identifiers are kept as sent and are not covered by the setting: the user id, session id and
 request id of a request and a source's participant ids address memories, so a tool that names
-users by their phone number (OpenClaw's per-sender mode) stores those numbers in ids. The
-console shows user ids with their email addresses and phone numbers redacted while the
-setting is off.
+users by their phone number (OpenClaw's per-sender mode: `whatsapp:+34…`) stores those numbers in
+ids. The console shows user ids with their email addresses and phone numbers redacted while the
+setting is off. In an id a number counts also where `:`, `/`, `_`, `-` or `.` joins it to a word.
 
-Whatever was kept earlier, while the setting was `keep` or by a release that stored email
-addresses and phone numbers as written, is hidden in every answer: the memory list and
-graph, Search and recall (the plugins' and the MCP server's too), history, provenance, the
-console, `quotemem memories` on a stopped store and `quotemem export`. Each such value
-shows as its marker, and a Search by it finds nothing. It stays stored, is still replaced
+What it recognizes in everything kept earlier, while the setting was `keep` or by a release
+that stored email addresses and phone numbers as written, is hidden in every answer: the
+memory list and graph, Search and recall (the plugins' and the MCP server's too), history,
+provenance, the console, `quotemem memories` on a stopped store and `quotemem export`. Each such value
+shows as its marker, and a Search by it finds nothing. An answer that is being prepared when
+the setting is turned off follows it too. It stays stored, is still replaced
 by placeholders toward the providers, and shows again when the setting is turned on. While
 secrets are hidden, a short kept value (a four-digit code) also hides the same word
-elsewhere in that user's answers. To remove what was kept, forget it, or rebuild with the
-setting off: `quotemem rebuild --from <old> --to <new>` hides each secret said with a
-recognized label in every message it replays, also where the value is said again without
-its label, and redacts every email address and phone number (`--privacy-data keep` keeps
-them instead).
+elsewhere in that user's answers. A rebuild without `--privacy-data` takes all of it along,
+still hidden.
 
-The plugins look for text patterns on your computer before saving a turn or
-sending it to the service. They match known key and token formats, credential
-labels and URLs with credentials. They check card numbers and Chinese ID
-numbers by checksum, and look for long tokens with a mix of letters, digits
-and high character variation. A match becomes `[REDACTED:<kind>]`. Keep
-secrets out of chats you want to save, especially values with a custom format.
+Turning the setting off deletes nothing. It changes neither cloud copies and exported files
+nor what your agents have already received and what the plugins hold in their own files. A
+running import stops; start a new preview. To take out what was kept:
+
+- All of it: [remove it for good](#remove-for-good-what-was-kept).
+- One value: forget it, also [by writing the value](forgetting.md#forget-an-address-a-number-or-a-key).
+  An email address or phone number goes with the memories that forget names. It stays in your
+  other memories, unlike a secret, which a forget takes out of them too
+  ([Kept secrets](forgetting.md#kept-secrets)).
+- Or rebuild into a new folder: `quotemem rebuild --from <old> --to <new> --privacy-data off`
+  hides each secret said with a recognized label in every message and forgotten statement it
+  replays, also where the value is said again without its label, and redacts every email address
+  and phone number (`--privacy-data keep` keeps them instead). Then delete the old folder: a
+  rebuild only reads it.
+- Exports and older cloud copies keep the values until you delete them yourself.
+
+The plugins hide privacy data in the turns they save, in the recent messages they give back, in
+recall and in a request to forget. A plugin reads each message alone: a label at the end of one
+message and its value in the next are recognized by the service only. Keep secrets out of
+chats you want to save, especially values with a custom format.
+
+The MCP server sends the words of a tool call to the service on this computer
+as they were typed; that service hides the privacy data in them as described
+above.
+
+### Remove for good what was kept
+
+With the setting off, open **Settings** in the console on the computer the service runs on, or
+run [`quotemem remove-kept`](cli.md#remove-hidden-privacy-data-for-good) there.
+
+1. **Look at what is still stored** counts the memories and messages that hold a value and
+   names what else goes. It changes nothing. **Show the list** shows how each memory will read.
+2. **Remove for good** asks once more. Then each password, key, address and phone number is
+   replaced by its mark, in every message, memory, earlier version and forgotten statement of
+   every user. The rest of every sentence stays, and no memory is deleted.
+3. QuoteMem reads every entry and every file of the data folder again and says how many. It
+   calls the removal done only when no value was found. It does not look in the raw files for what
+   can stand there by chance: a value of fewer than 8 characters, and a password without a digit
+   or of fewer than 12 digits alone. It checks such a value in every entry, and the end says how
+   many there are. When the store's file still holds the characters of another value, QuoteMem
+   writes that file anew with nothing but its entries. That needs free space of the file's size,
+   once in the data folder and once in the folder for temporary files, and messages wait
+   meanwhile. Without the space the removal may end with "An old part of the store's file still
+   holds a value": stop QuoteMem, run `quotemem compact` once there is room, and try again.
+
+The service goes on answering, but more slowly. An Add waits for the step that is being written,
+and the removal waits for an Add, a forget or a question that is open for that user. A message
+that [waits to be read](service.md#messages-that-wait) does not hold it up: the values go from its
+words, and from the words of a forget that waits for it.
+
+With 18,000 memories, 2,160 of them with a value, it took 17 minutes on a busy server beside
+constant Searches and Adds. A Search then took 2 seconds, 11 at most, and an Add 10 seconds instead of 3, 18 at most;
+some Searches were refused at their time limit and had to be sent again. **Stop** ends it after its
+step. **Go on** continues, and **End here** leaves the rest hidden. A removal that is not
+finished goes on after a restart. Until it is finished or ended, `keep` and a rebuild of the
+folder are refused. An import or a rebuild that lies unfinished must end before a removal.
+
+These go with the values:
+
+- The records of the model calls of each Add that read one, so "why was this saved" has no
+  answer for these memories and for some that were saved after them.
+- What was typed into Search and the console's assistant.
+- A fact that waits for its review and holds a value. Its message stays.
+- The list of kept secrets, with the reports of old forgets, and log files that hold a value.
+- The cloud copy. A new one is made, and the old one is deleted. While copying is paused, the
+  old one is deleted and none is made until you resume.
+
+What you forgot earlier stays forgotten. A forget that QuoteMem remembers by a value now keeps
+a keyed fingerprint of it instead, which finds the value only as a whole word. A tool that
+sends an earlier message again gets the answer of before, and nothing is stored again.
+
+These stay:
+
+- The same characters where Off shows them: an address or a number inside a longer word, such as
+  an order number or a link, and what another user said as plain words. The end of the removal
+  says of how many values that is so; it does not count those that it checks in the entries
+  alone (step 3). A password that was kept goes wherever Off hides it for its user. A short one
+  (a PIN such as 2024) and a plain word go also where a sentence means something else, and the
+  list shows every memory where that is so before you confirm.
+- Ids that a client sent: a user, a chat or a request named by a phone number. The look names
+  the users and chats.
+- Pictures. QuoteMem cannot read what one shows.
+- Fingerprints without a key, of a speaker's name and of the id of an imported Cursor message,
+  and the vectors. Somebody who has the folder can try a short password or a phone number
+  against a fingerprint: change such a password if it is in use.
+- What is outside the data folder: exports, older data folders, backups of the computer, other
+  computers, and what your agents and their providers received. The plugins clean the messages
+  they still hold the next time you use them. They keep an encrypted copy of a forget request
+  for up to a week ([What stays](forgetting.md#what-stays-in-the-stores-files)).
+
+No program can prove that a disk or a file system keeps no old block.
 
 ### Keep: privacy data is recorded
 
 `QUOTEMEM_PRIVACY_DATA=keep`, `quotemem serve --privacy-data keep`, or turning the console's
-switch on (it asks first) keeps privacy data instead:
+switch on (it asks first) keeps privacy data instead. What was redacted before cannot come
+back. What was kept earlier and is hidden shows again.
 
 - Secrets, email addresses and phone numbers are stored as written, in the data directory,
   and Search, recall, the console, history and `quotemem memories` show them. Search finds
   one by what it is for ("my GitHub token") and by the value itself.
-- The setting is saved in the data directory (`kept-secrets.json`) and applies to the next
-  request, without a restart. A start with the variable or the flag changes it and pins
-  it: the console then shows the switch as set by the environment and leaves it alone, and
-  `POST /agent/privacy` answers 409. That route turns keeping on only with
-  `{"privacy_data": "keep", "confirm": "keep"}`, which the console sends once its dialog was
-  accepted. A start without either keeps the saved one, so
-  removing the variable from `service.env` does not turn it off: turn the switch off, or
-  start once with `QUOTEMEM_PRIVACY_DATA=off` or `--privacy-data off`.
-- The plugins follow the service from their next search or save. The MCP server
-  follows it when it starts if a service on this computer runs then, and otherwise
-  from its next save, search, forget or health check; they then send what they
-  capture unredacted. For a service on another computer they always redact.
+- The setting is saved in the data directory (`kept-secrets.json`). A refused start leaves it
+  as it was. Removing the variable from `service.env` does not turn it off: turn the switch
+  off ([Changing a setting](#changing-a-setting-while-the-service-runs)).
+- A message whose values cannot be recorded, for example on a full disk, is not saved: the
+  Add answers 503 and is sent again. QuoteMem could not hide such a value later.
+- The plugins follow the service from their next search or save. From then on they save,
+  search and forget with both kinds as written. What was saved before keeps its markers.
+  To a service on another computer they send no privacy data (see below).
+- The MCP server asks the agent, whatever the setting, to leave out passwords, keys and
+  tokens unless the user asks to have them remembered.
 - QuoteMem masks recognized secrets, email addresses and phone numbers before it sends
   text to model providers, whatever the setting. It can match long values inside other
   text and across supported encodings. Short matches use word boundaries. QuoteMem
@@ -390,34 +862,37 @@ switch on (it asks first) keeps privacy data instead:
   value. Search can match a value on this computer. QuoteMem also masks recognized secrets
   in Search queries and forget statements before provider calls. Stored Search queries hide
   those values.
+- The memory assistant in the console shows the values in its answers and memory cards. Its
+  model reads and writes a placeholder for each; the value is put in on your computer.
 - Recall puts kept privacy data into the agent's context, and the agent sends its context
   to its own model.
 - `quotemem export` writes it into the journal; keep the journal private.
 - A forget in chat or through the API can remove the kept values it takes from other
   memories and from messages said before the forget. See [Kept secrets](forgetting.md#kept-secrets).
-- Turning the setting off hides everything kept earlier, as described above.
-- `GET /agent/status` and `quotemem check` report it as `controls.privacy_data` (`keep` or
-  `off`), with `privacy_data_source`, `privacy_data_pinned` and `privacy_data_hidden`
-  (kept earlier, hidden now); `quotemem doctor` prints one `privacy data:` line.
+- Turning the setting off hides what it recognizes in everything kept earlier, as described
+  above.
+- `quotemem doctor` prints one `privacy data:` line: the value, where it comes from, and,
+  when it was `keep` before and is `off` now, that recognized values kept earlier are hidden.
 
-`QUOTEMEM_PRIVACY_DATA` replaced `QUOTEMEM_KEEP_SECRETS` and `QUOTEMEM_SCRUB_PII`: a start
-with either of them set prints one line naming `QUOTEMEM_PRIVACY_DATA` and does nothing else
-with it.
+### A service on another computer
+
+When `QUOTEMEM_URL` is the address of another computer, the plugins and the MCP server never
+send privacy data there, whatever that service is set to: every secret, email address and
+phone number they recognize is replaced by its marker in what they save, search and forget,
+and in their own files on this computer. It is replaced as each request leaves, so also in
+what waited to be sent from before. So that service cannot store such a value, find a
+memory by it or forget by it, also when its own setting is `keep`; name the memory another
+way there ("my old address"). A plugin says so once per service and user, in the chat, and
+a tool call that had something taken out says so in its result (`left_out`). Ids go as given.
+
+The address decides. `localhost`, `127.0.0.1` and `[::1]` are this computer, also when they
+are the end of an SSH tunnel or of another port forward: a plugin cannot tell what stands
+behind the port, so the service there gets what its own setting asks for, as a service on
+this computer does.
 
 The risk: anyone who can read the data directory, the plugins' state folder (their
 queue and session files), an export or the agent's transcripts can read the privacy
 data kept there.
-
-## Past-history import
-
-`quotemem import` and the console read the tools' own folders: `$CLAUDE_CONFIG_DIR/projects`
-(default `~/.claude/projects`), `$CODEX_HOME/sessions` (default `~/.codex/sessions`) and
-`~/.cursor/projects`. The import keeps its jobs in `<data-dir>/console/imports.sqlite3` (mode
-600): the files, turn ids, request ids and times of each import, never a word of the
-conversations. The preview's cost uses `QUOTEMEM_CHAT_PRICE_INPUT_PER_MTOK`,
-`QUOTEMEM_CHAT_PRICE_OUTPUT_PER_MTOK` and `QUOTEMEM_EMBED_PRICE_PER_MTOK` (US dollars per million
-tokens); with a daily cap (`QUOTEMEM_DAILY_BUDGET_USD`, `QUOTEMEM_DAILY_CHAT_CALLS`) an import
-uses at most half of a day. See [Import past conversations](service.md#import-past-conversations).
 
 ## Tray icon
 
@@ -441,10 +916,8 @@ cloud copy…". While a copy is being made the icon shows a ring in its corner
 When the copy needs attention, or another computer has taken it over, the
 icon shows the amber dot and one notification.
 
-| Variable | Meaning | Default |
-|---|---|---|
-| `QUOTEMEM_TRAY` | `auto` shows the icon in a desktop session; `off` (or `0`) never shows it; `on` (or `1`) tries even when no desktop session is detected | `auto` |
-| `QUOTEMEM_LANG` | The language of the icon's menu and notices: `en` or `zh` | the system's language, else `en` |
+`QUOTEMEM_TRAY` and `QUOTEMEM_LANG` ([Settings](#settings)) say when the icon shows and in which
+language.
 
 - A desktop session is a signed-in Windows session (not a service or an SSH
   session), a macOS desktop session (`launchctl managername` is
@@ -484,7 +957,13 @@ icon shows the amber dot and one notification.
 | `QUOTEMEM_HTTP_AUTH_SECRET` | The service | Non-empty printable ASCII |
 | `QUOTEMEM_HTTP_AUTH_MODE` | The service | `bearer` (default), `token` or `x-api-key` |
 | `QUOTEMEM_JOB_ID` | The service | Non-empty identifier |
-| `QUOTEMEM_UNATTENDED` | Nothing to set | Nobody reads the answers of a benchmark run, so this service starts with `1`: no forget request ends in a question. `0` lets it ask |
+| `QUOTEMEM_UNATTENDED` | Nothing to set | Nobody reads the answers of a benchmark run, so this service starts with `on`: no forget request ends in a question. `off` lets it ask |
+
+It also follows `QUOTEMEM_EARLY_SEARCH`, `QUOTEMEM_FORGET_TIE`,
+`QUOTEMEM_FORGET_WHOLE_THRESHOLD`, `QUOTEMEM_FORGET_THINKING` and
+`QUOTEMEM_EXTRACT_REQUEST_EFFORT` ([Settings](#settings)). Its first line,
+`{"status": "settings", "settings": […]}`, names those that are not at their default; an empty
+list says that all are.
 
 Useful flags:
 

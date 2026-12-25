@@ -1,3 +1,4 @@
+import "./prefs.js";
 /* QuoteMem memory universe: the skin (how the same scene is drawn).
 
    - cosmos  the default: deep space, light and bloom, the user a home planet (common.js,
@@ -20,7 +21,7 @@
 
    The skin is chosen once per page load: the URL hash (#skin=isles, #skin=real, #skin=comic,
    #skin=pixel or #skin=cosmos), else this viewer's last choice (localStorage), else cosmos. A skin
-   named in the hash is also kept as the viewer's choice. #twos=0 turns the stepped motion off;
+   named in the hash holds for this visit only. #twos=0 turns the stepped motion off;
    reduced motion always does. Every scene module reads COMIC, PIXEL, REAL and ISLES when it is
    imported, so a switch loads the page again (switchSkin), and the old picture stands until the
    new one is drawn (preload.js). A skin's own modules are fetched only when it is on;
@@ -41,11 +42,9 @@ function readSkin() {
   const twos = params.get("twos") !== "0";
   const asked = params.get("skin");
   if (SKINS.includes(asked)) {
-    try { window.localStorage.setItem(KEY, asked); } catch (e) { /* storage may be blocked: the hash still holds it */ }
     return { skin: asked, twos };
   }
-  let kept = null;
-  try { kept = window.localStorage.getItem(KEY); } catch (e) { kept = null; }
+  const kept = QMPrefs.getItem(KEY);
   return { skin: SKINS.includes(kept) ? kept : DEFAULT_SKIN, twos };
 }
 
@@ -73,14 +72,14 @@ export function stageTime(elapsed, reduced) {
 const SWITCHED_KEY = "quotemem.universe.switched"; // per tab: the page now loading is a switch of the look (preload.js reads it)
 export function switchSkin(name) {
   if (!SKINS.includes(name) || name === SKIN) { return false; }
-  try { window.localStorage.setItem(KEY, name); } catch (e) { /* storage may be blocked: the hash carries it */ }
+  QMPrefs.setItem(KEY, name);
   const params = hashParams();
   params.set("skin", name);
   return reloadLook(name, params);
 }
 
 export function reloadLook(name, params = hashParams()) {
-  try { window.sessionStorage.setItem(SWITCHED_KEY, "1"); } catch (e) { /* the page then arrives as on any visit */ }
+  try { QMPrefs.tab.setItem(SWITCHED_KEY, "1"); } catch (e) { /* the page then arrives as on any visit */ }
   window.location.replace(`?look=${name}#${params.toString()}`);
   return true;
 }
@@ -92,7 +91,7 @@ export function reloadLook(name, params = hashParams()) {
    own look. */
 export function adoptSkin(name) {
   if (SKIN !== "real" || name !== "cosmos") { return false; }
-  try { window.localStorage.setItem(KEY, name); } catch (e) { /* storage may be blocked: the hash carries it */ }
+  QMPrefs.setItem(KEY, name);
   const params = hashParams();
   params.set("skin", name);
   try { window.history.replaceState(window.history.state, "", "#" + params.toString()); } catch (e) { /* the stored choice still holds it */ }

@@ -16,8 +16,7 @@
 // does not scale them. Per-id variety (hair, coat, building, props, ...) comes from a small
 // deterministic string hash; geometries are cached by their variant key, so subjects with the same
 // look share them. style(free): which hair or hat a person has, given the id's own free choice (one of
-// the first six; figures.js says who the figure is). figureTriangles() reports the figure's own
-// triangle count.
+// the first six; figures.js says who the figure is).
 
 
 import * as THREE from "./three.js";
@@ -1178,10 +1177,6 @@ export function createFigure(type, id, { hue = DEFAULT_HUE, style = null } = {})
     object: mesh, height: look.body.boundingBox.max.y, eyes, arm, armRest: ARM_REST, set, ground,
     at: look.at, living: look.living, smoke: look.smoke, flag: look.flag,
   };
-}
-
-export function figureTriangles(type, id) {
-  return figureLook(type, id, DEFAULT_HUE).body.attributes.position.count / 3;
 }
 
 /* The fixed size of each kind's figure (world units), for tests and the road. */

@@ -5,8 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from collections import Counter
-from collections.abc import Iterator
+from collections import Counter, defaultdict
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from importlib.resources import files as resources
@@ -15,14 +15,15 @@ from typing import Any
 from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
 from . import architecture, fronts, landmarks, paving
-from .archive import Refusal
-from .local import CREDIT, GEOFABRIK, VERSION
-from .mesh import GROUND, Mesh, Point, inside, webp
+from .archive import PlaceRefusal
+from .local import CREDIT, GEOFABRIK, VERSION, BuildPhase
+from .mesh import GROUND, Mesh, Point, inside, triangles, webp
 from .roofs import Crown
 
 LICENSE = "https://opendatacommons.org/licenses/odbl/1-0/"
 COPYRIGHT = "https://www.openstreetmap.org/copyright"
 SUN = ((100, 25), (180, 60), (295, 12))
+MAX_BUILDING_VERTICES = 800_000
 
 
 class Tag(StrEnum):
@@ -148,12 +149,12 @@ class Square:
         self.heights: Counter[str] = Counter()
         self.fountains: list[tuple[Point, float]] = []
         self.setts = 0
-        self.clearance = min(85.0, self.radius / 2)
+        self._eye: Point = (0.0, 0.0)
 
     def point(self, node: dict[str, Any]) -> Point:
         lat, lon = float(node["lat"]), float(node["lon"])
         if not (-90 <= lat <= 90 and -180 <= lon <= 180):
-            raise Refusal("invalid_map")
+            raise PlaceRefusal("invalid_map")
         scale = math.pi * 6378137 / 180
         return (
             (lon - self.site["lon"]) * scale * math.cos(math.radians(self.site["lat"])),
@@ -196,12 +197,31 @@ class Square:
                 path = landmarks.footprint((e, n), mark, _number(t.get("width"), 40))
             else:
                 path = [self.point(node) for node in item["geometry"]]
+            # Queries round out to a wider box. Discard geometry wholly outside this
+            # square before charging the local budget, but keep crossing streets.
+            area = len(path) > 3 and path[0] == path[-1]
+            road = t.get("highway")
+            walk = road in (Tag.FOOT, Tag.PEDESTRIAN, Tag.PATH)
+            water = t.get("natural") == Tag.WATER or bool(t.get("waterway"))
+            width = 0.0
+            if water and not area:
+                width = _number(t.get("width"), 250) or (
+                    12 if t.get("waterway") == Tag.RIVER else 3
+                )
+            elif road and not water and not (area and t.get("area") == Tag.YES):
+                width = _number(t.get("width"), 60) or (
+                    2 if walk else 10 if road in (Tag.PRIMARY, Tag.SECONDARY) else 5
+                )
+            if not path or any(
+                all(sign * p[axis] > self.radius + width / 2 for p in path)
+                for axis in (0, 1) for sign in (-1, 1)
+            ):
+                continue
             node_count += len(path)
             if node_count > 80000 or len(self.trees) > 1500 or len(self.things) > 1000:
-                raise Refusal("too_dense")
+                raise PlaceRefusal("too_dense")
             if len(path) < 2 or any(max(abs(v) for v in p) > 100000 for p in path):
                 continue
-            area = path[0] == path[-1] and len(path) > 3
             if t.get("amenity") == Tag.FOUNTAIN and area:
                 x0, y0 = map(min, zip(*path, strict=True))
                 x1, y1 = map(max, zip(*path, strict=True))
@@ -210,11 +230,7 @@ class Square:
                 )
                 continue
             if (kind and kind != Tag.NO) or mark in landmarks.STANDALONE:
-                if (
-                    not area
-                    or len(path) > 300
-                    or not any(max(abs(x), abs(y)) <= self.radius for x, y in path)
-                ):
+                if not area or len(path) > 300:
                     continue
                 direct = _number(t.get("height"), 900)
                 levels = _number(t.get("building:levels"), 200)
@@ -275,23 +291,14 @@ class Square:
                         unmarked,
                     )
                 )
-                for (x, y), (u, v) in zip(path, path[1:], strict=False):
-                    a, b = u - x, v - y
-                    k = max(0.0, min(1.0, -(x * a + y * b) / (a * a + b * b or 1)))
-                    self.clearance = min(self.clearance, math.hypot(x + k * a, y + k * b))
                 continue
-            road = t.get("highway")
-            if t.get("natural") == Tag.WATER or t.get("waterway"):
-                width = _number(t.get("width"), 250) or (
-                    12 if t.get("waterway") == Tag.RIVER else 3
-                )
-                self.ways.append(Way(path, 4, 0 if area else width))
+            if water:
+                self.ways.append(Way(path, 4, width))
             elif area and (t.get("leisure") == Tag.PARK or t.get("landuse") == Tag.GRASS):
                 self.ways.append(Way(path, 3, 0))
             elif road or (area and t.get("surface")):
                 if t.get("tunnel") == Tag.YES or t.get("area") == Tag.NO and not road:
                     continue
-                walk = road in (Tag.FOOT, Tag.PEDESTRIAN, Tag.PATH)
                 surface = t.get("surface")
                 material = 1 if walk or surface == Tag.PAVING else 0
                 if surface in (Tag.SETT, Tag.COBBLES, Tag.BRICK):
@@ -303,28 +310,19 @@ class Square:
                     material = 2
                 elif t.get("surface") == Tag.GRASS:
                     material = 3
-                width = _number(t.get("width"), 60) or (
-                    2 if walk else 10 if road in (Tag.PRIMARY, Tag.SECONDARY) else 5
-                )
-                self.ways.append(
-                    Way(
-                        path,
-                        material,
-                        0 if area and (t.get("area") == Tag.YES or not road) else width,
-                    )
-                )
+                self.ways.append(Way(path, material, width))
         if len(self.trees) > 1500 or len(self.things) > 1000:
-            raise Refusal("too_dense")
+            raise PlaceRefusal("too_dense")
         if len(self.fountains) > 128:
-            raise Refusal("too_dense")
+            raise PlaceRefusal("too_dense")
         if not self.houses:
-            raise Refusal("no_buildings")
+            raise PlaceRefusal("no_buildings")
         self._parts()
         self.heights.update(h.height_source for h in self.houses)
+        self._eye, room = self._open_ground()
         if self.site.get("autoBearing"):
-            self.site["bearing"] = 0.0
-            self.site["bearing"] = self._bearing(self.viewpoint())
-        self.site["maxPlaza"] = max(7, math.floor(self.clearance - 2))
+            self.site["bearing"] = self._bearing(self._eye)
+        self.site["maxPlaza"] = max(7, math.floor(room - 2))
 
     def _parts(self) -> None:
         """Drop a redundant envelope only where ground-level parts cover its plan."""
@@ -413,7 +411,11 @@ class Square:
         return len(self.houses) < max(6, 4 * (self.radius / 50) ** 2)
 
     def viewpoint(self) -> Point:
-        """Keep the requested point unless it puts the eye inside geometry."""
+        """The same point determines bearing, layout scale, haze and the web anchor."""
+        return self._eye
+
+    def _open_ground(self) -> tuple[Point, float]:
+        """Keep the pin when clear. Otherwise prefer a nearby opening over a wall edge."""
         obstacles = [
             (
                 (t["e"], t["n"]),
@@ -423,33 +425,102 @@ class Square:
             for t in self.trees
         ]
         obstacles.extend((p, r + 1.0) for p, r in self.fountains)
+        obstacles.extend((p, 1.0) for _, p in self.things)
+        barriers = [(h.ring, 0.0) for h in self.houses if h.base < 1.65]
+        barriers.extend((w.path, w.width) for w in self.ways if w.material == 4)
+        radius = self.radius
 
-        def clear(p: Point) -> bool:
-            return all(math.dist(p, c) > r for c, r in obstacles)
+        def clearance(
+            p: Point,
+            circles: Sequence[tuple[Point, float]] = obstacles,
+            shapes: Sequence[tuple[list[Point], float]] = barriers,
+        ) -> float:
+            # Recheck against the original polygons, including narrow waterways.
+            e, n = p
+            room = min(85.0, radius / 2, radius - max(abs(e), abs(n)))
+            for centre, size in circles:
+                room = min(room, math.dist(p, centre) - size)
+                if room < 0.9995:
+                    return 0.0
+            for path, width in shapes:
+                if not width and inside(p, path):
+                    return 0.0
+                for (x, y), (u, v) in zip(path, path[1:], strict=False):
+                    a, b = u - x, v - y
+                    k = ((e - x) * a + (n - y) * b) / (a * a + b * b or 1)
+                    k = max(0.0, min(1.0, k))
+                    room = min(room, math.hypot(x + k * a - e, y + k * b - n) - width / 2)
+                    if room < 0.9995:
+                        return 0.0
+            # Compare at millimetre precision so projection noise cannot reject
+            # an exactly two-metre passage at its centre.
+            return round(room, 3)
 
         nearby = self.site.get("autoBearing") and any(
             h.feature in landmarks.STANDALONE and math.hypot(*landmarks.front(h).centre) < 6
             for h in self.houses
         )
-        if (
-            not nearby
-            and clear((0.0, 0.0))
-            and not any(h.base < 1.65 and inside((0.0, 0.0), h.ring) for h in self.houses)
-        ):
-            return 0.0, 0.0
-        # Keep the eye used to choose an automatic bearing fixed when rendering it.
-        direction = 0 if self.site.get("autoBearing") else self.site["bearing"]
-        distances = range(1, min(self.radius // 4, 16) + 1)
-        for distance in reversed(distances) if nearby else distances:
-            for j in range(24):
-                angle = math.radians(direction + 180 + j * 15)
-                p = distance * math.sin(angle), distance * math.cos(angle)
-                if not clear(p) or any(inside(p, h.ring) for h in self.houses):
-                    continue
-                if any(not w.width and w.material == 4 and inside(p, w.path) for w in self.ways):
-                    continue
-                return p
-        raise Refusal("no_clear_view")
+        target: Point = (0.0, -min(radius // 4, 16) if nearby else 0.0)
+        room = clearance(target)
+        if room >= 1.0:
+            return target, room
+
+        # A bounded one-metre grid covers the full site, even when the centre falls
+        # deep inside a block. Erode free space to estimate up to nine metres of room.
+        side = 2 * radius + 1
+        free = Image.new("L", (side, side), 1)
+        draw = ImageDraw.Draw(free)
+        for path, width in barriers:
+            points = [(round(x) + radius, round(y) + radius) for x, y in path]
+            if width:
+                draw.line(points, fill=0, width=max(1, math.ceil(width)))
+            else:
+                draw.polygon(points, fill=0)
+        for (x, y), size in obstacles:
+            cx, cy = x + radius, y + radius
+            draw.ellipse((cx - size, cy - size, cx + size, cy + size), fill=0)
+        space = free
+        for _ in range(8):
+            free = free.filter(ImageFilter.MinFilter(3))
+            space = ImageChops.add(space, free)
+
+        def candidates() -> Iterator[tuple[float, Point]]:
+            for i, gap in enumerate(space.tobytes()):
+                if gap:
+                    point = (float(i % side - radius), float(i // side - radius))
+                    if math.hypot(*point) <= radius - 7:
+                        yield math.dist(point, target) - 3 * gap, point
+
+        # Only what lies within a metre can refuse a point. Asking the point's own tile
+        # first keeps a square full of narrow gaps from costing a full pass for each.
+        near_circles: defaultdict[Point, list[tuple[Point, float]]] = defaultdict(list)
+        near_shapes: defaultdict[Point, list[tuple[list[Point], float]]] = defaultdict(list)
+
+        def tiles(path: list[Point], reach: float) -> Iterator[Point]:
+            (w, e), (s, n) = (
+                (max(min(axis) - reach, -radius), min(max(axis) + reach, radius))
+                for axis in zip(*path, strict=True)
+            )
+            for i in range(int(w // 8), int(e // 8) + 1):
+                for j in range(int(s // 8), int(n // 8) + 1):
+                    yield i, j
+
+        for centre, size in obstacles:
+            for key in tiles([centre], size + 1):
+                near_circles[key].append((centre, size))
+        for path, width in barriers:
+            for key in tiles(path, width / 2 + 1):
+                near_shapes[key].append((path, width))
+
+        # Raster gaps determine priority only. A whole passage can round up.
+        for _, point in sorted(candidates()):
+            key = point[0] // 8, point[1] // 8
+            if clearance(point, near_circles[key], near_shapes[key]) < 1.0:
+                continue
+            room = clearance(point)
+            if room >= 1.0:
+                return point, room
+        raise PlaceRefusal("no_clear_view")
 
     def buildings(self, atlas: Image.Image) -> Mesh:
         mesh = Mesh()
@@ -481,10 +552,35 @@ class Square:
         lat, lon = self.site["lat"], self.site["lon"]
         region = fronts.regional(lat, lon)
         tradition = fronts.worship(lat, lon)
-        for house in self.houses:
-            architecture.house(mesh, house, tiled, region, tradition)
-            if sum(len(s.positions) for s in mesh.surfaces.values()) > 800_000:
-                raise Refusal("too_dense")
+        # Give foreground buildings first use of the detail budget. Reserve enough
+        # for two wall quads per edge and a flat roof on every other footprint.
+        ordered = sorted(self.houses, key=lambda h: min(math.dist(self._eye, p) for p in h.ring))
+        reserve = sum(11 * (len(h.ring) - 1) - 6 for h in ordered)
+        compact = False
+        for house in ordered:
+            reserve -= 11 * (len(house.ring) - 1) - 6
+            if not compact:
+                before = {k: (len(s.positions), len(s.indices)) for k, s in mesh.surfaces.items()}
+                architecture.house(mesh, house, tiled, region, tradition)
+                used = sum(len(s.positions) for s in mesh.surfaces.values())
+                if used + reserve <= MAX_BUILDING_VERTICES:
+                    continue
+                # Rewind just this facade. Keep the building at its real location
+                # and height, dropping relief and roof ornaments on distant blocks.
+                for key, surface in mesh.surfaces.items():
+                    vertices, indices = before.get(key, (0, 0))
+                    del surface.positions[vertices:]
+                    del surface.uv[vertices:]
+                    del surface.indices[indices:]
+                compact = True
+            ring = mesh.house(house.ring, house.height, f"front{house.seed % 8}", house.base)
+            for triangle in triangles(ring[:-1]):
+                mesh.surfaces["slate"].face(
+                    [(e, house.height, -n) for e, n in triangle],
+                    [(e / 2, n / 2) for e, n in triangle],
+                )
+            if sum(len(s.positions) for s in mesh.surfaces.values()) > MAX_BUILDING_VERTICES:
+                raise PlaceRefusal("too_dense")
         for point, radius in self.fountains:
             architecture.fountain(mesh, point, radius)
         for kind, (e, n) in self.things:
@@ -586,7 +682,8 @@ class Square:
 
 
 def render(
-    square: Square, source: dict[str, Any], digest: str, operator: tuple[str, str]
+    square: Square, source: dict[str, Any], digest: str, operator: tuple[str, str],
+    progress: Callable[[BuildPhase], None] | None = None,
 ) -> dict[str, bytes]:
     """Produce the same closed file inventory and checksums as the downloadable twin."""
     site = square.site
@@ -598,10 +695,14 @@ def render(
         resources(__package__).joinpath("town.webp").open("rb") as stream,
         Image.open(stream) as atlas,
     ):
-        chunks = [
-            paving.ground(square).encode(GROUND, files, square.radius),
-            square.buildings(atlas).encode("facade", files),
-        ]
+        if progress:
+            progress(BuildPhase.GROUND)
+        chunks = [paving.ground(square).encode(GROUND, files, square.radius)]
+        if progress:
+            progress(BuildPhase.BUILDINGS)
+        chunks.append(square.buildings(atlas).encode("facade", files))
+    if progress:
+        progress(BuildPhase.LIGHTING)
     files["trees.json"] = _json(dict(trees=square.trees))
     files["things.json"] = _json(dict(embedded="mesh/facade.glb", count=len(square.things)))
     service = "Postpass" if operator[1] == GEOFABRIK else "Overpass"

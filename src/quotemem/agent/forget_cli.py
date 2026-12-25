@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import secrets
 import sys
@@ -15,17 +14,28 @@ import httpx
 from quotemem.agent.client import (
     ListenerClient,
     head_revision,
+    service_refusal,
     service_token,
     service_url,
     unreachable,
     verify_listener,
 )
+from quotemem.agent.forget_mentions import UNREAD
 from quotemem.agent.settings import default_data_dir
 from quotemem.api.memory_forget import CHOOSE
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.forget_outcome import VERIFIED
+from quotemem.core.terminal import notice, say
 
 _CONFIRM = "yes"
+
+
+def _say(answer: dict[str, object]) -> None:
+    """The service's own words for the outcome, beside the JSON answer on standard output."""
+    account = answer.get("account")
+    if isinstance(account, dict) and isinstance(
+            message := cast(dict[str, object], account).get("message"), str):
+        say(message, error=True)
 
 
 def run_forget(options: argparse.Namespace, user_id: str) -> int:
@@ -40,7 +50,8 @@ def run_forget(options: argparse.Namespace, user_id: str) -> int:
 
     def post(path: str, body: dict[str, object]) -> dict[str, object]:
         with ListenerClient(timeout_seconds=seconds) as client:
-            target = verify_listener(url, token, timeout_seconds=seconds, client=client)
+            target = verify_listener(url, token, folder=directory, timeout_seconds=seconds,
+                                     client=client)
             response = client.post(target + path, json=body,
                                    headers={"Authorization": f"Bearer {token}"})
         try:
@@ -51,11 +62,9 @@ def run_forget(options: argparse.Namespace, user_id: str) -> int:
             raise QuoteMemError("service_unhealthy", "The service sent an unreadable answer")
         fields = cast(dict[str, object], document)
         if response.status_code != 200:
-            code = fields.get("code")
-            if code == "revision_changed":
-                print(json.dumps(fields, ensure_ascii=False), file=sys.stderr)
-            raise QuoteMemError(code if isinstance(code, str) else "service_unhealthy",
-                                f"Request refused ({response.status_code})")
+            if fields.get("code") == "revision_changed":
+                notice(fields, error=True)
+            raise service_refusal(fields, response.status_code)
         return fields
 
     request: dict[str, object] = {
@@ -78,11 +87,11 @@ def run_forget(options: argparse.Namespace, user_id: str) -> int:
             request["memory_ids"] = entries
         preview = post("/memory/forget/prepare", request)
         if preview.get("status") == CHOOSE:
-            notice = {key: preview[key] for key in ("forgotten", "withheld_spans", "message")
+            before = {key: preview[key] for key in ("forgotten", "withheld_spans", "message")
                       if preview.get(key)}
-            if notice:
-                print(json.dumps(notice, ensure_ascii=False), flush=True)
-            print(json.dumps(preview.get("choices"), ensure_ascii=False), flush=True)
+            if before:
+                notice(before)
+            notice(preview.get("choices"))
             print("Select numbers, all or none", file=sys.stderr, flush=True)
             reply = sys.stdin.readline().strip()
             if not reply:
@@ -91,7 +100,8 @@ def run_forget(options: argparse.Namespace, user_id: str) -> int:
                            request_id=f"forget-{secrets.token_hex(16)}")
             preview = post("/memory/forget/prepare", request)
         confirmation = preview.pop("confirmation", None)
-        print(json.dumps(preview, ensure_ascii=False), flush=True)
+        notice(preview)
+        _say(preview)
         if not isinstance(confirmation, dict):
             return 1
         print(f"Type {_CONFIRM} to forget this selection: ", end="", file=sys.stderr,
@@ -99,10 +109,16 @@ def run_forget(options: argparse.Namespace, user_id: str) -> int:
         if sys.stdin.readline().strip() != _CONFIRM:
             print("Cancelled", file=sys.stderr)
             return 1
-        result = post("/memory/forget/confirm", cast(dict[str, object], confirmation))
-        print(json.dumps(result, ensure_ascii=False), flush=True)
+        try:
+            result = post("/memory/forget/confirm", cast(dict[str, object], confirmation))
+        except (httpx.ConnectError, httpx.ConnectTimeout):
+            raise
+        except httpx.HTTPError:
+            raise QuoteMemError("service_unhealthy", UNREAD) from None
+        notice(result)
+        _say(result)
         return 0 if result.get("status") == VERIFIED else 1
     except (httpx.ConnectError, httpx.ConnectTimeout):
-        raise unreachable(url) from None
+        raise unreachable(url, directory) from None
     except httpx.HTTPError:
         raise QuoteMemError("service_unhealthy", "The service did not finish answering") from None

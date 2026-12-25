@@ -4,8 +4,9 @@ Every request a provider receives (extraction, judges, embeddings, recall text) 
 through `mask_payload` before it is sent (``egress_filters``). Each string in the request is
 matched against the armed values (``store.forgotten_needles``) of the request's declared scope,
 or of every scope when it declares none, and each hit is replaced by `MASK` characters of the
-same length. The guard has no exemption: the only
-text it leaves is a user message of the ``agent`` Add mode's own exception, which the
+same length. The scope is declared where work begins (`texts_of`): each HTTP request that names
+a user, each background job and each question to the assistant. The guard has no exemption: the
+only text it leaves is a user message of the ``agent`` Add mode's own exception, which the
 extraction call declares with its sources' facts (`request_texts`, `extraction_texts`), in
 its own scope, and the scope rule decides (``forgotten_needles.acts_on``). The guard counts
 its masks per request; it records no text.
@@ -15,20 +16,18 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, Final, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from quotemem.core.extraction_policy import learns_again
+from quotemem.core.privacy_words import MASK
 from quotemem.store.forgotten_needles import AddMode, ForgottenNeedles, TextRole, TextUnit
 
 if TYPE_CHECKING:
     from quotemem.core.extraction_policy import ExtractionPolicyConfigV2
     from quotemem.ingestion.context import ExtractionContext
-
-
-MASK: Final = "█"
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,6 +60,12 @@ def request_texts(texts: RequestTexts) -> Iterator[None]:
         _EGRESS_FACTS.reset(token)
 
 
+def texts_of(scope_id: str) -> AbstractContextManager[None]:
+    """Declare whose texts the provider requests sent inside the block carry. Every entrance of
+    a request or of background work declares it; `request_texts` inside says more."""
+    return request_texts(RequestTexts(scope_id, AddMode.FULL))
+
+
 def current_request() -> RequestTexts | None:
     """The request facts declared for the current context, if any."""
     return _EGRESS_FACTS.get()
@@ -77,6 +82,14 @@ def extraction_texts(context: ExtractionContext, policy: ExtractionPolicyConfigV
                  source.run.head.ingested_at if source.observed_at is None
                  else source.observed_at)
         for source in context.sources))
+
+
+def part_texts(texts: RequestTexts, parts: Sequence[str]) -> RequestTexts:
+    """The facts of a request that carries only ``parts`` of those messages: each part has the
+    role, receipt and date of the messages it is in."""
+    return replace(texts, messages=tuple(
+        replace(unit, text=part) for part in dict.fromkeys(parts) for unit in texts.messages
+        if part in unit.text))
 
 
 def _role(value: str) -> TextRole:

@@ -193,6 +193,13 @@ function textWidthGuess(text, w0 = 0) {
   return w;
 }
 
+/* How many of `list`, sorted by `at`, are at or before `time`. */
+function prefixBy(list, time) {
+  let lo = 0;
+  let hi = list.length;
+  while (lo < hi) { const mid = (lo + hi) >> 1; if (list[mid].at <= time) { lo = mid + 1; } else { hi = mid; } }
+  return lo;
+}
 const smooth01 = (a, b, x) => { const k = Math.max(0, Math.min(1, (x - a) / (b - a))); return k * k * (3 - 2 * k); };
 const pad2 = (n) => String(n).padStart(2, "0");
 
@@ -719,7 +726,7 @@ export function create(container, state) {
       id, entity, mems, hue: hueOf(id), hueCss: hues.css.get(id), phase0: 2 * Math.PI * hash01(id, 7),
       typeColor: new THREE.Color(PALETTE.type[entity.type] || PALETTE.type.other),
       firstMs: mems.length ? mems[0].created_at_ms : data.now,
-      singles: [], shared: [], info: new Map(), partners: new Map(), quotes: [], own: { memories: mems, anchors: data.anchors },
+      singles: [], shared: [], info: new Map(), partners: new Map(), quotes: [], undated: [], own: { memories: mems, anchors: data.anchors },
     };
     for (const m of mems) { E.firstMs = Math.min(E.firstMs, m.created_at_ms); }
     const finalMass = measureAt(data, data.now).mass;
@@ -769,6 +776,7 @@ export function create(container, state) {
         p.ties.push(info);
       }
       for (const q of m.quotes) {
+        if (q.said_at_ms === null && ownQuote(q)) { E.undated.push({ at: m.created_at_ms }); } // told by then, with no place in time
         if (q.said_at_ms !== null && ownQuote(q)) { E.quotes.push({ m, at: q.said_at_ms, pos: new THREE.Vector3(), first: q.said_at_ms <= m.created_at_ms + 60000 }); }
         if (q.said_at_ms !== null && ownQuote(q) && typeof q.said_at_ms === "number" && q.said_at_ms === q.said_at_ms) { info.qt.push(q.said_at_ms); }
       }
@@ -794,6 +802,7 @@ export function create(container, state) {
       info.ribOrbit = { axisX: own ? OWN_AXIS_X : RIB_AXIS_X, axisY: own ? OWN_AXIS_Y : RIB_AXIS_Y, radius: info.ribRadius, theta0: 0, sweep: 0 };
     }
     E.quotes.sort((a, b) => a.at - b.at);
+    E.undated.sort((a, b) => a.at - b.at);
     E.quotes.forEach((q, k) => {
       worldline(q.at, q.pos);
       const a = 2 * Math.PI * hash01(q.m.id + k, 17);
@@ -900,7 +909,7 @@ export function create(container, state) {
   let lastHeadX = 0;
   const standRoom = { size: 0, u: 1, px: (css, w3) => roadPx(css, w3) }; // (laneStand, rebuild)
   const laneAt = { x: 0, trail: false };
-  const counts = { mem: 0, own: 0, current: 0, past: 0, outdated: 0, ties: 0, words: 0 };
+  const counts = { mem: 0, own: 0, current: 0, past: 0, outdated: 0, ties: 0, words: 0, undated: 0 };
   const tmp = new THREE.Vector3();
   const tmp2 = new THREE.Vector3();
   const focusSet = new Set();
@@ -1173,12 +1182,8 @@ export function create(container, state) {
     // saying is the memory itself); all of a selected memory's.
     const sel = selectedId();
     let w = 0;
-    { // the words said by T: a prefix (they are in the order said)
-      let lo = 0;
-      let hi = E.quotes.length;
-      while (lo < hi) { const mid = (lo + hi) >> 1; if (E.quotes[mid].at <= T) { lo = mid + 1; } else { hi = mid; } }
-      counts.words = lo;
-    }
+    counts.words = prefixBy(E.quotes, T); // the words said by T (they are in the order said)
+    counts.undated = prefixBy(E.undated, T);
     const word = (q) => {
       const mine = sel === q.m.id;
       if (q.first && !mine) { return; }
@@ -2630,9 +2635,9 @@ export function create(container, state) {
   function ownerLine(info) {
     if (info.single) { return t("memory.of", { names: data.displayName(E.id) }); }
     const names = [E.id, ...info.others].map((x) => data.displayName(x)).join(info.others.length === 1 ? " ↔ " : " · ");
-    if (info.others.length > 1) { return `${t("memory.of", { names })} · ${formatDate(info.m.created_at_ms, "day")}`; }
+    if (info.others.length > 1) { return `${t("memory.of", { names })} · ${formatDate(info.m.created_at_ms, info.m.granularity || "day")}`; }
     const p = E.partners.get(info.others[0]);
-    return `${t("bundle.title", { names, n: p.tieN })} · ${formatDate(info.m.created_at_ms, "day")}`;
+    return `${t("bundle.title", { names, n: p.tieN })} · ${formatDate(info.m.created_at_ms, info.m.granularity || "day")}`;
   }
 
   /* Camera ------------------------------------------------------------------------------- *
@@ -2979,7 +2984,7 @@ export function create(container, state) {
       const d = new Date(state.time);
       setText(teleT, "t", `T ${d.getFullYear()}.${pad2(d.getMonth() + 1)}.${pad2(d.getDate())}`);
       setText(teleMem, "mem", t("universe.hud.mem", { n: counts.mem, c: counts.current, p: counts.past, o: counts.outdated }));
-      setText(teleTies, "ties", t("universe.hud.ties", { t: counts.ties, w: counts.words }));
+      setText(teleTies, "ties", t("universe.hud.ties", { t: counts.ties, w: counts.words + counts.undated }));
     }
   }
 

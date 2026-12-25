@@ -11,12 +11,25 @@ Authorization and cross-row projection validation remain caller responsibilities
 from __future__ import annotations
 
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from functools import partial
 from itertools import batched
+from operator import itemgetter
 from typing import TYPE_CHECKING, Annotated, Any, Literal, Self, cast
 
 from pydantic import Field, TypeAdapter, ValidationError, model_validator
 from pydantic_core import from_json
-from sqlalchemy import LargeBinary, Select, Table, and_, case, func, literal, or_, select
+from sqlalchemy import (
+    LargeBinary,
+    Select,
+    Table,
+    Text,
+    and_,
+    case,
+    func,
+    literal,
+    or_,
+    select,
+)
 from sqlalchemy import cast as sql_cast
 from sqlalchemy.sql.elements import ColumnElement
 
@@ -31,13 +44,13 @@ from quotemem.core.entities import (
 )
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.identity import ULID, ArtifactId, ControlId, ScopeId
-from quotemem.core.outcome_table import OUTCOME_TABLE
+from quotemem.core.ingestion_limits import MAX_EVIDENCE_PART_BYTES
 from quotemem.core.query import ScopeV1
 from quotemem.core.semantic import (
     ScopeKind,
     SystemTimestamp,
 )
-from quotemem.core.statement import MAX_NAME_NORM_CHARS, MAX_REENTRY, HexDigest
+from quotemem.core.statement import MAX_NAME_NORM_CHARS, HexDigest
 from quotemem.core.technical_types import (
     ExternalId,
     HistoricalTimestamp,
@@ -55,6 +68,7 @@ from quotemem.store.domain import (
 )
 from quotemem.store.entities import ENUMS
 from quotemem.store.metadata import StrictModel
+from quotemem.store.normalization import REMOVED_FIELDS
 from quotemem.store.row_cache import (
     MEMBERSHIP_ANY,
     membership_family,
@@ -72,11 +86,27 @@ if TYPE_CHECKING:
 
 MAX_PAGE_SIZE = 512
 MAX_IN_VALUES = 32
+type ScopeNamespace = Literal["scope", "scope_quarantine", "user_deletion"]
+"""The Control namespaces `IndexedReader.scope_controls` pages."""
 EVIDENCE_TEXT_FIELDS: tuple[str, ...] = (
     "object_id", "scope_kind", "scope_id", "session_id", "request_id", "ordinal", "part_no",
-    "byte_start", "state", "text", "withheld_spans", "ingested_commit_seq",
+    "byte_start", "byte_end", "state", "text", "withheld_spans", "ingested_commit_seq",
 )
 """The Evidence fields `IndexedReader.evidence_texts` pages: what reads a message's text."""
+EVIDENCE_PART_FIELDS: tuple[str, ...] = tuple(
+    name for name in EvidenceRowV1.model_fields
+    if name not in {"embedding", *REMOVED_FIELDS["evidence"]})
+"""The stored Evidence fields `IndexedReader.evidence_parts` pages: all but the vector."""
+_AT_A_CUT = 320
+"""The characters on either side of a cut between two parts that are read as one text: more than
+an email address has, or a phone number with what stands between its digits."""
+_BETWEEN_DIGITS = " .-()"
+"""What may stand between two digits of one phone number (``core.privacy_rule``)."""
+_OTHER_DIGITS = "*[\uff10-\uff19\U0001d7ce-\U0001d7ff\U0001fbf0-\U0001fbf9]*"
+"""The pattern of a text with digits that are written in other characters than 0 to 9 and are
+the same digits (NFKC)."""
+_STORED_SNAPSHOT = "_aml_stored_snapshot"
+"""The label under which a statement selects the ``snapshot`` column's own text."""
 IdempotencyKey = Annotated[str, Field(pattern=r"^idem_[A-Za-z0-9_-]{43}$")]
 
 
@@ -116,8 +146,8 @@ class ScopedRunRows(StrictModel):
     scope_kind: ScopeKind
     scope_id: ScopeId
     run_kind: RunKind
-    target_id: str | None = None
-    """Optional exact target: one session's runs instead of every run of the scope."""
+    target_ids: Annotated[tuple[str, ...], Field(max_length=MAX_IN_VALUES)] = ()
+    """Exact targets, as one session's: only their runs instead of every run of the scope."""
 
 
 class ArtifactRows(StrictModel):
@@ -459,6 +489,25 @@ class CandidatePosition(StrictModel):
     position: NonNegativeInt
 
 
+class NamedCandidates(StrictModel):
+    """Page one scope's candidates that name one of some memories or versions.
+
+    No index holds those names: the database compares the scope's rows, and only the ones
+    found are decoded.
+    """
+
+    scope_kind: ScopeKind
+    scope_id: ScopeId
+    names: Annotated[tuple[ULID, ...], Field(min_length=1, max_length=MAX_IN_VALUES)]
+
+
+class OwnedCandidates(StrictModel):
+    """Page the candidates of one owner Run through their unique key. The query names no scope,
+    so its reader checks the row's."""
+
+    owner_run_id: ULID
+
+
 class EntityRows(StrictModel):
     """Page one scope's entities in one state (``ix_entity_state``) or changed later
     (``ix_entity_commit``)."""
@@ -532,7 +581,7 @@ IndexedQuery = (
     RunRows | ScopedRunRows | ArtifactRows | EvidenceRows | LabeledRecallRows | RecallDeliveries
     | RecallChildren | RevisionLinks | MemoryTableRows | RevisionRows | RunRevisionRows
     | SupersedingRows | LinkTargetRows | CandidateRows | EntityRows | EntityNameRows | TombstoneRows
-    | ForgetTombstoneRows | CandidatePosition | RunFamilies
+    | ForgetTombstoneRows | CandidatePosition | RunFamilies | NamedCandidates | OwnedCandidates
 )
 _QUERY_KINDS: dict[type[StrictModel], str] = {
     RunRows: "run",
@@ -551,6 +600,8 @@ _QUERY_KINDS: dict[type[StrictModel], str] = {
     LinkTargetRows: "link",
     CandidateRows: "candidate",
     CandidatePosition: "candidate",
+    NamedCandidates: "candidate",
+    OwnedCandidates: "candidate",
     EntityRows: "entity",
     EntityNameRows: "entity_name",
     TombstoneRows: "tombstone",
@@ -592,7 +643,94 @@ _CONTROL_KEY: TypeAdapter[str] = TypeAdapter(Annotated[str, Field(min_length=1, 
 _CONTROL_ID: TypeAdapter[str] = TypeAdapter(ControlId)
 _SESSION_HASH: TypeAdapter[str] = TypeAdapter(SessionHash)
 _EXTERNAL_ID: TypeAdapter[str] = TypeAdapter(ExternalId)
+_REQUEST_KEY: TypeAdapter[tuple[str, str]] = TypeAdapter(tuple[ExternalId, ExternalId])
 _TENANT: TypeAdapter[str] = TypeAdapter(TenantId)
+_ROW_IDS: dict[str, TypeAdapter[Any]] = {
+    "artifact": _ARTIFACT_ID, "control": _CONTROL_ID, "recall": _RECALL_ID,
+}
+"""The kinds whose rows have an ``object_id`` other than a ULID."""
+
+
+def _in_order(
+    rows: list[dict[str, Any]], after: Any, cursor: TypeAdapter[Any], *by: str,
+) -> list[dict[str, Any]]:
+    """Return a page whose rows lead on: each key is a cursor above the one before it, and the
+    first is above ``after``.
+
+    A damaged key can stand out of its place: SQLite sorts every BLOB above every text, and an
+    index entry keeps the place of its old value. The page after such a key can be the same
+    page again, without end.
+
+    Args:
+        rows: The page, read in the ascending order of its key.
+        after: The key the page was read from, or None for the first page.
+        cursor: What a key of these rows must be.
+        by: The columns of the key; ``object_id`` without any.
+
+    Raises:
+        QuoteMemError: ``schema_invalid`` for any other page.
+    """
+    key = itemgetter(*by or ("object_id",))
+    for row in rows:
+        try:
+            current = cursor.validate_python(key(row), strict=True)
+        except ValidationError as error:
+            raise QuoteMemError("schema_invalid", "A stored row has a damaged id") from error
+        if after is not None and current <= after:
+            raise QuoteMemError("schema_invalid", "The stored ids are out of order")
+        after = current
+    return rows
+
+
+def _walk(
+    read: Callable[[Callable[[Table], Select[Any]]], list[dict[str, Any]]],
+    statement: Callable[[Table], Select[Any]], cursor: TypeAdapter[str],
+    key: str = "object_id", first: str | None = None,
+) -> Iterable[dict[str, Any]]:
+    """Give every row of a statement, read page by page in the ascending order of its key.
+
+    SQLite searches the index for the first row of a page, and one damaged entry on the way
+    leads the search past healthy rows. So each page has to begin with the last row of the
+    page before it: then no row between the two was passed over. When it does not, the page
+    that ended with that row is read again. Either the row is gone, deleted since, or it is
+    still there, and the index is damaged.
+
+    No lock is held while a page is consumed, so the rows are not a snapshot.
+
+    Args:
+        read: Runs one statement and returns its rows.
+        statement: What to read, without its order, its limit and a lower bound of the key.
+        cursor: What the key of these rows must be.
+        key: The column of the key, which no two rows share.
+        first: The least key; None reads a damaged key that sorts below every text too.
+
+    Raises:
+        QuoteMemError: ``schema_invalid`` when a page does not lead on (`_in_order`) or the
+            next page passes over its last row.
+    """
+    ends: list[str] = []
+    given, passed = "", None
+
+    def page(table: Table) -> Select[Any]:
+        column = table.c[key]
+        rows = statement(table).order_by(column).limit(MAX_PAGE_SIZE)
+        start = ends[-1] if ends else first
+        return rows if start is None else rows.where(column >= start)
+
+    while True:
+        rows = _in_order(read(page), None, cursor, key)
+        keys: list[str] = [row[key] for row in rows]
+        if ends and keys[:1] != ends[-1:]:
+            passed = ends.pop()
+            continue
+        if passed in keys:
+            raise QuoteMemError("schema_invalid", "The stored ids are out of order")
+        passed = None
+        yield from (row for row, at in zip(rows, keys, strict=True) if at > given)
+        if len(rows) < MAX_PAGE_SIZE:
+            return
+        ends.append(keys[-1])
+        given = max(given, keys[-1])
 
 
 class _EvidenceReferenceHeader(StrictModel):
@@ -641,10 +779,6 @@ revisions, Evidence, entities and tombstones a Run writes (the zero-effect probe
 _SCOPE_OWNERS = ("run", "evidence", "item", "candidate", "recall", "artifact")
 """The direct scope owners whose probes decide scope occupancy on the NL tables."""
 _ENTITY_STATE: TypeAdapter[EntityState] = TypeAdapter(EntityState)
-_REENTERED_CODES: tuple[str, ...] = tuple(
-    code for code, rule in OUTCOME_TABLE.items() if rule.rejudge == "yes"
-)
-"""The reason codes later owners re-enter (rejudge ``yes``), well under 32 per IN."""
 
 
 class _RequestLedgerHeader(StrictModel):
@@ -692,15 +826,6 @@ class BenchScopeActivity(StrictModel):
     scope_id: ScopeId
     last_ingested_at: SystemTimestamp
     last_input_seq: NonNegativeInt
-
-
-class BenchSessionActivity(StrictModel):
-    """One exact session's first and latest durable reception coordinates."""
-
-    session_id: ExternalId
-    first_input_seq: NonNegativeInt
-    last_input_seq: NonNegativeInt
-    last_ingested_at: SystemTimestamp
 
 
 class _ActivityTimestamp(StrictModel):
@@ -753,6 +878,10 @@ class _Extent(StrictModel):
     rows: NonNegativeInt
     first: int | None
     last: int | None
+
+
+class _Newest(StrictModel):
+    newest: int | None
 
 
 class _MeasureCount(StrictModel):
@@ -883,7 +1012,6 @@ class IndexedReader:
         *, tenant_id: str | None = None,
         artifact_image: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
         evidence_image: Callable[[], Callable[[dict[str, Any]], dict[str, Any]]] | None = None,
-        revision_index: Callable[[], Callable[[dict[str, Any]], None]] | None = None,
         forget_reads: ForgetReads | None = None,
     ) -> None:
         """Bind this reader to existing HeavenBase authorities.
@@ -897,7 +1025,6 @@ class IndexedReader:
                 place of ``restore_row_image``, returning exactly its image:
                 the Writer's projection memo (``Writer.indexed_reader``).
             forget_reads: Proven item pages and support headers during a forget walk.
-            revision_index: Opens an admission for physical rows before the cold audit.
             evidence_image: Called before each Evidence statement executes; the
                 restorer it returns replaces ``restore_row_image`` for the
                 statement's rows and returns exactly their images: the Writer's
@@ -910,7 +1037,6 @@ class IndexedReader:
         self._entities = dict(entities)
         self._artifact_image = artifact_image
         self._evidence_image = evidence_image
-        self._revision_index = revision_index
         self._forget_reads = forget_reads
         try:
             self._tenant_id = None if tenant_id is None else _TENANT.validate_python(
@@ -1215,60 +1341,16 @@ class IndexedReader:
                 selected = selected.where(key > after)
             return selected.order_by(key).limit(2)
 
-        return self._select("control", statement)
-
-    def judge_output_controls(
-        self, scope_id: str, *, after: str | None = None, limit: int = 128,
-    ) -> list[dict[str, Any]]:
-        """Page one scope's ``judge_output`` locators through their indexed key range.
-
-        Privacy erase deletes every locator whose call read erased Evidence;
-        the key range ``judge_output:{scope}:`` is the only way to find them
-        without a table scan.
-
-        Args:
-            scope_id (str): Canonical sc_ identity; no raw scope or SQL input.
-            after (str | None): Exclusive last key of the preceding page.
-            limit (int): SQL page bound from 1 through MAX_PAGE_SIZE (512).
-
-        Returns:
-            list[dict[str, Any]]: Complete decoded Control rows in ascending
-                binary key order; the caller validates each value.
-
-        Raises:
-            QuoteMemError: If the scope, page bound or routing is invalid.
-            RuntimeError: If the workspace or backend has closed.
-        """
-        try:
-            canonical = _SCOPE_ID.validate_python(scope_id, strict=True)
-        except ValidationError:
-            raise QuoteMemError("invalid_request",
-                                "Judge locators require a canonical scope") from None
-        if type(limit) is not int or not 1 <= limit <= MAX_PAGE_SIZE:
-            raise QuoteMemError("invalid_request",
-                                "Indexed page size is outside its resource bound")
-        low, high = f"judge_output:{canonical}:", f"judge_output:{canonical};"
-        if after is not None and not (low <= after < high):
-            raise QuoteMemError("invalid_request", "Indexed page cursor is invalid")
-
-        def statement(table: Table) -> Select[Any]:
-            key = table.c.key.collate("BINARY")
-            selected = select(table).where(and_(key >= low, key < high))
-            if after is not None:
-                selected = selected.where(key > after)
-            return selected.order_by(key).limit(limit)
-
-        return self._select("control", statement)
+        return _in_order(self._select("control", statement), after, _CONTROL_KEY, "key")
 
     def scope_controls(
-        self, namespace: Literal["scope", "scope_quarantine"], *, after: str | None = None,
-        limit: int = 128,
+        self, namespace: ScopeNamespace, *, after: str | None = None, limit: int = 128,
     ) -> list[dict[str, Any]]:
-        """Page the scope registrations or the scope quarantines in key order.
+        """Page the Controls of one namespace, one a scope at most, in key order.
 
         Args:
-            namespace: ``scope`` (``scope:{s}`` registrations) or
-                ``scope_quarantine`` (``scope_quarantine:{s}`` receipts).
+            namespace: ``scope`` (registrations), ``scope_quarantine`` (receipts) or
+                ``user_deletion`` (deletions that have not ended).
             after: The exclusive last canonical scope id of the previous page.
             limit: The page bound, 1 through MAX_PAGE_SIZE.
 
@@ -1289,7 +1371,8 @@ class IndexedReader:
                 selected = selected.where(key > prefix + after)
             return selected.order_by(key).limit(limit)
 
-        return self._select("control", statement)
+        return _in_order(self._select("control", statement),
+                         None if after is None else prefix + after, _CONTROL_KEY, "key")
 
     def scope_family_controls(
         self, family: str, scope_id: str, *, after: str | None = None, limit: int = 128,
@@ -1319,7 +1402,7 @@ class IndexedReader:
                 selected = selected.where(key > after)
             return selected.order_by(key).limit(limit)
 
-        return self._select("control", statement)
+        return _in_order(self._select("control", statement), after, _CONTROL_KEY, "key")
 
     def forget_intents(
         self, *, after: str | None = None, limit: int = 128,
@@ -1346,7 +1429,7 @@ class IndexedReader:
                 selected = selected.where(key > after)
             return selected.order_by(key).limit(limit)
 
-        return self._select("control", statement)
+        return _in_order(self._select("control", statement), after, _CONTROL_KEY, "key")
 
     def forget_requests(
         self, *, after: str | None = None, limit: int = 128,
@@ -1360,6 +1443,20 @@ class IndexedReader:
     ) -> list[dict[str, Any]]:
         """Page the erasure fences of every scope (``erasure:{s}:{controller}``)."""
         return self._namespace("erasure", after, limit)
+
+    def waiting_adds(
+        self, *, after: str | None = None, limit: int = 128,
+    ) -> list[dict[str, Any]]:
+        """Page the messages of every scope that wait to be read again
+        (``add_waiting:{scope}:{request_key}``) in key order."""
+        return self._namespace("add_waiting", after, limit)
+
+    def owed_adds(
+        self, *, after: str | None = None, limit: int = 128,
+    ) -> list[dict[str, Any]]:
+        """Page the Adds of every scope whose forget work is not done
+        (``add_owed:{scope}:{request_key}``) in key order."""
+        return self._namespace("add_owed", after, limit)
 
     def _namespace(self, name: str, after: str | None, limit: int) -> list[dict[str, Any]]:
         """Page the Controls of one namespace in key order.
@@ -1376,7 +1473,7 @@ class IndexedReader:
                 selected = selected.where(key > after)
             return selected.order_by(key).limit(limit)
 
-        return self._select("control", statement)
+        return _in_order(self._select("control", statement), after, _CONTROL_KEY, "key")
 
     def forgotten_memory_count(self, scope: ScopeV1) -> int:
         """Count the distinct memories the exact scope's succeeded memory forgets removed.
@@ -1463,6 +1560,23 @@ class IndexedReader:
         except (ValidationError, ValueError) as error:
             raise QuoteMemError("schema_invalid", "Invalid stored system extent") from error
         return extent.rows, extent.first, extent.last
+
+    def newest_time(self) -> int:
+        """The newest time any write of this store's Writer carries; 0 for an empty store.
+
+        Every such write changes a Control or a Run at its own time.
+
+        Raises:
+            QuoteMemError: ``schema_invalid`` for an invalid stored aggregate.
+        """
+        def statement(table: Table) -> Select[Any]:
+            return select(func.max(table.c.updated_at).label("newest"))
+
+        try:
+            return max(_Newest.model_validate(row).newest or 0 for kind in ("control", "run")
+                       for row in self._select(kind, statement, complete=False))
+        except ValidationError as error:
+            raise QuoteMemError("schema_invalid", "Invalid stored time") from error
 
     def system_tombstones(self, scope: ScopeV1) -> int:
         """How many tombstones the exact scope holds: one number, read by one COUNT over
@@ -1678,13 +1792,10 @@ class IndexedReader:
             return selected.group_by(identity).order_by(identity).limit(limit)
 
         try:
-            values = tuple(BenchScopeActivity.model_validate(row) for row in self._select(
-                "evidence", statement, complete=False,
+            values = tuple(BenchScopeActivity.model_validate(row) for row in _in_order(
+                self._select("evidence", statement, complete=False), after, _SCOPE_ID, "scope_id",
             ))
-            keys = [value.scope_id for value in values]
-            if len(values) > limit or keys != sorted(set(keys)) or any(
-                after is not None and key <= after for key in keys
-            ):
+            if len(values) > limit:
                 raise ValueError("Scope activity changed its exact page")
         except (ValidationError, ValueError) as error:
             raise QuoteMemError("schema_invalid", "Invalid stored scope activity") from error
@@ -1768,46 +1879,6 @@ class IndexedReader:
             raise QuoteMemError("schema_invalid", "Invalid stored activity timestamp") from error
         return max(values) if values else None
 
-    def bench_session_activity(
-        self, scope: ScopeV1, tenant_id: str, *, after: str | None = None, limit: int = 128,
-    ) -> tuple[BenchSessionActivity, ...]:
-        """Page an exact user's durable session chronology without source bodies."""
-        self._check_page(after, limit, _EXTERNAL_ID)
-        query = ScopeV1.model_validate(scope.model_dump(mode="python"))
-        if query.scope_kind != "user":
-            raise QuoteMemError("invalid_request", "Bench activity requires an exact user")
-        tenant_adapter: TypeAdapter[str] = TypeAdapter(TenantId)
-        tenant = tenant_adapter.validate_python(tenant_id, strict=True)
-
-        def statement(table: Table) -> Select[Any]:
-            identity = table.c.session_id.collate("BINARY")
-            selected = select(
-                table.c.session_id,
-                func.min(table.c.ingested_commit_seq).label("first_input_seq"),
-                func.max(table.c.ingested_commit_seq).label("last_input_seq"),
-                func.max(table.c.ingested_at).label("last_ingested_at"),
-            ).where(
-                self._column("evidence", table, "tenant_id") == tenant,
-                table.c.scope_kind == query.scope_kind,
-                table.c.scope_id == query.scope_id,
-            )
-            if after is not None:
-                selected = selected.where(identity > after)
-            return selected.group_by(identity).order_by(identity).limit(limit)
-
-        try:
-            values = tuple(BenchSessionActivity.model_validate(row) for row in self._select(
-                "evidence", statement, complete=False,
-            ))
-            keys = [value.session_id for value in values]
-            if len(values) > limit or keys != sorted(set(keys)) or any(
-                after is not None and key <= after for key in keys
-            ) or any(value.first_input_seq > value.last_input_seq for value in values):
-                raise ValueError("Session activity changed its exact page")
-        except (ValidationError, ValueError) as error:
-            raise QuoteMemError("schema_invalid", "Invalid stored session activity") from error
-        return values
-
     def pending_finalizes(
         self, *, after: str | None = None, limit: int = 128,
     ) -> list[dict[str, Any]]:
@@ -1827,7 +1898,7 @@ class IndexedReader:
                 selected = selected.where(table.c.object_id > after)
             return selected.order_by(table.c.object_id).limit(limit)
 
-        return self._select("run", statement)
+        return _in_order(self._select("run", statement), after, _ULID)
 
     def active_finalize_leases(
         self, *, after: str | None = None, limit: int = 128,
@@ -1861,18 +1932,17 @@ class IndexedReader:
             return selected.order_by(key).limit(limit)
 
         try:
-            values = tuple(self._select("control", statement))
-            keys: list[str] = []
+            values = tuple(_in_order(self._select("control", statement),
+                                     None if after is None else prefix + after,
+                                     _CONTROL_KEY, "key"))
             for raw in values:
                 row = ControlRowV1.model_validate(raw)
                 if not row.key.startswith(prefix) or not isinstance(
                     row.value, PreparingFinalizeLeaseV1 | HeldFinalizeLeaseV1,
                 ):
                     raise ValueError("Active finalize lease changed its selected namespace")
-                keys.append(_SCOPE_ID.validate_python(row.key[len(prefix):], strict=True))
-            if len(values) > limit or keys != sorted(set(keys)) or any(
-                after is not None and key <= after for key in keys
-            ):
+                _SCOPE_ID.validate_python(row.key[len(prefix):], strict=True)
+            if len(values) > limit:
                 raise ValueError("Active finalize leases changed their exact page")
         except (ValueError, ValidationError) as error:
             raise QuoteMemError("schema_invalid", "Invalid active finalize lease page") from error
@@ -1899,45 +1969,6 @@ class IndexedReader:
         backend = self._workspace.backends.get("main")
         return sql_dialect_spec(backend.type, resolver=backend.module_resolver)
 
-    def finalize_scope_headers(
-        self, scope: ScopeV1, kind: Literal["evidence"],
-        *, after: str | None = None, limit: int = 128,
-    ) -> tuple[dict[str, Any], ...]:
-        """Page all-state scope membership without hydrating source content.
-
-        This closed discovery does not establish liveness or source eligibility.
-        The initial empty-finalize consumer rejects any returned row, including
-        expired/erased Evidence. Evidence retains its actual tenant column.
-        """
-        if kind != "evidence":
-            raise QuoteMemError("invalid_request", "Finalize header kind is not supported")
-        self._check_page(after, limit, _ULID)
-        query = ScopeV1.model_validate(scope.model_dump(mode="json"))
-        header = _EvidenceReferenceHeader
-
-        def statement(table: Table) -> Select[Any]:
-            selected = select(*self._columns(kind, table, header.model_fields))
-            selected = selected.where(
-                table.c.scope_kind == query.scope_kind, table.c.scope_id == query.scope_id,
-            )
-            if after is not None:
-                selected = selected.where(table.c.object_id > after)
-            return selected.order_by(table.c.object_id).limit(limit)
-
-        try:
-            values = tuple(header.model_validate(row) for row in self._select(
-                kind, statement, complete=False,
-            ))
-            identities = [value.object_id for value in values]
-            if len(values) > limit or identities != sorted(set(identities)) or any(
-                (value.scope_kind, value.scope_id) != (query.scope_kind, query.scope_id)
-                or after is not None and value.object_id <= after for value in values
-            ):
-                raise ValueError("Finalize membership changed its exact page")
-        except (ValidationError, ValueError) as error:
-            raise QuoteMemError("schema_invalid", "Invalid stored finalize membership") from error
-        return tuple(value.model_dump(mode="json") for value in values)
-
     def evidence_texts(
         self, scope: ScopeV1, *, after: str | None = None, limit: int = MAX_PAGE_SIZE,
     ) -> list[dict[str, Any]]:
@@ -1954,11 +1985,31 @@ class IndexedReader:
             QuoteMemError: For invalid scope or page arguments, or a malformed or
                 substituted stored row.
         """
+        return self._evidence_page(scope, EVIDENCE_TEXT_FIELDS, after, limit)
+
+    def evidence_parts(
+        self, scope: ScopeV1, tenant_id: str, *, after: str | None = None,
+        limit: int = MAX_PAGE_SIZE,
+    ) -> list[dict[str, Any]]:
+        """Page a scope's Evidence as an ``EvidenceRows`` page gives it, without the vectors.
+
+        A vector is most of a part's bytes and of the time that reads it, and what reads the
+        messages of a user for their words never asks for one. It grants no more than
+        ``evidence_texts`` does, and raises as it does.
+        """
+        from quotemem.store.normalized_row_codec import evidence_part_image
+
+        return [evidence_part_image(row, tenant_id=tenant_id)
+                for row in self._evidence_page(scope, EVIDENCE_PART_FIELDS, after, limit)]
+
+    def _evidence_page(
+        self, scope: ScopeV1, fields: tuple[str, ...], after: str | None, limit: int,
+    ) -> list[dict[str, Any]]:
         self._check_page(after, limit, _ULID)
         query = EvidenceRows(scope_kind=scope.scope_kind, scope_id=scope.scope_id)
 
         def statement(table: Table) -> Select[Any]:
-            selected = select(*self._columns("evidence", table, EVIDENCE_TEXT_FIELDS)).where(
+            selected = select(*self._columns("evidence", table, fields)).where(
                 table.c.scope_kind == query.scope_kind, table.c.scope_id == query.scope_id)
             if after is not None:
                 selected = selected.where(table.c.object_id > after)
@@ -1966,14 +2017,58 @@ class IndexedReader:
 
         rows = self._select("evidence", statement, complete=False,
                             membership=_page_membership(query))
-        identities = [str(row.get("object_id")) for row in rows]
         if len(rows) > limit or any(
-            set(row) != set(EVIDENCE_TEXT_FIELDS)
+            set(row) != set(fields)
             or (row["scope_kind"], row["scope_id"]) != (query.scope_kind, query.scope_id)
-            or after is not None and row["object_id"] <= after for row in rows
-        ) or identities != sorted(set(identities)):
+            for row in rows
+        ):
             raise QuoteMemError("schema_invalid", "Evidence text projection changed its page")
-        return rows
+        return _in_order(rows, after, _ULID)
+
+    def evidence_saying(self, scope: ScopeV1, contacts: Collection[str]) -> list[str]:
+        """The texts of a scope's active messages that may say one of ``contacts``, each an email
+        address in small letters or the digits of a phone number.
+
+        SQLite looks for them, so no other message is hydrated: for an address in either case,
+        for a number whatever stands between its digits. A text is one Evidence part, or what
+        stands around the cut between two parts of a message, since a value can lie across it.
+        The caller reads each by the rule. It grants no eligibility.
+        """
+        def says(text: Any) -> Any:
+            small, digits = func.lower(text), text
+            for sign in _BETWEEN_DIGITS:
+                digits = func.replace(digits, sign, "")
+            found = [func.instr(small if "@" in one else digits, one) > 0 for one in contacts]
+            if any("@" not in one for one in contacts):
+                found.append(text.op("GLOB")(_OTHER_DIGITS))
+            return or_(*found)
+
+        def member(table: Table) -> Any:
+            return and_(table.c.scope_kind == scope.scope_kind,
+                        table.c.scope_id == scope.scope_id, table.c.state == "active")
+
+        def whole(table: Table) -> Select[Any]:
+            return select(table.c.text).where(member(table), says(table.c.text))
+
+        def cut(table: Table) -> Select[Any]:
+            def following(value: Any) -> Any:
+                return func.lead(value).over(
+                    partition_by=(table.c.session_id, table.c.request_id, table.c.ordinal),
+                    order_by=table.c.part_no)
+
+            parts = select(
+                func.substr(table.c.text, -_AT_A_CUT).label("before"),
+                following(func.substr(table.c.text, 1, _AT_A_CUT)).label("after"),
+                (following(table.c.part_no) - table.c.part_no).label("step"),
+            ).where(member(table), or_(
+                table.c.part_no > 0,
+                self._column("evidence", table, "byte_end") > MAX_EVIDENCE_PART_BYTES - 4,
+            )).subquery()
+            around = parts.c.before.concat(parts.c.after)
+            return select(around.label("text")).where(parts.c.step == 1, says(around))
+
+        return [cast(str, row["text"]) for statement in (whole, cut) if contacts
+                for row in self._select("evidence", statement, complete=False)]
 
     def latest_finalize_input(self, scope: ScopeV1, *, before: int) -> str | None:
         """Locate the latest earlier owner input for incremental inventory reuse.
@@ -2012,55 +2107,64 @@ class IndexedReader:
             return query.order_by(key).limit(limit)
 
         try:
-            values = tuple(_RequestLedgerHeader.model_validate(row) for row in self._select(
-                "control", statement, complete=False,
+            values = tuple(_RequestLedgerHeader.model_validate(row) for row in _in_order(
+                self._select("control", statement, complete=False),
+                None if after is None else f"{prefix}:{after}", _CONTROL_KEY, "key",
             ))
-            keys = [value.key for value in values]
-            if len(values) > limit or keys != sorted(set(keys)):
+            if len(values) > limit:
                 raise ValueError("Reception directory changed its exact page")
             for value in values:
-                session = _ledger_session(value, prefix)
-                if after is not None and session <= after:
-                    raise ValueError("Reception directory precedes its page boundary")
+                _ledger_session(value, prefix)
         except (ValidationError, ValueError) as error:
             raise QuoteMemError("schema_invalid", "Invalid stored reception directory") from error
         return tuple(value.model_dump(mode="json") for value in values)
 
     def add_receipt_heads(self) -> Iterable[dict[str, Any]]:
         """Page the latest request ledger per session, including retired sessions."""
-        after = "request_ledger:"
-        while True:
-            page = self._select("control", lambda table, after=after: select(table).where(
-                table.c.key > after, table.c.key < "request_ledger;",
-            ).order_by(table.c.key).limit(MAX_PAGE_SIZE))
-            yield from page
-            if len(page) < MAX_PAGE_SIZE:
-                return
-            after = page[-1]["key"]
+        return _walk(
+            partial(self._select, "control"),
+            lambda table: select(table).where(table.c.key < "request_ledger;"),
+            _CONTROL_KEY, "key", "request_ledger:",
+        )
+
+    def stored_rows(self, kind: str) -> Iterable[dict[str, Any]]:
+        """Scan every row of a kind as it is stored, in id order: decoded by its HB codec, its
+        seals closed and a normalized row not restored (``Writer.iter_rows`` does both)."""
+        yield from self._table_pages(kind, select, complete=False)
+
+    def cold_rows(self, kind: str) -> Iterable[dict[str, Any]]:
+        """Scan every row of a kind that is never sealed, in id order, as ``Writer.iter_rows``
+        gives them; an Evidence image also goes into the Writer's memo.
+
+        Args:
+            kind: The Entity kind.
+
+        Yields:
+            The rows, decoded and restored; each is the caller's own.
+        """
+        assert kind not in SEALED_KINDS
+        yield from self._table_pages(kind, select, complete=True)
 
     def cold_revisions(self) -> Iterable[dict[str, Any]]:
-        """Scan every revision through the same bounded, authenticated row reader.
-
-        The snapshot column is JSON text inside a JSON column. Decode its
-        strict JSON with the same parser as MemorySnapshotV2. All other fields
-        keep their HB codec, and sealed snapshots still pass through open_row.
-        """
-        after = ""
-
+        """Scan every revision as it is stored, in id order: its ``snapshot`` is the column's
+        own text, sealed or not and also when it is stored as a BLOB, and every other field is
+        decoded by its HB codec."""
         def statement(table: Table) -> Select[Any]:
             return select(*(
-                column.label("_aml_snapshot") if column is table.c.snapshot else column
-                for column in table.c
-            )).where(table.c.object_id > after).order_by(table.c.object_id).limit(MAX_PAGE_SIZE)
+                sql_cast(column, Text).label(_STORED_SNAPSHOT)
+                if column is table.c.snapshot else column for column in table.c
+            ))
 
+        yield from self._table_pages("revision", statement, complete=False)
+
+    def _table_pages(
+        self, kind: str, statement: Callable[[Table], Select[Any]], *, complete: bool,
+    ) -> Iterable[dict[str, Any]]:
+        """Read every row of a kind in id order (`_walk`), a damaged id that sorts below every
+        text too."""
         note_unprovable_read()
-        cover = self._revision_index() if self._revision_index is not None else None
-        while page := self._selected("revision", statement, complete=False, physical=True):
-            for row in page:
-                if cover is not None:
-                    cover(row)
-                yield open_row(lambda: registered_seal(self._workspace), "revision", row)
-            after = page[-1]["object_id"]
+        yield from _walk(partial(self._selected, kind, complete=complete, physical=True),
+                         statement, _ROW_IDS.get(kind, _ULID))
 
     def physical_revisions(
         self, ids: Sequence[str],
@@ -2085,17 +2189,22 @@ class IndexedReader:
     def pending_runs(self, kind: str) -> Iterable[dict[str, Any]]:
         """Page unfinished bootstrap runs through the status and kind index."""
         for status in PENDING_RUN_STATUSES:
-            after = ""
-            while True:
-                page = self._select("run", lambda table, status=status, after=after:
-                    select(table).where(
-                        table.c.status == status, table.c.run_kind == kind,
-                        table.c.object_id > after,
-                    ).order_by(table.c.object_id).limit(MAX_PAGE_SIZE))
-                yield from page
-                if len(page) < MAX_PAGE_SIZE:
-                    break
-                after = page[-1]["object_id"]
+            yield from _walk(
+                partial(self._select, "run"),
+                lambda table, status=status: select(table).where(
+                    table.c.status == status, table.c.run_kind == kind), _ULID)
+
+    def open_runs(self, kinds: Sequence[str], scope_id: str) -> Iterable[dict[str, Any]]:
+        """Page one scope's unfinished runs of some kinds through the status and kind index."""
+        return _walk(partial(self._select, "run"), lambda table: select(table).where(
+            table.c.status.in_(PENDING_RUN_STATUSES), table.c.run_kind.in_(kinds),
+            table.c.scope_id == scope_id), _ULID)
+
+    def versions_of(self, memory_ids: Iterable[str]) -> Iterable[dict[str, Any]]:
+        """Every version of the named memories, opened, by its unique (memory, version)."""
+        for chunk in batched(memory_ids, MAX_IN_VALUES):
+            yield from self._select("revision", lambda table, chunk=chunk: select(table).where(
+                table.c.memory_id.in_(chunk)).order_by(table.c.memory_id, table.c.version))
 
     def inputless_adds(self, *, after: str | None = None, limit: int = 128) -> list[dict[str, Any]]:
         """Page the exact inputless ordinary Add startup header.
@@ -2132,7 +2241,7 @@ class IndexedReader:
                 query = query.where(table.c.object_id > after)
             return query.order_by(table.c.object_id).limit(limit)
 
-        return self._select("run", statement)
+        return _in_order(self._select("run", statement), after, _ULID)
 
     def inputless_adds_of(
         self, scope_kind: ScopeKind, scope_id: str, *, limit: int = 64,
@@ -2214,7 +2323,7 @@ class IndexedReader:
                 query = query.where(table.c.object_id > after)
             return query.order_by(table.c.object_id).limit(limit)
 
-        return self._select("run", statement)
+        return _in_order(self._select("run", statement), after, _ULID)
 
     def run_children(
         self, run_id: str, *, after: str | None = None, limit: int = 128
@@ -2243,9 +2352,9 @@ class IndexedReader:
 
         # Every Run upsert retires its parent's child set, so this page is
         # proven by that membership and the rows it returned.
-        return self._select("run", statement, membership=(
+        return _in_order(self._select("run", statement, membership=(
             membership_family("run-child"), membership_key("run-child", identifier),
-        ))
+        )), after, _ULID)
 
     def run_effects(self, run_id: str, *, include_children: bool = True) -> bool:
         """Probe direct persisted effects with bounded SQL.
@@ -2320,7 +2429,7 @@ class IndexedReader:
                 query = query.where(table.c.object_id > after)
             return query.order_by(table.c.object_id).limit(limit)
 
-        return self._select("control", statement)
+        return _in_order(self._select("control", statement), after, _CONTROL_ID)
 
     @staticmethod
     def _run_id(run_id: str) -> str:
@@ -2330,29 +2439,6 @@ class IndexedReader:
             raise QuoteMemError(
                 "invalid_request", "Indexed producer must be a canonical Run ID"
             ) from None
-
-    def artifact_header(self, object_id: str) -> dict[str, Any] | None:
-        """Read one exact immutable Artifact ownership header without body bytes.
-
-        The locator may name a direct logical Artifact or a manifest. Callers
-        must already hold the complete body proof; this metadata projection is
-        suitable for final fixed-key checks backed by an unchanged generation.
-        It cannot establish logical content integrity on its own.
-        """
-        try:
-            identifier = _ARTIFACT_ID.validate_python(object_id, strict=True)
-        except ValidationError:
-            raise QuoteMemError("invalid_request",
-                                "Artifact header requires a canonical ID") from None
-
-        def statement(table: Table) -> Select[Any]:
-            return select(*self._columns("artifact", table, (
-                "object_id", "artifact_kind", "schema_version", "tenant_id", "scope_kind",
-                "scope_id", "created_by_run_id",
-            ))).where(table.c.object_id == identifier).limit(1)
-
-        rows = self._select("artifact", statement, complete=False)
-        return rows[0] if rows else None
 
     def artifact_headers(
         self, creator: str, kind: str, *, limit: int = 2,
@@ -2382,52 +2468,6 @@ class IndexedReader:
 
         return self._select("artifact", statement, complete=False)
 
-    def artifact_reference_headers(
-        self, creator: str, kind: str, *, after: str | None = None, limit: int = 128,
-    ) -> list[dict[str, Any]]:
-        """Page one creator's Artifacts of one kind with their stored references, no body bytes.
-
-        SQL applies the creator/kind predicates, the exclusive object_id cursor
-        and the bound before decoding. A header proves neither logical content
-        nor its references: a caller that selects rows by ``artifact_refs``
-        reads each selected Artifact through the logical reader, which verifies
-        both. Like a full creator page, the page names the creator's Artifact
-        set to active read records.
-        """
-        self._check_page(after, limit, _ARTIFACT_ID)
-        try:
-            query = ArtifactRows(created_by_run_id=creator, kinds=(kind,))
-        except ValidationError:
-            raise QuoteMemError(
-                "invalid_request", "Artifact reference headers require a declared creator/kind",
-            ) from None
-
-        def statement(table: Table) -> Select[Any]:
-            selected = select(*self._columns("artifact", table, (
-                "object_id", "artifact_kind", "tenant_id", "scope_kind", "scope_id",
-                "created_by_run_id", "artifact_refs",
-            ))).where(
-                table.c.created_by_run_id == query.created_by_run_id,
-                table.c.artifact_kind == kind,
-            )
-            if after is not None:
-                selected = selected.where(table.c.object_id > after)
-            return selected.order_by(table.c.object_id).limit(limit)
-
-        rows = self._select(
-            "artifact", statement, complete=False, membership=_query_membership(query),
-        )
-        identities = [row["object_id"] for row in rows]
-        if len(rows) > limit or identities != sorted(set(identities)) or any(
-            (row["created_by_run_id"], row["artifact_kind"]) != (query.created_by_run_id, kind)
-            or after is not None and row["object_id"] <= after
-            or not isinstance(row["artifact_refs"], list)
-            for row in rows
-        ):
-            raise QuoteMemError("schema_invalid",
-                                "Artifact reference headers changed their exact page")
-        return rows
-
     def artifact_ids(
         self, creator: str, *, after: str | None = None, limit: int = 128
     ) -> tuple[str, ...]:
@@ -2447,7 +2487,7 @@ class IndexedReader:
             return query.order_by(table.c.object_id).limit(limit)
 
         rows = self._select("artifact", statement, complete=False)
-        return tuple(row["object_id"] for row in rows)
+        return tuple(row["object_id"] for row in _in_order(rows, after, _ARTIFACT_ID))
 
     def session_request_ids(
         self, scope: ScopeV1, session_id: str, *, after: str | None = None, limit: int = 128,
@@ -2483,12 +2523,10 @@ class IndexedReader:
         try:
             if any(set(row) != {"request_id"} for row in rows):
                 raise ValueError("Request identity projection has other columns")
-            values = tuple(_EXTERNAL_ID.validate_python(row["request_id"], strict=True)
-                           for row in rows)
-            if len(values) > limit or list(values) != sorted(set(values)) or (
-                after is not None and any(value <= after for value in values)
-            ):
+            if len(rows) > limit:
                 raise ValueError("Request identity projection violates its exact page")
+            values = tuple(cast(str, row["request_id"])
+                           for row in _in_order(rows, after, _EXTERNAL_ID, "request_id"))
         except (ValidationError, ValueError) as error:
             raise QuoteMemError("schema_invalid",
                                 "Invalid stored session request identities") from error
@@ -2513,10 +2551,8 @@ class IndexedReader:
             raise QuoteMemError("invalid_request",
                                 "Indexed page size is outside its resource bound")
         try:
-            cursor = None if after is None else (
-                _EXTERNAL_ID.validate_python(after[0], strict=True),
-                _EXTERNAL_ID.validate_python(after[1], strict=True))
-        except (ValidationError, IndexError, TypeError) as error:
+            cursor = None if after is None else _REQUEST_KEY.validate_python(after, strict=True)
+        except ValidationError as error:
             raise QuoteMemError("invalid_request", "Invalid indexed page cursor") from error
 
         def statement(table: Table) -> Select[Any]:
@@ -2534,13 +2570,11 @@ class IndexedReader:
         try:
             if any(set(row) != {"session_id", "request_id"} for row in rows):
                 raise ValueError("Request key projection has other columns")
-            values = tuple((_EXTERNAL_ID.validate_python(row["session_id"], strict=True),
-                            _EXTERNAL_ID.validate_python(row["request_id"], strict=True))
-                           for row in rows)
-            if len(values) > limit or list(values) != sorted(set(values)) or (
-                cursor is not None and any(value <= cursor for value in values)
-            ):
+            if len(rows) > limit:
                 raise ValueError("Request key projection violates its exact page")
+            values = tuple((cast(str, row["session_id"]), cast(str, row["request_id"]))
+                           for row in _in_order(rows, cursor, _REQUEST_KEY,
+                                                "session_id", "request_id"))
         except (ValidationError, ValueError) as error:
             raise QuoteMemError("schema_invalid",
                                 "Invalid stored scope request identities") from error
@@ -2582,14 +2616,14 @@ class IndexedReader:
             return selected.order_by(table.c.object_id).limit(limit)
 
         try:
-            values = tuple(_SourceCoordinate.model_validate(row) for row in self._select(
-                "evidence", statement, complete=False, membership=_query_membership(query),
+            values = tuple(_SourceCoordinate.model_validate(row) for row in _in_order(
+                self._select("evidence", statement, complete=False,
+                             membership=_query_membership(query)), after, _ULID,
             ))
-            identities = [value.object_id for value in values]
-            if len(values) > limit or identities != sorted(set(identities)) or any(
+            if len(values) > limit or any(
                 (value.scope_kind, value.scope_id, value.session_id, value.request_id)
                 != (query.scope_kind, query.scope_id, query.session_id, query.request_id)
-                or after is not None and value.object_id <= after for value in values
+                for value in values
             ):
                 raise ValueError("Source coordinate projection violates its exact page")
         except (ValidationError, ValueError) as error:
@@ -2744,7 +2778,8 @@ class IndexedReader:
         for offset in range(0, len(identifiers), MAX_IN_VALUES):
             chunk = identifiers[offset:offset + MAX_IN_VALUES]
 
-            def read(chunk: list[str] = chunk) -> dict[str, Any]:
+            def read(rows: Iterable[Mapping[str, Any]] | None = None,
+                     chunk: list[str] = chunk) -> dict[str, Any]:
                 found: dict[str, Any] = dict.fromkeys(chunk)
 
                 def statement(table: Table) -> Select[Any]:
@@ -2752,9 +2787,10 @@ class IndexedReader:
                         table.c.object_id.in_(chunk),
                     )
 
-                rows = self._select("evidence", statement, complete=False)
+                stored = self._select("evidence", statement, complete=False) if rows is None else (
+                    {name: row[name] for name in header.model_fields} for row in rows)
                 try:
-                    for row in rows:
+                    for row in stored:
                         value = header.model_validate(row).model_dump(mode="json")
                         identifier = value["object_id"]
                         if identifier not in chunk or found[identifier] is not None:
@@ -2818,46 +2854,6 @@ class IndexedReader:
             raise QuoteMemError("schema_invalid", "Invalid stored entity header") from error
         return value.model_dump(mode="json")
 
-    def reentry_candidates(
-        self, scope: ScopeV1, *, owner_run_id: str, limit: int = MAX_REENTRY,
-    ) -> list[dict[str, Any]]:
-        """Select the pending positions one owner re-enters, in rotation order.
-
-        The rows are the exact scope's ``pending`` candidates whose code is
-        re-judged ``yes``, other than the owner's own, ascending by
-        ``(reentry_count, created_commit_seq, position_key)`` and at most
-        ``limit``, read in one statement through ``ix_candidate_status``.
-
-        Args:
-            scope: The owner's exact scope.
-            owner_run_id: The selecting Add owner, whose own rows never re-enter.
-            limit: At most this many rows, 1 to ``reentry_limit`` (64).
-
-        Returns:
-            The complete candidate rows in selection order.
-
-        Raises:
-            QuoteMemError: For an invalid scope, owner or limit.
-        """
-        scope = ScopeV1.model_validate(scope.model_dump(mode="json"))
-        owner = self._run_id(owner_run_id)
-        if type(limit) is not int or not 1 <= limit <= MAX_REENTRY:
-            raise QuoteMemError("invalid_request", "A re-entry selection takes 1 to 64 positions")
-
-        def statement(table: Table) -> Select[Any]:
-            return select(table).where(
-                table.c.scope_kind == scope.scope_kind,
-                table.c.scope_id == scope.scope_id,
-                table.c.status == "pending",
-                table.c.reason_code.in_(_REENTERED_CODES),
-                table.c.owner_run_id != owner,
-            ).order_by(
-                table.c.reentry_count, table.c.created_commit_seq, table.c.owner_run_id,
-                table.c.unit_no, table.c.position,
-            ).limit(limit)
-
-        return self._select("candidate", statement)
-
     def evidence_eligibility_header(self, object_id: str) -> dict[str, Any] | None:
         """Read fixed-key source state and TTL before authorizing any content hydration."""
         identifier = self._run_id(object_id)
@@ -2879,20 +2875,6 @@ class IndexedReader:
                 "schema_invalid", "Invalid stored Evidence eligibility header",
             ) from error
         return value.model_dump(mode="json")
-
-    def scope_source_headers(
-        self, scope: ScopeV1, *, high_watermark: int,
-        after: str | None = None, limit: int = 128,
-    ) -> tuple[dict[str, Any], ...]:
-        """Page original scope receipt coordinates without hydrating any source body.
-
-        Every lifecycle is included so an unavailable immediate receipt remains
-        a visible gap. This metadata page never supplies content or permission
-        to skip that gap; the caller proves its exact receipt and TTL inventory.
-        """
-        return tuple(value.model_dump(mode="json") for value in self.scope_headers(
-            scope, high_watermark=high_watermark, after=after, limit=limit,
-        ))
 
     def scope_headers(
         self, scope: ScopeV1, *, high_watermark: int | None = None,
@@ -2945,11 +2927,10 @@ class IndexedReader:
         try:
             members = tuple(_EvidenceReferenceHeader.model_validate(
                 {name: row[name] for name in _EvidenceReferenceHeader.model_fields},
-            ) for row in rows)
-            identities = [value.object_id for value in members]
-            if len(members) > limit or identities != sorted(set(identities)) or any(
+            ) for row in _in_order(rows, after, _ULID))
+            if len(members) > limit or any(
                 (value.scope_kind, value.scope_id) != (query.scope_kind, query.scope_id)
-                or after is not None and value.object_id <= after for value in members
+                for value in members
             ):
                 raise ValueError("Finalize membership changed its exact page")
         except (KeyError, ValidationError, ValueError) as error:
@@ -3102,23 +3083,14 @@ class IndexedReader:
         The outgoing request needs no embedding. Keep the digest beside
         each statement so the regular row reader authenticates it.
         """
-        query = TombstoneRows(scope_kind=scope.scope_kind, scope_id=scope.scope_id,
-                              after_tombstone_seq=0)
-        after: str | None = None
-        rows: list[dict[str, Any]] = []
-
         def statement(table: Table) -> Select[Any]:
-            page = self._statement(table, query, after, MAX_PAGE_SIZE, False)
-            return page.with_only_columns(
+            return select(
                 table.c.object_id, table.c.scope_id, table.c.statement, table.c.statement_digest,
-                table.c.source_evidence_ids, table.c.forget_run_id)
+                table.c.source_evidence_ids, table.c.forget_run_id,
+            ).where(table.c.scope_kind == scope.scope_kind, table.c.scope_id == scope.scope_id,
+                    table.c.tombstone_seq > 0)
 
-        while True:
-            page = self._select("tombstone", statement, complete=False)
-            rows.extend(page)
-            if len(page) < MAX_PAGE_SIZE:
-                return rows
-            after = page[-1]["object_id"]
+        return list(_walk(partial(self._select, "tombstone", complete=False), statement, _ULID))
 
     def tombstone_count(self, scope_kind: ScopeKind, scope_id: str, *, limit: int) -> int:
         """Count one scope's tombstones up to ``limit``, reading their ids only.
@@ -3261,26 +3233,6 @@ class IndexedReader:
             columns.append(select(encoding.c.encoding).scalar_subquery().label("_aml_encoding"))
         return columns
 
-    def _related_table(self, kind: str) -> Table:
-        """Resolve a join target within the existing workspace/backend read owner."""
-        entity: Any = self._entities.get(kind)
-        if entity is None:
-            raise QuoteMemError("schema_mismatch", "Indexed authority Entity is not registered")
-        schema = entity.schema()
-        plan = self._workspace.storage_plans.get(schema.entity_id)
-        if self._workspace.entities.get(schema.entity_id) is not entity or plan is None or any(
-            binding.backend != "main" or binding.strategy not in {"inline", "json", "vector"}
-            for binding in plan.bindings
-        ):
-            raise QuoteMemError("schema_mismatch",
-                                "Indexed authority requires registered main routing")
-        table = cast(Table, self._workspace.backends.get("main").tables[schema.entity_id])
-        if set(table.c.keys()) != set(schema.fields):
-            raise QuoteMemError(
-                "schema_mismatch", "Indexed authority requires complete physical columns",
-            )
-        return table
-
     def _recall_statement(
         self, table: Table, query: LabeledRecallRows | RecallChildren,
         after: str | None, limit: int,
@@ -3345,14 +3297,12 @@ class IndexedReader:
         if type(limit) is not int or not 1 <= limit <= MAX_PAGE_SIZE:
             raise QuoteMemError("invalid_request",
                                 "Indexed page size is outside its resource bound")
+        cursor = _ROW_IDS.get(kind, _ULID)
         try:
             # Revalidate model_copy/construct inputs at the actual storage boundary.
             query = type(query).model_validate(vars(query))
             if after is not None:
-                adapter = _ARTIFACT_ID if kind == "artifact" else (
-                    _RECALL_ID if kind == "recall" else _ULID
-                )
-                adapter.validate_python(after, strict=True)
+                cursor.validate_python(after, strict=True)
         except (ValidationError, ValueError) as error:
             raise QuoteMemError("invalid_request",
                                 "Invalid indexed query or page cursor") from error
@@ -3390,7 +3340,6 @@ class IndexedReader:
                 self._restore_recall(row)
                 for row in self._select(kind, statement, complete=False)
             ]
-            identities = [row["object_id"] for row in rows]
             for row in rows:
                 if isinstance(query, LabeledRecallRows) and (
                     (row["scope_kind"], row["scope_id"]) != (query.scope_kind, query.scope_id)
@@ -3407,14 +3356,19 @@ class IndexedReader:
                 ):
                     raise QuoteMemError("schema_invalid",
                                         "Normalized page changed its label selection")
-            if len(rows) > limit or identities != sorted(set(identities)) or any(
-                after is not None and identifier <= after for identifier in identities
-            ):
+            if len(rows) > limit:
                 raise QuoteMemError("schema_invalid", "Normalized page changed its exact bounds")
-            return rows
+            return _in_order(rows, after, cursor)
         if membership is None:
             membership = _query_membership(query)
-        return self._select(kind, statement, membership=membership)
+        if self._forget_reads is not None and not latest and isinstance(
+                query, RevisionRows | RevisionLinks | LinkTargetRows | EntityNameRows):
+            return self._forget_reads.page(
+                kind, (type(query).__name__, *vars(query).values(), after, limit),
+                lambda: _in_order(self._select(kind, statement, membership=membership),
+                                  after, cursor))
+        rows = self._select(kind, statement, membership=membership)
+        return rows if latest else _in_order(rows, after, cursor)
 
     @attribute_cost("storage.indexed_read")
     def _select(
@@ -3503,7 +3457,10 @@ class IndexedReader:
                         raise QuoteMemError("schema_mismatch",
                                             "Byte projection requires UTF-8 storage")
                     encoded = row.pop("_aml_snapshot", None)
+                    stored = row.pop(_STORED_SNAPSHOT, None)
                     value = workspace._row_codec.decode_schema_row(schema, row)
+                    if stored is not None:
+                        value["snapshot"] = stored
                     if encoded is not None:
                         value["snapshot"] = from_json(encoded, cache_strings=False)
                     if kind in SEALED_KINDS and not physical:
@@ -3535,8 +3492,13 @@ class IndexedReader:
             # The families are one IN-list; the kind is compared like any other field.
             del fields["idempotency_keys"]
             statement = statement.where(table.c.idempotency_key.in_(query.idempotency_keys))
+        if isinstance(query, NamedCandidates):
+            del fields["names"]
+            statement = statement.where(
+                table.c.memory_id.in_(query.names) | table.c.revision_id.in_(query.names))
         for field, value in fields.items():
-            if value is None or field in {"kinds", "high_watermark", "name_norms", *_LOWER_BOUNDS}:
+            if value is None or field in {"kinds", "target_ids", "high_watermark", "name_norms",
+                                          *_LOWER_BOUNDS}:
                 continue
             if field == "statement_digest" and keyed is not None:
                 statement = statement.where(table.c[field].in_((keyed, value)))
@@ -3548,6 +3510,8 @@ class IndexedReader:
                 statement = statement.where(table.c[column] > bound)
         if isinstance(query, EntityNameRows) and query.name_norms:
             statement = statement.where(table.c.name_norm.in_(query.name_norms))
+        if isinstance(query, ScopedRunRows) and query.target_ids:
+            statement = statement.where(table.c.target_id.in_(query.target_ids))
         if isinstance(query, ArtifactRows) and query.kinds:
             statement = statement.where(table.c.artifact_kind.in_(query.kinds))
         if isinstance(query, LabeledRecallRows):
@@ -3566,4 +3530,3 @@ class IndexedReader:
             statement = statement.where(table.c.object_id > after)
         ordering = table.c.run_generation.desc() if latest else table.c.object_id.asc()
         return statement.order_by(ordering).limit(limit)
-

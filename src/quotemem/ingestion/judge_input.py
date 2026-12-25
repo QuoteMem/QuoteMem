@@ -41,12 +41,11 @@ order is canonical.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Container, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Final
 
-from quotemem.agent.pii import pii_spans
-from quotemem.agent.secrets import merge, secret_spans
+from quotemem.agent.cut_values import clip
 from quotemem.core.add_read_view import (
     AddReadView,
     EndedBy,
@@ -56,6 +55,7 @@ from quotemem.core.add_read_view import (
     VersionRecord,
     span_sigma,
 )
+from quotemem.core.early_check import letter_scripts
 from quotemem.core.entities import DESCRIPTIVE, USER, PositionKey, QuoteSpanV1
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.extraction_output import render_wire_date
@@ -201,6 +201,8 @@ class MemberInputV1:
         identities (Mapping[str, HandleKey]): The object each of its handles names,
             quote handles included.
         digest (str): Its ``member_input_digest``.
+        things (frozenset[str]): The handles of its forgotten entries that a request only
+            named (``TombstoneRecord.thing``).
     """
 
     position_key: PositionKey
@@ -209,6 +211,7 @@ class MemberInputV1:
     catalog: Mapping[str, CatalogEntryV8]
     identities: Mapping[str, HandleKey]
     digest: str
+    things: frozenset[str] = frozenset()
 
     @property
     def chooses_referent(self) -> bool:
@@ -354,16 +357,33 @@ def _unattributed(
     return frozenset(found)
 
 
+def _number_end(text: str, cut: int) -> int:
+    """The end of the written number ``cut`` divides, or ``cut``: half of one reads as another.
+
+    Digits with no letter and no line break between them are one number, however it is grouped.
+    A comma or a semicolon with a space after it parts two numbers of a list.
+    """
+    def digit(places: range) -> int | None:
+        found: int | None = None
+        for at in places:
+            if text[at] == "\n" or letter_scripts(text[at]) or (
+                    text[at] in ",;" and text[at + 1:at + 2].isspace()):
+                break
+            if text[at].isdecimal():
+                found = at
+        return found
+
+    before, after = digit(range(cut - 1, -1, -1)), digit(range(cut, len(text)))
+    return cut if before is None or after is None else after + 1
+
+
 def _context_tail(text: str, limit: int) -> str:
-    """Clip only between values, while the detectors can still see the full message."""
-    cut = len(text) - limit
-    protected = merge([*secret_spans(text), *(("contact", low, high)
-                                              for low, high in pii_spans(text))])
-    for _, low, high in protected:
-        if low < cut < high:
-            # A message entry must be nonempty even when the value ends the message.
-            return text[high:] or "…"
-    return text[cut:]
+    """The last ``limit`` characters, less the value (`clip`) or the number the cut divides."""
+    start = len(text) - limit
+    while (end := _number_end(text, len(text) - len(clip(text, start)))) != start:
+        start = end
+    # A message entry must be nonempty even when the value ends the message.
+    return text[start:] or "…"
 
 
 class _Builder:
@@ -626,7 +646,9 @@ class _Builder:
         return MemberInputV1(
             position_key=member.position_key, order=(member.sigma, member.position_key),
             member=judged, catalog=catalog, identities=dict(sorted(self.identities.items())),
-            digest=digest,
+            digest=digest, things=frozenset(
+                handle for handle, item in zip(tombstones, nomination.tombstones, strict=True)
+                if item.record.thing),
         )
 
 
@@ -657,17 +679,18 @@ def physical_request(members: Sequence[MemberInputV1]) -> JudgeBatchRequestV8:
     ])
 
 
-def sent_request(request: JudgeBatchRequestV8) -> JudgeBatchRequestV8:
+def sent_request(request: JudgeBatchRequestV8, things: Container[str] = ()) -> JudgeBatchRequestV8:
     """The request as the provider receives it: each nominated tombstone's statement with its
     value hidden (`masked_forgotten`), so nothing forgotten leaves the process after its
     forget answered. The judge decides whether a member states the tombstone's fact; whether
     the member carries the forgotten value is decided on the request itself
-    (`judge_batch`'s acceptance, ``carries``)."""
+    (`judge_batch`'s acceptance, ``carries``). ``things`` are the handles of the entries that a
+    request only named."""
     shown = [request_texts(request)]
     others = [entry.statement for entry in request.catalog.values()
               if isinstance(entry, JudgeForgottenEntryV8)]
     catalog = {handle: entry.model_copy(update={
-        "statement": masked_forgotten(entry.statement, shown, others)})
+        "statement": masked_forgotten(entry.statement, shown, others, thing=handle in things)})
                if isinstance(entry, JudgeForgottenEntryV8) else entry
                for handle, entry in request.catalog.items()}
     return request.model_copy(update={"catalog": catalog}) if catalog != request.catalog \

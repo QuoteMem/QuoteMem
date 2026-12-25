@@ -53,8 +53,9 @@ Claude Code, Codex and OpenCode have their own adapters in
    absolute path, so they work even when an editor started from the dock
    has no shell `PATH`. For agents that install a folder themselves (Gemini
    CLI, OpenClaw) it prints the agent's own install command. It never writes
-   the token. A file it changes keeps its permissions, is written through a
-   symlink, and its old text is kept as `<file>.quotemem.bak`.
+   the token. A file it changes keeps its permissions and is written through a
+   symlink; its text from before QuoteMem is kept as `<file>.quotemem.bak`.
+   `quotemem install <agent> --remove --write` takes it out again.
 
    From a clone instead, put `quotemem-hook` on `PATH` and copy the files as
    shown in each section below:
@@ -62,7 +63,7 @@ Claude Code, Codex and OpenCode have their own adapters in
    ```bash
    mkdir -p ~/.local/bin
    ln -sf "$PWD/integrations/hooks/quotemem-hook.mjs" ~/.local/bin/quotemem-hook
-   quotemem-hook --help
+   quotemem-hook --help   # "command not found": add ~/.local/bin to PATH
    ```
 
    `quotemem-hook <agent> <event>` is the hook program.
@@ -109,8 +110,10 @@ gemini extensions install /path/to/QuoteMem/integrations/gemini-cli
 # or, to follow a checkout: gemini extensions link /path/to/QuoteMem/integrations/gemini-cli
 ```
 
-Gemini asks for the URL, the token and the user id; an empty answer falls
-back to `~/.quotemem/env`. Gemini stores the token in the system keychain.
+Gemini asks for the URL, the token and the user id. Leave all three empty to
+use `~/.quotemem/env` and the service on this computer. Gemini then lists
+them as missing settings; none is missing. Gemini stores a token you give it
+in the system keychain. Without a terminal, add `--consent --skip-settings`.
 
 Gemini shows an indicator while a hook runs. To hide it, set
 `"hooksConfig": {"notifications": false}` in `~/.gemini/settings.json`; that
@@ -311,6 +314,7 @@ hooks work like this:
   `~/.quotemem/goose/moim.md`.
 - `Stop` captures the turn and clears the file.
 - `SessionEnd` flushes the session.
+- What goose tells a side agent (`delegate`) is neither saved nor recalled for.
 
 ```bash
 mkdir -p ~/.agents/plugins
@@ -373,22 +377,31 @@ Hooks do not run in Restricted Mode.
 The [`openclaw`](../openclaw) folder is a native plugin. It runs in the
 Gateway process:
 - `before_prompt_build` does recall and forget and returns `prependContext`;
-- `before_model_request` masks matches in the outgoing history when
-  you grant the plugin access to conversations and model requests and
-  allow it to change prompts. In OpenClaw 2026.12.11, set
-  `allowConversationAccess`, `allowModelRequest` and
-  `allowPromptModification` to `true` under
+- `before_model_request` masks matches in the outgoing history. OpenClaw
+  runs it only when you set `allowModelRequest` to `true` under
   `plugins.entries.quotemem.hooks`. This gives the plugin access to
   the model request, including earlier messages.
 - `agent_end` captures the turn;
+- `after_compaction` lets a memory shown before be shown again;
 - `session_end` flushes the session.
 
 The manifest also adds the MCP server.
 
 ```bash
 openclaw plugins install /path/to/QuoteMem/integrations/openclaw
+openclaw gateway restart
 openclaw plugins inspect quotemem --runtime --json   # check that it loaded
 ```
+
+OpenClaw asks twice: whether you trust the folder, and whether the plugin
+may have what it lists. *Conversation access* is what recall and capture
+need; without it the plugin loads and remembers nothing. An OpenClaw that
+does not list it, or a plugin loaded from another folder, needs
+`"allowConversationAccess": true` under `plugins.entries.quotemem.hooks` in
+`openclaw.json`. `inspect` names each hook that is blocked. Without a
+terminal, add `--force --accept-capabilities` to the first command. An
+older OpenClaw, seen with 2026.4.29, refuses the folder as dangerous code:
+update OpenClaw first.
 
 **Settings.**
 - Set the `QUOTEMEM_*` variables in the Gateway's environment or in
@@ -400,7 +413,11 @@ openclaw plugins inspect quotemem --runtime --json   # check that it loaded
 
 **Whose memory.** By default all conversations share the owner's memory,
 and only the owner uses it.
-- A message without a channel sender (the local CLI or UI) is the owner's.
+- A message typed into OpenClaw itself (its CLI, terminal, apps and Control
+  UI) is the owner's, also on a gateway that several people sign in to:
+  OpenClaw does not tell the plugin who typed it. It does so only for a
+  message sent while the agent works, and that one is saved only when it is
+  the owner's or `"ownerSenders"` lists its sender (`"webchat:<profile id>"`).
 - A channel message is the owner's only when its sender is listed in
   `"ownerSenders"` (`"<sender id>"` or `"<channel>:<sender id>"`). Messages
   from anyone else get no recall, no forget and no capture, and one warning
@@ -408,6 +425,13 @@ and only the owner uses it.
   and forget the owner's memories.
 - With `"userScope": "sender"`, each channel sender (`<channel>:<sender id>`)
   gets their own memory.
+
+**A message sent while the agent works.** OpenClaw gives it to the turn that
+runs (queue mode `steer`). It is saved with that turn as soon as the turn ends,
+also when somebody else or a heartbeat began the turn, for the one who wrote
+it, and a request to forget in it is carried out then; until then the memory
+can still be shown. No memories are looked up for it: the agent has the search
+tool.
 
 **What is skipped.** Heartbeat, cron and system turns are never remembered.
 Turns from another agent session are skipped unless `includeSubagents` is
@@ -428,14 +452,8 @@ cp /path/to/QuoteMem/integrations/continue/quotemem-rule.md .continue/rules/quot
 ## See what is remembered
 
 Ask the agent, for example "what do you remember about me?": it lists the
-memories with the `quotemem_memories` tool. In a terminal,
-`quotemem memories` (or `npx quotemem memories`) prints each memory's status,
-statement, dates and quotes; `--json` prints the same list as JSON, and
-`--status current|past|possibly_outdated|all` and `--user` choose what to list.
-`quotemem memories --html memories.html` writes one local, read-only page
-with a search box: it holds no token, loads nothing from the network and only
-you can read it. These only read the memory, from the running service or,
-when it is stopped, from its data folder. Forgotten memories never appear.
+memories with the `quotemem_memories` tool. In a terminal, run
+[`quotemem memories`](https://github.com/QuoteMem/QuoteMem/blob/main/docs/cli.md#see-what-is-remembered).
 
 ## How the hooks behave
 
@@ -457,8 +475,8 @@ the agent quits.
 - Warnings go to `~/.quotemem/<agent>/quotemem.log`, never to stdout.
 - The log holds counts, status codes and request ids. It never holds the
   token or message text.
-- A configuration problem is logged once, in `problem.txt` in the same
-  folder.
+- A configuration problem is a line with `"event":"problem"` in the same
+  file. `npx quotemem doctor` says in words what is wrong.
 
 **Session ids** sent to QuoteMem are `<agent>:<agent session id>`, for
 example `gemini-cli:…` or `cursor:…`.

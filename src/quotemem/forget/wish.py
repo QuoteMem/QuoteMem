@@ -19,6 +19,7 @@ from quotemem.core.forget_parts import WHOLE as OPAQUE
 from quotemem.core.forget_reword import numbered_change
 from quotemem.core.forget_wish import Ballot, Intent, decide_wish
 from quotemem.core.statement import token_contained
+from quotemem.decide.policy import whole_ballot
 from quotemem.decide.records import MAX_OFFERED, MAX_READING_CHARS
 from quotemem.decide.typed_call import (
     WHOLE,
@@ -28,6 +29,7 @@ from quotemem.decide.typed_call import (
     Send,
     Spec,
     call,
+    call_kept,
     prompt_digest,
 )
 from quotemem.decide.typed_call import Ballot as Offer
@@ -224,18 +226,19 @@ def choose_wish(request: str, rows: tuple[Parts, ...], *, send: Send, bind: Bind
     timeout = forget_thinking.CALL_MS if forget_thinking.paper() else _SPEC.timeout_ms
     spec = replace(_SPEC, read=partial(_read, complete=complete, listed=listed),
                    timeout_ms=timeout)
-    decision = call(spec, inputs, send=send, bind=bind, store_version=0,
-                    operation=bind("decide-operation", [r.revision_id for r in rows]))
+    decision = call_kept(spec, inputs, send=send, bind=bind, store_version=0,
+                         operation=bind("decide-operation", [r.revision_id for r in rows]))
     ballots: list[Ballot] = []
-    for vote in decision.record.votes:
-        if vote.readings is None:
+    for reading in whole_ballot([None if vote.readings is None else vote.readings[WHOLE]
+                                 for vote in decision.record.votes]):
+        if reading is None:
             # Only a complete named list can use the ordinary settled
             # answer after an abstention. All valid votes still take part,
             # so a single conflicting keep prevents whole selection.
             if listed and decision.outcomes[WHOLE].value is not None:
                 continue
             raise QuoteMemError("provider_unavailable", "A part vote was unavailable")
-        intent, targets, keep, whole, spans = json.loads(vote.readings[WHOLE])
+        intent, targets, keep, whole, spans = json.loads(reading)
         ballots.append(Ballot(intent=intent, targets=tuple(targets), keep=tuple(keep),
                               whole=tuple(whole), values=tuple((a, b) for a, b in spans)))
     replacing = (bool(readings) and all(r.replacement and not r.scope for r in readings)
@@ -273,13 +276,13 @@ def _scope(reply: StrictModel, vote: Offer, inputs: Inputs) -> Mapping[str, str]
 
 def narrower_parts(request: str, row: Parts, *, send: Send, bind: Bind,
                    readings: tuple[ReadRequest, ...] = ()) -> tuple[str, ...] | None:
-    """Which parts of one row do all readers ask for, when none asks for the row?
+    """Which parts of one row do two readers of one mind ask for, when none asks for the row?
 
     The row may be an unplaced reading, so the answer can place no cut. It only
     says that the request is narrower than the memory. Any whole vote, other
-    intent, missing vote or two readers naming different parts returns None:
-    a reader can list the parts of a whole request one by one, and no two
-    readers list them alike.
+    intent, or two readers naming different parts returns None: a reader can
+    list the parts of a whole request one by one, and no two readers list them
+    alike.
 
     The answer is for a detail the request describes without naming it. When
     a reader quotes from the request the very value of a targeted detail, the
@@ -289,13 +292,17 @@ def narrower_parts(request: str, row: Parts, *, send: Send, bind: Bind,
     inputs = _inputs(request, (row,), readings)
     if not inputs.candidates or len(inputs.candidates) > MAX_OFFERED:
         return None
-    decision = call(replace(_SPEC, read=_scope), inputs, send=send, bind=bind, store_version=0,
+    # Its readings quote words of the request, so they are not kept.
+    decision = call(replace(_SPEC, read=_scope, rules={WHOLE: "forget_beyond"}), inputs,
+                    send=send, bind=bind, store_version=0,
                     operation=bind("decide-operation", [row.revision_id]))
+    if decision.outcomes[WHOLE].reason == "unavailable":
+        return None
     chosen: set[frozenset[str]] = set()
     named: set[str] = set()
     for vote in decision.record.votes:
         if vote.readings is None:
-            return None
+            continue
         kind, *rest = json.loads(vote.readings[WHOLE]) or [""]
         if kind != _PART:
             return None

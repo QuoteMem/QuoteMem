@@ -1,7 +1,9 @@
 """``quotemem export``: write an agent store's source journal (``quotemem.agent.journal``).
 
 The export reads the store's SQLite file directly, read-only, under the store's
-process lock (a running ``quotemem serve`` holds it, so the export refuses). It
+process lock (a running ``quotemem serve`` holds it, so the export refuses). It refuses
+a folder in which a forget broke off as well: what that forget takes still stands in the
+store, and only a start of the service finishes or ends it (`_settled`). It
 reads only a few long-standing columns of six tables, by name, and ignores the
 rest. The journal is for backup and rebuild within the same release:
 
@@ -23,9 +25,9 @@ rest. The journal is for backup and rebuild within the same release:
   which the journal names as ``held`` so a rebuild's safety pass keeps what the store
   kept.
 
-The privacy-data setting (``QUOTEMEM_PRIVACY_DATA`` in the export's environment, else the
-folder's saved one) decides what the export shows, as it decides what every answer of the
-service shows (``agent.privacy_projection``). With it off, each message is exported with its
+The privacy-data switch, as a start of the service would find it (``core.settings``), decides
+what the export shows, as it decides what every answer of the service shows
+(``agent.privacy``). With it off, each message is exported with its
 email addresses and phone numbers and, in a folder that kept privacy data, its kept secret
 values replaced by their redactions, as the projection shows stored text; the quoted ranges the
 journal names keep their place before the first redaction of a message and after its last, and
@@ -53,16 +55,19 @@ import json
 import os
 import sqlite3
 import struct
-import time
-from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import closing
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from functools import cache
 from pathlib import Path
 from typing import Any, Final, Literal, cast
 
+from quotemem.agent.chat_import import PEOPLE_PREFIX
 from quotemem.agent.exact_values import ExactValues
+from quotemem.agent.history_import import chat_add
 from quotemem.agent.journal import (
+    FORGOTTEN_CONVERSATION,
+    FORGOTTEN_MESSAGE,
     WITHHELD_MARKER,
     Forget,
     ForgottenVectors,
@@ -87,10 +92,13 @@ from quotemem.agent.photo_copies import EXPORTED
 from quotemem.agent.photo_transfer import change_seq, photo_marks, sidecar_path, write_sidecar
 from quotemem.agent.photos import PHOTOS_FILE, PhotoError, SubjectPhotos
 from quotemem.agent.pii import mask_pii
-from quotemem.agent.privacy_projection import Disclosure, PrivacySnapshot
-from quotemem.agent.secret_registry import marked_values, recorded_matchers, store_key
-from quotemem.agent.secrets import KEEP_SECRETS_FILE, resolve_setting
-from quotemem.core.controls import AddReviewV1
+from quotemem.agent.privacy import Privacy, Rules
+from quotemem.agent.privacy_projection import Disclosure
+from quotemem.agent.secret_registry import recorded_matchers, store_key, sweeps_unfinished
+from quotemem.agent.secrets import REDACTION, SecretMatcher
+from quotemem.agent.settings import no_store
+from quotemem.core.clock import computer_ms, now_ms
+from quotemem.core.controls import AddReviewV1, ForgetSeriesV1
 from quotemem.core.entities import EndedV1, SourceRole, is_sealed_statement
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.platform_files import (
@@ -98,10 +106,13 @@ from quotemem.core.platform_files import (
     exclusive_owner,
     open_private_file,
     sqlite_uri,
+    validate_private_path,
 )
-from quotemem.core.run_inputs import MESSAGE_ROLE_TOOL
+from quotemem.core.run_inputs import MESSAGE_ROLE_TOOL, PrivacyPosition
+from quotemem.core.storage_faults import damage_in, damaged, is_damage
 from quotemem.providers.keyring import LocalKeyring
-from quotemem.store.add_review import HeldReview, positions, review_key, review_of
+from quotemem.store.add_review import HeldReview, positions, review_key, review_of, tool_of
+from quotemem.store.domain import PENDING_RUN_STATUSES
 from quotemem.store.forget_values import opened_forms, opened_values, values_key
 from quotemem.store.schemas import schema_fingerprint
 from quotemem.store.session_labels import session_labels
@@ -113,7 +124,9 @@ TOMBSTONE_TABLE: Final = "agent_memory_tombstone"
 MEMORY_TABLE: Final = "agent_memory_item"
 REVISION_TABLE: Final = "agent_memory_revision"
 LINK_TABLE: Final = "agent_memory_link"
-"""HeavenBase's physical names of the six entities an export reads."""
+RUN_TABLE: Final = "agent_memory_evolution_run"
+ARTIFACT_TABLE: Final = "agent_memory_artifact"
+"""HeavenBase's physical names of the eight entities an export reads."""
 
 _EVIDENCE_COLUMNS: Final = (
     "scope_kind", "scope_id", "session_id", "request_id", "ordinal", "part_no", "kind",
@@ -196,7 +209,40 @@ class _Request:
     ingested_commit_seq: int
     messages: dict[int, _Message] = field(default_factory=lambda: {})
     withheld: list[JournalWithheldV1] = field(default_factory=lambda: [])
+    """By the stored message ordinal, until the export knows which messages it writes."""
     erased: int = 0
+    arrived: PrivacyPosition | None = None
+    """The position of the privacy switch the store kept with the Add."""
+
+
+def _arrived(connection: sqlite3.Connection) -> dict[tuple[str, str, str], PrivacyPosition]:
+    """The position of the privacy switch each stored Add keeps (``core.run_inputs``), by its
+    scope, session and request ids."""
+    found: dict[tuple[str, str, str], PrivacyPosition] = {}
+    if not _columns(connection, RUN_TABLE):
+        return found
+    for scope_id, body in connection.execute(
+            f'SELECT r."scope_id", a."body" FROM "{RUN_TABLE}" AS r '
+            f'JOIN "{ARTIFACT_TABLE}" AS a ON a."object_id" = r."input_ref" '
+            'WHERE r."run_kind" = ?', ("session_ingestion",)):
+        fields = cast(dict[str, Any], _json(body))
+        said, ids = fields.get("privacy_data"), fields["business_key"]
+        if said is not None:
+            found[scope_id, ids["session_id"], ids["request_id"]] = said
+    return found
+
+
+def _waiting(connection: sqlite3.Connection) -> int:
+    """How many Adds the store has saved and not read yet: their words are no Evidence."""
+    if not _columns(connection, RUN_TABLE):
+        return 0
+    return sum(body is None or cast(dict[str, Any], _json(body)).get("input_phase") == "admission"
+               for body, in connection.execute(
+                   f'SELECT a."body" FROM "{RUN_TABLE}" AS r '
+                   f'LEFT JOIN "{ARTIFACT_TABLE}" AS a ON a."object_id" = r."input_ref" '
+                   'WHERE r."run_kind" = ? AND r."status" IN '
+                   f'({", ".join("?" * len(PENDING_RUN_STATUSES))})',
+                   ("session_ingestion", *PENDING_RUN_STATUSES)))
 
 
 def _withheld(raw: object) -> list[dict[str, Any]]:
@@ -328,6 +374,8 @@ class ExportSkips:
     """Retired quotes a withheld range or an erased part left without a place."""
     ambiguous_retired: int = 0
     """Retired quotes a memory still active also quotes: left for the replay to judge."""
+    waiting_adds: int = 0
+    """Adds the store has saved and not read yet: a start of the service reads them."""
 
 
 def _users(connection: sqlite3.Connection) -> dict[str, str]:
@@ -552,6 +600,15 @@ def _unmarked(_: str) -> ExactValues | None:
     return None
 
 
+def _marked(rules: Rules) -> Callable[[str], ExactValues | None]:
+    """The values of a user a forget marked and may not have removed yet."""
+    def exact(user_id: str) -> ExactValues | None:
+        matcher = rules.withheld(user_id)
+        return None if matcher is None else matcher.exact
+
+    return exact if rules.held else _unmarked
+
+
 def _public(_: str) -> Callable[[str], str] | None:
     return None
 
@@ -588,6 +645,7 @@ def _requests(
         statements.setdefault(forget.user_id, []).extend(
             {"statement": text} for text in forget.statements)
     requests: dict[tuple[str, str, str], _Request] = {}
+    arrived = _arrived(connection)
     for row in _rows(
         connection, EVIDENCE_TABLE, _EVIDENCE_COLUMNS, _EVIDENCE_OPTIONAL,
         '"ingested_commit_seq", "ingested_at", "scope_id", "session_id", "request_id", '
@@ -610,7 +668,8 @@ def _requests(
         if request is None:
             request = requests[key] = _Request(
                 *key, ingested_at=int(row["ingested_at"]),
-                ingested_commit_seq=int(row["ingested_commit_seq"]))
+                ingested_commit_seq=int(row["ingested_commit_seq"]),
+                arrived=arrived.get(key))
         ordinal = int(row["ordinal"])
         message = request.messages.get(ordinal)
         if message is None:
@@ -644,7 +703,7 @@ def _requests(
         if (seal is not None and row.get("object_id") and (details.get("reviews")
                 or any(span.get("review") for span in spans))
                 and (row.get("expires_at") is None
-                     or row["expires_at"] > time.time_ns() // 1_000_000)):
+                     or row["expires_at"] > now_ms())):
             stored = connection.execute(
                 f'SELECT "value" FROM "{CONTROL_TABLE}" WHERE "key" = ?',
                 (review_key(row["scope_id"], row["object_id"]),)).fetchone()
@@ -653,7 +712,8 @@ def _requests(
             source = {**row, "source_descriptor": details, "role": role,
                       "withheld_spans": spans}
             for index in positions(source, decided):
-                message.reviews.append(review_of(seal(), source, index, decided.tool))
+                message.reviews.append(review_of(
+                    seal(), source, index, tool_of(seal(), source, decided)))
         if seal is not None and spans and users[request.scope_id] in statements:
             text = (restore(seal(), {**row, "withheld_spans": spans})
                     if any(span.get("sealed") for span in spans) else str(row["text"]))
@@ -665,7 +725,8 @@ def _requests(
         for span in spans:
             request.withheld.append(JournalWithheldV1(
                 ordinal=ordinal, byte_start=span["byte_start"], byte_end=span["byte_end"],
-                reason="forgotten_conversation" if span.get("whole_conversation")
+                reason=FORGOTTEN_CONVERSATION if span.get("whole_conversation")
+                else FORGOTTEN_MESSAGE if span.get("whole_message")
                 else str(span.get("reason", "forgotten")),
             ))
             relative.append((span["byte_start"] - start, span["byte_end"] - start))
@@ -686,8 +747,11 @@ def _requests(
                or shown and shown(value) != value
                for value in (request.session_id, request.request_id)):
             protected.add((users[request.scope_id], request.session_id, request.request_id))
+        imported = chat_add(request.session_id, request.request_id)
         messages: list[JournalMessageV1] = []
         holding: set[JournalHeldV1] = set()
+        places: dict[int, int] = {}
+        """Each exported message's position in ``messages``, by its stored ordinal."""
         for ordinal, message in sorted(request.messages.items()):
             if all(text is None for _, _, text, _ in message.pieces):
                 skips.erased_messages += 1
@@ -712,8 +776,12 @@ def _requests(
                     holding.add(JournalHeldV1(message=len(messages), byte_start=place[0],
                                               byte_end=place[1], statement=digest,
                                               history_from=floor))
+            places[ordinal] = len(messages)
             messages.append(JournalMessageV1(
                 role=message.role, content=content, markers=markers, timestamp=message.timestamp,
+                undated_import=imported and message.timestamp is None,
+                attributed=imported and request.session_id.startswith(PEOPLE_PREFIX)
+                and message.role == "user",
                 utc_offset_minutes=message.utc_offset_minutes,
                 speaker=message.speaker if message.role != "system" else None,
                 source_participant=message.participant if message.role != "system" else None,
@@ -723,9 +791,12 @@ def _requests(
             entries.append(JournalAddV1(
                 user_id=users[request.scope_id], session_id=request.session_id,
                 request_id=request.request_id, ingested_at_ms=request.ingested_at,
-                messages=messages,
-                withheld=sorted(request.withheld, key=lambda span: (
-                    span.ordinal, span.byte_start, span.byte_end)),
+                privacy_data=request.arrived, messages=messages,
+                # A message left out holds no marker, so it has no withheld range either.
+                withheld=sorted((span.model_copy(update={"ordinal": places[span.ordinal]})
+                                 for span in request.withheld if span.ordinal in places),
+                                key=lambda span: (
+                                    span.ordinal, span.byte_start, span.byte_end)),
                 erased_parts=request.erased,
                 source_removed=removed.get(
                     (request.scope_id, request.session_id, request.request_id), []),
@@ -813,17 +884,16 @@ def _forgets(
     ]
 
 
-def hidden_forgets(entries: Sequence[ReplayEntry], data_dir: Path, *, secrets: bool = True,
+def hidden_forgets(entries: Sequence[ReplayEntry],
+                   secrets: Callable[[str], SecretMatcher] | None, *,
                    pii: bool = False) -> list[ReplayEntry]:
-    """``entries`` with each forgotten statement's privacy data hidden: with ``secrets``, its
-    kept values, every value either detector finds and every value the folder's registry
-    holds for its user, forgotten ones too (`recorded_matchers`); with ``pii``, each email
-    address and phone number."""
-    matchers = recorded_matchers(data_dir, data_dir / "workspace") if secrets else None
+    """``entries`` with the privacy data of each forgotten statement hidden: every value the
+    user's matcher in ``secrets`` finds and, with ``pii``, each email address and phone
+    number. Two statements that are the same then are one."""
     hidden: list[ReplayEntry] = []
     for entry in entries:
         if isinstance(entry, Forget):
-            matcher = None if matchers is None else matchers(entry.user_id)
+            matcher = None if secrets is None else secrets(entry.user_id)
             masked: dict[str, ForgottenVectors | None] = {}
             for statement, vectors in zip(entry.statements, entry.carried(), strict=True):
                 shown = statement if matcher is None else matcher.mask(statement)
@@ -882,6 +952,7 @@ class ExportResult:
     photos: int = 0
     models: int = 0
     photos_left_out: int = 0
+    change_seq: int | None = None
 
 
 @dataclass(frozen=True)
@@ -897,6 +968,8 @@ class StoreContent:
     change_seq: int | None = None
     redacted: bool = False
     """Whether the messages were exported as a read shows them: the privacy-data setting off."""
+    kept: bool = False
+    """Whether the folder holds something from a Keep (``Rules.held``)."""
 
 
 STORE_BINDING: Final = "binding:workspace"
@@ -905,10 +978,13 @@ STORE_BINDING: Final = "binding:workspace"
 def _same_release(connection: sqlite3.Connection) -> None:
     """Refuse a store another release made: its workspace binding names another store
     contract (``schema_fingerprint``), as a start of the service refuses it."""
-    try:
-        row = connection.execute(f'SELECT "value" FROM "{CONTROL_TABLE}" WHERE "key" = ?',
-                                 (STORE_BINDING,)).fetchone()
-    except sqlite3.DatabaseError:
+    try:  # Not by an index: a damaged one would make the store another release's.
+        row = connection.execute(
+            f'SELECT "value" FROM "{CONTROL_TABLE}" NOT INDEXED WHERE "key" = ?',
+            (STORE_BINDING,)).fetchone()
+    except sqlite3.OperationalError as error:
+        if error.sqlite_errorcode != sqlite3.SQLITE_ERROR:  # A schema without the table.
+            raise
         row = None
     value = _json(row[0]) if row is not None else None
     fields = cast(dict[str, Any], value) if isinstance(value, dict) else {}
@@ -929,92 +1005,203 @@ def require_store_release(data_dir: Path) -> None:
         QuoteMemError: ``reference_missing`` when it holds no store, ``workspace_locked``
             while a service owns it, ``schema_mismatch`` for a store of another release.
     """
+    with _reading(data_dir):
+        pass
+
+
+def require_exportable(data_dir: Path) -> None:
+    """Refuse a data directory an export refuses, before a rebuild writes anything.
+
+    Raises:
+        QuoteMemError: As `require_store_release`, and ``erasure_in_progress`` (`_settled`).
+    """
+    with _settled(data_dir):
+        pass
+
+
+def store_change_seq(data_dir: Path) -> int | None:
+    """The change count of the store in ``data_dir`` (``agent.photo_transfer.change_seq``):
+    the same as at an export (`ExportResult`) while nothing was told or forgotten since.
+
+    Raises:
+        QuoteMemError: As `require_exportable`.
+    """
+    with _settled(data_dir) as connection:
+        return change_seq(connection, CONTROL_TABLE)
+
+
+@contextmanager
+def _reading(data_dir: Path) -> Iterator[sqlite3.Connection]:
+    """A read-only connection to a store of this release that no service owns.
+
+    Raises:
+        QuoteMemError: As `require_store_release`, ``workspace_unsafe`` for a database file that
+            this user may not open, and ``parity_mismatch`` when a read finds it damaged.
+    """
     workspace = data_dir.expanduser() / "workspace"
     database = workspace / "memory.db"
     if not database.is_file():
-        raise QuoteMemError("reference_missing", "No QuoteMem store is in this data directory")
+        raise no_store(data_dir)
     with exclusive_owner(workspace):
+        validate_private_path(database)
         logged = any(
             (workspace / f"memory.db{suffix}").exists() for suffix in ("-wal", "-shm")
         )
         uri = sqlite_uri(database, "mode=ro" if logged else "immutable=1")
         with closing(sqlite3.connect(uri, uri=True)) as connection:
-            connection.execute("PRAGMA query_only = ON")
-            _same_release(connection)
+            try:
+                connection.execute("PRAGMA query_only = ON")
+                _same_release(connection)
+                yield connection
+            except sqlite3.DatabaseError as error:
+                # The caller reads other database files too, as the registry of kept values.
+                if is_damage(error) and (found := damage_in(connection)) is not None:
+                    raise damaged(database.name, found) from error
+                raise
 
 
-def read_store(data_dir: Path, environment: Mapping[str, str] | None = None) -> StoreContent:
+@contextmanager
+def _settled(data_dir: Path) -> Iterator[sqlite3.Connection]:
+    """`_reading` of a folder in which every forget has ended. One that broke off left what it
+    takes in the store, with no record an export could carry, and only a start of the service
+    finishes it, or ends it where it took nothing: until then the folder is refused, as the
+    listing of a stopped store refuses it (``agent.memories``). No start opens a store whose
+    file is damaged, so the refusal of one names what helps there.
+
+    Raises:
+        QuoteMemError: ``erasure_in_progress`` for a folder with such a forget, or with a
+            deletion of a user that broke off.
+    """
+    with _reading(data_dir) as connection:
+        if forget_unfinished(connection) or sweeps_unfinished(data_dir.expanduser()):
+            found = damage_in(connection)
+            raise QuoteMemError("erasure_in_progress", (
+                "A forget or a deletion of a user in this data directory has not ended, so what "
+                "it takes still stands there. " + (
+                    "Start QuoteMem on it and leave it running for a minute, or longer for a "
+                    "user with many memories, which ends it. Then stop it and run this again"
+                    if found is None else
+                    f"No start can end it, for memory.db is damaged ({found}). `quotemem compact` "
+                    "makes damaged indexes anew. Where that does not help, put a sound copy of "
+                    "the data folder in its place")))
+        yield connection
+
+
+def forget_unfinished(connection: sqlite3.Connection) -> bool:
+    """Whether an erasure or its maintenance holds a user of the store, a user is being deleted
+    (``UserDeletionV1``), or an accepted selection has work left (``ForgetSeriesV1.unfinished``)."""
+    held = connection.execute(
+        f'SELECT 1 FROM "{CONTROL_TABLE}" WHERE "key" >= ? AND "key" < ? '
+        'OR "key" >= ? AND "key" < ? OR "key" >= ? AND "key" < ? LIMIT 1',
+        ("erasure:", "erasure;", "maintenance:", "maintenance;",
+         "user_deletion:", "user_deletion;")).fetchone()
+    return held is not None or any(
+        ForgetSeriesV1.model_validate(_json(value)).unfinished(key)
+        for key, value in connection.execute(
+            f'SELECT "key", "value" FROM "{CONTROL_TABLE}" WHERE "key" >= ? AND "key" < ?',
+            ("forget_series:", "forget_series;")))
+
+
+def _masked(rules: Rules) -> Callable[[str], Callable[[str], str] | None]:
+    """How an answer of the service shows a user's stored text (``privacy_projection``)."""
+    view = rules.leaving()
+
+    def private(user_id: str) -> Callable[[str], str] | None:
+        masks = view.masks(Disclosure.STORED, user_id)
+        return None if masks is None else masks[0]
+
+    return private
+
+
+def _written(entry: JournalAddV1, rules: Rules) -> JournalAddV1:
+    """``entry`` with the position its words were written under (`Rules.written`). The marker of
+    withheld words is read as one of a hidden value: neither is a value that was kept."""
+    return entry.model_copy(update={"privacy_data": rules.written(
+        entry.user_id, entry.privacy_data,
+        [message.content.replace(WITHHELD_MARKER, REDACTION) for message in entry.messages],
+        [message.speaker for message in entry.messages if message.speaker])})
+
+
+def listed_texts(data_dir: Path, memory_ids: Iterable[str],
+                 position: str) -> dict[str, str]:
+    """What the store's listing shows, with the privacy-data switch in ``position``, of the
+    memories it still holds, by their ids.
+
+    Raises:
+        QuoteMemError: As `read_store`.
+    """
+    rules = Privacy.of_folder(data_dir, position=position)
+    texts: dict[str, str] = {}
+    with _reading(data_dir) as connection:
+        users, private = _users(connection), _masked(rules)
+        for memory_id in memory_ids:
+            row = connection.execute(
+                'SELECT i."scope_id", r."snapshot" '
+                f'FROM "{MEMORY_TABLE}" AS i '
+                f'JOIN "{REVISION_TABLE}" AS r ON r."object_id" = i."current_revision_id" '
+                'WHERE i."object_id" = ? AND i."scope_kind" = ? '
+                'AND i."lifecycle_state" IN (?, ?)',
+                (memory_id, "user", "active", "superseded")).fetchone()
+            user = None if row is None else users.get(str(row[0]))
+            if row is None or user is None:
+                continue
+            snapshot = _json(row[1])
+            head = cast(dict[str, Any], snapshot) if isinstance(snapshot, dict) else {}
+            statement = head.get("statement")
+            if isinstance(statement, str) and statement and not is_sealed_statement(
+                    statement, str(head.get("statement_digest"))):
+                mask = private(user)
+                texts[memory_id] = statement if mask is None else mask(statement)
+    return texts
+
+
+def read_store(data_dir: Path, environment: Mapping[str, str] | None = None, *,
+               position: str | None = None) -> StoreContent:
     """Read an agent store's journal entries without changing the store.
 
     Args:
         data_dir: The agent data directory (``workspace/`` inside it).
-        environment: Where ``QUOTEMEM_PRIVACY_DATA`` is read, as a start of the service
-            reads it; None reads only the folder's saved setting. With the setting off, each
-            message is exported as an answer shows it (``privacy_projection``).
+        environment: What a start of the service there would read; None asks the folder
+            alone. With the privacy-data switch off, each message is exported as an answer
+            shows it (``privacy_projection``).
+        position: The position of that switch whatever the folder says (a rebuild's).
 
     Raises:
         QuoteMemError: ``reference_missing`` when it holds no store,
             ``workspace_locked`` while a service owns it, ``schema_mismatch`` for
             a store of another release (`require_store_release`) or tables an export
-            cannot read; the setting file's refusals (``resolve_setting``).
+            cannot read, ``erasure_in_progress`` for one with an unfinished forget
+            (`_settled`); the settings' refusals (``Privacy.of_folder``).
     """
     workspace = data_dir.expanduser() / "workspace"
-    database = workspace / "memory.db"
-    if not database.is_file():
-        raise QuoteMemError("reference_missing", "No QuoteMem store is in this data directory")
-    setting = resolve_setting(None, environment or {}, data_dir.expanduser(), write=False)
-    with exclusive_owner(workspace):
+    rules = Privacy.of_folder(data_dir, environment, position=position)
+    with _settled(data_dir) as connection:
         if not (workspace / OWNER_LOCK_NAME).is_file():
             raise QuoteMemError("reference_missing", "The store has no owner lock")
-        logged = any(
-            (workspace / f"memory.db{suffix}").exists() for suffix in ("-wal", "-shm")
-        )
-        uri = sqlite_uri(database, "mode=ro" if logged else "immutable=1")
-        with closing(sqlite3.connect(uri, uri=True)) as connection:
-            connection.execute("PRAGMA query_only = ON")
-            skips = ExportSkips()
-            users = _users(connection)
-            _same_release(connection)
-            marks = photo_marks(connection, CONTROL_TABLE, users)
-            seq = change_seq(connection, CONTROL_TABLE)
-            kept = (data_dir.expanduser() / KEEP_SECRETS_FILE).exists()
-            marked: Callable[[str], ExactValues | None] = (
-                marked_values(data_dir.expanduser(), workspace) if kept else _unmarked)
-            private: Callable[[str], Callable[[str], str] | None] = _public
-            if not setting.keep:
-                # As every answer of the service shows it (``privacy_projection``, stored
-                # text): email addresses and phone numbers and, in a folder that kept privacy
-                # data, its kept secret values hidden.
-                matchers = (recorded_matchers(data_dir.expanduser(), workspace)
-                            if setting.hidden else None)
-                view = PrivacySnapshot(
-                    keep=False, hidden=setting.hidden, withheld=lambda _user: None, pii=True,
-                    stored=lambda user: None if matchers is None or user is None
-                    else matchers(user))
-
-                def private_of(user_id: str) -> Callable[[str], str] | None:
-                    masks = view.masks(Disclosure.STORED, user_id)
-                    return None if masks is None else masks[0]
-
-                private = private_of
-            seal = cache(lambda: WithheldSeal(LocalKeyring.load(workspace / "tenant.key").digest))
-            forgets = _forgets(connection, users, seal)
-            entries: list[ReplayEntry] = [
-                *_requests(connection, users, skips, *_memory_ranges(connection, users, skips),
-                           marked, private, seal, forgets),
-                *forgets,
-            ]
+        skips = ExportSkips(waiting_adds=_waiting(connection))
+        users = _users(connection)
+        marks = photo_marks(connection, CONTROL_TABLE, users)
+        seq = change_seq(connection, CONTROL_TABLE)
+        seal = cache(lambda: WithheldSeal(LocalKeyring.load(workspace / "tenant.key").digest))
+        forgets = _forgets(connection, users, seal)
+        entries: list[ReplayEntry] = [
+            *(_written(entry, rules) for entry in _requests(
+                connection, users, skips, *_memory_ranges(connection, users, skips),
+                _marked(rules), _masked(rules), seal, forgets)),
+            *forgets,
+        ]
     return StoreContent(_store_binding(data_dir.expanduser()), entries, skips, marks, seq,
-                        redacted=not setting.keep)
+                        redacted=rules.leaving().pii, kept=rules.held)
 
 
 def export_store(
     data_dir: Path, out: Path, *, passphrase: str | None = None, key: JournalKey | None = None,
-    environment: Mapping[str, str] | None = None, temporary: bool = False,
+    environment: Mapping[str, str] | None = None, position: str | None = None,
+    temporary: bool = False,
 ) -> ExportResult:
     """Export ``data_dir``'s store to a new journal file ``out`` (mode 0600), and its subject
-    photos to ``<out>.photos`` (`export_photos`), with the privacy-data setting
-    ``environment`` and the folder decide (`read_store`).
+    photos to ``<out>.photos`` (`export_photos`), with the privacy-data switch where
+    ``environment`` and the folder, or ``position``, put it (`read_store`).
 
     The forgotten statements are sealed under ``key`` when given, else under a key
     derived from ``passphrase`` (a new salt), else under ``<data_dir>/journal.key``,
@@ -1024,31 +1211,33 @@ def export_store(
         QuoteMemError: As ``read_store``; ``operation_conflict`` when ``out`` or its photos
             file exists; ``schema_invalid`` for a short passphrase or an unreadable key file.
     """
-    photos_file = sidecar_path(out)
-    for path in (out, photos_file):
+    for beside in (Path, sidecar_path):  # a folder, which has no file beside it, ends the first
+        path = beside(out)
         if path.exists() or path.is_symlink():
             raise QuoteMemError("operation_conflict",
-                                f"{path.name} already exists; name a new journal file")
-    content = read_store(data_dir, environment)
+                                f"{path.name or path} already exists; name a new journal file")
+    content = read_store(data_dir, environment, position=position)
     key_file: Path | None = None
     if key is None:
         if passphrase is not None:
             key = JournalKey.from_passphrase(passphrase)
         else:
             key, key_file = data_dir_key(data_dir.expanduser())
-    kept = (data_dir.expanduser() / KEEP_SECRETS_FILE).exists()
-    entries = list(hidden_forgets(content.entries, data_dir.expanduser(), secrets=kept,
-                                  pii=content.redacted) if kept or content.redacted
-                   else content.entries)
+    kept, folder = content.kept, data_dir.expanduser()
+    # A forget's words hold what it forgot: every value the registry holds, forgotten ones too.
+    entries = hidden_forgets(
+        content.entries, recorded_matchers(folder, folder / "workspace") if kept else None,
+        pii=content.redacted)
     header = JournalHeaderV1(
-        exported_at_ms=time.time_ns() // 1_000_000, aml_version=running_release(),
+        exported_at_ms=computer_ms(), aml_version=running_release(),
         store=content.store, encryption=key.encryption, kept_secrets=True if kept else None,
         version=journal_version(entries),
     )
     end = write_journal(out, header, entries, key)
     photos, models, left_out = export_photos(data_dir.expanduser(), out, end.sha256, content,
                                              key, temporary=temporary)
-    return ExportResult(end, content.skips, key.key_id, key_file, photos, models, left_out)
+    return ExportResult(end, content.skips, key.key_id, key_file, photos, models, left_out,
+                        content.change_seq)
 
 
 def export_photos(data_dir: Path, journal: Path, journal_sha256: str, content: StoreContent,
