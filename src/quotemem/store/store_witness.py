@@ -5,7 +5,7 @@ is replaced under a running service (another store or an earlier copy written ov
 would go on showing the store that was, and the next write would mix the two. Each start
 stores a Writer lease of its own and every change of what is read moves the commit sequence, so
 these two rows tell whether the file still is the store this service left
-(``Writer._prove_store``).
+(``Writer.prove_store``).
 """
 
 from __future__ import annotations

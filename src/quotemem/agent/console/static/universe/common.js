@@ -30,7 +30,7 @@ import { UnrealBloomPass } from "./three.js";
 import { OutputPass } from "./three.js";
 import { ShaderPass } from "./three.js";
 import { FullScreenQuad } from "./three.js";
-import { COMIC, PIXEL, stageTime } from "./skin.js";
+import { COMIC, PIXEL, softwareGL, stageTime } from "./skin.js";
 import { hueSpecs, hueCss, oklchLinear, USER_HUE } from "./hues.js";
 import { ISLES } from "./skin.js";
 
@@ -52,7 +52,7 @@ const {
 const { ISLES_TYPE } = ISLES ? await import("./isles-skin.js") : {};
 /* The Cloud Isles skin's Memory universe (isles-universe.js: the road walked together), likewise only
    when that skin is on; every use sits behind ISLES. */
-const { setupRoadRenderer, renderRoad, roadSoftwareGL } = ISLES ? await import("./isles-universe.js") : {};
+const { setupRoadRenderer, renderRoad } = ISLES ? await import("./isles-universe.js") : {};
 
 export { THREE };
 
@@ -337,11 +337,12 @@ export function createBloom(strength = 0.85) {
                                             (default: the scaffold's view direction; skipped with reduced motion)
    stage.setIdleDrift(bool)                 slow auto-orbit after 8 s untouched (never with reduced motion)
    stage.setReducedMotion(bool) · stage.reducedMotion · stage.dispose() */
-export function hasWebGL() {
+export function graphicsSupport() {
   try {
     const canvas = document.createElement("canvas");
-    return Boolean(canvas.getContext("webgl2") || canvas.getContext("webgl"));
-  } catch (e) { return false; }
+    const gl = canvas.getContext("webgl2") || canvas.getContext("webgl");
+    return { webgl: !!gl, software: !!gl && softwareGL(gl) };
+  } catch (e) { return { webgl: false, software: false }; }
 }
 
 export function createStage(container, opts = {}) {
@@ -411,7 +412,7 @@ export function createStage(container, opts = {}) {
   let tier = QUALITY.high;
   let auto = !opts.quality || opts.quality === "auto";
   if (!auto && QUALITY[opts.quality]) { tier = QUALITY[opts.quality]; }
-  if (DIORAMA && auto && roadSoftwareGL(renderer)) { tier = QUALITY.low; } // the Cloud Isles skin: a software renderer starts low (no real-time shadows)
+  if (DIORAMA && auto && softwareGL(renderer.getContext())) { tier = QUALITY.low; }
   const sampler = { n: 0, sum: 0, warm: 0, lo: Infinity, hi: 0, slow: 0, fast: 0, downs: 0 };
   const meter = createFrameMeter(container, Boolean(opts.debug), renderer, () => tier.name);
   let idle = false;

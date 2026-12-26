@@ -11,6 +11,7 @@ declared fields a refused input failed in, or the settings a start was refused f
 from __future__ import annotations
 
 import sqlite3
+import ssl
 from collections import deque
 from pathlib import Path
 from typing import Literal, NamedTuple
@@ -53,6 +54,7 @@ class FailureTrace(NamedTuple):
     sqlite: int | None = None
     refused: tuple[tuple[str, str], ...] = ()
     provider_error: str | None = None
+    verify_code: int | None = None
 
 
 class FailureReason(NamedTuple):
@@ -165,7 +167,7 @@ def _exception_trace(
         error.__suppress_context__, count > len(frames),
         _number(error, OSError, "errno"), _number(error, OSError, "winerror"),
         _number(error, sqlite3.Error, "sqlite_errorcode"), _refused(error),
-        _provider_error(error),
+        _provider_error(error), _number(error, ssl.SSLCertVerificationError, "verify_code"),
     )
 
 

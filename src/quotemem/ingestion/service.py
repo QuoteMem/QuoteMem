@@ -127,6 +127,27 @@ class _ReceptionContext:
 _RECEPTION: ContextVar[_ReceptionContext | None] = ContextVar("aml_add_reception", default=None)
 
 
+_CONSENT: ContextVar[tuple[str, int] | None] = ContextVar("add_consent", default=None)
+
+
+@contextmanager
+def admitted_consent(scope: str, epoch: int | None) -> Iterator[None]:
+    """Keep a background Add in the life of the user that acknowledged it."""
+    token = _CONSENT.set(None if epoch is None else (scope, epoch))
+    try:
+        yield
+    finally:
+        _CONSENT.reset(token)
+
+
+def _consent(scope: str, epoch: int) -> int:
+    """Check the exact epoch the Writer will recheck under its mutex."""
+    expected = _CONSENT.get()
+    if expected is not None and expected[0] == scope and expected[1] != epoch:
+        raise QuoteMemError("consent_fenced", "The user was erased after this Add")
+    return epoch
+
+
 def current_completion_wait_deadline(scope: str) -> float | None:
     """Read this attempt's fixed completion wait bound across joined worker phases."""
     context = _RECEPTION.get()
@@ -757,7 +778,8 @@ class AddService:
                 "affected": affected,
                 "expected_scope_seq": self.writer.get_counter(f"scope_seq:{scope.scope_id}"),
                 "erase_epoch": self.writer.get_counter(f"erase_epoch:{scope.scope_id}"),
-                "consent_epoch": self.writer.get_counter(f"consent_epoch:{scope.scope_id}"),
+                "consent_epoch": _consent(
+                    scope.scope_id, self.writer.get_counter(f"consent_epoch:{scope.scope_id}")),
             }
             if parent_run_id is not None:
                 parent = self.writer.get_row("run", parent_run_id)
@@ -1683,8 +1705,9 @@ class AddService:
                         "admitted_erase_epoch": self.writer.get_counter(
                             f"erase_epoch:{scope.scope_id}"
                         ),
-                        "admitted_consent_epoch": self.writer.get_counter(
-                            f"consent_epoch:{scope.scope_id}"
+                        "admitted_consent_epoch": _consent(
+                            scope.scope_id,
+                            self.writer.get_counter(f"consent_epoch:{scope.scope_id}"),
                         ),
                     }
                 )
@@ -1702,6 +1725,7 @@ class AddService:
                         "reception_stale", "A privacy change committed before admission",
                     ) from None
             else:
+                _consent(scope.scope_id, existing["admitted_consent_epoch"])
                 if existing["status"] == "failed":
                     self._refuse_overtaken(existing["object_id"])
                     raise QuoteMemError(

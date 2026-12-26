@@ -47,6 +47,8 @@ from __future__ import annotations
 import hashlib
 from typing import Final
 
+from quotemem.core.entity_kinds import AGENT_EXAMPLES, GROUP, PLACE_TYPES, V50_EXAMPLES
+from quotemem.core.entity_kinds import OWNED_ONLY_TYPES as OWNED_ONLY_TYPES
 from quotemem.core.extraction_template_v50 import WORKFLOW_EXTRACTION_TEMPLATE_V50
 from quotemem.core.identity import IntegrityDigest
 
@@ -60,12 +62,11 @@ _V50_CORRECTION: Final = (
 )
 _V50_NEW_ENTITY: Final = (
     "An introduced entity no entry fits is new however sparse: new_entities {handle N1 to N32, "
-    "name as written or null, descriptor, broad type (e.g. person or pet)}. "
+    f"name as written or null, descriptor, broad type (e.g. {V50_EXAMPLES})}}. "
 )
 NOT_SUBJECTS: Final[tuple[tuple[str, str, frozenset[str]], ...]] = (
     ("places and locations", "\"黄山\", \"Hangzhou\", \"the C drive\", \"a room\"",
-     frozenset({"place", "location", "city", "town", "country", "region", "mountain", "lake",
-                "river", "landmark", "building", "room", "venue", "address", "site", "area"})),
+     PLACE_TYPES),
     ("apps, software, products and brands", "\"WeChat\", \"QQ\"",
      frozenset({"app", "application", "software", "product", "brand", "service", "website",
                 "platform", "program", "game"})),
@@ -86,10 +87,6 @@ template and admission both follow."""
 NOT_SUBJECT_TYPES: Final = frozenset(
     kind for _words, _examples, types in NOT_SUBJECTS for kind in types)
 """Every declared type of `NOT_SUBJECTS`."""
-OWNED_ONLY_TYPES: Final = frozenset({"object", "thing", "item", "device", "drive", "folder"})
-"""Generic object types: one without a name is a subject only when the reply gives its owner
-(``owner``: "the user's red bike"), else it is the generic object `NOT_SUBJECTS` lists ("the C
-drive")."""
 _V50_ANCHOR_EXAMPLE: Final = "(\"Al's kayak Skiff leaks\": Skiff, then Al)"
 
 AGENT_RULES: Final = {
@@ -123,15 +120,15 @@ AGENT_RULES: Final = {
     ),
     _V50_NEW_ENTITY: (
         "An introduced entity no entry fits is new when it is a specific one the sources may "
-        "refer to again: a person or a group of people, any animal, an organization, a project, "
+        f"refer to again: a person or a {GROUP}, any animal, an organization, a project, "
         "or a specific thing someone owns or names (\"my red bike\", a car named Bumblebee). "
         "Never an entity, whatever its name: " + "; ".join(
             words + (f" ({examples})" if examples else "")
             for words, examples, _types in NOT_SUBJECTS) + ". Such a thing stays words in the "
         "fact, which anchors only its entities, the user when the user tells it (\"I climbed "
         "黄山\": \"The user climbed 黄山.\", anchors [user]). new_entities {handle N1 to N32, "
-        "name as written or null, name_type, descriptor, broad type (e.g. person, animal, "
-        "organization, project or thing), called, distinct_from, owner}: a named one gets its name "
+        f"name as written or null, name_type, descriptor, broad type (e.g. {AGENT_EXAMPLES}), "
+        "called, distinct_from, owner}: a named one gets its name "
         "as written, name_type proper for a given or proper name, else description; called is the "
         "words its statements use for it, written there exactly, the short form when they use one "
         "(\"Lisa\" for JacksonLisa); distinct_from is an entry or new entity of the same name only "

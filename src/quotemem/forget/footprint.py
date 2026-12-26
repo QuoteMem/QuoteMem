@@ -20,11 +20,22 @@ from typing import TYPE_CHECKING
 
 from quotemem.core.entities import QuoteSpanV1
 from quotemem.core.forget_match import about_user, tied_name
+from quotemem.core.forget_outcome import bytes_between
 from quotemem.core.forget_receipts import StayV1
 from quotemem.core.forget_reword import assigns_only
+from quotemem.core.judge_structure import without_time_phrases
 from quotemem.core.placement import Says, place, said
 from quotemem.core.privacy import clause_pieces, clause_words, naming_value
-from quotemem.core.privacy_rule import secrets
+from quotemem.core.privacy_rule import (
+    FORMS,
+    Found,
+    candidate_tokens,
+    has_sign,
+    is_distinct,
+    is_label,
+    normalize_value,
+    secrets,
+)
 from quotemem.core.recall_agent import request_sentences
 from quotemem.core.statement import statement_digest, token_spans
 from quotemem.forget.guard import bound_spans, names_bearer
@@ -34,6 +45,7 @@ from quotemem.store.readable_effect import remaining
 
 if TYPE_CHECKING:
     from quotemem.forget.retold import Answer
+    from quotemem.forget_kernel.surfaces import Row
 
 type _Range = tuple[int, int]
 
@@ -123,6 +135,18 @@ def settle(
     claimed: list[tuple[Need, QuoteSpanV1]] = []
     for need in needs:
         words = need.words
+        if words and len(words) > 1 and need.statement and need.statement in told:
+            # A vote on a repeated assertion does not single out its time.
+            for gap in subtract_spans([need.quote], words):
+                if gap.byte_start == need.quote.byte_start or gap.byte_end == need.quote.byte_end:
+                    continue
+                if any(span.evidence_id == gap.evidence_id
+                       and gap.byte_start <= span.byte_start and span.byte_end <= gap.byte_end
+                       for span in (*asked, *need.voted)):
+                    continue
+                body = read(gap)
+                if body and body.strip() and not without_time_phrases(body).strip():
+                    words = (*words, gap)
         rest = subtract_spans([need.quote], need.voted) if need.voted else ()
         if words is None and not need.voted:
             words = (need.quote,)
@@ -233,6 +257,7 @@ def left_by(
     going: Iterable[UnitV1], rows: Mapping[str, CandidateRow], hides: Sequence[QuoteSpanV1],
     refused: Sequence[QuoteSpanV1] = (),
     sentences: Mapping[QuoteSpanV1, tuple[QuoteSpanV1, str]] | None = None,
+    messages: Sequence[Row] = (),
 ) -> LeftOpen:
     """What changes of a request ask for and leave: the words that a memory which stays needs
     (``stays``), and the citations of a whole memory that support it together and keep every
@@ -246,6 +271,7 @@ def left_by(
             are not found was left for its memory.
         refused: The clauses the votes refused by themselves. Nobody asked for those.
         sentences: Of each hidden range the sentence it stands in, with its place.
+        messages: Readable messages that can give a value apart from its label.
     """
     units = tuple(going)
     going = [unit for unit in units if unit.item is not None and unit.row in rows]
@@ -294,7 +320,7 @@ def left_by(
     values = {value: [key for key, row in rows.items()
                       if row.readable and key not in changed
                       and value in _inside(value, row.quotes)]
-              for value in _values_left(units, hides, read, sentences or {})}
+              for value in _values_left(units, hides, read, sentences or {}, messages)}
     return LeftOpen(
         (*(left_span(part) for part in subtract_spans(intact, refused)
            if clause_words(read(part) or "")),
@@ -308,6 +334,7 @@ def _values_left(
     units: Sequence[UnitV1], hides: Sequence[QuoteSpanV1],
     read: Callable[[QuoteSpanV1], str | None],
     sentences: Mapping[QuoteSpanV1, tuple[QuoteSpanV1, str]],
+    messages: Sequence[Row],
 ) -> Iterator[QuoteSpanV1]:
     """The passwords, keys and numbers that were asked for and stay readable: those of a voted
     message range, and the one that hidden words lead up to. Behind "My GitHub token is" it is
@@ -316,13 +343,56 @@ def _values_left(
              for source in unit.sources
              if source.byte_end - source.byte_start == len(unit.now.encode())
              for span, value in secrets_in(source, unit.now) if read(span) == value}
+    # A value can precede its label or stand in another sentence of the same message.
+    # This is a warning only. A label never grants authority to hide another value.
+    labels: dict[str, set[str]] = {}
     for gone, (sentence, text) in sentences.items():
-        for span, _ in secrets_in(sentence, text):
-            between = text.encode()[max(0, gone.byte_end - sentence.byte_start):
-                                    span.byte_start - sentence.byte_start]
-            if gone.byte_end <= span.byte_start and not clause_words(between.decode()):
-                found[span] = None
+        raw = text.encode()
+        first = max(0, gone.byte_start - sentence.byte_start)
+        last = gone.byte_end - sentence.byte_start
+        hidden = raw[first:last].decode(errors="ignore")
+        labels.setdefault(gone.evidence_id, set()).add(hidden)
+        for secret in _possible_values(text, (hidden,)):
+            low = len(text[:secret.start].encode())
+            high = low + len(text[secret.start:secret.end].encode())
+            if (low >= last and not clause_words(raw[last:low].decode(errors="ignore"))
+                    or _names_field(hidden, secret.kind)):
+                found[_at(sentence, (sentence.byte_start + low, sentence.byte_start + high))] = None
+    for row in messages:
+        words = {word for _, ref in row.parts for word in labels.get(ref, ())}
+        if not words:
+            continue
+        for secret in _possible_values(row.text, words):
+            if not any(_names_field(word, secret.kind) for word in words):
+                continue
+            for ref, low, high in bytes_between(row.text, row.places, secret.start, secret.end):
+                found[QuoteSpanV1(evidence_id=ref, byte_start=low, byte_end=high)] = None
     yield from (span for span in found if not _inside(span, hides))
+
+
+_LABELLED = frozenset(form.kind for form in FORMS if form.labels)
+
+
+def _possible_values(text: str, hidden: Collection[str]) -> Iterator[Found]:
+    """Look for a distinctive unplaced value only when a hidden label has no value yet."""
+    known = secrets(text)
+    yield from known
+    if known or not any(is_label(normalize_value(w)) for part in hidden for w in part.split()):
+        return
+    for low, high in candidate_tokens(text):
+        value = normalize_value(text[low:high])
+        if not is_distinct(value) or not has_sign(value):
+            continue
+        start = text.find(value, low, high)
+        if start >= 0:
+            yield Found("credential", "secret", start, start + len(value))
+
+
+def _names_field(text: str, kind: str) -> bool:
+    """A field name or a privacy label can link separated words to a value."""
+    field = clause_words(kind.replace("_", " "))
+    return bool(field and field <= clause_words(text)) or (
+        kind in _LABELLED and any(is_label(normalize_value(w)) for w in text.split()))
 
 
 def secrets_in(source: QuoteSpanV1, text: str) -> Iterator[tuple[QuoteSpanV1, str]]:

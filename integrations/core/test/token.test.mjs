@@ -32,6 +32,25 @@ function homeWith(files) {
 
 const LOCAL = 'http://127.0.0.1:8765';
 
+test('a forget covers both spellings of a local listener with a separate token file', () => {
+  const home = homeWith({ named: TOKEN });
+  const env = {
+    HOME: home, USERPROFILE: home, QUOTEMEM_DATA_DIR: path.join(home, 'data'),
+    QUOTEMEM_TOKEN_FILE: 'named', QUOTEMEM_USER_ID: 'alice',
+  };
+  const at = url => resolveSettings({}, { ...env, QUOTEMEM_URL: url });
+  const settings = at('http://127.0.0.1:9123');
+  const queue = new core.DiskQueue(settings, memoryLog());
+  queue.enqueue(core.buildJobs(settings, 'earlier', 1, 1, [
+    { role: 'user', content: 'I collect coins.', timestamp: Date.now() },
+  ]));
+  const recent = () => core.recentWords({ settings, env, forgets: 'none' });
+  core.noteForgetTime(env, at('http://localhost:9124'));
+  assert.equal(recent().length, 1);
+  core.noteForgetTime(env, at('http://localhost:9123'));
+  assert.equal(recent().length, 0);
+});
+
 test('token order: the environment, then QUOTEMEM_TOKEN_FILE, then the local service\'s own <data-dir>/token', () => {
   const home = homeWith({
     '.local/share/quotemem/token': 'default-token\n',

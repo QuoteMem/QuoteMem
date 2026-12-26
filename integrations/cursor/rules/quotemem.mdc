@@ -5,8 +5,7 @@ alwaysApply: true
 
 # QuoteMem memory
 
-This workspace has long-term memory through QuoteMem. The conversation is
-saved in the background; you never need to save it yourself.
+This workspace uses QuoteMem for long-term memory.
 
 - A context block that starts with `[QuoteMem: retrieved long-term memory]`
   holds memories relevant to the user's message or, as a digest near the
@@ -31,7 +30,7 @@ saved in the background; you never need to save it yourself.
     asked to forget, then `quotemem_forget_confirm` with the token it
     returns. The user's request is their agreement. Then tell the user
     briefly what was forgotten, as the tool result says. In Cursor's CLI
-    print mode, the words of this run are saved only when the run ends; a
+    print mode with capture on, this run is saved only when it ends. A
     forget you ask for is applied to them again then, so a fact said
     earlier in this run gets the forget too.
   - Never say that something was forgotten unless that note or a forget

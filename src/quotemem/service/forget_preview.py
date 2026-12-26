@@ -36,7 +36,7 @@ from quotemem.core.forget_detail import (
     _FIRST_PERSON,  # pyright: ignore[reportPrivateUsage]
     _MEMORY,  # pyright: ignore[reportPrivateUsage]
     _ZH_CLAIMS,  # pyright: ignore[reportPrivateUsage]
-    _thing,  # pyright: ignore[reportPrivateUsage]
+    thing_noun,
 )
 from quotemem.core.forget_left import (
     _BARE_FACT,  # pyright: ignore[reportPrivateUsage]
@@ -115,6 +115,7 @@ from quotemem.store.forget_request import (
 )
 
 if TYPE_CHECKING:
+    from quotemem.core.controls import ForgetSeriesV1
     from quotemem.core.entities import MemorySnapshotV2, QuoteSpanV1
     from quotemem.core.forget_receipts import StayV1
     from quotemem.core.query import ScopeV1
@@ -684,7 +685,8 @@ def _sole_words(
     said = _ZH_CLAIMS[0].fullmatch(text)
     field = field_assignment(head.statement)
     if (said and field and not field[2] and head.anchors == (USER,)
-            and _thing(field[0]) == _thing(said["thing"]) and _short_complement(said["value"])):
+            and thing_noun(field[0]) == thing_noun(said["thing"])
+            and _short_complement(said["value"])):
         return (quote,)
     return tuple(quote.model_copy(update={
         "byte_start": quote.byte_start + start, "byte_end": quote.byte_start + end})
@@ -906,7 +908,8 @@ class Previews:
                           expires=expires, exact=True)
                 for n, page in enumerate(batched(rows, PAGE_ROWS))]
 
-    def accept(self, scope: ScopeV1, record: str, turn: str) -> None:
+    def accept(self, scope: ScopeV1, record: str, turn: str, *,
+               series: tuple[str, ForgetSeriesV1] | None = None) -> None:
         """The person confirmed what the record showed; the same again for a resend.
 
         A long selection runs for hours and goes on after a restart: its list holds until the
@@ -917,7 +920,8 @@ class Previews:
                 not found.question.preview and found.answer is not None
                 and found.answer.numbers):
             return  # The person picked the line itself: that answer is the confirmation.
-        self._records.confirm(scope, record, turn, until=self._clock() + ACCEPTED_MS)
+        self._records.confirm(scope, record, turn, until=self._clock() + ACCEPTED_MS,
+                              series=series)
 
     def confirmed(self, scope: ScopeV1, record: str | None, *, key: str) -> str:
         """The list a person confirmed earlier: ``record``, else the one `show` made for the

@@ -3,11 +3,8 @@
 QuoteMem is an auditable long-term memory service for conversational agents.
 Each memory is a short statement tied to the exact words it came from.
 
-QuoteMem keeps the source quote, the versions of a memory and the
-decision to save it. A forget has two steps, a preview and a confirmation.
-QuoteMem keeps a record of what went so it can check later messages,
-including replies and old chats you import. If you state a fact again
-in a new message, QuoteMem can save it again.
+You can [ask QuoteMem to forget](https://github.com/QuoteMem/QuoteMem/blob/main/docs/forgetting.md) in chat.
+It checks later messages, including imported chats, against what went.
 
 **Result.** In the Agent Memory Leaderboard (AMLB) Cycle 2 official results,
 QuoteMem scored 59.83 overall and ranked 23rd of 125 entries in
@@ -18,8 +15,7 @@ This bundle adds to DSH:
 
 - **automatic memory** (`automem.mjs`), a native DSH plugin. It saves the
   conversation in the background, quietly recalls memories when the user
-  asks about the past, and forgets what the user asks it to forget. Nobody
-  has to call a tool;
+  asks about the past and handles requests to forget.
 - a zero-dependency stdio MCP server (`server.mjs`) for explicit requests:
   `quotemem_search`, `quotemem_memories`, `quotemem_history`, `quotemem_provenance`,
   `quotemem_forget_prepare`, `quotemem_forget_confirm` and `quotemem_health`
@@ -55,7 +51,7 @@ Or install it from a packed tarball of a clone (`npm pack` in the clone's root
 writes `quotemem-<version>.tgz`):
 
 ```console
-dsh plugin --profile quotemem add file:/path/to/quotemem-0.6.7.tgz
+dsh plugin --profile quotemem add file:/path/to/quotemem-0.6.8.tgz
 ```
 
 ### 1. Set up the memory service, once
@@ -93,7 +89,7 @@ and point `QUOTEMEM_DATA_DIR` in `~/.quotemem/service.env` at the new
 directory (with `npx quotemem setup --review full`).
 
 From then on the plugin starts the service by itself
-(`uvx --from quotemem==0.6.7 quotemem serve`, on 127.0.0.1:28765) when DSH
+(`uvx --from quotemem==0.6.8 quotemem serve`, on 127.0.0.1:28765) when DSH
 first needs memory, so [uv](https://docs.astral.sh/uv/) must be installed.
 The service keeps its data in `~/.local/share/quotemem` (a
 `QUOTEMEM_DATA_DIR` line in `~/.quotemem/service.env` moves it), and creates
@@ -217,33 +213,10 @@ does not search; `QUOTEMEM_RECALL_GATE=broad` makes it search too.
   minimum score to 0.3. Slash commands and messages below the minimum
   length still skip recall. `QUOTEMEM_RECALL=off` turns recall off.
 
-**Forget.** The plugin asks the service to read the message for a forget
-request (`/memory/forget/read`). If it finds one, the model gets a note
-instead of recall.
-
-1. The plugin queues unsent turns and the forget in order. A request with
-   a key waits for earlier batches of this chat to finish unless the
-   sender has passed them over. For other accepted batches it waits up to
-   two seconds from when it was queued.
-2. The plugin asks for a preview and sends the confirmation back unchanged.
-   Your request is the consent. If the service needs a choice, answer in
-   the same chat within ten minutes. Pick one number per memory, or say
-   which choice you mean. An unclear answer brings the choices back.
-3. The note says what went, what stayed or what could not be checked.
-   A forget can remove just one detail or a whole memory. Check the result
-   in **Memories**.
-
-The wait for a result counts from the arrival of the message
-(`QUOTEMEM_FORGET_TIMEOUT_MS`, default 1.8 s). The initial read has its
-own recall deadline. Starting the sender can add up to a second. If the
-work continues in the background, a plain success waits for the next
-message in this chat. Other results can reach the same user in another
-chat of the profile. With `QUOTEMEM_FORGET=off` the plugin starts no
-forget itself.
-
-When the memory service itself finds a forget request while saving the
-conversation (one the plugin did not carry out, also with `off`), the next
-message of the same user gets a short note saying what it did.
+**[Automatic forget](../core/README.md#silent-forget).** When the service
+finds a request, the model gets a note instead of recall. If it asks you
+to [choose](https://github.com/QuoteMem/QuoteMem/blob/main/docs/forgetting.md#answer-a-question-in-chat), reply
+in the same chat. Check the result in **Memories**.
 
 **Explicit requests** still go through the tools: searching again with other
 words, a memory's history, its provenance, a list of what is remembered
@@ -402,7 +375,7 @@ To keep DSH's state out of your home directory, set `DSH_HOME` and
 `DSH_AGENTS_HOME` to private folders and disable telemetry with
 `DSH_TELEMETRY_DISABLED=1` before these commands. On the day a version is
 published, DSH's pnpm may refuse it as too new; pin it, for example
-`dsh plugin --profile quotemem add quotemem@0.6.7`.
+`dsh plugin --profile quotemem add quotemem@0.6.8`.
 
 ## Other MCP clients
 

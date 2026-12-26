@@ -439,7 +439,8 @@ test('uninstall and the deletion of a user remove what is kept in every state fo
   const held = tryLock(lock, { staleMs: 60_000 });
   await keepRanges(plain({ stateDir: folders[0] }), ['Nimbus waiting'], [[[0, 6]]], { generation: A, lockMs: 5 });
   assert.equal(fs.readdirSync(path.join(folders[0], WAITING_DIR)).length, 1);
-  assert.equal(dropKeptEverywhere(path.join(home, '.quotemem'), { HOME: home, USERPROFILE: home }), 0);
+  const env = { HOME: home, USERPROFILE: home };
+  assert.deepEqual(dropKeptEverywhere(path.join(home, '.quotemem'), env), []);
   for (const stateDir of folders) {
     assert.equal(fs.existsSync(path.join(stateDir, KEPT_FILE)), false);
     assert.equal(fs.existsSync(path.join(stateDir, WAITING_DIR)), false);

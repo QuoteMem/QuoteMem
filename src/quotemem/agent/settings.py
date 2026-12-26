@@ -116,16 +116,11 @@ class ChatEndpoint:
         api_key: The bearer credential; never represented or persisted.
         structured_output: ``json_schema`` sends strict schemas; ``json_object``
             sends JSON mode and states the schema in a system message.
-        reasoning: ``off`` (the default) asks for no extended thinking on every call
-            (``thinking: {"type": "disabled"}``, no ``reasoning_effort``) and sends nothing
-            once the provider refuses that parameter; ``high`` asks every call that the core
-            does not send without it for thinking (``thinking: {"type": "enabled"}``) and requests
-            ``reasoning_effort: "high"`` (accepted by DashScope; no effect of the effort was
-            measurable there), adds ``reasoning_room`` to the call's output
-            bound and asks again without thinking when the reasoning reply is cut off or
-            slower than ``reasoning_wait`` (``quotemem.agent.routing``); ``none`` sends no
-            reasoning parameters, so the provider's own default applies; ``effort`` sends
-            only ``reasoning_effort``; ``passthrough`` sends the core's parameters as built.
+        reasoning: ``off`` asks for no thinking from the start. ``none`` starts without a
+            field and asks only after observing reasoning. Both learn the provider's
+            control from replies. ``high`` adds ``reasoning_room`` for calls that may think
+            and resends cut or late replies without thinking. ``effort`` keeps only
+            ``reasoning_effort``. ``passthrough`` keeps the core's parameters.
         reasoning_room: Under ``high``, the reasoning tokens added to each call's output
             bound (``QUOTEMEM_CHAT_REASONING_TOKENS``).
         reasoning_wait: Under ``high``, the longest wait in seconds for one reasoning reply

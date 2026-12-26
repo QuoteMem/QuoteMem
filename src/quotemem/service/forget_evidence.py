@@ -80,8 +80,10 @@ def part_units(
                for part in parts for source in (published(part["object_id"]),)]
     late = [part["object_id"] for part, source in zip(parts, sources, strict=True)
             if source is None]
-    with writer.write_scope():
-        stored = {row["object_id"]: row for row in writer.get_rows("evidence", late) if row}
+    stored: dict[str, dict[str, Any]] = {}
+    if late:
+        with writer.write_scope():
+            stored = {row["object_id"]: row for row in writer.get_rows("evidence", late) if row}
     units: list[UnitVector | None] = []
     for part, source in zip(parts, sources, strict=True):
         vector = source.embedding if source is not None else stored.get(
@@ -216,13 +218,28 @@ def withheld_texts(
     return _texts(writer, spans, _said, whole)
 
 
+def _quote_parts(
+    writer: Writer, spans: Iterable[QuoteSpanV1], whole: tuple[str, str] | None,
+) -> Mapping[str, dict[str, Any] | None]:
+    """Read a batch from a standing, unsealed reading or take it under the Writer."""
+    ids = list(dict.fromkeys(span.evidence_id for span in spans))
+    if not ids:
+        return {}
+    parts = {row["object_id"]: row for row in original_rows(writer, (
+        part for part in writer.scope_messages().kept(writer, ids).values()
+        if not part["withheld_spans"]))}
+    if len(parts) == len(ids):
+        return parts
+    with writer.write_scope():
+        return original_parts(writer, ids, whole)
+
+
 def _texts(
     writer: Writer, spans: Sequence[QuoteSpanV1],
     read: Callable[[Mapping[str, Any], QuoteSpanV1], str],
     whole: tuple[str, str] | None = None,
 ) -> list[str]:
-    with writer.write_scope():
-        parts = original_parts(writer, (span.evidence_id for span in spans), whole)
+    parts = _quote_parts(writer, spans, whole)
     return ["" if (part := parts[span.evidence_id]) is None else read(part, span)
             for span in spans]
 
@@ -264,9 +281,7 @@ def grouped_quotes(
     """
     own = None if scope is None else (scope.scope_kind, scope.scope_id)
     for batch in batched(groups, 128):
-        with writer.write_scope():
-            parts = original_parts(
-                writer, (span.evidence_id for quotes in batch for span in quotes), whole or own)
+        parts = _quote_parts(writer, (span for quotes in batch for span in quotes), whole or own)
         for quotes in batch:
             read = [(parts[span.evidence_id], span) for span in quotes]
             texts = ["" if part is None or own is not None and (

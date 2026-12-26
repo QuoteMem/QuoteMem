@@ -39,6 +39,7 @@ import { createHmac, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
+import { removeFile } from './files.mjs';
 import { ownerKey } from './capture.mjs';
 import { namesIn, stateFolders } from './folders.mjs';
 import { readJson, releaseLock, tryLock, writeFileAtomic } from './lock.mjs';
@@ -49,7 +50,8 @@ export const SECRETS_HEADER = 'x-quotemem-secrets';
 export const SALT_HEADER = 'x-quotemem-value-salt';
 const FORGOTTEN_MARK = MARKS.secret;
 
-const ownerFile = (settings, name) => path.join(settings.stateDir, 'owners', ownerKey(settings.url, settings.userId), name);
+const ownerFile = (settings, name) => path.join(settings.stateDir, 'owners',
+  ownerKey(settings.url, settings.userId, settings.store), name);
 
 /** The owner's file saying the service keeps privacy data. */
 export const secretsFile = (settings) => ownerFile(settings, 'secrets.json');
@@ -144,7 +146,7 @@ export function noteLeftOut(settings) {
   if (!settings?.stateDir || onThisComputer(settings.url)) return;
   try {
     if (![LEFT_OUT, LEFT_OUT_TOLD].some((name) => fs.existsSync(ownerFile(settings, name)))) {
-      writePrivate(ownerFile(settings, LEFT_OUT), `${JSON.stringify({ at: Date.now() })}\n`);
+      writeFileAtomic(ownerFile(settings, LEFT_OUT), `${JSON.stringify({ at: Date.now() })}\n`);
     }
   } catch {
     // Nothing was sent; only the note is missing.
@@ -167,13 +169,6 @@ export function takeLeftOut(settings) {
   }
 }
 
-function writePrivate(file, text) {
-  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  const staged = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(staged, text, { mode: 0o600 });
-  fs.renameSync(staged, file);
-}
-
 // When this process last looked for files of other plugins that Off has to clean, by service.
 const lookedAt = new Map();
 const LOOK_AGAIN_MS = 60_000;
@@ -186,19 +181,20 @@ const LOOK_AGAIN_MS = 60_000;
  */
 export function noteSecrets(settings, value) {
   if (!settings?.stateDir || !onThisComputer(settings.url)) return;
-  const { url, userId } = settings;
+  const { url, userId, store } = settings;
   try {
     if (String(value ?? '').toLowerCase() === 'kept') {
-      fs.rmSync(ownerFile(settings, 'off.json'), { force: true });
+      removeFile(ownerFile(settings, 'off.json'));
       const known = readJson(secretsFile(settings));
       const contexts = contextFiles(settings);
       if (known?.url !== url || contexts.length > (known.contextFiles?.length ?? 0)) {
-        writePrivate(secretsFile(settings), `${JSON.stringify({
-          kept: true, at: known?.at ?? Date.now(), url, userId, contextFiles: contexts,
+        writeFileAtomic(secretsFile(settings), `${JSON.stringify({
+          kept: true, at: known?.at ?? Date.now(), url, userId, store, contextFiles: contexts,
         })}\n`);
       }
-    } else if (heardOff(settings) || Date.now() - (lookedAt.get(url) ?? 0) > LOOK_AGAIN_MS) {
-      lookedAt.set(url, Date.now());
+    } else if (heardOff(settings)
+      || Date.now() - (lookedAt.get(store ?? url) ?? 0) > LOOK_AGAIN_MS) {
+      lookedAt.set(store ?? url, Date.now());
       for (const other of keptOwners(settings)) heardOff(other);
     }
   } catch {
@@ -211,16 +207,16 @@ function heardOff(settings) {
   const cleaned = ownerFile(settings, 'off.json');
   const wasKept = keepsSecrets(settings);
   const contexts = contextFiles(settings);
-  fs.rmSync(secretsFile(settings), { force: true });
-  if ((wasKept || !fs.existsSync(cleaned)) && rewriteOwner(settings, null, contexts).complete) writePrivate(cleaned, '{}\n');
+  removeFile(secretsFile(settings));
+  if ((wasKept || !fs.existsSync(cleaned)) && rewriteOwner(settings, null, contexts).complete) writeFileAtomic(cleaned, '{}\n');
   return wasKept;
 }
 
 // The owners, in every state folder of this computer, whose files keep privacy data for this service.
-function keptOwners({ stateDir, url }) {
+function keptOwners({ stateDir, url, store }) {
   return stateFolders(stateDir, process.env).flatMap((dir) => namesIn(path.join(dir, 'owners'))
     .map((name) => ({ ...readJson(path.join(dir, 'owners', name, 'secrets.json')), stateDir: dir }))
-    .filter((owner) => sameService(owner.url, url)));
+    .filter((owner) => store && owner.store ? owner.store === store : sameService(owner.url, url)));
 }
 
 /** This state folder's salt for forgotten value digests (64 hex), made once. */
@@ -233,7 +229,7 @@ export function valueSalt(settings) {
     // made below
   }
   const made = randomBytes(32).toString('hex');
-  writePrivate(file, `${made}\n`);
+  writeFileAtomic(file, `${made}\n`);
   return made;
 }
 
@@ -450,7 +446,7 @@ function rewriteFile(file, owner, forgotten) {
 }
 
 function rewriteOwner(settings, forgotten, contexts = contextFiles(settings)) {
-  const owner = ownerKey(settings.url, settings.userId);
+  const owner = ownerKey(settings.url, settings.userId, settings.store);
   let changed = contexts.filter((file) => rewriteText(file, forgotten ?? hideText)).length;
   let complete = true;
   for (const folder of WORD_FOLDERS) {
@@ -472,7 +468,7 @@ function rewriteOwner(settings, forgotten, contexts = contextFiles(settings)) {
         for (const name of files) {
           const file = path.join(dir, name);
           // Its writer holds this lock, so a copy still here is of a process that was killed.
-          if (name.endsWith('.tmp')) fs.rmSync(file, { force: true });
+          if (name.endsWith('.tmp')) removeFile(file);
           else if (rewriteFile(file, owner, forgotten)) changed += 1;
         }
       } catch {

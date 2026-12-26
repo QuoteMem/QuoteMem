@@ -73,13 +73,17 @@
     });
   }
 
-  /* Reads what the service holds of a user. A running forget can refuse it: it waits for the
+  /* Only user reads have a forget mark. Startup reads can still receive Retry-After.
+     A running forget can refuse a user read: it waits for the
      forget and asks again (universe/preload.js). `told`, when given, hears whether one holds the
      answer up, and ends the asking by answering false, as an aborted `signal` does. */
   function read(route, body, told, signal) {
-    return window.QMUniverse.delivered(function () { return request("POST", route, body, signal); }, function () {
+    var look = body && function () {
       return QM.api.graphMark(body.user_id).catch(function () { return null; });
-    }, told || (signal && function () { return !signal.aborted; }));
+    };
+    return window.QMUniverse.delivered(function () {
+      return request(body ? "POST" : "GET", route, body, signal);
+    }, look, told || (signal && function () { return !signal.aborted; }));
   }
 
   /* What an error says: the page's words for its code, then the service's own message. The
@@ -339,17 +343,22 @@
       return request("POST", "logout", {}).then(function (data) { setKey(null); return data; });
     },
     phoneAccess: function (body) { return request("POST", "phone", body); },
-    overview: function () { if (QM.phone) { return QM.api.users().then(function () { return { phase: "serving" }; }); } return request("GET", "overview").then(clocks); },
-    clients: function () { if (QM.phone) { return Promise.resolve({}); } return request("GET", "clients"); },
+    overview: function () {
+      if (QM.phone) {
+        return QM.api.users().then(function () { return { phase: "serving" }; });
+      }
+      return read("overview").then(clocks);
+    },
+    clients: function () { return QM.phone ? Promise.resolve({}) : read("clients"); },
     activity: function (after, limit) {
-      return request("GET", "activity?after=" + encodeURIComponent(String(after || 0)) +
+      return read("activity?after=" + encodeURIComponent(String(after || 0)) +
         "&limit=" + encodeURIComponent(String(limit || 500)));
     },
-    users: function () { return request("GET", "users"); },
+    users: function () { return read("users"); },
     /* {name, text}: a report file about what the service did and what failed. */
-    report: function () { return request("GET", "report"); },
+    report: function () { return read("report"); },
     /* {faults: [...]}: the last faults, from the same log. */
-    faults: function () { return request("GET", "faults"); },
+    faults: function () { return read("faults"); },
     /* "listed": what the user holds now, for the picker (app.js). */
     memories: function (body, told) {
       return read("memories", body, told).then(QM.diarySources).then(function (data) {
@@ -357,8 +366,9 @@
         return data;
       });
     },
-    /* The user's memory graph, as the memory universe reads it (the subjects' hues). */
-    graph: function (userId, told) { return read("graph", { schema_version: 1, user_id: userId }, told); },
+    graph: function (userId, told) {
+      return read("graph", { schema_version: 1, user_id: userId, anchors_only: true }, told);
+    },
     history: function (userId, memoryId, signal) { return read("history", { user_id: userId, memory_id: memoryId }, null, signal); },
     provenance: function (userId, memoryId, signal) { return read("provenance", { user_id: userId, memory_id: memoryId }, null, signal); },
     /* A memory's neighbourhood (the memory drawer): its subjects, the other memories of its
@@ -395,7 +405,7 @@
     /* The photos (views-photos.js, universe/media.js): a read of them, and a change. */
     readPhotos: function (route, body, told) { return read(route, body, told); },
     changePhotos: function (route, body) { return request("POST", route, body); },
-    providers: function () { return request("GET", "providers"); },
+    providers: function () { return read("providers"); },
     /* `parts` are the fields that change, null for none; `revision` that of what they are
        changed from (`providers`). */
     changeModels: function (parts, revision) {
@@ -410,7 +420,7 @@
     cloud: function (method, route, body) { return request(method, "cloud/" + route, body); },
     /* The original-text view: "sessions" or "messages" (views-source.js). */
     source: function (route, body, told) { return read(route, body, told); },
-    imports: function () { return request("GET", "imports"); },
+    imports: function () { return read("imports"); },
     importFile: function (part, signal) { return request("POST", "import/file", part, signal); },
     importPreview: function (body) { return request("POST", "import/preview", body); },
     importStart: function (previewId) { return request("POST", "import/start", { preview_id: previewId }); },

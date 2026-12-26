@@ -1150,6 +1150,7 @@ class HistoryImports:
         self.store = ImportStore(data_dir.expanduser() / IMPORTS_FILE)
         self.chats = ChatFolder(data_dir.expanduser() / CHATS_DIR, store_key, self.clock_ms)
         self.wake = asyncio.Event()
+        self._waiting: asyncio.Future[None] | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._sessions: dict[str, tuple[int, Session]] = {}
         self._turns: dict[str, list[str]] = {}
@@ -1702,17 +1703,46 @@ class HistoryImports:
             self._set_wait(job_id, wait)
             await sleep(0.5 if wait != "daily_share" else 60)
 
+    def add_ended(self) -> None:
+        """A completion thread wakes the importer once no other Add is in flight."""
+        waiting = self._waiting
+        if waiting is None:
+            return
+
+        def check() -> None:
+            if not waiting.done() and self.port.live_adds() == 0:
+                waiting.set_result(None)
+
+        with suppress(RuntimeError):
+            waiting.get_loop().call_soon_threadsafe(check)
+
     async def _ended(self, sleep: Sleep, longest: float) -> bool:
         """Wait until the service completes no Add any more, the one just sent included, at most
         ``longest`` seconds; whether it came to that. A live Add beside it is noted (`_gate`)."""
-        for _ in range(math.ceil(longest / ENDED_POLL_SECONDS)):
-            await sleep(ENDED_POLL_SECONDS)
-            completed = self.port.live_adds()
-            if completed == 0:
-                return True
-            if completed > 1:
-                self._last_live_ms = self.clock_ms()
-        return False
+        # Subscribe before reading the count. Keep checking for live requests that came
+        # and went while the import's own background Add was running.
+        async def poll() -> bool:
+            for step in range(math.ceil(longest / ENDED_POLL_SECONDS) + 1):
+                if step:
+                    await sleep(ENDED_POLL_SECONDS)
+                running = self.port.live_adds()
+                if running == 0:
+                    return True
+                if running > 1:
+                    self._last_live_ms = self.clock_ms()
+            return False
+
+        waiting: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self._waiting = waiting
+        checking = asyncio.create_task(poll())
+        try:
+            await asyncio.wait((checking, waiting), return_when=asyncio.FIRST_COMPLETED)
+            return checking.result() if checking.done() else True
+        finally:
+            self._waiting = None
+            waiting.cancel()
+            checking.cancel()
+            await asyncio.gather(checking, return_exceptions=True)
 
     async def _send(self, client: str, keep: bool, body: Mapping[str, object], sleep: Sleep,
                     job_id: str,
@@ -1779,8 +1809,8 @@ class HistoryImports:
         except ImportRefused:
             await sleep(1)  # The user is being erased, which ends this job too.
             return True
-        start = await asyncio.to_thread(_live_start, self.port, user,
-                                        cast(str, item["session_id"]))
+        session_id = cast(str, item["session_id"])
+        start = await asyncio.to_thread(_live_start, self.port, user, session_id)
         if start == "forgotten_conversation":
             await asyncio.to_thread(self._settle, job_id, host, user, item, "skipped",
                                     {"reason": start}, None)
@@ -1834,8 +1864,12 @@ class HistoryImports:
             else:
                 hint = _retry_after(headers)
                 await sleep(min(300.0, hint if hint is not None else 5.0 * tries))
+        elif status == 422 and await asyncio.to_thread(
+                _live_start, self.port, user, session_id) == "forgotten_conversation":
+            await asyncio.to_thread(self._settle, job_id, host, user, item, "skipped",
+                                    {"reason": "forgotten_conversation"}, used)
         elif status == 422 and code == "operation_conflict" and await asyncio.to_thread(
-                self.port.holds_add, user, cast(str, item["session_id"]),
+                self.port.holds_add, user, session_id,
                 cast(str, item["request_id"])):
             # The id names the turns: they are stored, in the words they had when it was first
             # sent. The setting that takes values out, or the tool's file, changed since.

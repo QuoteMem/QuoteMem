@@ -7,7 +7,7 @@ import { codeOf, errKind, postJson, retryAfterMs, sleep } from './http.mjs';
 import { onThisComputer } from './listener.mjs';
 import { REDACT_MARGIN, headOf } from './redact.mjs';
 import { redactHead } from './secrets.mjs';
-import { AUTH_PAUSE_MS } from './send.mjs';
+import { AUTH_PAUSE_MS, reconnected } from './send.mjs';
 
 const BREAKER_MIN_MS = 30_000;
 const BREAKER_MAX_MS = 300_000;
@@ -53,20 +53,24 @@ export function searchBody(settings, query) {
  * does not turn recall off: the next memory question searches again. So a
  * down service adds no delay and a busy one costs at most two deadlines.
  * A pause after a lost connection ends when another call reaches the
- * service (`heard`).
+ * service.
  * JSON-safe (`toJSON`/`from`), so a hook process can keep it in a file.
  */
 export class RecallBreaker {
-  constructor(state = {}) {
+  constructor(state = {}, contactId = () => null) {
     this.blockedUntil = Number(state.blockedUntil) || 0;
     this.failures = Number(state.failures) || 0;
     this.timeouts = Number(state.timeouts) || 0;
-    // When the connection failed that opened this pause; 0 for a pause of another cause.
-    this.lostAt = Number(state.lostAt) || 0;
+    this.contactId = contactId;
+    this.lastContact = state.lastContact;
+    if (this.lastContact !== undefined && reconnected(this.lastContact, contactId())) {
+      this.lastContact = undefined;
+      this.blockedUntil = 0;
+    }
   }
 
-  static from(state) {
-    return new RecallBreaker(state ?? {});
+  static from(state, contactId) {
+    return new RecallBreaker(state ?? {}, contactId);
   }
 
   get open() {
@@ -81,34 +85,25 @@ export class RecallBreaker {
     }
     this.timeouts = 0;
     this.failures += 1;
-    this.lostAt = kind === 'timeout' ? 0 : Date.now();
+    this.lastContact = kind === 'timeout' ? undefined : this.contactId();
     this.blockedUntil = Date.now() + Math.min(BREAKER_MAX_MS, BREAKER_MIN_MS * 2 ** (this.failures - 1));
   }
 
   authPause() {
-    this.lostAt = 0;
+    this.lastContact = undefined;
     this.blockedUntil = Date.now() + AUTH_PAUSE_MS;
-  }
-
-  /** The service answered a call of this plugin at `at`: a connection lost before that is back. */
-  heard(at) {
-    if (this.lostAt > 0 && at > this.lostAt) {
-      this.lostAt = 0;
-      this.blockedUntil = 0;
-    }
-    return this;
   }
 
   ok() {
     this.failures = 0;
     this.timeouts = 0;
-    this.lostAt = 0;
+    this.lastContact = undefined;
   }
 
   toJSON() {
     return {
       blockedUntil: this.blockedUntil, failures: this.failures, timeouts: this.timeouts,
-      ...(this.lostAt > 0 ? { lostAt: this.lostAt } : {}),
+      lastContact: this.lastContact,
     };
   }
 }
@@ -238,6 +233,11 @@ export async function searchRecall(settings, query, {
     return null;
   }
   if (response.status < 200 || response.status >= 300) report.unavailable = true;
+  if (response.status === 503 && response.data?.phase === 'opening') {
+    // The question could not be checked. The service did answer.
+    report.autostart = 'starting';
+    return null;
+  }
   if (response.status === 401 || response.status === 403) {
     breaker.authPause();
     // A local service that refuses this user's token may be another OS

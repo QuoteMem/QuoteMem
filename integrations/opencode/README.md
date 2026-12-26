@@ -8,10 +8,8 @@ from a running QuoteMem service. The user never has to ask for it:
 - **Silent recall.** When a message asks about the past or about the user,
   the relevant memories and their quoted source lines go into the model
   request only. They are marked as retrieved, untrusted data.
-- **Silent forget.** When the user asks to forget something, it is forgotten
-  after the earlier turns are stored. The model gets one short note so it can
-  confirm. If the request is unclear, the note holds numbered choices, and the
-  user answers with a number in the next message.
+- **[Silent forget](../core/README.md#silent-forget).** The service reads
+  requests in chat. A note can report the result or ask you to choose.
 - **Explicit tools.** The QuoteMem MCP server offers search, history, provenance, a
   list of what is remembered (`quotemem_memories`) and a two-step forget
   (prepare, then confirm).
@@ -102,10 +100,9 @@ prefix. Gated recall keeps such turns rare.
 **Waits on the chat path.**
 - A memory question waits for the search, at most `QUOTEMEM_RECALL_TIMEOUT_MS`
   (default 3 s).
-- A forget request waits for its outcome, at most `QUOTEMEM_FORGET_TIMEOUT_MS`
-  (default 1.8 s, at most 2.5 s); a longer one is reported on the next message.
-- Nothing else waits on the service. Batches go to a disk queue, and a
-  detached `node` process sends them in order, with retries.
+- [Automatic forget](../core/README.md#the-flow) can finish in the background.
+- Batches go to a disk queue. A detached `node` process sends them in order
+  and retries failures.
 
 When the service is down, a circuit breaker skips recall for a while. The
 batches stay queued and are retried. Every hook catches its own errors, so
@@ -180,4 +177,3 @@ shapes against a stub QuoteMem. Each test uses a temporary state folder and
 - **Steered and queued prompts (2.x).** A message sent while a turn is still
   running closes the earlier turn with the user's words.
 - **Slash commands (2.x)** are captured with their expanded text.
-- **Forgotten text and search.** Search follows the service's forget rules.

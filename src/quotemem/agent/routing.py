@@ -10,14 +10,11 @@ rewritten for the configured endpoint before it leaves the process:
 - the ``model`` field becomes the configured model;
 - chat: ``json_object`` mode replaces strict ``json_schema`` when configured (the
   schema is then stated in a system message, and the core still validates every
-  reply against it), and reasoning parameters are sent only as configured. The
-  default, ``off``, asks for no extended thinking on every call: a model that thinks
-  by default (deepseek-v4.1-flash on the Volcano gateway, Qwen3.7 on DashScope) reasons at its own
-  effort, 6,000 to 28,000 reasoning tokens a call, and a memory judge reply then runs
-  out of its output bound (reasoning counts toward ``max_tokens``) and loses its
-  member (seen in an end-to-end test); the same calls answer in seconds without it. A
-  provider that answers 400 naming ``thinking`` gets the call again without it, and
-  every later call goes without it (``thinking_refused``);
+  reply against it). For calls without thinking the probe and ordinary calls share
+  one choice per endpoint and model (``agent.thinking``). Under ``none`` the choice
+  starts empty. A reply that shows reasoning moves the next call to the next control.
+  A named refusal retries the same call. An ambiguous refusal of an unproven control
+  allows one comparison without it. Strict checks never send a bare comparison.
 - chat under ``high``: a call that the core sends without thinking stays one; every other
   asks for it (``thinking: {"type": "enabled"}``)
   and requests ``reasoning_effort: "high"``. DashScope's compatible mode accepts both
@@ -81,9 +78,7 @@ the console's assistant share their placeholders (`Conversation`), and it restor
 The early check of a recent message (``ingestion/early_check.py``) sends its calls through a
 route view of its own (`ProviderRoutes.strict_thinking`): the same endpoints, PII scrubbing
 and secret placeholders, always without extended thinking, its own health record, and its
-own share of the spend guard. A provider that refuses ``thinking`` fails such a call
-instead of getting it again without the parameter, and every later call of the view is
-refused locally.
+own share of the spend guard. It shares the storing route's choice of control.
 """
 
 from __future__ import annotations
@@ -119,6 +114,7 @@ from quotemem.agent.settings import (
     RoutedEnvironment,
 )
 from quotemem.agent.spend import Asked, CheckSpend, Prices, SpendGuard
+from quotemem.agent.thinking import Control, Thinking
 from quotemem.core.calibration import Calibration
 from quotemem.core.clock import now_ms
 from quotemem.core.identity import canonical_json
@@ -132,6 +128,10 @@ from quotemem.core.model_identity import (
 from quotemem.core.settings import without_keys
 from quotemem.providers import call_log
 
+_CONTROL: Final = "quotemem_thinking_control"
+_COMPARE: Final = "quotemem_thinking_comparison"
+_REFUSED: Final = "quotemem_refused_controls"
+type _Destination = tuple[str, str, str]
 type Role = Literal["chat", "embedding"]
 type Part = Literal["chat", "judge", "embedding"]
 """Whose model a call asks: the judge's calls have the chat role."""
@@ -271,11 +271,6 @@ class ProviderHealth:
             health.calls += 1
             health.cancelled += 1
 
-    def record_refusal(self, role: Role) -> None:
-        """Record that the role's provider refused the ``thinking`` parameter."""
-        with self._lock:
-            self._roles[role].thinking_refused += 1
-
     def record_scrub(self, role: Role, replaced: int) -> None:
         """Count the texts scrubbing replaced in one outgoing request."""
         with self._lock:
@@ -344,9 +339,7 @@ class ProviderRoutes:
         scrub: Replace email addresses and phone numbers in outgoing texts.
         secrets: The matcher of the secret values no request carries (``KeptSecrets.wire``),
             read for each request; None where no user's text is sent (a provider check).
-        strict_thinking: The early check's view: a chat call the provider refuses for its
-            ``thinking`` parameter fails, and once that happened every later chat call is
-            refused locally, never sent without the parameter.
+        strict_thinking: Stop early checks when no control can turn off thinking.
     """
 
     chat: ChatEndpoint
@@ -362,8 +355,8 @@ class ProviderRoutes:
     prices: Prices = field(default_factory=Prices)
     calibration_dir: Path | None = None
     cache_calibration: bool = False
-    _thinking_refused: threading.Event = field(default_factory=threading.Event, repr=False)
-    """Set once the chat provider refused ``thinking`` (``off``); later calls omit it."""
+    _controls: dict[_Destination, Thinking] = field(
+        default_factory=dict[_Destination, Thinking], repr=False)
     _earlier: dict[tuple[bool, ChatModelProfile], ProviderRoutes] = field(
         default_factory=dict[tuple[bool, ChatModelProfile], "ProviderRoutes"], repr=False)
     """The routes before a change, by the chat model a call reads its replies by, the judge's or
@@ -383,16 +376,24 @@ class ProviderRoutes:
     def models(self) -> Models:
         return Models(self.chat, self.embedding, self.judge, self.prices)
 
-    def use(self, models: Models) -> None:
+    def check_view(self) -> ProviderRoutes:
+        """Share the model controls while keeping separate health and spending limits."""
+        spend = CheckSpend(self.spend) if isinstance(self.spend, SpendGuard) else None
+        return replace(self, spend=spend, health=ProviderHealth(), strict_thinking=True,
+                       _earlier={})
+
+    def use(self, models: Models, *, share: ProviderRoutes | None = None) -> None:
         """Send every later call to these models. The embedding model and the store's
         dimension never change here (``agent/provider_settings.py``)."""
         with self._turning:
             before = replace(self)
             self._earlier.update({(judged, self._profile(judged)): before
                                   for judged in (False, True)})
-            if (models.chat.base_url, models.chat.model) != (
-                    self.chat.base_url, self.chat.model):
-                object.__setattr__(self, "_thinking_refused", threading.Event())
+            active = {(endpoint.base_url, endpoint.model, models.chat.reasoning)
+                      for endpoint in (models.chat, models.judge) if endpoint is not None}
+            controls = share._controls if share is not None else {
+                key: value for key, value in self._controls.items() if key in active}
+            object.__setattr__(self, "_controls", controls)
             for name in ("chat", "embedding", "judge", "prices"):
                 object.__setattr__(self, name, getattr(models, name))
         if (before.chat, before.judge) != (models.chat, models.judge):
@@ -458,9 +459,17 @@ class ProviderRoutes:
             judge[0] if self.chat_endpoint(request) is self.judge else chat)
         self.spend.charge(role, usage, called)
 
-    def thinking_refused(self) -> bool:
-        """Whether the chat provider refused the ``thinking`` parameter."""
-        return self._thinking_refused.is_set()
+    def _thinking(self, endpoint: ChatEndpoint) -> Thinking:
+        key = endpoint.base_url, endpoint.model, self.chat.reasoning
+        with self._turning:
+            if key not in self._controls:
+                self._controls[key] = Thinking(bare=self.chat.reasoning == "none")
+            return self._controls[key]
+
+    def thinking_unavailable(self, part: str = "chat") -> bool:
+        """Whether this model has rejected or ignored every control."""
+        endpoint = self.chat if part == "chat" else self.judge if part == "judge" else None
+        return endpoint is not None and self._thinking(endpoint).unavailable
 
     def role(self, request: httpx.Request) -> Role:
         """The role of a request to a canonical endpoint.
@@ -487,11 +496,12 @@ class ProviderRoutes:
 
     def route_scrubbed(
         self, request: httpx.Request, *, thinking: bool = True, spent: float | None = None,
+        compare: Control | None = None, refused: tuple[Control, ...] = (),
     ) -> tuple[Role, str, httpx.Request, WireScrubbing | None]:
         """``route``, also returning the placeholders scrubbing issued (None when off).
 
-        ``thinking=False`` sends a chat call under ``high`` as ``off`` sends it: the
-        resend of a reasoning reply that was cut off or too slow. ``spent`` is the time in
+        A retry after a cut or late reasoning reply goes without thinking.
+        A comparison omits every thinking control. ``spent`` is the time in
         seconds earlier attempts of this call took, None for its first attempt; under
         ``high`` it comes off the time the core gave the call. A resend is told by
         ``spent`` being set, never by its value: Windows' monotonic clock ticks every
@@ -505,8 +515,9 @@ class ProviderRoutes:
         hidden: SecretScrubbing | None = None
         extraction: ExtractionTexts | None = None
         secret_count = 0
-        high = role == "chat" and self.chat.reasoning == "high"
-        left = _time_left(request, spent or 0.0) if high else None
+        control: Control | None = None
+        high = role == "chat" and self.chat.reasoning == "high" and not self.strict_thinking
+        left = _time_left(request, spent or 0.0) if high or spent is not None else None
         wait: float | None = None
         if high and thinking and not _thinking_off(payload):
             wait = _attempt_wait(self.chat.reasoning_wait, left)
@@ -527,7 +538,8 @@ class ProviderRoutes:
                 secret_count = hidden.replaced
             if scrubbing is not None:
                 _scrub_messages(payload, scrubbing)
-            payload = self._chat_payload(payload, thinking=thinking, endpoint=chat)
+            control = self._chat_payload(payload, thinking=thinking, endpoint=chat,
+                                         bare=compare is not None, refused=refused)
         else:
             endpoint = self.embedding
             base, canonical = self.embedding.base_url, CANONICAL_EMBEDDING_BASE_URL
@@ -550,9 +562,15 @@ class ProviderRoutes:
             headers.append(("Authorization", f"Bearer {endpoint.api_key}"))
         call_log.routed(provider_kind(endpoint.base_url), endpoint.model)
         extensions: Mapping[str, Any] = request.extensions
-        if wait is not None and _reasons(payload):
+        if refused:
+            extensions = {**extensions, _REFUSED: refused}
+        if compare is not None:
+            extensions = {**extensions, _COMPARE: compare}
+        elif control is not None:
+            extensions = {**extensions, _CONTROL: control}
+        if wait is not None:
             extensions = _read_wait(extensions, wait, shortened=True)
-        elif high and spent is not None and left is not None:
+        elif spent is not None and left is not None:
             extensions = _read_wait(extensions, max(1.0, left), shortened=False)
         outgoing = httpx.Request(
             request.method, base + str(request.url)[len(canonical):], headers=headers,
@@ -563,15 +581,22 @@ class ProviderRoutes:
             scrubbing, hidden, extraction)
         return role, logical, outgoing, wire
 
-    def refusal(self, role: Role, request: httpx.Request) -> httpx.Response | None:
+    def _uncontrolled(self, role: Role, outgoing: httpx.Request) -> bool:
+        """A strict check needs an actual control, even while none is still learning."""
+        sent = outgoing.extensions.get(_CONTROL)
+        return self.strict_thinking and role == "chat" and (
+            not isinstance(sent, Control) or not sent.name)
+
+    def refusal(self, role: Role, request: httpx.Request,
+                outgoing: httpx.Request) -> httpx.Response | None:
         """A local 429 when the spend guard refuses this call, a local 400 for a chat call of a
-        strict view whose provider refused ``thinking``, else None."""
-        if self.strict_thinking and role == "chat" and self._thinking_refused.is_set():
+        strict view with no remaining control, else None."""
+        if self._uncontrolled(role, outgoing):
             self.finished(role, request, "thinking_refused")
             call_log.refused("thinking_refused")
             return httpx.Response(400, json={"error": {
                 "code": "thinking_refused",
-                "message": "The provider does not take the thinking parameter",
+                "message": "No control is available to turn off thinking",
             }}, request=request)
         if self.spend is None or self.spend.admit(role):
             return None
@@ -581,9 +606,10 @@ class ProviderRoutes:
             "code": "spend_cap_reached", "message": "The daily provider spend cap is reached",
         }}, headers={"retry-after": str(self.spend.retry_after_seconds())}, request=request)
 
-    def _chat_payload(self, payload: dict[str, Any], *, thinking: bool = True,
-                      endpoint: ChatEndpoint | None = None) -> dict[str, Any]:
-        payload["model"] = (self.chat if endpoint is None else endpoint).model
+    def _chat_payload(self, payload: dict[str, Any], *, thinking: bool,
+                      endpoint: ChatEndpoint, bare: bool,
+                      refused: tuple[Control, ...]) -> Control | None:
+        payload["model"] = endpoint.model
         response_format = payload.get("response_format")
         if self.chat.structured_output == "json_object" and isinstance(response_format, dict):
             described = cast(dict[str, Any], response_format)
@@ -597,25 +623,18 @@ class ProviderRoutes:
                         schema, ensure_ascii=False, separators=(",", ":"), sort_keys=True,
                     ),
                 }, *messages]
-        reasoning = self.chat.reasoning
-        if reasoning == "high" and (not thinking or _thinking_off(payload)):
-            reasoning = "off"
-        if reasoning in ("off", "none"):
-            payload.pop("thinking", None)
-            payload.pop("reasoning_effort", None)
-            if reasoning == "off" and not self._thinking_refused.is_set():
-                payload["thinking"] = {"type": "disabled"}
-        elif reasoning == "high":
-            payload.pop("thinking", None)
-            if not self._thinking_refused.is_set():
-                payload["thinking"] = {"type": "enabled"}
-            payload["reasoning_effort"] = "high"
+        reasoning = "off" if self.strict_thinking else self.chat.reasoning
+        if reasoning in ("off", "none") or (
+                reasoning == "high" and (not thinking or _thinking_off(payload))):
+            return self._thinking(endpoint).apply(payload, high=False, bare=bare, refused=refused)
+        if reasoning == "high":
             bound = payload.get("max_tokens")
             answer = bound if type(bound) is int and bound > 0 else REASONING_ANSWER_TOKENS
             payload["max_tokens"] = answer + self.chat.reasoning_room
-        elif reasoning == "effort":
+            return self._thinking(endpoint).apply(payload, high=True)
+        if reasoning == "effort":
             payload.pop("thinking", None)
-        return payload
+        return None
 
     def reasoning_cut(self, role: Role, outgoing: httpx.Request,
                       response: httpx.Response) -> bool:
@@ -625,7 +644,7 @@ class ProviderRoutes:
         the core; its usage is still counted and charged, as the provider bills it.
         """
         if (role != "chat" or self.chat.reasoning != "high" or not response.is_success
-                or not _reasons_on_wire(outgoing)):
+                or not outgoing.extensions.get(_SHORTENED_WAIT)):
             return False
         try:
             values = cast(dict[str, Any], json.loads(response.content))
@@ -653,7 +672,7 @@ class ProviderRoutes:
         core's own wait running out on a call without thinking stays the core's timeout.
         """
         if (role != "chat" or self.chat.reasoning != "high"
-                or not isinstance(error, httpx.ReadTimeout) or not _reasons_on_wire(outgoing)
+                or not isinstance(error, httpx.ReadTimeout)
                 or not outgoing.extensions.get(_SHORTENED_WAIT)):
             return False
         # The provider may bill the unanswered call; no usage came back to price.
@@ -668,26 +687,35 @@ class ProviderRoutes:
         self._charge(role, request)
         self.health.record_cancel(role)
 
-    def refuses_thinking(self, role: Role, outgoing: httpx.Request,
-                         response: httpx.Response) -> bool:
-        """Whether this reply refused the ``thinking`` parameter routing added; learns it.
-
-        A 400 whose body names ``thinking``, to a chat call that sent it under ``off`` or
-        ``high`` (``high`` keeps sending ``reasoning_effort``),
-        means the provider does not take the parameter: every later call omits it, and
-        the caller sends this one again without it.
-        """
-        if (role != "chat" or self.chat.reasoning not in ("off", "high")
-                or response.status_code != 400
-                or b"thinking" not in response.content.lower()
-                or b'"thinking"' not in outgoing.content):
-            return False
-        if not self._thinking_refused.is_set():
-            self._thinking_refused.set()
-            self.health.record_refusal(role)
-        if not self.strict_thinking:
-            call_log.resent("thinking_refused")
-        return True
+    def retry(
+        self, role: Role, request: httpx.Request, outgoing: httpx.Request,
+        response: httpx.Response | None, started: float,
+    ) -> tuple[Role, str, httpx.Request, WireScrubbing | None] | None:
+        """Resend a cut or late reply, a named refusal or one unproven control."""
+        thinking = False
+        compare = None
+        refused: tuple[Control, ...] = outgoing.extensions.get(_REFUSED, ())
+        if response is not None and not self.reasoning_cut(role, outgoing, response):
+            sent = outgoing.extensions.get(_CONTROL)
+            if not isinstance(sent, Control) or (refusal := sent.rejection(response)) is None:
+                return None
+            choice = self._thinking(self.chat_endpoint(outgoing))
+            if refusal:
+                refused = (*refused, sent)
+                if choice.advance(sent, refusal):
+                    self.health.add(role, thinking_refused=1)
+                thinking = bool(outgoing.extensions.get(_SHORTENED_WAIT))
+            elif not self.strict_thinking and choice.compare(sent):
+                compare = sent
+            else:
+                return None
+        routed = self.route_scrubbed(request, thinking=thinking, compare=compare,
+                                     refused=refused, spent=time.monotonic() - started)
+        if self._uncontrolled(role, routed[2]):
+            return None
+        if response is not None and not response.is_success:
+            call_log.resent("thinking_comparison" if compare else "thinking_refused")
+        return routed
 
     def adapt(
         self, role: Role, logical: str, request: httpx.Request, response: httpx.Response,
@@ -741,6 +769,15 @@ class ProviderRoutes:
                 if refused:
                     self.health.add_secret(role, "secret_binding_refused", refused)
         counts.update(_usage(role, values, request))
+        if failure is None and role == "chat":
+            compared = response.request.extensions.get(_COMPARE)
+            sent = response.request.extensions.get(_CONTROL)
+            if isinstance(compared, Control):
+                if self._thinking(self.chat_endpoint(request)).advance(compared, ""):
+                    self.health.add(role, thinking_refused=1)
+            elif isinstance(sent, Control):
+                self._thinking(self.chat_endpoint(request)).observe(
+                    sent, values, counts.get("reasoning_tokens", 0))
         if "estimated_replies" in counts:
             call_log.estimated()
         self._charge(role, request, values.get("usage"))
@@ -1085,19 +1122,6 @@ def _thinking_off(payload: dict[str, Any]) -> bool:
     )
 
 
-def _reasons(payload: dict[str, Any]) -> bool:
-    """Whether a routed chat payload asks for reasoning at high effort."""
-    return payload.get("reasoning_effort") == "high" and not _thinking_off(payload)
-
-
-def _reasons_on_wire(outgoing: httpx.Request) -> bool:
-    try:
-        payload = json.loads(outgoing.content)
-    except ValueError:
-        return False
-    return isinstance(payload, dict) and _reasons(cast(dict[str, Any], payload))
-
-
 def _time_left(request: httpx.Request, spent: float) -> float | None:
     """The seconds the core gave this call, less ``spent``; None when it set no limit.
 
@@ -1205,7 +1229,7 @@ class RoutedClient(httpx.Client):
         routes = self.routes.of_call(request)
         started = time.monotonic()
         role, logical, outgoing, scrubbing = routes.route_scrubbed(request)
-        refused = routes.refusal(role, request)
+        refused = routes.refusal(role, request, outgoing)
         if refused is not None:
             return refused
         try:
@@ -1214,20 +1238,15 @@ class RoutedClient(httpx.Client):
                 left = _time_left(request, time.monotonic() - started)
                 response = command.send(outgoing, left)
             else:
-                response = self._attempt(routes, role, outgoing, **kwargs)
-            if response is not None and routes.refuses_thinking(
-                    role, outgoing, response) and not routes.strict_thinking:
-                response.close()
-                role, logical, outgoing, scrubbing = routes.route_scrubbed(
-                    request, spent=time.monotonic() - started)
-                response = self._attempt(routes, role, outgoing, **kwargs)
-            if response is None or routes.reasoning_cut(role, outgoing, response):
-                if response is not None:
-                    response.close()
-                role, logical, outgoing, scrubbing = routes.route_scrubbed(
-                    request, thinking=False, spent=time.monotonic() - started)
-                response = super().send(outgoing, **kwargs)
-                response.read()
+                while True:
+                    response = self._attempt(routes, role, outgoing, **kwargs)
+                    retry = routes.retry(role, request, outgoing, response, started)
+                    if retry is None:
+                        assert response is not None
+                        break
+                    if response is not None:
+                        response.close()
+                    role, logical, outgoing, scrubbing = retry
         except Exception as error:
             routes.finished(role, request, type(error).__name__)
             raise
@@ -1258,7 +1277,7 @@ class RoutedAsyncClient(httpx.AsyncClient):
         routes = self.routes.of_call(request)
         started = time.monotonic()
         role, logical, outgoing, scrubbing = routes.route_scrubbed(request)
-        refused = routes.refusal(role, request)
+        refused = routes.refusal(role, request, outgoing)
         if refused is not None:
             return refused
         unread = _Unread()
@@ -1270,19 +1289,15 @@ class RoutedAsyncClient(httpx.AsyncClient):
                 response = await command.send_async(outgoing, left)
                 unread.sent = False
             else:
-                response = await self._attempt(routes, role, outgoing, unread, **kwargs)
-            if response is not None and routes.refuses_thinking(
-                    role, outgoing, response) and not routes.strict_thinking:
-                await response.aclose()
-                role, logical, outgoing, scrubbing = routes.route_scrubbed(
-                    request, spent=time.monotonic() - started)
-                response = await self._attempt(routes, role, outgoing, unread, **kwargs)
-            if response is None or routes.reasoning_cut(role, outgoing, response):
-                if response is not None:
-                    await response.aclose()
-                role, logical, outgoing, scrubbing = routes.route_scrubbed(
-                    request, thinking=False, spent=time.monotonic() - started)
-                response = await self._read(outgoing, unread, **kwargs)
+                while True:
+                    response = await self._attempt(routes, role, outgoing, unread, **kwargs)
+                    retry = routes.retry(role, request, outgoing, response, started)
+                    if retry is None:
+                        assert response is not None
+                        break
+                    if response is not None:
+                        await response.aclose()
+                    role, logical, outgoing, scrubbing = retry
         except asyncio.CancelledError:
             if unread.sent:
                 routes.cancelled(role, request)

@@ -29,6 +29,8 @@
   var state = { status: null, previews: {}, ranges: {}, dates: {}, replies: {}, busy: {}, error: null };
   var slots = {};
   var timer = null;
+  var reading = null, lastRead = 0;
+  var IDLE_MS = 30000;
 
   // Whom an import is for: these are the conversations of the person the service runs for,
   // whoever's page is open. A service that names nobody asks for the page's user. A dataset is
@@ -39,12 +41,15 @@
   }
 
   function load() {
-    return QM.api.imports().then(function (doc) {
-      var before = running();
+    var request = reading = QM.api.imports();
+    return request.then(function (doc) {
+      if (reading !== request) { return; }
+      reading = null;
+      lastRead = performance.now();
+      var changed = state.status && importsChanged(state.status, doc);
       state.status = doc;
       state.error = null;
-      var now = running();
-      if (before.some(function (id) { return now.indexOf(id) < 0; })) {
+      if (changed) {
         // An import ended: its dataset may be new, and the memories shown may have grown.
         QM.loadUsers(true).then(null, function () { return null; });
         QM.emit("memories-changed");
@@ -54,6 +59,9 @@
       draw();
       schedule();
     }, function (error) {
+      if (reading !== request) { return; }
+      reading = null;
+      lastRead = performance.now();
       // A service that restarts comes back to its imports.
       if (state.status && error && error.status !== 404) { schedule(); return; }
       state.error = error;
@@ -61,20 +69,37 @@
     });
   }
 
-  function running() {
-    var ids = [];
-    ((state.status && state.status.sources) || []).forEach(function (source) {
-      (source.jobs || []).forEach(function (job) {
-        if (job.state === "running" || job.settling) { ids.push(job.job_id); }
-      });
-    });
-    return ids;
+  function jobs(doc) {
+    return (doc.sources || []).flatMap(function (source) { return source.jobs || []; });
   }
+  function running(job) { return job.state === "running" || job.settling; }
   function underWay(job) { return job.state === "running" || job.state === "paused"; }
+
+  /* An import can start and finish between looks. A preview changes no memories. */
+  function importsChanged(before, after) {
+    var old = new Map(jobs(before).map(function (job) { return [job.job_id, job]; }));
+    var changed = jobs(after).some(function (job) {
+      var previous = old.get(job.job_id);
+      old.delete(job.job_id);
+      return !running(job) && job.started_ms &&
+        (!previous || running(previous) || previous.state !== job.state);
+    });
+    return changed || Array.from(old.values()).some(running);
+  }
 
   function schedule() {
     if (timer !== null) { window.clearTimeout(timer); timer = null; }
-    if (running().length) { timer = window.setTimeout(load, 2000); }
+    if (jobs(state.status).some(running)) { timer = window.setTimeout(load, 2000); }
+  }
+
+  /* The shell's refresh also finds jobs started outside a visible panel. */
+  function checkImports() {
+    if (document.hidden || reading || timer !== null || performance.now() - lastRead < IDLE_MS) {
+      return;
+    }
+    if (Object.values(slots).some(function (slot) {
+      return document.contains(slot.body) && !slot.body.closest("[hidden]");
+    })) { load(); }
   }
 
   function sourceOf(host) {
@@ -1027,6 +1052,7 @@
       hooked = true;
       QM.on("lang", draw);
       QM.on("users", draw);
+      QM.on("overview", checkImports);
       QM.on("user", function () { state.previews = {}; state.ranges = {}; draw(); });
       /* A file that is dropped beside the row would take the browser away from the page. */
       ["dragover", "drop"].forEach(function (name) {

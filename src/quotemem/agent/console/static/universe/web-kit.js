@@ -38,7 +38,7 @@ import { EffectComposer } from "./three.js";
 import { RenderPass } from "./three.js";
 import { OutputPass } from "./three.js";
 import { ShaderPass } from "./three.js";
-import { COMIC, PIXEL, stageTime } from "./skin.js";
+import { COMIC, PIXEL, softwareGL, stageTime } from "./skin.js";
 import { ISLES } from "./skin.js";
 import { createBloom, phonePanels } from "./common.js";
 
@@ -59,7 +59,8 @@ const {
 /* The Cloud Isles skin: its palette (isles-skin.js) and the Memory web as a low-poly diorama of
    floating islands (isles.js), likewise only when that skin is on; every use sits behind ISLES. */
 const { ISLES_TYPE } = ISLES ? await import("./isles-skin.js") : {};
-const { createIslePlanet, setupIsleRenderer, isleFacing, isleRender, isleSoftwareGL } = ISLES ? await import("./isles.js") : {};
+const { createIslePlanet, setupIsleRenderer, isleFacing, isleRender } =
+  ISLES ? await import("./isles.js") : {};
 const ISLE_ICONS = ISLES ? await import("./isles-icons.js") : null; // the name plates' type icons
 
 export { THREE };
@@ -420,7 +421,7 @@ export function createStage(container, opts = {}) {
   let tier = QUALITY.high;
   let auto = !opts.quality || opts.quality === "auto";
   if (!auto && QUALITY[opts.quality]) { tier = QUALITY[opts.quality]; }
-  if (DIORAMA && auto && isleSoftwareGL(renderer)) { tier = QUALITY.low; } // the Cloud Isles skin: a software renderer starts low (no real-time shadows)
+  if (DIORAMA && auto && softwareGL(renderer.getContext())) { tier = QUALITY.low; }
   // the Parallel City look (opts.real): its scene costs what its pixels do, so it starts at medium and the
   // frame times move it up or down from there (opts.tiers, real-budget.js). Its plants and town are made
   // once, in full detail unless this is a phone, a small screen or a device with little memory

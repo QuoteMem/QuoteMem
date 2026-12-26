@@ -54,9 +54,10 @@ from quotemem.core.forget_left import (
     value_shown,
 )
 from quotemem.core.forget_match import chain_ties
+from quotemem.core.forget_parts import BEARER, RELATION, VALUE, Parts
 from quotemem.core.forget_reword import assigns_only
 from quotemem.core.forgotten_names import tie_of, user_tie
-from quotemem.core.privacy import naming_value
+from quotemem.core.privacy import clause_words, naming_value
 from quotemem.core.recall_agent import GENERIC, content_terms, request_sentences, word_stem
 from quotemem.core.statement import own_token, token_contained, token_seq, token_spans
 from quotemem.core.technical_types import ReadKind
@@ -138,8 +139,10 @@ class Facts:
     """The memories whose every value the request lists (``Proposal.listed``)."""
     protected: frozenset[str] = frozenset()
     """The previous clarification limited these memories to a smaller change."""
-    once: Mapping[str, frozenset[str]] = field(default_factory=dict[str, frozenset[str]])
-    """By memory that the parts reading found one detail in: what it says beside its bearer."""
+    once: Mapping[str, Parts] = field(default_factory=dict[str, Parts])
+    """The parts of each memory read as one indivisible detail."""
+    confirmed: frozenset[str] = frozenset()
+    """The pick called this the fact itself and four readers asked for it whole."""
     part: frozenset[str] = frozenset()
     """The memories the pick read and did not call the asked fact itself."""
     reached: frozenset[str] = frozenset()
@@ -958,15 +961,30 @@ def _tells_more(
 
 def _more_than_one_value(
     row: CandidateRow, asked: Sequence[str], terms: frozenset[str],
-    once: frozenset[str] = frozenset(),
+    once: Parts | None,
 ) -> bool:
     """Both accounts say more than the request and any one value. Where the parts reading found
     one detail (``once``), only what it left out and no name is another value."""
-    if once and not content_terms(row.statement) - terms - once - GENERIC - content_terms(
-            " ".join(row.names)):
-        return False
+    if once:
+        told = content_terms(" ".join(part.text for part in once.parts if part.kind != BEARER))
+        if told and not content_terms(row.statement) - terms - told - GENERIC - content_terms(
+                " ".join(row.names)):
+            return False
     return _tells_more(row.statement, row, asked, terms) and any(
         _tells_more(text, row, asked, terms) for text in _support_texts(row))
+
+
+def _field_of_one_value(row: CandidateRow, read: Parts, asked: str, *, by_value: bool) -> str:
+    """A field can stand in the bearer or the relation. Its value can still say more."""
+    if tuple(part.kind for part in read.parts) != (BEARER, RELATION, VALUE):
+        return ""
+    bearer, relation, value = read.parts
+    if (clause_words(bearer.text) and clause_words(relation.text)
+            or value.text != value.value
+            or by_value and not token_contained(value.value, asked)
+            or not by_value and _tells_more(value.text, row, (), frozenset())):
+        return ""
+    return read.statement.encode()[:value.start].decode()
 
 
 def _one_value_said(row: CandidateRow, asked: Sequence[str], terms: frozenset[str]) -> bool:
@@ -1031,20 +1049,22 @@ def _unsettled_detail(facts: Facts, divided: set[str]) -> set[str]:
         if key in facts.assigned or _one_value_said(row, named, terms):
             continue
         bearer = _bearer(row)
-        # What the versions of a memory share names its field: it is no second value, also where
-        # the request writes the field in another language.
+        # Shared words of versions and the field of a confirmed assignment name the thing.
         later = facts.rows.get(unit.followed_by) if unit.followed_by else None
-        versions = [*((later.statement,) if later else ()), *(text for _, text in row.earlier),
-                    *(facts.rows[mid].statement for mid in row.replaces if mid in facts.rows)]
-        if (facts.kind in (_ATTRIBUTE, _VALUE) and not versions
-                and _more_than_one_value(
-                    row, named, terms, facts.once.get(key, frozenset()))
+        labels = [*((later.statement,) if later else ()), *(text for _, text in row.earlier),
+                  *(facts.rows[mid].statement for mid in row.replaces if mid in facts.rows)]
+        once = facts.once.get(key)
+        if once and key in facts.confirmed and facts.kind in (_ATTRIBUTE, _VALUE):
+            if label := _field_of_one_value(row, once, asked, by_value=facts.kind == _VALUE):
+                labels.append(label)
+        if (facts.kind in (_ATTRIBUTE, _VALUE) and not labels
+                and _more_than_one_value(row, named, terms, once)
                 and not (facts.kind == _VALUE and _ends_in_value(
                     row, asked, terms, facts.record.words or asked))):
             found.add(key)
             continue
         values = [value for value in row.keywords if value not in bearer
-                  and not any(token_contained(value, version) for version in versions)
+                  and not any(token_contained(value, label) for label in labels)
                   and token_contained(value, row.statement) and not token_contained(value, asked)]
         if any(not token_contained(a, b) and not token_contained(b, a)
                for i, a in enumerate(values) for b in values[:i]):

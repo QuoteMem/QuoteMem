@@ -87,6 +87,7 @@ from quotemem.core.request_budget import (
     current_budget,
     request_budget,
 )
+from quotemem.core.settings import Snapshot, use
 from quotemem.decide.transport import provider_sender
 from quotemem.ingestion.add_read_index import AddReadIndexBuilder, recent_scopes
 from quotemem.ingestion.boundary import AddRequestV1, parse_add_request
@@ -458,6 +459,7 @@ class BenchRuntime:
         measurement: MeasurementCollector | None = None,
         inspection: RuntimeInspection | None = None,
         forget_factory: ForgetFactory | None = None,
+        start_settings: Snapshot | None = None,
         interactive: InteractiveSearch | None = None,
         concurrency: Concurrency = "bench",
         recorded_query: Callable[[str, str], str] | None = None,
@@ -502,9 +504,11 @@ class BenchRuntime:
         self._search_activity: SearchActivity | None = None
         self._inspection_done = False
         self._inspection_auth: BenchExactUserAuth | None = None
+        self._start_settings = start_settings
         self._stack = ExitStack()
         self._bootstrap_resources = WorkspaceBootstrapResources()
         self.opening_progress: Callable[[str], None] | None = None
+        self.opening_rows: Callable[[int], None] | None = None
         self.opening_answer: ProviderAnswer | None = None
         """Makes the opening's provider call (``open_initialized_workspace``'s ``answered``);
         ``agent serve`` asks again while the provider is away."""
@@ -667,13 +671,16 @@ class BenchRuntime:
         tune_collector()
         published = self._concurrency == "interactive"
         try:
+            if self._start_settings is not None:
+                self._stack.enter_context(use(self._start_settings))
             with cache_budgets(
                 INTERACTIVE_ROW_CACHE_BYTES, INTERACTIVE_ROW_BINDING_BYTES,
             ) if published else nullcontext():
                 ready = self._stack.enter_context(open_initialized_workspace(
                     self._root, self._config, self._environment, client=self._client,
                     owner=self._owner, resources=self._bootstrap_resources,
-                    progress=self.opening_progress, answered=self.opening_answer,
+                    progress=self.opening_progress, row_progress=self.opening_rows,
+                    answered=self.opening_answer,
                     async_client_factory=self._async_client_factory,
                 ))
             self._workspace = ready

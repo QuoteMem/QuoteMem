@@ -14,7 +14,6 @@ functions here what they come to, and counts nothing itself.
 
 from __future__ import annotations
 
-import os
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -30,7 +29,7 @@ from quotemem.core.forget_consent import (
     VOTE_UNSURE,
     EffectAnswer,
 )
-from quotemem.core.settings_table import start_value
+from quotemem.core.settings import active
 from quotemem.decide.records import DecisionName, ReasonName
 
 type DecisionKind = DecisionName
@@ -316,12 +315,12 @@ SMALLER: Final = "smaller"
 
 def tie_policy() -> TiePolicy:
     """What an even ballot takes. Default: a supported smaller change."""
-    return cast(TiePolicy, start_value("forget_tie", os.environ))
+    return cast(TiePolicy, active()["forget_tie"].value)
 
 
 def whole_threshold() -> Literal[2, 3]:
     """The experimental two-vote threshold takes precedence over a tie rule."""
-    return 2 if start_value("forget_whole_threshold", os.environ) == "2" else 3
+    return 2 if active()["forget_whole_threshold"].value == "2" else 3
 
 
 def whole_allowed(votes: Sequence[str]) -> bool:

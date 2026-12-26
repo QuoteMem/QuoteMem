@@ -260,6 +260,9 @@ class LocalModel:
                     self._start()
                 except BaseException as error:
                     self._stop()
+                    if isinstance(error, QuoteMemError | OSError):
+                        code = error.exit_code if isinstance(error, _StartFailure) else None
+                        service_log.fault(Place.LOCAL_MODEL, error, told=True, exit_code=code)
                     if isinstance(error, OSError):
                         raise QuoteMemError("provider_unavailable",
                                             "Cannot start the local embedding server") from None
@@ -329,7 +332,6 @@ class LocalModel:
         except QuoteMemError as error:
             # Why, for the person at the terminal. The caller only learns that it failed.
             say(in_words(error), error=True)
-            service_log.fault(Place.LOCAL_MODEL, error, told=True)
             raise httpx.ConnectError("Local embedding server unavailable") from None
         timeout = self.timeout
         if remaining is not None:
@@ -348,6 +350,15 @@ class LocalModel:
         return await asyncio.to_thread(self.send, request, remaining)
 
 
+class _StartFailure(QuoteMemError):
+    """A supervisor refusal with the server's exit status, if it started."""
+
+    def __init__(self, reason: str, exit_code: int | None) -> None:
+        super().__init__("provider_unavailable", "The local embedding server did not start: "
+                         f"{reason}. {OTHER_SERVER}")
+        self.exit_code = exit_code
+
+
 def _answer(worker: subprocess.Popen[bytes], seconds: float) -> int:
     """The supervisor's number. Its refusal is raised with the ways out of it."""
     output = worker.stdout
@@ -360,6 +371,6 @@ def _answer(worker: subprocess.Popen[bytes], seconds: float) -> int:
         raise QuoteMemError("provider_unavailable", "Local model startup timed out") from None
     if line.isdigit():
         return int(line)
-    reason = line.partition(" ")[2] or "it said nothing"
-    raise QuoteMemError("provider_unavailable", f"The local embedding server did not start: "
-                        f"{reason}. {OTHER_SERVER}")
+    head, _, reason = line.partition(" ")
+    code = int(head.removeprefix("failed:")) if head.startswith("failed:") else None
+    raise _StartFailure(reason or "it said nothing", code)

@@ -88,7 +88,7 @@ from quotemem.core.statement import (
     token_seq,
     token_spans,
 )
-from quotemem.core.written_names import misspelt_in
+from quotemem.core.written_names import fold, latin_words, misspelt_in, near_spelling
 from quotemem.decide.policy import (
     as_votes,
     at_most,
@@ -373,6 +373,27 @@ def standing(quotes: Iterable[_Quote], forms: Sequence[str]) -> tuple[QuoteSpanV
         part for span, text in quotes for form in forms
         for match in value_pattern(form).finditer(text)
         if (part := _within(span, text, *match.span())) is not None)
+
+
+def _quoted_spelling(
+    row: CandidateRow, name: str, quotes: Sequence[_Quote], known: Set[str],
+) -> tuple[QuoteSpanV1, ...]:
+    """A quote identical to the statement except for the spelling of one bound name."""
+    matches = list(value_pattern(name).finditer(row.statement))
+    if len(matches) != 1:
+        return ()
+    low, high = matches[0].span()
+    before, after = row.statement[:low], row.statement[high:]
+    found: list[QuoteSpanV1] = []
+    for span, text in quotes:
+        if not text.startswith(before) or not text.endswith(after):
+            continue
+        end = len(text) - len(after)
+        word = text[low:end]
+        if (fold(word) not in known and near_spelling(word, name)
+                and (part := _within(span, text, low, end)) is not None):
+            found.append(part)
+    return _merged(found)
 
 
 def old_words(quotes: Iterable[_Quote], value: str | None,
@@ -1023,10 +1044,14 @@ class _Builder:
             return _merged(told) if told or not quotes else None
         if quotes and not told:
             borne = _names_borne(self._rows.values())
-            names = set(row.names).union(*(borne.get(who, set())
-                                          for who in (row.entity_id, *row.about)))
+            bearers = {row.entity_id, *row.about} - {USER, ""}
+            names = set(row.names).union(*(borne.get(who, set()) for who in bearers))
             if names.intersection(forms) and not names.issuperset(forms):
                 return None
+            if len(bearers) == 1 and not row.maybe and len(forms) == 1 and forms[0] in names:
+                known = {fold(word) for other in self._rows.values()
+                         for name in (*other.names, *other.labels) for word in latin_words(name)}
+                return _quoted_spelling(row, forms[0], quotes, known)
         return told
 
     def _left_out(self, row: CandidateRow, after: str) -> list[str]:

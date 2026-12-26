@@ -163,6 +163,8 @@ from quotemem.store.consent import REFUSALS
 from quotemem.store.entity_ops import TxnRows
 from quotemem.store.erasure_gate import gate_for
 from quotemem.store.forget_admission import (
+    carried_words,
+    forbidden_words,
     forgotten_keywords,
     names_another,
     names_apart,
@@ -389,10 +391,10 @@ class StatementPrepare(StatementForgetBase):
         request: MemoryForgetStatementPrepareRequestV1,
         reservation: _RequestReservation | None,
     ) -> MemoryForgetStatementPreparedV1 | StatementPlanReplay:
-        """Accept a draft only while its read generation, epoch and heads still stand.
+        """Accept a draft only while its read generation and epoch still stand.
 
         Wait for the scope to be unheld before building. Retry if a forget changed the
-        scope or a candidate moved, unless the request already has a winning plan.
+        scope, unless the request already has a winning plan.
         """
         for attempt in range(PREPARE_ATTEMPTS):
             if attempt and replay is not None and (existing := replay()) is not None:
@@ -408,7 +410,7 @@ class StatementPrepare(StatementForgetBase):
                 with self._writer.write_scope():
                     if replay is not None and (winner := replay()) is not None:
                         return winner
-                    if self._marks(scope) != noted or not self._at_heads(scope, draft.candidates):
+                    if self._marks(scope) != noted:
                         return None
                     # Even an empty result writes a handled marker. Reject a
                     # competing turn before that write, under the same lock
@@ -427,7 +429,7 @@ class StatementPrepare(StatementForgetBase):
                                 ledger.keep_turn(scope.scope_id, turn.binding, reservation.issued)
                         except LedgerError as error:
                             raise QuoteMemError("operation_conflict", str(error)) from error
-                    answer = draft.publish()
+                    answer = draft()
                     if (reservation is not None and self._epoch(scope) >= 0
                             and isinstance(answer, MemoryForgetStatementPreparedV1)
                             and answer.status in (NOTHING_MATCHED, WHICH_ONE)):
@@ -435,12 +437,7 @@ class StatementPrepare(StatementForgetBase):
                             scope, request, reservation, read_seq, answer)
                     return answer
 
-            # The span intent acquires the erasure turn before taking the Writer mutex.
-            if draft.needs_span_intent:
-                prepared = self._owner._in_turn(  # pyright: ignore[reportPrivateUsage]
-                    scope, True, accept)
-            else:
-                prepared = accept()
+            prepared = accept()
             if prepared is not None:
                 return prepared
         raise QuoteMemError("erasure_in_progress", "Forgets of the scope kept changing the plan")
@@ -531,19 +528,6 @@ class StatementPrepare(StatementForgetBase):
             forget_hooks.prepared(facts)
         return prepared
 
-    def _at_heads(
-        self, scope: ScopeV1, candidates: Sequence[ForgetStatementCandidateV1 | _Candidate],
-    ) -> bool:
-        """Whether every candidate a plan read is still at the head it read."""
-        writer = self._writer
-        with writer.write_scope():
-            for row in candidates:
-                item = writer.get_row("item", row.memory_id)
-                if item is None or item["scope_id"] != scope.scope_id or (
-                        item["current_revision_id"] != row.revision_id):
-                    return False
-        return True
-
     def _initial_picks(
         self, statement: str, candidates: Sequence[_Candidate], pick: ForgetPickV1 | None,
         corrections: set[str],
@@ -592,9 +576,9 @@ class StatementPrepare(StatementForgetBase):
             # the core before a preview can name anything for confirmation.
             if self._writer.get_row("control", control_id(f"scope:{scope.scope_id}")) is not None:
                 raise QuoteMemError("service_unhealthy", "A forget requires a request record")
-            return _StatementDraft((), lambda: MemoryForgetStatementPreparedV1(
+            return lambda: MemoryForgetStatementPreparedV1(
                 status=NOTHING_MATCHED, confirmation=None, expires_at=None,
-                candidates=[], decision=None))
+                candidates=[], decision=None)
         # Locals declared up front (annotation only) so strict Pyright need not re-infer them
         # through the rewording loop; condition subjects stay inferred, as declaring them is slower.
         statement: str
@@ -628,7 +612,7 @@ class StatementPrepare(StatementForgetBase):
         asked = ((reading.statement,) if reading is not None else self.asked_words(
             request.model_copy(update={"request_key": None}), scope))
         if reading is None and declines_forget(request.statement, asked):
-            return _StatementDraft((), _not_requested)
+            return _not_requested
         statement = asked[0] if len(asked) == 1 else request.statement
         # Taken with the words it is said of: no later step asks the reader for it again.
         part_context = (_part_context(reading.sentence.text, bool(reading.scope))
@@ -830,7 +814,7 @@ class StatementPrepare(StatementForgetBase):
         detail = self._detail(scope, statement, words, targets, given_names,
                               uncertain=uncertain, within=within)
         # A request for an old value takes the values a later one replaced, and one for a
-        # person as a whole every memory of that one person (`_old_values`, `_whole_people`).
+        # person as a whole every memory of that one person (`_old_values`, `_whole_of`).
         old_rows, old_calls, holding = (previous, 0, []) if plain(previous) else self._old_values(
             scope, [(statement, candidates, words if tells_new(words) else request.statement)],
             sender)
@@ -1541,7 +1525,7 @@ class StatementPrepare(StatementForgetBase):
                 bundled=row.memory_id in judged_parts,
                 excluded=excluded.get(index)) for index, row in enumerate(candidates)),
             reviewed=(*start.sentences, *(e.span for e in judged if not e.voteless)),
-            checked=places_checked(start.sentences, judged),
+            checked=places_checked(start.sentences, judged, unread),
             judged=tuple(ForgetStatementSpanV1(
                 evidence_id=entry.span.evidence_id, byte_start=entry.span.byte_start,
                 byte_end=entry.span.byte_end, text=entry.text, role=entry.role,
@@ -1718,7 +1702,7 @@ class StatementPrepare(StatementForgetBase):
                                      statement_seq=plan.read_seq)
             return answer
 
-        return _StatementDraft((), publish_open)
+        return publish_open
 
     def prepare_picked(
         self, scope: ScopeV1, grant: PrincipalGrant,
@@ -1763,7 +1747,7 @@ class StatementPrepare(StatementForgetBase):
             reservation=None if request.request_key is None else _RequestReservation(
                 from_add, turn, issued, add_id, statement))
         with self._writer.write_scope():
-            return draft.publish()
+            return draft()
 
     def _shown_sentences(
         self, plan: _Proposed, spans: Sequence[QuoteSpanV1],
@@ -1838,15 +1822,15 @@ class StatementPrepare(StatementForgetBase):
                 evidence = request.client_session_id, part["request_id"], part["ordinal"]
                 for linked, sources in core.link(scope, {turn.binding: evidence}):
                     if linked.id == record:
-                        spans = _with_names(spans, sources)
+                        spans = list(dict.fromkeys((*spans, *sources)))
         wordings = core.shown_wordings(scope, record, plan.wordings)
         if not going and not spans:
             # Only wordings go and no word of theirs can still be taken out of a message: a
             # confirmation has nothing to withhold, so the request ends and takes nothing.
             core.dismiss(scope, record)
-            return _StatementDraft((), lambda: MemoryForgetStatementPreparedV1(
+            return lambda: MemoryForgetStatementPreparedV1(
                 status="nothing_matched", confirmation=None, expires_at=None,
-                candidates=read, decision=plan.decision, calls=calls, earlier=plan.earlier))
+                candidates=read, decision=plan.decision, calls=calls, earlier=plan.earlier)
         # The confirmation checks the heads of what it shows and of nothing else.
         refs = [ForgetStatementCandidateRefV1(memory_id=row.memory_id, revision_id=row.revision_id)
                 for row in shown if row.memory_id][:MAX_FORGET_CANDIDATES]
@@ -1961,7 +1945,7 @@ class StatementPrepare(StatementForgetBase):
             return accepted if series is None else Selection(series, going, 0, record).offer(
                 scope, grant, accepted)
 
-        return _StatementDraft((), publish)
+        return publish
 
     def _quoting_targets(
         self, scope: ScopeV1, statement: str, words: str, spans: Sequence[QuoteSpanV1],
@@ -2248,7 +2232,7 @@ class StatementPrepare(StatementForgetBase):
             # A name asked goes whole, as does everything about someone: the memories still
             # showing a bare name taken as the asked name's residue go with it ("小红 is a
             # teacher." beside "小红 is 小明's wife." for "忘掉小明老婆的名字"), as the cascade
-            # takes them (`_cascade`).
+            # takes them.
             holders += [row for row in self._name_holders(
                 scope, self._names(scope, sorted(taken_names)),
                 cover=[*spans, *(span for row in self._rows(scope, list(targets))
@@ -2367,90 +2351,6 @@ class StatementPrepare(StatementForgetBase):
                                         skip=set(targets), within=within):
             return None
         return detail
-
-    def _prepare_quoted_choice(
-        self, scope: ScopeV1, grant: PrincipalGrant, request: MemoryForgetStatementPrepareRequestV1,
-        memory_id: str, revision_id: str, *, retained: str, commands: Sequence[QuoteSpanV1] = (),
-    ) -> MemoryForgetStatementPreparedV1:
-        """Publish the selected quote edit under the same read and intent checks."""
-        handled = self._handled_key(scope, request.client_session_id, request.statement)
-
-        def refuse() -> MemoryForgetStatementPreparedV1:
-            return MemoryForgetStatementPreparedV1(
-                status=NOTHING_MATCHED, confirmation=None, expires_at=None,
-                candidates=[], decision=None)
-
-        def draft() -> _StatementDraft:
-            edit = self._choice_edit(scope, request.statement, memory_id, revision_id)
-            if not edit or edit[1] is not None:
-                return _StatementDraft((), refuse)
-            cut, _ = edit
-            wording = cut.wordings[memory_id]
-            if wording.statement != retained:
-                return _StatementDraft((), refuse)
-            spans, seed, approved = cut.spans, cut.seed, [wording]
-            head = self._current_heads(scope)[memory_id]
-            row = ForgetStatementCandidateV1(
-                memory_id=memory_id, revision_id=revision_id, statement=head.statement,
-                role=PART, target=False)
-
-            if commands:
-                spans = list(dict.fromkeys([*spans, *self._unwithheld(commands)]))
-                lost, _ = self._owner.preview_plan(
-                    scope, [], restating=spans, seed=seed, rewordings=approved, cascade=True)
-                if any(mid != memory_id or gone for mid, gone in lost):
-                    return _StatementDraft((), refuse)
-            candidates = [row]
-            shown = self._quote_texts(spans)
-
-            def publish() -> MemoryForgetStatementPreparedV1 | StatementPlanReplay:
-                seq, epoch = self._commit_seq(), self._epoch(scope)
-                intent = self._owner.prepare_spans(
-                    scope, grant, session_id=request.client_session_id, spans=spans,
-                    seed=seed, enforces=self.source_before, rewordings=approved)
-                expires, span_intent = intent.expires_at, intent.intent_key
-                read = [ForgetStatementCandidateRefV1(
-                    memory_id=r.memory_id, revision_id=r.revision_id) for r in candidates]
-                binding = self._binding(
-                    scope, grant, request.client_session_id, request.request_id, [], read,
-                    epoch, expires, spans=spans, span_intent=span_intent)
-                confirmation = MemoryForgetStatementRequestV1(
-                    schema_version=1, user_id=request.user_id,
-                    client_session_id=request.client_session_id, request_id=request.request_id,
-                    targets=[], candidates=read, erase_epoch=epoch, expires_at=expires,
-                    plan_binding=binding, spans=spans, span_intent=span_intent)
-                kept = self._remember_kept(
-                    scope, binding, expires, {memory_id}, [], write=False,
-                    listed={r.memory_id for r in candidates} if retained else frozenset(),
-                    words=ForgetPlanWordsV1(statement=self._writer.withheld_seal().seal_words(
-                        scope.scope_id, str(binding), request.statement)) if retained else None,
-                    rewordings=[ForgetRewordPlanV1(
-                        memory_id=memory_id, base_digest=wording.base_digest,
-                        statement=wording.statement, support=[list(g) for g in wording.support],
-                        keywords=list(wording.keywords))])
-                prepared = MemoryForgetStatementPreparedV1(
-                    status="confirmation_required", confirmation=confirmation,
-                    expires_at=expires, candidates=candidates, decision=None,
-                    affected=[ForgetStatementAffectedV1(
-                        memory_id=memory_id, effect="reworded", statement=wording.statement)],
-                    spans=[ForgetStatementSpanV1(
-                        evidence_id=q.evidence_id, byte_start=q.byte_start,
-                        byte_end=q.byte_end, text=value, role=None, target=True)
-                        for q, value in zip(spans, shown, strict=True)])
-                accepted = self._publish_statement(
-                    scope, request, prepared, kept, read_seq=seq, handled=handled,
-                    facts=None, reservation=None)
-                self._wording_cache[scope.scope_id, str(binding)] = tuple(approved)
-                while len(self._wording_cache) > PHRASE_CACHE:
-                    self._wording_cache.pop(next(iter(self._wording_cache)))
-                return accepted
-
-            return _StatementDraft(candidates, publish, needs_span_intent=True)
-
-        with gate_for(self._writer).operation(scope.scope_id, [handled]):
-            result = self._unraced(scope, draft, replay=None, request=request, reservation=None)
-        assert isinstance(result, MemoryForgetStatementPreparedV1)
-        return result
 
     def _corrected_code(
         self, scope: ScopeV1, statement: str, candidates: Sequence[_Candidate],
@@ -2694,14 +2594,22 @@ class StatementPrepare(StatementForgetBase):
             *(row.statement for row in self._rows(scope, list(stones_of))), *words]))
         stones = [(statement, terms) for statement in forgotten
                   if len(terms := content_terms(statement)) >= CHAT_SCAN_SHARED]
-        rows = [row for row in current if row.memory_id not in named]
-        said = grouped_quotes(self._writer, (row.quotes for row in rows),
-                              whole=(scope.scope_kind, scope.scope_id))
+        if not stones:
+            return []
         withheld = by_message_part(held)
-        return [row for row, texts in zip(rows, said, strict=True)
-                if (any(_overlaps(span, withheld.get(span.evidence_id, ()))
-                        for span in row.quotes)
-                    or forgotten_keywords(row.statement, row.keywords, forgotten, texts))
+        forbidden = forbidden_words(forgotten)
+        rows: list[tuple[_Candidate, bool]] = []
+        for row in current:
+            if row.memory_id in named:
+                continue
+            touched = any(_overlaps(span, withheld.get(span.evidence_id, ()))
+                          for span in row.quotes)
+            if touched or not carried_words(row.statement, row.keywords).isdisjoint(forbidden):
+                rows.append((row, touched))
+        said = grouped_quotes(self._writer, (row.quotes for row, _ in rows),
+                              whole=(scope.scope_kind, scope.scope_id))
+        return [row for (row, touched), texts in zip(rows, said, strict=True)
+                if (touched or forgotten_keywords(row.statement, row.keywords, forgotten, texts))
                 and any(_restates(row.statement, [terms]) and support_words(
                     row.statement) & _said(statement, row.statement,
                                            modifier=self._modifier(words))
@@ -3104,13 +3012,7 @@ def _linked(pick: ForgetPickV1 | None, rows: Sequence[_Candidate]) -> list[str]:
             or told.get(f"role:{index}", set[str]()) & _PARTS]
 
 
-@dataclass(frozen=True, slots=True)
-class _StatementDraft:
-    """Candidates to recheck and the work to do once their read is accepted."""
-
-    candidates: Sequence[ForgetStatementCandidateV1 | _Candidate]
-    publish: Callable[[], MemoryForgetStatementPreparedV1 | StatementPlanReplay]
-    needs_span_intent: bool = False
+type _StatementDraft = Callable[[], MemoryForgetStatementPreparedV1 | StatementPlanReplay]
 
 
 @dataclass(frozen=True, slots=True)

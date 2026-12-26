@@ -28,6 +28,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { removeFile } from './core/files.mjs';
 import { HookMemory, SERVICE_RELEASE, endBy, fileSink, forgetWaitWithin, homeDir, makeLog, processStartedAt, resolveSettings, settleLaunches, sha16 } from './core/index.mjs';
 
 const HOST = 'codex';
@@ -119,7 +120,7 @@ function pruneMarkers(settings) {
   try {
     for (const name of fs.readdirSync(dir)) {
       const file = path.join(dir, name);
-      if (Date.now() - fs.statSync(file).mtimeMs > MARKER_KEEP_MS) fs.unlinkSync(file);
+      if (Date.now() - fs.statSync(file).mtimeMs > MARKER_KEEP_MS) removeFile(file);
     }
   } catch {
     // nothing to prune
@@ -157,7 +158,11 @@ export async function handle(event, input, { env = process.env } = {}) {
   // A prompt waits for a queued forget only as long as its guard leaves room
   // for the recall. idleWait: a chat's last turns are saved once it has been
   // idle for QUOTEMEM_IDLE_FLUSH_MS, by a background flusher that waits.
-  const memory = new HookMemory({ settings, log, host: HOST, label: 'Codex plugin', env, forgetWaitMs: forgetWaitWithin(GUARD_MS.UserPromptSubmit, settings), idleWait: true, listFolder: true, keepsTranscript: true });
+  const memory = new HookMemory({
+    settings, log, host: HOST, label: 'Codex plugin', env,
+    forgetWaitMs: forgetWaitWithin(GUARD_MS.UserPromptSubmit, settings),
+    idleWait: true, listFolder: true, keepsTranscript: true, mcpInstructions: true,
+  });
   idleArm = () => memory.armIdle();
 
   if (event === 'flush') {

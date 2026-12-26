@@ -169,15 +169,16 @@ class GroupedForget:
             raise QuoteMemError("erasure_in_progress", "A forget is already in progress")
 
     def prepare(self, request: MemoryManyPrepareV1) -> MemoryManyPreparedV1:
+        from quotemem.service.forget_statement import selection_messages
+
         service = self.service
         scope, grant = service._scope(request.user_id)
         marks = service._owner.wait_unheld(scope), service._epoch(scope)
         with self.store.locked():
             self._check(scope, request)
         try:
-            # Every member's plan reads the same messages: one operation derives each
-            # sentence's readings once for all of them (``privacy_epoch.operation``).
-            with privacy_epoch.operation():
+            with privacy_epoch.operation(), selection_messages(
+                    self.writer, scope, len(request.memory_ids)):
                 return self._prepare(scope, grant, request, marks)
         except QuoteMemError:
             with self.store.locked():
@@ -412,7 +413,7 @@ class GroupedForget:
                     raise QuoteMemError("operation_conflict", "The confirmation changed")
                 payload = self._open(key, record)
                 if record.result or record.remains:
-                    return MemoryManyResponseV1.model_validate_json(payload)
+                    return self._report(scope, MemoryManyResponseV1.model_validate_json(payload))
                 work = _Selection.model_validate_json(payload)
                 if record.started is None:
                     now = self.service._now()
@@ -421,13 +422,21 @@ class GroupedForget:
                         raise QuoteMemError("intent_expired", "Prepare the selection again")
                     if work.epoch != self.service._epoch(scope):
                         raise QuoteMemError("operation_conflict", "The scope changed")
-                    self.series.previews.accept(scope, work.request, request.selection)
                     record = record.model_copy(update={"started": now})
+                    self.series.previews.accept(scope, work.request, request.selection,
+                                                series=(key, record))
                     version += 1
-                    self.store.write([(key, record, version)])
                 self._hold(key, work)
             self.service._purge_early(scope)
-            return self._run(scope, key, version, record, work, answering_add=answering_add)
+            answer = self._run(scope, key, version, record, work, answering_add=answering_add)
+            return self._report(scope, answer)
+
+    def _report(self, scope: ScopeV1, answer: MemoryManyResponseV1) -> MemoryManyResponseV1:
+        if answer.account and answer.status == INCOMPLETE and any(
+                self.series.reviewing(scope, row.memory_id) for row in answer.outcomes):
+            return answer.model_copy(update={
+                "account": answer.account.model_copy(update={"review_pending": True})})
+        return answer
 
     def again(self, request: MemoryManyConfirmV1) -> MemoryManyResponseV1:
         """The stored answer after a later sweep took values wherever they stood: of the places
@@ -449,9 +458,9 @@ class GroupedForget:
             outcomes.append(outcome.model_copy(update={
                 "remains": remains, "status": INCOMPLETE if remains else VERIFIED}))
         clear = account.complete and all(row.status == VERIFIED for row in outcomes)
-        return answer.model_copy(update={
+        return self._report(scope, answer.model_copy(update={
             "status": VERIFIED if clear else INCOMPLETE, "outcomes": outcomes,
-            "account": account.public})
+            "account": account.public}))
 
     def _run(self, scope: ScopeV1, key: str, version: int, record: ForgetSeriesV1,
              work: _Selection, *, answering_add: bool) -> MemoryManyResponseV1:

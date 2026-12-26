@@ -16,7 +16,8 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence, Set
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from itertools import batched
+from typing import TYPE_CHECKING, Any
 
 from quotemem.core.entities import given_naming
 from quotemem.core.forget_match import asks_name, command_body, nickname_request
@@ -40,6 +41,7 @@ from quotemem.service.forget_after import STILL_MENTIONS
 from quotemem.service.forget_core import asked_words
 from quotemem.service.forget_evidence import readable_pieces
 from quotemem.service.forget_messages import MESSAGE
+from quotemem.store.indexed import MAX_PAGE_SIZE
 
 if TYPE_CHECKING:
     from quotemem.core.entities import QuoteSpanV1
@@ -102,8 +104,7 @@ def told_later(forget: StatementForget, scope: ScopeV1,
     if record.origin != PERSON or not bound or place is None or asked_to is None:
         return {}
 
-    def later(quote: QuoteSpanV1) -> bool:
-        part = forget._writer.get_row("evidence", quote.evidence_id)
+    def later(quote: QuoteSpanV1, part: Mapping[str, Any] | None) -> bool:
         if part is None or part["role"] != MESSAGE_ROLE_USER:
             return False
         if (part["session_id"], part["request_id"]) != place[:2]:
@@ -114,8 +115,20 @@ def told_later(forget: StatementForget, scope: ScopeV1,
         ends = (base + len(text[:end].encode()) for _, end in request_sentences(text))
         return quote.byte_start >= next((end for end in ends if end >= asked_to), asked_to)
 
-    return {memory_id: tuple(head.quote_spans) for memory_id, head in forget._stored(scope)
-            if head.quote_spans and all(map(later, head.quote_spans))}
+    stored = forget._stored(scope)
+    quoted: dict[str, list[QuoteSpanV1]] = {}
+    for _, head in stored:
+        for quote in head.quote_spans:
+            quoted.setdefault(quote.evidence_id, []).append(quote)
+
+    writer = forget._writer
+    after: set[QuoteSpanV1] = set()
+    for page in batched(quoted, MAX_PAGE_SIZE):
+        parts = writer.scope_messages().rows(writer, page)
+        for key, part in zip(page, parts, strict=True):
+            after.update(quote for quote in quoted[key] if later(quote, part))
+    return {memory_id: tuple(head.quote_spans) for memory_id, head in stored
+            if head.quote_spans and after.issuperset(head.quote_spans)}
 
 
 def outside(spans: Iterable[QuoteSpanV1],

@@ -53,6 +53,23 @@ Press play to see when each person joins.
   <img src="https://raw.githubusercontent.com/QuoteMem/QuoteMem/main/docs/images/demo-061-universe.webp" width="800" alt="The Memory universe playing time: your trace runs through the middle, each person is a lane beside it, each memory a notch, and new people rise from the memories that brought them in.">
 </p>
 
+## Walk and drive in Parallel City
+
+Turn on **Free walk** and step into the street. The people and pets in
+your memories walk up to you. Talk to them, take a car for a drive, or
+browse recent memories in the library.
+
+| Key | Action |
+|---|---|
+| <kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd> or arrow keys | Walk, or drive and steer |
+| Hold <kbd>Shift</kbd> | Run, or drive faster |
+| <kbd>E</kbd> | Talk, get in a car, sit down or buy a coffee |
+| <kbd>M</kbd> | Open the area map |
+| Drag | Look around |
+| <kbd>Esc</kbd> | End the walk |
+
+Walking and driving need a keyboard.
+
 ## Build your own square in Parallel City
 
 On a wide screen, choose **Place**, paste the coordinates of a real
@@ -162,6 +179,12 @@ Run `quotemem open`, or click the QuoteMem icon in the taskbar or menu bar.
 - **See which agents are active** and what each one did recently.
 - **Inspect every memory**: its quotes and its history. Add, correct or
   forget by hand.
+- **Bring in past chats** with **Import chats** on the Memories page. It reads
+  ChatGPT, Claude and Telegram exports or
+  [your own JSON or CSV file](https://github.com/QuoteMem/QuoteMem/blob/main/docs/chat-file.md),
+  and shows a preview first.
+- **Pick a figure** for yourself, a person or a pet from the small pictures
+  on their card in the Memory web.
 - **Use it on your phone** on a private network you trust: scan the QR code
   under **Settings → Phone**.
   [How](https://github.com/QuoteMem/QuoteMem/blob/main/docs/service.md#use-quotemem-on-your-phone).

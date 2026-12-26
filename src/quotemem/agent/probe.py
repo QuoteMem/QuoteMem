@@ -21,12 +21,18 @@ import httpx
 
 from quotemem.agent.local_embedding import LocalModel
 from quotemem.agent.routing import Part, ProviderRoutes, Role, RoutedClient
-from quotemem.agent.settings import CANONICAL_CHAT_BASE_URL, CANONICAL_EMBEDDING_BASE_URL
+from quotemem.agent.settings import (
+    CANONICAL_CHAT_BASE_URL,
+    CANONICAL_EMBEDDING_BASE_URL,
+    ChatEndpoint,
+    EmbeddingEndpoint,
+)
 from quotemem.core.calibration import CalibrationError
 from quotemem.core.failure_reason import FailureReason, failure_reason
-from quotemem.core.log_words import told_failure
+from quotemem.core.log_words import PROVIDER_REFUSALS, told_failure
 from quotemem.core.model_identity import admits_model, on_this_computer
 from quotemem.core.semantic import has_direction
+from quotemem.core.settings import without_keys
 from quotemem.providers.config import EMBEDDING_MODEL
 
 PROBE_TIMEOUT_SECONDS = 30.0
@@ -69,6 +75,8 @@ class ProbeResult:
     judge: bool = False
     here: bool = False
     failure: FailureReason | None = None
+    pattern: str | None = None
+    """The full-match rule that rejected a reply, only for local diagnostics."""
 
     @property
     def part(self) -> Part | None:
@@ -78,6 +86,8 @@ class ProbeResult:
     @property
     def settings(self) -> tuple[str, ...]:
         """The settings the hint names: what to change is the same in every language."""
+        if self.pattern is not None and self.part is not None:
+            return (f"{_SETTINGS[self.part]}_MODEL_PATTERN",)
         return tuple(dict.fromkeys(_NAMED.findall(self.hint or "")))
 
     @property
@@ -85,7 +95,14 @@ class ProbeResult:
         """The word a person is told for ``code``."""
         if self.code is None:
             return None
+        if self.pattern is not None:
+            return "model_pattern"
+        if self.provider_code and self.provider_code in PROVIDER_REFUSALS:
+            return PROVIDER_REFUSALS[self.provider_code]
         trace = self.failure.trace if self.failure else ()
+        # OpenSSL X509_V_ERR_CERT_NOT_YET_VALID and X509_V_ERR_CERT_HAS_EXPIRED.
+        if any(entry.verify_code in (9, 10) for entry in trace):
+            return "certificate_time"
         return told_failure(self.code, here=self.here,
                             causes=(entry.exception_type for entry in trace))
 
@@ -124,6 +141,8 @@ def _refused(part: Part, response: httpx.Response, structured: str, key: str) ->
         hint = f"The {part} provider's account is overdue (Arrearage); top it up"
     elif provider_code == "AccessDenied":
         hint = f"Activate the {part} model and check that your account or API key can use it"
+    elif provider_code == "model_not_found":
+        hint = f"The provider does not recognize {_SETTINGS[part]}_MODEL. Check the model name"
     return _failed(part, code, hint, provider_code)
 
 
@@ -139,8 +158,11 @@ def _status_hint(part: Part, status: int, structured: str, *,
     if status == 403:
         return "http_403", f"Check that your account or API key can use {prefix}_MODEL"
     if status == 404:
-        return "http_404", f"Check {prefix}_BASE_URL (it ends before /chat/completions or " \
-            f"/embeddings) and {prefix}_MODEL"
+        suffix = "/embeddings" if part == "embedding" else "/chat/completions"
+        return "http_404", (f"Check {prefix}_BASE_URL (it ends before {suffix}). "
+                            f"If the address is right, check {prefix}_MODEL")
+    if status == 407:
+        return "http_407", "The proxy requires authentication. Check the proxy credentials"
     if status == 429:
         return "http_429", f"The {part} provider is rate limiting or out of quota"
     if status == 400 and part != "embedding" and structured == "json_schema":
@@ -161,12 +183,22 @@ _MODEL_SHOWN = 80
 """Characters of a reported model name a hint shows."""
 
 
-def _mismatch(part: Part, configured: str, reported: object) -> ProbeResult:
+def _mismatch(
+    part: Part, endpoint: ChatEndpoint | EmbeddingEndpoint, reported: object,
+) -> ProbeResult:
     prefix = _SETTINGS[part]
     shown = reported[:_MODEL_SHOWN] if isinstance(reported, str) and reported else "no model"
+    if endpoint.model_pattern is not None:
+        pattern = without_keys(endpoint.model_pattern.pattern, endpoint.api_key)
+        shown_pattern = "".join(c if c.isprintable() else ascii(c)[1:-1] for c in pattern)
+        return replace(_failed(
+            part, "model_mismatch",
+            f"The {part} reply model {shown!r} does not match {prefix}_MODEL_PATTERN "
+            f"({shown_pattern}). Check that the pattern matches the full model name",
+        ), pattern=shown_pattern)
     return _failed(
         part, "model_mismatch",
-        f"The {part} reply names {shown!r}, not the configured {configured!r}; set "
+        f"The {part} reply names {shown!r}, not the configured {endpoint.model!r}; set "
         f"{prefix}_MODEL to the served model, or {prefix}_MODEL_PATTERN to a pattern "
         "that matches both",
     )
@@ -181,26 +213,36 @@ _COMMAND_HINTS: Final[dict[type[httpx.HTTPError], str]] = {
 
 
 _CONNECTION_HINTS: Final = {
-    "certificate_invalid": "The server's TLS certificate could not be verified.",
-    "tls_failed": "The TLS connection failed. Check whether the server supports HTTPS.",
-    "connection_refused": "The connection was refused. Check the server and port.",
-    "lookup_failed": "The host name could not be resolved.",
+    "certificate_invalid": "The TLS certificate at {setting} could not be verified. "
+                           "Check the server's certificate chain",
+    "certificate_time": "The TLS certificate at {setting} is outside its validity period. "
+                        "Check this computer's clock",
+    "tls_failed": "The TLS connection failed. Check whether {setting} supports HTTPS",
+    "connection_refused": "The connection was refused. Check the port in {setting}",
+    "lookup_failed": "The host name could not be resolved. Check the host name in {setting}",
+    "proxy_failed": "The proxy connection failed. Check the proxy settings for the service",
 }
 
 
-def _unreached(part: Part, address: str, error: httpx.HTTPError, hint: str) -> ProbeResult:
+def _unreached(part: Part, address: str, error: httpx.HTTPError, hint: str = "", *,
+               managed: bool = False) -> ProbeResult:
     """Name the cause of a failed connection without exposing the exception text."""
     result = replace(_failed(part, type(error).__name__, hint),
                      here=on_this_computer(address), failure=failure_reason("", error))
-    cause = _CONNECTION_HINTS.get(result.told or "")
-    return replace(result, hint=f"{cause} {hint}") if cause else result
+    if hint:
+        return result
+    setting = "QUOTEMEM_HOST_BASE_URL" if managed else f"{_SETTINGS[part]}_BASE_URL"
+    if cause := _CONNECTION_HINTS.get(result.told or ""):
+        return replace(result, hint=cause.format(setting=setting))
+    extra = "" if result.here else ", the network and any proxy settings"
+    return replace(result, hint=f"Check {setting}{extra}")
 
 
 def _embedding_unreached(routes: ProviderRoutes, error: httpx.HTTPError) -> ProbeResult:
     """No reply of the embedding model came: ``error`` of the network, or of the program on
     this computer that makes the vectors."""
     command = routes.embedding.command
-    hint = "Check QUOTEMEM_EMBED_BASE_URL, the network and any proxy settings"
+    hint = ""
     if isinstance(command, LocalModel):
         hint = "Check local model runtime, memory and embedding deadline"
     elif command:
@@ -233,7 +275,7 @@ def probe_embedding(client: httpx.Client, routes: ProviderRoutes) -> ProbeResult
     if routes.health.count("embedding", "model_mismatch") > mismatches or (
         raw.get("model") != EMBEDDING_MODEL
     ):
-        return _mismatch("embedding", routes.embedding.model, raw.get("model"))
+        return _mismatch("embedding", routes.embedding, raw.get("model"))
     values = cast(list[object], vector)
     if len(values) > routes.dimensions:
         way = (f"create the store with --embedding-dimensions {LARGEST_STORE}"
@@ -277,9 +319,8 @@ def probe_chat(client: httpx.Client, routes: ProviderRoutes, *, judge: bool = Fa
         }, timeout=httpx.Timeout(PROBE_TIMEOUT_SECONDS, read=PROBE_CHAT_READ_SECONDS),
             extensions={"aml_judge_attempt": 1} if judge else None)
     except httpx.HTTPError as error:
-        hint = ("Check QUOTEMEM_HOST_BASE_URL" if endpoint.managed else
-                f"Check {_SETTINGS[part]}_BASE_URL, the network and any proxy settings")
-        return _unreached("chat" if endpoint.managed else part, endpoint.base_url, error, hint)
+        return _unreached("chat" if endpoint.managed else part, endpoint.base_url, error,
+                          managed=endpoint.managed)
     if not response.is_success:
         if endpoint.managed:
             code, hint = _status_hint("chat", response.status_code, structured, managed=True)
@@ -299,7 +340,7 @@ def probe_chat(client: httpx.Client, routes: ProviderRoutes, *, judge: bool = Fa
         if endpoint.managed:
             return ProbeResult(False, "chat", "model_mismatch",
                                "Check QUOTEMEM_HOST_MODEL and QUOTEMEM_HOST_MODEL_PATTERN")
-        return _mismatch(part, endpoint.model, reported)
+        return _mismatch(part, endpoint, reported)
     return ProbeResult(True, "chat", resolved_model=cast(str, reported))
 
 

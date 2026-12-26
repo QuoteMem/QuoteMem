@@ -19,7 +19,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import Final, cast
 
@@ -263,13 +263,20 @@ def tells_of_somebody(record: PlainNamesV1 | None, context: ExtractionContext) -
         not is_question(sentence) for sentence, _ in _written(context))
 
 
-def ask(asked: Inputs, *, send: Send, bind: Bind, add: str) -> PlainNames:
+def ask(asked: Inputs, *, send: Send, bind: Bind, add: str,
+        previous: PlainNamesV1 | None = None) -> PlainNames:
     """Ask one question of the Add whose owner run is ``add``, or read back the answer the Add
     was given before. Without a valid answer every name is ``unanswered``."""
+    names = [one.fields["text"] for one in asked.candidates]
+    if previous is not None:
+        # The frozen unit asks these names first. A later question depends on the extraction.
+        saved = previous.answers[:len(names)]
+        if len(saved) == len(names) and "unanswered" not in saved:
+            return PlainNames(dict(zip(names, saved, strict=True)),
+                              PlainNamesV1(answers=saved, model=previous.model))
     with keeping(_ANSWERED, add):
         decision = call_kept(_SPEC, asked, send=send, bind=bind, operation="extract",
                              store_version=0)
-    names: Sequence[str] = [one.fields["text"] for one in asked.candidates]
     answers: list[PlainAnswer] = [
         cast("PlainAnswer", decision.outcomes[one.id].value or "unanswered")
         for one in asked.candidates]

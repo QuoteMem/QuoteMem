@@ -46,8 +46,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final, Literal, Protocol, cast
 
+from quotemem.core import service_log
 from quotemem.core.errors import QuoteMemError
-from quotemem.core.platform_files import open_private_file
+from quotemem.core.platform_files import open_private_file, replace_private
 from quotemem.core.settings_table import TABLE
 
 type Role = Literal["chat", "embedding"]
@@ -239,10 +240,20 @@ class SpendGuard:
         try:
             descriptor = open_private_file(path, os.O_RDONLY)
             with os.fdopen(descriptor, "rb") as stream:
-                raw = cast(dict[str, object], json.loads(stream.read()))
-        except (OSError, ValueError, QuoteMemError):
-            # A damaged ledger starts the day again rather than stopping memory.
+                document: object = json.loads(stream.read())
+            if not isinstance(document, dict):
+                raise ValueError("Expected a daily spending record")
+            raw = cast(dict[str, object], document)
+            if type(raw.get("day")) is not int:
+                raise ValueError("Expected the day of the spending record")
+            return self._read_day(raw, today)
+        except (OSError, ValueError, OverflowError, RecursionError, QuoteMemError) as error:
+            service_log.fault(service_log.Place.SPEND_READ, error)
             return _Day(today)
+
+    @staticmethod
+    def _read_day(raw: dict[str, object], today: int) -> _Day:
+        """The recorded counts of this UTC day."""
         if raw.get("day") != today:
             return _Day(today)
         day = _Day(today)
@@ -281,17 +292,11 @@ class SpendGuard:
             "check_spent_usd": day.check_spent_usd, "check_refused": day.check_refused,
             "unpriced": day.unpriced,
         }
-        staged = path.with_name(path.name + ".tmp")
         try:
-            if staged.exists():
-                staged.unlink()
-            descriptor = open_private_file(staged, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-                stream.write(json.dumps(document, sort_keys=True) + "\n")
-            os.replace(staged, path)
-        except (OSError, QuoteMemError):
+            replace_private(path, (json.dumps(document, sort_keys=True) + "\n").encode())
+        except (OSError, QuoteMemError) as error:
             # The in-memory ledger still enforces the caps for this lifetime.
-            pass
+            service_log.fault(service_log.Place.SPEND_WRITE, error)
 
     def close(self) -> None:
         """Leave the file to the next service of the folder: what a call costs that ends later

@@ -587,7 +587,19 @@ function buildPet(K, ch, hue, rng) {
   const B = K.body;
   const E = K.eyes;
   let eyeY = 0.45;
-  if (kind === 3) { // a bird
+  if (kind === "neutral") {
+    // A small round companion on a cushion.
+    ball(B, hue, 0.24, [0, 0.33, 0], 0, [1, 1.04, 0.96]);
+    ball(B, PAL.cream, 0.17, [0, 0.33, 0.095], 0, [1.15, 0.94, 1]);
+    for (const s of [-1, 1]) {
+      ball(E, PAL.ink, 0.024, [s * 0.068, 0.35, 0.248], 0, [0.86, 1.2, 0.65]);
+    }
+    ball(B, PAL.terracotta, 0.29, [0, 0.06, 0], 0, [1, 0.24, 1]);
+    bowl(K.set, hue, [0.43, 0, -0.15]);
+    pawPrints(K.ground, [-0.42, -0.34], [-0.1, 0], 3, PAL.wood);
+    return petSize(K, { at: [0, 0.1], living: true, eyeY: 0.35 });
+  }
+  if (kind === "bird") {
     const [body, belly] = PLUMAGE[ch[1]];
     for (const s of [-1, 1]) {
       cyl(B, PAL.flame, [0.014, 0.014, 0.13, 5], [s * 0.06, 0.07, 0]);
@@ -615,7 +627,7 @@ function buildPet(K, ch, hue, rng) {
   }
   const [coat, light] = COAT[ch[1]];
   const dark = shade(coat, 0.78);
-  if (kind === 0) { // a cat
+  if (kind === "cat") {
     for (const s of [-1, 1]) {
       for (const t of [-1, 1]) { cyl(B, coat, [0.04, 0.045, 0.12, 6], [s * 0.075, 0.06, t * 0.1]); }
       cone(B, coat, [0.062, 0.12, 4], [s * 0.088, 0.57, 0.11], [0, Math.PI / 4, s * -0.25]);
@@ -636,7 +648,7 @@ function buildPet(K, ch, hue, rng) {
       ball(Q, hue, 0.2, [0, 0.13, 0], 0, [1, 0.25, 1]);
     });
     ball(K.set, hue, 0.06, [0.36, 0.06, 0.18], rng(), 1); // a ball of yarn
-  } else if (kind === 1) { // a dog
+  } else if (kind === "dog") {
     for (const s of [-1, 1]) {
       for (const t of [-1, 1]) { cyl(B, coat, [0.045, 0.05, 0.15, 6], [s * 0.085, 0.075, t * 0.12]); }
       ball(B, dark, 0.075, [s * 0.14, 0.43, 0.14], [0, 0, s * 0.35], [0.45, 1.25, 0.85]);
@@ -1090,13 +1102,6 @@ const VARIANTS = {
   other: [4],
 };
 
-/* The species this look draws for a pet (figureLook's first choice for a pet, buildPet's kind:
-   0 a cat, 1 a dog, 2 a rabbit, 3 a bird). */
-const PET_SPECIES = Object.freeze(["cat", "dog", "rabbit", "bird"]);
-export function petSpecies(id) {
-  return PET_SPECIES[Math.floor(rngFrom(fnv1a(String(id ?? "")))() * VARIANTS.pet[0])];
-}
-
 function normalType(type) {
   return Object.prototype.hasOwnProperty.call(BUILDERS, type) ? type : "other";
 }
@@ -1112,6 +1117,11 @@ function figureLook(type, id, hue, style = null) {
   const hueC = hueColor(hue);
   const pick = rngFrom(fnv1a(String(id ?? "")));
   const choices = VARIANTS[kind].map((n) => Math.floor(pick() * n));
+  if (kind === "pet") {
+    const pet = style?.(choices[1]);
+    choices[0] = pet?.species || "neutral";
+    choices[1] = pet?.index ?? choices[1];
+  }
   if (kind === "user" && style) { choices[2] = style(choices[2]); }
   if (kind === "person" && style) { choices[4] = style(choices[4]); }
   const key = `${kind}|${choices.join(",")}|${hueC.getHexString()}`;

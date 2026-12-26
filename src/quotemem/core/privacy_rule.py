@@ -250,7 +250,11 @@ class Form:
 
 def _told(kind: str, step: Step, words: Iterable[str], pattern: str) -> Form:
     """A form of a value that one of the labels ``words`` tells."""
-    return Form(kind, "secret", step, pattern, "label", "value", labels=tuple(words))
+    # A preceding value supplies its own word boundary.
+    before = next((prefix for prefix in (_ALONE, _NAMED, f"(?<![{_W}])")
+                   if pattern.startswith(prefix)), "")
+    return Form(kind, "secret", step, pattern[len(before):], "label", "value", before,
+                tuple(words))
 
 
 _ALONE: Final = "(?<![A-Za-z0-9_])"
@@ -665,7 +669,7 @@ def _in_text(labels: _Words, small: str) -> bool:
 
 
 class _Read(NamedTuple):
-    """A form ready to search with: its pattern, for a contact also its value alone, and the
+    """A form ready to search with: its pattern, its pattern after another value, and the
     words of its labels."""
 
     form: Form
@@ -992,6 +996,8 @@ def _hits(reads: Iterable[_Read], text: str) -> Iterator[_Hit]:
     """What the forms find in ``text``, form by form."""
     held: dict[Needs | None, bool] = {None: True}
     told: dict[tuple[str, ...], bool] = {}
+    labels: list[tuple[Form, re.Pattern[str]]] = []
+    ends: set[int] = set()
     small = ""
     for read in reads:
         form, needs = read.form, read.form.needs
@@ -1000,13 +1006,34 @@ def _hits(reads: Iterable[_Read], text: str) -> Iterator[_Hit]:
         if holds and form.labels and (holds := told.get(form.labels)) is None:
             small = small or _small(text)
             holds = told[form.labels] = _in_text(read.labels, small)
+        if holds and form.labels and read.behind is not None:
+            labels.append((form, read.behind))
         match = read.pattern.search(text) if holds else None
         while match is not None:
             start, end = match.span(match.lastindex or 0)
             end = _end(form.check, text, start, end, bare=match.lastindex == 2)
             if end > start:
                 yield _Hit(form, start, end, *match.span())
-            match = _next(read, text, match) or read.pattern.search(text, max(end, match.end()))
+                if form.labels and end == match.end():
+                    ends.add(end)
+            behind = None if form.labels else _next(read, text, match)
+            match = behind or read.pattern.search(text, max(end, match.end()))
+    # A touching label can use any separator or language. Visit each boundary once.
+    pending = list(ends)
+    while pending:
+        at = pending.pop()
+        if at == len(text) or text[at].isspace():
+            continue
+        for form, pattern in labels:
+            if (match := pattern.match(text, at)) is None:
+                continue
+            start, stop = match.span(match.lastindex or 0)
+            end = _end(form.check, text, start, stop, bare=match.lastindex == 2)
+            if end > start and end not in ends:
+                yield _Hit(form, start, end, *match.span())
+                ends.add(end)
+                if end == match.end():
+                    pending.append(end)
 
 
 def _read_from(text: str) -> str:

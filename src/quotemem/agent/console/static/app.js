@@ -176,7 +176,7 @@
     }
     updatePicker();
     if (previous) { document.getElementById("main").focus({ preventScroll: true }); window.scrollTo(0, 0); }
-    tick(true);
+    tick(!!previous);
   }
 
   /* The section shown: its rail item, its view, and body[data-section] (the Memories page's
@@ -406,8 +406,12 @@
         why = t("state.check_failed", { role: t("provider." + (probe.part || "chat")), code: probe.code,
           why: probe.hint && QM.i18n.lang === "en" ? probe.hint.replace(/\.?$/, ".")
             : QM.faultText([probe.told]) + (probe.settings && probe.settings.length
-              ? t("state.look_at", { settings: probe.settings.join(", ") }) : "") });
-      } else { why = t(phase === "probing" ? "state.probing" : "state.opening"); }
+              ? t("state.look_at", { settings: probe.settings.join(", ")
+                + (probe.pattern ? " = " + probe.pattern : "") }) : "") });
+      } else {
+        why = (doc.opening_text && doc.opening_text[QM.i18n.lang]) ||
+          t(phase === "probing" ? "state.probing" : "state.opening");
+      }
       return { kind: "starting", reasons: [why] };
     }
     if (phase === "stopping") { return { kind: "stopping", reasons: [t("state.stopping_line")] }; }
@@ -489,7 +493,7 @@
 
   /* Polling ------------------------------------------------------------------- */
   var timer = null;
-  var lastOverview = 0, lastActivity = 0, lastTimes = -Infinity;
+  var lastOverview = 0, lastActivity = -Infinity, lastTimes = -Infinity;
   var inflight = { overview: false, activity: false };
 
   function refreshOverview() {
@@ -664,6 +668,8 @@
     }).then(function (doc) {
       state.linkRefused = false;
       state.overview = doc;
+      lastOverview = performance.now();
+      if (doc.settings) { settingsAt(doc.settings.revision); }
       return Promise.all([
         QM.api.clients().then(function (c) { state.clients = c; lookForAdds(c); }, function () { return null; }),
         loadUsers().then(null, function () { state.users = []; return null; }),
@@ -672,6 +678,7 @@
       if (state.ended) { return; }
       showApp();
       renderRail();
+      renderBanner();
       document.getElementById("user-select").addEventListener("change", function (e) { setUser(e.target.value); });
       document.getElementById("theme-toggle").addEventListener("click", function () {
         QM.setTheme(THEMES[(THEMES.indexOf(QM.theme) + 1) % THEMES.length]);

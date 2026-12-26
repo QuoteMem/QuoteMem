@@ -1,4 +1,4 @@
-"""Empty ``memory.db``'s write-ahead log after a forget.
+"""Flush the registry's log at startup and the memory log before acknowledging writes.
 
 Every connection of the store zeroes the content it deletes (``secure_delete``), but SQLite
 writes each changed page to the write-ahead log as a new image and leaves the older images
@@ -15,13 +15,16 @@ log when the store closes.
 
 from __future__ import annotations
 
+import os
 import sqlite3
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
 from quotemem.core import service_log
-from quotemem.core.platform_files import sqlite_uri
+from quotemem.core.errors import QuoteMemError
+from quotemem.core.platform_files import open_private_file, sqlite_uri, sync_descriptor
 
 BUSY_SECONDS = 0.05
 """How long one attempt waits for readers and a writer to finish before it stops."""
@@ -29,6 +32,28 @@ RETRY_FIRST_SECONDS = 0.1
 """The pause before the first background retry; each later pause doubles."""
 RETRY_MAX_SECONDS = 5.0
 """The longest pause between background retries."""
+
+
+def _flush_wal(database: Path, *, missing_ok: bool = False) -> int:
+    """Flush without waiting for readers. Return the start of the flush, or zero if absent.
+
+    With normal syncing, SQLite flushes the log before checkpointing and the database
+    before reusing the log. Only the WAL needs a flush here. Opening and closing
+    the database itself would release this process's SQLite locks on POSIX.
+    """
+    log = database.with_name(database.name + "-wal")
+    try:
+        descriptor = open_private_file(log, os.O_RDWR)
+    except FileNotFoundError:
+        if missing_ok:
+            return 0
+        raise
+    try:
+        before = time.monotonic_ns()
+        sync_descriptor(descriptor)
+        return before
+    finally:
+        os.close(descriptor)
 
 
 @dataclass(frozen=True)
@@ -53,6 +78,9 @@ class LogCheckpoint:
 
     def __init__(self, database: Path) -> None:
         self._database = database
+        self._flushing = threading.Lock()
+        self._flushed_before = 0
+        self._unflushed_registry: Path | None = None
         self._wake = threading.Condition(threading.Lock())
         self._connection: sqlite3.Connection | None = None
         self._thread: threading.Thread | None = None
@@ -60,6 +88,32 @@ class LogCheckpoint:
         self._closed = False
         self._truncations = 0
         self._pause = RETRY_FIRST_SECONDS
+
+    def flush_registry(self, database: Path) -> None:
+        """Called once at startup. No WAL means no registry frames to flush.
+
+        A failed flush can wait until the first write needs an acknowledgement.
+        """
+        try:
+            _flush_wal(database, missing_ok=True)
+        except (OSError, QuoteMemError) as error:
+            self._unflushed_registry = database
+            service_log.fault(service_log.Place.SERVICE, error, file=LogCheckpoint)
+
+    def flush(self) -> None:
+        """Make commits through this call durable without checkpointing or blocking readers.
+
+        Callers queued together share the next flush. A commit arriving during a
+        flush must wait for another, even if the first one succeeded.
+        """
+        arrived = time.monotonic_ns()
+        with self._flushing:
+            if arrived < self._flushed_before:
+                return
+            if self._unflushed_registry is not None:
+                _flush_wal(self._unflushed_registry)
+                self._unflushed_registry = None
+            self._flushed_before = _flush_wal(self._database)
 
     def request(self, *, wait: bool = True) -> bool:
         """Empty the log now, or have the background thread do it as soon as it can.

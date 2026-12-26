@@ -81,6 +81,15 @@ MOST_CALLS: Final = 128
 """The calls of `ForgetSeries.resume_left` from one try of a selection to the next, at most."""
 
 
+class _Review(StrictModel):
+    """The original unread ranges and the tombstones of the confirmed memory."""
+
+    user: str
+    session: str
+    stones: list[str]
+    spans: list[QuoteSpanV1]
+
+
 class _Work(StrictModel):
     """The cursor advances only after the corresponding intent has a verified receipt."""
 
@@ -97,7 +106,9 @@ class _Work(StrictModel):
 
 
 _SERIES: ContextVar[ForgetSeries | None] = ContextVar("statement_series", default=None)
+_ATTEMPT: ContextVar[tuple[ForgetSeries, str] | None] = ContextVar("forget_attempt", default=None)
 _FAMILY = "forget_series"
+_REVIEW = "review."
 _SAME = "same_fact"
 
 
@@ -316,6 +327,44 @@ class ForgetSeries:
             frozenset(t.memory_id for t in work.targets), tuple(work.spans))
         gate_for(self.writer).series(key.split(":")[1], key, held)
 
+    def owe_review(
+        self, scope: ScopeV1, grant: PrincipalGrant, user: str, session: str, memory: str,
+        stones: Sequence[str], spans: Sequence[QuoteSpanV1],
+    ) -> None:
+        """Keep an unanswered check for the next maintenance pass and for restart."""
+        if self.lifetime is None or not stones or not spans:
+            return
+        key = _key(scope, _REVIEW + memory)
+        work = _Review(user=user, session=session, stones=list(stones), spans=list(spans))
+        with self.store.locked():
+            if self.store.read(key) is None:
+                row = ForgetSeriesV1(
+                    principal=integrity_digest(grant.principal_id), digest=integrity_digest(
+                        work.model_dump(mode="json")), total=len(spans), expires=0,
+                    started=self.service._now())
+                self._save(key, 0, row, work)
+                self.left[key] = 1
+
+    def reviewing(self, scope: ScopeV1, memory: str) -> bool:
+        return self.store.read(_key(scope, _REVIEW + memory)) is not None
+
+    def _review(self, key: str) -> None:
+        scope_id = key.split(":")[1]
+        with gate_for(self.writer).operation(scope_id, [key]):
+            with self.store.locked():
+                if self.store.read(key) is None:
+                    return
+                _, row = self._read(key)
+                work = _Review.model_validate_json(
+                    self.writer.withheld_seal().open_words(scope_id, key, row.sealed))
+            scope, grant = self.service._scope(work.user)
+            if scope.scope_id != scope_id or row.principal != integrity_digest(grant.principal_id):
+                raise QuoteMemError("scope_denied", "The selection grant changed")
+            with self.writer.reading_revisions():
+                self.service._statement_forget().review_messages(
+                    scope, grant, work.session, work.stones, work.spans)
+            self.store.delete([key])
+
     def restore(self, lifetime: ServiceLifetime) -> None:
         """Restore all read barriers before exposing the listener."""
         from quotemem.service import forget_conversation
@@ -326,6 +375,9 @@ class ForgetSeries:
                     if str(r["key"]).startswith(_FAMILY + ":")]
             for key in keys:
                 _, row = self._read(key)
+                if key.rsplit(":", 1)[1].startswith(_REVIEW):
+                    self.pending.add(key)
+                    continue
                 if self.service.grouped.owns(key):
                     if self.service.grouped.restore(key, row):
                         self.pending.add(key)
@@ -409,14 +461,21 @@ class ForgetSeries:
         """Keep the name of an accepted selection that a failure stops, for `resume_left`.
 
         Its record says what is left to do, and what it takes stays hidden meanwhile. A failure
-        that may meet every try alike doubles the pause.
+        that may meet every try alike doubles the pause once per attempt. A worker resuming
+        a confirmation owns that attempt through the call to the confirmation itself.
         """
+        if _ATTEMPT.get() == (self, key):
+            yield
+            return
+        token = _ATTEMPT.set((self, key))
         try:
             yield
         except Exception as error:
             pause = 1 if is_passing(error) else min(2 * self.pauses.get(key, 0) or 1, MOST_CALLS)
             self.left[key] = self.pauses[key] = pause
             raise
+        finally:
+            _ATTEMPT.reset(token)
         self.pauses.pop(key, None)
 
     def resume_left(self) -> None:
@@ -476,6 +535,10 @@ class ForgetSeries:
         assert lifetime is not None
         try:
             with self.unfinished(key), lifetime.admission(), background():
+                if key.rsplit(":", 1)[1].startswith(_REVIEW):
+                    with request_budget(RequestBudget(DEFAULT_REQUEST_TIMEOUT_SECONDS)):
+                        self._review(key)
+                    return
                 if self.service.grouped.owns(key):
                     self.service.grouped.resume(key)
                     return
@@ -483,17 +546,27 @@ class ForgetSeries:
                     forget_conversation.resume(self.service, key)
                     return
                 recovering = key in self.pending
+                gate, scope_id = gate_for(self.writer), key.split(":")[1]
                 while not self.stop.is_set():
-                    gate_for(self.writer).yield_to_adds(key.split(":")[1], self.stop)
-                    if self.stop.is_set():
-                        return
+                    # Give queued Adds the Writer first. Otherwise take the page's one
+                    # handoff after opening its checkpoint, so arrivals there go first too.
+                    waiting = gate.adds(scope_id)
+                    if waiting:
+                        gate.yield_to_adds(scope_id, self.stop)
+                        if self.stop.is_set():
+                            return
                     with self.store.locked():
                         version, row = self._read(key)
                         work = self._open(key, row)
+                    if not waiting:
+                        gate.yield_to_adds(scope_id, self.stop)
+                        if self.stop.is_set():
+                            return
                     try:
                         with request_budget(RequestBudget(DEFAULT_REQUEST_TIMEOUT_SECONDS)):
                             if row.forgotten + work.kept == row.total:
-                                self._finish(key, version, row, work)
+                                with self.writer.reading_revisions():
+                                    self._finish(key, version, row, work)
                                 return
                             if recovering and work.intent is None:
                                 recovering = False

@@ -11,7 +11,6 @@ import functools
 import hashlib
 import itertools
 import json
-import logging
 import math
 import sqlite3
 import threading
@@ -116,6 +115,7 @@ from quotemem.store.guard_add import valid_ranges, within_mask
 from quotemem.store.hb_runtime import HBRuntime
 from quotemem.store.indexed import MAX_PAGE_SIZE
 from quotemem.store.metadata import StrictModel
+from quotemem.store.opening import RowProgress
 from quotemem.store.pending_recall import (
     PendingRecallReferenceRegistry,
 )
@@ -148,7 +148,6 @@ from quotemem.store.row_proofs import (
     check_evidence_change,
     check_row,
     check_tombstone_statement,
-    row_anchors,
 )
 from quotemem.store.sealed_rows import (
     SEALED_KINDS,
@@ -183,10 +182,6 @@ _OWN_FINALIZE: ContextVar[FinalizeLeaseTicket | None] = ContextVar(
 _OWN_FINALIZE_DEPTH = 8
 
 OWNER_PROBE_INTERVAL_SECONDS = 0.05
-BORROWED_REFRESH_ATTEMPTS = 4
-"""Consistent-window read attempts before a borrowed refresh falls back to the mutex."""
-BORROWED_REFRESH_WAIT_SECONDS = 0.05
-"""Longest wait for an active critical section to end before rereading the window."""
 """Longest age of a completed storage-owner inspection that a borrowed read reuses."""
 
 if TYPE_CHECKING:
@@ -319,9 +314,14 @@ plans' checks (``forget_kernel.engine``), the Adds whose forget work is not done
 and the readings of a check under way (``decide.book``)."""
 
 
-CLEAN_ROWS: Final = 2_000_000
-"""Rows a residual scan remembers as clean (`Writer.scan_privacy_residuals`); past it the
-record starts over."""
+@dataclass(frozen=True)
+class _ResidualScan:
+    """All ordinary rows were clean at the scan's start or are named for another look."""
+
+    cache: RowCache
+    token: int
+    detector: Callable[[bytes], bool]
+    revisit: frozenset[tuple[str, str]]
 
 
 @dataclass(frozen=True)
@@ -412,18 +412,6 @@ class CommittedRows:
 
 
 @dataclass(frozen=True)
-class _ArtifactCapacityKey:
-    body_type: type[StrictModel]
-    kind: str
-    body_digest: IntegrityDigest
-    ticket: WriteTicket
-    tenant_id: str
-    security_level: str
-    created_at: int
-    layout: IntegrityDigest
-
-
-@dataclass(frozen=True)
 class _CommitJournals:
     """Content-free journal directory and the exact rows proving its membership."""
 
@@ -461,47 +449,6 @@ def _artifact_batch(rows: Iterable[ArtifactRowV1]) -> tuple[ArtifactRowV1, ...]:
                 "artifact_digest_collision", "One Artifact address has different rows",
             )
     return tuple(unique.values())
-
-
-class SessionArtifactCapacity:
-    """Retain only measured counts for one ordinary checkpoint handoff.
-
-    The owner references prevent recycled identities from matching another
-    workspace. No body, model or prepared operation crosses the handoff.
-    Every lookup still belongs to a fresh admitted and strictly parsed batch.
-    """
-
-    def __init__(
-        self, writer: Writer, stamp: Callable[[], IntegrityDigest | None],
-    ) -> None:
-        self._writer = writer
-        self._stamp = stamp
-        self._counts: dict[_ArtifactCapacityKey, int] = {}
-        self._closed = False
-
-    def close(self) -> None:
-        """Discard the one handoff on success, failure or replacement."""
-        self._counts.clear()
-        self._closed = True
-
-    def stamp(self, writer: Writer) -> IntegrityDigest | None:
-        """Read this owner's encoder dependencies within its existing HB scope."""
-        if self._closed or writer is not self._writer:
-            return None
-        return self._stamp()
-
-    def lookup(self, key: _ArtifactCapacityKey) -> int | None:
-        """Return a completed count after the caller's fresh body validation."""
-        return self._counts.get(key)
-
-    def store(self, entries: Sequence[tuple[_ArtifactCapacityKey, int]]) -> None:
-        """Publish a completed batch, retaining at most one bounded inventory."""
-        if self._closed:
-            return
-        for key, count in entries:
-            if len(self._counts) >= 4096:
-                self._counts.clear()
-            self._counts[key] = count
 
 
 class _ReceiptStamp(StrictModel):
@@ -574,15 +521,6 @@ class _EraseProof:
     findings: CredentialFindingsV1
 
 
-@dataclass(frozen=True)
-class BusinessReferenceProof:
-    """Creator-local immutable promises checked before the final short write phase."""
-
-    run_id: str
-    artifact_generation: int
-    references: tuple[Reference, ...]
-
-
 def _finite_numeric_sequence(items: list[object]) -> bool:
     """Report a sequence of finite Python numbers without a Python-level walk.
 
@@ -653,8 +591,6 @@ def _keys_of_compare_upsert(
 
 
 _ADMISSION_MEMO_LIMIT = 4096
-# Finalize owners whose latest run of heartbeat-only epoch advances is kept.
-_HEARTBEAT_OWNERS = 64
 
 
 def _rowops_of(
@@ -834,6 +770,7 @@ class Writer:
 
     # Placeholder artifact addresses of the sizing build in progress (count_commit_rowops only).
     _sizing_refs: frozenset[str] = frozenset()
+    _residual_scan: _ResidualScan | None = None
     _withheld_seal: WithheldSeal | None = None
     forgotten_values: ForgottenValues | None = None
     """The forgotten values every commit of user text checks (``core.forgotten_values``):
@@ -882,8 +819,6 @@ class Writer:
         self._artifact_change_tokens: dict[tuple[str | None, str | None], int] = {}
 
         self._child_change_tokens: dict[str, int] = {}
-        self._entity_generations: dict[tuple[str, str], int] = {}
-        self._run_change_tokens: dict[tuple[str | None, str | None], int] = {}
         self.embedding_write_state = "stable"
         from quotemem.store.normalization import NORMALIZED_SCHEMA_SPECS
 
@@ -895,6 +830,8 @@ class Writer:
         self._backend: Any = self._ws.backends.get("main")
         self._hook_storage_mutators()
         register_seal(self._ws, self.withheld_seal)
+        # Looking up a process-local lock needs no turn in the commit queue.
+        self._lock_registry = threading.Lock()
         self._session_mutexes: dict[tuple[str, str], threading.RLock] = {}
         self._run_executors: dict[str, threading.Lock] = {}
         from quotemem.ingestion.add_admission import AddAdmissionQueue
@@ -956,7 +893,7 @@ class Writer:
         Returns:
             The shared reentrant session lock, always acquired before the commit mutex.
         """
-        with self.mutex:
+        with self._lock_registry:
             return self._session_mutexes.setdefault((scope_id, session_hash), threading.RLock())
 
     def run_executor(self, run_id: str) -> threading.Lock:
@@ -966,23 +903,8 @@ class Writer:
         process-local scheduling, while durable session leases and Run fences
         remain the only authority after a restart.
         """
-        with self.mutex:
+        with self._lock_registry:
             return self._run_executors.setdefault(run_id, threading.Lock())
-
-    def entity_generation(self, scope_id: str, entity_id: str) -> int:
-        """Read the process-local generation of one entity's anchored rows.
-
-        The Writer advances it before every NL transaction attempt that writes
-        or deletes a row anchored to the entity (``row_anchors``), acknowledged
-        or not, so a nomination cache that reads it before and after its work
-        sees every such write. It keys caches and is never
-        authority; a new process starts every generation at zero.
-        """
-        with self.mutex:
-            generations: dict[tuple[str, str], int] = self.__dict__.setdefault(
-                "_entity_generations", {},
-            )
-            return generations.get((scope_id, entity_id), 0)
 
     def child_change_token(self, parent_run_id: str) -> int:
         """Guard indexed child enumeration against insertion, mutation, and deletion.
@@ -992,21 +914,6 @@ class Writer:
         """
         with self.mutex:
             return self._child_change_tokens.get(parent_run_id, 0)
-
-    def artifact_change_token(self, scope: ScopeV1) -> tuple[int, int]:
-        """Read global and exact-scope Artifact mutation invalidation scalars.
-
-        Every main Artifact attempt reserves these tokens from its actual old
-        and new scope before writing. No body or durable authority is retained;
-        a new process must inspect its complete actual history again. Control
-        heartbeats and other scopes' Artifacts do not change this scope's token,
-        nor does an Add's reception bookkeeping (``_reception_bookkeeping``).
-        """
-        with self.mutex:
-            return (
-                self._artifact_change_tokens.get((None, None), 0),
-                self._artifact_change_tokens.get((scope.scope_kind, scope.scope_id), 0),
-            )
 
     def _invalidate_artifact_rows(self, plan: Any) -> None:
         schema = self.entities["artifact"].schema()
@@ -1030,9 +937,6 @@ class Writer:
     def _invalidate_child_runs(self, plan: Any) -> None:
         schema = self.entities["run"].schema()
         affected: set[str] = set()
-        scopes: set[tuple[str | None, str | None]] = set()
-        prospective: dict[str, dict[str, Any]] = {}
-        preimages: dict[str, dict[str, Any]] = {}
         reception = _RECEPTION_ROOT.get()
         for operation in plan.entity_ops.get("main", ()):
             if operation.entity_id != schema.entity_id:
@@ -1040,48 +944,13 @@ class Writer:
             before = self.get_row("run", operation.object_id)
             after = (self._ws._row_codec.decode_schema_row(schema, operation.to_row())
                      if operation.is_upsert() else None)
-            if before is not None:
-                preimages[operation.object_id] = before
-            if after is not None:
-                prospective[operation.object_id] = after
             if operation.object_id == reception:
-                # An Add root's own reception bookkeeping (run_change_token).
                 continue
             for row in (before, after):
-                if row is not None:
-                    scopes.add((row["scope_kind"], row["scope_id"]))
-                    if row["parent_run_id"] is not None:
-                        affected.add(row["parent_run_id"])
+                if row is not None and row["parent_run_id"] is not None:
+                    affected.add(row["parent_run_id"])
         for parent in affected:
-            before = preimages.get(parent)
-            if before is None:
-                before = self.get_row("run", parent)
-            after = prospective.get(parent)
-            for row in (before, after):
-                if row is not None:
-                    scopes.add((row["scope_kind"], row["scope_id"]))
             self._child_change_tokens[parent] = self._child_change_tokens.get(parent, 0) + 1
-        # A missing historical parent is a permitted nonretaining locator. Its
-        # earlier deletion already invalidated any proof that inspected it;
-        # mutation invalidation must not introduce another GC prerequisite.
-        for scope in scopes:
-            self._run_change_tokens[scope] = self._run_change_tokens.get(scope, 0) + 1
-
-    def run_change_token(self, scope: ScopeV1) -> tuple[int, int]:
-        """Read Run mutation fences for complete direct-leaf absence proofs.
-
-        Reservations include actual changed Run scopes and their actual old/new
-        immediate-parent scopes, so a foreign child cannot escape a parent's
-        negative-query fence. The maps retain scalars only; Control heartbeats
-        do not affect them and new processes reconstruct proof from storage.
-        An Add's reception bookkeeping does not affect them either
-        (``_reception_bookkeeping``).
-        """
-        with self.mutex:
-            return (
-                self._run_change_tokens.get((None, None), 0),
-                self._run_change_tokens.get((scope.scope_kind, scope.scope_id), 0),
-            )
 
     @contextmanager
     def _reception_bookkeeping(self, run_id: str) -> Iterator[None]:
@@ -2106,11 +1975,10 @@ class Writer:
         from quotemem.ingestion.boundary import contains_recognized_credential
 
         found: dict[ResidualKind, int] = {}
-        counted = [False]
         owners: dict[tuple[str, str], str | None] = {}
 
         def report(kind: str) -> None:
-            if counted[0]:
+            if scope is not None and scope_of(table, row) in (scope[1], None):
                 key = cast("ResidualKind", kind)
                 found[key] = found.get(key, 0) + 1
 
@@ -2137,31 +2005,44 @@ class Writer:
             recognizes=contains_recognized_credential,
             report=None if scope is None else report, known=self.artifact_scans(),
         )
-        # A row an earlier scan found clean and no mutation named since is the same row: a
-        # deletion's erase batches each end with a scan of the whole store, and only the rows
-        # a batch wrote are new to the next one (the Artifacts by identity, `ArtifactScans`).
-        cache = self._rows_cache()
-        clean = cast(dict[tuple[str, str], int], self.__dict__.setdefault("_clean_rows", {}))
-        if len(clean) > CLEAN_ROWS:
-            clean.clear()
+        cache, previous = self._rows_cache(), self._residual_scan
         token = cache.token
-        for kind in self.entities:
-            for row in self.iter_rows(kind):
-                counted[0] = scope is not None and scope_of(kind, row) in (scope[1], None)
-                if kind == "artifact":
+        changed = None
+        if previous is not None and previous.cache is cache and (
+                previous.detector is contains_recognized_credential):
+            changed = cache.retirements_since(previous.token)
+            if changed is not None:
+                changed.update(previous.revisit)
+
+        def rows(kind: str) -> Iterator[dict[str, Any]]:
+            # Every fragment needs its manifest. A recall can depend on another recall.
+            if changed is None or kind == "artifact":
+                yield from self.iter_rows(kind)
+                return
+            ids = sorted(identity for named, identity in changed if named == kind)
+            if ids and kind == "recall":
+                yield from self.iter_rows(kind)
+                return
+            for page in itertools.batched(ids, MAX_PAGE_SIZE):
+                for image in self.get_rows(kind, page):
+                    if image is not None:
+                        yield image
+
+        revisit: set[tuple[str, str]] = set()
+        for table in self.entities:
+            for row in rows(table):
+                if table == "artifact":
                     scanner.inspect_artifact(row, load_logical=self.read_logical)
                     continue
-                key = (kind, str(row.get("object_id")))
-                seen = clean.get(key)
-                if seen is not None and not cache.changed_since((key,), seen):
-                    continue
                 reports = scanner.reports
-                scanner.inspect_value(self.parse_row(kind, row), kind=kind)
-                if scanner.reports == reports and row.get("object_id") is not None:
-                    clean[key] = token
-                else:
-                    clean.pop(key, None)
+                scanner.inspect_value(self.parse_row(table, row), kind=table)
+                if scanner.reports != reports:
+                    revisit.add((table, row["object_id"]))
         scanner.finish()
+        # A concurrent write retires its rows after token, even if it overtook this scan.
+        self._residual_scan = _ResidualScan(
+            cache, token, contains_recognized_credential, frozenset(revisit)
+        ) if len(revisit) <= cache.capacity else None
         return dict(sorted(found.items()))
 
     def count_privacy_rowops(
@@ -2208,11 +2089,6 @@ class Writer:
                     removed.append((delete.kind, stored))
                 count += len(self._delete_operations(removed)[0])
             return count
-
-    def _count_plan_rowops(self, rows: Sequence[RowWrite]) -> int:
-        """Count one real main plan without admitting or persisting its prospective rows."""
-        with self.write_scope():
-            return len(self._capacity_plan(rows).entity_ops["main"])
 
     def _capacity_plan(self, rows: Sequence[RowWrite]) -> Any:
         """Prepare a complete private capacity frame inside the owned write scope."""
@@ -3558,140 +3434,6 @@ class Writer:
             decoded: dict[str, Any] = self._ws._row_codec.decode_schema_row(physical, raw)
             return decoded
 
-    def refresh_borrowed(
-        self, checked_generation: int | None, refresh: Callable[[], None], *,
-        keys: Iterable[tuple[str, str]] | None = None,
-    ) -> int:
-        """Recheck a borrowed read's fixed rows only when a Writer critical section ran.
-
-        The sole Writer reserves ``ref_generation`` before every reference-bearing
-        main write or CAS attempt. There are two exceptions. A bound job's
-        traffic watermark has no references and no semantic borrower; its reads
-        always use the actual job row. A heartbeat-only finalize lease renewal
-        only moves the same owner's expiry later; a borrower that needs the
-        lease rereads it, checking its owner and epoch, whenever another write
-        runs. Raw row-ledger retirement remains active for both.
-        An unchanged generation since ``checked_generation`` therefore proves
-        the borrower's provenance rows cannot have changed. That path probes
-        process ownership and takes no Writer
-        exclusion. Any other generation probes ownership
-        outside the mutex, then runs ``refresh`` so it rereads and compares
-        its rows. Without ``keys`` the reread must fall in a window during
-        which no critical section began or ended, proven by the mutex
-        sequence and the reservation generation. With ``keys`` naming every
-        row the reread depends on, it runs through active critical sections
-        as well and is accepted when no in-process mutation named one of the
-        keys after the admission token read before it; a verdict
-        ``refresh`` reaches on rows a mutation was replacing is reread, not
-        raised. Either proof is retried a bounded number of times before the
-        reread runs under the mutex, and a caller that owns the mutex rereads
-        under it directly. Writes and deliveries keep their unconditional
-        mutex-held validation.
-
-        Args:
-            checked_generation: The reservation generation the caller last
-                checked, or None before its first refresh.
-            refresh: Reread the fixed rows through ``get_row`` and raise when
-                they no longer satisfy the borrow.
-            keys: The ``(kind, object_id)`` rows ``refresh`` depends on, when
-                the borrower can name all of them.
-
-        Returns:
-            The reservation generation the caller has now checked: every
-            critical section that can still change the fixed rows reserves
-            a later one.
-
-        Raises:
-            QuoteMemError: If the process owner rejects the storage identity, or
-                ``refresh`` rejects rows that no mutation was replacing.
-            OSError: If the process owner cannot inspect the retained paths.
-        """
-        if checked_generation == self.ref_generation:
-            self.probe_storage_owner()
-            return self.ref_generation
-        self.probe_storage_owner()
-        mutex = self.mutex
-        owned = mutex._is_owned()  # pyright: ignore[reportPrivateUsage]
-        if keys is not None and not owned:
-            checked = self._refresh_proven_by_keys(tuple(keys), refresh)
-            if checked is not None:
-                return checked
-        elif not owned:
-            # A borrower must not queue behind the commit mutex: read
-            # the fixed rows in a window during which no critical section began
-            # or ended, proven by the mutex sequence and the reservation
-            # generation, and retry a bounded number of times when one did.
-            for _ in range(BORROWED_REFRESH_ATTEMPTS):
-                sequence = mutex.sequence
-                if sequence % 2:
-                    mutex.wait_for_progress(
-                        mutex.progress_generation,
-                        deadline=time.monotonic() + BORROWED_REFRESH_WAIT_SECONDS,
-                    )
-                    continue
-                generation = self.ref_generation
-                refresh()
-                if mutex.sequence == sequence and self.ref_generation == generation:
-                    return generation
-        with mutex:
-            refresh()
-            return self.ref_generation
-
-    def _refresh_proven_by_keys(
-        self, keys: tuple[tuple[str, str], ...], refresh: Callable[[], None],
-    ) -> int | None:
-        """Reread named rows through active critical sections, proven per key.
-
-        Each attempt reads the reservation generation, the mutex sequence and
-        the storage epoch, runs ``refresh`` without waiting for the mutex, and
-        accepts the reread when none of ``keys`` was retired after that epoch
-        (``is_borrow_unchanged``): the memoized rows it read are then the
-        rows' current content, whatever unrelated writes ran meanwhile. A
-        ``refresh`` verdict is kept only on the same proof; one reached on
-        rows a mutation was replacing is no verdict and is reread. A torn
-        attempt is retried at once, up to ``BORROWED_REFRESH_ATTEMPTS`` times,
-        without waiting for the Writer mutex: the proof is per key and holds
-        through active critical sections.
-
-        Args:
-            keys: Every ``(kind, object_id)`` row ``refresh`` reads.
-            refresh: Reread the fixed rows and raise a ``QuoteMemError`` verdict
-                when they no longer satisfy the borrow.
-
-        Returns:
-            The reservation generation the caller has now checked, or None
-            when every attempt was torn and the caller must reread under the
-            mutex. A section active at the read may already have reserved the
-            current generation and may still write a fixed row, so the value
-            is then the generation before it: an unchanged-generation
-            shortcut never skips the reread that section can still require.
-
-        Raises:
-            QuoteMemError: If ``refresh`` rejects rows that no mutation was replacing.
-        """
-        mutex = self.mutex
-        for _ in range(BORROWED_REFRESH_ATTEMPTS):
-            generation = self.ref_generation
-            sequence = mutex.sequence
-            token = self.storage_epoch
-            try:
-                refresh()
-            except QuoteMemError:
-                if self.is_borrow_unchanged(keys, token):
-                    raise
-            else:
-                if self.is_borrow_unchanged(keys, token):
-                    return generation - 1 if sequence % 2 else generation
-            # A torn attempt means a mutation named one of the keys while the
-            # rows were being read; the next attempt reads the rows that
-            # mutation left. Whether the Writer mutex is busy is irrelevant to
-            # a keyed proof: waiting for a critical section to end
-            # exhausted every attempt under load, with the commit mutex busy
-            # nine tenths of the time, and sent nearly every refresh to the
-            # mutex-held reread (88% of check() wall
-            # time waiting there), so no attempt waits.
-        return None
-
     def is_borrow_unchanged(self, keys: Iterable[tuple[str, str]], token: int) -> bool:
         """Prove that none of ``keys`` was mutated in this process after ``token``.
 
@@ -3965,7 +3707,7 @@ class Writer:
             ops = _rowops_of(keys_of, args, kwargs)
             writer = ref()
             if writer is not None:
-                writer._prove_store()
+                writer.prove_store()
                 if writer.__dict__.get("_catalog_sealed", False):
                     # A mutation after a sealed Catalog proof voids the proof.
                     writer.__dict__["_catalog_unproven"] = True
@@ -3993,11 +3735,11 @@ class Writer:
 
         return wrapped
 
-    def _prove_store(self) -> None:
-        """Refuse to write to a file that is not the store this Writer left.
+    def prove_store(self) -> None:
+        """Refuse to serve a file that is not the store this Writer left.
 
-        Every storage mutation passes here first, and the first one of a critical section
-        asks the file itself (``StoreWitness``): it must hold this start's Writer lease and a
+        Request admission with a free Writer and every mutation pass here. The first in
+        a critical section asks the file for this start's Writer lease and a
         commit sequence between the published root's and the last one written. Another content is
         damage: the read view is withdrawn and only a new start, which checks the whole
         store, opens it again.
@@ -4122,16 +3864,7 @@ class Writer:
         post-images may have joined (``_memberships_of``); they are retired in
         the same ledger write as the rows, so a memoized scan is
         refused on the same token order as a memoized row.
-
-        While a heartbeat-only lease CAS watches (``_journal_heartbeat``),
-        every call is noted with its thread and named rows.
         """
-        watch: list[tuple[int, tuple[tuple[str, Any], ...] | None]] | None = (
-            self.__dict__.get("_heartbeat_watch")
-        )
-        if watch is not None:
-            keys = None if keys is None else tuple(keys)
-            watch.append((threading.get_ident(), keys))
         if keys is None:
             self._storage_mutated()
             return
@@ -5261,119 +4994,15 @@ class Writer:
         )
         if not heartbeat_only:
             self.ref_generation += 1
-        watch: list[tuple[int, tuple[tuple[str, Any], ...] | None]] | None = (
-            [] if heartbeat_only else None
-        )
-        before = self.storage_epoch
-        self.__dict__["_heartbeat_watch"] = watch
         try:
             if not self._swap_row(plan, previous.version):
                 raise QuoteMemError("lease_lost", "Finalize lease CAS lost its expected version")
-            if watch is not None:
-                # Journaled while the watch is still set: a proof read in
-                # between waits for exactly this (``_heartbeat_run``).
-                self._journal_heartbeat(intended, before, watch)
         except BaseException:
             if heartbeat_only:
                 # A renewal that did not complete is not known to have changed
                 # only the heartbeat: reserve a generation like any other write.
                 self.ref_generation += 1
             raise
-        finally:
-            self.__dict__["_heartbeat_watch"] = None
-
-    def _journal_heartbeat(
-        self, intended: ControlRowV1, before: int,
-        watch: list[tuple[int, tuple[tuple[str, Any], ...] | None]],
-    ) -> None:
-        """Extend the owner's run of heartbeat-only epoch advances by this CAS.
-
-        Called under the Writer mutex right after the CAS. Its interval counts
-        only when every ``storage_epoch`` advance in it was one of this
-        thread's own mutations naming no memoized row but the lease row
-        (Catalog rows are not memoized): each advance is exactly one
-        ``_rows_mutated`` call, so a count that differs reveals any other
-        mutation, including one outside the mutex. An interval that starts
-        where the owner's run ends extends it; any other starts a new run, so
-        a run never spans a mutation that was not this owner's heartbeat.
-        """
-        owner = intended.updated_by_run_id
-        after = self.storage_epoch
-        kinds = self._kinds_by_entity_id()
-        thread = threading.get_ident()
-        lease = ("control", intended.object_id)
-        if owner is None or kinds is None or after - before != len(watch) or any(
-            ident != thread or keys is None or any(
-                kinds.get(entity_id) is not None and (kinds[entity_id], object_id) != lease
-                for entity_id, object_id in keys
-            )
-            for ident, keys in watch
-        ):
-            return
-        journal: OrderedDict[str, tuple[int, int]] = self.__dict__.setdefault(
-            "_heartbeat_epochs", OrderedDict(),
-        )
-        run = journal.pop(owner, None)
-        journal[owner] = (run[0], after) if run is not None and run[1] == before else (
-            before, after,
-        )
-        while len(journal) > _HEARTBEAT_OWNERS:
-            journal.popitem(last=False)
-
-    def is_heartbeat_only_since(self, owner_run_id: str, token: int) -> bool:
-        """Prove that every row mutation after ``token`` was this owner's own lease heartbeat.
-
-        A heartbeat-only CAS keeps the complete lease row except its heartbeat
-        time and version (``_write_finalize_lease_cas``); when it alone
-        advanced ``storage_epoch``, it extends this owner's latest run of such
-        advances, kept under the Writer mutex (``_journal_heartbeat``).
-        ``True`` means that run covers every advance from ``token`` to now.
-        Any other mutation, including another owner's heartbeat, a takeover, a
-        fence or a release, ends the run, so a token before it returns
-        ``False``. A borrower relying on this must still check its lease,
-        which is the one row the run changed.
-        """
-        if self.storage_epoch == token:
-            return True
-        run = self._heartbeat_run(owner_run_id)
-        return run is not None and run[0] <= token
-
-    def _heartbeat_run(self, owner_run_id: str) -> tuple[int, int] | None:
-        """Return the owner's run of heartbeat-only advances if it reaches the current epoch.
-
-        A heartbeat CAS advances ``storage_epoch`` before it journals its run,
-        both while it holds the Writer mutex and while ``_heartbeat_watch`` is
-        set, so a read in between misses an advance that is only a heartbeat.
-        A run that does not reach the current epoch is therefore decided only
-        in a window in which no critical section began or ended
-        (``WriterMutex.sequence``), after waiting briefly for a heartbeat in
-        flight and for no other section.
-        """
-        def reaching() -> tuple[int, int] | None:
-            journal: OrderedDict[str, tuple[int, int]] | None = self.__dict__.get(
-                "_heartbeat_epochs",
-            )
-            run = None if journal is None else journal.get(owner_run_id)
-            return run if run is not None and run[1] == self.storage_epoch else None
-
-        run = reaching()
-        if run is not None:
-            return run
-        mutex = self.mutex
-        for _ in range(BORROWED_REFRESH_ATTEMPTS):
-            progress = mutex.progress_generation
-            sequence = mutex.sequence
-            run = reaching()
-            if run is not None:
-                return run
-            owned = mutex._is_owned()  # pyright: ignore[reportPrivateUsage]
-            if owned or mutex.sequence == sequence and not sequence % 2:
-                return None
-            if self.__dict__.get("_heartbeat_watch") is not None:
-                mutex.wait_for_progress(
-                    progress, deadline=time.monotonic() + BORROWED_REFRESH_WAIT_SECONDS,
-                )
-        return None
 
     def admit_finalize(
         self, *, scope: ScopeV1, grant: PrincipalGrant, clock: Callable[[], int],
@@ -7705,8 +7334,25 @@ class Writer:
             self._need_stored(plan, error)
             return True
 
+    @contextmanager
+    def _catalog_scan(self, progress: RowProgress | None) -> Iterator[None]:
+        """Use one identifier policy throughout this workspace's exclusive recovery."""
+        catalog = self._ws._catalog
+        length = catalog.hash_length
+        audit = self._ws._catalog_audit
+        previous = audit.row_progress
+        try:
+            # Resolve inside HB's scope. The configuration is fixed while the Writer owns it.
+            catalog.hash_length = functools.cache(length)
+            audit.row_progress = progress
+            yield
+        finally:
+            catalog.hash_length = length
+            audit.row_progress = previous
+
     def recover_catalog(
         self, *, proof: CatalogProofV1 | None = None, ledger: CatalogLedgerV1 | None = None,
+        progress: RowProgress | None = None,
     ) -> None:
         """Reconcile only HB's derived Catalog before returning recovery to service.
 
@@ -7728,6 +7374,7 @@ class Writer:
         Args:
             proof: The previous lifetime's Catalog proof, or None.
             ledger: The previous lifetime's clean Catalog ledger, or None.
+            progress: Receive the size of each completed Catalog or source page.
 
         Raises:
             QuoteMemError: If the derived Catalog remains inconsistent after repair.
@@ -7744,11 +7391,12 @@ class Writer:
                 self._clean_reopen = True
                 return
             try:
-                result = self._mutate_storage(
-                    lambda: self._ws.repair(dry_run=True), hooked=False,
-                )
-                if result["catalog"]["ok"] is not True:
-                    result = self._mutate_storage(self._ws.repair, hooked=False)
+                with self._catalog_scan(progress):
+                    result = self._mutate_storage(
+                        lambda: self._ws.repair(dry_run=True), hooked=False,
+                    )
+                    if result["catalog"]["ok"] is not True:
+                        result = self._mutate_storage(self._ws.repair, hooked=False)
             except Exception:
                 raise QuoteMemError(
                     "service_unhealthy", "Catalog recovery could not be verified"
@@ -8042,8 +7690,7 @@ class Writer:
         with its stored memory, proves its rows (``_parse_rows``, including the
         cross-row proofs), advances ``commit_seq`` and, when it writes or
         deletes a row of the scoped kinds, ``scope_seq:{s}``, adds its
-        create-once journal, advances the generation of every entity its rows
-        are anchored to, then writes its main rows before their Catalog
+        create-once journal, then writes its main rows before their Catalog
         rows and publishes the read view before the mutex is released. Which
         transactions a producer may commit is its own admission's decision.
 
@@ -8224,7 +7871,7 @@ class Writer:
                 mark_run=False, updated_at=updated_at, owner_rows=ended,
                 removing=frozenset(work.removing))
             assert prepared is not None
-            parsed, removed, plan, anchored = prepared
+            parsed, removed, plan = prepared
             if work.versions:
                 earlier = self._ws._writer.prepare_upsert_rows(
                     [self._ws._row_inputs.upsert_row(self.entities["revision"], row, {})
@@ -8234,7 +7881,7 @@ class Writer:
                 plan.entity_ops["main"].extend(earlier.entity_ops["main"])
                 for route, operations in earlier.catalog_ops.items():
                     plan.catalog_ops.setdefault(route, []).extend(operations)
-            committed = self._commit_prepared(ticket, parsed, removed, plan, anchored,
+            committed = self._commit_prepared(ticket, parsed, removed, plan,
                                               updated_at=updated_at)
             publish(committed)
             return committed
@@ -8402,14 +8049,11 @@ class Writer:
         parsed: Sequence[RowWrite],
         removed: Sequence[tuple[str, dict[str, Any]]],
         plan: Any,
-        anchored: frozenset[str],
         *, journal: StrictModel | None = None, updated_at: int,
     ) -> CommittedRows:
         """Write one transaction ``_prepare_commit`` proved, under the write scope.
 
-        The generation of every entity its rows are anchored to advances first,
-        because a committed write can lose its acknowledgement. ``updated_at`` is the
-        transaction's trusted time, which a queued records scrub is stamped with.
+        ``updated_at`` is the transaction's trusted time for a queued records scrub.
 
         Returns:
             The committed rows, for the read model's publication.
@@ -8419,12 +8063,6 @@ class Writer:
         """
         if len(plan.entity_ops["main"]) > MAX_TX_ROWS:
             raise QuoteMemError("budget_exceeded", "The NL transaction exceeds its budget")
-        generations: dict[tuple[str, str], int] = self.__dict__.setdefault(
-            "_entity_generations", {},
-        )
-        for entity in anchored:
-            key = (cast(str, ticket.scope_id), entity)
-            generations[key] = generations.get(key, 0) + 1
         directory = self.scan_memo().lookup(("commit-journals", ticket.run_id)) \
             if journal is not None else MISSING
         extension: AbstractContextManager[ScanExtension | None] = nullcontext(None)
@@ -8620,7 +8258,7 @@ class Writer:
         owner_rows: Sequence[RowWrite] = (),
         progress: Sequence[RowWrite] = (),
         removing: frozenset[tuple[str, str]] = frozenset(),
-    ) -> tuple[list[RowWrite], list[tuple[str, dict[str, Any]]], Any, frozenset[str]] | None:
+    ) -> tuple[list[RowWrite], list[tuple[str, dict[str, Any]]], Any] | None:
         """Prove and plan one NL transaction under the write scope, writing nothing.
 
         ``owner_rows`` are the producer's own Run and Control post-images written
@@ -8636,9 +8274,7 @@ class Writer:
 
         Returns:
             The parsed post-images, the deleted rows' pre-images, the main plan
-            with the journal and the deletes, and the entities the rows are
-            anchored to; or None when the Run already stored the journal with
-            the same bytes.
+            with the journal and the deletes, or None for an identical stored journal.
         """
         if ticket.scope_kind is None or ticket.scope_id is None or ticket.run_id is None:
             raise QuoteMemError("scope_denied", "An NL transaction requires a scoped owner Run")
@@ -8776,7 +8412,6 @@ class Writer:
             guard.prepared(self, ticket, readable, gone, now=updated_at, add_masks=masks)
         else:
             guard.prepared(self, ticket, readable, gone, now=updated_at)
-        anchored = self._anchored_entities(parsed, removed, latest)
         plan = self._materialize_plan(parsed)
         if journal_rows:
             created = self._ws._writer.prepare_upsert_rows(
@@ -8790,46 +8425,7 @@ class Writer:
                 plan.catalog_ops.setdefault(route, []).extend(operations)
         if removed:
             self._put_deletes(plan, removed)
-        return parsed, removed, plan, anchored
-
-    def _anchored_entities(
-        self, parsed: Sequence[RowWrite], removed: Sequence[tuple[str, dict[str, Any]]],
-        latest: Callable[[str, str], Mapping[str, Any] | None],
-    ) -> frozenset[str]:
-        """Return every entity a transaction's written or deleted rows are anchored to.
-
-        A row counts with its stored image and its post-image; a memory also
-        with the anchors of its stored head and of its head after the
-        transaction, so ending, erasing or re-heading it reaches every entity
-        its head names.
-        """
-        anchored: set[str] = set()
-
-        def head(item: Mapping[str, Any] | None, *, stored: bool) -> None:
-            if item is not None:
-                revision = (
-                    self.get_row("revision", item["current_revision_id"]) if stored
-                    else latest("revision", item["current_revision_id"])
-                )
-                if revision is not None:
-                    anchored.update(row_anchors("revision", revision))
-
-        for item in parsed:
-            if item.kind not in _COMMIT_KINDS:
-                continue
-            after = item.row.model_dump(mode="json")
-            before = self.get_row(item.kind, after["object_id"])
-            anchored.update(row_anchors(item.kind, after))
-            if before is not None:
-                anchored.update(row_anchors(item.kind, before))
-            if item.kind == "item":
-                head(after, stored=False)
-                head(before, stored=True)
-        for kind, row in removed:
-            anchored.update(row_anchors(kind, row))
-            if kind == "item":
-                head(row, stored=True)
-        return frozenset(anchored)
+        return parsed, removed, plan
 
     def _journal_rows(
         self, ticket: WriteTicket, journal: StrictModel, *, created_at: int,
@@ -9217,13 +8813,6 @@ class Writer:
         from quotemem.store.artifact_read import verify_artifact_identity
 
         verify_artifact_identity(row)
-
-    def _verify_artifact_refs(
-        self, row: ArtifactRowV1, body: StrictModel, parts: Sequence[str] = (),
-    ) -> None:
-        from quotemem.store.artifact_read import verify_artifact_refs
-
-        verify_artifact_refs(row, body, parts)
 
     def put_artifact(
         self,
@@ -10450,6 +10039,3 @@ def _hooked_evidence(writer: Writer, scope_id: str, evidence: Sequence[EvidenceR
             if allowed:
                 masks[part.object_id] = (*masks.get(part.object_id, ()), *allowed)
     return out
-
-
-_log = logging.getLogger(__name__)

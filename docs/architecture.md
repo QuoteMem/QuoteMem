@@ -22,16 +22,12 @@ in [Run the memory service](service.md) and the settings in
   and returns a verdict.
 - **Tombstone**: the record of a forgotten fact that a forget leaves; every
   later Add is checked against it ([Checks before review](#checks-before-review)).
-- **Dated after the forget**: said of a message that the service receives
-  after the forget and whose own `timestamp` is later than the forget. A
-  forget asked in a plugin's chat counts from the `timestamp` of the message
-  that asked, any other from the moment it runs. A message with exactly that
-  `timestamp` counts too when it arrives once the forget has run. The
-  plugins send each prompt with the time it was said, and each turn they read
-  from a host's transcript with the time the transcript gives. So in an
-  ordinary chat, a message the user sends after the forget is dated after it.
-  A message sent over HTTP needs a `timestamp` to count; the MCP add tool
-  sends none.
+- **Dated after the forget** means the service received the message after
+  the cutoff and its `timestamp` is later too. The cutoff is the time of
+  the request in a plugin chat, otherwise the time the forget ran. An
+  equal timestamp counts only if the service knows when the forget ran
+  and first received the message after that. A message without a timestamp,
+  including one from the MCP add tool, cannot qualify.
 - **Add mode**: how a store reads the messages of an Add. It is fixed when the
   store is created. `quotemem serve` creates a new store in the `agent` mode
   unless `--add-mode` names another, and the plugins start it that way. In
@@ -914,11 +910,9 @@ numbered options, expiry and the user's answer belong to that request.
 An answer picks from the saved options. It cannot silently expand the
 list. Once the request ends, the store discards the sealed request
 words, proposal text and votes. It keeps the request ID, outcome,
-counts and receipt. While an earlier message waits to be read, a
-copy of the request keeps its words sealed, with a mark for each value
-that the privacy setting does not keep. It is carried out on the
-memories of that message once they exist, and ends only when every vote
-on them was given.
+counts and receipt. A [copy for an unread message](forgetting.md#what-stays-in-the-stores-files)
+can outlast the request. It replaces values the privacy setting excludes
+with markers.
 
 ### What the Writer checks
 
@@ -946,10 +940,8 @@ statement stays visible with a “The original words were removed at your reques
 rule applies to earlier versions. Deleting a source, withdrawing
 consent and letting a source expire still have their own effects.
 
-If a newer value ended an older one, forgetting the newer value
-preserves the earlier end date. The earlier value stays in the past.
-If a correction fixed a mistake, removing the correction also
-keeps the mistaken version out of view.
+See [Before you confirm](forgetting.md#before-you-confirm) for the difference
+between removing an update and removing a correction.
 
 The benchmark Add modes `lean-local` and `full` use the same steps for a
 request in a message.
@@ -1007,15 +999,6 @@ pending. The user's own later words that give the name are not cut, and
 review judges them. When the checks of a forget by statement find a name it
 took still readable, its confirm answers `incomplete` (above).
 [Forgetting](forgetting.md) gives the rules.
-
-**Told again.** While the tombstone is kept, in the `agent` Add mode, the
-user's own statement of the fact in a message
-[dated after the forget](#words-used-here) is not refused by that tombstone,
-and Search does not drop it for the words it states again. Review judges it
-as a new fact, and a statement that shows a name a forget took is still cut
-or refused unless the user's own words give the name (**Names** above).
-[Forgetting](forgetting.md) gives the exact rule. The old messages stay
-withheld.
 
 ## Export, rebuild and deleting a user
 
@@ -1112,7 +1095,7 @@ The store zeroes deleted space (SQLite `secure_delete`), and every forget
 ends with a checkpoint that empties the write-ahead log. An entry that SQLite
 moved can leave a copy in the old page until the page fills up or
 `quotemem compact` runs
-([What stays in the store's files](forgetting.md)).
+([What stays in the store's files](forgetting.md#what-stays-in-the-stores-files)).
 
 ## What the Add mode and the review change
 

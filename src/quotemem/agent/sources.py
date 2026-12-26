@@ -80,7 +80,7 @@ from quotemem.core.clock import now_ms
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.platform_files import ensure_private_directory, open_private_file, sqlite_uri
 from quotemem.core.sqlite_transaction import transaction
-from quotemem.core.storage_faults import storage_fault
+from quotemem.core.storage_faults import is_damage, storage_fault
 from quotemem.core.tool_names import NameCheck, name_check, settled_tool, shown_tool, unchecked
 
 type Action = Literal["added", "corrected", "supplemented", "unchanged"]
@@ -262,6 +262,8 @@ class MemorySources:
         except (sqlite3.DatabaseError, QuoteMemError) as error:
             if path is None or storage_fault(error) is not None:
                 raise
+            if is_damage(error):
+                service_log.fault(service_log.Place.STORE_DAMAGED, error, file=MemorySources)
             # Damaged or of another format: the rows are a convenience, start them again.
             for leftover in (path, path.with_name(path.name + "-journal")):
                 leftover.unlink(missing_ok=True)

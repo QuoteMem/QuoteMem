@@ -93,6 +93,7 @@ class ForgetAccountV1(StrictModel):
         left: What can still be read of what was asked, or that nobody could check.
         kept: What looked close and stays: the votes, or the person, said it was not meant.
         unread: Places nobody checked beyond those ``left`` names.
+        review_pending: The service has saved a check of unread messages for later.
         message: The account in English, with the texts the user's listing shows now. The
             product server words it for each reply; no record holds one.
     """
@@ -108,6 +109,7 @@ class ForgetAccountV1(StrictModel):
     left: Annotated[list[ForgetRemainV1], Field(exclude_if=lambda value: not value)] = []
     kept: Annotated[list[ForgetRemainV1], Field(exclude_if=lambda value: not value)] = []
     unread: Annotated[NonNegativeInt, Field(exclude_if=lambda value: not value)] = 0
+    review_pending: Annotated[bool, Field(exclude_if=lambda value: not value)] = False
     message: Annotated[str | None, Field(exclude_if=lambda value: value is None)] = None
 
 

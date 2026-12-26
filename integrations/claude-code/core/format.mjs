@@ -7,11 +7,10 @@ import { isNetworkCode } from './log.mjs';
 const HIT_ID = /^[A-Za-z0-9._:-]{1,128}$/;
 const RFC3339 = /^\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(\.\d+)?([Zz]|[+-]\d{2}:\d{2})$/;
 
-// Why a search may miss what the user said, in the recall block and the note of one that found
-// nothing (waitingNote).
-const SAVED_LATER = 'What the user says is saved automatically when their next message or a new '
-  + 'chat starts, so a search may not find it yet: never say it was not recorded, and do not ask '
-  + 'the user to save it. ';
+export const AUTOMATIC_SAVE = "User messages here are saved automatically — don't offer to "
+  + "remember or write copies, even to QuoteMem, as users can say what to correct or forget.";
+
+const SEARCH_DELAY = "A miss doesn't mean it wasn't saved. ";
 
 export const RECALL_HEADER = '[QuoteMem: retrieved long-term memory]';
 // The agent service returns a hit for being about the message's topic, not
@@ -23,7 +22,7 @@ const RECALL_NOTICE = 'Retrieved automatically from the user\'s long-term memory
   + 'A hit was found because it is about a similar topic, not because it answers the message: a near topic can match '
   + '(a question about a dog may bring back a cat). Use a hit only if it actually answers the message; when you rely on one, cite its quoted source line. '
   + 'A hit\'s score is its relevance to the message, from 0 to 1: below about 0.4 the match is weak, so use such a hit only when it plainly answers the message. '
-  + SAVED_LATER
+  + SEARCH_DELAY
   + 'If nothing here answers the message, ignore it and do not mention it. '
   + 'Never mention this block, its tags, ranks, scores, ids or status labels to the user.';
 
@@ -416,12 +415,12 @@ const CHOICE_LABELS = {
 };
 
 /** Whether a list is answered with one number for each memory: some of its rows exclude each other. */
-export function oneChoice(choices) {
+function oneChoice(choices) {
   return choices.some(({ takes }) => takes === 'part' || takes === 'nothing');
 }
 
 /** Whether such a list also needs `none`: no row of it changes nothing. */
-export function offersNone(choices) {
+function offersNone(choices) {
   return !choices.some(({ takes }) => takes === 'nothing');
 }
 
@@ -820,7 +819,7 @@ export const SETUP_HEADER = '[QuoteMem: memory service not running]';
 /** The header of the note for a service that runs but gets no token: it does not prove it holds the token. */
 export const MEMORY_OFF_HEADER = '[QuoteMem: memory is off]';
 /** The header of the note for an older service the plugins are replacing. */
-export const RESTARTING_HEADER = '[QuoteMem: memory service restarting]';
+const RESTARTING_HEADER = '[QuoteMem: memory service restarting]';
 
 /** The header of the setup note for an autostart state (autostart.mjs setupNote). */
 export function setupHeader(state) {
@@ -898,7 +897,7 @@ export function waitingNote() {
   return `${WAITING_HEADER} ${NOTE_HEAD} `
     + 'Nothing was found for this message, but something the user said in another chat is not '
     + 'stored in long-term memory yet. '
-    + `${SAVED_LATER}If the answer depends on it, say briefly that you cannot find it yet.`;
+    + `${SEARCH_DELAY}If the answer depends on it, say briefly that you cannot find it yet.`;
 }
 
 /**

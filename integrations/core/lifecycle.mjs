@@ -8,6 +8,7 @@ import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
+import { removeFile } from './files.mjs';
 import { listStateFolder, stateFolders } from './folders.mjs';
 import { readJson, releaseLock, tryLock, writeFileAtomic } from './lock.mjs';
 import { homeDir, ownerGone, ownerRecord, powershellEnv, powershellPath } from './proc.mjs';
@@ -106,7 +107,7 @@ export function beginWorker(dir, stateDir, env, program, release, runtime) {
     if (state.paused || (runtime && state.retired?.includes(key(runtime))) || !listStateFolder(env, stateDir)) return null;
     const id = randomUUID();
     fs.mkdirSync(workersDir(stateDir), { recursive: true, mode: 0o700 });
-    writeFileAtomic(launchFile(stateDir, id), JSON.stringify({ at: Date.now(), program }));
+    writeFileAtomic(launchFile(stateDir, id), JSON.stringify({ at: Date.now(), program }), { flush: false });
     return { id, epoch: state.epoch ?? '' };
   } finally {
     releaseLock(handle);
@@ -114,7 +115,7 @@ export function beginWorker(dir, stateDir, env, program, release, runtime) {
 }
 
 export function cancelWorkerLaunch(dir, id) {
-  fs.rmSync(launchFile(dir, id), { force: true });
+  removeFile(launchFile(dir, id));
 }
 
 function workerRecords(dir, prune = false) {
@@ -133,7 +134,7 @@ function workerRecords(dir, prune = false) {
     const live = kind === 'launch' ? Date.now() - record.at < LAUNCH_MS
       : !ownerGone(record, record.pid, record.at, { ignoreHost: true });
     if (live) workers.push({ program: record.program, pid: record.pid });
-    else if (prune) fs.rmSync(file, { force: true });
+    else if (prune) removeFile(file);
   }
   return workers;
 }
@@ -153,7 +154,7 @@ export function watchWorker(dir, { id, epoch, program, stateDir = dir, env = pro
   }
   fs.mkdirSync(workersDir(stateDir), { recursive: true, mode: 0o700 });
   workerRecords(stateDir, true);
-  writeFileAtomic(workerFile(stateDir, ticket), JSON.stringify(ownerRecord({ at: Date.now(), program })));
+  writeFileAtomic(workerFile(stateDir, ticket), JSON.stringify(ownerRecord({ at: Date.now(), program })), { flush: false });
   cancelWorkerLaunch(stateDir, ticket);
   const generation = epoch ?? control(dir).epoch ?? '';
   const check = () => {
@@ -167,7 +168,7 @@ export function watchWorker(dir, { id, epoch, program, stateDir = dir, env = pro
     clearInterval(timer);
     // A detached worker's executable may still be mapped until its PID exits.
     // An in-process sender is finished when its work ends, even if the host stays open.
-    if (inProcess) fs.rmSync(workerFile(stateDir, ticket), { force: true });
+    if (inProcess) removeFile(workerFile(stateDir, ticket));
   };
 }
 
@@ -236,7 +237,9 @@ export async function shutdownLifecycle(dir, { bundle, source = bundle, runtime,
     const error = await waitForWorkers(dir, env, bundle, deadline);
     return await finish(error, () => waitForWorkers(dir, env, bundle, deadline, true), deadline);
   } catch (error) {
-    return { error: `Could not finish stopping QuoteMem (${error?.code ?? 'error'}). Close QuoteMem and try again.` };
+    const at = error?.path ? ` at ${error.path}` : '';
+    const why = `Could not finish stopping QuoteMem${at} (${error?.code ?? 'error'}).`;
+    return { error: `${why} Close QuoteMem and try again.` };
   } finally {
     releaseLock(handle);
   }

@@ -132,6 +132,12 @@ type ReadAnswer = Callable[[ScopeV1, str, str, str, At], tuple[int, ...] | None]
 """(scope, record id, turn, text, where) -> what the turn takes (``ForgetCore.read_answer``)."""
 
 
+def _answer_fragment(text: str) -> bool:
+    """A reply with no statement of its own can only select a line or leave it in doubt."""
+    return len(request_sentences(text)) == 1 and not states_fact(text) and not has_separate_clause(
+        text)
+
+
 class ForgetChoices:
     """Read the question of this grant in this conversation. Keep no list in memory."""
 
@@ -219,8 +225,7 @@ class ForgetChoices:
                 return self._over(scope, grant, ref, turn, request.text, alone)
             if numbers is None:
                 return _own(alone, "other")
-            if not record.answer.other:
-                # A number states nothing of its own.
+            if not record.answer.other or _answer_fragment(request.text):
                 WriterStore(self.writer, self.now).mark_answer(scope.scope_id, turn)
             if numbers:
                 return MemoryForgetReadResponseV1(status="yes", requests=[ForgetReadRequestV1(
@@ -305,7 +310,8 @@ class ForgetChoices:
                             return True
         return False
 
-    def _choice(self, request: AddRequestV1) -> tuple[ScopeV1, int, str | None] | None:
+    def _choice(self, request: AddRequestV1, *, read: bool = False,
+                ) -> tuple[ScopeV1, int, str | None] | None:
         scope, grant = self.authorize(request.user_id)
         _, received = self.stored_add(scope, request)
         said = next_turn(request, received)
@@ -314,11 +320,23 @@ class ForgetChoices:
         ordinal, message = said
         turn = chat_turn(request.request_id, ordinal)
         record = self._find(scope, grant, request.session_id, "chat", turn=turn)
-        if not record or not record.question or (
-                parse_choice(message.content, len(record.question.shown)) is None
-                and (received < record.question.asked_at
-                     or not self._detail(scope, record, message.content))):
+        if not record or not record.question:
             return None
+        text = message.content
+        if parse_choice(text, len(record.question.shown)) is None:
+            if received < record.question.asked_at:
+                return None
+            if record.question.shown:
+                # Read a fragment against the open question before extraction. The chat
+                # executor uses the same stored pick, including an inconclusive one.
+                if not read or not _answer_fragment(text):
+                    return None
+                at = At(request.session_id, turn, person=True,
+                        evidence=(request.session_id, request.request_id, ordinal))
+                if self.answer(scope, record.id, turn, text, at) is None:
+                    return None
+            elif not self._detail(scope, record, text):
+                return None
         return scope, ordinal, None if record.question.shown else record.question.ref
 
     def answers(self, request: AddRequestV1) -> bool:
@@ -327,7 +345,7 @@ class ForgetChoices:
 
     def note_answer(self, request: AddRequestV1) -> None:
         """Say that a stored message only answers a question, before its Add is extracted."""
-        choice = self._choice(request)
+        choice = self._choice(request, read=True)
         if choice is None:
             return
         scope, ordinal, detail = choice

@@ -123,6 +123,7 @@ export function adaptGraph(graph, options = {}) {
       id: e.entity_id,
       type: ENTITY_TYPES.has(e.entity_type) ? e.entity_type : "other",
       names: names(e.names),
+      ...(e.entity_type === "pet" && e.species ? { species: e.species } : {}),
     });
   });
   const memories = [];
@@ -252,8 +253,9 @@ async function call(method, route, body, signal) {
       throw error;
     }
     const error = new LoadError("data", res.status);
+    error.code = detail?.code;
+    error.retryAfter = Number(res.headers?.get("Retry-After")) || 0;
     if (route === "places" && method === "POST") {
-      error.code = detail?.code;
       error.field = detail?.field;
       error.retryAfter = detail?.retry_after_ms;
     }
@@ -319,8 +321,16 @@ export async function digest(text) {
   return `fnv-${bytes.length}-${h.toString(16)}`;
 }
 
-async function readGraph(user) {
-  const res = await call("POST", "graph", { schema_version: 1, user_id: user });
+/* Each attempt has its own timeout. The mark itself never waits on another mark. */
+function read(route, body, timeout, told) {
+  const send = () => call(body ? "POST" : "GET", route, body,
+    timeout && AbortSignal.timeout(timeout));
+  const look = body && (() => readForgets(body.user_id));
+  return window.QMUniverse ? window.QMUniverse.delivered(send, look, told) : send();
+}
+
+async function readGraph(user, told) {
+  const res = await read("graph", { schema_version: 1, user_id: user }, undefined, told);
   const text = await res.text();
   try {
     return { graph: JSON.parse(text), text };
@@ -331,11 +341,6 @@ async function readGraph(user) {
    whether one runs. */
 let graphBusy = null;
 export function onGraphBusy(fn) { graphBusy = fn; }
-
-function deliveredGraph(user) {
-  return window.QMUniverse.delivered(() => readGraph(user), () => readForgets(user),
-    (running) => { if (graphBusy) { graphBusy(running); } });
-}
 
 /* Keep the graph independent of the optional figure request, including its retries. */
 export const figureSyncKey = (user) => "quotemem.universe.figure-sync." + user;
@@ -348,7 +353,7 @@ export function figureVersion(user) {
 export async function readFigures(user) {
   const stamp = figureVersion(user);
   try {
-    const response = await call("POST", "figures/index", { user_id: user }, AbortSignal.timeout(8000));
+    const response = await read("figures/index", { user_id: user }, 8000);
     const answer = await response.json();
     const figures = answer?.figures;
     if (figures && typeof figures === "object" && !Array.isArray(figures)) { return { stamp, figures }; }
@@ -363,10 +368,11 @@ export async function writeFigure(user, subject, look, n) {
 
 /* The shown user's graph, adapted, and the still independent promise for the choices. */
 export async function loadGraph() {
-  const answer = await (await call("GET", "users")).json().catch(() => { throw new LoadError("data", 200); });
+  const users = await read("users");
+  const answer = await users.json().catch(() => { throw new LoadError("data", 200); });
   const { user, count } = pickUser(answer, QMPrefs.tab.getItem(VIEW_USER), QMPrefs.getItem(SAVED_USER));
   if (!user) { throw new LoadError("data", 200); }
-  const listing = deliveredGraph(user);
+  const listing = readGraph(user, (running) => graphBusy?.(running));
   const figures = readFigures(user);
   const { graph, text } = await listing;
   let data;
@@ -402,7 +408,7 @@ export async function readMark(user) { return (await readForgets(user))?.mark; }
    formed, those about the same subjects, and its changes. One call per selection (together.js),
    which drops an answer for an older selection or one read across a forget. */
 export async function readNeighbourhood(user, memoryId) {
-  const res = await call("POST", "neighbourhood", { user_id: user, memory_id: memoryId }, AbortSignal.timeout(8000));
+  const res = await read("neighbourhood", { user_id: user, memory_id: memoryId }, 8000);
   return res.json();
 }
 
@@ -440,14 +446,14 @@ export async function placeModelGlb(modelId, user, limit, signal) {
 
 /* Keep the graph independent of photo availability. Only an open card asks for pixels. */
 export async function photoIndex(user, memoryIds, subject) {
-  const res = await call("POST", "attachments/index", {
+  const res = await read("attachments/index", {
     user_id: user, memory_ids: memoryIds, subject_id: subject,
   });
   return res.json();
 }
 
 export async function photoThumbs(user, itemIds) {
-  const res = await call("POST", "attachments/thumbs", { user_id: user, item_ids: itemIds });
+  const res = await read("attachments/thumbs", { user_id: user, item_ids: itemIds });
   return (await res.json()).items;
 }
 
@@ -460,6 +466,7 @@ export async function countPhotos(user, memories) {
   for (let i = 0; i < memories.length; i += 200) {
     const batch = memories.slice(i, i + 200);
     const data = await photoIndex(user, batch.map(m => m.id));
+    if (!data.has_attachments) { return; }
     batch.forEach(m => {
       const photos = data.memories[m.id] || [], n = photos.length;
       if (!n) { return; }

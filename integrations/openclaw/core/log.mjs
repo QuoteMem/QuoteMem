@@ -183,7 +183,7 @@ export function fileSink(faults) {
       const whole = row.level === 'fault' && stat?.size <= MAX_LOG_BYTES
         ? counted(fs.readFileSync(file, 'utf8'), row) : null;
       if (whole && Buffer.byteLength(whole) <= MAX_LOG_BYTES) {
-        writeFileAtomic(file, whole);
+        writeFileAtomic(file, whole, { flush: false });
         return;
       }
       if (stat && stat.size + Buffer.byteLength(text) + 1 > MAX_LOG_BYTES) {

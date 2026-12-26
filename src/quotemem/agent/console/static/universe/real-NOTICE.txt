@@ -2,7 +2,15 @@ The Parallel City look's scene files (real-*.fbx, real-*.glb, real-*.webp, real-
 real-avatars.json in this folder) are converted from these sources; the conversion resampled
 the animations, reduced and quantized the meshes, and re-encoded the images as WebP.
 
-real-avatar-*, real-clip-*.glb, real-driver*, real-pet-*.glb and the images they name: the
+real-figure-previews.webp shows the figures rendered from these models and the
+Cloud Isles and Pixel looks.
+
+real-pet-Cat_Burmese_01.glb and its WebP texture: Burmese Cat by Mint,
+https://mint.gg/free-3d-models/burmese-cat, CC0 1.0
+(https://creativecommons.org/publicdomain/zero/1.0/).
+The colour texture was resized and saved separately. The material uses the scene's lighting.
+
+real-avatar-*, real-clip-*.glb, real-driver*, real-pet-Dog_* and real-pet-Bird_*: the
 Microsoft Rocketbox avatar library (https://github.com/microsoft/Microsoft-Rocketbox): six people,
 their animations, the beagle, the German shepherd and the sparrow. MIT License:
 

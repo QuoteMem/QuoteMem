@@ -16,6 +16,7 @@ from typing import Final, cast
 
 from PIL import Image, ImageOps, UnidentifiedImageError
 
+from quotemem.agent import photo_media
 from quotemem.agent.place_models.vault import VaultError
 from quotemem.core.request_json import request_json
 
@@ -27,7 +28,6 @@ MIN_SIDE: Final = 256
 MAX_SIDE: Final = 8192
 STORED_SIDE: Final = 2048
 MAX_GLB_BYTES: Final = 40 * 1_048_576
-_FORMATS: Final = frozenset({"JPEG", "PNG", "WEBP"})
 _GPS_IFD: Final = 0x8825
 _JSON_CHUNK: Final = 0x4E4F534A
 GPS_SOUTH: Final = "S"
@@ -85,7 +85,8 @@ def _open(data: bytes) -> Image.Image:
         image.load()
     except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError) as error:
         raise VaultError("photo_unreadable", "The photo cannot be read") from error
-    if image.format not in _FORMATS:
+    # A JPEG with a second picture (such as a thumbnail) can have a different decoder label.
+    if photo_media.sniff(data) is None:
         raise VaultError("photo_type_refused", "A photo is JPEG, PNG or WebP")
     if not all(MIN_SIDE <= side <= MAX_SIDE for side in image.size):
         raise VaultError("photo_size_refused", "Each side is 256 to 8192 pixels")

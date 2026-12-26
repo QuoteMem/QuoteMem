@@ -358,7 +358,7 @@ export function createStreet({ fixed = [], clear = null } = {}) {
   const bodies = []; const byId = new Map(); let key = ""; let members = [];
   let passers = []; let walls = null; let road = null; let host = null; let aimed = null; let since = 0; // whom the guests come to, and where that was when they last looked
   const living = (b) => b.type === "person" || b.type === "pet" || b.type === "user";
-  const stays = (b) => b.type !== "person" && b.type !== "pet";
+  const stays = (b) => b.fixed || (b.type !== "person" && b.type !== "pet");
   const spot = (b) => (b.out ? b.walk : b.home);
   const there = (b) => b.present && b.homed;
   const bound = (b) => b.aside || b.place || b.home; // where it stands, or is going

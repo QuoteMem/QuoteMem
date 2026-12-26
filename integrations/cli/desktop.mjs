@@ -22,6 +22,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
+import { removeFile } from '../core/files.mjs';
+import { writeFileAtomic } from '../core/lock.mjs';
 import { removeConnected } from './install.mjs';
 import { stopSucceeded } from './service.mjs';
 
@@ -30,7 +32,6 @@ const core = (name) => import(pathToFileURL(path.join(here, '..', 'core', name))
 // Every module the uninstall needs is loaded here, at load time: once the app is in the Trash,
 // the setup page's server keeps running from it but could load nothing more.
 const { RUNTIME_FILE, bundledRuntime, dataDirOf, readServiceEnv, serviceEnvironment, servicePaths, stopService } = await core('autostart.mjs');
-const { namesIn } = await core('folders.mjs');
 const { dropKeptEverywhere } = await core('history-kept.mjs');
 const { shutdownLifecycle } = await core('lifecycle.mjs');
 const { homeDir, powershellEnv, powershellPath } = await core('proc.mjs');
@@ -257,14 +258,12 @@ export function setAutostart(on, { env = process.env, platform = process.platfor
     if (on) {
       if (!own) return { ok: false, on: false, target: null, code: 'no-app', message: 'No QuoteMem desktop app was found to start at sign-in.' };
       fs.mkdirSync(path.dirname(file), { recursive: true });
-      const tmp = `${file}.${process.pid}.tmp`;
-      fs.writeFileSync(tmp, agentPlist(own), { mode: 0o644 });
-      fs.renameSync(tmp, file);
+      writeFileAtomic(file, agentPlist(own), { mode: 0o644 });
       return { ok: true, on: true, target: own, code: 'on', message: `QuoteMem starts when you sign in (${file}).` };
     }
     const text = readAgent(file);
     if (text !== null && !launcherOfAgent(text)) return { ok: true, on: false, target: null, code: 'kept', message: `${file} is not QuoteMem's, so it is kept.` };
-    if (text !== null) fs.rmSync(file, { force: true });
+    if (text !== null) removeFile(file);
     return { ok: true, on: false, target: null, code: 'off', message: 'QuoteMem no longer starts when you sign in.' };
   } catch (error) {
     return { ok: false, on: !on, target: null, message: autostartError('change', error) };
@@ -326,8 +325,8 @@ const exists = (file) => {
   try {
     fs.lstatSync(file);
     return true;
-  } catch {
-    return false;
+  } catch (error) {
+    return error.code !== 'ENOENT';
   }
 };
 
@@ -488,7 +487,7 @@ function removeDesktop(target, { env, trash, reveal, registry, ownPython, servic
 
   if (ours) {
     try {
-      fs.rmSync(record, { force: true });
+      removeFile(record);
       step('runtime', true, [`Deleted ${record}.`]);
     } catch (error) {
       step('runtime', false, [`Could not delete ${record} (${error?.code ?? error?.message ?? 'error'}).`]);
@@ -501,19 +500,28 @@ function removeDesktop(target, { env, trash, reveal, registry, ownPython, servic
     for (const folder of folders) {
       const dir = path.join(folder, 'forgotten');
       try {
-        for (const file of namesIn(dir)) {
+        for (const file of fs.readdirSync(dir)) {
           const owner = file.slice(0, 16);
           if (owner.length === 16 && [...owner].every((c) => '0123456789abcdef'.includes(c))
               && [owner + '.json', owner + '.time.json'].includes(file)) {
-            fs.unlinkSync(path.join(dir, file));
+            const target = path.join(dir, file);
+            try {
+              removeFile(target);
+            } catch (error) {
+              step('apps', false, [`Could not remove ${target} (${error.code ?? 'error'}).`]);
+            }
           }
         }
-      } catch {
-        step('apps', false, ['Could not clear plugin forget requests.']);
+      } catch (error) {
+        if (error.code !== 'ENOENT') {
+          step('apps', false, [`Could not read ${dir} (${error.code ?? 'error'}).`]);
+        }
       }
     }
     // The ranges kept for old chat messages (history-kept.mjs) go with the apps.
-    if (dropKeptEverywhere(path.join(homeDir(env), '.quotemem'), env)) step('apps', false, ['Could not clear the kept ranges of old chat messages.']);
+    for (const file of dropKeptEverywhere(path.join(homeDir(env), '.quotemem'), env)) {
+      step('apps', false, [`Could not clear plugin history: ${file}`]);
+    }
   }
 
   const trashed = [];
@@ -535,7 +543,7 @@ function removeDesktop(target, { env, trash, reveal, registry, ownPython, servic
     const answers = movable.length > 0 ? trash(movable) : [];
     for (const bundle of movable) {
       const answer = answers.find((item) => item.file === bundle);
-      if (answer?.ok || !exists(bundle)) trashed.push(bundle);
+      if (!exists(bundle)) trashed.push(bundle);
       else left.push({ path: bundle, why: answer?.why ?? 'failed' });
     }
     const shown = left.map((item) => item.path).filter(exists);

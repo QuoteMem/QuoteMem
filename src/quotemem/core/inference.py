@@ -13,7 +13,11 @@ from pydantic import (
 from quotemem.core.conflict_judge import ConflictVerdictV1
 from quotemem.core.early_check import EarlyCheckReplyV1, EarlyWordReplyV1
 from quotemem.core.errors import QuoteMemError
-from quotemem.core.extraction_output import EXTRACT_V12_SCHEMA_ID, ExtractOutputV12
+from quotemem.core.extraction_output import (
+    EXTRACT_V12_SCHEMA_ID,
+    EnglishStatementV1,
+    ExtractOutputV12,
+)
 from quotemem.core.extraction_records import ExtractionAdmissionV2
 from quotemem.core.forget_forms import ForgetFormsV1
 from quotemem.core.forget_parts import ForgetPartsReplyV1
@@ -282,7 +286,7 @@ InferenceOutput = (SourceLabelsOutputV1 | ExtractOutputV12 | JudgeBatchOutputV8 
                    | PremiseVerdictV1 | RerankOrderV1 | ConflictVerdictV1 | ReaderNoteV1
                    | SessionRollupV1 | EarlyCheckReplyV1 | EarlyWordReplyV1
                    | ForgetFormsV1 | NameCheckOutputV3 | ParseReplyV1 | ScreenReplyV1
-                   | WishReplyV1 | EffectReplyV1 | PlainNamesReplyV1)
+                   | WishReplyV1 | EffectReplyV1 | PlainNamesReplyV1 | EnglishStatementV1)
 """Every model registered with `quotemem.providers.contracts.register_output`."""
 
 InferenceRecord = ExtractionAdmissionV2

@@ -24,11 +24,12 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from quotemem.agent.photo_debt import PhotoDebts
 from quotemem.agent.photo_media import MediaError, clean_image
+from quotemem.core import service_log
 from quotemem.core.clock import now_ms
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.platform_files import ensure_private_directory, open_private_file, sqlite_uri
 from quotemem.core.sqlite_transaction import transaction
-from quotemem.core.storage_faults import storage_fault
+from quotemem.core.storage_faults import is_damage, storage_fault
 
 PHOTOS_FILE: Final = Path("console") / "photos.sqlite3"
 """The photos' file, relative to the data directory."""
@@ -239,6 +240,8 @@ class MediaVault:
             if path is None or self._read_only or not path.is_file() or path.is_symlink() \
                     or storage_fault(error) is not None:
                 raise
+            if is_damage(error):
+                service_log.fault(service_log.Place.STORE_DAMAGED, error, file=MediaVault)
             ensure_private_directory(path.parent)
             saved = Path(tempfile.mkdtemp(prefix="photos-set-aside-", dir=path.parent))
             for suffix in ("", "-journal", "-wal", "-shm"):
@@ -419,6 +422,15 @@ def shred_seq(path: Path) -> int:
                                  timeout=5.0)) as connection:
         row = connection.execute("SELECT value FROM meta WHERE name = 'shred_seq'").fetchone()
     return 0 if row is None else int(row[0])
+
+
+def settled_through(copy: Path) -> int | None:
+    """Latest store generation covered by every photo and figure in the staged file."""
+    with closing(sqlite3.connect(sqlite_uri(copy, "mode=ro"), uri=True)) as db:
+        return db.execute(
+            "SELECT MIN(COALESCE(live_seq, -1)) FROM ("
+            "SELECT user_id FROM item UNION SELECT user_id FROM figure"
+            ") LEFT JOIN user_state USING (user_id)").fetchone()[0]
 
 
 def prune_copy(copy: Path, marks: Mapping[str, tuple[int, int, int]], seq: int,

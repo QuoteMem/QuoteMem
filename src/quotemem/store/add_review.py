@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
+from itertools import batched
 from typing import TYPE_CHECKING, Any
 
 from quotemem.core.controls import AddReviewV1
@@ -20,7 +21,7 @@ from quotemem.core.entities import (
     WithheldReason,
 )
 from quotemem.core.errors import QuoteMemError
-from quotemem.core.identity import ContentBindingDigest
+from quotemem.core.identity import ContentBindingDigest, control_id
 from quotemem.core.run_inputs import MESSAGE_ROLE_USER
 from quotemem.core.statement import MAX_MESSAGE_BYTES, statement_digest
 from quotemem.core.tool_names import own_name
@@ -47,6 +48,22 @@ def decisions(writer: Writer, scope: str, evidence: str) -> AddReviewV1:
     """Read only the tool label and spent positions."""
     row = writer.get_control(review_key(scope, evidence))
     return AddReviewV1() if row is None else AddReviewV1.model_validate(row["value"])
+
+
+def open_reviews(
+    writer: Writer, scope: str, eligible: Iterable[str],
+) -> Iterator[tuple[dict[str, Any], AddReviewV1, tuple[int, ...]]]:
+    """Read unspent review positions in batches without opening any withheld words."""
+    for ids in batched(eligible, 128):
+        keys = [control_id(review_key(scope, evidence)) for evidence in ids]
+        rows = writer.get_rows("evidence", ids)
+        for row, control in zip(rows, writer.get_rows("control", keys), strict=True):
+            if row is None:
+                continue
+            state = (AddReviewV1() if control is None
+                     else AddReviewV1.model_validate(control["value"]))
+            if offsets := tuple(positions(row, state)):
+                yield row, state, offsets
 
 
 def kept_tool(seal: WithheldSeal, scope: str, evidence: str, tool: str) -> str:

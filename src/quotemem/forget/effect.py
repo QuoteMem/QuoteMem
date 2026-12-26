@@ -20,8 +20,8 @@ from typing import Annotated, Final
 from pydantic import Field
 
 from quotemem.core.errors import QuoteMemError
-from quotemem.core.forget_consent import VOTE_ASKED, VOTE_PART
-from quotemem.decide.policy import NO_RULES, SCALE, RuleName, ballot, one_mind
+from quotemem.core.forget_consent import EffectAnswer
+from quotemem.decide.policy import NO_RULES, SCALE, RuleName, ballot
 from quotemem.decide.typed_call import (
     Ballot,
     Bind,
@@ -32,7 +32,6 @@ from quotemem.decide.typed_call import (
     call_kept,
     prompt_digest,
 )
-from quotemem.forget.request_record import EffectAnswer
 from quotemem.store.metadata import OpaqueIdSpec, StrictModel
 
 EFFECT_SCHEMA_ID: Final = "forget-effect-v1"
@@ -57,9 +56,6 @@ class Effect:
     memory_id: str
     now: str = field(repr=False)
     after: str | None = field(default=None, repr=False)
-    proven: bool = False
-    """The planner proved this cut removes only the statement's own replaced value,
-    and that value is the one the request names. Such a cut is asked by construction."""
     about: tuple[str, ...] = field(default=(), repr=False)
     """The name the request says, where this whole memory is told of that person alone and does
     not say it (``StatementForget.who_about``). Never on a piece."""
@@ -185,34 +181,7 @@ def judge(message: str, effects: Sequence[Effect], *, send: Send, bind: Bind,
         return {key: votes for page in asked for key, votes in page.result().items()}
 
 
-def unasked(message: str, effects: Sequence[Effect], *, send: Send, bind: Bind,
-            question: str | None = None, original: str | None = None,
-            partial: set[str] | None = None) -> tuple[str, ...] | None:
-    """The memories whose change the person did not clearly ask for.
-
-    An empty tuple lets the plan run. Every vote must call an item asked (`judge`).
-    None means no row got an answer: the caller treats every item as not asked.
-    ``partial`` collects the memories some vote calls asked only in part.
-    """
-    effects = [effect for effect in effects if not effect.proven]
-    votes = judge(message, effects, send=send, bind=bind, question=question, original=original)
-    if effects and not any(votes.values()):
-        return None
-    if partial is not None:
-        partial.update(key for key, answers in votes.items() if VOTE_PART in answers)
-    return tuple(key for key, answers in votes.items() if not one_mind(answers, VOTE_ASKED))
-
-
 def advertise_effect(request: object) -> dict[str, object]:
     """The strict reply schema as the provider is shown it."""
     del request
     return EffectReplyV1.model_json_schema()
-
-
-def named_words(statement: str, asked: Sequence[str]) -> str | None:
-    """The asked words that stand in a statement word for word, the longest first."""
-    low = statement.casefold()
-    for words in sorted({w.strip() for w in asked if w.strip()}, key=len, reverse=True):
-        if words.casefold() in low and len(words) < len(statement.strip()):
-            return words
-    return None

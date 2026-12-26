@@ -151,10 +151,38 @@ const GAITS = Object.freeze([
 // a phone (in the bone units of the characters: centimetres)
 const PHONE_GEO = new THREE.BoxGeometry(14.5, 0.9, 7.2);
 const PHONE_MAT = new THREE.MeshStandardMaterial({ color: 0x15171b, roughness: 0.25, metalness: 0.6, emissive: 0x2a4f7a, emissiveIntensity: 0.5 });
-const PETS = Object.freeze([
+const DOGS = Object.freeze([
   { name: "Dog_Beagle_01", height: 0.42 },
   { name: "Dog_GermanShepard_01", height: 0.64 },
 ]);
+
+const CAT = { name: "Cat_Burmese_01", height: 0.46 };
+const BIRD = { name: "Bird_Sparrow_01", height: 0.23 };
+
+// A bronze paw on stone for an animal without a model.
+function paw() {
+  const group = new THREE.Group();
+  const stone = new THREE.MeshStandardMaterial({ color: 0x386365, roughness: 0.72 });
+  const bronze = new THREE.MeshStandardMaterial({
+    color: 0xe1a961, roughness: 0.4, metalness: 0.48,
+  });
+  function oval(material, x, y, z, w, h, depth, turn = 0) {
+    const part = new THREE.Mesh(new THREE.SphereGeometry(1, 24, 16), material);
+    part.position.set(x, y, z);
+    part.scale.set(w, h, depth);
+    part.rotation.z = turn;
+    part.receiveShadow = part.castShadow = true;
+    group.add(part);
+  }
+  oval(stone, 0, 0.075, 0, 0.31, 0.075, 0.26);
+  oval(stone, 0, 0.295, 0, 0.26, 0.25, 0.145);
+  oval(bronze, 0, 0.243, 0.134, 0.105, 0.074, 0.036);
+  for (const s of [-1, 1]) {
+    oval(bronze, s * 0.05, 0.394, 0.127, 0.037, 0.059, 0.031, s * -0.15);
+    oval(bronze, s * 0.137, 0.333, 0.115, 0.035, 0.053, 0.03, s * -0.52);
+  }
+  return group;
+}
 
 /* Small helpers ---- */
 function rng(seed) {
@@ -293,7 +321,7 @@ export function createRealWorld(stage, { choice = initial, positions = [], peopl
     return { walks: walks.map((n) => clips.get(n)), steps: [], gait: walks.length ? gaitOf(walks.map((n) => strideOf(strides.get(n), scale))) : null };
   }
   const avatarBase = (i) => assets.ready.then(() => assets.fbx(`real-avatar-${AVATARS[i].name}.fbx`));
-  const petBase = (i) => assets.model(`real-pet-${PETS[i].name}.glb`);
+  const petBase = (pet) => assets.model(`real-pet-${pet.name}.glb`);
   const ringTex = keep(ringTexture());
 
   // drawn once its pictures and shaders are ready (real-grow.js), so the page never waits for them
@@ -344,10 +372,14 @@ export function createRealWorld(stage, { choice = initial, positions = [], peopl
   function undress(sub) {
     if (!sub.person) { return; }
     removeScarf(sub);
-    sub.mixer.stopAllAction();
-    const gone = [sub.person, ...sub.contact.meshes];
+    sub.mixer?.stopAllAction();
+    sub.bones = null;
+    const gone = [sub.person, ...(sub.contact?.meshes || [])];
     gone.forEach((o) => sub.inner.remove(o));
-    sub.contact.meshes.forEach((m) => { const at = bakeHidden.indexOf(m); if (at >= 0) { bakeHidden.splice(at, 1); } });
+    sub.contact?.meshes.forEach((m) => {
+      const at = bakeHidden.indexOf(m);
+      if (at >= 0) { bakeHidden.splice(at, 1); }
+    });
     sub.person.traverse((o) => { if (o.isMesh && o !== sub.phone) { (Array.isArray(o.material) ? o.material : [o.material]).forEach((m) => m.dispose()); if (o.skeleton) { o.skeleton.dispose(); } } });
     Object.assign(sub, { person: null, mixer: null, actions: null, posture: null, feet: null, contact: null, blink: null, head: null, hand: null, phone: null, cur: null, until: 0, casting: undefined, sitter: null });
   }
@@ -381,6 +413,8 @@ export function createRealWorld(stage, { choice = initial, positions = [], peopl
       inner.visible = false;
       if (!choice.site) { env.coreReady.then(() => { inner.visible = true; }); }
     }
+    const pet = type === "pet" ? figure(ent.id, h % DOGS.length) : null;
+    sub.fixed = type === "pet" && pet.species !== "dog";
     const foothold = choice.site && living(sub)
       ? new Promise((resolve) => { sub.onGround = resolve; }) : start;
     let radius = 0.75;
@@ -425,6 +459,7 @@ export function createRealWorld(stage, { choice = initial, positions = [], peopl
             sub.actions.idle.play();
             sub.actions.idle.time = ((h >>> 11) % 1000) / 1000 * sub.actions.idle.getClip().duration;
             sub.actions.idle.timeScale = 0.86 + ((h >>> 17) % 100) / 100 * 0.28; // breathing at its own pace: no two in step
+            sub.feet.step(0, null, null, null); // stand in the idle pose on the first frame
           }
           p.traverse((o) => {
             if (o.isBone && /Head$/.test(o.name)) { sub.head = o; }
@@ -445,18 +480,40 @@ export function createRealWorld(stage, { choice = initial, positions = [], peopl
       sub.wear = () => { wardrobe.change(ent.id); wear(); };
       radius = 0.85;
     } else if (type === "pet") {
-      const pick = h % PETS.length;
-      Promise.all([petBase(pick), foothold]).then(([base]) => env.arrivals.work(() => {
-        if (!base) { standIn(sub, 0.13, 0.4, 0.3, 0x8a6f55, true); return; }
-        const p = SkeletonUtils.clone(base);
-        dressAnimal(p);
-        const box = animalBox(p);
-        const tall = Math.max(1e-3, box.max.y - box.min.y);
-        p.scale.setScalar(PETS[pick].height * 1.25 / tall);
-        p.position.y = -box.min.y * p.scale.y;
+      const wear = (pick) => {
+        const model = pick.species === "dog" ? DOGS[pick.index]
+          : pick.species === "bird" ? BIRD : pick.species === "cat" ? CAT : null;
+        if (sub.model === model) { return; }
+        sub.model = model;
+        Promise.all([model && petBase(model), foothold]).then(([base]) => env.arrivals.work(
+          () => dressPet(model, base), 1));
+      };
+      function dressPet(model, base) {
+        if (disposed || sub.model !== model) { return; }
+        undress(sub);
+        const p = base ? SkeletonUtils.clone(base) : paw();
+        if (base) {
+          dressAnimal(p);
+          const box = animalBox(p);
+          const height = model.height * (sub.fixed ? 1 : 1.25);
+          p.scale.setScalar(height / Math.max(1e-3, box.max.y - box.min.y));
+          p.position.y = -box.min.y * p.scale.y;
+        }
+        // The animals that stay home fade with the street when a free walk begins.
+        if (sub.fixed) {
+          sub.skins = [];
+          p.traverse((o) => {
+            if (!o.isMesh) { return; }
+            for (const m of [o.material].flat()) {
+              m.alphaHash = true;
+              sub.skins.push({ m: keep(m), opacity: m.opacity });
+            }
+          });
+        }
         inner.add(p);
         arrive(p);
         sub.person = p;
+        if (sub.fixed || !base) { return; }
         // the head, the tail and the legs, to lift, wag and walk (their rest poses kept, so the turns
         // never pile up; the models bring no clips)
         const bone = (re) => { let found = null; p.traverse((o) => { if (!found && o.isBone && re.test(o.name)) { found = o; } }); return found; };
@@ -473,7 +530,9 @@ export function createRealWorld(stage, { choice = initial, positions = [], peopl
             sub.body.gait = gaitOf([stride]); sub.swing = stride.length / (4 * high);
           }
         }
-      }, 1));
+      }
+      wear(pet);
+      sub.wear = () => wear(figure(ent.id, h % DOGS.length));
       radius = 0.45;
     } else {
       const thing = env.makeThing(type, h);
@@ -486,7 +545,8 @@ export function createRealWorld(stage, { choice = initial, positions = [], peopl
       arriving[arriving.length - 1].then(() => fadeable(sub, thing));
       radius = 0.95;
     }
-    sub.body = street.add({ id: ent.id, type, reach: REACH[type] ?? REACH.other, look: () => ownYaw(sub) });
+    sub.body = street.add({ id: ent.id, type, fixed: sub.fixed,
+      reach: REACH[type] ?? REACH.other, look: () => ownYaw(sub) });
     subjects.push(sub);
     subOf.set(ent.id, sub);
     const planet = {
@@ -582,7 +642,8 @@ export function createRealWorld(stage, { choice = initial, positions = [], peopl
   /* everyone's walking together (real-meet.js createStreet): the group of everyone picked, and who
      is out on the way there or home */
   const fountain = new THREE.Vector3();
-  const living = (sub) => sub.type === "person" || sub.type === "pet" || sub.type === "user";
+  const living = (sub) => sub.type === "person" || sub.type === "user"
+    || (sub.type === "pet" && !sub.fixed);
   const subOf = new Map();
   const greetings = createGreetings();
   let meetT = 0;           // the group's own clock: it stops with the shots
@@ -1314,7 +1375,10 @@ export function createRealWorld(stage, { choice = initial, positions = [], peopl
   async function lineup() {
     const row = new THREE.Group();
     const loads = [];
-    const items = [{ kind: "group" }, { kind: "organization" }, { kind: "project" }, { kind: "bird" }, ...AVATARS.map((a, i) => ({ kind: "avatar", i })), ...PETS.map((p, i) => ({ kind: "pet", i })), { kind: "place" }, { kind: "event" }, { kind: "other" }];
+    const items = [{ kind: "group" }, { kind: "organization" }, { kind: "project" },
+      { kind: "bird" }, ...AVATARS.map((a, i) => ({ kind: "avatar", i })),
+      ...DOGS.map((p, i) => ({ kind: "pet", i })), { kind: "place" },
+      { kind: "event" }, { kind: "other" }];
     const gap = (it) => (it.kind === "avatar" || it.kind === "pet" || it.kind === "bird" ? 0.9 : 2.4);
     const total = items.reduce((a, it) => a + gap(it), 0);
     let x = -total / 2 + gap(items[0]) / 2;
@@ -1333,14 +1397,15 @@ export function createRealWorld(stage, { choice = initial, positions = [], peopl
           if (it.i === USER_AVATAR) { holder.userData.user = true; }
         }));
       } else if (it.kind === "pet") {
-        loads.push(petBase(it.i).then((base) => {
+        loads.push(petBase(DOGS[it.i]).then((base) => {
           if (!base) { return; }
           const p = SkeletonUtils.clone(base); dressAnimal(p);
           const bb = animalBox(p); const tall = Math.max(1e-3, bb.max.y - bb.min.y);
-          p.scale.setScalar(PETS[it.i].height * 1.25 / tall); p.position.y = -bb.min.y * p.scale.y; p.rotation.y = 0.9; holder.add(p);
+          p.scale.setScalar(DOGS[it.i].height * 1.25 / tall);
+          p.position.y = -bb.min.y * p.scale.y; p.rotation.y = 0.9; holder.add(p);
         }));
       } else if (it.kind === "bird") {
-        loads.push(assets.model("real-pet-Bird_Sparrow_01.glb").then((base) => {
+        loads.push(petBase(BIRD).then((base) => {
           if (!base) { return; }
           const p = SkeletonUtils.clone(base); dressAnimal(p);
           const bb = animalBox(p); const tall = Math.max(1e-3, bb.max.y - bb.min.y);

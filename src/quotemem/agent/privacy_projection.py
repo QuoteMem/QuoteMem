@@ -448,7 +448,8 @@ _MEMORY_IDS: Final = (Issued("memory_id"), Issued("superseded_by"), Issued("supe
 """A listed memory's id and the ids of the memories it replaced or that replaced it."""
 _LIST_PLACES: Final = (
     *_under("memories[]", (
-        *_MEMORY_IDS, Issued("links[].memory_id"), Issued("subjects[].entity_id"))),
+        *_MEMORY_IDS, Issued("revision_id"), Issued("links[].memory_id"),
+        Issued("subjects[].entity_id"))),
     Issued("next_cursor"))
 _GRAPHED: Final = (
     Issued("entities[].entity_id"), Issued("forget_mark"),

@@ -1,27 +1,14 @@
-"""The typed seams between the lanes of the forget core (design: ``PLAN.md`` section 7).
-
-Each protocol is what one lane gives the others. A lane builds against the in-memory fakes
-of the test support (``forget_seams``) until the real side lands. A lane may add to a seam; a
-change to one is posted by the owner lane before it is made.
-
-- `Judge`: lane ``votes`` (``forget.effect.judge``).
-- `Reach`: lane ``reads`` (``service.forget_reach.shadow_candidates``).
-- `Owner`: lane ``owner`` (``store.forget_run.ForgetOwner``).
-- `Records`: lane ``record`` (``store.forget_request``).
-- `Guard`: lane ``guard`` (``store.consent.check`` over ``store.readable_effect``'s
-  `EntryDiff`, re-exported here).
-- `Core`: lane ``plans`` (``service.forget_core.ForgetCore``), which routes call.
-"""
+"""The protocols and values shared by the forget planner, its readers and the store."""
 
 from __future__ import annotations
 
-from collections.abc import Container, Iterable, Mapping, Sequence, Set
+from collections.abc import Container, Mapping, Sequence, Set
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal, Protocol
 
 from quotemem.core.entities import QuoteSpanV1
-from quotemem.core.forget_consent import AdminKind, ConsentV1, EffectAnswer, ItemRef
+from quotemem.core.forget_consent import ConsentV1, EffectAnswer, ItemRef
 from quotemem.core.forget_pick import IDENTITY, UNRELATED
 from quotemem.core.forget_receipts import ForgetChangedV1
 from quotemem.core.technical_types import ReadKind
@@ -29,7 +16,6 @@ from quotemem.decide.policy import NO_RULES, RuleName
 from quotemem.forget.account import NOTHING, Account, ReplyState
 from quotemem.forget.request_record import (
     NOTHING_OPEN,
-    AdminFacts,
     AnswerV1,
     ForgetRequestV1,
     LeftOpen,
@@ -44,7 +30,6 @@ from quotemem.forget.request_record import (
     UnitV1,
 )
 from quotemem.forget.units import CandidateRow, Footprint, Offer
-from quotemem.store.readable_effect import EntryDiff, EntryKind
 
 if TYPE_CHECKING:
     from quotemem.core.forget_state import ForgetRewordV1, ForgetSeedV1
@@ -157,21 +142,6 @@ class Records(Protocol):
         ...
     def end(self, scope: ScopeV1, record_id: str, state: RecordState,
             taken: Sequence[int], receipt: str | None) -> None: ...
-
-
-class Guard(Protocol):
-    """Refuse a forget commit that changes a readable entry its consent does not name."""
-
-    def __call__(
-        self, diffs: Sequence[EntryDiff], consent: ConsentV1,
-        cited: Iterable[QuoteSpanV1] = (),
-    ) -> None:
-        """``store.consent.check``. Raises ``consent_exceeded`` (ids only) on a change
-        outside the list, on a reworded item whose new digest is not the consented one, and
-        on any entry that newly appears other than a reworded item's new head. ``cited`` is
-        the quotes of the whole items' versions: bytes the forget may
-        withhold besides the consent's sources."""
-        ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -380,31 +350,7 @@ class Outcome:
         return self.account.sentences
 
 
-class Core(Protocol):
-    """The one way a route forgets (``service.forget_core.ForgetCore``)."""
-
-    def read(self, scope: ScopeV1, said: SaidV1, words: str, parse: ParsedRequest, *,
-             principal: str, session: str, turn: str) -> str:
-        """Record a request that was just read; its record id."""
-        ...
-
-    def settle(self, scope: ScopeV1, grant: PrincipalGrant, record_id: str,
-               proposal: Proposal, *, send: Send, bind: Bind) -> Outcome:
-        """Build units, vote, take what every vote asked for, ask or report the rest."""
-        ...
-
-    def answer(self, scope: ScopeV1, grant: PrincipalGrant, record_id: str, turn: str,
-               text: str, *, send: Send, bind: Bind) -> Outcome:
-        """Take the lines an answer picked from the stored question."""
-        ...
-
-    def admin(self, scope: ScopeV1, grant: PrincipalGrant, kind: AdminKind,
-              facts: AdminFacts, *, session_id: str) -> Outcome:
-        """An administrator's act: the store computes the list from rows."""
-        ...
-
-
 __all__ = [
-    "Carried", "Core", "EntryDiff", "EntryKind", "Guard", "Judge", "Line", "Outcome",
+    "Carried", "Judge", "Line", "Outcome",
     "OutcomeRow", "Owner", "Proposal", "Reach", "Records", "ReplyState", "Takes",
 ]

@@ -141,8 +141,7 @@ class EarlyCheckSettings:
             (always, in a served agent).
         pii: Whether a text holds an email address or a phone number (``agent.pii``).
         inference: The check's own inference provider, over its route view.
-        thinking_refused: Whether a route view learned that the provider refuses the
-            ``thinking`` parameter.
+        thinking_refused: Whether the model or its thinking controls rule out a check.
         admit: Whether the day's spend leaves the check a call (``SpendGuard.admit_check``).
         fuse_path: The private file that keeps the scopes the check stopped for, or None.
     """

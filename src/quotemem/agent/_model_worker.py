@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import collections
 import os
+import re
 import subprocess
 import sys
 import tarfile
@@ -24,6 +25,8 @@ from pathlib import Path
 
 _DLL_MISSING = 0xC0000135  # STATUS_DLL_NOT_FOUND, the exit code of a program Windows cannot load.
 _SHOWN = 300
+# The server can print the loopback name for its IPv4 listener. Only the port is used.
+_LISTENING = re.compile(rb"\blistening on http://(?:127\.0\.0\.1|localhost):([0-9]{1,5})/?(?:\s|$)")
 
 
 def _program(server: Path, stack: ExitStack) -> Path:
@@ -53,7 +56,9 @@ def explain(lines: Iterable[str], code: int, hidden: Iterable[Path] = ()) -> str
     for line in lines:
         _, found, rest = line.partition("error while loading shared libraries: ")
         if found:
-            return "a system library is missing: " + rest.split(":", 1)[0]
+            library = rest.split(":", 1)[0]
+            hint = ". On Ubuntu, install libgomp1" if library == "libgomp.so.1" else ""
+            return f"a system library is missing: {library}{hint}"
     if code & 0xFFFFFFFF == _DLL_MISSING:
         return "a Windows library is missing. Install the Microsoft Visual C++ x64 runtime"
     if code < 0:
@@ -98,15 +103,15 @@ def run(server: Path, arguments: list[str]) -> None:
         threading.Thread(target=_watch, args=(child,), daemon=True).start()
         assert child.stdout is not None
         for raw in child.stdout:
-            if not announced and b"listening on http://127.0.0.1:" in raw:
-                port = raw.split(b"http://127.0.0.1:")[1].split()[0].rstrip(b"/")
-                if port.isdigit():
-                    _answer(str(int(port)))
+            if not announced and (match := _LISTENING.search(raw)):
+                port = int(match[1])
+                if 0 < port <= 65535:
+                    _answer(str(port))
                     announced = True
             tail.append(raw.decode("utf-8", "replace"))
         code = child.wait()
         if not announced or (not arguments and code):
-            _answer("failed " + explain(tail, code, (binary.parent, *(
+            _answer(f"failed:{code} " + explain(tail, code, (binary.parent, *(
                 Path(value).parent for value in arguments[1:2]))))
         elif not arguments:
             _answer("0")

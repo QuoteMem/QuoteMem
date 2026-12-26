@@ -15,6 +15,43 @@ from quotemem.core.settings_table import start_value
 
 type Language = Literal["en", "zh"]
 
+OPENING_STEPS: Final = {
+    "credentials": ("Checking credentials", "正在检查凭据"),
+    "storage_owner": ("Taking the storage lock", "正在获取存储锁"),
+    "workspace_keyring": ("Opening the keyring", "正在打开密钥环"),
+    "owner_storage_probe": ("Checking storage access", "正在检查存储权限"),
+    "layout_probe": ("Checking the store format", "正在检查存储格式"),
+    "providers": ("Connecting to model providers", "正在连接模型服务"),
+    "hb_runtime": ("Opening the database", "正在打开数据库"),
+    "writer_epoch": ("Acquiring the writer lease", "正在获取写入租约"),
+    "catalog_repair": ("Checking the catalog", "正在核对目录"),
+    "bench_invariants": ("Checking store consistency", "正在检查数据一致性"),
+    "embedding_canary": ("Checking the embedding model", "正在检查向量模型"),
+    "policies": ("Loading policies", "正在加载策略"),
+    "forget_recovery": ("Finishing forget requests", "正在完成遗忘请求"),
+    "owner_settlement": ("Settling unfinished writes", "正在处理未完成的写入"),
+    "privacy_recovery": ("Restoring privacy protections", "正在恢复隐私保护"),
+    "inputless_add_recovery": ("Recovering unfinished saves", "正在恢复未完成的保存"),
+    "store_scrub": ("Checking stored records", "正在检查存储记录"),
+    "entity_name_audit": ("Checking names", "正在核对名称"),
+    "tombstone_index_cold_build": ("Checking forgotten entries", "正在核对已遗忘的记录"),
+    "armed_values_rearm": ("Restoring privacy filters", "正在恢复隐私过滤"),
+    "recall_snapshot_cold_build": ("Building the search index", "正在构建搜索索引"),
+    "service_start": ("Starting the service", "正在启动服务"),
+    "search_warm": ("Preparing search", "正在准备搜索"),
+}
+
+
+def opening_text(step: str, elapsed_ms: int, count: int) -> dict[str, str]:
+    """Describe the current step and total opening time for every client."""
+    en, zh = OPENING_STEPS.get(step, ("Opening the store", "正在打开记忆库"))
+    seconds = elapsed_ms // 1000
+    return {
+        "en": f"{en} · {count:,} rows · {seconds} s" if count else f"{en} · {seconds} s",
+        "zh": f"{zh} · {count:,} 行 · {seconds} 秒" if count else f"{zh} · {seconds} 秒",
+    }
+
+
 STRINGS: Final[Mapping[Language, Mapping[str, str]]] = {
     "en": {
         "open": "Open QuoteMem",
@@ -28,6 +65,9 @@ STRINGS: Final[Mapping[Language, Mapping[str, str]]] = {
         "agents.one": "1 agent active",
         "agents.many": "{n} agents active",
         "welcome.title": "QuoteMem",
+        "welcome.windows_starting": "QuoteMem is starting. Click this notice or the QuoteMem "
+                                    "icon to see progress. Look under ^ for hidden icons.",
+        "welcome.click_starting": "QuoteMem is starting. Click the icon to see progress.",
         "welcome.windows": "QuoteMem is running in the background. Click this notice or "
                            "the QuoteMem icon to see your memories. If the icon is not on the "
                            "taskbar, it is under the ^ arrow.",
@@ -83,6 +123,9 @@ STRINGS: Final[Mapping[Language, Mapping[str, str]]] = {
         "agents.one": "1 个 Agent 正在使用",
         "agents.many": "{n} 个 Agent 正在使用",
         "welcome.title": "QuoteMem",
+        "welcome.windows_starting": "QuoteMem 正在启动。点击此通知或 QuoteMem 图标查看进度。"
+                                    "如果找不到图标，请点击任务栏上的 ^ 箭头。",
+        "welcome.click_starting": "QuoteMem 正在启动。点击图标查看进度。",
         "welcome.windows": "QuoteMem 正在后台运行。点击此通知或 QuoteMem 图标查看你的记忆；"
                            "任务栏上没有图标时，它在 ^ 箭头里。",
         "welcome.click": "QuoteMem 正在后台运行，点击图标查看你的记忆。",

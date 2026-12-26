@@ -48,8 +48,9 @@ https://pypi.org/project/heavenbase/0.1.2.3/. The source comes from
 heavenbase-0.1.2.3-py3-none-any.whl with SHA-256
 34791e55278b49fb3453ef3d64f4f901f9698e5167b1674e46f8dec100facf69.
 QuoteMem modifies heavenbase/database/engine.py and heavenbase/utils/files.py
-to support long Windows paths in SQLite and file URIs. The dist-info folder
-holds only the metadata headers and the licence. The copyright and
+to support long Windows paths in SQLite and file URIs, and
+heavenbase/workspace/catalog/audit.py to read and report a Catalog audit page
+by page. The dist-info folder holds only the metadata headers and the licence. The copyright and
 permission notice are in
 src/quotemem/_vendor/heavenbase-0.1.2.3.dist-info/licenses/LICENSE.
 

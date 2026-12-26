@@ -50,6 +50,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Final, cast
 
 from quotemem.core import privacy_epoch, privacy_rule, service_log
@@ -69,6 +70,7 @@ from quotemem.core.settings_table import (
     SETTINGS_FILE,
     SWITCHES,
     TABLE,
+    UNATTENDED,
     Acts,
     Earlier,
     Given,
@@ -85,6 +87,7 @@ __all__ = [
     "CHOSEN", "DEFAULT_SOURCE", "FOLDER", "KEEP", "LAST_RUN", "LOCK_SETTINGS", "MODELS", "OFF",
     "ON", "PRIVACY_DATA", "PRIVACY_FILE", "SETTINGS_FILE", "SWITCHES", "TABLE", "UNSAVED", "Acts",
     "Changed", "Earlier", "Given", "Record", "Setting", "Settings", "Snapshot", "Start", "Value",
+    "FORGET_SETTINGS", "active", "use",
     "hidden", "line", "masked", "of_folder", "of_start", "parts_of", "read_start", "resolve",
     "without_keys",
 ]
@@ -286,12 +289,15 @@ class Snapshot:
             if now.source in (DEFAULT_SOURCE, FOLDER) or (
                     setting.partly and now.value == default_of(name)):
                 continue
-            needed = [pair for pair in setting.used_with if pair[0] in self.values]
+            used = setting.used_with
+            unused = setting.unused_with
+            needed = [pair for pair in (used(now.value) if callable(used) else used)
+                      if pair[0] in self.values]
             if needed and not any(self._has(*pair) for pair in needed):
                 does = setting.partly or "does nothing here: it counts"
                 yield (f"{now.source} {does} only with "
                        f"{' or '.join(_given_as(*pair) for pair in needed)}.")
-            for pair in setting.unused_with:
+            for pair in unused(now.value) if callable(unused) else unused:
                 if self._has(*pair):
                     said = f"The chosen {setting.label}" if now.source == CHOSEN else now.source
                     yield f"{said} does nothing beside {_given_as(*pair)}."
@@ -1073,6 +1079,28 @@ def of_start(start: Start, names: Collection[str]) -> Snapshot:
     return Snapshot(0, {name: Value(start[name], DEFAULT_SOURCE) if (
         given := start.given.get(name)) is None else Value(
             given.value, given.said, file=given.file) for name in names}, start.notes)
+
+
+FORGET_SETTINGS: Final = (UNATTENDED, "forget_tie", "forget_whole_threshold", "forget_thinking")
+_active = of_start(Start(), FORGET_SETTINGS)
+
+
+def active() -> Snapshot:
+    """The forget settings of the running service, shared by its workers."""
+    return _active
+
+
+@contextmanager
+def use(snapshot: Snapshot) -> Iterator[None]:
+    """Keep the process's start values in force until the last worker drains."""
+    global _active
+    before = _active
+    values = MappingProxyType({name: snapshot[name] for name in FORGET_SETTINGS})
+    _active = Snapshot(snapshot.revision, values)
+    try:
+        yield
+    finally:
+        _active = before
 
 
 if __name__ == "__main__":

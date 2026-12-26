@@ -4,7 +4,7 @@ import "./prefs.js";
    the state to the three views. */
 
 import { t, tn, applyLang, getLang, onLang, formatDate, number } from "./i18n.js";
-import { hasWebGL, DAY, PALETTE, PICK_MAX, PLAY_DAYS_PER_SECOND } from "./common.js";
+import { graphicsSupport, DAY, PALETTE, PICK_MAX, PLAY_DAYS_PER_SECOND } from "./common.js";
 import { renderCard, createCardHistory } from "./card.js";
 import { wireSound } from "./sound.js";
 import { createFigures } from "./figures.js";
@@ -181,7 +181,7 @@ function createState(data) {
     moment: null,
     selection: null,
     picks: [],          // planets picked in sequence, oldest first: [{id, slot}] (slot: its colour, PALETTE.pick)
-    figures: null,      // which figure each person is drawn as (figures.js)
+    figures: null,      // figures for people and animals (figures.js)
     voiceHints: { get: (id) => (state.figures ? state.figures.hint(id) : null) }, // subject id -> {female, age, species} or null: a voice for that figure (sound-voices.js)
     playing: false,
     options: { quality: "auto", debug: false, intro: true, introOff: false, grain: true },
@@ -538,6 +538,18 @@ function watchChanges(loaded) {
   const held = { mark: loaded.data.forget_mark, during: loaded.data.pending_forget, at: Date.now() };
   let hiddenAt = document.visibilityState === "hidden" ? Date.now() : 0;
   setPending(held.during);
+  // Long absences share a follow-up read. Forget marks do not wait for the graph.
+  let comparing = false, compareAgain = false;
+  function compare() {
+    if (comparing) { compareAgain = true; return; }
+    comparing = true;
+    graphDigest(loaded.user).then((again) => {
+      if (!reloading && again !== loaded.digest) { clearAndReload(); }
+    }, () => {}).finally(() => {
+      comparing = false;
+      if (compareAgain && !reloading) { compareAgain = false; compare(); }
+    });
+  }
   async function check() {
     if (!reloading && readStore(CHANGED_KEY) !== atLoad) { clearAndReload(); }
     const long = hiddenAt > 0 && Date.now() - hiddenAt >= LONG_HIDDEN_MS;
@@ -551,10 +563,7 @@ function watchChanges(loaded) {
       if (now.mark !== held.mark) { return; }
       retryChoices(loaded.user);
     }
-    if (long) {
-      const again = await graphDigest(loaded.user).catch(() => null);
-      if (again && again !== loaded.digest) { clearAndReload(); }
-    }
+    if (long) { compare(); }
   }
   const look = window.QMUniverse.watchMark(check);
   onSessionOver(clearAndReload);
@@ -654,9 +663,10 @@ async function boot() {
   const recheck = watchChanges(loaded);
   onLang(showPending);
   if (reloading) { return; }
-  // the figures chosen for people no longer listed go too (a cut listing does not say who is gone)
-  const people = loaded.data.entities.filter((e) => e.type === "person").map((e) => e.id);
-  if (!loaded.data.truncated) { dropChoices(loaded.user, people); }
+  // A cut listing does not say whose figures are gone.
+  const subjects = loaded.data.entities
+    .filter((e) => e.type === "person" || e.type === "pet").map((e) => e.id);
+  if (!loaded.data.truncated) { dropChoices(loaded.user, subjects); }
   if (!loaded.data.memories.length || !loaded.data.range) {
     showState("empty");
     attachAssistant({ changed: clearAndReload, user: () => loaded.user, lang: getLang, select() {} });
@@ -668,7 +678,7 @@ async function boot() {
   const state = createState(data);
   state.figures = createFigures({ data, user: loaded.user, look: () => SKIN, drawn: () => state.emit("figures", null) });
   onChoice((c) => { if (c.user === loaded.user) { state.emit("figures", c.subject); } });
-  const refreshChoices = syncChoices(loaded.user, people, loaded.figures);
+  const refreshChoices = syncChoices(loaded.user, subjects, loaded.figures);
   window.addEventListener("online", refreshChoices);
   document.addEventListener("visibilitychange", () => {
     if (!reloading && document.visibilityState === "visible") { refreshChoices(); }
@@ -711,7 +721,8 @@ async function boot() {
     window.__qmu_probe = (kind, text) => views[onScreen]?.stage?.probe?.(kind, text) ?? null;
   }
 
-  const webgl = hasWebGL();
+  const { webgl, software } = graphicsSupport();
+  state.options.software = software;
   // without WebGL only the transit map (plain SVG) can be drawn: it opens instead of a fallback screen
   svgOnly = !webgl;
 
@@ -1044,8 +1055,8 @@ async function showView(state, name) {
 
 /* The views not opened yet, built while the page is idle, so a first switch finds them standing:
    one after another, once the shown one has arrived and the viewer has let go. Only their files
-   are fetched where memory is short (a phone, a small machine), and the Parallel City town is
-   never built unasked. */
+   are fetched where memory is short or rendering uses the CPU. The Parallel City town
+   is never built unasked. */
 const WARM_AFTER_MS = 1200; // the fly-in is over
 const WARM_AFTER_INTRO_MS = 3600; // the first visit's intro is
 const WARM_AFTER_TOWN_MS = 8000; // the Parallel City scene has most of its parts
@@ -1058,7 +1069,8 @@ function warmViews(state) {
   const touch = () => { touched = performance.now(); };
   ["pointerdown", "pointermove", "wheel", "keydown"].forEach((ev) => document.addEventListener(ev, touch, { capture: true, passive: true }));
   state.on("time", touch); // the shown date moves: the view in front has the page to itself
-  const small = (navigator.deviceMemory || 8) < 4 || window.innerWidth <= 760;
+  const small = state.options.software || (navigator.deviceMemory || 8) < 4
+    || window.innerWidth <= 760;
   const idle = () => new Promise((resolve) => {
     const ask = () => {
       const busy = state.playing || document.hidden || performance.now() - touched < WARM_QUIET_MS;

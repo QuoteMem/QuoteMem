@@ -14,10 +14,12 @@ import { Writable } from 'node:stream';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
+import { writeFileAtomic } from '../core/lock.mjs';
 import { isLoopbackUrl, plainHttpUrl, serviceEnvProblem, uvFailure } from '../core/autostart.mjs';
 import { homeDir } from '../core/proc.mjs';
-import { flag, hostEnv } from '../core/config.mjs';
-import { reportLines } from '../core/log.mjs';
+import { flag, hostEnv, resolveSettings } from '../core/config.mjs';
+import { queueReport, wakeQueues } from '../core/diskqueue.mjs';
+import { fileSink, makeLog, reportLines } from '../core/log.mjs';
 import { diskProblem, queuedLine, stateFolders } from '../core/folders.mjs';
 import { modelDownload } from './local-model.mjs';
 
@@ -33,8 +35,8 @@ export const MODEL_STUDIO_CONSOLE = 'https://bailian.console.aliyun.com';
 /**
  * The QUOTEMEM_CHAT_REASONING values `setup` writes: `high` asks for
  * thinking at high effort (the service keeps a reasoning reply from being
- * cut off or waiting too long), `off` asks for no thinking, and `none` sends
- * no reasoning parameters, so the provider's default applies. An empty value
+ * cut off or waiting too long). `off` asks for no thinking immediately.
+ * `none` waits until a reply shows thinking before asking. An empty value
  * means `off` to the service. The service owns these names: change them
  * here, and only here, when it does.
  */
@@ -102,7 +104,7 @@ export const PRESETS = Object.freeze({
   }),
 });
 const PRESET_NAMES = ['default', 'fast', 'custom', 'local'];
-/** `--chat-reasoning` choices: thinking high, off, or the provider's default (nothing sent). */
+/** The default choice starts with no thinking parameter. */
 const REASONING_CHOICES = { high: CHAT_REASONING.high, off: CHAT_REASONING.off, default: CHAT_REASONING.none };
 
 /**
@@ -212,9 +214,9 @@ options (each skips its question):
                to service.env and to ~/.quotemem/env. Use the same name on every
                device that shares one memory.
   --chat-url URL --chat-model NAME --chat-structured-output json_schema|json_object
-  --chat-reasoning high|off|default   thinking at high effort, off, or the
-               provider's default (QUOTEMEM_CHAT_REASONING=none: no
-               reasoning parameters are sent)
+  --chat-reasoning high|off|default   high effort, ask for no thinking
+               immediately, or start without a parameter and ask for no
+               thinking if a reply shows it (QUOTEMEM_CHAT_REASONING=none)
   --chat-model-pattern REGEX          model ids the replies may report
   --embed-url URL --embed-model NAME
   --yes        ask nothing. The values come from the options, then the
@@ -230,7 +232,7 @@ provider's error code (such as 401 or Arrearage) and a hint; the settings are
 saved either way. \`quotemem check\` prints the full report.
 
 Every value stays editable in ~/.quotemem/service.env; for example
-QUOTEMEM_CHAT_REASONING=${CHAT_REASONING.off} turns thinking off. The memory
+QUOTEMEM_CHAT_REASONING=${CHAT_REASONING.off} asks for no thinking. The memory
 review's judge uses the chat model unless QUOTEMEM_JUDGE_MODEL (and
 QUOTEMEM_JUDGE_BASE_URL, QUOTEMEM_JUDGE_API_KEY) name another. The memory
 console's Settings page changes the models of the running service; that choice
@@ -581,15 +583,7 @@ export function serialize(values, previous) {
 export function writeServiceEnv(paths, text) {
   fs.mkdirSync(paths.dir, { recursive: true, mode: 0o700 });
   if (process.platform !== 'win32') fs.chmodSync(paths.dir, 0o700);
-  const tmp = `${paths.envFile}.${process.pid}.tmp`;
-  try {
-    fs.writeFileSync(tmp, text, { mode: 0o600 });
-    if (process.platform !== 'win32') fs.chmodSync(tmp, 0o600);
-    fs.renameSync(tmp, paths.envFile);
-  } catch (error) {
-    try { fs.unlinkSync(tmp); } catch { /* none */ }
-    throw error;
-  }
+  writeFileAtomic(paths.envFile, text, { mode: process.platform === 'win32' ? undefined : 0o600 });
 }
 
 // The service commands that call the running service; the others work on a
@@ -699,9 +693,14 @@ export async function clientEnvironment(env, serviceEnv, argv = []) {
   return { env: out, argv: args };
 }
 
+/** Python also exits successfully for help, including abbreviated long options. */
+export function serviceHelp(argv) {
+  return argv.some((arg) => /^-h+$/.test(arg)) || optionValues(argv, '--help').length > 0;
+}
+
 // Resolve the output once so the writer and the collector agree across midnight.
 function reportTarget(argv, env) {
-  if (argv.includes('--help') || argv.includes('-h')) return null;
+  if (serviceHelp(argv)) return null;
   let target;
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === '--out') target = argv[++i];
@@ -714,7 +713,10 @@ function reportTarget(argv, env) {
 
 export function appendPluginReport(target, env) {
   const root = path.join(homeDir(env), '.quotemem');
-  const lines = reportLines(stateFolders(root, hostEnv(env).env));
+  const plugin = hostEnv(env).env;
+  const lines = reportLines(stateFolders(root, plugin));
+  const pending = queueReport(resolveSettings({}, plugin), plugin);
+  if (pending) lines.unshift('Plugin queue: ' + pending);
   if (!lines.length) return;
   const text = '\nPlugin log\n' + lines.join('\n') + '\n';
   if (target === '-') process.stdout.write(text);
@@ -748,17 +750,6 @@ export async function runServiceCommand(command, argv, { env = process.env, stdi
     if (code !== 0) return;
     try { appendPluginReport(target, env); } catch { /* The service report is complete. */ }
   });
-  if (command === 'delete-user') {
-    // A deleted user's kept ranges for old chat messages go too (they hold no
-    // text; every other user's are kept anew by their next answered check).
-    child.once('exit', async (code) => {
-      if (code !== 0) return;
-      try {
-        const { homeDir } = await core('proc.mjs');
-        (await core('history-kept.mjs')).dropKeptEverywhere(path.join(homeDir(env), '.quotemem'), env);
-      } catch { /* they expire unused */ }
-    });
-  }
   return { child, uvx: launcher.kind === 'uvx' ? launcher.command : null, launcher };
 }
 
@@ -879,8 +870,9 @@ async function askCustom(ask, out, flags, previous) {
     { label: 'json_object: JSON mode (DeepSeek, Model Studio, others without strict schemas)', value: 'json_object' },
   ]));
   put(values, 'QUOTEMEM_CHAT_REASONING', flags['chat-reasoning'] !== undefined ? REASONING_CHOICES[flags['chat-reasoning']] : await menu(ask, out, '  thinking:', [
-    { label: 'the provider\'s default (no thinking parameters are sent)', name: 'default', value: REASONING_CHOICES.default },
-    { label: 'off (faster writes)', value: REASONING_CHOICES.off },
+    { label: 'default (ask for no thinking only if a reply shows it)',
+      name: 'default', value: REASONING_CHOICES.default },
+    { label: 'off (ask from the first call)', value: REASONING_CHOICES.off },
     { label: 'high (slower writes, more output tokens)', value: REASONING_CHOICES.high },
   ]));
   // A saved pattern is kept for the same model on the same endpoint.
@@ -1226,6 +1218,27 @@ const oneLine = (value) => typeof value === 'string' && value.trim() !== '' && !
 /** A word the check report gives (a code), shown only when it is a plain identifier. */
 const plainCode = (value) => (typeof value === 'string' && /^[A-Za-z0-9_.-]{1,64}$/.test(value) ? value : null);
 
+/** A failed check or startup probe, for the terminal and the setup page. */
+export function checkProblem(report, exitCode) {
+  const part = report?.part ?? report?.role;
+  const model = ['chat', 'embedding', 'judge'].includes(part) ? part : null;
+  const code = plainCode(report?.code);
+  const http = /^http_([0-9]{3})$/.exec(code)?.[1];
+  const provider = plainCode(report?.provider_code);
+  const what = [http ? `HTTP ${http}` : code, provider].filter(Boolean).join(' ')
+    || `exit ${exitCode}`;
+  let kind = plainCode(report?.told) ?? 'other';
+  if (report?.status === 'failed') {
+    kind = code === 'provider_unavailable' ? 'unavailable' : 'config';
+  } else if (provider === 'Arrearage') kind = 'arrears';
+  else if (provider === 'AccessDenied') kind = 'access';
+  else if (http === '401' || /api.?key/i.test(provider ?? '')) kind = 'key';
+  else if (http === '403') kind = 'access';
+  else if (http === '429') kind = 'rate';
+  const pattern = kind === 'model_pattern' && oneLine(report.pattern) ? report.pattern : null;
+  return { kind, model, what, ...(pattern ? { pattern } : {}) };
+}
+
 /**
  * Two lines for a failed check: what failed (the model, and the HTTP status
  * and the provider's error code when the report has them), then one hint.
@@ -1248,27 +1261,36 @@ export function checkFailure(report, exitCode, preset, said = '') {
     const message = oneLine(report.message) ? report.message : 'Run `quotemem check` to see why.';
     return [`Check failed: ${code}.`, message];
   }
-  const model = report.role === 'embedding' ? 'embedding model' : report.role === 'chat' ? 'chat model' : 'model';
-  const http = /^http_([0-9]{3})$/.exec(code)?.[1];
-  const providerCode = plainCode(report.provider_code);
-  const what = [http ? `HTTP ${http}` : code, providerCode].filter(Boolean).join(' ');
-  const keyName = report.role === 'embedding' ? 'embedding key' : 'chat key';
+  const { kind, model, what } = checkProblem(report, exitCode);
+  const keyName = model ? `${model} key` : 'key';
   let hint;
-  if (/arrear/i.test(providerCode ?? '')) {
-    hint = 'The Alibaba Cloud account is overdue: top it up, then run `quotemem check`.';
-  } else if (providerCode === 'AccessDenied' || (http === '403' && !/api.?key/i.test(providerCode ?? ''))) {
+  if (kind === 'arrears') {
+    hint = modelStudio
+      ? 'The Alibaba Cloud account is overdue: top it up, then run `quotemem check`.'
+      : 'The provider account is overdue. Top it up, then run `quotemem check`.';
+  } else if (kind === 'access') {
     hint = 'Check that the model is activated and your account or API key is allowed to use it.';
-  } else if (http === '401' || /api.?key/i.test(providerCode ?? '')) {
+  } else if (kind === 'key') {
     hint = modelStudio
       ? `Use a Model Studio key (${new URL(MODEL_STUDIO_CONSOLE).host}, China region), not a DeepSeek key; run \`quotemem setup\` again.`
       : `The ${keyName} was refused. Run \`quotemem setup\` again with a working key.`;
-  } else if (http === '429') {
+  } else if (kind === 'rate') {
     hint = 'The provider is rate limiting or out of quota; run `quotemem check` later.';
   } else {
     const given = typeof report.hint === 'string' && printable(report.hint) ? report.hint.replace(/\.$/, '') : null;
     hint = `${given ?? 'Run `quotemem check` to see why'}; the settings are saved.`;
   }
-  return [`Check failed: ${model}, ${what}.`, hint];
+  return [`Check failed: ${model ? model + ' ' : ''}model, ${what}.`, hint];
+}
+
+/** A running service can collect jobs even after the last host was removed. */
+export function pluginQueue(settings, env, status) {
+  const pending = queueReport(settings, env);
+  if (pending && status?.phase === 'serving') {
+    const log = makeLog(settings, fileSink(path.join(settings.stateDir, 'quotemem.log')));
+    wakeQueues(settings, env, log, { sync: true });
+  }
+  return [queuedLine(settings.stateDir, env), pending].filter(Boolean).join(' ');
 }
 
 /** `quotemem status`: whether the service runs, where, and its log. */
@@ -1294,6 +1316,8 @@ export async function cmdStatus(env = process.env, { release, probe }) {
     : opening ? 'starting (not ready yet)' : own ? 'answers, but is not ready'
       : state.running ? 'starting (not answering yet)' : 'not running';
   lines.push(`memory service: ${status}`);
+  const progress = openingProgress(own, env);
+  if (progress?.line) lines.push(progress.line);
   const response = health.status ? ` (/health ${health.status})` : '';
   lines.push(`url: ${settings.url ?? settings.problem}${response}`);
   if (state.record && state.running) {
@@ -1324,7 +1348,7 @@ export async function cmdStatus(env = process.env, { release, probe }) {
   lines.push(`autostart: ${start}`);
   lines.push(...(used.length || problem ? used : startLines(serviceEnv, paths.envFile)));
   if (problem) lines.push(`problem: ${problem}`);
-  const queued = queuedLine(settings.stateDir, env);
+  const queued = pluginQueue(settings, env, said.status);
   for (const text of [...waitingLines(said.status), ...(queued ? [queued] : [])]) lines.push(`waiting: ${text}`);
   process.stdout.write(`${lines.join('\n')}\n`);
   return answering && !problem ? 0 : 1;
@@ -1357,9 +1381,23 @@ export function waitReason(status) {
     + 'after you change its settings, run `quotemem stop`, then `quotemem start`.';
 }
 
-/** waitReason of the service `settings` names, asked now. */
-export async function waitsFor(settings, env) {
-  return waitReason((await serviceSays(settings, env)).status);
+/** waitReason of `status`, with the failed probe in parts for the setup page. */
+export function waitsFor(status) {
+  const reason = waitReason(status);
+  return { reason, problem: reason ? checkProblem(status.probe) : null };
+}
+
+/** The authenticated service's opening position and its two display lines. */
+export function openingProgress(status, env) {
+  if (status?.service !== 'quotemem' || status.phase !== 'opening') return null;
+  const step = plainCode(status.opening_step);
+  if (!step) return null;
+  const count = Number.isSafeInteger(status.opening_count) ? status.opening_count : 0;
+  const { en, zh } = status.opening_text ?? {};
+  const text = oneLine(en) && oneLine(zh) ? { en, zh } : null;
+  const locale = env.QUOTEMEM_LANG || env.LC_ALL || env.LC_MESSAGES || env.LANG ||
+    Intl.DateTimeFormat().resolvedOptions().locale;
+  return { step, count, text, line: text?.[/^zh/i.test(locale) ? 'zh' : 'en'] };
 }
 
 // The user of the program on the service's port (null when it cannot be read).

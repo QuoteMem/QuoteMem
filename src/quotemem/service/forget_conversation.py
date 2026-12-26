@@ -199,6 +199,11 @@ def prepare(service: ForgetService, scope: ScopeV1, grant: PrincipalGrant,
             raise QuoteMemError("invalid_request", "No such conversation")
         plan = _plan(service, scope, grant, request, selected, service._now() + INTENT_TTL_MS)
     _facts(service, scope, plan, [m.memory_id for m in selected.keep])
+    elsewhere = 0
+    if request.conversation:
+        verdict = forget_hooks.hook_verdict(
+            _check_input(service, scope, plan, "conversation_preview"), True)
+        _, elsewhere = _check(service, scope, plan, verdict)
     if marks != service._marks(scope):
         raise QuoteMemError("erasure_in_progress", "Prepare the conversation again")
     return MemoryForgetStatementPreparedV1(
@@ -206,7 +211,8 @@ def prepare(service: ForgetService, scope: ScopeV1, grant: PrincipalGrant,
         conversation=ConversationCountsV1(messages=selected.messages,
                                            memories_forgotten=len(selected.take),
                                            memories_kept=len(selected.keep),
-                                           shared=selected.shared),
+                                           shared=selected.shared,
+                                           said_elsewhere=elsewhere),
         candidates=[ForgetStatementCandidateV1(
             memory_id=m.memory_id, revision_id=m.revision_id, statement=m.statement,
             role="same_fact", target=True) for m in selected.take if m.memory_id not in hidden],
@@ -292,8 +298,8 @@ def _handles(writer: Writer, scope: ScopeV1, parts: Iterable[str]) -> dict[str, 
 
 
 def _memory_facts(plan: MemoryForgetStatementRequestV1, handles: Mapping[str, str],
-                  ids: tuple[str, ...]) -> AdminFacts:
-    return AdminFacts(memory_ids=ids, conversation=plan.conversation,
+                  ids: tuple[str, ...], principal: str) -> AdminFacts:
+    return AdminFacts(principal_id=principal, memory_ids=ids, conversation=plan.conversation,
                       message_parts=tuple(handles.items()) if plan.delete_sources else ())
 
 
@@ -315,7 +321,7 @@ def _proved(lists: Lists, facts: Iterable[AdminFacts]) -> list[ConsentV1]:
 
 
 def _lists(writer: Writer, lists: Lists, plan: MemoryForgetStatementRequestV1,
-           handles: Mapping[str, str],
+           handles: Mapping[str, str], principal: str,
            ) -> tuple[list[ConsentV1], list[tuple[str, ConsentV1]]]:
     """Prove everything the selection still has to take first. Each cut stays bound to its own
     conversation."""
@@ -323,7 +329,7 @@ def _lists(writer: Writer, lists: Lists, plan: MemoryForgetStatementRequestV1,
     rows = [mid for mid, item in zip(ids, writer.get_rows("item", ids), strict=True)
             if item is not None]
     memories = _proved(lists, (
-        _memory_facts(plan, handles, page) for page in batched(rows, PAGE_ROWS)))
+        _memory_facts(plan, handles, page, principal) for page in batched(rows, PAGE_ROWS)))
     groups: dict[str, list[QuoteSpanV1]] = defaultdict(list)
     for span in _left(writer, plan.spans):
         groups[handles[span.evidence_id]].append(span)
@@ -348,7 +354,8 @@ def _apply(service: ForgetService, scope: ScopeV1, grant: PrincipalGrant, lists:
         given = of[target.memory_id]
         if item["current_revision_id"] != target.expected_revision_id:
             # An earlier one dropped a forgotten keyword from it. The store proves it again.
-            given, = _proved(lists, [_memory_facts(plan, handles, (target.memory_id,))])
+            facts = _memory_facts(plan, handles, (target.memory_id,), grant.principal_id)
+            given, = _proved(lists, [facts])
             listed([given])
         prepared = owner.prepare(
             scope, grant, session_id=plan.client_session_id, memory_id=target.memory_id,
@@ -390,6 +397,27 @@ def _ending(service: ForgetService, scope: ScopeV1,
         raise
 
 
+def _check_input(
+    service: ForgetService, scope: ScopeV1, plan: MemoryForgetStatementRequestV1,
+    site: forget_hooks.VerdictSite,
+) -> forget_hooks.VerdictInput:
+    return forget_hooks.VerdictInput(
+        site, "statement", scope.scope_id, plan.plan_binding,
+        tuple(t.memory_id for t in plan.targets), forget_hooks.facts_of(plan.plan_binding),
+        store=WriterStore(service._writer, service._now))
+
+
+def _check(
+    service: ForgetService, scope: ScopeV1, plan: MemoryForgetStatementRequestV1,
+    verdict: forget_hooks.Veto,
+) -> tuple[LeftOpen, int]:
+    """Count conversations with the same words at the time of this check."""
+    writer = service._writer
+    asked, elsewhere = _asked(plan, verdict_places(writer, verdict))
+    others = set(_handles(writer, scope, elsewhere).values()) - {plan.conversation}
+    return asked, len(others)
+
+
 def _asked(plan: MemoryForgetStatementRequestV1, found: LeftOpen) -> tuple[LeftOpen, set[str]]:
     """What a check found of the selection, and the messages of other conversations that say
     the same words. Those stay, as nobody asked for them."""
@@ -428,7 +456,7 @@ def confirm(service: ForgetService, scope: ScopeV1, grant: PrincipalGrant,
             memories: list[ConsentV1] = []
             messages: list[tuple[str, ConsentV1]] = []
             with _ending(service, scope, plan) as ended:
-                memories, messages = _lists(writer, lists, plan, handles)
+                memories, messages = _lists(writer, lists, plan, handles, grant.principal_id)
         service._purge_early(scope)
         if forget_hooks.facts_of(plan.plan_binding) is None:
             _facts(service, scope, plan, work.kept)
@@ -469,11 +497,9 @@ def confirm(service: ForgetService, scope: ScopeV1, grant: PrincipalGrant,
             *(LeftV1(memory_id=mid) for mid in standing), *map(left_span, spans),
             *(LeftV1(memory_id=mid, lost=True) for mid in work.kept if mid not in remaining),
         ), UNFINISHED if ended else None).joined(places(writer, forget_hooks.applied_remains()))
-        verdict = forget_hooks.verdict(forget_hooks.VerdictInput(
-            "statement_confirm", "statement", scope.scope_id, plan.plan_binding, ids,
-            forget_hooks.facts_of(plan.plan_binding), store=WriterStore(writer, service._now)),
-            True)
-        asked, elsewhere = _asked(plan, verdict_places(writer, verdict))
+        verdict = forget_hooks.verdict(
+            _check_input(service, scope, plan, "statement_confirm"), True)
+        asked, elsewhere = _check(service, scope, plan, verdict)
         account = previews.settle_all(
             scope, work.lists, service._statement_forget()._candidate_rows,
             leads=leads.joined(asked))
@@ -489,7 +515,7 @@ def confirm(service: ForgetService, scope: ScopeV1, grant: PrincipalGrant,
             withheld_spans=account.sentences,
             affected=[ForgetStatementAffectedV1(memory_id=mid, effect="requoted")
                       for mid in work.kept if mid in remaining],
-            said_elsewhere=len(set(_handles(writer, scope, elsewhere).values())),
+            said_elsewhere=elsewhere,
             account=account.public,
             scope_state="maintenance_pending" if service._scope_state(scope) else "ready")
         series._save(key, version + 1, record.model_copy(update={

@@ -23,6 +23,12 @@ const POLL_MAX_MS = 3000;
 // The longest wait a service's Retry-After may set for reading a saved batch again.
 const POLL_HINT_MAX_MS = 60_000;
 
+// The queue and recall both pause on a lost connection. At failure they save
+// the last contact id (null if none). Other pauses have no such field.
+export function reconnected(lastContact, contact) {
+  return lastContact !== undefined && Boolean(contact) && contact !== lastContact;
+}
+
 /**
  * POST one /memory/add job and say what to do next.
  * @returns {Promise<{kind: 'stored', outcome: string, forgets: object[], asked: number} | {kind: 'deleted'}

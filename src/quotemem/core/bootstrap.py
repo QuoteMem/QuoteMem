@@ -87,6 +87,7 @@ from quotemem.store.catalog_proof import leave_catalog_proof, take_catalog_proof
 from quotemem.store.domain import DOMAIN_ADAPTERS, UntargetedRunRowV1
 from quotemem.store.hb_runtime import HBRuntime, StorageOwner, open_runtime
 from quotemem.store.metadata import StrictModel
+from quotemem.store.opening import RowProgress
 from quotemem.store.writer import RowWrite, Writer, WriteTicket
 
 if TYPE_CHECKING:
@@ -726,12 +727,14 @@ class BootRecovery:
         now (int): The boot clock in epoch milliseconds.
         hook (BootstrapHook | None): The crash and evidence observer.
         rows: The rows held only between the audit and the cold projection.
+        row_progress: Observe completed batches during opening scans.
     """
 
     writer: Writer
     now: int
     hook: BootstrapHook | None
     rows: ColdRows | None = None
+    row_progress: RowProgress | None = None
 
 
 RecoveryStep = Callable[[BootRecovery], None]
@@ -895,7 +898,7 @@ def _audit_entity_names(context: BootRecovery) -> None:
     from quotemem.store.entity_ops import audit_entity_names
     from quotemem.store.snapshot_rows import ColdRows
 
-    context.rows = ColdRows(context.writer)
+    context.rows = ColdRows(context.writer, progress=context.row_progress)
     audit_entity_names(context.writer, collect=context.rows)
     if context.hook is not None:
         context.hook("entity_name_audit", "names_verified", context.writer)
@@ -981,6 +984,7 @@ def open_initialized_workspace(
     owner: StorageOwner | None = None,
     resources: WorkspaceBootstrapResources | None = None,
     progress: Callable[[str], None] | None = None,
+    row_progress: RowProgress | None = None,
     answered: ProviderAnswer | None = None,
 ) -> Iterator[InitializedWorkspace]:
     """Initialize a workspace and complete proven privacy recovery before yielding.
@@ -1000,6 +1004,7 @@ def open_initialized_workspace(
         owner: Optional strict process owner supplied by the service. It replaces
             the legacy lock and remains held until the runtime has shut down.
         progress: Observe fixed boot step names without workspace content.
+        row_progress: Observe completed row counts within the current step.
         answered: Makes the one provider call of the opening and returns its answer. A service
             asks again while the provider is away; None asks once and fails with it.
         resources: Optional caller-retained bootstrap resources for explicit
@@ -1116,7 +1121,7 @@ def open_initialized_workspace(
         report("catalog_repair")
         # 9. Repair the catalog, unless the previous lifetime's clean close or its
         # clean ledger proved it; from here this lifetime keeps its own ledger.
-        writer.recover_catalog(proof=proof, ledger=ledger)
+        writer.recover_catalog(proof=proof, ledger=ledger, progress=row_progress)
         stack.callback(writer.close_catalog_ledger)
         writer.start_catalog_ledger(root, stored.workspace_id)
         # Whoever closes this storage records the lifetime's Catalog proof once it has closed,
@@ -1185,7 +1190,7 @@ def open_initialized_workspace(
         if recall is None:
             raise QuoteMemError("service_unhealthy", "Bootstrap policy projection is incomplete")
         # 13-17. The recovery steps, before any ordinary publisher can exist.
-        _run_recovery(BootRecovery(writer, now, hook), report)
+        _run_recovery(BootRecovery(writer, now, hook, row_progress=row_progress), report)
         report("service_start")
         token = embedding_state_token(ControlRowV1.model_validate(embedding))
         projection = BootstrapProjection(

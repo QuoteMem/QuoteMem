@@ -41,7 +41,10 @@ if (!process.env.QUOTEMEM_FORGET_TIMEOUT_MS) settings.forgetTimeoutMs = ${PATIEN
 if (!process.env.QUOTEMEM_RECALL_TIMEOUT_MS) settings.recallTimeoutMs = ${PATIENT_MS};
 const log = makeLog(settings, fileSink(path.join(settings.stateDir, 'quotemem.log')));
 const forgetWaitMs = process.env.TEST_FORGET_WAIT_MS ? Number(process.env.TEST_FORGET_WAIT_MS) : undefined;
-const memory = new HookMemory({ settings, log, host: process.env.TEST_HOST ?? 'test-host', overlap: process.env.TEST_OVERLAP === '1', forgetWaitMs });
+const memory = new HookMemory({
+  settings, log, host: process.env.TEST_HOST ?? 'test-host', mcpInstructions: true,
+  overlap: process.env.TEST_OVERLAP === '1', forgetWaitMs,
+});
 const [method] = process.argv.slice(2);
 // TEST_WAIT_MS: the first question may wait this long for the batches queued for it.
 const waitMs = Number(process.env.TEST_WAIT_MS) || null;
@@ -387,6 +390,9 @@ test('forget: pending turns stored first, then prepare and confirm, then one not
   assert.deepEqual(server.of('/memory/forget/confirm')[0].body, prepared.confirmation);
   assert.ok(forget.context.startsWith(FORGET_HEADER));
   assert.doesNotMatch(forget.context, /Lisbon/);
+  assert.deepEqual(forget.receipts, [
+    { status: 'forgotten', earlier: false, memories: 1, sentences: 0 },
+  ]);
   assert.match(forget.context, /Done: 1 stored memory was forgotten/);
   assert.ok(!/quotemem_|request_id|01JX/.test(forget.context), 'no tool names or ids for the user to see');
   assert.doesNotMatch(forget.context, /\btools?\b/i, 'the note does not mention tools or tool calls');
@@ -1928,9 +1934,8 @@ test('recall: a forget still queued holds recall back until it ends, for its own
   try {
     const plain = await hooks.call('prompt', { session: 'A', turn: 'a1', text: ask });
     recalled(plain, 'no forget queued');
-    const saving = plain.context.split('saved automatically when their next message or a new chat starts').length - 1;
-    assert.equal(saving, 1, 'the sentence on automatic saving appears once');
-    assert.match(plain.context, /never say it was not recorded, and do not ask the user to save it/);
+    assert.doesNotMatch(plain.context, /saved automatically/, 'already in MCP instructions');
+    assert.match(plain.context, /A miss doesn't mean it wasn't saved/);
 
     // Pending past the wait: nothing is injected, and nothing about the forget.
     queue.enqueue([forgetJob('f1')]);
@@ -2128,7 +2133,9 @@ test('a request to forget that cannot be queued is kept with the chat, or the us
       return readOf([['my old locker', 'k-locker']]);
     },
   });
-  const settings = await testSettings(server.url, path.join(root, 'full-forget'), { forgetTimeoutMs: 1 });
+  const settings = await testSettings(server.url, path.join(root, 'full-forget'), {
+    forgetTimeoutMs: 1, captureEvery: 3,
+  });
   const memory = new core.HookMemory({ settings, log: memoryLog(), host: 'test', env: {} });
   memory.flush = () => false;
   const real = fs.renameSync;
@@ -2156,9 +2163,11 @@ test('a request to forget that cannot be queued is kept with the chat, or the us
   assert.ok(waits.context.startsWith(FORGET_HEADER), waits.context);
   assert.match(waits.context, /asks to forget something, and that is not forgotten yet: the disk is full\. The message is kept/);
   assert.doesNotMatch(waits.context, /nothing was forgotten/);
-  await memory.end({ session: 'Other' });
+  await memory.reply({ session: 'Other', turn: 't1', text: 'Noted.' });
   const sent = memory.queue.entries().map(({ file }) => core.readJson(file).body.messages?.[0].content);
   assert.equal(sent.at(-1), 'Please forget my old locker.');
+  await memory.end({ session: 'Other' });
+  assert.equal(memory.queue.entries().length, sent.length);
 });
 
 test('of two requests to forget, the note tells which was queued and what becomes of the one the disk did not take', async (t) => {
@@ -2509,6 +2518,10 @@ test('a labelled choice reaches the chat with what each number does; an unknown 
   const shown = await hooks.call('prompt', { session: 'P', turn: '1', text: 'Forget where I play the pipa.' });
   assert.match(shown.context, /1\. Remove only that detail\. This stays: "The user plays the pipa\."\n2\. Forget the whole memory: /);
   assert.doesNotMatch(shown.context, /private-id|labelled-ref/);
+  assert.deepEqual(shown.receipts, [{
+    status: 'choose', earlier: false, memories: 0, sentences: 0,
+    choices: [{ n: 1, statement: stays, takes }, { n: 2, statement: full, takes: 'whole' }],
+  }]);
   takes = 'everything';
   const refused = await hooks.call('prompt', { session: 'R', turn: '1', text: 'Forget where I play the pipa.' });
   assert.ok(!String(refused.context).includes('pipa'));
@@ -2640,6 +2653,15 @@ test('a message about something else ends the question: that is said, and the me
       const first = await prompt('A', 'beside', text);
       if (!slow) {
         assert.ok(first.context.includes(LIST_OVER) && first.context.includes(wanted[text]), first.context);
+        if (answer.body.status === 'choose') {
+          assert.deepEqual(first.receipts, [
+            { status: 'declined', earlier: true, memories: 0, sentences: 0 },
+            {
+              status: 'choose', earlier: false, memories: 0, sentences: 0,
+              choices: [{ n: 1, statement: 'The user sings in Elm Hall.' }],
+            },
+          ]);
+        }
         continue;
       }
       assert.match(first.context, /is still checking whether/);
@@ -2900,6 +2922,20 @@ test('forget read: a message no batch holds waits out a service that is down', a
   holdsNoValue(server, hooks);
 });
 
+test('recall distinguishes two contacts in the millisecond the connection failed', async (t) => {
+  const down = await stubServer({});
+  await down.close();
+  const settings = await testSettings(down.url, tempDir());
+  const memory = new core.HookMemory({ settings, host: 'test-host', log: memoryLog(), env: {} });
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  memory.queue.noteContact();
+  await memory.recall('A', 'What is my cat called?', []);
+  assert.equal(memory.breaker().open, true, 'the earlier contact does not end the pause');
+  new DiskQueue(settings, memoryLog()).noteContact();
+  assert.equal(memory.breaker().open, false, 'the later contact ends the pause');
+});
+
 test('recall searches again once the queue has reached a service that was down', { timeout: HANG_MS }, async () => {
   const down = await stubServer({});
   await down.close();
@@ -2917,7 +2953,7 @@ test('recall searches again once the queue has reached a service that was down',
   for (const pause of [(it) => { it.fail('timeout'); it.fail('timeout'); }, (it) => it.authPause()]) {
     const breaker = new RecallBreaker();
     pause(breaker);
-    assert.equal(breaker.heard(Date.now() + 1000).open, true);
+    assert.equal(RecallBreaker.from(breaker.toJSON(), () => 'new contact').open, true);
   }
 });
 
@@ -3159,4 +3195,48 @@ test('a turn whose batch the queue folder does not take stays with the chat and 
   const said = memory.queue.entries().map(({ file }) => core.readJson(file).body.messages[0].content);
   assert.deepEqual(said, ['My kite is orange.', 'My boat is green.']);
   assert.equal(memory.idleDueAt(), null);
+});
+
+test('embedded receipts keep several earlier outcomes alongside recall without names', async () => {
+  const server = await serve({
+    '/memory/search': () => ({ body: {
+      data: [HIT('01JX0000000000000000000TB1', 'The user prefers tabs.', { score: 0.9 })],
+    } }),
+  });
+  const hooks = setup(server, { QUOTEMEM_FORGET: 'off' });
+  await hooks.queue().addChatForgets([
+    { status: 'forgotten', forgotten: 1, withheld: 2, statement: 'private' },
+    { status: 'left', forgotten: 2, dependents: 1, request: 'private' },
+  ]);
+  const prompt = { session: 'A', turn: 'a1', text: 'What do I prefer, tabs or spaces?' };
+  const result = await hooks.call('prompt', prompt);
+  assert.equal(result.kind, 'recall');
+  assert.ok(result.context.startsWith(FORGET_HEADER));
+  assert.deepEqual(result.receipts, [
+    { status: 'forgotten', earlier: true, memories: 1, sentences: 2 },
+    { status: 'incomplete', earlier: true, memories: 3, sentences: 0 },
+  ]);
+  assert.equal((await hooks.call('prompt', { ...prompt, turn: 'a2' })).receipts, undefined);
+});
+
+test('embedded receipts distinguish a held match from no match '
+  + 'and an unconfirmed job', async () => {
+  const hooks = setup(await serve({}), { QUOTEMEM_FORGET: 'off' });
+  const queue = hooks.queue();
+  await queue.addChatForgets([{ status: 'nothing_matched' }]);
+  const items = ['held', 'busy', 'other'].map(requestId => ({ requestId, at: Date.now() }));
+  const file = path.join(queue.ownerDir, 'forgets.json');
+  fs.writeFileSync(file, JSON.stringify({ version: 1, items }));
+  queue.writeResult('held', { status: 'nothing', reason: 'held', matched: 'private' });
+  queue.writeResult('busy', { status: 'failed', code: 'delivery_busy' });
+  queue.writeResult('other', { status: 'failed', code: 'private', reason: 'private' });
+  const result = await hooks.call('prompt', { session: 'A', turn: '1', text: 'Write a haiku.' });
+  assert.match(result.context, /could not make sure that only this would go/);
+  const counts = { earlier: true, memories: 0, sentences: 0 };
+  assert.deepEqual(result.receipts, [
+    { ...counts, status: 'nothing', reason: 'held' },
+    { ...counts, status: 'failed', reason: 'delivery_busy' },
+    { ...counts, status: 'failed' },
+    { ...counts, status: 'nothing' },
+  ]);
 });

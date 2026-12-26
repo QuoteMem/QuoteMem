@@ -51,6 +51,18 @@ test('retryable: busy states, other 5xx, and any answer the service marks retrya
   assert.ok(!retryable({ status: 409, data: { code: 'user_deleting' } }));
 });
 
+test('recall: an opening store cannot answer yet and gives no fault warning', async () => {
+  const server = await stubServer({
+    '/memory/search': () => ({ status: 503, body: { phase: 'opening' } }),
+  });
+  servers.push(server);
+  const settings = await testSettings(server.url, tempDir('qm-core-recall-'));
+  const report = {};
+  const log = { warnOnce: () => assert.fail('opening is a normal start') };
+  assert.equal(await searchRecall(settings, 'A question', { report, log }), null);
+  assert.deepEqual(report, { unavailable: true, autostart: 'starting' });
+});
+
 // Right after a forget the service rebuilds the user's index for a second or
 // two, and its 429 index_rebuilding says Retry-After: 60 (measured).
 const REBUILDING = { status: 429, headers: { 'retry-after': '60' }, body: { code: 'index_rebuilding', retryable: true } };

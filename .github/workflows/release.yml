@@ -635,23 +635,26 @@ jobs:
           files+=(release/SHA256SUMS)
           cat release/SHA256SUMS
           ls -l "${files[@]}"
-          notes="**QuoteMem ${VERSION} forgets just the part you name, and asks the provider far less often when you forget many memories at once.**
+          notes="**In our large-store test, QuoteMem ${VERSION} halved the time to forget 100 memories. Confirmed selections resume after a restart.**
 
           ## Updating QuoteMem
 
-          From 0.6.1 or later, stop the service, update QuoteMem and start it again with your data folder in place. You do not need \`quotemem rebuild\`. Do not reopen the folder with an older release. From 0.6.0 or earlier, [start fresh](https://github.com/QuoteMem/QuoteMem/blob/v${VERSION}/docs/service.md#start-fresh). If you come from 0.6.5 or earlier, also read [what to check before 0.6.6](https://github.com/QuoteMem/QuoteMem/blob/v${VERSION}/CHANGELOG.md#before-you-update-1).
+          From 0.6.1 or later, stop the service, update QuoteMem and start it again with your data folder in place. You do not need \`quotemem rebuild\`. Do not reopen the folder with an older release. From 0.6.0 or earlier, [start fresh](https://github.com/QuoteMem/QuoteMem/blob/v${VERSION}/docs/service.md#start-fresh). If you come from 0.6.5 or earlier, also read [what to check before 0.6.6](https://github.com/QuoteMem/QuoteMem/blob/v${VERSION}/CHANGELOG.md#before-you-update-2).
 
           **Update plugins separately.** For a global npm installation, run \`npm install -g quotemem@${VERSION}\`. Update marketplace plugins where you installed them. Gemini CLI, OpenClaw and DSH keep their own copies too. Restart the OpenClaw gateway if you use it. Restart the service and start a new session. See [Update QuoteMem](https://github.com/QuoteMem/QuoteMem/blob/v${VERSION}/docs/agents.md#update-quotemem).
 
-          ## What’s new since 0.6.6
+          ## What’s new since 0.6.7
 
-          - **Forget one part.** “Forget Thai” in a memory that lists Thai, Mexican and vegetarian restaurants takes only Thai. With nobody there to confirm, a whole memory goes only when four readings ask for all of it.
-          - **Plain requests go through.** “Forget apples and pears” and “forget my phone number” work with nobody there to confirm, also when the memory is in another language. Other words beside a request no longer stop it.
-          - **Fewer calls.** Forgetting 100 memories at once takes far fewer calls to the provider.
-          - **Forgotten stays forgotten.** A person’s name stays hidden in later messages after you ask to forget them, and one vote decides whether a later message repeats a forgotten fact in other words. “Forget my locker code, it is 4471” no longer stores the number again.
-          - **Clearer replies.** The reply says how many messages contain hidden words, which conversations still contain the same words, and where a password remains readable.
-          - **Corrections in fast review.** QuoteMem understands “today, not tomorrow” and “13, not 12”, also when the words change order.
-          - **After an interruption.** A pending forget request can resume after a timeout and keeps its place in the conversation. Cloud copies resume when the disk has room again.
+          - **Faster in large stores.** Right after a start, forgetting 100 of 18,000 memories took 291 seconds instead of 582 on our test server. Something new saved beside it was accepted after 18 seconds instead of 32, retries included.
+          - **After a restart.** Selections that you confirmed resume without a second confirmation. QuoteMem tells you how to continue a stalled request.
+          - **Clearer receipts.** Each receipt explains what that request hid. The preview counts the other conversations that contain the same words.
+          - **Privacy data.** QuoteMem recognizes labelled values that stand side by side, and warns when a value may stay visible after its label is hidden.
+          - **Long starts.** Pages and plugins show the progress while a large store opens. Messages wait in order and are not lost.
+          - **Plugins.** Waiting messages continue after the service changes its port. \`quotemem doctor\` checks every settings file that setup wrote and gives the repair command.
+          - **Large lists.** With tens of thousands of memories, the pages read only what they show.
+          - **For apps that embed QuoteMem.** The hook SDK can offer the memory tools and return forget results and choices in the order they appear in the prompt context.
+          - **Setup on Windows.** Setup leaves agent and desktop app settings that it cannot decode untouched, and startup waits for a busy service file.
+          - **Place models.** Camera JPEGs with embedded thumbnails are accepted.
 
           [Full changelog](https://github.com/QuoteMem/QuoteMem/blob/v${VERSION}/CHANGELOG.md)
 

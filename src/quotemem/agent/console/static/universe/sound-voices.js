@@ -14,11 +14,7 @@
    - A person greets at most once per GREET_INTERVAL_S; a repeat click within it plays only the
      pick tone. Pets follow the same rule with their own sounds.
 
-   Pets. The species is the one the look draws: the pixel look and the Cloud Isles both draw a cat,
-   a dog, a rabbit or a bird from a hash of the id (pixel.js petSpecies, isles-figures.js
-   petSpecies); the realistic look draws only dogs; the other looks use the pixel look's choice. A
-   look may also register a pet's species as a hint ({species}). A rabbit makes no call: it plays
-   the pick tone.
+   Pets. Only a species identified in the graph calls. Other pets play the pick tone.
 
    Hints. state.voiceHints (main.js) maps a subject id to {female, age, species}: female true or
    false; age "child", "young", "middle", "old" or "adult" (the default: any adult); species "cat",
@@ -49,7 +45,10 @@ export const LINES = 4;
 export const LANGS = Object.freeze(["zh", "en"]);
 /* The pets' sound files per species (a rabbit has none). */
 export const PET_CALLS = Object.freeze({ dog: 3, cat: 3, bird: 3, rabbit: 0 });
-const PET_KINDS = ["cat", "dog", "rabbit", "bird"];
+
+export function petKind(hint) {
+  return Object.hasOwn(PET_CALLS, hint?.species) ? hint.species : null;
+}
 
 /* FNV-1a, the same hash the looks use for their figures (pixel.js idHash, isles-figures.js fnv1a). */
 export function fnv1a(text) {
@@ -70,16 +69,6 @@ function spread(text) {
   h ^= h >>> 13; h = Math.imul(h, 0xc2b2ae35);
   h ^= h >>> 16;
   return h >>> 0;
-}
-
-/* The first value of isles-figures.js rngFrom(seed) (mulberry32). */
-function firstDraw(seed) {
-  let a = seed >>> 0;
-  a = (a + 0x6d2b79f5) >>> 0;
-  let t = a;
-  t = Math.imul(t ^ (t >>> 15), t | 1);
-  t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
 }
 
 /* The voices a hint allows ({female, age}; see the header): an adult's of either sex by default. */
@@ -115,14 +104,6 @@ export function lineFor(id, n) {
 /* The greeting's file name. */
 export function greetFile(voice, lang, line) {
   return `greet-${voice}-${lang}-${line}.ogg`;
-}
-
-/* The species a look draws for a pet (a hint's species wins; the realistic look draws dogs only). */
-export function petKind(id, look, hint) {
-  if (hint && PET_KINDS.includes(hint.species)) { return hint.species; }
-  if (look === "real") { return "dog"; }
-  if (look === "isles") { return PET_KINDS[Math.floor(firstDraw(fnv1a(String(id ?? ""))) * 4)]; }
-  return PET_KINDS[fnv1a(id) % 4];
 }
 
 /* A subject's hint from the state's map (null without one). */

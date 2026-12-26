@@ -105,10 +105,9 @@ TOPIC_SECONDS: Final = 120.0
 """How long the readers of a request go on while they find something, and at most half of what
 is left of its own time: the votes, the deletion and the check after it need the rest."""
 MOST_READ: Final = MAX_UNITS
-"""How many sentences one reading of a request shows its readers at most: as many places as its
-record can name."""
+"""How many sentences one reading of a request shows its readers at most."""
 MOST_TAKEN: Final = MAX_RESTATING_SPANS - MAX_RANGES
-"""How many sentences one request takes at most. One forget holds them, and beside them the
+"""How many sentences one consent takes at most. One forget holds them, and beside them the
 request's own words and what the memories that go with them quote."""
 type Answers = Mapping[str, tuple[EffectAnswer, ...]]
 type Judge = Callable[[Sequence[Effect]], Answers]
@@ -156,26 +155,52 @@ def _numeric_target(target: str) -> tuple[list[str], bool]:
     return numeric_cover(target)
 
 
-def _equivalents(text: str, target: str,
+@dataclass(frozen=True, slots=True)
+class _Target:
+    """The same whole value and its alternate spellings in every row of a reading."""
+
+    value: str
+    literal: re.Pattern[str] | None
+    numeric: re.Pattern[str] | None
+    han: tuple[str, re.Pattern[str]] | None
+
+
+@privacy_epoch.derived
+def _target(target: str) -> _Target | None:
+    value = fold(target).strip()
+    if not value or BARRIER in value or not token_seq(value):
+        return None
+    literal = None if is_code(target) else value_pattern(value)
+    numeric = None
+    han = None
+    if literal is not None or not value.isdecimal():
+        if any(c.isdecimal() for c in value):
+            values, whole = _numeric_target(value)
+            if whole and values:
+                numeric = value_pattern(max(values, key=len))
+        if not value.isascii():
+            wanted, = apply(value, (View.HANFOLD,))
+            han = wanted.text, value_pattern(wanted.text)
+    return _Target(value, literal, numeric, han)
+
+
+def _equivalents(text: str, target: _Target,
                  seen: Callable[[View], ViewText]) -> Iterator[tuple[int, int]]:
-    """Whole dates and quantities, and alternate written forms of a Han value. ``seen`` gives
-    a view of ``text``."""
-    if any(c.isdecimal() for c in target):
-        values, whole = _numeric_target(target)
-        if whole and values:
-            view = seen(View.NUMERIC)
-            for match in value_pattern(max(values, key=len)).finditer(view.text):
-                start, end = view.raw_span(*match.span())
-                raw = text[start:end]
-                if BARRIER not in raw and numeric_cover(raw) == (values, True):
-                    yield start, end
-    if not target.isascii():
+    """Whole dates and quantities, and alternate written forms of a Han value."""
+    if target.numeric is not None:
+        view = seen(View.NUMERIC)
+        for match in target.numeric.finditer(view.text):
+            start, end = view.raw_span(*match.span())
+            raw = text[start:end]
+            if BARRIER not in raw and numeric_cover(raw) == _numeric_target(target.value):
+                yield start, end
+    if target.han is not None:
         han = seen(View.HANFOLD)
-        wanted, = apply(target, (View.HANFOLD,))
-        for match in value_pattern(wanted.text).finditer(han.text):
+        wanted, pattern = target.han
+        for match in pattern.finditer(han.text):
             start, end = han.raw_span(*match.span())
             actual, = apply(text[start:end], (View.HANFOLD,))
-            if BARRIER not in actual.text and actual.text == wanted.text:
+            if BARRIER not in actual.text and actual.text == wanted:
                 yield start, end
 
 
@@ -191,15 +216,14 @@ def occurrences(text: str, targets: Iterable[str]) -> Iterator[Occurrence]:
         return views[name]
 
     for target in targets:
-        value = fold(target).strip()
-        if not value or BARRIER in value or not token_seq(value):
+        prepared = _target(target)
+        if prepared is None:
             continue
-        code = is_code(target)
+        pattern = prepared.literal
         places: list[tuple[int, int]]
-        if code:
+        if pattern is None:
             places = code_spans(target, view.text)
         else:
-            pattern = value_pattern(value)
             places = []
             at = 0
             while match := pattern.search(view.text, at):
@@ -214,12 +238,12 @@ def occurrences(text: str, targets: Iterable[str]) -> Iterator[Occurrence]:
             # may take the whole original character.
             if fold(text[start:end]) != view.text[low:high]:
                 continue
-            if not code and token_seq(value) and not token_contained(
-                    value, view.text[max(0, low - 1):high + 1]):
+            if pattern is not None and not token_contained(
+                    prepared.value, view.text[max(0, low - 1):high + 1]):
                 continue
             found.add((start, end))
-        if not code or not value.isdecimal():
-            found.update(_equivalents(text, value, seen))
+        if prepared.numeric is not None or prepared.han is not None:
+            found.update(_equivalents(text, prepared, seen))
         for start, end in sorted(found):
             # A mailbox handle and the same characters in a host name identify
             # different things. A full address still matches its entire extent.
@@ -650,6 +674,7 @@ class Supplement:
     search: TopicSearchV1 | None = None
     """How far the readers went through what only stands near the request, or what its unplaced
     parts lead to, when not to its end. No vote says more of what is left."""
+    messages: tuple[Row, ...] = field(default=(), repr=False)
 
 
 def _covered(
@@ -1121,10 +1146,10 @@ def complete(
         **_echoes(lost, unquoted),
         **{text: by_part[span] for span, text in unplaced(record).items()}}
     close = _Close(())
+    read_there = by_message_part((*cited, *planned))
     if nearby and (messages or pool):
         # A whole-sentence lead cannot extend a decision on the part already read.
         # Exact occurrences on either side are still checked independently below.
-        read_there = by_message_part((*cited, *planned))
         try:
             close = _Close([
                 ([key for key in rows if key not in seen and key in pool],
@@ -1134,6 +1159,22 @@ def complete(
             if error.code not in ("provider_unavailable", "budget_exceeded"):
                 raise
             found_open = LeftOpen(stop=UNFINISHED)
+    # A vote on a fragment cannot settle the sentence across a storage boundary.
+    nominated = by_message_part((*judged, *unread, *close.places))
+    waiting = set(unread).intersection(judged)
+    deferred: list[SourceChange] = []
+    for message in messages:
+        if (len(message.parts) < 2 and not waiting
+                or not any(ref in nominated for _, ref in message.parts)):
+            continue
+        for low, high in _contexts(message):
+            spans = Occurrence("", low, high).sources(message)
+            if not spans or any(meets(s, read_there.get(s.evidence_id, ())) for s in spans):
+                continue
+            if (not waiting.isdisjoint(spans) or len(spans) > 1
+                    and any(meets(s, nominated.get(s.evidence_id, ())) for s in spans)):
+                text = message.text[low:high]
+                deferred.append(SourceChange(spans, text, text, None))
     # The ballot on the parts is one more page: it takes none from the search for the asked words.
     pages = max(_PAGES, -(-close.due(lambda _: True) // MAX_EFFECTS)) + any(led.values())
     ends = reading_ends()
@@ -1223,8 +1264,7 @@ def complete(
         return results
 
     def room() -> int:
-        return min(pages * MAX_EFFECTS, MAX_UNITS - number,
-                   MAX_UNITS - len(units) - len(fresh))
+        return pages * MAX_EFFECTS
 
     while True:
         values = probes(phrases, settled)
@@ -1248,7 +1288,11 @@ def complete(
                         if s in close.places}
         if heard and time.monotonic() < ends:
             pages = max(pages, due())
-        places = list(_fair(changes))
+        # An exact cut already offers the complete sentence and protects its other words.
+        precise = {change.context for group in changes.values() for change in group}
+        deferred = [change for change in deferred if change.sources not in precise
+                    and open_change(change)]
+        places = [*deferred, *_fair(changes)]
         places_left = room()
         if places_left <= 0:
             unread_rows += ids
@@ -1375,4 +1419,4 @@ def complete(
                       (*disputed, *counted), tuple(reviewed), frozenset(
                           (span, unit.row) for span, keys in by_part.items()
                           for unit in (*units, *reviewed) if _place(unit) in keys),
-                      search)
+                      search, messages=messages)

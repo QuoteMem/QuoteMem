@@ -75,7 +75,11 @@ function stubs({ stop = { stopped: true, message: 'stopped the memory service (p
     stop: async () => { calls.stop += 1; return stop; },
     trash: (files) => {
       calls.trash.push(files);
-      return files.map((file) => (failTrash.includes(file) ? { file, ok: false, why: 'not permitted' } : { file, ok: true }));
+      return files.map((file) => {
+        if (failTrash.includes(file)) return { file, ok: false, why: 'not permitted' };
+        if (fs.existsSync(file)) fs.renameSync(file, file + '.trashed');
+        return { file, ok: true };
+      });
     },
     reveal: (files) => { calls.reveal.push(files); },
   };
@@ -542,4 +546,52 @@ test('stopSucceeded: stopped, or nothing was running', () => {
   assert.equal(stopSucceeded({ stopped: false, message: 'the recorded memory service (pid 1) is not running' }), true);
   assert.equal(stopSucceeded({ stopped: false, message: 'no started memory service is recorded (it was not started by a plugin, or it already stopped)' }), true);
   assert.equal(stopSucceeded({ stopped: false, message: 'the memory service (pid 1) did not stop' }), false);
+});
+
+test('a silent deletion keeps both apps out of the Trash and names the file', async (t) => {
+  const mac = fresh();
+  const file = path.join(mac.home, '.quotemem', 'history-ranges.json');
+  writeJson(file, { v: 1, users: {} });
+  for (const name of ['rmSync', 'unlinkSync']) {
+    const original = fs[name];
+    t.mock.method(fs, name, (at, ...args) => {
+      if (at !== file) return original(at, ...args);
+    });
+  }
+  const s = stubs();
+  const report = await desktop.uninstallDesktop(mac.target, { env: mac.env, ...s });
+  assert.equal(report.code, 1);
+  assert.ok(desktop.uninstallLines(report).join(' ').includes(file));
+  assert.ok(desktop.uninstallSummary(report).includes(file));
+  assert.deepEqual(s.calls.trash, []);
+});
+
+test('a service record that stays blocks uninstall', async (t) => {
+  const mac = fresh();
+  const file = path.join(mac.home, '.quotemem', 'service.lock');
+  writeJson(file, { pid: null, startedAt: 1, nonce: 'old' });
+  const unlink = fs.unlinkSync;
+  t.mock.method(fs, 'unlinkSync', (at) => {
+    if (at !== file) return unlink(at);
+  });
+  const { stopService } = await import('../../core/autostart.mjs');
+  const s = stubs();
+  const report = await desktop.uninstallDesktop(mac.target, {
+    env: mac.env, ...s, stop: stopService,
+  });
+  assert.equal(report.code, 1);
+  assert.ok(desktop.uninstallLines(report).join(' ').includes(file));
+  assert.deepEqual(s.calls.trash, []);
+});
+
+test('uninstall names every bundle still present after Trash reports success', async () => {
+  const mac = fresh();
+  const s = stubs();
+  const report = await desktop.uninstallDesktop(mac.target, {
+    env: mac.env, ...s, trash: (files) => files.map((file) => ({ file, ok: true })),
+  });
+  assert.equal(report.code, desktop.APPS_LEFT);
+  assert.deepEqual(report.trashed, []);
+  assert.deepEqual(report.left.map(({ path }) => path), [mac.target.settings, mac.app]);
+  assert.deepEqual(s.calls.reveal, [[mac.target.settings, mac.app]]);
 });

@@ -261,7 +261,10 @@ export function apply(ctx, config) {
   const hostReady = loadHost(profileDir);
   let host = null;
   hostReady.then((h) => { host = h; }, () => {});
-  const memory = new HookMemory({ settings, log, host: HOST, label: LABEL, listFolder: true, keepsTranscript: true, env });
+  const memory = new HookMemory({
+    settings, log, host: HOST, label: LABEL, listFolder: true, keepsTranscript: true, env,
+    mcpInstructions: true,
+  });
   // session key -> {chain, used, reply}
   const live = new Map();
   let idleTimer = null;

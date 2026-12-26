@@ -15,10 +15,9 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, cast
 
 from quotemem.api.bench_search import add_parsed
-from quotemem.api.memory_forget import ForgetStatementOutcomeV1
 from quotemem.core import privacy_epoch
 from quotemem.core.calibration import calibration
-from quotemem.core.controls import ForgetAddPartV1, ForgetAddV1
+from quotemem.core.controls import ForgetAddPartV1
 from quotemem.core.entities import PositionKey, QuoteSpanV1
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.forget import ForgetReceiptV3
@@ -174,7 +173,6 @@ from quotemem.store.forget_request import (
     turn_key,
 )
 from quotemem.store.forget_values import stored_forms
-from quotemem.store.forget_wording import add_report_digest
 from quotemem.store.indexed import EvidenceRows
 from quotemem.store.metadata import StrictModel
 from quotemem.store.occurrences import SentenceReader
@@ -189,30 +187,6 @@ _NAMES_NOTHING: Final = fact_terms(" ".join(STOP | GENERIC | ASKING))
 
 class StatementRescan(StatementForgetBase):
     """The readings of stored sentences, the check after an Add and the answers of an Add."""
-
-    def forget_sentences(
-        self, scope: ScopeV1, grant: PrincipalGrant, *, session_id: str, statement: str,
-        spans: Sequence[QuoteSpanV1], enforces: int | None = None,
-        vector: tuple[Sequence[float], str] | None = None,
-    ) -> ForgetStatementOutcomeV1:
-        """Forget ``spans`` under one tombstone of ``statement`` and its vector.
-
-        A rebuild's replay of a forget whose words its journal withholds
-        (``quotemem.agent.rebuild``), and a kept secret's forget: no judge is asked, and the
-        sentences are withheld by one forget of sentences, so the tombstone, its forget shadow
-        and the withheld ranges are made as the old store's forget made them. The tombstone's
-        vector is ``vector`` (its floats and space) when given, and the statement is never
-        embedded: a rebuild's, the old store's own (``AgentStore.forget_withheld``); else the
-        statement is embedded once (else the first sentence's vector stands for it).
-        ``enforces`` is as `_forget`'s: the admission time of the old store's forget this one
-        stands for, when it adds to what the new store already forgot (the safety pass, a late
-        marker).
-        """
-        phrase = (self._phrase(statement)[0] if vector is None else
-                  _Phrase(unit_vector(vector[0]), tuple(vector[0]), vector[1]))
-        return self._forget_spans(scope, grant, session_id, spans,
-                                  seed=self._seed(scope, statement, spans, phrase),
-                                  enforces=enforces)
 
     def forget_earlier(
         self, scope: ScopeV1, authorize: Callable[[], PrincipalGrant], *, session_id: str,
@@ -376,47 +350,6 @@ class StatementRescan(StatementForgetBase):
                 if (row["session_id"], row["request_id"]) in sources}
 
     # In-chat requests ---------------------------------------------------------------
-    def _detail_sources(
-        self, scope: ScopeV1, session: str, request_id: str, row: _Candidate,
-    ) -> list[QuoteSpanV1] | None:
-        """Only a question about this revision can supply the earlier command."""
-        bound = self._detail_limit(scope, session, ()).session
-        own = add_report_digest(self._writer, scope.scope_id, request_id)
-        with self._writer.write_scope():
-            stored = self._writer.get_control(f"forget_add:{scope.scope_id}")
-            if stored is None:
-                return None
-            entries = ForgetAddV1.model_validate(stored["value"]).entries
-            found = [(entry, i) for entry in entries if entry.add != own and entry.question
-                     and entry.question.session == bound
-                     and entry.question.heads.get(row.memory_id) == row.revision_id
-                     for i, request in enumerate(entry.requests) if request.detail]
-            if len(found) != 1:
-                return None
-            entry, position = found[0]
-            return self._opening_spans(scope, session, entry, position)
-
-    def nominate_sentences(
-        self, scope: ScopeV1, statements: Sequence[str], targets: Sequence[_Candidate], *,
-        phrases: Sequence[_Phrase] = (),
-        own: tuple[str | None, Sequence[ForgetAddPartV1]] | None = None,
-    ) -> tuple[QuoteSpanV1, ...]:
-        """The sentences that may tell what ``statements`` ask to forget, for a proposal
-        (``forget.seams.Proposal.sentences``): found by words and by vector (`_scan`), judged
-        by nobody. The core picks among them, and its record alone says which are withheld.
-
-        ``targets`` are the rows the planner names: their statements and quotes widen the
-        search, and a sentence one of them quotes is that row's own. The words of this request
-        (the Add of ``own``) are no sentence here: the record knows them by their place. An
-        earlier message that asked the same, or asked in words no reader took for a request,
-        is a sentence like any other: it tells the fact too.
-        """
-        quoted = [span for row in targets for span in row.quotes]
-        probes = [*statements, *(row.statement for row in targets), *self._quote_pieces(quoted)]
-        same, sentences, *_ = self._scan(scope, statements, probes, quoted, phrases=phrases,
-                                         own=own, requests_too=True)
-        return tuple(dict.fromkeys((*same, *(span for span, _ in sentences))))
-
     def sentence_pick(self) -> SentencePick:
         """The core's pick over nominated sentences (``ForgetCore``'s ``sentences``), with this
         workspace's pick sender. A withheld byte is never shown to it."""
@@ -453,7 +386,7 @@ class StatementRescan(StatementForgetBase):
         local_value: Callable[[str], bool] | None = None,
         after: int | None = None, told_after: Forgotten | None = None,
         own: tuple[str | None, Sequence[ForgetAddPartV1]] | None = None,
-        requests_too: bool = False, settled: Collection[QuoteSpanV1] = (),
+        settled: Collection[QuoteSpanV1] = (),
     ) -> tuple[list[QuoteSpanV1], list[tuple[QuoteSpanV1, str]], list[tuple[QuoteSpanV1, str]],
                list[tuple[QuoteSpanV1, str]]]:
         """The request sentences, the bounded candidates, those past the bound that may restate
@@ -480,9 +413,7 @@ class StatementRescan(StatementForgetBase):
         parts ingested after that commit are read; with ``told_after``, a sentence the user
         told as their own statement after it, restating it, is no candidate. A local check
         also reads unscored sentences and value matches. It can clear exact quotes of distinct
-        third-party facts. With ``requests_too``, a sentence of another Add that asks something
-        is a candidate too, and this Add's own request is in no list. The ``settled`` ones are
-        no candidates.
+        third-party facts. Sentences in ``settled`` are excluded.
         """
         wanted = [terms for probe in probes if (terms := content_terms(probe))]
         asked_terms = set(map(content_terms, statements))
@@ -497,10 +428,17 @@ class StatementRescan(StatementForgetBase):
             held_quotes.setdefault(span.evidence_id, []).append((span.byte_start, span.byte_end))
         writer = self._writer
         cuts = SentenceReader(writer, request_sentences, _asks_complete)
+        shared = _selection(writer, scope) if (
+            self._reach is None and not phrases and local_others is None and local_value is None
+            and after is None and told_after is None and own is None and not settled) else None
+        building = shared if shared is not None and shared.epoch is None else None
         with writer.write_scope():
             txn = TxnRows(writer, scope.scope_kind, scope.scope_id, 0, self._clock(), "")
-            rows = [row for row in _evidence_pages(txn, EvidenceRows(scope_kind=scope.scope_kind,
-                                                          scope_id=scope.scope_id))
+            query = EvidenceRows(scope_kind=scope.scope_kind, scope_id=scope.scope_id)
+            epoch = writer.storage_epoch
+            parts = (_evidence_pages(txn, query) if shared is None or building is not None else
+                     shared.rows(txn, query, shared.possible(wanted, named)))
+            rows = [row for row in parts
                     if _active_evidence(row)
                     and (self._reach is None or row["object_id"] in self._reach.told
                          or self._command == (row["session_id"], row["request_id"]))
@@ -541,6 +479,8 @@ class StatementRescan(StatementForgetBase):
             mine = own is not None and row["request_id"] == own[0]
             asking_ranges: list[tuple[int, int]] = []
             cut = cuts(row)
+            if building is not None:
+                building.observe(row, cut)
             for start, end, asking in cut:
                 sentence = text[start:end]
                 if not asking:
@@ -549,8 +489,7 @@ class StatementRescan(StatementForgetBase):
                 first = row["byte_start"] + len(text[:start].encode("utf-8"))
                 stop = start + (request_reach(sentence) or len(sentence))
                 last = row["byte_start"] + len(text[:stop].encode("utf-8"))
-                if not (requests_too and mine) and not _spent(
-                        sentence, first, last, withheld, asked) and any(
+                if not _spent(sentence, first, last, withheld, asked) and any(
                         statement == own or statement.endswith(f": {own}")
                         for own in map(asked_part, requested(sentence, complete=True))
                         for statement in asked):
@@ -574,7 +513,7 @@ class StatementRescan(StatementForgetBase):
                         and not quotes and not withheld
                         and exact_own_sentence(row, statements, read_here)):
                     words = text
-                if (mine and not requests_too and low < high and words in asked
+                if (mine and low < high and words in asked
                         and not _spent(raw[low - base:high - base].decode("utf-8", "ignore"),
                                        low, high, withheld, asked) and not any(
                             span.evidence_id == row["object_id"] and span.byte_start < high
@@ -593,7 +532,7 @@ class StatementRescan(StatementForgetBase):
                 if _key(span) in known or self._reach is not None and not self._reach.before(
                         span):
                     continue
-                if (mine or not requests_too) and (
+                if (
                         any(low < end and start < high for low, high in asking_ranges) or any(
                             low < last and first < high for low, high, *_ in read_here)):
                     continue
@@ -631,6 +570,8 @@ class StatementRescan(StatementForgetBase):
                         for probe in wanted), span, sentence))
                 elif row["object_id"] in near:
                     dense.append((near[row["object_id"]], span, sentence))
+        if building is not None:
+            building.epoch = epoch
         found.sort(key=lambda entry: -entry[0])
         dense.sort(key=lambda entry: -entry[0])
         bound = CHAT_SCAN_CHUNKS * MAX_FORGET_CANDIDATES
@@ -640,6 +581,47 @@ class StatementRescan(StatementForgetBase):
                 [entry[-2:] for entry in rest if entry[1]],
                 [*(entry[-2:] for entry in rest if not entry[1]),
                  *(entry[-2:] for entry in dense[by_vector:])])
+
+    def review_messages(
+        self, scope: ScopeV1, grant: PrincipalGrant, session: str, ids: Sequence[str],
+        spans: Sequence[QuoteSpanV1],
+    ) -> None:
+        """Finish a confirmed selection's unread messages under the late review rules.
+
+        Only the nominated ranges of the original Adds are in scope. A memory
+        that still rests on one keeps its words, even if it too states the fact.
+        """
+        stones = self._stones(scope, dict.fromkeys(ids, 0))
+        if not stones:
+            return
+        writer = self._writer
+        with writer.write_scope():
+            parts = {key: part for key in {span.evidence_id for span in spans}
+                     if (part := embedded_original(writer, key)) is not None
+                     and part["scope_id"] == scope.scope_id and _active_evidence(part)}
+            heads = self._owner.citing_heads(scope, set(parts))
+            kept = [quote for head in heads.values() for quote in head.quote_spans]
+            readable = _outermost(span for span in spans if span.evidence_id in parts
+                                  and self._unheld(span, whole=True) and not _overlaps(span, kept))
+            entries: list[_Entry] = []
+            for span, text in zip(readable, self._quote_texts(readable), strict=True):
+                if text and not requested(text, complete=True):
+                    row = parts[span.evidence_id]
+                    vector = row["embedding"]
+                    entries.append(((span, text), text, unit_vector(vector) if any(vector)
+                                    else None, row["embedding_space"], []))
+        if not entries:
+            return
+        book = self._readings()
+        back = self._kept_new(self._restated(
+            stones, entries, self._pick_sender(), scope=scope, book=book, nominated=True,
+            operation=self._check_name("review", *ids), asked=lambda _, __: False, by_date=True))
+        back, offers = self._offered(scope, parts.values(), back, (), bounds=readable)
+        with reviewing(offers):
+            enforce(self._acts, scope, lambda: grant, session_id=session, kind=REPLAY,
+                    adds={(part["session_id"], part["request_id"]) for part in parts.values()},
+                    found=back.by_stone(stones), calls=back.calls)
+        book.finish(scope.scope_id)
 
     def enforce_add(
         self, scope: ScopeV1, authorize: Callable[[], PrincipalGrant], *, session_id: str,
@@ -843,6 +825,7 @@ class StatementRescan(StatementForgetBase):
     def _put_to_person(
         self, scope: ScopeV1, parts: Iterable[dict[str, Any]], back: _Back,
         stays: Iterable[_Candidate], *, named: Sequence[QuoteSpanV1] = (),
+        bounds: Sequence[QuoteSpanV1] = (),
     ) -> list[_Put]:
         """What goes of the person's own statements because of ``back``, each for them to decide
         on (``store.add_review``).
@@ -883,7 +866,10 @@ class StatementRescan(StatementForgetBase):
                         continue
                     offered = (asserts(text) or len(clause_pieces(text)) > 1
                                or any(_overlaps(span, (sentence,)) for span, _ in facts))
-                    for span, said in _clauses_told(sentence, text, told, shared, named, held):
+                    # A deferred citation can end inside the clause put to the person.
+                    outside = subtract_spans([sentence], bounds) if bounds else ()
+                    for span, said in _clauses_told(
+                            sentence, text, told, shared, named, [*held, *outside]):
                         puts.append(_Put(
                             span, next((stone for claim, stone in told
                                         if _overlaps(claim, (span,))), told[0][1]), sentence, said,
@@ -894,6 +880,7 @@ class StatementRescan(StatementForgetBase):
     def _offered(
         self, scope: ScopeV1, parts: Iterable[dict[str, Any]], back: _Back,
         written: Iterable[_Candidate], *, named: Sequence[QuoteSpanV1] = (),
+        bounds: Sequence[QuoteSpanV1] = (),
     ) -> tuple[_Back, list[ContentBindingDigest]]:
         """``back`` as it goes once its Adds are stored, the person's own statements clause by
         clause (`_put_to_person`), and what offers those to them. ``written`` are the memories
@@ -901,7 +888,7 @@ class StatementRescan(StatementForgetBase):
         parts = list(parts)
         goes = {row.memory_id for row, _ in back.memories}
         rest = [row for row in written if row.memory_id not in goes]
-        puts = self._put_to_person(scope, parts, back, rest, named=named)
+        puts = self._put_to_person(scope, parts, back, rest, named=named, bounds=bounds)
         sentences = [put.sentence for put in puts]
         spans = (*((span, stone) for span, stone in back.spans if not _overlaps(span, sentences)),
                  *((put.span, put.stone) for put in puts))
@@ -1375,6 +1362,7 @@ class StatementRescan(StatementForgetBase):
         spared: Mapping[int, set[str]] = MappingProxyType({}),
         replies: Mapping[str, int] = MappingProxyType({}),
         cleared: set[tuple[str, int, int]] | None = None, by_date: bool = False,
+        nominated: bool = False,
         by_judge: Set[str] = frozenset(), known: Mapping[str, Retold] = MappingProxyType({}),
         refused: Callable[[], bool] = lambda: False,
     ) -> _Back:
@@ -1493,7 +1481,7 @@ class StatementRescan(StatementForgetBase):
                 single = words in topics and len(fact_terms(words)) < CHAT_SCAN_SHARED
                 # Where the words of a request went out of a sentence, its rest is asked about
                 # for its own words.
-                score = _LEXICAL if judged or near_in_words(
+                score = _LEXICAL if nominated or judged or near_in_words(
                     words, _read_as(rest[position]) if words in things else text, stone.facts,
                     value=not since, thing=words in things, alone=not (
                         reply and words in topics or since and not single)) else (
@@ -2173,6 +2161,7 @@ from quotemem.service.forget_statement import (
     _reply_evidence,
     _restates,
     _rounds,
+    _selection,
     _Since,
     _single_code,
     _Stone,

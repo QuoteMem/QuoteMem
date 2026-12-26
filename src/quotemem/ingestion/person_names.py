@@ -20,13 +20,15 @@ from pydantic import ValidationError
 from quotemem.core.descriptor_repair import exact_name_spans
 from quotemem.core.extraction_output import (
     NEW_ENTITY_HANDLES,
+    UNRESOLVED_HANDLES,
     ExtractOutputV12,
     FactV12,
     NamingV12,
     NewEntityV12,
     UnresolvedReferentV12,
 )
-from quotemem.core.forgotten_names import NEUTRAL, kind_of
+from quotemem.core.forget_reword import kin_word
+from quotemem.core.forgotten_names import NEUTRAL, USER_TIE_PREFIX, kind_of
 from quotemem.core.name_forms import name_located
 from quotemem.core.plain_names import MAX_PLAIN_NAMES, SOMEBODY, PlainAnswer
 from quotemem.core.privacy_rule import find as private_values
@@ -43,6 +45,7 @@ from quotemem.core.written_names import TITLES, checked_name, fold, name_words, 
 from quotemem.ingestion.alias_naming import addressed_aliases, has_qualification
 from quotemem.ingestion.context import ExtractionContext
 from quotemem.ingestion.extraction_admission import is_question, not_a_subject
+from quotemem.ingestion.first_person import first_person
 from quotemem.ingestion.name_index import spelling_variant
 from quotemem.ingestion.nomination import letter_scripts
 from quotemem.ingestion.plain_names import (
@@ -159,6 +162,67 @@ def _is_name_alone(mention: str, statement: str) -> bool:
         len(words) == 1 or all(name_words(word) == (word,) for word in words))
 
 
+def _label(speaker: str) -> str:
+    """The public name before a chat import mark. Keep the mark in the identity key."""
+    return speaker.partition(" (")[0] if speaker.endswith(")") else speaker
+
+
+def _primary(
+    fact: FactV12, context: ExtractionContext, referents: Sequence[UnresolvedReferentV12],
+) -> tuple[str, str] | None:
+    """Identify a missing subject by a speaker label or a relationship quoted verbatim."""
+    mention = None
+    if fact.anchors:
+        handle = fact.anchors[0]
+        refs = [r for r in referents if r.handle == handle]
+        if handle in UNRESOLVED_HANDLES:
+            if len(refs) != 1 or refs[0].candidates or refs[0].reason != "insufficient_context":
+                return None
+            mention = refs[0].mention.strip()
+        elif handle not in NEW_ENTITY_HANDLES or refs:
+            return None
+    if (fact.naming or fact.revises or fact.corrects_text or len(fact.support_groups) != 1
+            or len(fact.support_groups[0].quotes) != 1):
+        return None
+    quote = fact.support_groups[0].quotes[0]
+    source = context.source(quote.source_id)
+    if (not source or not source.fresh or source.role != "user" or not quote.quote
+            or source.attribution.participant_key or source.text.count(quote.quote) != 1
+            or not any(quote.quote in text for text in source.readable_texts())):
+        return None
+    speaker = source.attribution.speaker
+    if speaker and speaker == source.attribution.metadata_speaker:
+        name = _label(speaker)
+        sentence = sentence_at(source.text, source.text.index(quote.quote))
+        # A display name alone cannot join speakers across separate turns.
+        if any(s is not source and s.fresh and s.attribution.metadata_speaker == speaker
+               for s in context.sources):
+            return None
+        if (mention not in (None, name, speaker) or not is_name(name)
+                or not fact.statement.startswith(name) or OWNER.match(fact.statement, len(name))
+                or len(exact_name_spans(name, fact.statement)) != 1
+                or quote.quote not in sentence or token_contained(name, sentence)
+                or is_question(sentence)
+                or not any(first_person(word) for word in token_seq(sentence))):
+            return None
+        return speaker, name
+    if not source.attribution.authenticated_self or fact.anchors[1:] != ["user"]:
+        return None
+    # The possessive and its owner change together. The rest must be the user's words.
+    words = token_seq(quote.quote)
+    if (len(words) < 3 or words[0] != "my" or not kin_word(words[1], singular=True)
+            or kind_of(words[1]).animal or not quote.quote.lower().startswith(f"my {words[1]} ")
+            or not quote.quote.split()[2].islower()
+            or mention is not None and token_seq(mention) != words[:2]
+            or token_seq(fact.statement) != token_seq(USER_TIE_PREFIX) + words[1:]):
+        return None
+    tie = " ".join(words[:2])
+    if sum(len(exact_name_spans(tie, text.lower())) for s in context.sources if s.fresh
+           for text in s.readable_texts()) != 1:
+        return None
+    return quote.source_id, USER_TIE_PREFIX + words[1]
+
+
 def _introduced(
     reply: ExtractOutputV12, context: ExtractionContext, answers: Mapping[str, PlainAnswer],
     somebody: frozenset[str],
@@ -174,8 +238,8 @@ def _introduced(
     statement spells the name. The answer "animal" or
     "group" alone introduces nobody: it is also given for plain words ("hens", "groupmates").
     A name that somebody listed or declared bears, in part or nearly, introduces nobody, nor
-    does one whose answer is ``nobody``. A referent that is only ever a primary stays
-    unresolved, and so does one that may be somebody the extraction knows (`_may_be_known`).
+    does one whose answer is ``nobody``. A primary alone needs its own source to identify it
+    (`_primary`). A possible match to somebody known stays open.
     Without an answer a referent is a person, as a forget reads whoever bears a name and has no
     kind: what a person did with others stays theirs when the person is forgotten, and a
     thing's memories go with it.
@@ -192,6 +256,10 @@ def _introduced(
             if handle not in {item.handle for item in reply.new_entities}
             and not any(handle in fact.anchors for fact in reply.facts)]
     placed: dict[str, NewEntityV12] = {}
+    speakers: dict[str, set[str]] = {}
+    for source in context.sources:
+        if speaker := source.attribution.metadata_speaker:
+            speakers.setdefault(fold(_label(speaker)), set()).add(speaker)
 
     def new(name: str) -> bool:
         return bool(free) and is_name(name) and answers.get(name.lower()) != "nobody" and not any(
@@ -206,6 +274,9 @@ def _introduced(
 
     for referent in reply.unresolved_referents:
         handle, name = referent.handle, referent.mention.strip()
+        if len(speakers.get(fold(name), ())) > 1:
+            # A listener's mention cannot pick one of two speakers of the same name.
+            continue
         said = [fact for fact in reply.facts if (
             token_contained(name, fact.statement) if handle in fact.anchors[1:]
             else handle not in leads and _stands_alone(name, fact.statement, known, somebody))]
@@ -228,13 +299,35 @@ def _introduced(
                       if names_somebody(fact.statement[:start])), None)
         if spelt is not None:
             told.append(declared(spelt))
-    if not placed and not told:
+    # Outside the catalog a stored person could still be the speaker or relative.
+    primaries: dict[tuple[str, str], NewEntityV12] = {}
+    replacements: dict[int, str] = {}
+    if (not reply.new_entities and not context.catalog.truncated
+            and all(e.kind == "user" for e in context.catalog.entries)):
+        for index, fact in enumerate(reply.facts):
+            if fact.anchors and fact.anchors[0] in placed:
+                continue
+            key = _primary(fact, context, reply.unresolved_referents)
+            if key is None or key[1] in known:
+                continue
+            if not primaries and context.has_entities():
+                break
+            if key not in primaries:
+                if not free:
+                    continue
+                primaries[key] = NewEntityV12(handle=free.pop(0), type="person",
+                                             name=None, descriptor=key[1])
+            replacements[index] = primaries[key].handle
+    if not placed and not told and not primaries:
         return reply
-    facts = [fact.model_copy(update={"anchors": [
-        placed[handle].handle if handle in placed else handle for handle in fact.anchors
-    ]}) for fact in reply.facts]
-    return _checked(reply, {"facts": facts, "new_entities": [*reply.new_entities,
-                                                             *placed.values(), *told]})
+    facts: list[FactV12] = []
+    for index, fact in enumerate(reply.facts):
+        anchors = [placed[h].handle if h in placed else h for h in fact.anchors]
+        if index in replacements:
+            anchors[:1] = [replacements[index]]
+        facts.append(fact.model_copy(update={"anchors": anchors}))
+    return _checked(reply, {"facts": facts, "new_entities": [
+        *reply.new_entities, *placed.values(), *told, *primaries.values()]})
 
 
 def _names(context: ExtractionContext) -> dict[str, list[str]]:
@@ -631,7 +724,7 @@ def _grounded(reply: ExtractOutputV12, context: ExtractionContext) -> ExtractOut
 
     def repair(fact: FactV12) -> FactV12:
         anchors = [h for h in fact.anchors if h in people]
-        if len(anchors) > 1:
+        if len(anchors) > 1 and not bare.intersection(anchors):
             return fact
         support = [q for g in fact.support_groups for q in g.quotes]
         if not support or any(not q.quote or not any(
@@ -641,6 +734,27 @@ def _grounded(reply: ExtractOutputV12, context: ExtractionContext) -> ExtractOut
                for q in support for b in context.bindings):
             return fact
         quotes = [q.quote for q in support]
+        if len(anchors) > 1:
+            # One mention can be listed twice, once by the catalogue and once by name.
+            # A short quote can hide a second bearer, so count in the full messages.
+            repeated: dict[str, str] = {}
+            for local in bare.intersection(anchors):
+                name, = people[local]
+                known = resolve(name, quotes)
+                if (known in stored and known in anchors and name in people[known]
+                        and len(name_places([name], fact.statement)) == 1
+                        and len(_mentions(name, fact, fresh)) == 1
+                        and sum(len(name_places([name], text)) for texts in fresh.values()
+                                for text in texts) == 1
+                        and all(n.name == name and n.name_kind == "name"
+                                for n in fact.naming if n.entity == local)):
+                    repeated[local] = known
+            if not repeated:
+                return fact
+            return fact.model_copy(update={
+                "anchors": list(dict.fromkeys(repeated.get(h, h) for h in fact.anchors)),
+                "naming": [n for n in fact.naming if n.entity not in repeated],
+            })
         refused = fact.model_copy(update={"support_groups": []})
         written = _mentioned(names, quotes)
         stated = _mentioned(names, [fact.statement])

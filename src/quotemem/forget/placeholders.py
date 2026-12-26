@@ -70,12 +70,6 @@ DROP_TEXT: Final[Mapping[Language, str]] = {"en": "", "zh": ""}
 """What `DROP` writes: nothing, in either language."""
 
 
-def type_key(entity_type: str) -> PlaceholderKey:
-    """The placeholder key of an entity's type: its own when the table has it, else
-    ``thing``."""
-    return f"{_TYPE}{_SEP}{entity_type}" if entity_type in TYPES else _THING_KEY
-
-
 _DEFAULT: Final[Language] = "en"
 """The placeholders' language when none is named (statements are English)."""
 _SEP: Final = ":"
@@ -83,7 +77,6 @@ _SEP: Final = ":"
 _TIE: Final = "tie"
 _TYPE: Final = "type"
 _VALUE: Final = "value"
-_THING_KEY: Final = "type:thing"
 _ZH: Final[Language] = "zh"
 _HAN: Final = ((0x3400, 0x4DBF), (0x4E00, 0x9FFF))
 """The Han code point ranges: a statement holding one is Chinese."""

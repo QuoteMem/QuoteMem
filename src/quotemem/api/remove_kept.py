@@ -457,8 +457,10 @@ class KeptRemoval:
 
     # Waiting ----------------------------------------------------------------------------
     def waits(self, scope: ScopeV1) -> Wait | None:
-        """What of the scope is not finished, or None when its rows may be changed now. It
-        starts no work, and no kept request leaves (`pursue`)."""
+        """What is open, without pursuing work or releasing a reading early."""
+        return self._waits(scope, removing=False)
+
+    def _waits(self, scope: ScopeV1, *, removing: bool) -> Wait | None:
         writer, scope_id = self._writer, scope.scope_id
         if writer.is_scope_quarantined(scope_id):
             return "quarantined"
@@ -475,7 +477,8 @@ class KeptRemoval:
             # plan of one that is done stands as armed until it expires. One that only waits
             # for a message to be read is not open work: that can take as long as it likes.
             now = self._clock()
-            expire_requests(writer, scope, now=now)
+            release = removing and not gate.adds(scope_id) and not gate.reading(scope_id)
+            expire_requests(writer, scope, now=now, removing=release)
             for record in requests_of(writer, scope):
                 if record.live and not record.standing:
                     return "answer" if record.waits(now) else "forget"
@@ -492,7 +495,7 @@ class KeptRemoval:
         for _, request in owed_adds(self._writer, scope.scope_id):
             if not self._finish(request):
                 settle_owed(self._writer, scope, request.session_id, request.request_id)
-        return self.waits(scope)
+        return self._waits(scope, removing=True)
 
     def _controls(self, family: str, scope_id: str) -> list[str]:
         reader = self._writer.indexed_reader()

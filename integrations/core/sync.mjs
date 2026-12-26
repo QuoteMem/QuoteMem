@@ -11,6 +11,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { removeFile } from './files.mjs';
+
 const here = path.dirname(fileURLToPath(import.meta.url));
 const integrations = path.dirname(here);
 
@@ -56,7 +58,7 @@ function write() {
     const dir = path.join(integrations, target);
     fs.mkdirSync(dir, { recursive: true });
     for (const name of fs.readdirSync(dir)) {
-      if (ships(name) && !files.includes(name)) fs.unlinkSync(path.join(dir, name));
+      if (ships(name) && !files.includes(name)) removeFile(path.join(dir, name));
     }
     for (const name of files) fs.copyFileSync(path.join(here, name), path.join(dir, name));
   }

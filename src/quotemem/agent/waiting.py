@@ -23,7 +23,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Final
 
 from quotemem.core.errors import QuoteMemError
-from quotemem.core.log_words import model_failure
+from quotemem.core.log_words import waiting_reason
 from quotemem.core.query import ScopeV1
 from quotemem.store.add_outcome import (
     later_add_read,
@@ -84,20 +84,12 @@ class Waiting:
                 "line": f"{who} for memories since {since}. {WHY[self.why]} {then}"}
 
 
-def why(error_class: str | None, status: int | None) -> str:
-    """The key of `WHY` for a provider's failure; ``unknown`` when none stopped the save."""
-    if error_class is None:
-        return "unknown"
-    word = model_failure(error_class, status)
-    return "reply_unusable" if word == "schema_invalid" else word
-
-
 def told(writer: Writer, scope: ScopeV1, record: AddWaitingV1) -> dict[str, object] | None:
     """What the answer of a save says while its messages wait to be read again; None once
     nothing of them is left to read."""
     if _taken(writer, scope, record):
         return None
-    return Waiting(1, record.since, why(record.error_class, record.status)).report()
+    return Waiting(1, record.since, waiting_reason(record.error_class, record.status)).report()
 
 
 def _taken(writer: Writer, scope: ScopeV1, record: AddWaitingV1) -> bool:
@@ -146,7 +138,7 @@ def waiting_adds(
     """
     aside = _aside(writer)
     # Of each case, when each of its saves began to wait and why.
-    passed = [(item.since, why(item.error_class, item.status))
+    passed = [(item.since, waiting_reason(item.error_class, item.status))
               for records in aside.values() for item in records]
     held: list[tuple[int, str]] = []
     # When the last save of each user that others went past began to wait.
@@ -155,24 +147,21 @@ def waiting_adds(
     # words are prepared for search (the queue then says why).
     stopped: dict[str, str] = {}
 
-    def stop(error_class: str | None, status: int | None) -> str:
-        reason = why(error_class, status)
-        # A call the cap holds back fails as one that a provider limits.
-        return "spend_cap_reached" if capped and reason == "rate_limited" else reason
-
     for refusal in writer.add_admission.refusals():
         if refusal.passed:
-            passed.append((refusal.received_at, why(refusal.error_class, refusal.status)))
+            passed.append((refusal.received_at, waiting_reason(
+                refusal.error_class, refusal.status)))
             newest[refusal.scope_id] = max(
                 refusal.received_at, newest.get(refusal.scope_id, 0))
         else:
-            stopped[refusal.scope_id] = stop(refusal.error_class, refusal.status)
+            stopped[refusal.scope_id] = waiting_reason(
+                refusal.error_class, refusal.status, capped=capped)
     # A message set aside that is being read again is counted once, as set aside.
     again = {item.owner_run_id for records in aside.values() for item in records}
     for scope, owner_run_id in owners:
         pause, owner = current_pause(writer, owner_run_id), writer.get_row("run", owner_run_id)
         if pause is not None and owner is not None and owner_run_id not in again:
-            stopped[scope] = stop(pause.error_class, pause.status)
+            stopped[scope] = waiting_reason(pause.error_class, pause.status, capped=capped)
             held.append((owner["created_at"], stopped[scope]))
     for scope, reason in stopped.items():
         held.extend((received, reason) for received in saved_adds(writer, scope))

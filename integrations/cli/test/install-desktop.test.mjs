@@ -12,10 +12,12 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
+import { DEFAULT_URL, EARLIER_DEFAULT_PORT } from '../../core/autostart.mjs';
+import { resolveSettings } from '../../core/config.mjs';
 import { listStateFolder } from '../../core/folders.mjs';
-import { WINDOWS_ENV, tempDir, waitFor } from '../../core/test/helpers.mjs';
+import { TOKEN, WINDOWS_ENV, stubServer, tempDir, waitFor } from '../../core/test/helpers.mjs';
 import { nodePath } from '../../codex/install.mjs';
-import { DESKTOP_DESCRIPTION, appFile } from '../install.mjs';
+import { DESKTOP_DESCRIPTION, appFile, inspectInstalls } from '../install.mjs';
 
 const INTEGRATIONS = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const CLI = path.join(INTEGRATIONS, 'cli', 'quotemem.mjs');
@@ -157,6 +159,184 @@ test('workbuddy: the folder of an earlier release is used when it is the one the
   assert.equal(appFile('workbuddy', { env, platform: process.platform }).file, path.join(earlier, 'mcp.json'));
 });
 
+test('Codex reads marked UTF-8 hooks and preserves the original bytes in the backup', async () => {
+  const home = freshHome();
+  const env = envFor(home);
+  const dir = path.join(home, '.codex');
+  const file = path.join(dir, 'hooks.json');
+  const mine = { hooks: { Stop: [{ hooks: [{ type: 'command', command: 'mine' }] }] } };
+  const original = '\uFEFF' + JSON.stringify(mine, null, 2).replace(/\n/g, '\r\n') + '\r\n';
+  fs.mkdirSync(dir);
+  fs.writeFileSync(file, original);
+  for (const args of [[], [], ['--remove']]) {
+    const result = await quotemem(['install', 'codex', '--write', ...args], env);
+    assert.equal(result.code, 0, result.err);
+    assert.equal(fs.readFileSync(file + '.quotemem.bak', 'utf8'), original);
+  }
+  assert.deepEqual(readJson(file), mine);
+});
+
+test('install never replaces undecodable settings with replacement characters', async () => {
+  const home = freshHome();
+  const env = envFor(home);
+  const dir = path.join(home, '.codex');
+  const config = path.join(dir, 'config.toml');
+  fs.mkdirSync(dir);
+  const original = Buffer.from('\uFEFFmodel = "mine"\r\n', 'utf16le');
+  fs.writeFileSync(config, original);
+  const result = await quotemem(['install', 'codex', '--write'], env);
+  assert.equal(result.code, 1);
+  assert.ok(result.err.includes(config), result.err);
+  assert.match(result.err, /UTF-8/);
+  assert.deepEqual(fs.readFileSync(config), original);
+  assert.deepEqual(fs.readdirSync(dir), ['config.toml']);
+});
+
+test('a bad byte in a JSON string is never replaced during install or removal', async () => {
+  const home = freshHome();
+  const env = envFor(home);
+  const dir = appDir(home, 'cursor');
+  const file = path.join(dir, 'mcp.json');
+  fs.mkdirSync(dir);
+  const original = Buffer.from('{"theme":"\xff"}', 'latin1');
+  fs.writeFileSync(file, original);
+  for (const args of [[], ['--remove']]) {
+    const result = await quotemem(['install', 'cursor', '--write', ...args], env);
+    assert.equal(result.code, 1);
+    assert.ok(result.err.includes(file), result.err);
+    assert.deepEqual(fs.readFileSync(file), original);
+    assert.deepEqual(fs.readdirSync(dir), ['mcp.json']);
+  }
+});
+
+test('removal without a list reports unreadable entries and leaves other files alone', async () => {
+  const home = freshHome();
+  const env = envFor(home);
+  const run = (...args) => quotemem(['install', ...args, '--write'], env);
+  const files = [path.join(home, '.cursor', 'mcp.json'), path.join(home, '.codex', 'config.toml')];
+  for (const tool of ['cursor', 'codex', 'goose']) assert.equal((await run(tool)).code, 0);
+  fs.unlinkSync(path.join(home, '.quotemem', 'connected.json'));
+  for (const file of files) fs.appendFileSync(file, Buffer.from([0xff]));
+  const mine = claudeFile(home);
+  fs.mkdirSync(path.dirname(mine), { recursive: true });
+  fs.writeFileSync(mine, Buffer.from('\uFEFF{}', 'utf16le'));
+  const first = await run('--remove', '--all');
+  assert.equal(first.code, 1);
+  for (const file of files) {
+    assert.ok(first.err.includes(file), first.err);
+    const bytes = fs.readFileSync(file);
+    assert.equal(bytes.at(-1), 0xff);
+    fs.writeFileSync(file, bytes.subarray(0, -1));
+  }
+  assert.ok(!first.err.includes(mine));
+  assert.ok(!exists(path.join(home, '.agents', 'plugins', 'quotemem')));
+  assert.equal((await run('--remove', '--all')).code, 0);
+  assert.ok(files.every((file) => !exists(file)));
+});
+
+test('an undecodable connection list keeps custom paths for the next removal', async () => {
+  const home = freshHome();
+  const env = envFor(home);
+  const run = (...args) => quotemem(['install', ...args, '--write'], env);
+  const custom = path.join(home, 'custom');
+  const hook = path.join(custom, 'UserPromptSubmit');
+  const list = path.join(home, '.quotemem', 'connected.json');
+  assert.equal((await run('cline', '--dir', custom)).code, 0);
+  assert.equal((await run('cursor')).code, 0);
+  const first = fs.readFileSync(list);
+  const saved = JSON.parse(first);
+  saved.apps[0].command = path.join(home, 'caf\xe9', 'node');
+  const bytes = Buffer.from(JSON.stringify(saved), 'latin1');
+  fs.writeFileSync(list, bytes);
+  const install = await run('codex');
+  assert.equal(install.code, 1);
+  assert.ok(install.err.includes(list));
+  assert.ok(!exists(path.join(home, '.codex', 'config.toml')));
+  assert.deepEqual(fs.readFileSync(list), bytes);
+  const remove = await run('--remove', '--all');
+  assert.equal(remove.code, 1);
+  assert.ok(remove.err.includes(list));
+  assert.ok(!exists(path.join(home, '.cursor', 'mcp.json')));
+  assert.ok(exists(hook));
+  assert.deepEqual(fs.readFileSync(list), bytes);
+  fs.writeFileSync(list, first);
+  assert.equal((await run('--remove', '--all')).code, 0);
+  assert.ok(!exists(hook));
+});
+
+test('removal checks for the original backup without decoding it', async () => {
+  const home = freshHome();
+  const file = path.join(appDir(home, 'workbuddy'), 'mcp.json');
+  fs.mkdirSync(path.dirname(file));
+  fs.writeFileSync(file, '{}');
+  const run = (...args) => quotemem(['install', 'workbuddy', '--write', ...args], envFor(home));
+  assert.equal((await run()).code, 0);
+  const backup = file + '.quotemem.bak';
+  const saved = Buffer.from('\uFEFF{}', 'utf16le');
+  fs.writeFileSync(backup, saved);
+  const result = await run('--remove');
+  assert.equal(result.code, 0, result.err);
+  assert.ok(result.out.includes(backup));
+  assert.equal(readJson(file).mcpServers?.quotemem, undefined);
+  assert.deepEqual(fs.readFileSync(backup), saved);
+});
+
+test('doctor keeps checking after an undecodable entry with a missing Node', async () => {
+  const home = freshHome();
+  const env = { ...envFor(home), QUOTEMEM_AUTOSTART: '0' };
+  const node = path.join(home, 'old', 'node');
+  for (const tool of ['workbuddy', 'cursor']) {
+    fs.mkdirSync(appDir(home, tool), { recursive: true });
+    const result = await quotemem(['install', tool, '--write', '--node', node], env);
+    assert.equal(result.code, 0, result.err);
+  }
+  const file = path.join(appDir(home, 'workbuddy'), 'mcp.json');
+  fs.appendFileSync(file, Buffer.from([0xff]));
+  const before = fs.readFileSync(file);
+  const doctor = await quotemem(['doctor'], env);
+  assert.equal(doctor.code, 1);
+  assert.ok(doctor.out.includes(file));
+  assert.match(doctor.out, /not UTF-8/);
+  assert.match(doctor.out, /quotemem install cursor --write/);
+  assert.deepEqual(fs.readFileSync(file), before);
+});
+
+test('doctor checks the state folder in marked UTF-8 Cursor settings', async () => {
+  const home = freshHome();
+  const dir = appDir(home, 'cursor');
+  fs.mkdirSync(dir);
+  const env = { QUOTEMEM_STATE_DIR: path.join(home, 'other') };
+  const settings = { mcpServers: { quotemem: { env } } };
+  fs.writeFileSync(path.join(dir, 'mcp.json'), '\uFEFF' + JSON.stringify(settings) + '\r\n');
+  const options = { ...envFor(home), QUOTEMEM_URL: 'http://127.0.0.1:2' };
+  const result = await quotemem(['doctor'], options);
+  assert.match(result.out, /keeps its state in/);
+});
+
+test('detection distinguishes UTF-16 settings from a separate rule to keep', async () => {
+  const home = freshHome();
+  const env = envFor(home);
+  const rule = path.join(appDir(home, 'workbuddy'), 'rules', 'quotemem.md');
+  const config = claudeFile(home);
+  fs.mkdirSync(path.dirname(rule), { recursive: true });
+  fs.mkdirSync(path.dirname(config), { recursive: true });
+  const mine = Buffer.from('\uFEFF# mine\r\n', 'utf16le');
+  fs.writeFileSync(rule, mine);
+  fs.writeFileSync(config, Buffer.from('\uFEFF{}\r\n', 'utf16le'));
+  const found = await quotemem(['install', '--detect', '--json'], env);
+  assert.equal(found.code, 0, found.err);
+  const { apps } = JSON.parse(found.out);
+  assert.equal(apps.find((app) => app.tool === 'workbuddy').rule.state, 'other');
+  const desktop = apps.find((app) => app.tool === 'claude-desktop');
+  assert.equal(desktop.action, 'snippet');
+  assert.match(desktop.problem, /UTF-8/);
+  for (const args of [[], ['--remove']]) {
+    const result = await quotemem(['install', 'workbuddy', '--write', ...args], env);
+    assert.equal(result.code, 0, result.err);
+    assert.deepEqual(fs.readFileSync(rule), mine);
+  }
+});
+
 test('a file that is not plain JSON is never rewritten: the entry is shown to add by hand', async () => {
   const home = freshHome();
   const env = envFor(home);
@@ -228,7 +408,10 @@ test('--remove takes out only this copy\'s entries; --remove --all does so in ev
   assert.deepEqual(readJson(connectedPath).apps.map((a) => a.tool), ['workbuddy']);
 
   // Once the other copy is gone, its entry starts nothing and goes too.
-  fs.rmSync(path.join(home, 'another copy'), { recursive: true });
+  for (const file of Object.values(other)) {
+    fs.unlinkSync(file);
+    assert.ok(!exists(file), file);
+  }
   const last = await quotemem(['install', '--remove', '--all', '--write'], env);
   assert.equal(last.code, 0, last.err);
   assert.ok(!exists(wbFile));
@@ -300,7 +483,8 @@ test('--remove --all needs no list: it looks in each tool\'s usual place, and le
   const before = filesUnder(home);
   const list = path.join(home, '.quotemem', 'connected.json');
   const tools = ['codex', 'cursor', 'cline', 'goose', 'devin', 'continue'];
-  for (const lose of [() => fs.rmSync(list), () => fs.writeFileSync(list, '{"apps": [')]) {
+  const { removeFile } = await import('../../core/files.mjs');
+  for (const lose of [() => removeFile(list), () => fs.writeFileSync(list, '{"apps": [')]) {
     for (const tool of tools) assert.equal((await run(tool, '--write')).code, 0, tool);
     lose();
     const dry = await run('--remove', '--all');
@@ -308,7 +492,7 @@ test('--remove --all needs no list: it looks in each tool\'s usual place, and le
     assert.deepEqual([...dry.out.matchAll(/^--- ([a-z-]+): /gm)].map(([, tool]) => tool), tools);
     const removed = await run('--remove', '--all', '--write');
     assert.equal(removed.code, 0, removed.err);
-    fs.rmSync(list, { force: true });
+    removeFile(list);
     assert.deepEqual(filesUnder(home), before);
     assert.match((await run('--remove', '--all', '--write')).out, /nothing to remove/);
   }
@@ -389,6 +573,30 @@ test('the Node written is the link on PATH that leads to it; a Node behind a lin
   assert.equal(nodePath({ PATH: path.join(dir, 'shell-1234', 'bin') }, exe), exe);
   assert.equal(nodePath({ PATH: '/usr/bin' }, exe), exe);
   assert.equal(nodePath({}, exe), exe);
+});
+
+test('a keg-only Node keeps its opt path across upgrades', {
+  skip: process.platform === 'win32' ? 'needs symbolic links' : false,
+}, () => {
+  const root = fs.realpathSync(freshHome());
+  const opt = path.join(root, 'opt', 'node@22');
+  fs.mkdirSync(path.dirname(opt));
+  function upgrade(version) {
+    const keg = path.join(root, 'Cellar', 'node@22', version);
+    fs.mkdirSync(path.join(keg, 'bin'), { recursive: true });
+    const exe = path.join(keg, 'bin', 'node');
+    fs.writeFileSync(exe, version);
+    fs.symlinkSync(keg, opt);
+    return exe;
+  }
+  const exe = upgrade('22.1.0');
+  const bin = path.join(opt, 'bin');
+  const written = nodePath({ PATH: bin }, exe);
+  assert.equal(written, path.join(bin, 'node'));
+  fs.unlinkSync(opt);
+  const other = upgrade('22.2.0');
+  assert.equal(fs.realpathSync(written), other);
+  assert.equal(nodePath({ PATH: bin }, exe), exe);
 });
 
 test('claude-desktop on Windows: the Microsoft Store copy is used when it holds the file or no other does', () => {
@@ -476,4 +684,285 @@ test('workbuddy --remove names the backup that keeps the file from before QuoteM
   assert.equal(removed.code, 0, removed.err);
   assert.ok(removed.out.includes(`${file}.quotemem.bak keeps the file as it was before QuoteMem changed it`), removed.out);
   assert.deepEqual(readJson(`${file}.quotemem.bak`).mcpServers.quotemem.command, 'npx');
+});
+
+function leaveInPlace(home, ...paths) {
+  const inject = path.join(home, 'leave.cjs');
+  fs.writeFileSync(inject, `
+    const fs = require('node:fs');
+    const kept = new Set(${JSON.stringify(paths)});
+    for (const name of ['rmSync', 'unlinkSync', 'rmdirSync']) {
+      const original = fs[name];
+      fs[name] = (file, ...args) => {
+        if (!kept.has(file)) return original(file, ...args);
+      };
+    }
+  `);
+  return `--require="${inject.replaceAll('\\', '/')}"`;
+}
+
+test('Cursor removal explains how to remove the rule copied by hand in each project', async () => {
+  for (const target of ['cursor', '--all']) {
+    const home = freshHome();
+    const env = envFor(home);
+    const project = path.join(home, 'project');
+    const rule = path.join(project, '.cursor', 'rules', 'quotemem.mdc');
+    fs.mkdirSync(path.dirname(rule), { recursive: true });
+    const installed = await quotemem(['install', 'cursor', '--write'], env, project);
+    assert.equal(installed.code, 0, installed.err);
+    fs.copyFileSync(path.join(INTEGRATIONS, 'cursor', 'rules', 'quotemem.mdc'), rule);
+    const original = fs.readFileSync(rule);
+    const removed = await quotemem(['install', target, '--remove', '--write'], env, project);
+    assert.equal(removed.code, 0, removed.err);
+    assert.match(removed.out, /remove .*\.cursor\/rules\/quotemem\.mdc.*each project/i);
+    assert.deepEqual(fs.readFileSync(rule), original);
+  }
+});
+
+test('a silent deletion leaves a named failure and a record for retry', async () => {
+  const home = freshHome();
+  const env = envFor(home);
+  const dir = appDir(home, 'cursor');
+  const record = path.join(home, '.quotemem', 'connected.json');
+  const run = (...args) => quotemem(['install', ...args, '--write'], env);
+  assert.equal((await run('cursor')).code, 0);
+  env.NODE_OPTIONS = leaveInPlace(home, path.join(dir, 'hooks.json'), path.join(dir, 'mcp.json'));
+  for (const tool of ['cursor', '--all']) {
+    const result = await run(tool, '--remove');
+    assert.equal(result.code, 1, result.out);
+    for (const name of ['hooks.json', 'mcp.json']) {
+      const file = path.join(dir, name);
+      assert.ok(exists(file));
+      assert.ok(result.err.includes(file), result.err);
+    }
+    assert.doesNotMatch(result.err, /deleted|taken out/);
+    assert.equal(readJson(record).apps[0].tool, 'cursor');
+  }
+  delete env.NODE_OPTIONS;
+  assert.equal((await run('--all', '--remove')).code, 0);
+  assert.deepEqual(fs.readdirSync(dir), []);
+  assert.deepEqual(readJson(record).apps, []);
+});
+
+test('removal leaves link targets outside a plugin alone', {
+  skip: process.platform === 'win32' && 'requires file symlinks',
+}, async () => {
+  const home = freshHome();
+  const env = envFor(home);
+  const run = (...args) => quotemem(['install', ...args, '--write'], env);
+  assert.equal((await run('goose')).code, 0);
+  const dir = path.join(home, '.agents', 'plugins', 'quotemem');
+  for (const name of ['plugin.json', 'scripts']) {
+    const file = path.join(dir, name);
+    const outside = path.join(home, name);
+    fs.renameSync(file, outside);
+    fs.symlinkSync(outside, file);
+  }
+  const before = filesUnder(path.join(home, 'scripts'));
+  const result = await run('goose', '--remove');
+  assert.ok(exists(path.join(home, 'plugin.json')));
+  assert.deepEqual(filesUnder(path.join(home, 'scripts')), before);
+  assert.equal(result.code, 1);
+  assert.match(result.err, /scripts/);
+});
+
+test('a recorded empty plugin folder is retried after a silent removal', async () => {
+  const home = freshHome();
+  const env = envFor(home);
+  const dir = path.join(home, '.agents', 'plugins', 'quotemem');
+  const run = (...args) => quotemem(['install', ...args, '--write'], env);
+  assert.equal((await run('goose')).code, 0);
+  env.NODE_OPTIONS = leaveInPlace(home, dir);
+  const result = await run('goose', '--remove');
+  assert.equal(result.code, 1);
+  assert.ok(result.err.includes(dir));
+  assert.deepEqual(fs.readdirSync(dir), []);
+  delete env.NODE_OPTIONS;
+  assert.equal((await run('--all', '--remove')).code, 0);
+  assert.equal(exists(dir), false);
+  fs.mkdirSync(dir);
+  assert.equal((await run('goose', '--remove')).code, 0);
+  assert.ok(exists(dir), 'an unrecorded empty directory is not ours');
+});
+
+test('a WorkBuddy rule with Windows line endings is checked after deletion', async () => {
+  const home = freshHome();
+  const env = envFor(home);
+  const dir = appDir(home, 'workbuddy');
+  fs.mkdirSync(dir);
+  const rule = path.join(dir, 'rules', 'quotemem.md');
+  const run = (...args) => quotemem(['install', 'workbuddy', '--write', ...args], env);
+  assert.equal((await run()).code, 0);
+  const text = fs.readFileSync(rule, 'utf8').replace(/\r?\n/g, '\r\n');
+  fs.writeFileSync(rule, text);
+  env.NODE_OPTIONS = leaveInPlace(home, rule);
+  const result = await run('--remove');
+  assert.equal(result.code, 1);
+  assert.ok(result.err.includes(rule));
+  assert.equal(fs.readFileSync(rule, 'utf8'), text);
+  delete env.NODE_OPTIONS;
+  assert.equal((await run('--remove')).code, 0);
+  assert.equal(exists(rule), false);
+});
+
+test('doctor resolves a relative MCP data folder from home', async (t) => {
+  const home = freshHome();
+  const server = await stubServer({
+    '/health': () => ({ body: { status: 'ok' } }),
+    '/agent/status': () => ({ body: { service: 'quotemem', phase: 'serving' } }),
+  });
+  t.after(() => server.close());
+  const data = path.join(home, 'store');
+  fs.mkdirSync(data);
+  fs.writeFileSync(path.join(data, 'token'), TOKEN, { mode: 0o600 });
+  const env = { ...envFor(home), QUOTEMEM_URL: server.url, QUOTEMEM_DATA_DIR: data };
+  assert.equal((await quotemem(['install', 'cursor', '--write'], env)).code, 0);
+  const file = path.join(appDir(home, 'cursor'), 'mcp.json');
+  const doc = readJson(file);
+  const check = (folder) => {
+    doc.mcpServers.quotemem.env = { QUOTEMEM_DATA_DIR: folder };
+    fs.writeFileSync(file, JSON.stringify(doc));
+    return quotemem(['doctor'], env);
+  };
+  assert.equal((await check('store')).code, 0);
+  const other = await check('another');
+  assert.equal(other.code, 1);
+  assert.match(other.out, /FAIL .*mcp\.json.*QUOTEMEM_DATA_DIR/);
+});
+
+test('doctor follows the running service and its configured data folder', async () => {
+  const home = freshHome();
+  const env = { ...envFor(home), QUOTEMEM_URL: DEFAULT_URL };
+  assert.equal((await quotemem(['install', 'cursor', '--write'], env)).code, 0);
+  const dir = path.join(home, '.quotemem');
+  fs.writeFileSync(path.join(dir, 'service.lock'), JSON.stringify({
+    url: DEFAULT_URL, pid: process.pid, startedAt: Date.now(),
+  }));
+  fs.writeFileSync(path.join(dir, 'service.env'),
+    'QUOTEMEM_CHAT_API_KEY=fixture\nQUOTEMEM_DATA_DIR=store\n', { mode: 0o600 });
+  const file = path.join(appDir(home, 'cursor'), 'mcp.json');
+  const doc = readJson(file);
+  const extra = {
+    QUOTEMEM_URL: 'http://127.0.0.1:' + EARLIER_DEFAULT_PORT, QUOTEMEM_DATA_DIR: 'unused',
+  };
+  doc.mcpServers.quotemem.env = extra;
+  fs.writeFileSync(file, JSON.stringify(doc));
+  const saved = process.env;
+  try {
+    process.env = env;
+    const settings = resolveSettings({}, env);
+    const actual = resolveSettings({}, { ...env, ...extra });
+    assert.equal(actual.url, settings.url);
+    assert.equal(actual.localService.dataDir, settings.localService.dataDir);
+    const { lines } = inspectInstalls(settings);
+    assert.deepEqual(lines.filter(([, text]) => text.includes(file)), []);
+  } finally {
+    process.env = saved;
+  }
+});
+
+test('doctor checks every written file, including custom folders, read-only', async () => {
+  const home = freshHome();
+  const env = { ...envFor(home), QUOTEMEM_URL: 'http://127.0.0.1:2' };
+  const project = path.join(home, 'other project');
+  const codex = path.join(home, 'other codex');
+  const cline = path.join(home, 'other hooks');
+  const work = appDir(home, 'workbuddy');
+  fs.mkdirSync(work);
+  fs.mkdirSync(path.dirname(claudeFile(home)), { recursive: true });
+  const tools = [
+    ['workbuddy'], ['claude-desktop'], ['cursor'], ['goose'], ['codex', '--codex-home', codex],
+    ['cline', '--dir', cline], ['devin', '--project', project], ['continue', '--project', project],
+  ];
+  for (const args of tools) {
+    const result = await quotemem(['install', ...args, '--write'], env);
+    assert.equal(result.code, 0, result.err);
+  }
+  const run = async () => (await quotemem(['doctor'], env)).out;
+  assert.doesNotMatch(await run(), /quotemem install .*--write/);
+  const hooks = path.join(home, '.cursor', 'hooks.json');
+  const cursor = JSON.parse(fs.readFileSync(hooks));
+  cursor.hooks.stop.push(cursor.hooks.stop[0]);
+  fs.writeFileSync(hooks, JSON.stringify(cursor));
+  const buddy = path.join(work, 'mcp.json');
+  const settings = JSON.parse(fs.readFileSync(buddy));
+  settings.mcpServers.quotemem.env.QUOTEMEM_URL = 'http://localhost:12345';
+  settings.mcpServers.quotemem.env.QUOTEMEM_TOKEN = 'private-detail';
+  fs.writeFileSync(buddy, JSON.stringify(settings));
+  const optional = path.join(work, 'rules', 'quotemem.md');
+  fs.unlinkSync(optional);
+  const config = path.join(codex, 'config.toml');
+  fs.writeFileSync(config, fs.readFileSync(config, 'utf8')
+    .replace('env = {', 'env = { QUOTEMEM_STATE_DIR = "elsewhere",'));
+  const missing = path.join(cline, 'TaskCancel');
+  fs.unlinkSync(missing);
+  const stale = path.join(home, '.agents', 'plugins', 'quotemem', 'plugin.json');
+  fs.writeFileSync(stale, '{"name": "quotemem", "version": "0.0.1"}');
+  const broken = path.join(project, '.devin', 'hooks.v1.json');
+  fs.writeFileSync(broken, '{"private-detail":');
+  const rule = path.join(project, '.continue', 'rules', 'quotemem.md');
+  fs.unlinkSync(rule);
+  fs.mkdirSync(rule);
+  fs.writeFileSync(claudeFile(home), Buffer.from([255, 254]));
+  const out = await run();
+  for (const [index, file, reason] of [
+    [0, buddy, /QUOTEMEM_URL/], [0, optional, /missing/], [1, claudeFile(home), /UTF-8/],
+    [2, hooks, /twice|duplicate/i],
+    [3, stale, /old|outdated|different/i], [4, config, /QUOTEMEM_STATE_DIR/],
+    [5, missing, /missing/], [6, broken, /JSON/], [7, rule, /read/],
+  ]) {
+    const line = out.split('\n').find((s) => s.startsWith('FAIL') && s.includes(file));
+    assert.ok(line, out);
+    assert.match(line, reason);
+    const [tool, flag, dir] = tools[index];
+    assert.ok(line.includes(`quotemem install ${tool}`) && line.includes('--write'), line);
+    if (flag) assert.ok(line.includes(flag) && line.includes(dir), line);
+  }
+  assert.doesNotMatch(out, /private-detail/);
+  assert.equal(fs.readFileSync(broken, 'utf8'), '{"private-detail":');
+  assert.ok(!fs.existsSync(missing));
+});
+
+test('doctor finds duplicate MCP launches and stale hooks without a record', async () => {
+  const home = freshHome();
+  const env = { ...envFor(home), QUOTEMEM_URL: 'http://127.0.0.1:2' };
+  assert.equal((await quotemem(['install', 'cursor', '--write'], env)).code, 0);
+  fs.unlinkSync(path.join(home, '.quotemem', 'connected.json'));
+  const dir = appDir(home, 'cursor');
+  const file = path.join(dir, 'mcp.json');
+  const config = JSON.parse(fs.readFileSync(file));
+  config.mcpServers.second = config.mcpServers.quotemem;
+  fs.writeFileSync(file, JSON.stringify(config));
+  const hooks = path.join(dir, 'hooks.json');
+  const old = JSON.parse(fs.readFileSync(hooks));
+  old.hooks.stop[0].command = old.hooks.stop[0].command.replace('integrations', 'old');
+  fs.writeFileSync(hooks, JSON.stringify(old));
+  const { out } = await quotemem(['doctor'], env);
+  assert.match(out, /hooks.json.*quotemem install cursor --write/);
+  assert.match(out, /mcp.json.*(?:twice|duplicate).*quotemem install cursor --write/);
+});
+
+test('doctor recognizes a second Codex launch even under a different table name', async () => {
+  const home = freshHome();
+  const env = { ...envFor(home), QUOTEMEM_URL: 'http://127.0.0.1:2' };
+  assert.equal((await quotemem(['install', 'codex', '--write'], env)).code, 0);
+  const file = path.join(home, '.codex', 'config.toml');
+  const config = fs.readFileSync(file, 'utf8');
+  const alias = config.replace('mcp_servers.quotemem', 'mcp_servers.backup');
+  fs.appendFileSync(file, '\n' + alias);
+  const { out } = await quotemem(['doctor'], env);
+  assert.match(out, /config\.toml.*(?:twice|duplicate).*quotemem install codex/);
+  fs.writeFileSync(file, config + '\n' + alias.replace('server.mjs', 'other.mjs'));
+  assert.doesNotMatch((await quotemem(['doctor'], env)).out, /config\.toml.*duplicate/);
+});
+
+test('doctor explains why it cannot check a recorded custom folder', async () => {
+  const home = freshHome();
+  const env = { ...envFor(home), QUOTEMEM_URL: 'http://127.0.0.1:2' };
+  const dir = path.join(home, '.quotemem');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'connected.json'), '{"private-detail":');
+  const { out } = await quotemem(['doctor'], env);
+  assert.match(out, /FAIL .*connected\.json.*JSON.*quotemem doctor/);
+  assert.doesNotMatch(out, /private-detail/);
 });

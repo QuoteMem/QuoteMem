@@ -327,7 +327,7 @@ a.seg { text-decoration: none; }
 .card-names-label { color: var(--muted); }
 .name-former { color: var(--past); }
 .card-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 14px; }
-/* a person's figure: a quiet row, its buttons the card's own */
+/* Figure choices */
 .card-figure { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 14px; font-size: 12px; color: var(--muted); }
 .figure-note { flex-basis: 100%; line-height: 1.4; }
 .card-figure .icon-btn { width: 32px; height: 32px; }
@@ -338,6 +338,37 @@ a.seg { text-decoration: none; }
 .figure-auto:hover { text-decoration: underline; text-underline-offset: 3px; }
 .card-panel .figure-auto.chip[aria-pressed="true"] { border-color: currentColor; font-weight: 600; }
 .figure-auto[aria-pressed="true"]::before { content: "✓"; }
+.figure-pictures { flex: 0 0 100%; display: grid; gap: 5px; margin: 3px 0; }
+.figure-pick {
+  position: relative; display: grid; place-items: center; align-content: start;
+  background: var(--hover); color: inherit; border: 1px solid var(--panel-line-strong);
+  border-radius: var(--r-sm); padding: 3px; min-height: 42px; cursor: pointer;
+}
+.figure-picture {
+  width: 100%; max-width: 56px; aspect-ratio: 1; display: block;
+  background: url("./real-figure-previews.webp") no-repeat; background-size: 1100% 700%;
+}
+.figure-named .figure-picture { max-width: 68px; }
+.figure-name { padding: 2px 0; font-size: 12px; line-height: 1.3; }
+.figure-pick:is(:hover, [aria-pressed="true"]) {
+  border-color: currentColor; background: var(--amber-soft);
+  color: var(--isl-amber-text, var(--amber-text));
+}
+.figure-pick[aria-pressed="true"]::after {
+  content: "✓"; position: absolute; right: -2px; top: -3px; width: 15px;
+  border-radius: 50%; color: var(--isl-cream, var(--space));
+  background: var(--isl-amber-text, var(--amber-text));
+  font: bold 11px/15px var(--font);
+}
+.figure-pick:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+@media (max-width: 760px) {
+  .card-panel:has(.card-figure):not(.is-expanded) { max-height: min(55%, 360px); }
+  .card-panel:has(.card-figure) .card-title-entity { margin: 2px 0; }
+  .card-actions:has(+ .card-figure), .card-figure { margin-top: 6px; }
+  :is(.skin-isles, .skin-pixel) .card-actions:has(+ .card-figure) .btn { padding-inline: 6px; }
+  .figure-picture { max-width: 40px; }
+  .figure-named .figure-picture { max-width: 50px; }
+}
 .btn {
   border: 1px solid transparent; background: var(--ink); color: var(--space); font-weight: 600;
   padding: 7px 14px; border-radius: 999px; font-size: 13px;

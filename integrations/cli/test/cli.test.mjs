@@ -1224,3 +1224,42 @@ test('service commands: a Ctrl-C the service got itself is not passed on again',
   assert.equal(code, 7);
   assert.equal(fs.readFileSync(ints, 'utf8'), '1', 'the service drained within the grace, so nothing more was sent');
 });
+
+function blockedHistory() {
+  const home = freshHome();
+  const env = {
+    PATH: `${fakeUvx(home)}${path.delimiter}${process.env.PATH}`, HOME: home,
+    USERPROFILE: home, QM_FAKE_UVX_ARGS: path.join(home, 'args'),
+    QM_FAKE_UVX_STDIN: path.join(home, 'stdin'),
+  };
+  const root = path.join(home, '.quotemem');
+  const file = path.join(root, 'history-ranges.json');
+  fs.mkdirSync(file, { recursive: true });
+  return { home, env, file };
+}
+
+test('delete-user help keeps pending history even when the main file is blocked', {
+  skip: process.platform === 'win32' && 'POSIX shell fake',
+}, async () => {
+  const { home, env, file } = blockedHistory();
+  const pending = path.join(path.dirname(file), 'history-ranges.d', 'one.json');
+  fs.mkdirSync(path.dirname(pending));
+  fs.writeFileSync(pending, '{}');
+  for (const flag of ['--help', '-h', '--he']) {
+    const args = ['delete-user', '--user-id', 'alice', flag];
+    const result = await quotemem(args, { env, cwd: home });
+    assert.ok(fs.existsSync(pending), flag);
+    assert.equal(result.code, 0, result.err);
+    assert.ok(fs.readFileSync(env.QM_FAKE_UVX_ARGS, 'utf8').endsWith(flag + '\n'));
+  }
+});
+
+test('delete-user names plugin files that could not be cleared', {
+  skip: process.platform === 'win32' && 'POSIX shell fake',
+}, async () => {
+  const { home, env, file } = blockedHistory();
+  const result = await quotemem(['delete-user', '--user-id', 'alice', '--yes'], { env, cwd: home });
+  assert.equal(result.code, 1);
+  assert.ok(result.err.includes(file), result.err);
+  assert.ok(fs.statSync(file).isDirectory());
+});

@@ -10,6 +10,7 @@ import math
 import threading
 import time
 import weakref
+from collections import deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
@@ -41,7 +42,6 @@ from quotemem.core.errors import QuoteMemError
 from quotemem.core.forget_state import ErasureFenceV1
 from quotemem.core.identity import (
     ArtifactId,
-    ContentBindingDigest,
     IntegrityDigest,
     canonical_json,
     integrity_digest,
@@ -94,7 +94,7 @@ from quotemem.store.erasure_gate import (
 from quotemem.store.failures import is_runtime_failure
 from quotemem.store.finalize_ticket import FinalizeLeaseTicket
 from quotemem.store.indexed import IndexedReader
-from quotemem.store.scope_evidence import memoize_evidence_binding
+from quotemem.store.scope_evidence import EvidenceBinding
 from quotemem.store.settlement import Attempted
 from quotemem.store.snapshot_rows import ColdRows, cold_projections, commit_delta
 from quotemem.store.withheld_bytes import restored_row
@@ -143,29 +143,6 @@ class SearchContext:
     def allowed_scopes(self) -> FrozenScopeGrantSetV1:
         """Return a strict detached copy of the frozen singleton authorization."""
         return FrozenScopeGrantSetV1.model_validate_json(self._grants_json)
-
-    @property
-    def embedding_state(self) -> Literal["active"]:
-        """Return the only state admitted by the current snapshot constructor.
-
-        ``embedding_state_token`` rejects all non-active Control variants before
-        a StoreReadModel root can be published. Migration remains unsupported.
-        """
-        return "active"
-
-
-@dataclass(frozen=True, slots=True)
-class SearchExecution:
-    """Content-free attestation of one actual guarded recall invocation.
-
-    Construction grants nothing. The issuing guard retains exact object identity
-    and a keyed binding of the complete query, grants and ordered returned tuple.
-    No row, query text or response is retained by this value.
-    """
-
-    metadata: SnapshotMetadata
-    finalize_phase: FinalizePhase | None
-    binding: ContentBindingDigest
 
 
 def _search_time_grant(raw: PrincipalGrant, query_time: int) -> None:
@@ -769,36 +746,6 @@ class SnapshotReadGuard:
             self._state.buffers.append(buffer)
             return buffer
 
-    @contextmanager
-    def scoped_buffer(self, value: bytes | bytearray | str) -> Iterator[bytearray]:
-        """Own one bounded call's mutable bytes within an executing callback.
-
-        Args:
-            value: The bounded request or hydration copy for this call.
-
-        Yields:
-            A tracked buffer, zeroed and unregistered on every exit. Equal bytes
-            in another active buffer do not share ownership or release together.
-
-        Raises:
-            QuoteMemError: If the guard is revoked or the current thread has no
-                executing callback. Cancellation still drains that callback.
-        """
-        with self._readers.condition:
-            self._live_root()
-            if threading.get_ident() not in self._state.executing:
-                raise QuoteMemError("reader_busy", "A scoped buffer requires an executing callback")
-            buffer = self.track_buffer(value)
-        try:
-            yield buffer
-        finally:
-            with self._readers.condition:
-                buffer[:] = b"\x00" * len(buffer)
-                for index, owned in enumerate(self._state.buffers):
-                    if owned is buffer:
-                        self._state.buffers.pop(index)
-                        break
-
     def memory_row(self, scope: ScopeV1, memory_id: str) -> MemoryRowV2 | None:
         """One memory as this guard's root holds it, or None when it holds none: what a read of
         stored rows takes for a memory that an Add holding the scope may have changed since."""
@@ -1359,14 +1306,13 @@ class StoreReadModel:
         """
         self._initialize(writer)
 
-    def _initialize(self, writer: Writer, *, session_recovery: bool = False) -> None:
+    def _initialize(self, writer: Writer) -> None:
         """Build one registered root from complete durable state."""
         self.writer = writer
         self._readers = _ReaderRegistry(writer)
         self._privacy_cutoff: dict[str, int] = {}
         self._quiesced: dict[str, int] = {}
-        self._session_recovery = session_recovery
-        self._cold_reconstruction = not session_recovery
+        self._cold_reconstruction = True
         self._rebuilding = threading.Lock()
         self._unhealthy = False
         with _PUBLISHERS_LOCK:
@@ -1380,7 +1326,7 @@ class StoreReadModel:
             _PUBLISHERS[writer] = weakref.ref(self), weakref.ref(self._readers)
         try:
             with writer.mutex:
-                rebuilt = None if session_recovery or self._unadopted_barred else (
+                rebuilt = None if self._unadopted_barred else (
                     self._adopt_boot_root()
                 )
                 if rebuilt is None:
@@ -1418,19 +1364,6 @@ class StoreReadModel:
         if writer.storage_epoch != token or root.generation != writer.get_counter("commit_seq"):
             return None
         return root
-
-    @classmethod
-    def for_session_recovery(cls, writer: Writer) -> StoreReadModel:
-        """Build the temporary bootstrap borrow without consuming cold baselines.
-
-        The bootstrap context closes this sole publisher before exposing the
-        workspace. Active finalize scopes remain barred; unrelated session
-        recovery can use ordinary validated borrows. Only the final service
-        publisher performs the first held baseline CAS.
-        """
-        publisher = cls.__new__(cls)
-        publisher._initialize(writer, session_recovery=True)
-        return publisher
 
     @classmethod
     def for_forget_recovery(cls, writer: Writer) -> StoreReadModel:
@@ -1481,7 +1414,6 @@ class StoreReadModel:
         builder = cls.__new__(cls)
         builder.writer = writer
         builder._readers = _ReaderRegistry(writer)
-        builder._session_recovery = False
         builder._cold_reconstruction = True
         builder._publisher = None
         with writer.mutex:
@@ -2150,52 +2082,6 @@ class StoreReadModel:
         except Exception:
             self._interrupted(scope.scope_id)
             raise
-
-    def validate_finalize_publication_guard(
-        self, writer: Writer, guard: SnapshotReadGuard, scope: ScopeV1,
-    ) -> None:
-        """Validate an active held publication borrow against its exact scope.
-
-        Another scope may advance the global root while the original callback
-        evaluates its frozen input. The original root, scope fences, policy,
-        embedding identity and retained baseline remain authoritative; this
-        check neither repins content nor authorizes a different owner.
-        """
-        with writer.mutex:
-            with self._readers.condition:
-                guard.check_operation(writer, scope)
-                state = guard._state  # pyright: ignore[reportPrivateUsage]
-                barrier = guard._publication_barrier(scope)  # pyright: ignore[reportPrivateUsage]
-                if (
-                    writer is not self.writer
-                    or guard._readers is not self._readers  # pyright: ignore[reportPrivateUsage]
-                    or self._readers.states.get(id(state)) is not state
-                    or barrier is None
-                ):
-                    raise QuoteMemError("binding_mismatch",
-                                        "Publication requires its issued held guard")
-                current, fence, lease, owner = self._finalize_state(
-                    writer, scope, barrier.run_id,
-                    barrier.lease_generation, barrier.writer_epoch,
-                )
-                if not isinstance(lease.value, HeldFinalizeLeaseV1) or owner["status"] != "running":
-                    raise QuoteMemError("lease_lost", "Publication lost its running held owner")
-                baseline = self._finalize_baseline(
-                    scope, barrier.run_id, barrier.lease_generation,
-                    barrier.writer_epoch, lease.value,
-                )
-                original = guard._live_root(scope)  # pyright: ignore[reportPrivateUsage]
-                if (
-                    baseline.phase != "held" or baseline.barrier != barrier
-                    or fence.finalize_barrier != barrier
-                    or original.generation > current.generation
-                    or original.scope_fence(scope.scope_id) != fence
-                    or original.recall_policy != current.recall_policy
-                    or (original.embedding_space, original.embedding_token)
-                    != (current.embedding_space, current.embedding_token)
-                ):
-                    raise QuoteMemError("stale_publication",
-                                        "Held publication dependencies changed")
 
     def pin_finalize_publication(self, ticket: FinalizeLeaseTicket) -> SnapshotReadGuard:
         """Pin the actual current root for the issued held owner's reviewed publication.
@@ -3649,6 +3535,7 @@ class StoreReadModel:
         try:
             self.writer.validate_storage_owner()
             _ = self.current
+            self.writer.prove_store()
             return
         except QuoteMemError as error:
             if error.code != "index_rebuilding":
@@ -3964,7 +3851,7 @@ class StoreReadModel:
         ``lease_lost``, which settles that one user.
         """
         identity = (value.owner_run_id, value.lease_generation, value.writer_epoch)
-        cold = self._cold_reconstruction or self._session_recovery
+        cold = self._cold_reconstruction
         if cold or scope.scope_id not in self._readers.finalize_baselines:
             if cold:
                 from quotemem.store.owner_lease import adopted_cycle
@@ -4044,7 +3931,7 @@ class StoreReadModel:
         try:
             return self._cycle_fence(scope, fence)
         except Exception as error:
-            if self._cold_reconstruction or self._session_recovery or is_runtime_failure(error):
+            if self._cold_reconstruction or is_runtime_failure(error):
                 raise
             service_log.fault(service_log.Place.SCOPE, error)
             return replace(fence, finalized=None, finalize_phase=None, finalize_barrier=None,
@@ -4092,7 +3979,7 @@ class StoreReadModel:
                 raise QuoteMemError("lease_lost", "Preparing cold root lacks its running owner")
             return replace(
                 none,
-                visibility_barrier=fence.visibility_barrier or failed or self._session_recovery,
+                visibility_barrier=fence.visibility_barrier or failed,
                 finalize_phase=FinalizePhase(
                     "preparing", value.owner_run_id, value.lease_generation, value.writer_epoch,
                 ),
@@ -4148,6 +4035,9 @@ class StoreReadModel:
                 scopes.append(self._proved_fence(scope, fences[scope.scope_id]))
         sources: list[SourceRowV2] = []
         leaves = CarriedRows()
+        # Admit compact proofs after the scan so later pages of images cannot evict them.
+        memo = writer.binding_memo()
+        bindings: deque[EvidenceBinding] = deque(maxlen=memo.capacity)
         for raw in writer.indexed_reader().cold_rows("evidence"):
             # The reader restored the row's strict image, which its model has just validated.
             if raw["tenant_id"] != writer.tenant_id or len(raw["embedding"]) != writer.dimension:
@@ -4160,12 +4050,14 @@ class StoreReadModel:
                 # Share the vector encoding for this row only, then carry just
                 # the projection leaf into the root built from these same objects.
                 with vector_encodings():
-                    memoize_evidence_binding(
-                        writer, writer.binding_memo(), evidence_token, source.object_id,
-                        partial(dict[str, Any], raw),
-                    )
+                    bindings.append(EvidenceBinding.read(
+                        writer, source.object_id, partial(dict[str, Any], raw)))
                     leaves.leaf(source.object_id, source)
             sources.append(source)
+        if evidence_token is not None:
+            for binding in bindings:
+                binding.store(memo, evidence_token)
+            bindings.clear()
         cold = self._audited
         if cold is None or not cold.current(writer):
             cold = ColdRows(writer)

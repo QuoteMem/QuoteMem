@@ -66,7 +66,11 @@ from quotemem.agent.pii import name_has_pii
 from quotemem.agent.secrets import secret_spans
 from quotemem.core.clock import computer_ms, now_ms
 from quotemem.core.errors import QuoteMemError
-from quotemem.core.platform_files import ensure_private_directory, open_private_file
+from quotemem.core.platform_files import (
+    ensure_private_directory,
+    open_private_file,
+    replace_private,
+)
 from quotemem.core.tool_names import (
     DIARY_CLIENT,
     OTHER_TOOL,
@@ -578,13 +582,7 @@ class ClientTracker:
                 document = {"format_version": 1, "day": self._day, "clients": written}
             try:
                 ensure_private_directory(path.parent)
-                staged = path.with_name(path.name + ".tmp")
-                if staged.exists() or staged.is_symlink():
-                    staged.unlink()
-                descriptor = open_private_file(staged, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-                with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-                    stream.write(json.dumps(document, sort_keys=True) + "\n")
-                os.replace(staged, path)
+                replace_private(path, (json.dumps(document, sort_keys=True) + "\n").encode())
             except (OSError, QuoteMemError):
                 with self._lock:
                     self._dirty = self._hidden = True

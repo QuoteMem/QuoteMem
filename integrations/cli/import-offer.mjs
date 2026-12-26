@@ -15,6 +15,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
+import { writeFileAtomic } from '../core/lock.mjs';
+
 /** The tools whose past conversations `quotemem import` reads, by install tool name. */
 export const IMPORT_HOSTS = Object.freeze({ 'claude-code': 'claude-code', codex: 'codex', cursor: 'cursor' });
 const NAMES = { 'claude-code': 'Claude Code', codex: 'Codex', cursor: 'Cursor' };
@@ -50,10 +52,7 @@ function noteAsked(file, host, answer, now) {
   const value = readAsked(file);
   value.hosts[host] = { at_ms: now, answer };
   try {
-    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-    const temp = `${file}.${process.pid}.tmp`;
-    fs.writeFileSync(temp, `${JSON.stringify(value)}\n`, { mode: 0o600 });
-    fs.renameSync(temp, file);
+    writeFileAtomic(file, `${JSON.stringify(value)}\n`);
   } catch {
     // Not noted: the question may come again next time.
   }

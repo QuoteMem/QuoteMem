@@ -455,7 +455,7 @@ class Session:
         subjects' names, which the page draws on the memory's chip."""
         graph = self.graph_read
         names = [graph.names[entity] for entity in others_of(row)
-                 if entity in graph.names][:4] if graph else []
+                 if entity in graph.names] if graph else []
         self.shown[memory_id] = {"statement": row.get("statement"), "status": row.get("status"),
                                  "day": local_day(said_ms(row),
                                                   self.utc_offset_minutes) or None,

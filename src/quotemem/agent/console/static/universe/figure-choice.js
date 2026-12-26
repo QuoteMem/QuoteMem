@@ -1,23 +1,26 @@
 import "./prefs.js";
-/* QuoteMem memory universe: the figures the viewer chose for the people on the page.
+/* QuoteMem memory universe: the figures the viewer chose for the subjects on the page.
 
    Cached in this browser, per user and subject id, one for each look: { user: { subject: { look: n } } },
    the last chosen look last. Only ids and the choice are kept: nothing the user said, nor why a figure
    was drawn before (figures.js decides that). No DOM here; storage may be blocked or full, and then a
-   local choice lasts as long as the page. The control is on a person's card (card.js).
+   local choice lasts as long as the page. The control is on the subject's card (card.js).
 
    chosen(user, subject, look) → the figure's number, or null · choose(user, subject, look, n or null):
-   null resets this look for You, all looks for a person · onChoice(fn) → a function that ends it;
+   null resets this look for You, all looks for others · onChoice(fn) → a function that ends it;
    fn({ user, subject, look, n }) after each choice · lastChosen(user, subject) → [look, n] or null ·
    dropChoices(user, listed): lets go of the choices for subjects that are no longer listed. */
 
 import { figureSyncKey, figureVersion, readFigures, writeFigure } from "./data.js";
 
 export const KEY = "quotemem.universe.figures.v1";
-const LOOKS = ["isles", "pixel", "real"];
+// Animal picks encode only the coat, never what the memories say the species is.
+export const PET_FIRST = 64;
+export const PET_COUNTS = Object.freeze({ isles: 5, pixel: 3, real: 2 });
+const LOOKS = Object.keys(PET_COUNTS);
 // You belongs to the viewer even when the graph lists no people.
 const subjects = (listed) => new Set(["user", ...listed]);
-const valid = (n) => Number.isInteger(n) && n >= 0 && n <= 63;
+const valid = (look, n) => Number.isInteger(n) && n >= 0 && n < PET_FIRST + PET_COUNTS[look];
 
 const inner = (v) => (v && typeof v === "object" && !Array.isArray(v) ? Object.entries(v) : []);
 
@@ -26,7 +29,7 @@ function read(value) {
   let kept = null;
   try { kept = JSON.parse(value === undefined ? QMPrefs.getItem(KEY) : value); } catch (e) { return null; }
   return new Map(inner(kept).map(([user, ids]) => [user, new Map(inner(ids).map(([id, looks]) => [id,
-    new Map(inner(looks).filter(([look, n]) => LOOKS.includes(look) && valid(n)))]))]));
+    new Map(inner(looks).filter(([look, n]) => LOOKS.includes(look) && valid(look, n)))]))]));
 }
 let page = null; // the choices while storage does not take them: they end with the page
 const all = () => page || read() || new Map();
@@ -56,6 +59,7 @@ export function onChoice(fn) {
 }
 
 export function choose(user, subject, look, n) {
+  if (!LOOKS.includes(look) || (n !== null && !valid(look, n))) { return; }
   const session = sessions.get(user);
   if (session && !session.people.has(subject)) { return; }
   const next = all();
@@ -105,7 +109,7 @@ function syncState(user) {
     const state = JSON.parse(QMPrefs.getItem(figureSyncKey(user)));
     if (Number.isSafeInteger(state?.version) && Array.isArray(state.pending)) {
       state.pending = state.pending.filter((r) => typeof r?.subject === "string"
-        && LOOKS.includes(r.look) && (r.n === null || valid(r.n)));
+        && LOOKS.includes(r.look) && (r.n === null || valid(r.look, r.n)));
       return state;
     }
   } catch (err) { /* A missing or unreadable queue is empty. */ }
@@ -127,9 +131,9 @@ function ordered(record) {
   const looks = new Map();
   const last = record?.last;
   for (const look of LOOKS) {
-    if (look !== last && valid(record?.[look])) { looks.set(look, record[look]); }
+    if (look !== last && valid(look, record?.[look])) { looks.set(look, record[look]); }
   }
-  if (LOOKS.includes(last) && valid(record[last])) { looks.set(last, record[last]); }
+  if (LOOKS.includes(last) && valid(last, record[last])) { looks.set(last, record[last]); }
   return looks;
 }
 
@@ -210,7 +214,7 @@ async function flush(user, session) {
 }
 
 /* A page paints from the cache immediately. Serialize writes across tabs where Web Locks
-   are available. A storage event redraws the affected people only and never sends a POST. */
+   are available. A storage event redraws the affected subjects only and never sends a POST. */
 export function syncChoices(user, listed, initial) {
   let tail = Promise.resolve();
   let available = false;
@@ -219,7 +223,7 @@ export function syncChoices(user, listed, initial) {
   sessions.set(user, session);
   function send() {
     // A service without the route answers 404 too. Only a working listing lets us
-    // interpret a write's 404 as a forgotten person.
+    // interpret a write's 404 as a forgotten subject.
     if (!available) { return reading || refresh(); }
     const run = () => flush(user, session);
     tail = tail.then(() => globalThis.navigator?.locks

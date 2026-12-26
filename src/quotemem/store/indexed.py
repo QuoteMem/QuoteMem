@@ -251,7 +251,7 @@ def _finalize_evidence_predicate(
 
 
 class FinalizeEvidenceCursor(StrictModel):
-    """Exclusive support-order position; it is not a proof of preceding pages.
+    """The position of one Evidence row in support order.
 
     rank uses verified=3, reported=2, inferred=1 and untrusted=0. observed_at
     preserves signed historical timestamps, using ingestion time only when
@@ -261,29 +261,6 @@ class FinalizeEvidenceCursor(StrictModel):
     rank: Literal[0, 1, 2, 3]
     observed_at: HistoricalTimestamp
     evidence_id: ULID
-
-    @classmethod
-    def from_evidence(cls, row: EvidenceRowV1) -> Self:
-        """Derive the next page boundary from its final fully validated row.
-
-        Args:
-            row: Last Evidence returned by finalize_evidence_page.
-
-        Returns:
-            Its exact rank, observation time and Evidence identity.
-
-        Raises:
-            ValidationError: If a supplied or subsequently mutated row is invalid.
-        """
-        value = EvidenceRowV1.model_validate(row.model_dump(mode="python"))
-        return cls(
-            rank=_FINALIZE_TRUST_RANK[value.trust_tier],
-            observed_at=(
-                value.ingested_at if value.source_observed_at is None
-                else value.source_observed_at
-            ),
-            evidence_id=value.object_id,
-        )
 
     @classmethod
     def at(cls, row: EvidenceRowV1 | FinalizeSourceHeaderV1) -> Self:
@@ -314,12 +291,12 @@ def _support_position(row: EvidenceRowV1) -> tuple[int, int, str]:
 
 def _check_finalize_evidence(
     rows: Sequence[EvidenceRowV1 | FinalizeSourceHeaderV1], selected: FinalizeEvidenceQuery,
-    cursor: FinalizeEvidenceCursor | None, limit: int, session_id: str | None,
+    limit: int,
 ) -> None:
     """Refuse a finalize page that left its tenant, scope, eligibility or support order."""
     if len(rows) > limit:
         raise ValueError("Finalize Evidence page exceeded its bound")
-    preceding = cursor
+    preceding: FinalizeEvidenceCursor | None = None
     for row in rows:
         if (
             row.tenant_id != selected.tenant_id
@@ -328,7 +305,6 @@ def _check_finalize_evidence(
             or row.state != "active"
             or row.expires_at is not None and row.expires_at <= selected.freeze_time
             or row.ingested_commit_seq > selected.receipt_high_watermark
-            or session_id is not None and row.session_id != session_id
         ):
             raise ValueError("Finalize Evidence changed tenant, scope or eligibility")
         current = FinalizeEvidenceCursor.at(row)
@@ -1074,70 +1050,13 @@ class IndexedReader:
             query, after=after, limit=limit, latest=False, membership=_page_membership(query),
         )
 
-    def finalize_evidence_page(
-        self,
-        query: FinalizeEvidenceQuery,
-        *,
-        after: FinalizeEvidenceCursor | None = None,
-        limit: int = 128,
-        session_id: str | None = None,
-    ) -> tuple[EvidenceRowV1, ...]:
-        """Read eligible full Evidence in the frozen support order.
-
-        Args:
-            query: Exact scope, Writer tenant and fixed eligibility timestamp.
-            after: Exclusive final cursor of the preceding page, or None to start.
-            limit: SQL result bound from 1 through 512, inclusive.
-            session_id: Return only this session's rows, in the same order the
-                unnarrowed scan returns them. A consumer that wants one
-                session's members read the whole scope and discarded the rest,
-                once per session and once per cohort child, and every discarded
-                row still decoded its embedding vector (3.4 GB of scope pages in eighteen minutes).
-                The predicate narrows the same statement; it changes no row's
-                eligibility, its order or its cursor.
-
-        Returns:
-            Fully validated Evidence rows, preserving both pending and indexed
-            routes, in descending trust/time and binary ascending identity order.
-            All rows in a page validate before any is returned.
-
-        Raises:
-            QuoteMemError: Invalid request, malformed/substituted stored row or page,
-                or incompatible physical registration/routing.
-            RuntimeError: The borrowed workspace or backend is closed.
-
-        Notes:
-            SQL LIMIT bounds returned rows, not work examined or index cost.
-            Pages are not a stable snapshot. The caller owns authorization,
-            content lifetime, held owner/lease proof, fixed freeze_time, complete
-            traversal from None, and before/after generation or input tokens.
-            Expiry is exclusive: expires_at == freeze_time is ineligible.
-        """
-        selected, cursor = self._finalize_evidence_bounds(query, after, limit, session_id)
-        statement = self._finalize_evidence_statement(
-            selected, cursor, limit, session_id, lambda table: (table,),
-        )
-        try:
-            rows = tuple(EvidenceRowV1.model_validate(row) for row in self._select(
-                "evidence", statement,
-            ))
-            _check_finalize_evidence(rows, selected, cursor, limit, session_id)
-        except (ValidationError, ValueError) as error:
-            raise QuoteMemError("schema_invalid",
-                                "Invalid stored finalize Evidence page") from error
-        return rows
-
     def finalize_evidence_rows(
         self, query: FinalizeEvidenceQuery, object_ids: Sequence[str],
     ) -> dict[str, EvidenceRowV1 | None]:
         """Read eligible full Evidence rows by locator, ``MAX_IN_VALUES`` per statement.
 
-        Each row returned is one ``finalize_evidence_page`` returns under the same query:
-        the statement applies the same eligibility predicate (tenant, exact scope, state,
-        commit cutoff, expiry and expired peers) and the page's checks. A page ordered by
-        computed support positions sorts every row of the scope, with the expired-peer
-        test on each, to return a few: a freeze reading the few rows its memo lacks read
-        the whole scope (a second a call at 1k memories).
+        The statement checks exact scope, state, commit cutoff, expiry and expired peers.
+        Each row must also match the tenant and one of the requested locators.
 
         Returns:
             Each distinct locator's row, or None when it is absent or not eligible.
@@ -1145,24 +1064,32 @@ class IndexedReader:
         Raises:
             QuoteMemError: Invalid request, or a malformed or substituted stored row.
         """
-        selected, _ = self._finalize_evidence_bounds(query, None, 1, None)
+        try:
+            selected = FinalizeEvidenceQuery.model_validate(query.model_dump(mode="python"))
+        except (AttributeError, ValidationError) as error:
+            raise QuoteMemError("invalid_request", "Invalid finalize Evidence query") from error
         identifiers = list(dict.fromkeys(self._run_id(value) for value in object_ids))
         result: dict[str, EvidenceRowV1 | None] = dict.fromkeys(identifiers)
         for offset in range(0, len(identifiers), MAX_IN_VALUES):
             chunk = identifiers[offset:offset + MAX_IN_VALUES]
 
             def statement(table: Table, chunk: list[str] = chunk) -> Select[Any]:
+                # With both predicates on the table SQLite can scan every active row
+                # for each batch. Test eligibility on each located row instead.
+                eligible = _finalize_evidence_predicate(
+                    table, selected, self._column("evidence", table, "tenant_id"),
+                )
                 return select(table).where(
-                    table.c.object_id.in_(chunk), _finalize_evidence_predicate(
-                        table, selected, self._column("evidence", table, "tenant_id"),
-                    ))
+                    table.c.object_id.in_(chunk),
+                    select(literal(1)).where(eligible).correlate(table).exists(),
+                )
 
             try:
                 rows = sorted(
                     (EvidenceRowV1.model_validate(row)
                      for row in self._select("evidence", statement, membership=())),
                     key=_support_position)
-                _check_finalize_evidence(rows, selected, None, len(chunk), None)
+                _check_finalize_evidence(rows, selected, len(chunk))
                 for row in rows:
                     if row.object_id not in chunk or result[row.object_id] is not None:
                         raise ValueError("Finalize Evidence changed its exact locators")
@@ -1171,51 +1098,6 @@ class IndexedReader:
                 raise QuoteMemError("schema_invalid",
                                     "Invalid stored finalize Evidence rows") from error
         return result
-
-    def _finalize_evidence_bounds(
-        self, query: FinalizeEvidenceQuery, after: FinalizeEvidenceCursor | None, limit: int,
-        session_id: str | None,
-    ) -> tuple[FinalizeEvidenceQuery, FinalizeEvidenceCursor | None]:
-        if type(limit) is not int or not 1 <= limit <= MAX_PAGE_SIZE:
-            raise QuoteMemError("invalid_request",
-                                "Indexed page size is outside its resource bound")
-        if session_id is not None and (type(session_id) is not str or not session_id):
-            raise QuoteMemError("invalid_request", "Invalid finalize Evidence session")
-        try:
-            selected = FinalizeEvidenceQuery.model_validate(query.model_dump(mode="python"))
-            cursor = None if after is None else FinalizeEvidenceCursor.model_validate(
-                after.model_dump(mode="python")
-            )
-        except (AttributeError, ValidationError) as error:
-            raise QuoteMemError("invalid_request", "Invalid finalize Evidence page") from error
-        return selected, cursor
-
-    def _finalize_evidence_statement(
-        self, selected: FinalizeEvidenceQuery, cursor: FinalizeEvidenceCursor | None,
-        limit: int, session_id: str | None, columns: Callable[[Table], Sequence[Any]],
-    ) -> Callable[[Table], Select[Any]]:
-        def statement(table: Table) -> Select[Any]:
-            rank = case(_FINALIZE_TRUST_RANK, value=table.c.trust_tier, else_=4)
-            observed = func.coalesce(table.c.source_observed_at, table.c.ingested_at)
-            identity = table.c.object_id.collate("BINARY")
-            value = select(*columns(table)).where(_finalize_evidence_predicate(
-                table, selected, self._column("evidence", table, "tenant_id"),
-            ))
-            if session_id is not None:
-                value = value.where(table.c.session_id == session_id)
-            if cursor is not None:
-                value = value.where(or_(
-                    # Unknown trust must surface even if this scan resumes after
-                    # a valid cursor; NULL CASE results would be silently lost.
-                    rank == 4,
-                    rank < cursor.rank,
-                    and_(rank == cursor.rank, observed < cursor.observed_at),
-                    and_(rank == cursor.rank, observed == cursor.observed_at,
-                         identity > cursor.evidence_id),
-                ))
-            return value.order_by(rank.desc(), observed.desc(), identity.asc()).limit(limit)
-
-        return statement
 
     def latest_run(self, run_kind: RunKind, idempotency_key: str) -> dict[str, Any] | None:
         """Read the highest stored generation of exactly one Run family.
@@ -2015,8 +1897,13 @@ class IndexedReader:
                 selected = selected.where(table.c.object_id > after)
             return selected.order_by(table.c.object_id).limit(limit)
 
-        rows = self._select("evidence", statement, complete=False,
-                            membership=_page_membership(query))
+        rows = None
+        if fields is EVIDENCE_TEXT_FIELDS and self._forget_reads is not None:
+            writer = self._forget_reads.writer
+            rows = writer.scope_messages().text_page(writer, scope, after, limit)
+        if rows is None:
+            rows = self._select("evidence", statement, complete=False,
+                                membership=_page_membership(query))
         if len(rows) > limit or any(
             set(row) != set(fields)
             or (row["scope_kind"], row["scope_id"]) != (query.scope_kind, query.scope_id)
@@ -3228,7 +3115,9 @@ class IndexedReader:
 
     def _columns(self, kind: str, table: Table, names: Collection[str]) -> list[Any]:
         columns = [self._column(kind, table, name) for name in names]
-        if kind == "evidence" and "byte_end" in names and "byte_end" not in table.c:
+        # A held Evidence part also supplies byte bounds for later text projections.
+        if kind == "evidence" and "byte_end" not in table.c and (
+                "byte_end" in names or names is EVIDENCE_PART_FIELDS):
             encoding = func.pragma_encoding().table_valued("encoding")
             columns.append(select(encoding.c.encoding).scalar_subquery().label("_aml_encoding"))
         return columns

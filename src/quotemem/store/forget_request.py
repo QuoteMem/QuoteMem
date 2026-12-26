@@ -30,6 +30,8 @@ from quotemem.core.entities import SEALED_STATEMENT_PREFIX, MemorySnapshotV2, Qu
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.forget_consent import (
     CONSENT_PURPOSE,
+    MAX_CONSENT_ITEMS,
+    MAX_CONSENT_SOURCES,
     AdminKind,
     ConsentOrigin,
     ConsentV1,
@@ -66,7 +68,6 @@ from quotemem.forget.request_record import (
     OPEN,
     OPEN_FAMILY,
     PERSON,
-    QUESTION_TTL_MS,
     READ,
     READ_TTL_MS,
     RECORD_FAMILY,
@@ -116,6 +117,7 @@ from quotemem.store.value_rows import Finder, Found, cleared_in_place
 from quotemem.store.withheld_bytes import opened_tombstones, original_row, original_rows
 
 if TYPE_CHECKING:
+    from quotemem.core.controls import ForgetSeriesV1
     from quotemem.store.writer import RowWrite, Writer
 
 type _Row = dict[str, Any]
@@ -465,8 +467,8 @@ def asked_as(writer: Writer, scope: ScopeV1, key: str | None, *, session: str,
         else (row.session, row.turn) == place)), None)
 
 
-def _with_held(writer: Writer, scope: ScopeV1, record: ForgetRequestV1,
-               units: Sequence[UnitV1]) -> Sequence[UnitV1]:
+def _with_held(writer: Writer, scope: ScopeV1, units: Sequence[UnitV1], *,
+               principal: str, before: int) -> Sequence[UnitV1]:
     """Bind the target of a held request to the whole memory that resolves it.
 
     Across conversations a common word is insufficient. The earlier request must
@@ -474,7 +476,7 @@ def _with_held(writer: Writer, scope: ScopeV1, record: ForgetRequestV1,
     Only the unit for that memory can take the target, including on a retry.
     """
     whole = {u.row: u for u in units if u.item and u.item.part == WHOLE and u.sources}
-    if not whole or record.origin != PERSON:
+    if not whole:
         return units
 
     def text(span: QuoteSpanV1) -> str | None:
@@ -484,12 +486,16 @@ def _with_held(writer: Writer, scope: ScopeV1, record: ForgetRequestV1,
     extra: dict[str, list[QuoteSpanV1]] = {}
     for row in requests_of(writer, scope):
         if (row.origin != PERSON or row.state != KEPT or row.stop != HELD or row.answer
-                or row.principal_id != record.principal_id or row.created_at > record.created_at
-                or row.refused or row.unread or row.about or len(row.mentions) != 1
+                or row.principal_id != principal or row.created_at > before
+                or row.refused or row.unread or row.about or len(row.mentions) > 1
                 or len(row.command_ranges or ()) != 1):
             continue
-        key = row.mentions[0].memory_id
-        if key not in whole or {place.memory_id for place in row.left if place.memory_id} != {key}:
+        # The votes can identify a memory through its quote alone. Any pick must agree.
+        open_rows = {place.memory_id for place in row.left if place.memory_id}
+        if len(open_rows) != 1:
+            continue
+        key, = open_rows
+        if key not in whole or (row.mentions and row.mentions[0].memory_id != key):
             continue
         left = [place.span for place in row.left if place.evidence_id]
         if not left or any(not span or subtract_spans([span], whole[key].sources) for span in left):
@@ -511,7 +517,7 @@ def close_units(writer: Writer, scope: ScopeV1, record_id: str, units: Sequence[
     the sentences no reading reached (``unseen``); votes are added later.
 
     Raises:
-        QuoteMemError: ``operation_conflict`` once they were judged or shown (`reshow`).
+        QuoteMemError: ``operation_conflict`` once they were judged or shown.
     """
     now = _at(now)
     with writer.write_scope():
@@ -525,7 +531,9 @@ def close_units(writer: Writer, scope: ScopeV1, record_id: str, units: Sequence[
             left_open = left_open.joined(LeftOpen.unread(spans=_stored_at(
                 writer, scope.scope_id, found.said.evidence, ((0, _WHOLE_MESSAGE),))) or LeftOpen(
                     stop=UNFINISHED))
-        units = _with_held(writer, scope, found, units)
+        if found.origin == PERSON:
+            units = _with_held(writer, scope, units, principal=found.principal_id,
+                               before=found.created_at)
         left, unseen = left_open.left, tuple(dict.fromkeys(unseen))
         _put(writer, _checked(found, now, mentions=tuple(mentions), topic=topic,
                               stop=left_open.stop,
@@ -609,8 +617,18 @@ def all_own_words(writer: Writer, scope: ScopeV1, record: ForgetRequestV1,
 def span_counts(writer: Writer, spans: Iterable[QuoteSpanV1]) -> tuple[int, int]:
     """How many sentences ``spans`` lie in, and how many messages: what a memory that stays needs
     can divide the words of one sentence, and a long message is stored in several parts."""
+    sentences, messages, _ = _count_hidden(writer, spans)
+    return sentences, messages
+
+
+def _count_hidden(writer: Writer, spans: Iterable[QuoteSpanV1],
+                  request: ForgetRequestV1 | None = None) -> tuple[int, int, bool]:
+    """Count every mask outside the command, including replies that tell no earlier fact."""
     parts: dict[str, _Row | None] = {}
     sentences, messages = list[QuoteSpanV1](), set[object]()
+    asking = request.said.evidence if request else None
+    replies_only = asking is not None
+    start = min((a for a, _ in request.in_message(request.asked)), default=0) if request else 0
     with writer.write_scope():
         for span in spans:
             key = span.evidence_id
@@ -620,7 +638,12 @@ def span_counts(writer: Writer, spans: Iterable[QuoteSpanV1]) -> tuple[int, int]
             messages.add(key if part is None else (
                 part["session_id"], part["request_id"], part["ordinal"]))
             sentences.append(span if part is None else _sentence(part, span))
-    return sentence_count(sentences), len(messages)
+            if replies_only and part is not None and asking is not None and request is not None:
+                if (part["session_id"], part["request_id"]) == asking[:2]:
+                    replies_only = (part["ordinal"], span.byte_start) >= (asking[2], start)
+                else:
+                    replies_only = part["ingested_commit_seq"] > request.said.received_seq
+    return sentence_count(sentences), len(messages), replies_only
 
 
 def _sentence(part: _Row, span: QuoteSpanV1) -> QuoteSpanV1:
@@ -702,11 +725,6 @@ def _stored_at(writer: Writer, scope_id: str, evidence: tuple[str, str, int] | N
 # The question and its answer -----------------------------------------------------------------
 
 
-def question_ref(writer: Writer, record_id: str, turn: str, now: int) -> ContentBindingDigest:
-    """The handle of one showing of a question; it says nothing about the record."""
-    return writer.bind_content("forget-request-question", [record_id, turn, now])
-
-
 def ask(writer: Writer, scope: ScopeV1, record_id: str, question: QuestionV1, *,
         now: int | None = None) -> ForgetRequestV1:
     """Show the question. A conversation has one: the one before it ends as ``kept``.
@@ -755,24 +773,6 @@ def _done_with(found: ForgetRequestV1, question: QuestionV1) -> bool:
     given, taken = found.answer, set(found.taken)
     return (given is not None and bool(given.numbers) and set(given.numbers) <= taken
             and not taken & {n for line in question.shown for n in line})
-
-
-def reshow(writer: Writer, scope: ScopeV1, record_id: str, units: Sequence[UnitV1],
-           question: QuestionV1, *, now: int | None = None) -> ForgetRequestV1:
-    """The picked change moved, or needs more than its line showed: show the list again, once,
-    with the same end. Nothing was written to a memory, and the earlier pick allows nothing."""
-    now = _at(now)
-    with writer.write_scope():
-        found = _live(writer, scope, record_id)
-        if found.state != OPEN or found.reshown or found.question is None:
-            raise QuoteMemError("operation_conflict", "The question cannot be shown again")
-        units = _with_held(writer, scope, found, units)
-        asked = move(
-            found, OPEN, reshown=True, answer=None, updated_at=now, units=tuple(
-                _sealed_unit(writer, scope.scope_id, found.id, unit) for unit in units),
-            question=_bound(writer, scope, question).model_copy(update={
-                "asked_at": found.question.asked_at, "expires_at": found.question.expires_at}))
-        return _put(writer, asked, now)
 
 
 def _pointed(writer: Writer, scope: ScopeV1, session: str) -> ForgetRequestV1 | None:
@@ -892,10 +892,12 @@ def name(writer: Writer, scope: ScopeV1, record_id: str, turn: str, lines: Seque
 
 
 def confirm(writer: Writer, scope: ScopeV1, record_id: str, turn: str, *,
+            series: tuple[str, ForgetSeriesV1] | None = None,
             until: int | None = None, now: int | None = None) -> tuple[int, ...]:
     """The person confirmed the preview the record shows (``QuestionV1.preview``): the numbers
     it showed, the same again for a resend of the confirmation. ``until``: how long a long
-    series may need its list, also after a restart; at least `READ_TTL_MS`.
+    series may need its list, at least `READ_TTL_MS`. Its start and the person's answer
+    must survive a restart together.
 
     Raises:
         QuoteMemError: ``operation_conflict`` when no preview waits, or another confirmation
@@ -905,9 +907,14 @@ def confirm(writer: Writer, scope: ScopeV1, record_id: str, turn: str, *,
     turn = turn_key(writer, scope, turn)
     with writer.write_scope():
         found = _live(writer, scope, record_id)
+        rows: list[tuple[str, StrictModel]] = []
         if found.answer is None or found.answer.turn != turn:
-            found = _put(writer, confirmed(
-                found, turn=turn, now=now, until=until), now)
+            found = confirmed(found, turn=turn, now=now, until=until)
+            rows.append((request_key(scope.scope_id, record_id), found))
+        if series is not None:
+            rows.append(series)
+        if rows:
+            _write(writer, rows, now)
         assert found.answer is not None
         return found.answer.numbers
 
@@ -975,10 +982,14 @@ def _list(writer: Writer, record: ForgetRequestV1, origin: ConsentOrigin,
         ref = unit.item.model_copy(update={"revision_id": head["object_id"]})
         if items.setdefault(memory_id, ref) != ref:
             raise ConsentRefused("Two of the numbers change one memory differently")
+    sources = agreed_spans(writer, record, units, items.keys())
+    if len(items) > MAX_CONSENT_ITEMS or len(sources) > MAX_CONSENT_SOURCES:
+        # Linked sources may have grown since the page was selected.
+        raise ConsentRefused("The selection exceeds one consent")
     draft = ConsentV1(
         request=request_key(record.scope_id, record.id), origin=origin,
         admin_kind=record.admin_kind, items=tuple(items[key] for key in sorted(items)),
-        sources=agreed_spans(writer, record, units, items.keys()),
+        sources=sources,
         digest=ContentBindingDigest("0" * 43))
     if not draft.items and not draft.sources:
         raise ConsentRefused("The request names nothing this store holds")
@@ -1685,6 +1696,9 @@ def admin_consent(writer: Writer, scope: ScopeV1, kind: AdminKind, facts: AdminF
         sources = _places(writer, scope, kind, facts, [
             quote for _, head in goes
             for quote in MemorySnapshotV2.model_validate(head["snapshot"]).quote_spans])
+        if kind == _CONVERSATION and facts.principal_id:
+            units = tuple(_with_held(
+                writer, scope, units, principal=facts.principal_id, before=now))
         if kind == "enforce":
             whole = {unit.row for unit in units}
             units += tuple(
@@ -1753,25 +1767,13 @@ def carried(writer: Writer, scope: ScopeV1, given: ConsentV1, changed: ForgetCha
         return ()
     if found.changed is not None:
         changed = found.changed.joined(changed)
-    sentences, messages = span_counts(
-        writer, subtract_spans(changed.withheld, all_own_words(writer, scope, found)))
+    hidden = subtract_spans(changed.withheld, all_own_words(writer, scope, found))
+    sentences, messages, replies_only = _count_hidden(
+        writer, hidden, found if changed.words_only else None)
     return (_row(writer, request_key(scope.scope_id, found.id), found.model_copy(update={
         "changed": changed, "reply_sentences": sentences, "reply_messages": messages,
+        "replies_only": replies_only,
         "updated_at": now}), now),)
-
-
-def finish(txn: TxnRows, record_id: str, state: RecordState, taken: Sequence[int],
-           receipt: str | None) -> RowWrite:
-    """The row that says what was carried out, for the commit that carries it out.
-
-    ``open`` keeps the record for what was not clear and became its question. Every other
-    state ends it: in that same commit its words, texts, units, votes and ranges go.
-    """
-    writer = txn.writer
-    scope = ScopeV1(scope_kind=txn.scope_kind, scope_id=txn.scope_id)
-    found = _live(writer, scope, record_id)
-    return _row(writer, request_key(txn.scope_id, found.id),
-                _finished(found, state, taken, receipt, txn.now), txn.now)
 
 
 def _finished(found: ForgetRequestV1, state: RecordState, taken: Sequence[int],
@@ -1785,7 +1787,7 @@ def _finished(found: ForgetRequestV1, state: RecordState, taken: Sequence[int],
 
 def end(writer: Writer, scope: ScopeV1, record_id: str, state: RecordState,
         taken: Sequence[int] = (), receipt: str | None = None, *, now: int | None = None) -> None:
-    """`finish` in a commit of its own, for a request no forget was committed for, or one whose
+    """End a request in a separate commit when no forget was committed for it or its
     forgets were committed one by one. Ending it twice changes nothing. What it can still mean
     in a message that waits to be read stays asked (`_awaiting`)."""
     now = _at(now)
@@ -1892,13 +1894,14 @@ def end_awaited(writer: Writer, scope: ScopeV1, add: str, *, now: int | None = N
 
 
 def expire_requests(writer: Writer, scope: ScopeV1, *, now: int | None = None,
-                    starting: bool = False) -> int:
+                    starting: bool = False, removing: bool = False) -> int:
     """End what nobody answered or carried out in time, and delete what no resend can ask for
     any more. How many records were ended or deleted.
 
     The store's own administration waits for nobody: its act ends its list, however long it
     runs (`administering`). A ``starting`` service, where none can run, ends each one that a
-    stop left behind."""
+    stop left behind. A confirmed removal with no reader and no owed Add may release
+    an interrupted reading early. A retry retains its original order."""
     now = _at(now)
     changed = 0
     with writer.write_scope():
@@ -1906,11 +1909,13 @@ def expire_requests(writer: Writer, scope: ScopeV1, *, now: int | None = None,
         for record in requests_of(writer, scope):
             over = starting if record.live and record.origin == ADMIN else (
                 record.expires_at is not None and now >= record.expires_at)
-            if not over:
+            if record.live and (over or removing and record.state == READ):
+                expired = ended(record, EXPIRED, now=now, timed_out=True)
+                if over or expired.lapsed:
+                    _put(writer, expired, now)
+                    changed += 1
                 continue
-            if record.live:
-                _put(writer, ended(record, EXPIRED, now=now, timed_out=True), now)
-                changed += 1
+            if not over:
                 continue
             # An unfinished Add can still replay this request after the resend window.
             evidence = record.said.evidence
@@ -1944,25 +1949,6 @@ def expire_all(writer: Writer, *, now: int | None = None, starting: bool = False
         after = str(page[-1]["key"])
     return sum(expire_requests(writer, ScopeV1(scope_kind="user", scope_id=scope), now=now,
                                starting=starting) for scope in scopes)
-
-
-def new_question(writer: Writer, record: ForgetRequestV1, turn: str,
-                 shown: Sequence[Sequence[int]], *, waits_in_chat: bool, preview: bool = False,
-                 now: int | None = None) -> QuestionV1:
-    """A question of ``record`` with its handle and its end."""
-    now = _at(now)
-    return QuestionV1(
-        ref=question_ref(writer, record.id, turn, now), turn=turn,
-        shown=tuple(tuple(line) for line in shown), asked_at=now,
-        expires_at=now + QUESTION_TTL_MS, waits_in_chat=waits_in_chat, preview=preview)
-
-
-def statement_units(rows: Iterable[tuple[int, str, str, str]]) -> tuple[UnitV1, ...]:
-    """Whole-memory units of (number, memory id, revision id, statement)."""
-    return tuple(UnitV1(n=n, item=ItemRef(
-        memory_id=memory_id, revision_id=revision_id, part=WHOLE),
-                        now=statement, statement_digest=statement_digest(statement))
-                 for n, memory_id, revision_id, statement in rows)
 
 
 class ForgetRequests:
@@ -2020,10 +2006,6 @@ class ForgetRequests:
     def ask(self, scope: ScopeV1, record_id: str, question: QuestionV1) -> None:
         ask(self._writer, scope, record_id, question, now=self._clock())
 
-    def reshow(self, scope: ScopeV1, record_id: str, units: Sequence[UnitV1],
-               question: QuestionV1) -> None:
-        reshow(self._writer, scope, record_id, units, question, now=self._clock())
-
     def answer(self, scope: ScopeV1, record_id: str, turn: str,
                text: str) -> tuple[int, ...] | None:
         return answer(self._writer, scope, record_id, turn, text, now=self._clock())
@@ -2047,8 +2029,10 @@ class ForgetRequests:
         keep_account(self._writer, scope, record_id, account, now=self._clock())
 
     def confirm(self, scope: ScopeV1, record_id: str, turn: str, *,
+                series: tuple[str, ForgetSeriesV1] | None = None,
                 until: int | None = None) -> tuple[int, ...]:
-        return confirm(self._writer, scope, record_id, turn, until=until, now=self._clock())
+        return confirm(self._writer, scope, record_id, turn, series=series,
+                       until=until, now=self._clock())
 
     def consent(self, scope: ScopeV1, record_id: str, numbers: Sequence[int]) -> ConsentV1:
         return consent(self._writer, scope, record_id, numbers, now=self._clock())

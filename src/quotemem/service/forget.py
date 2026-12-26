@@ -913,6 +913,9 @@ class ForgetService:
                 session_id=request.client_session_id,
                 intent_key=admitted or request.intent_key, preview_key=request.intent_key,
                 outcome=outcome, before=before, asked_at=asked_at, enforces=enforces,
+                owe=lambda stones, spans: self.series.owe_review(
+                    scope, self._scope(request.user_id)[1], request.user_id,
+                    request.client_session_id, request.memory_id, stones, spans),
                 unread=unread)
             # What the prepare judged and kept stays found under the names this
             # forget stamped.
@@ -1059,7 +1062,8 @@ class ForgetService:
             status=INCOMPLETE, request_digest=digest,
             controller_run_id=outcome.controller_run_id, receipt_ref=receipt_ref,
             receipt=outcome.receipt, scope_state=scope_state, remains=remains,
-            account=account.public)
+            account=account.public.model_copy(update={
+                "review_pending": self.series.reviewing(scope, request.memory_id)}))
 
     def _memory_ended(
         self, scope: ScopeV1, request: MemoryForgetRequestV1, record: str,
@@ -1170,6 +1174,10 @@ class ForgetService:
                        request_id=request.request_id, scope_id=scope.scope_id,
                        received_text=original, span=(0, len(original.encode())))
             request = request.model_copy(update={"request_key": key})
+        if (turn_id is not None and not self._writer.add_admission.idle(scope.scope_id)
+                and (key is None or self._checkpoint(scope, key) is None)):
+            # A new statement must see the result of an earlier save before closing its list.
+            raise QuoteMemError("delivery_busy", "An earlier message is still being saved")
         if registered_user(self._writer, scope.scope_id) is None:
             # Nothing was ever stored for this user: no request of theirs has a record, and
             # there is nothing it could match.
@@ -2043,7 +2051,7 @@ class ForgetService:
                         received_text=text, previous=request.previous, span=span)
 
         ledger = ledger_of(self._writer, self._now)
-        read = read_record(found, key, context, len(text.encode("utf-8")))
+        read = read_record(found, key, context, len(text.encode()), bind=store.bind_content)
         registered = registered_user(self._writer, scope.scope_id) is not None
         if read is not None and registered:
             # Kept before the caller can act on it: the turn's Add reads it here. A user

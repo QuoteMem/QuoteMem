@@ -24,12 +24,15 @@
 // the model, could read it): the hooks and the MCP server read the service's
 // own <data-dir>/token, or the file QUOTEMEM_TOKEN_FILE names. Codex runs new
 // hooks only after you trust them with /hooks.
+import { isUtf8 } from 'node:buffer';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { checkParents, removeFile } from './core/files.mjs';
+import { writeFileAtomic } from './core/lock.mjs';
 import { homeDir } from './core/proc.mjs';
-import { statements } from './toml.mjs';
+import { inlineStrings, statements } from './toml.mjs';
 
 export const HOOK_PATH = fileURLToPath(new URL('./hook.mjs', import.meta.url));
 export const SERVER_PATH = fileURLToPath(new URL('./server.mjs', import.meta.url));
@@ -48,6 +51,10 @@ const NOTIFY_BEGIN = '# >>> quotemem notify (managed by integrations/codex/insta
 const NOTIFY_END = '# <<< quotemem notify';
 const SERVER = ['mcp_servers', 'quotemem'];
 
+export function configFiles(home) {
+  return { hooksFile: path.join(home, 'hooks.json'), configFile: path.join(home, 'config.toml') };
+}
+
 /** Whether a hook command is one of ours (any install location). */
 export function isOurs(command) {
   return typeof command === 'string' && /integrations[\\/]+codex[\\/]+hook\.mjs/.test(command);
@@ -65,16 +72,24 @@ const tomlString = (text) => JSON.stringify(text);
 /**
  * The path of this Node to write into other programs' files: a link on PATH that leads to it
  * when there is one, else the file itself. Homebrew's /opt/homebrew/bin/node leads into the
- * folder of one version, which the next upgrade deletes; the link stays. A Node seen through
- * a linked folder is not such a link: fnm makes one of those for each shell.
+ * folder of one version, which the next upgrade deletes. For a keg-only formula the stable
+ * link is opt/<formula> itself. Other linked folders can belong to a single shell (fnm).
  */
 export function nodePath(env = process.env, exe = process.execPath) {
   try {
     const real = fs.realpathSync(exe);
+    const formula = path.resolve(path.dirname(real), '..', '..');
+    const cellar = path.dirname(formula);
+    const opt = path.basename(cellar) === 'Cellar'
+      ? path.join(path.dirname(cellar), 'opt', path.basename(formula), 'bin') : null;
     for (const dir of String(env.PATH ?? env.Path ?? '').split(path.delimiter)) {
+      if (!path.isAbsolute(dir)) continue;
       const file = path.join(dir, path.basename(exe));
-      if (!path.isAbsolute(dir) || !fs.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()) continue;
-      if (fs.existsSync(file) && fs.realpathSync(file) === real) return file;
+      try {
+        const link = fs.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink();
+        if (!link && path.resolve(dir) !== opt) continue;
+        if (fs.realpathSync(file) === real) return file;
+      } catch { /* An unreadable or broken entry does not rule out a later link. */ }
     }
   } catch { /* the file itself */ }
   return exe;
@@ -160,15 +175,15 @@ const at = (path, statement) => statement.path.length === path.length && under(p
  * What of a config.toml (its statements) a QuoteMem wrote, of any copy, by what it starts:
  * `server` and `notify`, each {command, script} or null. `own`: another quotemem server.
  */
-function writtenIn(list) {
+function writtenIn(list, table = SERVER) {
   const program = (command, script) => (/integrations[\\/]+codex[\\/]+(?:hook|server)\.mjs$/.test(script ?? '') ? { command, script } : null);
   const strings = (...path) => list.find((statement) => at(path, statement))?.strings ?? [];
-  const server = list.some((statement) => statement.header && at(SERVER, statement))
-    ? program(strings(...SERVER, 'command')[0], strings(...SERVER, 'args')[0]) : null;
+  const server = list.some((statement) => statement.header && at(table, statement))
+    ? program(strings(...table, 'command')[0], strings(...table, 'args')[0]) : null;
   return {
     server,
     notify: program(...strings('notify')),
-    own: server === null && list.some((statement) => under(SERVER, statement)),
+    own: server === null && list.some((statement) => under(table, statement)),
   };
 }
 
@@ -178,6 +193,40 @@ const isMark = (marks, line) => marks.includes(line.trim());
 function configHolds(text) {
   const { server, notify } = writtenIn(statements(text) ?? []);
   return Boolean(server || notify) || text.split('\n').some((line) => isMark([BEGIN, END, NOTIFY_BEGIN, NOTIFY_END], line));
+}
+
+/** Read only the MCP settings the installer owns. Codex may rewrite the table. */
+export function inspectServer(text, node) {
+  const list = statements(text);
+  if (!list) return { problem: 'is not valid TOML. Fix the file first' };
+  const entries = list.filter((item) => under(SERVER, item));
+  const { server, own } = writtenIn(list);
+  if (own) return {
+    present: true, problem: 'has a custom [mcp_servers.quotemem]. Review and move it first',
+  };
+  const env = Object.create(null);
+  for (const item of entries) {
+    if (item.path[2] !== 'env' || item.header) continue;
+    if (item.path.length === 4) env[item.path[3]] = item.strings[0];
+    else Object.assign(env, inlineStrings(text.split('\n').slice(item.from, item.to).join('\n')));
+  }
+  const block = mcpBlock(node);
+  const same = statements(block).every((expected) => {
+    if (expected.header || expected.path[2] === 'env') return true;
+    const actual = entries.find((item) => at(expected.path, item));
+    if (!actual) return false;
+    if (expected.strings.length) {
+      return JSON.stringify(actual.strings) === JSON.stringify(expected.strings);
+    }
+    const value = (source, line) => source.split('\n')[line].split('=')[1]?.split('#')[0].trim();
+    return value(text, actual.from) === value(block, expected.from);
+  });
+  const launches = list.filter((item) => item.header && item.path[0] === SERVER[0]
+    && item.path.length === SERVER.length && writtenIn(list, item.path).server).length;
+  return {
+    present: launches > 0, env, duplicate: launches > 1, misplaced: launches === 1 && !server,
+    current: server && same && env.QUOTEMEM_AUTO === '1',
+  };
 }
 
 /** `text` without the lines `drop(line, index)` names, and with `block` in the place of line `place`. */
@@ -238,13 +287,22 @@ export function mergeConfig(existing, node, { remove = false, notify = false } =
   return { text, notes };
 }
 
-function readText(file) {
+/** Read settings with an optional UTF-8 mark. Never merge lossy text. */
+export function readConfigText(file) {
+  let bytes;
   try {
-    return fs.readFileSync(file, 'utf8');
+    bytes = fs.readFileSync(file);
   } catch (error) {
     if (error.code === 'ENOENT') return null;
     throw error;
   }
+  if (bytes.includes(0) || !isUtf8(bytes)) {
+    // Removal can report a possible entry without merging the undecodable settings.
+    const holds = /quotemem/i.test(bytes.toString('latin1').replaceAll('\0', ''));
+    throw Object.assign(new Error(file + ' is not UTF-8 text. Save it as UTF-8 and try again.'),
+      { code: 'EILSEQ', path: file, holds });
+  }
+  return bytes.toString('utf8').replace(/^\uFEFF/, '');
 }
 
 // The file a path names, through any symlinks (a dotfile kept in a dotfiles
@@ -263,21 +321,6 @@ function realTarget(file) {
   return target;
 }
 
-// On Windows a rename over a file fails while another program (an antivirus
-// scan, an app reading its settings) has it open for a moment. Try again for
-// up to two seconds before giving up.
-function renameRetrying(from, to) {
-  for (let waited = 0; ; waited += 100) {
-    try {
-      fs.renameSync(from, to);
-      return;
-    } catch (error) {
-      if (process.platform !== 'win32' || !['EPERM', 'EACCES', 'EBUSY'].includes(error.code) || waited >= 2000) throw error;
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
-    }
-  }
-}
-
 /** Where the text a config file had without QuoteMem is kept (writeConfigFile). */
 export const backupOf = (file) => `${realTarget(file)}.quotemem.bak`;
 
@@ -290,12 +333,12 @@ export const backupOf = (file) => `${realTarget(file)}.quotemem.bak`;
  * 0644). A file that holds `text` already is left alone; `text` null deletes it.
  * @returns {{written: boolean, backup: string|null}} `backup`: the copy made now.
  */
-export function writeConfigFile(file, text, { mode = null, ours = () => false } = {}) {
-  const target = realTarget(file);
+function writeConfigFile(file, text, { mode = null, ours = () => false } = {}) {
   if (text === null) {
-    fs.rmSync(target, { force: true });
+    removeFile(file);
     return { written: true, backup: null };
   }
+  const target = realTarget(file);
   fs.mkdirSync(path.dirname(target), { recursive: true });
   let old = null;
   let bits = mode ?? 0o644;
@@ -310,20 +353,38 @@ export function writeConfigFile(file, text, { mode = null, ours = () => false } 
   let backup = null;
   if (old !== null && !ours(old.toString('utf8'))) {
     backup = backupOf(target);
-    fs.writeFileSync(backup, old, { mode: bits & 0o666 });
-    fs.chmodSync(backup, bits & 0o666);
+    writeFileAtomic(backup, old, { mode: bits & 0o666, busyMs: 2000 });
   }
-  const tmp = `${target}.quotemem-${process.pid}.tmp`;
-  try {
-    fs.writeFileSync(tmp, text, { mode: bits });
-    fs.chmodSync(tmp, bits);
-    renameRetrying(tmp, target);
-  } catch (error) {
-    try { fs.unlinkSync(tmp); } catch { /* none */ }
-    if (error.path === tmp) error.path = target;
-    throw error;
-  }
+  // A Windows app reading its settings can hold the target open for up to two seconds.
+  writeFileAtomic(target, text, { mode: bits, busyMs: 2000 });
   return { written: true, backup };
+}
+
+/**
+ * Apply the plan for one tool. Collect failures so every file left behind is named.
+ * Only an install writes through a link to a shared config.
+ */
+export function writeConfigFiles(entries, remove) {
+  const done = [];
+  const problems = [];
+  for (const { file, text, mode, mark, ours } of entries) {
+    try {
+      if (remove && text !== null) {
+        checkParents(file);
+        if (fs.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()) {
+          problems.push(`Could not remove QuoteMem from ${file} through a link.`);
+          continue;
+        }
+      }
+      done.push(writeConfigFile(file, text, {
+        mode, ours: ours ?? ((old) => Boolean(mark) && old.includes(mark)),
+      }));
+    } catch (error) {
+      if (!remove && text !== null) throw error;
+      problems.push(`Could not remove QuoteMem from ${file} (${error.code ?? 'error'}).`);
+    }
+  }
+  return { done, problems };
 }
 
 /**
@@ -334,9 +395,8 @@ export function writeConfigFile(file, text, { mode = null, ours = () => false } 
  */
 export function install({ codexHome, node = nodePath(), write = false, remove = false, notify = false }) {
   const lines = [];
-  const hooksFile = path.join(codexHome, 'hooks.json');
-  const configFile = path.join(codexHome, 'config.toml');
-  const hooksText = readText(hooksFile);
+  const { hooksFile, configFile } = configFiles(codexHome);
+  const hooksText = readConfigText(hooksFile);
   let hooksJson = null;
   if (hooksText !== null && hooksText.trim()) {
     try {
@@ -345,7 +405,7 @@ export function install({ codexHome, node = nodePath(), write = false, remove = 
       return { ok: false, file: hooksFile, lines: [`${hooksFile} is not valid JSON; fix it first (nothing was changed)`] };
     }
   }
-  const configText = readText(configFile);
+  const configText = readConfigText(configFile);
   const config = mergeConfig(configText, node, { remove, notify });
   if (config.problem) return { ok: false, file: configFile, lines: [`${config.problem} (nothing was changed)`] };
   const hooks = mergeHooks(hooksJson, node, { remove });
@@ -390,10 +450,9 @@ export function install({ codexHome, node = nodePath(), write = false, remove = 
     if (changes.length > 0) lines.push('', 'Run again with --write to apply.');
     return { ok: true, lines, file: configFile, kept, holds };
   }
-  for (const entry of changes) {
-    const { backup } = writeConfigFile(entry.file, entry.text, { ours: entry.ours });
-    if (backup) lines.push(`backup of the old file: ${backup}`);
-  }
+  const { done, problems } = writeConfigFiles(changes, remove);
+  if (problems.length) return { ok: false, file: configFile, holds, lines: problems };
+  for (const { backup } of done) if (backup) lines.push(`backup of the old file: ${backup}`);
   if (!remove) {
     lines.push(
       '',

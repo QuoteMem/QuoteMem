@@ -40,6 +40,7 @@ from quotemem.core.recall_snapshot import (
 from quotemem.core.snapshot_memo import ProjectionSnapshots, StoredSnapshot, remember_unit
 from quotemem.store.domain import DOMAIN_ADAPTERS, RevisionRowV2
 from quotemem.store.indexed import MAX_PAGE_SIZE, RevisionLinks
+from quotemem.store.opening import RowProgress, counted
 from quotemem.store.row_cache import sized_copy
 from quotemem.store.scope_heads import Postings, remember
 from quotemem.store.sealed_rows import is_sealed_version, open_row
@@ -172,7 +173,10 @@ class ColdRows:
     revision and keeps one decoding for its projection, its unit vector and a forget's walk.
     """
 
-    def __init__(self, writer: Writer | None = None) -> None:
+    def __init__(
+        self, writer: Writer | None = None, *, progress: RowProgress | None = None,
+    ) -> None:
+        self.progress = progress
         self.complete = False
         self.writer = writer
         self.epoch = writer.storage_epoch if writer is not None else None
@@ -204,8 +208,8 @@ class ColdRows:
             its stored text is not decoded: an empty list stands in its place.
         """
         assert self.writer is not None
-        return [(row["object_id"], self.record(row))
-                for row in self.writer.indexed_reader().cold_revisions()]
+        rows = self.writer.indexed_reader().cold_revisions()
+        return [(row["object_id"], self.record(row)) for row in counted(rows, self.progress)]
 
     def record(self, row: Row) -> Mapping[str, Any]:
         """Prove one revision's digest and return its snapshot's fields.
@@ -268,7 +272,7 @@ class ColdRows:
         memories: list[MemoryRowV2] = []
         scopes: dict[tuple[str, str], list[Row]] = {}
         with self.snapshots.projecting():
-            for raw in rows("item"):
+            for raw in counted(rows("item"), self.progress):
                 item = strict_row("item", raw)
                 memories.append(
                     MemoryRowV2.from_rows(item, version_chain(item, self.rows.get), carried),

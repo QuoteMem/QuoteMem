@@ -95,6 +95,7 @@ a result stored before is not counted again) and those refused once re-admission
 
 from __future__ import annotations
 
+import asyncio
 import contextvars
 import hashlib
 import itertools
@@ -102,6 +103,7 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterable
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from typing import Final, Literal, Protocol
 
@@ -113,8 +115,9 @@ from quotemem.core.add_outcome import AddOutcomeV1
 from quotemem.core.errors import ProviderAway, QuoteMemError, RecoveryInProgress
 from quotemem.core.identity import canonical_json, scope_id
 from quotemem.core.readmission import MAX_READMISSIONS, readmitted_request_id
-from quotemem.core.request_budget import RequestBudget, request_budget
+from quotemem.core.request_budget import RequestBudget, current_budget, request_budget
 from quotemem.ingestion.boundary import AddRequestV1
+from quotemem.ingestion.service import admitted_consent
 from quotemem.providers.egress_guard import texts_of
 
 MAX_RUNNING: Final = 64
@@ -191,6 +194,12 @@ class FollowupStore(Protocol):
         """Whether the user is being deleted."""
         ...
 
+    def on_erasure_end(
+        self, user_id: str, wake: Callable[[], None],
+    ) -> AbstractContextManager[bool]:
+        """Subscribe to the end of this user's erasure turns and report whether any remain."""
+        ...
+
     def completed_adds(self, requests: Iterable[AddCoordinate]) -> frozenset[AddCoordinate]:
         """Which of ``requests`` have a stored result."""
         ...
@@ -263,6 +272,8 @@ class AddFollowups:
         seconds: The budget of one wait of a background run (``WAIT_ROUNDS`` at most).
     """
 
+    on_end: Callable[[], None] | None = None
+    """Wake a reader of the running count after a completion, outside the lock."""
     hold: Callable[[], bool] | None = None
     """True while a failed run is not told (the agent service's spend cap;
     ``agent/serve.py``)."""
@@ -329,7 +340,7 @@ class AddFollowups:
                       and now < run.started + self._seconds * WAIT_ROUNDS]
         # A run that ended with a failure that is not final still comes first until its Add
         # is stored (a resend starts it again in its place), within its own waiting time.
-        life = self._life(request.user_id) if found else None
+        life = self.life(request.user_id) if found else None
         earlier = [run for other, run in found if run.of_life(life) and (
             run.state == "running" or not self._stored_key(other, run))]
         if not earlier:
@@ -479,7 +490,7 @@ class AddFollowups:
                 return True
         store = self.store
         epoch = None if store is None else store.erase_epoch(request.user_id)
-        life = self._life(request.user_id)
+        life = self.life(request.user_id)
         with self._lock:
             if key in self._runs or key in self._refused:
                 return True
@@ -605,7 +616,7 @@ class AddFollowups:
         store = self.store
         return store is not None and store.deleting(request.user_id)
 
-    def _life(self, user_id: str) -> int | None:
+    def life(self, user_id: str) -> int | None:
         """How often the user was erased; None when unread. Read outside the lock."""
         store = self.store
         try:
@@ -650,7 +661,7 @@ class AddFollowups:
                     *((other_key, other) for other_key, other in self._runs.items()
                       if other.state == "running"), *self._ended())
                     if other.seq < run.seq and other_key[:2] == key[:2]]
-            life = self._life(run.user_id) if earlier else None
+            life = self.life(run.user_id) if earlier else None
             earlier = [(other_key, other) for other_key, other in earlier if other.of_life(life)]
             running = any(other.state == "running" for _, other in earlier)
             if not running and all(self._stored_key(other_key, other)
@@ -671,11 +682,21 @@ class AddFollowups:
         """
         round_no = failures = pauses = 0
         while True:
-            if not run.of_life(self._life(run.user_id)):
+            if not run.of_life(self.life(run.user_id)):
                 raise QuoteMemError("consent_fenced", "The user was erased after this Add")
             budget = run.budget
             try:
-                with request_budget(budget):
+                with (request_budget(budget),
+                      admitted_consent(scope_id("user", run.user_id), run.life)):
+                    if run.overtaken and self.store is not None:
+                        # One turn can advance the erase epoch once per selected memory.
+                        ready = threading.Event()
+                        with self.store.on_erasure_end(run.user_id, ready.set) as busy:
+                            if busy:
+                                with budget.on_cancel(ready.set):
+                                    ready.wait(budget.remaining())
+                                budget.check()
+                                continue
                     return self._complete(request)
             except RecoveryInProgress as paused:
                 if not self._recovered(run, paused, pauses):
@@ -774,6 +795,8 @@ class AddFollowups:
             error=error, outcome={} if outcome is None else outcome.model_dump(),
             ms=round((time.monotonic() - run.began) * 1000), waits=held or stopped)
         run.ended.set()
+        if self.on_end is not None:
+            self.on_end()
 
     def _ended(self) -> list[tuple[FollowupKey, _Run]]:
         """Under the lock: the runs that ended with a failure that is not final, kept or told,
@@ -877,6 +900,8 @@ class FollowedDispatch:
         self._leave = leave
         """Gives up the attempt's place in the admission queue once a background run
         re-admits the Add."""
+        self._waiting = False
+        self._retry_life: int | None = None
 
     def step(self) -> bool:
         """The inner step; an Add a forget overtook is completed by its background run.
@@ -888,12 +913,25 @@ class FollowedDispatch:
                 resend after the start starts it); the refusal of an Add refused for good.
         """
         followups = self._followups
-        if not self._inner.accepted and followups.held_back(self._request):
-            raise QuoteMemError("delivery_busy",
-                                "An earlier Add of this session awaits its re-admission; retry")
+        life = None
+        if not self._inner.accepted:
+            # A deletion can finish before the first step reports its refusal.
+            if self._retry_life is None:
+                life = followups.life(self._request.user_id)
+            if followups.held_back(self._request):
+                raise QuoteMemError("delivery_busy",
+                                    "An earlier Add of this session awaits its re-admission; retry")
         try:
-            return self._inner.step()
+            with (nullcontext() if self._retry_life is None else admitted_consent(
+                    scope_id("user", self._request.user_id), self._retry_life)):
+                return self._inner.step()
         except QuoteMemError as error:
+            if (error.code == "erasure_in_progress" and life is not None
+                    and not self._inner.accepted and followups.store is not None
+                    and not followups.store.deleting(self._request.user_id)):
+                self._retry_life = life
+                self._waiting = True
+                return False
             if error.code != OVERTAKEN:
                 raise
             refusal = followups.refusal(self._request)
@@ -933,7 +971,32 @@ class FollowedDispatch:
         return self._reads()
 
     async def wait_for_change(self) -> None:
-        await self._inner.wait_for_change()
+        """Give a refused first reception one bounded wait outside the HTTP worker."""
+        store = self._followups.store
+        if not self._waiting or store is None:
+            await self._inner.wait_for_change()
+            return
+        self._waiting = False
+        ready = asyncio.Event()
+        loop = asyncio.get_running_loop()
+
+        def wake() -> None:
+            loop.call_soon_threadsafe(ready.set)
+
+        with store.on_erasure_end(self._request.user_id, wake) as busy:
+            if busy:
+                budget = current_budget()
+                with budget.on_cancel(wake) if budget else nullcontext():
+                    left = TRANSIENT_WAIT_MAX_SECONDS
+                    if budget is not None:
+                        left = min(left, budget.remaining())
+                    try:
+                        await asyncio.wait_for(ready.wait(), left)
+                    except TimeoutError:
+                        raise QuoteMemError(
+                            "erasure_in_progress", "A forget is still running") from None
+                    if budget is not None:
+                        budget.check()
 
     @property
     def accepted(self) -> bool:

@@ -32,6 +32,7 @@ from typing import TYPE_CHECKING, Final
 from quotemem.core import service_log
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.query import ScopeV1
+from quotemem.core.storage_faults import refused_for_now
 from quotemem.ingestion.finalize_freeze import finalize_action_time, prepare_inventory_base
 from quotemem.ingestion.finalize_heads import inspect_finalize_evidence_digest
 from quotemem.ingestion.finalize_receipts import inspect_finalize_receipts
@@ -158,12 +159,14 @@ def build_scope(
     """
     cutoff = writer.get_counter("commit_seq")
     now = finalize_action_time(clock)
-    receipts = inspect_finalize_receipts(
-        writer, scope, receipt_high_watermark=cutoff, check=check)
-    inspect_finalize_evidence_digest(
-        writer, scope, freeze_time=now, receipt_high_watermark=cutoff, check=check)
-    prepare_inventory_base(writer, scope, receipts, freeze_time=now, check=check)
-    completion_requests(writer, scope, receipts.past, check=check)
+    # This is one owner's working set. Its inventory must not evict its receipt proofs.
+    with writer.binding_memo().fitted():
+        receipts = inspect_finalize_receipts(
+            writer, scope, receipt_high_watermark=cutoff, check=check)
+        inspect_finalize_evidence_digest(
+            writer, scope, freeze_time=now, receipt_high_watermark=cutoff, check=check)
+        prepare_inventory_base(writer, scope, receipts, freeze_time=now, check=check)
+        completion_requests(writer, scope, receipts.past, check=check)
 
 
 def recent_scopes(
@@ -244,10 +247,10 @@ class AddReadIndexBuilder:
         return self._stopped.is_set() or self._stopping()
 
     def _ordinary(self, error: Exception) -> bool:
-        """Whether a build ended as builds do beside other work: the service stops, or the
-        scope kept changing."""
-        return self._ending() or isinstance(error, QuoteMemError) and (
-            error.code in _CHANGED or error.code == "delivery_busy")
+        """Whether a stop, a temporary refusal or changing rows interrupted the build."""
+        return self._ending() or refused_for_now(error) or (
+            isinstance(error, QuoteMemError)
+            and (error.code in _CHANGED or error.code == "delivery_busy"))
 
     def _check(self) -> None:
         if self._ending():

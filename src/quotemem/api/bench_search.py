@@ -843,11 +843,13 @@ class SearchUseCase:
         ):
             raise QuoteMemError("invalid_request", "Search requires an exact user identity")
         scope = ScopeV1(scope_kind="user", scope_id=scope_id("user", request.user_id))
-        with self._searched_lock:
-            self._searched.pop(scope.scope_id, None)
-            self._searched[scope.scope_id] = time.monotonic()
-            while len(self._searched) > MAX_SEARCHED_SCOPES:
-                del self._searched[next(iter(self._searched))]
+        # Only a user's Search asks later Adds to prepare the next reading.
+        if self._keeps_query and not _BENCH_RANKING.get():
+            with self._searched_lock:
+                self._searched.pop(scope.scope_id, None)
+                self._searched[scope.scope_id] = time.monotonic()
+                while len(self._searched) > MAX_SEARCHED_SCOPES:
+                    del self._searched[next(iter(self._searched))]
         mode = search_mode(self._profile, request.as_of)
         if self._interactive is not None:
             delivery = DeadlineDelivery(

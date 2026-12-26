@@ -11,12 +11,12 @@ into ``incomplete``, never the reverse.
 from __future__ import annotations
 
 import hashlib
-import logging
 import threading
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Final
 
+from quotemem.core import service_log
 from quotemem.forget_kernel.api import (
     ConfirmContext,
     Needle,
@@ -51,7 +51,6 @@ if TYPE_CHECKING:
         Veto,
     )
 
-LOG: Final = logging.getLogger("quotemem.forget_kernel")
 FAMILY: Final = "forget_needles:"
 """The Control family holding each plan's sealed needle set."""
 KEPT_PLANS: Final = 1024
@@ -154,9 +153,8 @@ class Kernel:
         try:
             store.write_control(needle_key(facts.scope_id, facts.plan_ref),
                                 builder.sealed(store.bind_content))
-        except Exception:  # the prepare goes on; this process keeps the needles
-            LOG.warning("forget kernel: the needle set of plan %s was not stored",
-                        facts.plan_ref, exc_info=True)
+        except Exception as error:  # This process keeps the needles.
+            service_log.fault(service_log.Place.FORGET_RECHECK, error, file=Kernel)
         self._keep(facts.plan_ref, _Plan(facts.scope_kind, facts.scope_id, facts.read_seq,
                                          builder.needles, builder.kept,
                                          builder.referents, builder.offered))
@@ -219,7 +217,8 @@ class Kernel:
                                      for span in request.kept_values)
         verdict, _ = check_plan(context, judged(plan.needles), surfaces,
                                 plan.scope_kind, g_policy=self.g_policy)
-        self.last[request.plan_ref] = verdict
+        if request.site != "conversation_preview":
+            self.last[request.plan_ref] = verdict
         return verdict
 
     def authority(self, request: VerdictInput, old: bool) -> Veto:
@@ -227,7 +226,8 @@ class Kernel:
         A clear one still names the memories that give the day of what went as their own."""
         from quotemem.service.forget_hooks import Veto
 
-        verdict = self.check(request) if request.site in FINAL_SITES else None
+        check = request.site in FINAL_SITES or request.site == "conversation_preview"
+        verdict = self.check(request) if check else None
         if verdict is None or verdict.clear:
             return Veto(clear=False) if not old else Veto(
                 remains=() if verdict is None else _remains(verdict))

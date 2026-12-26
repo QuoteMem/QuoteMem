@@ -31,7 +31,9 @@ from quotemem.core.early_check import (
 )
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.extraction_output import (
+    ENGLISH_SCHEMA_ID,
     EXTRACT_V12_SCHEMA_ID,
+    EnglishStatementV1,
     ExtractOutputV12,
     ExtractReplyRefused,
     advertise_extract_v12,
@@ -167,7 +169,7 @@ class InferenceRequest(StrictModel):
     ``core/pool_rerank.py``, its conflict check, ``core/conflict_judge.py``, its reader
     note, ``core/reader_note.py``, the ``agent`` mode's forget picks,
     ``service/forget_statement.py``, the name check, ``core/name_check.py``, its question about
-    names in small letters, ``core/plain_names.py``, the early check,
+    names in small letters, the English statement question, the early check,
     ``core/early_check.py``, the extraction
     supplement, ``core/extraction_supplement.py``, and the session rollup,
     ``core/session_rollup.py``)."""
@@ -198,14 +200,16 @@ class InferenceRequest(StrictModel):
                                     EFFECT_SCHEMA_ID,
                                     EARLY_CHECK_SCHEMA_ID,
                                     EARLY_WORD_SCHEMA_ID, NAME_CHECK_SCHEMA_ID,
-                                    PLAIN_NAMES_SCHEMA_ID, PARSE_SCHEMA_ID, SCREEN_SCHEMA_ID})
+                                    PLAIN_NAMES_SCHEMA_ID, ENGLISH_SCHEMA_ID,
+                                    PARSE_SCHEMA_ID, SCREEN_SCHEMA_ID})
             or (self.purpose == "extract"
                 and self.schema_id in {EXTRACT_V12_SCHEMA_ID, ROLLUP_SCHEMA_ID})
         ):
             raise QuoteMemError(
                 "binding_mismatch",
                 "Only Search's premise, re-rank and conflict checks, its reader note, the"
-                " agent mode's forget picks, name check, name question and forget questions, the"
+                " agent mode's forget picks, name check, name and forget questions, the"
+                " English statement question, the"
                 " early check,"
                 " the extraction supplement and the session rollup go without reasoning",
             )
@@ -733,6 +737,11 @@ register_output(
 register_output(
     "judge", PLAIN_NAMES_SCHEMA_ID, PlainNamesReplyV1, advertise_plain_names,
     json_decoder(PlainNamesReplyV1, distinct_keys=True),
+)
+register_output(
+    "judge", ENGLISH_SCHEMA_ID, EnglishStatementV1,
+    lambda _: strict_model_schema(EnglishStatementV1),
+    json_decoder(EnglishStatementV1, distinct_keys=True),
 )
 
 # Search's premise judge (core/premise_judge): one strict verdict per vote.

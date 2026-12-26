@@ -194,9 +194,11 @@ export class OpenCodeMemory {
     this.runtime = runtime;
     this.memory = new HookMemory({
       settings, log, host: HOST, label: LABEL, env, listFolder: true, keepsTranscript: true,
+      mcpInstructions: true,
     });
     // HookMemory starts its flusher with this process's execPath; route it
     // through the runtime chosen here.
+    this.send = this.memory.flush.bind(this.memory);
     this.memory.flush = () => this.flush();
     this.forgetToolWaitMs = FORGET_TOOL_WAIT_MS;
     this.sessions = new Map();
@@ -227,7 +229,7 @@ export class OpenCodeMemory {
       if (s.used) queued += this.memory.endSync({ session: id });
     }
     if (queued > 0) this.log.debug('queued', { count: queued });
-    if (this.runtime) this.memory.queue.startFlusher({ env: this.env, execPath: this.runtime, sync: true });
+    if (this.runtime) this.send({ execPath: this.runtime, sync: true });
     return queued;
   }
 
@@ -266,7 +268,7 @@ export class OpenCodeMemory {
   /** Start sending the disk queue: a detached sender, else an in-process one. */
   flush() {
     try {
-      if (this.runtime) return this.memory.queue.startFlusher({ env: this.env, execPath: this.runtime });
+      if (this.runtime) return this.send({ execPath: this.runtime });
       if (this.closed) return false;
       return this.pumpInProcess();
     } catch (error) {

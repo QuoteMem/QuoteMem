@@ -215,6 +215,8 @@ class ExtractionContext:
         request_parses (Mapping[str, tuple[SentenceParse, ...]]): By source id, the request
             parse of the sentences the request readers picked in the fresh user sources
             (``forget_hooks.add_parsed``), which admission reads; empty without the parse.
+        has_entities: Check for subjects outside the catalog at the owner pin. Only grounding
+            an incomplete reply needs this lookup. Replaying its declarations does not.
     """
 
     scope_id: str
@@ -228,6 +230,7 @@ class ExtractionContext:
     forgotten: tuple[str, ...] = ()
     request_parses: Mapping[str, tuple[SentenceParse, ...]] = field(
         default_factory=dict[str, tuple[SentenceParse, ...]], compare=False)
+    has_entities: Callable[[], bool] = field(kw_only=True, compare=False, repr=False)
     _sources: dict[str, RenderedSource] = field(init=False, repr=False, compare=False)
     _memories: dict[str, ContextMemory] = field(init=False, repr=False, compare=False)
 
@@ -851,6 +854,7 @@ def build_context(
     return ExtractionContext(
         scope_id, unit, sources, catalog, bindings, memories, record,
         None if newest is None else prior_rollup(newest.snapshot.statement), _forgotten(view),
+        has_entities=lambda: bool(view.entities()),
     )
 
 
@@ -1140,7 +1144,8 @@ def reconstruct_context(
         raise _context_mismatch()
     check_valid()
     return ExtractionContext(view.scope_id, unit, sources, catalog, bindings, memories, record,
-                             _recorded_rollup(view, record.rollup, withdrawn), _forgotten(view))
+                             _recorded_rollup(view, record.rollup, withdrawn), _forgotten(view),
+                             has_entities=lambda: bool(view.entities()))
 
 
 @dataclass(frozen=True, slots=True)

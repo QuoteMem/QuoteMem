@@ -7,6 +7,7 @@ from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Final, Literal
 
+from quotemem.core import privacy_epoch
 from quotemem.core.entities import USER
 from quotemem.core.forget_left import (
     _MODIFIERS,  # pyright: ignore[reportPrivateUsage]
@@ -183,16 +184,25 @@ class Outcome:
     losses: tuple[Finding, ...] = ()
 
 
+@privacy_epoch.derived
+def _match_kind(value: str) -> Literal["amount", "code", "tokens"]:
+    """Classify the requested value once for all the places checked for it."""
+    if (any(c.isdigit() for c in value) and date_or_amount(value)
+            and any(currency_anchors(value))):
+        return "amount"
+    return "code" if is_code(value) else "tokens"
+
+
 def _shows(value: str, text: str) -> bool:
     """Use the same token and code boundaries as the statement reader."""
     if not value or not text:
         return False
     if value == text:
         return True
-    if (any(c.isdigit() for c in value) and date_or_amount(value)
-            and any(currency_anchors(value))):
+    kind = _match_kind(value)
+    if kind == "amount":
         return any(value_shown(value, piece) for piece in text.split(_GAP))
-    if is_code(value):
+    if kind == "code":
         return bool(code_forms(value, text))
     # A withheld gap is never a join, even for tokenized matching.
     return any(token_contained(value, piece) for piece in text.split(_GAP))

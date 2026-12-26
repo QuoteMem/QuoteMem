@@ -19,18 +19,20 @@ function downloading(news, { age = 0 } = {}) {
     fs.utimesSync(file, at, at);
   };
   write(news, age);
-  return { env: { HOME: home, USERPROFILE: home }, write, end: () => fs.rmSync(file) };
+  return { env: { HOME: home, USERPROFILE: home }, write, end: () => fs.unlinkSync(file) };
 }
 const NEWS = { name: 'model.gguf', source: 'ModelScope', received: 5, size: 20, rate: 2.5, retry_in: null, text: 'Downloading.' };
 
 test('a download is told while its file is fresh, and nothing else is taken for one', () => {
   const told = { name: 'model.gguf', source: 'ModelScope', received: 5, size: 20, rate: 2.5, retryIn: null, text: 'Downloading.' };
-  assert.deepEqual(modelDownload(downloading(NEWS).env), told);
+  const fresh = downloading(NEWS);
+  assert.deepEqual(modelDownload(fresh.env), told);
+  fresh.end();
+  assert.equal(modelDownload(fresh.env), null);
   assert.equal(modelDownload(downloading(NEWS, { age: 60 }).env), null, 'left by a program that was ended');
   for (const bad of ['', '[]', '{', '{"name": 1}', JSON.stringify({ ...NEWS, size: 0 }), JSON.stringify({ ...NEWS, text: 'x'.repeat(5000) })]) {
     assert.equal(modelDownload(downloading(bad).env), null, bad.slice(0, 20));
   }
-  assert.equal(modelDownload({ HOME: tempDir('qm-none-') }), null);
 });
 
 test('a wait goes on while the download has news, and counts anew after the last', async () => {

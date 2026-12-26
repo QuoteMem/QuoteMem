@@ -22,12 +22,21 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 
-import { DEFAULT_URL, EARLIER_DEFAULT_PORT, isEarlierDefaultUrl } from '../core/autostart.mjs';
+import { writeFileAtomic } from '../core/lock.mjs';
+import { removeDirectory } from '../core/files.mjs';
+import {
+  DEFAULT_URL, EARLIER_DEFAULT_PORT, isEarlierDefaultUrl, setAddress,
+} from '../core/autostart.mjs';
 import { homeDir } from '../core/proc.mjs';
+import { sameService } from '../core/listener.mjs';
+import { serviceTokenFile } from '../core/token.mjs';
 
 import {
-  backupOf, install as codexInstall, nodePath, programOf, startsHere, writeConfigFile,
+  backupOf, configFiles, inspectServer, install as codexInstall, isOurs as codexHook,
+  mergeHooks, nodePath, programOf, readConfigText as readText,
+  startsHere, writeConfigFiles,
 } from '../codex/install.mjs';
 import { hostEnv } from '../core/config.mjs';
 import { stateFolders } from '../core/folders.mjs';
@@ -54,23 +63,17 @@ function hookCommand(node, host, event) {
   return `${commandPath(node)} ${commandPath(HOOK_RUNNER)} ${host} ${event}`;
 }
 
-function readText(file) {
+function readJsonFile(file, syntax = 'is not valid JSON; fix it first (nothing was changed)') {
   try {
-    return fs.readFileSync(file, 'utf8');
+    const text = readText(file);
+    if (text === null || !text.trim()) return { value: null };
+    return { value: JSON.parse(text) };
   } catch (error) {
-    if (error.code === 'ENOENT') return null;
-    throw error;
-  }
-}
-
-function readJsonFile(file) {
-  const text = readText(file);
-  if (text === null || !text.trim()) return { value: null };
-  try {
-    // Notepad saves UTF-8 with a byte order mark, which JSON.parse refuses.
-    return { value: JSON.parse(text.replace(/^\uFEFF/, '')) };
-  } catch {
-    return { code: 'not-json', problem: `${file} is not valid JSON; fix it first (nothing was changed)`, file };
+    if (!(error instanceof SyntaxError) && error.code !== 'EILSEQ') throw error;
+    const problem = error.code === 'EILSEQ' ? error.message : `${file} ${syntax}`;
+    return {
+      code: 'not-json', problem, file, holds: error.holds, undecodable: error.code === 'EILSEQ',
+    };
   }
 }
 
@@ -178,7 +181,7 @@ function withoutMcp(file, config) {
 /** The text of a file QuoteMem was taken out of; null (delete it) when it holds nothing and was not there before. */
 function leftOver(file, value) {
   const empty = Object.entries(value).every(([key, item]) => key === 'version' || (isPlainObject(item) && Object.keys(item).length === 0));
-  return empty && readText(backupOf(file)) === null ? null : json(value);
+  return empty && !fs.statSync(backupOf(file), { throwIfNoEntry: false }) ? null : json(value);
 }
 
 // Where each desktop app keeps its settings, in the order they are tried.
@@ -239,15 +242,17 @@ const isDir = (dir) => {
  */
 export function appFile(tool, options = {}) {
   const candidates = appCandidates(tool, options);
-  const found = candidates.find((c) => c.file && readText(c.file) !== null) ?? candidates.find((c) => isDir(c.dir));
+  const found = candidates.find((c) => c.file && fs.statSync(c.file, { throwIfNoEntry: false }))
+    ?? candidates.find((c) => isDir(c.dir));
   return found ? { dir: found.dir, file: found.file } : null;
 }
 
 // The parsed file, or a reason it must not be rewritten ({code, problem, file}). The setup page has
 // its own words for each code (setup-ui/setup.js, `app-<code>`).
 function readMcpConfig(file) {
-  const read = readJsonFile(file);
-  if (read.problem) return { code: 'not-json', problem: `${file} is not plain JSON (comments or trailing commas?), so it is not rewritten`, file };
+  const read = readJsonFile(file,
+    'is not plain JSON (comments or trailing commas?), so it is not rewritten');
+  if (read.problem) return read;
   if (read.value !== null && !isPlainObject(read.value)) return { code: 'not-object', problem: `${file} does not hold a JSON object, so it is not rewritten`, file };
   if (read.value?.mcpServers !== undefined && !isPlainObject(read.value.mcpServers)) {
     return { code: 'bad-servers', problem: `${file} has an "mcpServers" that is not an object, so it is not rewritten`, file };
@@ -265,26 +270,38 @@ export function connectedFile(env = process.env, platform = process.platform) {
   return path.join(homeDir(env, platform), '.quotemem', 'connected.json');
 }
 
-export function readConnected(env = process.env, platform = process.platform) {
-  const read = readJsonFile(connectedFile(env, platform));
-  const apps = isPlainObject(read.value) && Array.isArray(read.value.apps) ? read.value.apps : [];
-  return apps.filter((a) => isPlainObject(a) && typeof a.tool === 'string' && typeof a.file === 'string');
+/**
+ * The recorded entries, and what is wrong with the list. A lost or truncated list can be
+ * rebuilt; an `undecodable` one can still hold custom paths, so nothing may rewrite it.
+ */
+function readConnected() {
+  const file = connectedFile();
+  const read = readJsonFile(file);
+  const rows = isPlainObject(read.value) && Array.isArray(read.value.apps) ? read.value.apps : [];
+  const apps = rows.filter((a) => isPlainObject(a)
+    && typeof a.tool === 'string' && typeof a.file === 'string');
+  const malformed = read.value !== null && (!Array.isArray(read.value?.apps)
+    || apps.length !== rows.length);
+  return {
+    file, apps, undecodable: Boolean(read.undecodable),
+    problem: read.problem ?? (malformed
+      ? `${file} has invalid installation records. Check the file` : null),
+  };
 }
 
-function saveConnected(apps, env, platform) {
-  const file = connectedFile(env, platform);
-  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  const tmp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, json({ version: 1, apps }), { mode: 0o600 });
-  fs.renameSync(tmp, file);
+function saveConnected(file, apps) {
+  writeFileAtomic(file, json({ version: 1, apps }));
 }
 
 // Record (or, with `remove`, forget) one written file.
-function noteConnected({ tool, file, node, remove }, env = process.env, platform = process.platform) {
-  const records = readConnected(env, platform);
-  const others = records.filter((a) => !(a.tool === tool && samePath(a.file, file, platform)));
-  if (!remove) saveConnected([...others, { tool, file, command: node, written: new Date().toISOString() }], env, platform);
-  else if (others.length < records.length) saveConnected(others, env, platform);
+function noteConnected(list, { tool, file, node, remove, rule }) {
+  if (list.undecodable) return;
+  const others = list.apps.filter((a) =>
+    !(a.tool === tool && samePath(a.file, file, process.platform)));
+  if (!remove) {
+    others.push({ tool, file, command: node, rule, written: new Date().toISOString() });
+  } else if (others.length === list.apps.length) return;
+  saveConnected(list.file, others);
 }
 
 // ------------------------------------------------------------ WorkBuddy rule
@@ -315,23 +332,26 @@ export function workbuddyRuleFile(mcpFile) {
 
 /** Whether the rule file is missing, ours as written, or another file. */
 export function workbuddyRuleState(file) {
-  const text = readText(file);
-  if (text === null) return 'missing';
-  return text.replace(/\r\n/g, '\n') === WORKBUDDY_RULE ? 'ours' : 'other';
+  try {
+    const text = readText(file);
+    if (text === null) return 'missing';
+    return text.replace(/\r\n/g, '\n') === WORKBUDDY_RULE ? 'ours' : 'other';
+  } catch (error) {
+    if (error.code === 'EILSEQ') return 'other';
+    throw error;
+  }
 }
 
 /** `plan` with the WorkBuddy rule written (or, with `remove`, taken out while unchanged). */
-function withWorkbuddyRule(plan, file, { remove, write }) {
+function withWorkbuddyRule(plan, file, remove) {
   const state = workbuddyRuleState(file);
   const lines = [];
   const files = [...(plan.files ?? [])];
-  let drop = false;
   if (remove && plan.kept) {
     // The rule goes with the entry of the copy that keeps it.
   } else if (remove) {
     if (state === 'ours') {
-      drop = true;
-      lines.push(`${write ? 'Removed' : '[dry run] would remove'} the QuoteMem rule ${file}.`);
+      files.push({ file, text: null });
     } else if (state === 'other') {
       lines.push(`${file} was not written by this QuoteMem (or was changed since), so it is kept.`);
     }
@@ -343,12 +363,9 @@ function withWorkbuddyRule(plan, file, { remove, write }) {
   }
   return {
     ...plan,
+    rule: !remove && state !== 'other',
     lines: [...(plan.lines ?? []), ...lines],
     files,
-    holds: drop,
-    after: () => {
-      if (drop) fs.rmSync(file, { force: true });
-    },
   };
 }
 
@@ -356,14 +373,22 @@ function withWorkbuddyRule(plan, file, { remove, write }) {
 function desktopPlan(tool, options) {
   const plan = mcpPlan(tool, options);
   if (tool !== 'workbuddy' || plan.problem) return plan;
-  const { args, write } = options;
+  if (options.blank) {
+    if (plan.record && options.rule) plan.files.push({
+      file: workbuddyRuleFile(plan.record), whole: true, text: WORKBUDDY_RULE,
+      mark: '<!-- Added by QuoteMem.', rule: true,
+    });
+    return plan;
+  }
+  const { args } = options;
   const found = args.file ? { file: path.resolve(args.file) } : appFile(tool);
   if (!found?.file) return plan;
-  return withWorkbuddyRule(plan, workbuddyRuleFile(found.file), { remove: Boolean(args.remove) || args.rule === false, write });
+  const remove = Boolean(args.remove) || args.rule === false;
+  return withWorkbuddyRule(plan, workbuddyRuleFile(found.file), remove);
 }
 
 /** The plan for a desktop app that takes the MCP entry in a JSON file. */
-function mcpPlan(tool, { node, args, write }) {
+function mcpPlan(tool, { node, args, write, blank }) {
   const platform = process.platform;
   const entry = desktopEntry(node, { type: tool === 'workbuddy' });
   const name = APP_NAMES[tool];
@@ -375,7 +400,7 @@ function mcpPlan(tool, { node, args, write }) {
     const text = [...lines, 'Install and start it once, then run this again; or add this entry in its MCP settings:', snippet(entry)];
     return write ? { code: 'not-found', problem: `${text.join('\n')}\n(nothing was changed)` } : { lines: text, files: [] };
   }
-  const config = readMcpConfig(found.file);
+  const config = blank ? { value: null } : readMcpConfig(found.file);
   if (config.problem) {
     if (args.remove) return { ...config, problem: `${config.problem}; remove the "quotemem" entry by hand` };
     const text = [config.problem, `Add this entry in ${name}'s MCP settings instead:`, snippet(entry)];
@@ -389,7 +414,10 @@ function mcpPlan(tool, { node, args, write }) {
     const backup = backupOf(found.file);
     return {
       lines: [`The "quotemem" entry is taken out of ${found.file}; restart ${name}.`,
-        ...(readText(backup) !== null ? [`${backup} keeps the file as it was before QuoteMem changed it (with any "quotemem" entry you had then).`] : [])],
+        ...(fs.statSync(backup, { throwIfNoEntry: false }) ? [
+          `${backup} keeps the file as it was before QuoteMem changed it`
+          + ' (with any "quotemem" entry you had then).',
+        ] : [])],
       files: [{ file: found.file, text: withoutMcp(found.file, config.value), mark: DESKTOP_DESCRIPTION }],
       record,
     };
@@ -400,7 +428,8 @@ function mcpPlan(tool, { node, args, write }) {
       ...APP_NEXT[tool],
       'The model saves what you want remembered with quotemem_add and searches with quotemem_search.',
     ],
-    files: [{ file: found.file, text: json(mergeMcp(config.value, entry)), mark: DESKTOP_DESCRIPTION }],
+    files: [{ file: found.file, text: json(mergeMcp(config.value, entry)),
+      mark: DESKTOP_DESCRIPTION, server: entry }],
     record,
   };
 }
@@ -434,6 +463,7 @@ function cursorRemovePlan({ hooksFile, mcpFile, hooks, mcp }) {
     lines.push(keptEntry(mcpFile));
   }
   if (files.length === 0 && lines.length === 0) lines.push('Cursor has no QuoteMem hooks or entry from this QuoteMem; nothing to remove.');
+  if (!kept) lines.push('If you no longer use QuoteMem in Cursor, remove the rule you copied to .cursor/rules/quotemem.mdc in each project. Keep any edits you need.');
   return { lines, files, record: mcpFile, kept };
 }
 
@@ -443,7 +473,10 @@ function cursorRemovePlan({ hooksFile, mcpFile, hooks, mcp }) {
  */
 function wholeRemovePlan(files, { record, folders = [] }) {
   const found = files.filter((entry) => readText(entry.file)?.includes(entry.mark));
-  if (found.length === 0) return { lines: [`${path.dirname(record)} holds nothing QuoteMem wrote; nothing to remove.`], files: [], record };
+  if (found.length === 0) return {
+    lines: [`${path.dirname(record)} holds nothing QuoteMem wrote; nothing to remove.`],
+    files: [], record, folders,
+  };
   const program = found.map((entry) => programOf(readText(entry.file))).find(Boolean);
   if (program && !startsHere(program, SCRIPTS)) {
     return { lines: [`${path.dirname(record)}: its files start another QuoteMem (${program.script}), so they are kept.`], files: [], record, kept: true };
@@ -452,13 +485,22 @@ function wholeRemovePlan(files, { record, folders = [] }) {
 }
 
 /** Remove the folders that are empty, in this order. */
-function dropEmpty(folders) {
+function dropEmpty(folders, problems) {
   for (const dir of folders) {
-    try { fs.rmdirSync(dir); } catch { /* it holds something, or is gone */ }
+    try {
+      removeDirectory(dir);
+    } catch (error) {
+      if (!['ENOTEMPTY', 'EEXIST'].includes(error.code)) {
+        problems.push(`Could not remove folder ${dir} (${error.code ?? 'error'}).`);
+      }
+    }
   }
 }
 
-const APP_NAMES = { workbuddy: 'WorkBuddy', 'claude-desktop': 'Claude Desktop', 'cherry-studio': 'Cherry Studio', cursor: 'Cursor' };
+const APP_NAMES = {
+  workbuddy: 'WorkBuddy', 'claude-desktop': 'Claude Desktop',
+  'cherry-studio': 'Cherry Studio', cursor: 'Cursor',
+};
 const APP_NEXT = {
   workbuddy: ['Then in WorkBuddy open Settings > MCP, click Trust for quotemem, and restart WorkBuddy.'],
   'claude-desktop': ['Then quit Claude Desktop fully (also from the tray) and start it again.'],
@@ -498,14 +540,13 @@ function envHint(tool) {
 }
 
 // ------------------------------------------------------------------ tools
-// Each plan returns {lines, files, record?, kept?, holds?, folders?}, or {problem, file}
+// Each plan returns {lines, files, record?, kept?, folders?}, or {problem, file}
 // when `file` cannot be changed:
 //   files: [{file, text, mode?, mark?, whole?}]; `text` null deletes the file.
 //     `mark`: what a text holds that QuoteMem wrote (it needs no backup); a
 //     `whole` file is QuoteMem's alone, so one without the mark is not replaced.
 //   record: the file noted in connected.json; `kept`: a removal left it as
-//     another copy of QuoteMem wrote it, so its note stays; `holds`: it takes
-//     out something besides `files`.
+//     another copy of QuoteMem wrote it, so its note stays.
 //   folders: QuoteMem's own folders, removed when a removal leaves them empty.
 // `args(file)`: the options that name a recorded file again. `leave`: how the
 // tool itself removes a plugin that it installed.
@@ -549,8 +590,16 @@ const TOOLS = {
   codex: {
     summary: 'Codex CLI hooks and MCP server, written into ~/.codex',
     args: (file) => ({ 'codex-home': path.dirname(file) }),
-    run({ write, node, args }) {
-      const codexHome = path.resolve(args['codex-home'] ?? process.env.CODEX_HOME ?? path.join(homeDir(), '.codex'));
+    run({ write, node, args, blank }) {
+      const codexHome = path.resolve(args['codex-home'] ?? process.env.CODEX_HOME
+        ?? path.join(homeDir(), '.codex'));
+      if (blank) {
+        const { hooksFile, configFile } = configFiles(codexHome);
+        return { record: configFile, files: [
+          { file: hooksFile, text: json(mergeHooks(null, node)), hook: codexHook },
+          { file: configFile, inspect: (text) => inspectServer(text, node) },
+        ] };
+      }
       const remove = Boolean(args.remove);
       const result = codexInstall({ codexHome, node, write, remove });
       const lines = [...result.lines];
@@ -590,15 +639,16 @@ const TOOLS = {
     // Cursor's CLI does not pass its own environment to the MCP server it
     // starts: only ~/.quotemem/env reaches it.
     args: () => ({}),
-    plan({ node, args }) {
+    plan({ node, args, blank }) {
       const dir = path.join(homeDir(), '.cursor');
       const hooksFile = path.join(dir, 'hooks.json');
       const mcpFile = path.join(dir, 'mcp.json');
-      const hooks = readJsonFile(hooksFile);
-      const mcp = readJsonFile(mcpFile);
+      const hooks = blank ? {} : readJsonFile(hooksFile);
+      const mcp = blank ? {} : readJsonFile(mcpFile);
       if (hooks.problem ?? mcp.problem) return hooks.problem ? hooks : mcp;
       if (args.remove) return cursorRemovePlan({ hooksFile, mcpFile, hooks: hooks.value, mcp: mcp.value });
       const timeouts = { sessionStart: 5, beforeSubmitPrompt: 15, afterAgentResponse: 5, stop: 5, sessionEnd: 5 };
+      const server = { command: node, args: [HOOK_RUNNER, 'mcp'] };
       const ours = Object.fromEntries(Object.entries(timeouts).map(([event, timeout]) => [event, { command: hookCommand(node, 'cursor', event), timeout }]));
       return {
         lines: [
@@ -610,8 +660,9 @@ const TOOLS = {
           ...shellOnlyWarning(),
         ],
         files: [
-          { file: hooksFile, text: json(mergeCursorHooks(hooks.value, ours)), mark: OWN_MARK },
-          { file: mcpFile, text: json(mergeMcp(mcp.value, { command: node, args: [HOOK_RUNNER, 'mcp'] })), mark: OWN_MARK },
+          { file: hooksFile, text: json(mergeCursorHooks(hooks.value, ours)),
+            mark: OWN_MARK, hook: isOurs },
+          { file: mcpFile, text: json(mergeMcp(mcp.value, server)), mark: OWN_MARK, server },
         ],
         record: mcpFile,
       };
@@ -703,14 +754,18 @@ const TOOLS = {
   devin: {
     summary: 'Devin hooks in the project\'s .devin/hooks.v1.json',
     args: (file) => ({ project: path.dirname(path.dirname(file)) }),
-    plan({ node, project, args }) {
+    plan({ node, project, args, blank }) {
       const file = path.join(project, '.devin', 'hooks.v1.json');
-      const existing = readJsonFile(file);
+      const existing = blank ? {} : readJsonFile(file);
       if (existing.problem) return existing;
       if (args.remove) {
         const count = hookCount(existing.value, isMine);
         const kept = hookCount(existing.value, isOurs) > count;
-        if (count === 0) return { lines: [kept ? `${file}: its QuoteMem hooks start another QuoteMem, so they are kept.` : `${file} holds no QuoteMem hooks; nothing to remove.`], files: [], record: file, kept };
+        if (count === 0) return {
+          lines: [kept ? `${file}: its QuoteMem hooks start another QuoteMem, so they are kept.`
+            : `${file} holds no QuoteMem hooks; nothing to remove.`],
+          files: [], record: file, kept, folders: kept ? [] : [path.dirname(file)],
+        };
         return {
           lines: [takenOut(file, count)],
           files: [{ file, text: leftOver(file, dropGroupedHooks(existing.value, isMine)), mark: OWN_MARK }],
@@ -726,7 +781,8 @@ const TOOLS = {
           'the Stop hook); with an older Devin, only your messages are saved.',
           `For the MCP tools, add a stdio server: command ${JSON.stringify(node)}, args [${JSON.stringify(HOOK_RUNNER)}, "mcp"].`,
         ],
-        files: [{ file, text: json(mergeGroupedHooks(existing.value, ours)), mark: OWN_MARK }],
+        files: [{ file, text: json(mergeGroupedHooks(existing.value, ours)),
+          mark: OWN_MARK, hook: isOurs }],
         record: file,
       };
     },
@@ -770,16 +826,16 @@ const TOOLS = {
   workbuddy: {
     summary: 'WorkBuddy MCP server, merged into ~/.workbuddy/mcp.json',
     args: (file) => ({ file }),
-    plan({ node, args, write }) {
-      return desktopPlan('workbuddy', { node, args, write });
+    plan(options) {
+      return desktopPlan('workbuddy', options);
     },
   },
 
   'claude-desktop': {
     summary: 'Claude Desktop MCP server, merged into claude_desktop_config.json',
     args: (file) => ({ file }),
-    plan({ node, args, write }) {
-      return desktopPlan('claude-desktop', { node, args, write });
+    plan(options) {
+      return desktopPlan('claude-desktop', options);
     },
   },
 
@@ -906,7 +962,8 @@ function inNpxCache(dir) {
 
 /**
  * Plan, and with `write` apply, the install for one tool.
- * @returns {{ok: boolean, lines: string[], installed?: boolean, file?: string, holds?: boolean}}
+ * @returns {{ok: boolean, lines: string[], installed?: boolean, removed?: boolean,
+ *   file?: string, holds?: boolean}}
  *   `file`: the one recorded, or the one that cannot be changed; `holds`, of a removal:
  *   whether something a QuoteMem wrote is there (or may be, in a file that cannot be read).
  */
@@ -915,10 +972,16 @@ export function install(name, { write = false, node = nodePath(), project = proc
   if (!tool) return { ok: false, lines: [`unknown tool ${JSON.stringify(name)}; one of: ${Object.keys(TOOLS).join(', ')}`] };
   const remove = Boolean(args.remove);
   if (remove && tool.leave) return { ok: true, lines: ['QuoteMem wrote no file for it. Remove it where it was added:', ...tool.leave] };
-  const note = ({ record, kept }) => {
-    if (write && record && !kept) noteConnected({ tool: toolOf(name), file: record, node, remove });
+  const list = write && tool.args ? readConnected() : null;
+  if (list?.undecodable && !remove) return { ok: false, file: list.file, lines: [list.problem] };
+  const note = ({ record, kept, rule }) => {
+    if (list && record && !kept) {
+      noteConnected(list, { tool: toolOf(name), file: record, node, remove, rule });
+    }
   };
-  const inTheWay = (file) => ({ file, holds: /quotemem/i.test(readText(file) ?? '') });
+  const inTheWay = ({ file, holds }) => ({
+    file, holds: holds ?? /quotemem/i.test(readText(file) ?? ''),
+  });
   const lines = [];
   if (inNpxCache(PACKAGE_DIR) && !remove) {
     lines.push('warning: this quotemem runs from the npx cache, which npm may clear. Paths written now',
@@ -927,10 +990,17 @@ export function install(name, { write = false, node = nodePath(), project = proc
   if (tool.run) {
     const result = tool.run({ write, node, project, args });
     if (result.ok) note(result);
-    return { ...result, ...(result.ok ? {} : inTheWay(result.file)), lines: [...lines, ...result.lines, ...(remove ? [] : ['', ...envHint(toolOf(name)), ...earlierDefaultNote()])] };
+    const hints = remove ? [] : ['', ...envHint(toolOf(name)), ...earlierDefaultNote()];
+    return {
+      ...result, ...(result.ok ? {} : inTheWay(result)),
+      lines: [...lines, ...result.lines, ...hints],
+    };
   }
   const plan = tool.plan({ node, project, args, write });
-  if (plan.problem) return { ok: false, ...(plan.code ? { code: plan.code } : {}), ...(plan.file ? inTheWay(plan.file) : {}), lines: [...lines, plan.problem] };
+  if (plan.problem) return {
+    ok: false, ...(plan.code ? { code: plan.code } : {}),
+    ...(plan.file ? inTheWay(plan) : {}), lines: [...lines, plan.problem],
+  };
   const others = plan.files.filter((entry) => entry.whole && !(readText(entry.file) ?? entry.mark).includes(entry.mark));
   if (others.length > 0) return { ok: false, lines: [...lines, ...others.map((entry) => `${entry.file} was not written by QuoteMem; move it first (nothing was changed)`)] };
 
@@ -948,18 +1018,28 @@ export function install(name, { write = false, node = nodePath(), project = proc
   }
   if (write) {
     // An existing file keeps its permission bits, and its text without QuoteMem a
-    // .quotemem.bak copy; a symlinked dotfile is written through to its target.
-    const done = plan.files.map((entry) => writeConfigFile(entry.file, entry.text, { mode: entry.mode ?? null, ours: (old) => Boolean(entry.mark) && old.includes(entry.mark) }));
+    // .quotemem.bak copy. An install writes through a symlinked dotfile.
+    const { done, problems } = writeConfigFiles(plan.files, remove);
+    // A failed folder removal leaves the record even when the files are already gone.
+    if (plan.folders?.length && (plan.files.length || list?.apps.some((app) =>
+      app.tool === toolOf(name) && samePath(app.file, plan.record, process.platform)))) {
+      dropEmpty(plan.folders, problems);
+    }
+    if (problems.length) {
+      return { ok: false, code: 'incomplete', file: plan.record, holds: true, lines: problems };
+    }
     const written = done.filter((item) => item.written).length;
     if (plan.files.length > 0 && !remove) lines.push('', written === 0 ? 'the files hold this already; nothing was changed' : `wrote ${written} file${written === 1 ? '' : 's'}`);
     for (const { backup } of done) if (backup) lines.push(`backup of the old file: ${backup}`);
-    plan.after?.();
-    dropEmpty(plan.folders ?? []);
     note(plan);
   }
   if (!remove) lines.push('', ...envHint(toolOf(name)), ...earlierDefaultNote());
-  const holds = remove && Boolean(plan.files.length > 0 || plan.kept || plan.holds);
-  return { ok: true, lines, installed: write && !remove && plan.files.length > 0, file: plan.record, holds };
+  const holds = remove && Boolean(plan.files.length > 0 || plan.kept);
+  const changed = write && plan.files.length > 0;
+  return {
+    ok: true, lines, installed: changed && !remove, removed: changed && remove,
+    file: plan.record, holds,
+  };
 }
 
 /**
@@ -993,17 +1073,23 @@ export function removeConnected({ write = false } = {}) {
       return install(tool, { write: apply, project, args: { remove: true, ...args } });
     } catch (error) {
       if (!error.path) throw error;
-      return { ok: false, file: error.path, holds: false, lines: [`${error.message} (this file was not changed)`] };
+      return { ok: false, file: error.path, holds: error.holds, lines: [error.message] };
     }
   };
-  const recorded = readConnected().filter(recordedArgs).map((record) => ({ ...record, args: recordedArgs(record) }));
+  const list = readConnected();
+  const problem = list.undecodable ? list.problem : null;
+  const recorded = list.apps.filter(recordedArgs)
+    .map((record) => ({ ...record, args: recordedArgs(record) }));
   const usual = Object.keys(TOOLS).filter((tool) => TOOLS[tool].args)
     .map((tool) => ({ tool, ...removal(tool) }))
     .filter(({ tool, file, holds }) => holds && !recorded.some((record) => toolOf(record.tool) === tool && samePath(record.file, file, process.platform)));
   const places = [...recorded, ...usual];
-  if (places.length === 0) return { ok: true, lines: ['No entry of QuoteMem is recorded, and none is in the usual files of the agents and apps; nothing to remove.', ...stateLeft()] };
-  const lines = [];
-  let ok = true;
+  const lines = problem ? [problem] : [];
+  if (!problem && places.length === 0) {
+    lines.push('No entry of QuoteMem is recorded, and none is in the usual files of the agents'
+      + ' and apps; nothing to remove.');
+  }
+  let ok = !problem;
   for (const { tool, file, args } of places) {
     const result = removal(tool, args, write);
     ok &&= result.ok;
@@ -1012,17 +1098,143 @@ export function removeConnected({ write = false } = {}) {
   return { ok, lines: [...lines, ...stateLeft()] };
 }
 
-/**
- * What `quotemem doctor` says of recorded entries whose Node is gone (it was updated or moved):
- * the agent can start nothing, until the entry is written again.
- */
-export function deadEntries() {
-  return readConnected().filter((record) => recordedArgs(record) && typeof record.command === 'string' && path.isAbsolute(record.command)
-    && !fs.existsSync(record.command) && readText(record.file)?.includes(JSON.stringify(record.command).slice(1, -1)))
-    .map((record) => {
-      const options = Object.entries(recordedArgs(record)).filter(([option]) => option !== 'file').map(([option, value]) => ` --${option} ${commandPath(value)}`).join('');
-      return `${record.file} starts ${record.command}, which is gone (Node was updated or moved): run \`quotemem install ${record.tool}${options} --write\` to write it again`;
-    });
+/** Compare just the handlers the installer replaces, ignoring other tools and their order. */
+function inspectHooks(entry, value) {
+  const owned = (config) => {
+    const events = Object.create(null);
+    for (const [event, list] of Object.entries(config?.hooks ?? config ?? {})) {
+      if (!Array.isArray(list)) continue;
+      const handlers = list.flatMap((item) => item?.hooks ?? item)
+        .filter((item) => entry.hook(item?.command));
+      if (handlers.length) events[event] = handlers;
+    }
+    return events;
+  };
+  const expected = owned(JSON.parse(entry.text));
+  const actual = owned(value);
+  return {
+    present: Object.keys(actual).length > 0,
+    duplicate: Object.values(actual).some((list) => list.length > 1),
+    missing: Object.keys(expected).some((event) => !actual[event]),
+    current: isDeepStrictEqual(actual, expected),
+  };
+}
+
+function inspectFile(entry, tool) {
+  try {
+    const text = readText(entry.file);
+    if (text === null) return { missing: true };
+    if (entry.inspect) return entry.inspect(text);
+    if (entry.whole) {
+      const normalize = (s) => s.replace(/\r\n/g, '\n');
+      const current = entry.file.endsWith('.json')
+        ? isDeepStrictEqual(JSON.parse(text), JSON.parse(entry.text))
+        : normalize(text) === normalize(entry.text);
+      return { present: text.includes(entry.mark), current };
+    }
+    const value = JSON.parse(text);
+    if (!isPlainObject(value)) return { problem: 'needs a JSON object. Fix the file first' };
+    if (entry.hook) return inspectHooks(entry, value);
+    const servers = value.mcpServers ?? {};
+    if (!isPlainObject(servers)) return { problem: 'needs an object for mcpServers' };
+    const server = servers.quotemem;
+    const aliases = Object.entries(servers).filter(([key, item]) =>
+      key !== 'quotemem' && isWrittenEntry(tool, item)).length;
+    return {
+      present: server !== undefined || aliases > 0, env: server?.env,
+      duplicate: aliases + Number(isWrittenEntry(tool, server)) > 1,
+      misplaced: aliases === 1 && server === undefined,
+      current: Object.entries(entry.server).every(([name, expected]) => name === 'env'
+        ? Object.entries(expected).every(([key, v]) => server?.env?.[key] === v)
+        : isDeepStrictEqual(server?.[name], expected)) && server?.disabled !== true,
+    };
+  } catch (error) {
+    if (error.code === 'EILSEQ') return { problem: 'is not UTF-8. Save it as UTF-8 first' };
+    if (error instanceof SyntaxError) return { problem: 'it is not plain JSON. Fix it first' };
+    return { problem: 'cannot be read. Check file permissions first' };
+  }
+}
+
+/** The installer's files in every recorded location and the usual places. */
+export function inspectInstalls(settings) {
+  const lines = [];
+  const servers = [];
+  let records = [];
+  try {
+    const { apps, problem } = readConnected();
+    if (problem) lines.push([false, problem.replace(/\.$/, '')
+      + '. Then run `quotemem doctor` again']);
+    records = apps.filter(recordedArgs);
+  } catch {
+    lines.push([false, connectedFile() + ' cannot be read. Check permissions and run '
+      + '`quotemem doctor` again']);
+  }
+  for (const [tool, owner] of Object.entries(TOOLS)) {
+    if (!owner.args) continue;
+    const locations = records.filter((row) => toolOf(row.tool) === tool);
+    for (const record of [...locations, null]) {
+      const location = record ? recordedArgs(record) : {};
+      const { project = process.cwd(), ...args } = location;
+      const node = typeof record?.command === 'string' ? record.command : nodePath();
+      const options = Object.entries(location).filter(([key]) => key !== 'file');
+      const flags = options.map(([key, value]) => ` --${key} ${commandPath(value)}`).join('');
+      const repair = 'run `quotemem install ' + tool + flags + ' --write`';
+      let plan;
+      try {
+        plan = (owner.run ?? owner.plan)({ node, project, args, blank: true, rule: record?.rule });
+      } catch (error) {
+        lines.push([false, `${error.path ?? record?.file ?? tool} cannot be read. ${repair}`]);
+        continue;
+      }
+      if (!plan.record || (!record && locations.some((row) =>
+        samePath(row.file, plan.record, process.platform)))) continue;
+      const files = plan.files.map((entry) => [entry, inspectFile(entry, tool)]);
+      const installed = Boolean(record || files.some(([, found]) => found.present));
+      for (const [entry, found] of files) {
+        const { file } = entry;
+        if (found.problem) {
+          const where = entry.server
+            ? `could not check the state folder of the QuoteMem MCP server in ${file}` : file;
+          lines.push([record ? false : null, `${where}: ${found.problem}. Then ${repair}`]);
+          continue;
+        }
+        if (!installed) continue;
+        const env = found.env;
+        if (typeof env?.QUOTEMEM_STATE_DIR === 'string' && env.QUOTEMEM_STATE_DIR.trim()) {
+          servers.push([file, env.QUOTEMEM_STATE_DIR.trim(), repair]);
+        }
+        const issue = (why) => lines.push([false, `${file} ${why}. Then ${repair}`]);
+        if (env?.QUOTEMEM_URL && settings.url) {
+          const { url } = setAddress(String(env.QUOTEMEM_URL).trim());
+          if (!sameService(url.replace(/\/+$/, ''), settings.url)) {
+            issue('sets QUOTEMEM_URL to another service. Remove that override');
+          }
+        }
+        if (env?.QUOTEMEM_DATA_DIR && settings.localService) {
+          const tokenFile = serviceTokenFile({ ...process.env, ...env }, settings.localService);
+          if (!samePath(path.dirname(tokenFile), settings.localService.dataDir, process.platform)) {
+            issue('sets another QUOTEMEM_DATA_DIR. Remove that override');
+          }
+        }
+        if (found.duplicate) {
+          issue(entry.server || entry.inspect ? 'starts QuoteMem twice. Remove the extra MCP entry'
+            : 'has duplicate QuoteMem entries');
+        } else if (found.misplaced) {
+          issue('has the QuoteMem server under another name. Review and remove that entry first');
+        } else if (entry.whole && !found.missing &&
+            (!found.present || (entry.rule && !found.current))) {
+          issue('differs from the installer file. Review it and move it aside first');
+        } else if (!found.present || found.missing) {
+          issue(found.missing && !found.present ? 'is missing' : 'is missing a QuoteMem entry');
+        } else if (found.current && !entry.rule && path.isAbsolute(node) && !fs.existsSync(node)) {
+          lines.push([false, `${file} starts ${node}, which is gone: ${repair} to write it again`]);
+        } else if (!found.current) {
+          issue('has old or different QuoteMem settings');
+        }
+      }
+    }
+  }
+  return { lines, servers };
 }
 
 /**
@@ -1034,7 +1246,7 @@ export function deadEntries() {
 export function detectApps({ node = nodePath() } = {}) {
   const platform = process.platform;
   const apps = [];
-  for (const tool of ['workbuddy', 'claude-desktop', 'cherry-studio', 'cursor']) {
+  for (const tool of Object.keys(APP_NAMES)) {
     const found = appFile(tool);
     if (!found) continue;
     const item = { tool, name: APP_NAMES[tool], dir: found.dir, file: found.file, exists: false, action: 'write', connected: false, replaces: false, problem: null, entry: null };
@@ -1043,7 +1255,7 @@ export function detectApps({ node = nodePath() } = {}) {
       continue;
     }
     item.entry = tool === 'cursor' ? { command: node, args: [HOOK_RUNNER, 'mcp'] } : desktopEntry(node, { type: tool === 'workbuddy' });
-    item.exists = readText(found.file) !== null;
+    item.exists = Boolean(fs.statSync(found.file, { throwIfNoEntry: false }));
     const config = readMcpConfig(found.file);
     if (config.problem) {
       apps.push({ ...item, action: 'snippet', code: config.code, problem: config.problem });

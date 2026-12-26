@@ -33,6 +33,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
+from quotemem.core import service_log
 from quotemem.core.add_read_view import EvidenceRecord, MessageKey, MessageRecord
 from quotemem.core.admission import CanonicalRunAdmission, admission_identity, source_labels_family
 from quotemem.core.artifacts import (
@@ -1614,6 +1615,8 @@ def _settled(
             raise
         error.add_note("Source-label failure settlement lost its current authority.")
         return error
+    if isinstance(error, _SendsSpent):
+        service_log.work(service_log.Place.SOURCE_LABELS, code=code)
     return SourceLabelsPaused(
         "schema_invalid" if code == "schema_invalid" else "provider_unavailable",
         "Source labels failed their logical call", child_run_id=child_run_id,

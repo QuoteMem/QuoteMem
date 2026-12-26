@@ -388,8 +388,10 @@ def open_runtime(
             synchronous = keeper.execute("PRAGMA synchronous").fetchone()[0]
             if mode != "wal" or synchronous != 1:
                 raise RuntimeError(f"SQLite runtime gate failed for {filename}")
-        # The start empties a log that a crash left, with pages from before a forget.
         log = cleanup.log = LogCheckpoint(root / "memory.db")
+        # Persist the registry without waiting for a reader of an older snapshot.
+        log.flush_registry(root / "hb-system.db")
+        # The start empties a log that a crash left, with pages from before a forget.
         log.request()
         if owner is not None:
             owner.validate()

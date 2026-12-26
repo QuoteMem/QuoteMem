@@ -214,10 +214,9 @@ def _remember(
 def _transform(
     writer: Writer,
     source: EvidenceRowV1,
-    drops: frozenset[str],
     effect_time: int,
 ) -> IngestionErasureTransformV1:
-    """Freeze one Evidence row's tombstone transform, its source witness and the drop set."""
+    """Freeze the tombstone and witness of the one source this transform drops."""
     if source.state == "erased":
         raise QuoteMemError("parity_mismatch", "Split-secret target is already erased")
     try:
@@ -227,9 +226,7 @@ def _transform(
                 "effect_time": effect_time,
                 "source_locators": [{"entity_kind": "evidence", "object_ref": source.object_id}],
                 "source_digests": [_digest(writer, source.model_dump(mode="json"))],
-                "drop_locators": [
-                    {"entity_kind": "evidence", "object_ref": key} for key in sorted(drops)
-                ],
+                "drop_locators": [{"entity_kind": "evidence", "object_ref": source.object_id}],
                 "closed_patch": freeze_tombstone_source_metadata(source).model_dump(mode="json"),
             }
         )
@@ -563,14 +560,13 @@ def _pack_batches(
     function is read-only and its complete source preconditions need a
     Writer-held recheck.
     """
-    drops = frozenset(targets)
     attached: dict[str, list[_Dependent]] = {identity: [] for identity in targets}
     for dependent in dependents:
         attached[dependent.anchor].append(dependent)
     sequence = writer.get_counter("commit_seq") + 1
     batches: list[PrivacyBatch] = []
     pending: list[list[_Effect]] = []
-    sizes: list[int] = []
+    total = 0
     shared: int | None = None
 
     def measure(batch_no: int, groups: Sequence[Sequence[_Effect]]) -> int:
@@ -590,7 +586,6 @@ def _pack_batches(
         # fewer rows than the estimate allowed), its last groups go to a batch of their own.
         groups = list(pending)
         pending.clear()
-        sizes.clear()
         while groups:
             back: list[list[_Effect]] = []
             while len(groups) > 1 and measure(len(batches), groups) > max_rowops:
@@ -607,7 +602,7 @@ def _pack_batches(
         row = targets[identity]
         action = tombstone_evidence(row, lambda value: _digest(writer, value))
         group: list[_Effect] = [(
-            _entry(action, _transform(writer, row, drops, effect_time)),
+            _entry(action, _transform(writer, row, effect_time)),
             RowWrite(action_key(action)[0], action.post_image),
             None,
         )]
@@ -623,16 +618,16 @@ def _pack_batches(
         if pending:
             if shared is None:
                 joint = measure(len(batches), [*pending, group])
-                shared = max(0, min(sizes[0] + size - joint, sizes[0], size))
-            estimate = sum(sizes) + size - shared * len(sizes)
+                shared = max(0, min(total + size - joint, total, size))
+            estimate = total + size - shared
             if estimate <= max_rowops:
                 pending.append(group)
-                sizes.append(size)
+                total = estimate
                 continue
             close()
             size = measure(len(batches), [group])
         pending.append(group)
-        sizes.append(size)
+        total = size
     close()
     return batches
 
@@ -883,8 +878,8 @@ def load_privacy_plan(
 def _validate_target_coverage(proof: PreparedPrivacyEffects) -> None:
     """Bind every entry to the admitted targets and to its batch before any effect.
 
-    Every Evidence entry drops the complete admitted set, and together they
-    cover it exactly. A batch erases Evidence and lists its entries in canonical
+    The input binds the whole drop set. Entries uniformly name their own source
+    or repeat the entire set. A batch lists its entries in canonical
     order. A dependent entry names only admitted Evidence and sits in the batch
     that erases its anchor: a candidate's first erased source, a tombstone's last.
     """
@@ -894,6 +889,7 @@ def _validate_target_coverage(proof: PreparedPrivacyEffects) -> None:
     actual = {value.evidence_id: value.expected_row_digest for value in targets}
     admitted = set(expected)
     erased_in: dict[str, int] = {}
+    width: int | None = None
     for batch in proof.batches:
         entries = batch.entries
         if [_order(entry) for entry in entries] != sorted(_order(entry) for entry in entries):
@@ -903,7 +899,11 @@ def _validate_target_coverage(proof: PreparedPrivacyEffects) -> None:
         if not evidence:
             raise QuoteMemError("parity_mismatch", "A privacy batch erases no Evidence")
         for entry in evidence:
-            if {drop.object_ref for drop in entry.transform.drop_locators} != admitted:
+            drops = entry.transform.drop_locators
+            if width is None:
+                width = len(drops)
+            if (len(drops) != width or entry.object_ref not in admitted
+                    or width != 1 and {d.object_ref for d in drops} != admitted):
                 raise QuoteMemError(
                     "binding_mismatch", "Privacy entry changed the exact admitted drop set"
                 )

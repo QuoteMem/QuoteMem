@@ -50,6 +50,7 @@ from quotemem.core.technical_types import (
     ReadKind,
     Timestamp,
 )
+from quotemem.forget.parse_reply import AboutAnswer, KindAnswer, NoneAnswer, RequestAnswer
 from quotemem.forget_kernel.fence import (
     EvidenceState,
     MemoryState,
@@ -298,6 +299,7 @@ class RequestReadingV1(StrictModel):
         prefix_start: First byte of the quoted replacement within a leading clause.
         prefix_end: End of a replacement that comes before the request, in bytes.
         prior_replacement: A correction the same read bound before this sentence.
+        keeps_rest: The read reported a replacement, even outside the planner's sentence.
         asked: The quotes of what it asks; empty when the votes split on them.
         scope: Qualifiers quoted within this same sentence.
         kind: The settled kind.
@@ -317,6 +319,7 @@ class RequestReadingV1(StrictModel):
                           Field(exclude_if=lambda value: value is None)] = None
     prior_replacement: Annotated[RequestQuoteV1 | None,
                                  Field(exclude_if=lambda value: value is None)] = None
+    keeps_rest: Annotated[bool, Field(exclude_if=lambda value: not value)] = False
     asked: Annotated[list[RequestQuoteV1], Field(max_length=MAX_READING_QUOTES)] = []
     scope: Annotated[list[RequestQuoteV1], Field(
         max_length=MAX_READING_QUOTES, exclude_if=lambda value: not value)] = []
@@ -367,13 +370,80 @@ class TurnRequestV1(StrictModel):
         return self.sentence_start
 
 
+class ScreenWindowV1(StrictModel):
+    """One answered screen window. A picked window has no pass decision."""
+
+    sentence: NonNegativeInt
+    window: NonNegativeInt
+    passed: ContentDigest | None
+
+
+class PendingPositionV1(StrictModel):
+    """A quote in a numbered sentence (one-based) or the preceding message (zero)."""
+
+    sentence: NonNegativeInt
+    start: NonNegativeInt
+    end: PositiveInt
+
+
+class PendingParseV1(StrictModel):
+    """A parse vote with its quotes in character coordinates."""
+
+    request: RequestAnswer
+    kind: KindAnswer
+    about: AboutAnswer
+    none_reason: Literal[NoneAnswer, "unsure"]
+    asked: list[PendingPositionV1]
+    scope: list[PendingPositionV1]
+    replacement: list[PendingPositionV1] | None
+
+
+class PendingIntentV1(StrictModel):
+    """The sentence numbers a whole-message vote picked or left open."""
+
+    asks: list[PositiveInt]
+    unsure: list[PositiveInt]
+
+
+class PendingVoteV1(StrictModel):
+    """A completed vote. Neither the provider's model name nor its reply text belongs here."""
+
+    vote: PositiveInt
+    reply_digest: ContentDigest
+    retried: bool
+    reading: PendingParseV1 | PendingIntentV1
+
+
+PendingPrompt = Literal["parse", "beside", "question", "intent"]
+
+
+class PendingAnswerV1(StrictModel):
+    """Votes for one exact input and prompt, in a particular round of reading."""
+
+    occurrence: NonNegativeInt
+    prompt: PendingPrompt
+    input_digest: ContentDigest
+    decision_id: ContentDigest
+    created_ms: NonNegativeInt
+    votes: list[PendingVoteV1]
+
+
+class PendingReadingV1(StrictModel):
+    """Decisions of an unfinished reading, bound to its exact inputs. No message text."""
+
+    binding: ContentDigest
+    screened: list[ScreenWindowV1]
+    answers: list[PendingAnswerV1]
+
+
 class ForgetTurnRequestsV1(StrictModel):
     """How one message was read: its proven context and its requests, in sentence order, with
     the sentences left unsettled. Everything a later step needs of the reading is here, so no
     erasure, restart or expiry of a cached reading changes what the message asked."""
 
     context: ContentDigest
-    requests: Annotated[list[TurnRequestV1], Field(max_length=MAX_READ_REQUESTS)]
+    requests: list[TurnRequestV1]
+    """At most MAX_READ_REQUESTS distinct requests, including their repeated occurrences."""
     unsettled: Annotated[list[UnsettledRangeV1], Field(
         max_length=MAX_READ_REQUESTS, exclude_if=lambda value: not value)] = []
     unmet: Annotated[list[UnsettledRangeV1], Field(
@@ -386,6 +456,8 @@ class ForgetTurnRequestsV1(StrictModel):
     unanswered: Annotated[bool, Field(exclude_if=lambda value: not value)] = False
     """A sentence is unsettled because the provider gave no answer about it: the message is
     read again, and ``read_at`` stays the time of the first try."""
+    pending: Annotated[PendingReadingV1 | None, Field(
+        exclude_if=lambda value: value is None)] = None
     refused: Annotated[bool, Field(exclude_if=lambda value: not value)] = False
     """What was unanswered the provider refused for good: the Add does not wait for it."""
     add_failed: Annotated[bool, Field(exclude_if=lambda value: not value)] = False
@@ -410,6 +482,8 @@ class ForgetTurnRequestsV1(StrictModel):
         """Require distinct request keys and strictly increasing places, and that a repeated
         request names one that stands."""
         first = {row.request_key for row in self.requests if row.repeats is None}
+        if len(first) > MAX_READ_REQUESTS:
+            raise ValueError("The turn request index is full")
         if any(row.repeats is not None and row.repeats not in first for row in self.requests):
             raise ValueError("A repeated request names the request it repeats")
         for row in self.requests:
@@ -488,7 +562,7 @@ class DeltaJudgmentV1(StrictModel):
 
     @property
     def ref(self) -> str:
-        """The row's fence ref (``forget_kernel.fence.DeltaRow.ref``)."""
+        """The row's fence ref."""
         return f"{self.kind}:{self.object_id}@{self.seq}"
 
 
@@ -719,7 +793,7 @@ class ForgetLedger:
         Args:
             scope_id: The authenticated scope in this ledger's workspace.
             request_key: The service-issued key already verified for this caller and request.
-            turn: The proof to recheck when resolving an entry returned by ``lookup_turn``.
+            turn: The proof to recheck when resolving a request in the turn.
 
         Returns:
             The original plan with its current state and retained receipt, or None when
@@ -805,31 +879,6 @@ class ForgetLedger:
         return any(self._store.read(request_plan_key(
             scope_id, ContentBindingDigest(entry.request_key))) is not None
             for entry in reading.requests)
-
-    def lookup_turn(
-        self, scope_id: str, binding: ContentBindingDigest, context: ContentBindingDigest,
-    ) -> tuple[TurnRequestV1, ...]:
-        """Read the reserved request keys of a proven turn without examining other turns.
-
-        Args:
-            scope_id: The authenticated scope in this ledger's workspace.
-            binding: The digest from ``core.identity.forget_turn_binding`` for the received turn.
-            context: The context coordinate independently proven for the received turn.
-
-        Returns:
-            Reserved request keys and offsets in sentence order. For each entry, pass the
-            same binding and context with its offset to ``lookup_request`` to recheck the
-            proof and receipt window. The index cannot establish whether the whole turn
-            was handled.
-
-        Raises:
-            LedgerError: The turn index row cannot be read.
-        """
-        with self._store.locked():
-            indexed = self._turn_requests(turn_requests_key(scope_id, binding))
-            if indexed is None or indexed[0].context != context:
-                return ()
-            return tuple(indexed[0].requests)
 
     def reserve_request(
         self, scope_id: str, plan: ForgetPlanV2, items: Sequence[PlanItemV1] = (),
@@ -943,7 +992,7 @@ class ForgetLedger:
         if any(saved.place == entry.place or saved.request_key == request_key
                for saved in index.requests):
             raise LedgerError("The request of the turn already has a reservation")
-        if len(index.requests) >= MAX_READ_REQUESTS:
+        if sum(row.repeats is None for row in index.requests) >= MAX_READ_REQUESTS:
             raise LedgerError("The turn request index is full")
         requests = sorted([*index.requests, entry], key=lambda row: row.place)
         return key, index.model_copy(update={"requests": requests}), version + 1
@@ -1127,7 +1176,7 @@ class ForgetLedger:
 
     def verdicts(self, scope_id: str, plan_id: str) -> dict[str, Literal[
             "clear", "states", "unchecked"]]:
-        """The recorded verdicts by delta row ref (``forget_kernel.fence.veto``'s input)."""
+        """The recorded verdicts by delta row ref."""
         check, _ = self._check(scope_id, plan_id)
         return {row.ref: row.verdict for row in check.judgments}
 
@@ -1315,10 +1364,11 @@ class ForgetLedger:
         if stored is None or stored[0].context != turn.context:
             return
         index, version = stored
-        requests = [entry for entry in index.requests if
-                    (entry.sentence_start, entry.request_key) != (turn.sentence_start, request_key)]
-        if len(requests) == len(index.requests):
+        if not any(entry.sentence_start == turn.sentence_start and entry.request_key == request_key
+                   for entry in index.requests):
             return
+        requests = [entry for entry in index.requests
+                    if request_key not in (entry.request_key, entry.repeats)]
         if requests:
             self._store.write([(key, index.model_copy(update={"requests": requests}),
                                 version + 1)])

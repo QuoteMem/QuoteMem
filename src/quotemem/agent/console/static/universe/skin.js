@@ -33,6 +33,17 @@ const KEY = "quotemem.universe.skin";
 export const SKINS = Object.freeze(["cosmos", "comic", "pixel", "isles", "real"]);
 export const DEFAULT_SKIN = "cosmos";
 
+const SOFTWARE_GL = /swiftshader|llvmpipe|softpipe|software|basic render/i;
+export function softwareGL(gl) {
+  try {
+    const info = gl.getExtension("WEBGL_debug_renderer_info");
+    const name = String(gl.getParameter(info ? info.UNMASKED_RENDERER_WEBGL : gl.RENDERER) || "");
+    return SOFTWARE_GL.test(name);
+  } catch (err) {
+    return false;
+  }
+}
+
 function hashParams() {
   try { return new URLSearchParams(window.location.hash.replace(/^#/, "")); } catch (e) { return new URLSearchParams(); }
 }

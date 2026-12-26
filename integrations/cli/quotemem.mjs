@@ -33,13 +33,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
+import { removeDirectory, removeFile } from '../core/files.mjs';
 import { BUNDLE_FILE, DEFAULT_PORT, bundledRuntime, recordedRuntime, resumeService } from '../core/autostart.mjs';
 import { nodePath } from '../codex/install.mjs';
 import { nativeMarkers } from '../core/native.mjs';
 import { homeDir } from '../core/proc.mjs';
 import {
   CLI_CLIENT, cmdSetup, cmdStatus, cmdStop, doctorLines, runServiceCommand, setupInGitBash, startLines, usedLines,
-  waitingLines, waitReason,
+  pluginQueue, serviceHelp, waitingLines, waitReason,
 } from './service.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -410,6 +411,12 @@ async function cmdService(command, argv) {
     process.kill(process.pid, signal);
     return 128 + (os.constants.signals[signal] ?? 0);
   }
+  if (code === 0 && command === 'delete-user' && !serviceHelp(argv)) {
+    const { dropKeptEverywhere } = await import('../core/history-kept.mjs');
+    const left = dropKeptEverywhere(path.join(homeDir(), '.quotemem'), process.env);
+    for (const file of left) process.stderr.write(`Could not clear plugin history: ${file}\n`);
+    if (left.length) return 1;
+  }
   return code ?? 1;
 }
 
@@ -432,8 +439,8 @@ function deleteAlbum(local, args) {
   if (!found.every((entry) => entry.isDirectory())) return kept(`${saved} is not a folder of its own, or ${dir} is not.`);
   const files = fs.readdirSync(saved, { withFileTypes: true });
   if (files.some((file) => !parts.has(file.name) || !file.isFile())) return kept(`${saved} holds a file that is not of an album. Look into the folder first.`);
-  for (const file of files) fs.unlinkSync(path.join(saved, file.name));
-  fs.rmdirSync(saved);
+  for (const file of files) removeFile(path.join(saved, file.name));
+  removeDirectory(saved);
   process.stdout.write(`Deleted the set-aside album ${saved}.\n`);
   return 0;
 }
@@ -482,7 +489,8 @@ async function cmdDoctor(args) {
   line(!fileProblem, fileProblem ?? `memory owner (QUOTEMEM_USER_ID): ${settings.userId}${ownerNote[settings.userSource] ?? ''}`);
   line(null, 'Claude Code plugin options override the URL, token and memory name when set.');
   for (const warning of settings.warnings) line(null, warning);
-  for (const text of (await import('./install.mjs')).deadEntries()) line(false, text);
+  const installs = (await import('./install.mjs')).inspectInstalls(settings);
+  for (const [good, text] of installs.lines) line(good, text);
   const app = appRuntimeLine(env);
   if (app) line(true, app);
   const uvx = uvxPath(env);
@@ -552,11 +560,11 @@ async function cmdDoctor(args) {
   }
   const disk = folders.diskProblem(said, settings.stateDir, env);
   if (disk) line(false, disk);
-  const queued = folders.queuedLine(settings.stateDir, env);
+  const queued = pluginQueue(settings, env, said);
   if (queued) line(null, queued);
   const paths = servicePaths(env);
   for (const text of used.length ? used : startLines(readServiceEnv(env), paths.envFile)) line(null, text);
-  const seen = stateFolders(env, envFilePath, parseEnvFile);
+  const seen = stateFolders(env, envFilePath, parseEnvFile, installs);
   for (const [good, text] of seen.lines) line(good, text);
   // Markers in ~/.quotemem and in every state folder seen, whatever this shell sets.
   const native = [...new Set(seen.dirs.flatMap((dir) => nativeMarkers({ ...env, QUOTEMEM_STATE_DIR: dir ?? '' })))].sort();
@@ -607,13 +615,11 @@ function scrubLines(body) {
  * Where the hooks and the MCP servers keep their state. The hooks read
  * QUOTEMEM_STATE_DIR from ~/.quotemem/env (QUOTEMEM_ENV_FILE); an MCP server
  * given another one in its agent's config keeps the forgets it is asked for
- * and finds the hooks' unsent turns less surely. Of the MCP configs, doctor
- * reads Cursor's (~/.cursor/mcp.json); for the others it can only say where
- * the setting belongs.
+ * and finds the hooks' unsent turns less surely.
  * @returns {{lines: Array<[boolean|null, string]>, dirs: Array<string|null>}}
  *   `dirs`: the state folders seen (null: none set).
  */
-function stateFolders(env, envFilePath, parseEnvFile) {
+function stateFolders(env, envFilePath, parseEnvFile, { servers, lines: findings }) {
   const home = homeDir(env);
   const resolve = (dir) => (dir ? path.resolve(home, String(dir).replace(/^~(?=$|[\\/])/, home)) : null);
   // Windows paths are compared without case (`C:\Data\qm` is `c:/data/qm/`).
@@ -628,35 +634,23 @@ function stateFolders(env, envFilePath, parseEnvFile) {
   const fromFile = parseEnvFile(read(envFile) ?? '').QUOTEMEM_STATE_DIR?.trim() || null;
   const fromShell = process.env.QUOTEMEM_STATE_DIR?.trim() || null;
   const hooks = key(fromFile);
-  const servers = [];
   const lines = [];
-  const cursorMcp = path.join(home, '.cursor', 'mcp.json');
-  const cursorText = read(cursorMcp);
-  let unchecked = false;
-  if (cursorText !== null) {
-    try {
-      const value = JSON.parse(cursorText)?.mcpServers?.quotemem?.env?.QUOTEMEM_STATE_DIR;
-      if (typeof value === 'string' && value.trim()) servers.push([cursorMcp, value.trim()]);
-    } catch {
-      unchecked = true;
-      lines.push([null, `could not check the state folder of the QuoteMem MCP server in ${cursorMcp}: it is not plain JSON (comments or trailing commas)`]);
-    }
-  }
   const hooksAt = fromFile ? `in ${fromFile}` : 'in their own folders (~/.quotemem/<agent> and the plugins\' data folders)';
   let differs = false;
-  for (const [file, value] of servers) {
+  for (const [file, value, repair] of servers) {
     if (key(value) === hooks) continue;
     differs = true;
-    lines.push([false, `the QuoteMem MCP server in ${file} keeps its state in ${value}, the hooks ${hooksAt}: set QUOTEMEM_STATE_DIR only in ${envFile}, so they share the unsent turns and the forgets`]);
+    lines.push([false, `the QuoteMem MCP server in ${file} keeps its state in ${value}, `
+      + `the hooks ${hooksAt}: set QUOTEMEM_STATE_DIR only in ${envFile}, then ${repair}`]);
   }
   if (fromShell && key(fromShell) !== hooks) {
     differs = true;
     lines.push([null, `QUOTEMEM_STATE_DIR is set in this shell (${fromShell}), not in ${envFile}: an agent or MCP server started elsewhere keeps its state ${hooksAt}. Set it only in ${envFile}`]);
   }
   if (!differs) {
-    lines.push([fromFile && !unchecked ? true : null, fromFile
-      ? `state folder ${fromFile} (QUOTEMEM_STATE_DIR in ${envFile}, read by the hooks and the MCP server; doctor cannot read every agent's MCP settings, so set it nowhere else)`
-      : `state folders: each agent's own. To move them, set QUOTEMEM_STATE_DIR only in ${envFile}: doctor cannot read every agent's MCP settings, and an MCP server given its own folder would not share the hooks' unsent turns and forgets as surely`]);
+    lines.push([fromFile && !findings.length ? true : null, fromFile
+      ? `state folder ${fromFile} (QUOTEMEM_STATE_DIR in ${envFile})`
+      : `state folders: each agent's own. Set QUOTEMEM_STATE_DIR only in ${envFile}`]);
   }
   return { lines, dirs: [...new Set([null, fromFile, fromShell, ...servers.map(([, value]) => value)])] };
 }
@@ -750,6 +744,9 @@ async function main() {
 
 /** Why a file or folder was refused, and what to do about it. */
 const FILE_PROBLEMS = {
+  EILSEQ: 'it is not UTF-8 text. Save it as UTF-8',
+  EIO: 'the file operation did not finish. Check the file and its folder',
+  ELOOP: 'a link is in its path. Check the linked folder',
   EACCES: 'your user may not read or change it. Give your user the right to it and to its folder',
   EROFS: 'it is on a read-only disk. Choose another place',
   ENOSPC: 'the disk is full. Make room',

@@ -39,7 +39,7 @@ version at the same pin (`listed_fields`):
   only when the statement or a listed quote shows them.
 - ``trust``, ``origin``, ``security_level``, ``sensitivity`` and its ``sensitivity_basis``
   (stated by the source or classified by policy), ``importance``, ``keywords``,
-  ``activation``, ``last_confirmed_at_ms`` and ``versions`` (its version number).
+  ``activation``, ``last_confirmed_at_ms``, ``versions`` and the listed ``revision_id``.
 - ``links``: every link between two listed memories, either way, with the other memory's
   statement: ``supersedes`` / ``superseded_by`` (with the relation), ``contradicts`` /
   ``contradicted_by`` and ``corrects_history`` / ``corrected_by``. A link to a memory that
@@ -262,6 +262,7 @@ class ListedMemoryV1(StrictModel):
     activation: ActivationMode | None = None
     last_confirmed_at_ms: int | None = None
     versions: int = 1
+    revision_id: str | None = None
     links: list[ListedLinkV1] = []
     support_groups: list[list[int]] = []
     quotes_omitted: int = 0
@@ -598,7 +599,8 @@ def listing_page(
         row = memory.document.row
         successor = successors.get(memory.document.memory_id)
         memories.append(ListedMemoryV1(
-            memory_id=memory.document.memory_id, statement=presented.statement,
+            memory_id=memory.document.memory_id, revision_id=row.current_revision_id,
+            statement=presented.statement,
             status=memory.status, kind=presented.kind, created_at_ms=row.created_at,
             updated_at_ms=row.updated_at, quotes=quotes,
             supersedes=sorted(link.target_key for link in row.links

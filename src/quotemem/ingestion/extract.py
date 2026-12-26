@@ -32,7 +32,14 @@ from typing import TYPE_CHECKING, Protocol, cast
 from pydantic import ValidationError
 
 from quotemem.core.errors import QuoteMemError
-from quotemem.core.extraction_output import ExtractOutputV12, FactV12, extraction_messages
+from quotemem.core.extraction_output import (
+    ENGLISH_PROMPT,
+    ENGLISH_SCHEMA_ID,
+    EnglishStatementV1,
+    ExtractOutputV12,
+    FactV12,
+    extraction_messages,
+)
 from quotemem.core.extraction_policy import (
     JUDGE_MODES,
     QUESTION_SUPPORT_RULE,
@@ -81,6 +88,7 @@ from quotemem.core.name_check import (
     combine,
     directed,
 )
+from quotemem.core.plain_names import PlainNamesV1
 from quotemem.core.provider_budget import CallAllowanceEnded, SendsSpent
 from quotemem.core.provider_diagnostics import regenerable_refusal
 from quotemem.core.run_inputs import MESSAGE_ROLE_USER, PrivacyPosition
@@ -136,7 +144,7 @@ from quotemem.service.forget_hooks import (
 from quotemem.store.extraction_budget import pending_binding
 
 if TYPE_CHECKING:
-    from quotemem.ingestion.extraction_stage import StoredReply, UnitCallNumber
+    from quotemem.ingestion.extraction_stage import StoredReply, UnitCallNumber, UnitExtraction
     from quotemem.store.writer import Writer, WriteTicket
 
 _LOG = logging.getLogger(__name__)
@@ -559,7 +567,8 @@ def _vote(provider: StructuredInferenceProvider, request: InferenceRequest,
 
 def ask_checks(provider: StructuredInferenceProvider, request: InferenceRequest, count: int,
                check: Callable[[], None] | None, *, allowance: ExtractionAllowance,
-               binding: InferenceBindingV1, first_vote: int, unit: str = "") -> CheckVotes:
+               binding: InferenceBindingV1, first_vote: int, unit: str = "",
+               recorded: Sequence[NameCheckEntryV3] = ()) -> CheckVotes:
     """Send one call of ``count`` checks once per vote and read every vote.
 
     The votes are `NAME_CHECK_VOTES` separate calls of the same request (same prompt and
@@ -578,22 +587,34 @@ def ask_checks(provider: StructuredInferenceProvider, request: InferenceRequest,
         binding: The unit's frozen extraction binding.
         first_vote: The first vote's index among the unit's checks.
         unit: The unit's input digest prefix, for the log.
+        recorded: The votes of the first call on the same page of checks.
 
     Returns:
         Each check's votes, the tokens, the model and the calls sent.
     """
+    saved: dict[int, list[Vote]] = {}
+    for number in range(NAME_CHECK_VOTES):
+        given = [item.votes[number] for item in recorded]
+        if len(given) == count and all(v.verdict != "unavailable" for v in given):
+            saved[number] = [(v.verdict, v.current, v.confidence) for v in given]
     with ThreadPoolExecutor(max_workers=NAME_CHECK_VOTES,
                             thread_name_prefix="quotemem-name-check") as pool:
-        futures = [
-            pool.submit(contextvars.copy_context().run, _vote, provider, request, check,
-                        allowance, binding, vote)
-            for vote in range(first_vote, first_vote + NAME_CHECK_VOTES)
-        ]
-        sent = [future.result() for future in futures]
+        futures = {
+            number: pool.submit(contextvars.copy_context().run, _vote, provider, request,
+                                check, allowance, binding, first_vote + number)
+            for number in range(NAME_CHECK_VOTES) if number not in saved
+        }
     usage = NameCheckUsageV1()
     resolved: str | None = None
     found: list[list[Vote]] = []
-    for number, (result, outcome, ms) in enumerate(sent, start=1):
+    calls = 0
+    for index in range(NAME_CHECK_VOTES):
+        if index in saved:
+            found.append(saved[index])
+            continue
+        number = index + 1
+        result, outcome, ms = futures[index].result()
+        calls += int(outcome != "unavailable:allowance")
         answers = accept_checks(None if result is None else result.output, count)
         if result is not None:
             usage = NameCheckUsageV1(input_tokens=usage.input_tokens + result.usage.input_tokens,
@@ -611,8 +632,14 @@ def ask_checks(provider: StructuredInferenceProvider, request: InferenceRequest,
     votes = tuple(tuple(answers[index] for answers in found) for index in range(count))
     _LOG.info("Name check votes: unit=%s items=%d certain=%d", unit, count,
               sum(1 for pair in votes if combine([directed(vote) for vote in pair])[1] == "high"))
-    return CheckVotes(votes, usage, resolved,
-                      sum(outcome != "unavailable:allowance" for _, outcome, _ in sent))
+    return CheckVotes(votes, usage, resolved, calls)
+
+
+def _check_pages(items: Sequence[CheckItem]) -> list[list[int]]:
+    """The positions sent together, omitting checks with no sentence to show."""
+    sendable = [i for i, item in enumerate(items[:MAX_UNIT_CHECKS]) if item.sentences]
+    return [sendable[start:start + MAX_CALL_CHECKS]
+            for start in range(0, len(sendable), MAX_CALL_CHECKS)]
 
 
 def name_checks(
@@ -621,6 +648,7 @@ def name_checks(
     check: Callable[[], None] | None,
     bind: Callable[[str, object], ContentBindingDigest] | None = None,
     *, allowance: ExtractionAllowance, binding: InferenceBindingV1,
+    previous: UnitExtraction | None = None,
 ) -> NameChecksV3:
     """Ask a unit's name checks and record their votes (``core/name_check.py``).
 
@@ -644,6 +672,7 @@ def name_checks(
         bind: The keyed content binding of the requests, or None.
         allowance: The durable allowances for the unit's votes.
         binding: The unit's frozen extraction binding.
+        previous: The first call on this frozen unit, with any votes that answered.
 
     Returns:
         The checks to record with the reply, their votes, the calls sent, their tokens and the
@@ -651,19 +680,24 @@ def name_checks(
     """
     asked = list(items[:MAX_UNIT_CHECKS])
     votes: list[tuple[Vote, ...]] = [(NO_VOTE,) * NAME_CHECK_VOTES] * len(asked)
-    sendable = [number for number, item in enumerate(asked) if item.sentences]
     usage = NameCheckUsageV1()
     resolved: str | None = None
     calls = 0
-    chunks = [sendable[start:start + MAX_CALL_CHECKS]
-              for start in range(0, len(sendable), MAX_CALL_CHECKS)]
+    chunks = _check_pages(asked)
+    saved: dict[tuple[CheckItem, ...], list[NameCheckEntryV3]] = {}
+    if previous and isinstance(previous.reply.name_checks, NameChecksV3):
+        checks = previous.reply.name_checks
+        earlier = previous.admission.check_items
+        if not previous.admission.check_mismatch:
+            for page in _check_pages(earlier):
+                saved[tuple(earlier[i] for i in page)] = [checks.items[i] for i in page]
 
     def ask_chunk(at: int) -> CheckVotes:
-        chunk = [asked[number] for number in chunks[at]]
+        chunk = tuple(asked[number] for number in chunks[at])
         request = name_check_request(context, policy, check_message(chunk), bind)
         return ask_checks(provider, request, len(chunk), check,
                           allowance=allowance, binding=binding,
-                          first_vote=at * NAME_CHECK_VOTES,
+                          first_vote=at * NAME_CHECK_VOTES, recorded=saved.get(chunk, ()),
                           unit=context.record.input_digest[:16])
 
     with ThreadPoolExecutor(max_workers=max(1, len(chunks)),
@@ -808,6 +842,43 @@ def _beside[T, R, N](
     return (called, reading.result() if reading else None, naming.result() if naming else None)
 
 
+def _english(
+    output: ExtractOutputV12, admission: Admission, context: ExtractionContext,
+    read: Callable[[ExtractOutputV12], Admission], ask: Callable[[str], str | None],
+    privacy: PrivacyPosition | None,
+) -> tuple[ExtractOutputV12, Admission]:
+    """Keep a wording only when admission changes that statement and nothing else.
+
+    The recorded reply includes the accepted words, so replay never needs a translation.
+    """
+    for index, fact in enumerate(admission.facts):
+        names = fact.translation_names(context)
+        if names is None:
+            continue
+        answer = ask(canonical_json({"statement": fact.statement, "names": list(names)}))
+        if answer is None or (changed := fact.translated(answer, names)) is None:
+            continue
+        facts = list(output.facts)
+        facts[fact.position] = facts[fact.position].model_copy(
+            update={"statement": changed.statement})
+        try:
+            proposed = ExtractOutputV12.model_validate({**output.model_dump(), "facts": facts})
+            if privacy == OFF and without_values(proposed, context) != proposed:
+                continue
+        except (ValidationError, ExtractionRefused):
+            continue
+        except QuoteMemError as error:
+            if error.code != "schema_invalid":
+                raise
+            continue
+        checked = read(proposed)
+        expected = list(admission.facts)
+        expected[index] = changed
+        if checked == replace(admission, facts=tuple(expected)):
+            output, admission = proposed, checked
+    return output, admission
+
+
 def extract(
     context: ExtractionContext,
     policy: ExtractionPolicyConfigV2,
@@ -819,6 +890,7 @@ def extract(
     store: HookStore | None = None,
     replies: WriterReplies | None = None,
     call: UnitCallNumber = 0,
+    previous: UnitExtraction | None = None,
     unread: Callable[[ProviderError], None] = _pause,
     privacy: PrivacyPosition | None = None,
 ) -> ExtractionResult | None:
@@ -839,6 +911,7 @@ def extract(
         store: The user's store, for the words a message's request parse is shown.
         replies: The owner's storage for a paid reply awaiting the request reader.
         call: Its logical call number.
+        previous: The stored first call on the same frozen unit, for a fresh call.
         unread: Decides about request readings that got no answer: raises the failure to
             wait for them, or returns to admit the reply with their sentences hidden.
         privacy: The position of the privacy-data switch the unit's Add arrived under. With
@@ -919,15 +992,17 @@ def extract(
         return result.model_copy(update={"output": without_values(result.output, context)}) if (
             privacy == OFF and isinstance(result.output, ExtractOutputV12)) else result
 
-    def name(asked: Inputs, bind: Callable[[str, object], ContentBindingDigest]) -> PlainNames:
+    def name(asked: Inputs, bind: Callable[[str, object], ContentBindingDigest],
+             previous: PlainNamesV1 | None = None) -> PlainNames:
         """Whom the names of a question name (``ingestion/plain_names.py``)."""
         carried = part_texts(extraction_texts(context, policy), shown(asked))
         with provider_attempts(authorize), request_texts(carried):
             return ask(asked, send=provider_sender(provider, judged, bind, once=True), bind=bind,
-                       add=context.record.unit.owner_run_id)
+                       add=context.record.unit.owner_run_id, previous=previous)
 
     asked = question(context) if agent_release(policy) else None
-    naming = partial(name, asked, bind) if asked and bind else None
+    prior_names = previous.reply.plain_names if previous else None
+    naming = partial(name, asked, bind, prior_names) if asked and bind else None
     result, parsed, named = _beside(
         infer if waiting is None else lambda: waiting,
         read if HOOKS.add_parse else None, naming)
@@ -938,6 +1013,8 @@ def extract(
     with provider_attempts(authorize):
         check = current_provider_attempt()
 
+    model_review = policy.parameters.judge_mode != JUDGE_MODES["lean-local"]
+
     def admitted_reply(reply: ExtractOutputV12) -> Admission:
         return admit(
             reply, context, pipeline.profile,
@@ -945,6 +1022,7 @@ def extract(
             implied_health_rule=policy.parameters.extraction_supplement in IMPLIED_HEALTH_RULES,
             self_identity=policy.parameters.self_identity is not None,
             question_support_rule=policy.parameters.quote_grounding == QUESTION_SUPPORT_RULE,
+            model_review=model_review,
             plain_corrections=agent_release(policy), names_rules=agent_release(policy),
         )
 
@@ -962,7 +1040,7 @@ def extract(
         context = replace(context, request_parses=support_readings(context, readings, store))
     output = split_proposals(
         output, context, agent=agent_release(policy),
-        model_review=policy.parameters.judge_mode != JUDGE_MODES["lean-local"],
+        model_review=model_review,
     )
     if agent_release(policy):
         output = ground_people(output, context, named.answers if named else None)
@@ -979,11 +1057,44 @@ def extract(
         items = admission.check_items
         output = with_name_checks(output, name_checks(
             context, policy, provider, items, check, bind, allowance=allowance, binding=binding,
+            previous=previous,
         ))
         admission = admitted_reply(output)
         if admission.check_mismatch or admission.check_items != items:
             raise QuoteMemError("binding_mismatch",
                                 "A reply's name checks are not the checks it needs")
+
+    def english(message: str) -> str | None:
+        """Ask only about this statement. A missing reply leaves the first wording in place."""
+        nonlocal usage
+        question = InferenceRequest(
+            purpose="judge", provider=cast(ProviderName, judged.provider),
+            requested_model=judged.requested_model,
+            schema_id=ENGLISH_SCHEMA_ID, prompt_version=ENGLISH_SCHEMA_ID,
+            input_digest=context.record.input_digest,
+            context_digest=context.record.context_digest if bind is None
+            else bind(ENGLISH_SCHEMA_ID, message),
+            messages=[Message(role="system", content=ENGLISH_PROMPT),
+                      Message(role="user", content=message)],
+            timeout_ms=30_000, max_output_tokens=2048,
+            retry_policy=judged.retry_policy.model_copy(update={
+                "max_attempts": 1, "max_read_timeouts": None}),
+            reasoning_effort=judged.reasoning_effort,
+            thinking="disabled" if judged.provider == "openai" else None,
+        )
+        try:
+            with provider_attempts(authorize):
+                answer = provider.infer(question)
+        except QuoteMemError as error:
+            if error.code not in _CHECK_ERRORS and error.code not in (
+                    "budget_exceeded", "deadline_exceeded"):
+                raise
+            return None
+        usage = ProviderUsageV1(input_tokens=usage.input_tokens + answer.usage.input_tokens,
+                                output_tokens=usage.output_tokens + answer.usage.output_tokens)
+        return answer.output.statement if isinstance(answer.output, EnglishStatementV1) else None
+
+    output, admission = _english(output, admission, context, admitted_reply, english, privacy)
     if agent_release(policy):
         log_refusals(context.record.input_digest, admission)
     authorize()

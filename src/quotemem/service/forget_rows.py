@@ -42,7 +42,6 @@ if TYPE_CHECKING:
 # The lifecycle state of an Item that no read shows whatever its head says.
 _ERASED = "erased"
 _ACTIVE = "active"
-_USER_MESSAGE = "user_message"
 
 
 def _quoted(reading: ScopeReading, places: Sequence[int]) -> Iterator[list[str]]:

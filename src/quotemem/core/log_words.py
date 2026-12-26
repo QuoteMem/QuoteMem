@@ -65,7 +65,7 @@ MODEL_CALLS: Final = (
     "forget-screen-reply-v1", "forget-wish-v1", "forget-effect-v1", "forget-parts-v1",
     "forget-forms-v1", "forget-pick-classify-v1", "forget-pick-remainders-v1",
     "forget-pick-tells-v1", "plain-names-v1", "search-premise-v1", "search-rerank-v1",
-    "search-conflict-v1", "search-reader-v1", "embedding", "assistant",
+    "search-conflict-v1", "search-reader-v1", "english-statement-v1", "embedding", "assistant",
 )
 """What a request to a model is for: the contract its reply answers
 (``providers.contracts.registered_outputs``), vectors, or the console's assistant."""
@@ -85,6 +85,16 @@ def model_failure(word: str, status: int | None) -> str:
     if status is None or 200 <= status <= 299:
         return word
     return "rate_limited" if status == 429 else "server_error" if status >= 500 else "client_error"
+
+
+def waiting_reason(error_class: str | None, status: int | None, *, capped: bool = False) -> str:
+    """The reason shown for a save waiting on a model, including a local spending cap."""
+    if error_class is None:
+        return "unknown"
+    word = model_failure(error_class, status)
+    if capped and word == "rate_limited":
+        return "spend_cap_reached"
+    return "reply_unusable" if word == "schema_invalid" else word
 
 
 def told_failure(code: str, *, here: bool = False, causes: Iterable[str] = ()) -> str:
@@ -114,7 +124,14 @@ _HTTP_FAILURE: Final = re.compile(r"http_([0-9]{3})")
 _UNUSABLE_REPLIES: Final = frozenset({
     "reply_not_json", "reply_not_object", "reply_shape", "vector_invalid"})
 """What the routing and the probes record of a reply that came and is of no use."""
+PROVIDER_REFUSALS: Final[Mapping[str, str]] = {
+    "model_not_found": "unknown_model", "Arrearage": "arrears", "AccessDenied": "access",
+}
+"""Provider protocol codes that identify a refusal more precisely than HTTP."""
 TOLD_FAILURES: Final[Mapping[str, str]] = {
+    **PROVIDER_REFUSALS,
+    "model_pattern": "model_pattern", "certificate_time": "certificate_time",
+    "ProxyError": "proxy_failed", "http_407": "proxy_failed",
     ssl.SSLCertVerificationError.__name__: "certificate_invalid",
     ssl.SSLError.__name__: "tls_failed",
     ConnectionRefusedError.__name__: "connection_refused",
@@ -231,7 +248,7 @@ be a fault."""
 type Count = Literal[
     "messages", "top_k", "hits", "added", "corrected", "rejected", "supplemented", "unchanged",
     "unresolved", "dropped_messages", "dropped_user_speakers", "redacted_spans", "redacted_pii",
-    "chat_calls", "tool_calls",
+    "chat_calls", "tool_calls", "incomplete",
 ]
 """The numbers of a request's or a background Add's line, besides its status and time."""
 JUDGE_REFUSALS: Final = (

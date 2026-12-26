@@ -880,14 +880,6 @@ _evidence_parts: HeldIdentityMemo[SourceRowV2, tuple[UnitVector, SparseDocument]
 )
 
 
-def clear_corpus_memos() -> None:
-    """Forget every kept lexical document, Evidence vector and oversized corpus (tests)."""
-    _memory_text_parts.clear()
-    _evidence_parts.clear()
-    _statement_documents.clear()
-    drop_built_corpora()
-
-
 class _HasVector(Protocol):
     @property
     def vector(self) -> UnitVector | None: ...

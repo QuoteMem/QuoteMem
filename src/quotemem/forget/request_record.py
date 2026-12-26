@@ -137,7 +137,7 @@ SealedText = Annotated[str, Field(max_length=MAX_SEALED_TEXT)]
 """A text sealed with the store's own seal for its record and field. A unit builder gives plain
 text; ``store.forget_request`` seals it before it is written and refuses to write it plain.
 A field of this type says ``repr=False`` itself: inside ``SealedText | None`` the type cannot."""
-_Number = Annotated[int, Field(ge=1, le=MAX_UNITS)]
+_Number = Annotated[int, Field(ge=1)]
 _Range = Annotated[tuple[NonNegativeInt, NonNegativeInt], BeforeValidator(_array)]
 
 
@@ -196,8 +196,7 @@ class UnitV1(_Frozen):
         details: For a ``cut``, the byte ranges of ``now`` that tell the details it takes.
     """
 
-    # Proposals can be larger than a record. Only the groups that fit are stored.
-    n: Annotated[int, Field(ge=1)]
+    n: _Number
     item: ItemRef | None
     change: Change = WHOLE
     now: SealedText | None = Field(default=None, repr=False)
@@ -355,7 +354,7 @@ class QuestionV1(_Frozen):
     shown: Annotated[tuple[Annotated[tuple[_Number, ...], BeforeValidator(_array)], ...],
                      BeforeValidator(_array), Field(max_length=MAX_LINES)]
     protected: Annotated[tuple[_Local, ...], BeforeValidator(_array),
-                         Field(max_length=MAX_UNITS, exclude_if=_absent)] = ()
+                         Field(exclude_if=_absent)] = ()
     asked_at: Timestamp
     expires_at: Timestamp
     waits_in_chat: bool
@@ -607,6 +606,7 @@ class ForgetRequestV1(_Frozen):
             says the same.
         reply_sentences: The count of sentences in that reply, kept when the units go.
         reply_messages: The count of the messages they are in.
+        replies_only: Only the request or replies to it changed.
         left: Places that may still tell the fact, by ids: what the votes left open, then what
             can still be read of it after the write. Both outlive the end, so an answer and a
             resend never say more than the forget did, nor less.
@@ -623,7 +623,6 @@ class ForgetRequestV1(_Frozen):
         unseen: Sentences no reading reached, by place.
         stays: Words the list asks for and leaves, each with a memory that needs them. What the
             store itself left when it carried the list out is in ``changed``.
-        reshown: The list moved on since it was shown, and was shown once more.
         awaited: A request that ended and is carried out once more when these messages are read.
     """
 
@@ -653,34 +652,34 @@ class ForgetRequestV1(_Frozen):
                      Field(max_length=MAX_RANGES, exclude_if=_absent)] = ()
     whole: bool = Field(default=False, exclude_if=lambda value: not value)
     units: Annotated[tuple[UnitV1, ...], BeforeValidator(_array),
-                     Field(max_length=MAX_UNITS, exclude_if=_absent)] = ()
+                     Field(exclude_if=_absent)] = ()
     sources: Annotated[tuple[QuoteSpanV1, ...], BeforeValidator(_array),
                        Field(exclude_if=_absent)] = ()
     """Bytes an administration's list may withhold beside its units' (`admin_consent`)."""
     mentions: Annotated[tuple[ItemRef, ...], BeforeValidator(_array),
-                        Field(max_length=MAX_UNITS, exclude_if=_absent)] = ()
+                        Field(exclude_if=_absent)] = ()
     question: QuestionV1 | None = Field(default=None, exclude_if=_absent)
     answer: AnswerV1 | None = Field(default=None, exclude_if=_absent)
-    reshown: bool = Field(default=False, exclude_if=lambda value: not value)
     awaited: AwaitedV1 | None = Field(default=None, exclude_if=_absent)
     state: RecordState = READ
     taken: Annotated[tuple[_Number, ...], BeforeValidator(_array),
-                     Field(max_length=MAX_UNITS, exclude_if=_absent)] = ()
+                     Field(exclude_if=_absent)] = ()
     forgotten: NonNegativeInt = 0
     about: Annotated[tuple[_Local, ...], BeforeValidator(_array),
-                     Field(max_length=MAX_UNITS, exclude_if=_absent)] = ()
+                     Field(exclude_if=_absent)] = ()
     refused: Annotated[tuple[_Local, ...], BeforeValidator(_array),
-                       Field(max_length=MAX_UNITS, exclude_if=_absent)] = ()
+                       Field(exclude_if=_absent)] = ()
     reply: Literal["forgotten", "partly"] | None = Field(default=None, exclude_if=_absent)
     topic: TopicProgressV1 | None = Field(default=None, exclude_if=_absent)
     reply_sentences: NonNegativeInt = Field(default=0, exclude_if=lambda value: not value)
     reply_messages: NonNegativeInt = Field(default=0, exclude_if=lambda value: not value)
+    replies_only: bool = Field(default=False, exclude_if=lambda value: not value)
     left: Annotated[tuple[LeftV1, ...], BeforeValidator(_array),
                     Field(max_length=MAX_UNITS, exclude_if=_absent)] = ()
     kept: Annotated[tuple[LeftV1, ...], BeforeValidator(_array),
                     Field(max_length=MAX_UNITS, exclude_if=_absent)] = ()
     runs: Annotated[tuple[Annotated[ULID, OpaqueIdSpec("local")], ...], BeforeValidator(_array),
-                    Field(max_length=MAX_UNITS, exclude_if=_absent)] = ()
+                    Field(exclude_if=_absent)] = ()
     changed: ForgetChangedV1 | None = Field(default=None, exclude_if=_absent)
     receipt: Annotated[str, Field(max_length=256), OpaqueIdSpec("local")] | None = Field(
         default=None, exclude_if=_absent)
@@ -724,8 +723,6 @@ class ForgetRequestV1(_Frozen):
                          or (self.answer is not None and self.answer.words is not None)):
             raise ValueError("An ended request keeps no text, vote or list")
         keys = [(unit.n, unit.row) for unit in self.units]
-        if any(n > MAX_UNITS for n, _ in keys):
-            raise ValueError("A stored number must fit in the request")
         if len(set(keys)) != len(keys):
             raise ValueError("A number changes one memory once")
         if self.state == OPEN and self.question is None:
@@ -808,6 +805,9 @@ class AdminFacts(_Frozen):
     conversation: Annotated[str | None, Field(max_length=256), OpaqueIdSpec("digest")] = None
     message_parts: tuple[tuple[_Local, str], ...] = ()
     """Evidence ids and their conversation handles in a confirmed message selection."""
+    principal_id: Annotated[
+        str, Field(min_length=1, max_length=256), OpaqueIdSpec("local")] | None = None
+    """The person confirming a deletion that can also resolve their held requests."""
     tombstone_ids: Annotated[tuple[_Local, ...], BeforeValidator(_array)] = ()
     adds: Annotated[tuple[_Add, ...], BeforeValidator(_array)] = ()
     """(session id, request id) of the Adds the act is bound to."""

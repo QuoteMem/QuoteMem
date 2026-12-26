@@ -7,10 +7,8 @@ These adapters give more agents the same automatic memory as the DSH plugin:
 - **Silent recall.** When the user asks about the past or about themselves,
   the relevant memories, with their quoted source lines, are added to the
   model's context.
-- **Silent forget.** When the user asks to forget something, it is forgotten
-  and the model gets one short note so it can confirm. If the request is
-  unclear, the note holds numbered choices, and the user answers with a number
-  in the next message.
+- **[Silent forget](../core/README.md#silent-forget).** The service reads
+  requests in chat. A note can report the result or ask you to choose.
 
 The QuoteMem MCP tools stay available for explicit requests. All behaviour
 comes from the shared [adapter core](../core/README.md). Every agent uses the
@@ -159,12 +157,9 @@ on whether it is the desktop app or Cursor's CLI, and on the app's version:
     request comes without a `[QuoteMem: automatic forget]` note, to forget
     through the tools itself (`quotemem_forget_prepare`, then
     `quotemem_forget_confirm`) and never to say something was forgotten
-    unless a note or a tool result says so. Such a forget is kept for a
-    week (the statement only, in `forgotten/` under `~/.quotemem` and
-    under `QUOTEMEM_STATE_DIR` when set, mode 600) and applied again behind the run's words
-    when they are saved at its end, so a fact said earlier in the run gets
-    the forget too. Words of a later run are kept; a turn of the same run and
-    minute is forgotten too, since Cursor's times have minutes only;
+    unless a note or a tool result says so. When Cursor sends the
+    transcript later, the service checks those turns against earlier
+    forgets. The plugin sends no second forget.
   - in print mode, Cursor runs the MCP tools only with
     `--approve-mcps --force`; with `--approve-mcps` alone it rejects the
     tool call, and recall and forget through the tools do not happen.
@@ -231,9 +226,8 @@ on whether it is the desktop app or Cursor's CLI, and on the app's version:
 - **Both.** At `sessionEnd`, the transcript's new turns are matched in
   order with the messages the prompt hooks saw. A matched turn is never
   saved again; one whose `stop` hook never came takes its reply from the
-  transcript. A turn no hook saw is saved, and every forget asked after it
-  was said (by a later turn's hooks, or through the tools) runs again
-  behind it. When prompt hooks ran but none of their messages is in the
+  transcript. A turn no hook saw is saved with its original date.
+  When prompt hooks ran but none of their messages is in the
   transcript, or their record is incomplete, nothing is saved from it that
   time and the record starts again, so a turn is never saved twice.
 
@@ -460,16 +454,12 @@ memories with the `quotemem_memories` tool. In a terminal, run
 **Answers and failures.**
 - Each hook reads its agent's JSON payload on stdin. It prints exactly the
   answer that agent expects, or nothing, and always exits 0.
-- When QuoteMem is down, slow or not configured, the hook gives the agent's
-  "carry on" answer at once.
-- Recall waits at most `QUOTEMEM_RECALL_TIMEOUT_MS` (default 3 s). A
-  forget waits at most `QUOTEMEM_FORGET_TIMEOUT_MS` (default 1.8 s, at most
-  2.5 s); after that, it finishes in the background, and the next message
-  says how it ended.
+- A service failure lets the agent continue. Recall waits up to
+  `QUOTEMEM_RECALL_TIMEOUT_MS` (default 3 s). See
+  [the forget flow](../core/README.md#the-flow) for read and result waits.
 
-**Background sending.** Batches go to a disk queue. A detached background
-process sends them, so no hook waits for `/memory/add`, and nothing is lost when
-the agent quits.
+**Background sending.** A detached process sends batches from a disk queue.
+Queued turns can survive the agent quitting.
 
 **Logs and state.**
 - Warnings go to `~/.quotemem/<agent>/quotemem.log`, never to stdout.
@@ -526,7 +516,7 @@ node integrations/core/sync.mjs --check      # the bundles' copies of the core
 - Cursor CLI turns and forgets saved from the transcript at each run's end
   (recorded payload shapes), once each, also after the plugin's state is
   lost, a rewrite or a failed queue write, and never a turn the app's hooks
-  saved; forgets applied again behind words saved later;
+  saved. Late turns cause no second forget.
 - Devin's reply from `last_assistant_message`, from a transcript, or none,
   and never an earlier turn's reply from a transcript that lags;
 - forget order and notes;

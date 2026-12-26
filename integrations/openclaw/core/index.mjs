@@ -12,7 +12,12 @@ export {
   secretsFile, valueDigest, valueSalt, wordsLock, writeContext, writeWords,
 } from './secrets.mjs';
 export { endsWithQuestion, isCommand, isMemoryRelated, isQuestion, isTrivial, sentences } from './gate.mjs';
-export { FORGET_HEADER, MEMORY_OFF_HEADER, RECALL_HEADER, RESTARTING_HEADER, SETUP_HEADER, UNAVAILABLE_HEADER, UNKEPT_HEADER, WAITING_HEADER, setupHeader, chatForgetNote, cutHit, fitContext, forgetNote, forgetReadingNote, forgetUnreadNote, forgetUnsureNote, formatRecall, hitMemory, isEvidenceHit, plainForgetDone, unavailableNote, unkeptEarlierNote, unkeptNote, waitingNote } from './format.mjs';
+export {
+  FORGET_HEADER, MEMORY_OFF_HEADER, RECALL_HEADER, SETUP_HEADER, UNAVAILABLE_HEADER,
+  UNKEPT_HEADER, WAITING_HEADER, setupHeader, chatForgetNote, cutHit, fitContext, forgetNote,
+  forgetReadingNote, forgetUnreadNote, forgetUnsureNote, formatRecall, hitMemory, isEvidenceHit,
+  plainForgetDone, unavailableNote, unkeptEarlierNote, unkeptNote, waitingNote,
+} from './format.mjs';
 export { authHeaders, callJson, checkedGet, clientHeaders, codeOf, errKind, healthOk, postJson, retryAfterMs, retryable } from './http.mjs';
 export { OWNER_LOOKUP_MS, checkListener, describeRefusal, listenerAddress, listenerConnection, listenerProof, onThisComputer, pinnedUrl, plainAddress, requestOn, sameService, thisComputerHost } from './listener.mjs';
 export { buildJobs, cutBatch, localOffset, newCaptureState, recordTurn, sha16, textOf, timeOf, wireMessage } from './capture.mjs';
@@ -48,3 +53,4 @@ export {
   readEnvFile, readServiceEnv, olderState, refused, replaceOlder, serviceEnvironment, servicePaths,
   serviceState, setupNote, stopService,
 } from './autostart.mjs';
+export { hookToolServer } from './tool-server.mjs';

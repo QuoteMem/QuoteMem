@@ -291,6 +291,7 @@ export function leansOnReplies(job) {
  * 127.0.0.1, [::] is ::1), which another agent of this computer may use.
  */
 function ownersOf(settings) {
+  if (settings.store) return new Set([ownerKey(settings.url, settings.userId, settings.store)]);
   const urls = new Set([settings.url]);
   try {
     const pinned = new URL(pinnedUrl(settings.url));
@@ -503,13 +504,13 @@ function readMessages({ settings, env = process.env, session = null, asked = '',
     if (!(settings.captureEvery > 0) || mayAskToForget(asked)) return [];
     const deadline = Date.now() + RECENT_READ_MS;
     const late = () => Date.now() > deadline;
-    const owner = ownerKey(settings.url, settings.userId);
+    const owner = ownerKey(settings.url, settings.userId, settings.store);
     const owners = ownersOf(settings);
     const clock = now ?? Date.now();
     const since = clock - RECENT_MAX_AGE_MS;
     const own = path.resolve(settings.stateDir);
     const folders = stateFolders(own, env);
-    const user = { url: settings.url, userId: settings.userId };
+    const user = settings;
     const forgotSince = () => {
       let latest = keptForgets(env, user, folders, owners);
       for (const dir of folders) latest = Math.max(latest, forgetsIn(dir, owners));

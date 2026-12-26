@@ -122,11 +122,21 @@ function streetHud(surface, hint, world, t, run, clear) {
     if (id.startsWith("person:")) { friend = { id, name }; label(); }
     if ([...goal.options].some((o) => o.value === id)) { goal.value = id; }
   }
+  let touch = false;
+  function instructions() {
+    const driving = view?.held && view.kind === "car";
+    set(hint, touch ? t("real.roam.touch") : driving ? tr("drive") : t("real.roam.keys"));
+    key.hidden = touch || action.disabled;
+  }
+  function input(type) {
+    touch = type === "touch";
+    instructions();
+  }
   function reset() {
     records = view = null;
     content.textContent = heading.textContent = "";
     card.hidden = bar.hidden = box.hidden = status.hidden = true;
-    hint.textContent = t("real.roam.keys");
+    instructions();
   }
   function update(yaw) {
     view = world.options(goal.value);
@@ -148,13 +158,11 @@ function streetHud(surface, hint, world, t, run, clear) {
     set(metres, Number.isFinite(d) && !view.arrived ? Math.round(d) + " m" : "");
     set(status, (edge ? tr("edge") + "  ·  " : "") + (driving ? speed + " km/h" : tr("coins") + " " + tokens) +
       (boost ? "  ·  " + tr("boost") + " " + boost + "s" : ""));
-    set(hint, driving ? tr("drive") : t("real.roam.keys"));
+    action.disabled = kind === "coffee" && (tokens < 3 || boost > 0);
+    instructions();
     card.hidden = !records;
     box.hidden = !kind;
     if (!kind) { return; }
-    const disabled = kind === "coffee" && (tokens < 3 || boost > 0);
-    action.disabled = disabled;
-    key.hidden = disabled;
     const id = held ? driving ? "out" : kind === "seat" ? "stand" : "close"
       : kind === "coffee" ? boost ? "enjoy" : tokens < 3 ? "short" : "buy" : "use." + kind;
     set(title, tr(id) + (!held && view.name ? " · " + view.name : ""));
@@ -179,7 +187,8 @@ function streetHud(surface, hint, world, t, run, clear) {
   goal.addEventListener("change", () => surface.parentElement.focus({ preventScroll: true }));
   reset();
   label();
-  return { update, use, label, reset, go, get goal() { return goal.value; }, get engaged() { return view?.held; } };
+  return { update, use, label, reset, go, input, instructions,
+    get goal() { return goal.value; }, get engaged() { return view?.held; } };
 }
 
 // enter(): may a walk start now? A glide of the web's own that it cuts short comes back as its goal,
@@ -226,7 +235,7 @@ export function createRoam(container, stage, world, t, enter, leave, mode, settl
     hud.label();
     map?.label();
     toggle.textContent = t("real.roam");
-    hint.textContent = t("real.roam.keys");
+    hud.instructions();
   }
   label();
   function clear() { keys.clear(); drag = null; }
@@ -389,6 +398,7 @@ export function createRoam(container, stage, world, t, enter, leave, mode, settl
   function down(ev) {
     if (!active || ev.isComposing || ev.ctrlKey || ev.altKey || ev.metaKey ||
         ev.target.isContentEditable || ev.target.closest?.("input, textarea, select, [role=textbox], [role=dialog]")) { return; }
+    hud.input("keyboard");
     if (map && ev.code === "KeyM") { if (!ev.repeat) { map.toggle(); } }
     else if (ev.key === "Escape" || ev.code === "KeyE") {
       if (!ev.repeat) {
@@ -457,7 +467,9 @@ export function createRoam(container, stage, world, t, enter, leave, mode, settl
     if (document.hidden) { remember(); }
   }, opt);
   document.addEventListener("focusin", (ev) => { if (!container.contains(ev.target)) { clear(); } }, opt);
+  toggle.addEventListener("pointerdown", (ev) => hud.input(ev.pointerType));
   surface.addEventListener("pointerdown", (ev) => {
+    hud.input(ev.pointerType);
     if (ev.button !== 0 || ev.target.closest("button,select,.roam-card")) { return; }
     surface.setPointerCapture(ev.pointerId);
     drag = { id: ev.pointerId, x: ev.clientX, y: ev.clientY };

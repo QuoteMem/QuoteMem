@@ -223,6 +223,25 @@ test('homeDir: the one home every part uses, as Python\'s Path.home() finds it',
   assert.equal(auto.homeOf({ HOME: '/c/msys/home/q', HOMEDRIVE: 'D:', HOMEPATH: '\\Users\\q' }, 'win32'), 'D:\\Users\\q');
 });
 
+test('pinned aliases share a store without gaining automatic setup or token lookup', () => {
+  const home = tempDir('qm-pinned-');
+  const env = { HOME: home, USERPROFILE: home, QUOTEMEM_DATA_DIR: home };
+  fs.writeFileSync(path.join(home, 'token'), 'service', { mode: 0o600 });
+  fs.writeFileSync(path.join(home, 'named'), 'independent', { mode: 0o600 });
+  const at = (host, file) => resolveSettings({}, {
+    ...env, QUOTEMEM_URL: 'http://' + host + ':9123', QUOTEMEM_TOKEN_FILE: file,
+  });
+  for (const [host, alias] of [['127.0.0.1', '0.0.0.0'], ['[::1]', '[::]']]) {
+    const direct = at(host, 'named');
+    const other = at(alias, 'named');
+    assert.ok(direct.store);
+    assert.equal(other.store, direct.store);
+    assert.equal(other.localService, null);
+    assert.equal(at(alias).tokenSource, null);
+    assert.notEqual(at(host).store, other.store);
+  }
+});
+
 test('a URL that names this computer by a host name explains that it uses loopback', () => {
   const warn = (url) => resolveSettings({}, { QUOTEMEM_URL: url, QUOTEMEM_TOKEN: 'x'.repeat(43), HOME: '/nonexistent', USERPROFILE: '/nonexistent' }).warnings.join('\n');
   for (const url of [`http://${os.hostname()}:8765`, 'http://localhost.localdomain:8765', 'http://ip6-localhost:8765']) {
@@ -280,6 +299,22 @@ test('recall floor: a relevance from 0 to below 1 is used; any other value is re
   assert.equal(at('2', { QUOTEMEM_RECALL: 'always' }).recallMinScore, 0.3, 'always mode keeps its own floor');
   assert.equal(at('').recallMinScore, null, 'unset: no floor of its own');
   assert.deepEqual(at('').warnings.filter((w) => /MIN_SCORE/.test(w)), []);
+});
+
+test('a linked settings folder keeps only the last saved plugin user', async (t) => {
+  const { writePluginUser } = await import('../config.mjs');
+  const target = tempDir();
+  const link = path.join(tempDir(), 'linked');
+  fs.symlinkSync(target, link, 'junction');
+  const file = path.join(link, 'settings');
+  writePluginUser(file, 'first');
+  writePluginUser(file, 'next');
+  assert.equal(fs.readFileSync(file, 'utf8'), 'QUOTEMEM_USER_ID=next\n');
+  t.mock.method(fs, 'renameSync', () => { throw new Error('rename failed'); });
+  assert.throws(() => writePluginUser(file, 'last'), /rename failed/);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'QUOTEMEM_USER_ID=next\n');
+  assert.deepEqual(fs.readdirSync(target), ['settings']);
+  assert.ok(fs.lstatSync(link).isSymbolicLink());
 });
 
 test('the plugin file supplies every host, keeping unknown entries and reporting no values', async () => {

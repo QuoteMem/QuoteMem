@@ -613,3 +613,17 @@ test('Windows: a slow module ahead of Windows PowerShell\'s own does not slow a 
   }
   assert.equal(fs.existsSync(mark), false, 'no PowerShell loaded the slow module');
 });
+
+test('a silent deletion cannot count a launch file as gone', async (t) => {
+  const { removeLaunchFile } = await import('../proc.mjs');
+  const file = path.join(root, '\u7528\u6237.started');
+  fs.writeFileSync(file, '');
+  for (const name of ['rmSync', 'unlinkSync']) {
+    const original = fs[name];
+    t.mock.method(fs, name, (at, ...args) => {
+      if (at !== file) return original(at, ...args);
+    });
+  }
+  assert.equal(removeLaunchFile(file), false);
+  assert.ok(fs.existsSync(file));
+});

@@ -20,6 +20,7 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import sys
 import time
 from collections.abc import Callable, Mapping
@@ -33,15 +34,15 @@ from quotemem.agent import computer, downloads
 from quotemem.agent.downloads import Download, Progress, Source
 from quotemem.agent.gguf import Pooling, read_header
 from quotemem.core import service_log
-from quotemem.core.errors import QuoteMemError
+from quotemem.core.errors import QuoteMemError, SettingsRefused
 from quotemem.core.platform_files import exclusive_owner, open_private_file
-from quotemem.core.settings_table import start_value
+from quotemem.core.settings_table import TABLE, start_value
 from quotemem.core.terminal import say
 
 LOCAL_PROVIDER: Final = "local"
 LOCAL_MODEL: Final = "quotemem-qwen3-0.6b-q8-v1"
-MODEL_ENV: Final = "QUOTEMEM_LOCAL_MODEL"
-SERVER_ENV: Final = "QUOTEMEM_LOCAL_SERVER"
+MODEL_ENV: Final = TABLE["local_model"].variables[0]
+SERVER_ENV: Final = TABLE["local_server"].variables[0]
 PROGRESS_FILE: Final = "download.json"
 """In the shared folder while a file is downloaded: its ``Progress``, written every second. The
 setup page and ``quotemem start`` read it, whichever process downloads."""
@@ -63,7 +64,7 @@ sentence is far shorter. The time for a long search text grows faster than its l
 pinned model took 10 s for 2,000 tokens on eight busy cores and 100 s for 8,000."""
 _MAX_NAME: Final = 60
 OTHER_SERVER: Final = (
-    f"Install a llama.cpp that fits this computer and set {SERVER_ENV} to its llama-server, or "
+    f"You can instead install a compatible llama.cpp and set {SERVER_ENV} to its llama-server, or "
     "run any OpenAI-compatible embedding server and set QUOTEMEM_EMBED_BASE_URL to it")
 
 _BUILDS: Final = {
@@ -143,21 +144,26 @@ class LocalFiles:
         Raises:
             QuoteMemError: ``schema_invalid`` naming the setting and what is wrong with it.
         """
-        weights = _own_file(start_value("local_model", environment), MODEL_ENV,
-                            "a GGUF embedding model")
+        weights = _own_file(environment, "local_model", "a GGUF embedding model")
         return cls(model=LOCAL_MODEL if weights is None else _identity(weights), weights=weights,
-                   server=_own_file(start_value("local_server", environment), SERVER_ENV,
-                                    "a llama-server program"),
+                   server=_own_file(environment, "local_server", "a llama-server program"),
                    source=ModelSource(start_value("local_model_source", environment)))
 
 
-def _own_file(value: str, name: str, what: str) -> Path | None:
-    if not value:
+def _own_file(environment: Mapping[str, str], setting: str, what: str) -> Path | None:
+    if not (value := start_value(setting, environment)):
         return None
-    path = Path(value).expanduser()
-    if not path.is_absolute() or not path.is_file():
-        raise QuoteMemError("schema_invalid", f"{name} needs the full path of {what}")
-    return path
+    name = TABLE[setting].variables[0]
+    try:
+        path = Path(value).expanduser()
+        if path.is_absolute() and stat.S_ISREG(path.stat().st_mode):
+            return path
+    except FileNotFoundError:
+        raise SettingsRefused((setting,),
+                              f"{name} names a missing file. Check the full path") from None
+    except (OSError, RuntimeError, ValueError):
+        raise SettingsRefused((setting,), f"Check the path and permissions of {name}") from None
+    raise SettingsRefused((setting,), f"{name} needs the full path of {what}")
 
 
 def _identity(weights: Path) -> str:
@@ -167,8 +173,9 @@ def _identity(weights: Path) -> str:
     except QuoteMemError:
         raise
     except (OSError, ValueError):
-        raise QuoteMemError("schema_invalid",
-                            f"{MODEL_ENV} names a file that is not a readable GGUF model") from None
+        raise SettingsRefused(
+            ("local_model",), f"{MODEL_ENV} names a file that is not a readable GGUF model",
+        ) from None
 
 
 @functools.lru_cache(maxsize=8)

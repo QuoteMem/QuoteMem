@@ -18,6 +18,7 @@ import { createCipheriv, createDecipheriv, createHmac, randomBytes } from 'node:
 import fs from 'node:fs';
 import path from 'node:path';
 
+import { removeFile } from './files.mjs';
 import { MAX_ID_CHARS } from './config.mjs';
 import { SESSION_KEEP_MS, ownerKey, sha16 } from './capture.mjs';
 import { NOTHING_WHY, hitMemory } from './format.mjs';
@@ -56,8 +57,8 @@ function homeOf(env) {
   return homeDir(env ?? {});
 }
 
-export function forgottenFiles(env, { url, userId }) {
-  const name = `${ownerKey(url, userId)}.json`;
+export function forgottenFiles(env, { url, userId, store }) {
+  const name = `${ownerKey(url, userId, store)}.json`;
   const home = path.join(homeOf(env), '.quotemem', 'forgotten', name);
   const stateDir = String(env?.QUOTEMEM_STATE_DIR ?? '').trim();
   if (!stateDir) return [home];
@@ -120,7 +121,7 @@ export function pruneForgotten(env, owner, now = Date.now()) {
       if (!lock) continue;
       const items = keptIn(file, now);
       if (!items.length) {
-        fs.rmSync(file, { force: true });
+        removeFile(file);
         continue;
       }
       const text = JSON.stringify({ version: 1, items: items.map(({ at }) => ({ at })) });

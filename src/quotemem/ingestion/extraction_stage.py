@@ -92,6 +92,7 @@ from quotemem.core.errors import QuoteMemError
 from quotemem.core.extraction_context import ExtractContextV2
 from quotemem.core.extraction_output import ExtractOutputV12
 from quotemem.core.extraction_policy import (
+    JUDGE_MODES,
     QUESTION_SUPPORT_RULE,
     ExtractionPolicyConfigV2,
     ExtractionPolicyV2,
@@ -618,7 +619,8 @@ def extract_unit(
     profile = extraction_pipeline(pipeline).profile
     binding = inference_binding_for_policy(policy)
 
-    def measured(call: UnitCallNumber) -> UnitExtraction | None:
+    def measured(call: UnitCallNumber,
+                 previous: UnitExtraction | None = None) -> UnitExtraction | None:
         pausing: list[ProviderError] = []
 
         def tried(error: ProviderError) -> None:
@@ -643,7 +645,8 @@ def extract_unit(
             result = extract(context, policy, provider, authorize=authorize,
                              allowance=accounting.allowance(unit_no, call), bind=bind,
                              store=store, replies=replies if isinstance(replies, WriterReplies)
-                             else None, call=call, unread=unread, privacy=privacy)
+                             else None, call=call, unread=unread, privacy=privacy,
+                             previous=previous)
         except SendsSpent as error:
             if accounting.settled():
                 raise
@@ -686,6 +689,7 @@ def extract_unit(
             implied_health_rule=policy.parameters.extraction_supplement in IMPLIED_HEALTH_RULES,
             self_identity=policy.parameters.self_identity is not None,
             question_support_rule=policy.parameters.quote_grounding == QUESTION_SUPPORT_RULE,
+            model_review=policy.parameters.judge_mode != JUDGE_MODES["lean-local"],
             plain_corrections=agent_release(policy), names_rules=agent_release(policy),
         )
         recorded_context = with_recorded_request_reading(context, admission.record)
@@ -719,7 +723,7 @@ def extract_unit(
     ):
         return first
     try:
-        return measured(1)
+        return measured(1, first)
     except SendsSpent:
         return replace(first, spent=True)
     except ExtractionRefused as refused:

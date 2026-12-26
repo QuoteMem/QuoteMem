@@ -158,19 +158,80 @@ test('start, also used by desktop opening and sign-in, clears a pause when the s
 });
 
 
-test('start shares the wait a caller set for its asks (QUOTEMEM_START_DEADLINE); an invalid or past one is ignored', async () => {
-  assert.equal(open.startDeadline({ QUOTEMEM_START_DEADLINE: '2000' }, 1000), 2000);
-  for (const value of [undefined, '', 'soon', '1.5', '500', '1000']) {
-    assert.equal(open.startDeadline({ QUOTEMEM_START_DEADLINE: value }, 1000), null, String(value));
+function opening(step, count) {
+  return {
+    service: 'quotemem', phase: 'opening', opening_step: step, opening_count: count,
+    opening_elapsed_ms: Date.now(),
+    opening_text: { en: `Checking ${step} ${count}`, zh: `zh ${step} ${count}` },
+  };
+}
+
+test('start and open follow step and row changes beyond one quiet interval', async () => {
+  for (const command of ['start', 'open']) {
+    let asks = 0;
+    const server = await service({ ready: () => asks >= 12 });
+    server.handlers['/agent/status'] = () => {
+      asks += 1;
+      const step = asks < 5 ? 'writer_epoch' : 'catalog_repair';
+      return { body: opening(step, Math.max(0, asks - 8) * 128) };
+    };
+    const env = envFor(server, freshHome(), { QUOTEMEM_LANG: 'zh-CN' });
+    const out = sink();
+    const news = [];
+    const options = {
+      progress: (lines) => news.push(lines.zh),
+      autostart: () => assert.fail('a service already owns this start'),
+      pollMs: 80,
+    };
+    const result = command === 'open'
+      ? await openWith(env, { ...options, readyWaitMs: 600 })
+      : { code: await open.cmdStart(env, {
+        ...options, waitMs: 600, out, err: sink(), release: VERSION, bundle: null,
+      }), out: out.text() };
+    assert.equal(result.code, 0, command);
+    assert.match(result.out, /zh catalog_repair/);
+    assert.equal(news.at(-1), 'zh catalog_repair 512');
   }
+});
+
+test('elapsed time alone does not keep an opening step alive', async () => {
   const server = await service({ ready: () => false });
-  const env = { ...envFor(server, freshHome()), QUOTEMEM_START_DEADLINE: String(Date.now() + 1500) };
-  const err = sink();
-  const started = Date.now();
-  const code = await open.cmdStart(env, { release: VERSION, out: sink(), err, bundle: null, pollMs: 50 });
-  assert.equal(code, 1);
-  assert.ok(Date.now() - started < 5000, 'the shared deadline, not the whole wait');
-  assert.match(err.text(), /not serving yet after [12] s; it may still be starting \(see .*service\.log\)/);
+  server.handlers['/agent/status'] = () => ({ body: opening('catalog_repair', 12) });
+  const run = await openWith(envFor(server, freshHome()), { readyWaitMs: 200 });
+  assert.equal(run.code, 1);
+  assert.match(run.err, /no startup progress/);
+  assert.equal(run.launched.length, 0);
+});
+
+test('status reports the current opening count in the selected language', async () => {
+  const server = await service({ ready: () => false });
+  server.handlers['/health'] = () => ({ status: 503, body: { phase: 'opening' } });
+  server.handlers['/agent/status'] = () => ({ body: opening('catalog_repair', 2048) });
+  for (const [lang, word] of [['en', 'Checking'], ['zh', 'zh']]) {
+    const run = await cli(['status'], envFor(server, freshHome(), { QUOTEMEM_LANG: lang }));
+    assert.equal(run.code, 1, 'not ready');
+    assert.ok(run.out.includes(`${word} catalog_repair 2048`));
+  }
+});
+
+test('losing the opening service never starts a replacement', async () => {
+  for (const command of ['start', 'open']) {
+    const server = await service({ ready: () => false });
+    server.handlers['/agent/status'] = () => ({ body: opening('catalog_repair', 128) });
+    const env = envFor(server, freshHome());
+    const reports = [];
+    const options = {
+      autostart: () => assert.fail('do not launch a second process'),
+      report: ({ code }) => reports.push(code),
+      progress: () => { servers.delete(server); void server.close(); },
+      pollMs: 30,
+    };
+    if (command === 'open') await openWith(env, { ...options, readyWaitMs: 500 });
+    else await open.cmdStart(env, {
+      ...options, waitMs: 500, out: sink(), err: sink(), release: VERSION, bundle: null,
+    });
+    assert.deepEqual(reports, ['stopped']);
+  }
 });
 
 test('start and open wait past their limit while the service downloads the local model', async () => {
@@ -278,8 +339,10 @@ test('start and open say which model a service that does not serve waits for, an
   const [out, err, told] = [sink(), sink(), []];
   assert.equal(await open.cmdStart(envFor(server, home), { release: VERSION, out, err, bundle: null, waitMs: 900, pollMs: 20, report: (given) => told.push(given) }), 1);
   assert.equal(out.text(), `The memory service does not serve yet. ${waits}\n`, 'told once');
-  assert.match(err.text(), /not serving yet after 1 s; it may still be starting \(see .*service\.log\)\. It says why: It waits for the chat model\./);
+  assert.match(err.text(), /no startup progress for 1 s \(see .*service\.log\)/);
+  assert.match(err.text(), /It says why: It waits for the chat model\./);
   assert.deepEqual([told[0].code, told[0].reason], ['slow', waits]);
+  assert.deepEqual(told[0].problem, { kind: 'key', model: 'chat', what: 'HTTP 401' });
   const run = await openWith(envFor(server, home), { readyWaitMs: 150 });
   assert.ok(run.err.includes(waits), run.err);
   // Once the providers answered, the store is being opened: nothing is waited for.
@@ -291,7 +354,7 @@ test('a service that does not serve within the wait: no code is asked, nothing i
   const server = await service({ ready: () => false });
   const run = await openWith(envFor(server, freshHome()), { readyWaitMs: 150 });
   assert.equal(run.code, 1);
-  assert.match(run.err, /not serving yet after 0 s|not serving yet after \d+ s/);
+  assert.match(run.err, /no startup progress for \d+ s/);
   assert.match(run.err, /service\.log.*`quotemem doctor` looks for the reason\n$/);
   assert.equal(server.of('/agent/console/code').length, 0);
   assert.deepEqual(run.launched, []);

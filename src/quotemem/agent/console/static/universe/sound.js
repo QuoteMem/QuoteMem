@@ -1154,7 +1154,7 @@ export function wireSound(state, button, t, look = SKIN) {
   function clipAt(id, type, n) {
     const hint = hintOf(state, id);
     if (type === "person") { return greetFile(voiceFor(id, hint), greetLang(state.lang), lineFor(id, n)); }
-    return petFile(petKind(id, look, hint), id, n);
+    return petFile(petKind(hint), id, n);
   }
   function clipFor(id, type) {
     return clipAt(id, type, Math.max(0, (type === "person" ? greeter : petter).count(id) - 1));

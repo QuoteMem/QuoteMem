@@ -108,6 +108,7 @@ from quotemem.core.log_words import (
     STEPS,
     SYSTEMS,
     TIMEOUTS,
+    TOLD_FAILURES,
     TRAFFIC_FAILURES,
     TRAFFIC_OUTCOMES,
     TRANSPORT_ERRORS,
@@ -120,7 +121,12 @@ from quotemem.core.log_words import (
 from quotemem.core.model_identity import MODELS
 from quotemem.core.platform_files import ensure_private_directory, open_private_file
 from quotemem.core.provider_diagnostics import ProviderSchemaReason
-from quotemem.core.storage_faults import fault_of_numbers, refused_for_now
+from quotemem.core.storage_faults import (
+    STORAGE_CODES,
+    fault_of_numbers,
+    names_damage,
+    refused_for_now,
+)
 from quotemem.core.tool_names import OTHER_TOOL, own_name
 
 LOG_FOLDER: Final = "log"
@@ -173,6 +179,9 @@ class Place(StrEnum):
     FILE_CLOSE = "file_close"
     ADDRESS_RECORD = "address_record"
     LOCAL_MODEL = "local_model"
+    SOURCE_LABELS = "source_labels"
+    SPEND_READ = "spend_read"
+    SPEND_WRITE = "spend_write"
     THREAD = "thread"
     TRAFFIC = "traffic"
     STORE_DAMAGED = "store_damaged"
@@ -440,6 +449,12 @@ _RECORD_WORD: Final = _Word(*_CODE.words, *MODEL_FAILURES, *JUDGE_REFUSALS, *OWN
 _REFUSAL: Final = _Word(*REFUSAL_KINDS)
 _ROUTE: Final = _Route()
 _VERSION: Final = _Release()
+_SYSTEM_REASONS: Final = {
+    errno.EACCES: "no_permission", errno.EPERM: "no_permission",
+    errno.EADDRINUSE: "port_in_use",
+}
+_REASON: Final = _Word(*TOLD_FAILURES.values(), *PROGRAM_FAILURES.values(), *MODEL_FAILURES,
+                       *_SYSTEM_REASONS.values(), *STORAGE_CODES, "store_damaged", "reply_unusable")
 _TYPE: Final = _FromCode(lambda value: _shaped(value) is not None)
 _COUNTS: Final[tuple[str, ...]] = get_args(Count.__value__)
 _FAILURE_FIELDS: Final = ("why", "inner", "provider_error", "errno", "winerror", "sqlite",
@@ -452,6 +467,7 @@ FIELDS: Final[Mapping[str, _Kind]] = {
     "req": _MADE,
     "event": _Word(*get_args(Event.__value__)),
     "level": _Word(*get_args(Level.__value__)),
+    "reason": _REASON,
     "lost": _COUNT,
     "times": _COUNT,
     # The failure behind a line, from an exception only.
@@ -461,6 +477,7 @@ FIELDS: Final[Mapping[str, _Kind]] = {
     "at": _FromCode(_is_places), "causes": _FromCode(_is_causes),
     # A request, and the background work it began.
     "first": _MADE, "method": _Word(*METHODS), "route": _ROUTE, "tool": _Tool(),
+    "tool_version": _VERSION, "first_search": _FLAG,
     "tool_no": _COUNT, "person": _COUNT, "status": _Number(999), "ms": _COUNT,
     "paused": _Word(*OWNER_STAGES),
     **{name: _COUNT for name in _COUNTS},
@@ -823,7 +840,9 @@ def _kind_of(line: Mapping[str, object]) -> tuple[object, ...]:
         *(line.get(name) for name in (
             "event", "place", "stage", "file", "route", "status", "code", "why", "inner",
             "call", "provider", "model", "model_no", "provider_error", "provider_status",
-            "timeout", "unreached")),
+            "role", "reason",
+            "timeout", "unreached", "errno", "sqlite", "winerror", "exit_code", "signal")),
+        tuple(tuple(pair) for pair in cast(list[list[str]], line.get("refused") or [])),
         tuple(cast(list[object], line.get("earlier") or ())),
         tuple(cast(list[object], at)) if isinstance(at, list) and "place" not in line else None)
 
@@ -855,6 +874,7 @@ class _Log:
         self.tools = _Numbers(1000)
         self.people = _Numbers(10_000)
         self.ended = False
+        self._searched = False
         self.echo = terminal.Echo() if installed else None
         """What repeats lines at the terminal; None in a process that writes no log."""
         self.files: dict[Kind, _Files] | None = None
@@ -900,6 +920,8 @@ class _Log:
                         terminal.say(json.dumps(line, separators=(",", ":")), error=True)
                 return
             with self._lock:
+                if not self._searched and event == "request" and "top_k" in line:
+                    line["first_search"] = self._searched = True
                 self._unfold(time.monotonic())
                 if not self._fold(line, echo):
                     self._write(moment.date().isoformat(), line, echo)
@@ -1435,14 +1457,14 @@ def still_opening(thread: int) -> None:
 
 
 def providers_unavailable(role: str | None, code: str | None, *, here: bool,
-                          error: FailureReason | None = None) -> None:
+                          error: FailureReason | None = None, reason: str | None = None) -> None:
     """The probe of a provider that did not pass, so that nothing is served; the person reads
     its hint at the terminal. ``role``: whose model it is; the judge can have a provider of its
     own. ``here``: the model runs on this computer. ``error``: why no reply came, which ``code``
-    alone does not tell."""
+    alone does not tell. ``reason``: the probe's word for the failure."""
     status = _HTTP_CODE.fullmatch(code or "")
     _log.emit("phase", "fault", echo=False, error=error, phase="providers_unavailable", role=role,
-              code=None if status else code, provider="local" if here else None,
+              reason=reason, code=None if status else code, provider="local" if here else None,
               provider_status=int(status[1]) if status else None)
 
 
@@ -1473,7 +1495,7 @@ def stopped(exit_code: int, *, forced: bool = False) -> None:
 
 def request(
     request: Request, *, method: str, route: str, tool: str | None, status: int | None,
-    code: str | None, ms: int, settling: bool,
+    code: str | None, ms: int, settling: bool, tool_version: str | None = None,
 ) -> None:
     """The one line of a request. The expected answer to a poll (`log_words.QUIET_ROUTES`) and a
     repeated send of an Add that is still running leave none.
@@ -1484,6 +1506,7 @@ def request(
         route: The path; only a listed route or its family is written.
         tool: The name the tool gave itself (``agent.console.clients.caller``); only the
             service's own word for it is written, else a number.
+        tool_version: The release the client explicitly named. Only numbers of known tools stay.
         status: The status of the answer; None when none was sent. Then the one that was
             chosen says whether the failure is a fault (`hidden`).
         code: The code an error answer names.
@@ -1503,9 +1526,12 @@ def request(
             or answered and status == 202 and request.first is not None:
         return
     paused, provider_error, provider_status = request.paused or (None, None, None)
+    version = (_numbers(tool_version) if tool and own_name(tool) and tool_version
+               and "." in tool_version and _VERSION.admits(tool_version) else None)
     _log.emit(
         "request", "fault" if fault_line else "info", echo=fault_line, found=request.failure,
         counts=request.counts, first=request.first, method=method, route=route, tool=tool,
+        tool_version=version,
         tool_no=None if tool is None or own_name(tool) else _log.tools.of(tool),
         person=request.person, status=status, code=code, ms=ms, paused=paused,
         provider_error=provider_error, provider_status=provider_status)
@@ -1690,6 +1716,8 @@ _NOTABLE: Final = (b'"level":"fault"', b'"event":"start"', b'"event":"stop"',
                    b'"phase":"configured"', b'"phase":"store_open"')
 """What a line has that a report keeps for `KEEP_DAYS`: failures, and of each start its end, its
 settings and how the run before it ended."""
+_OPENING: Final = (b'"phase":"step"', b'"phase":"opening"', b'"first_search":true')
+"""Opening progress and the first search of a run, when they fit with the faults."""
 _UNREAD: Final = "These files of the log could not be read, so their lines are missing: {files}\n\n"
 _CUT: Final = "Older lines did not fit into this file.\n\n"
 _COUNTED: Final = f"""\
@@ -1714,7 +1742,9 @@ def report(data_dir: Path) -> str:
     folder = data_dir / LOG_FOLDER
     counted = False
     unread: _Unread = {}
-    lines, all_fit = _report_lines(folder, unread, counted=False)
+    lines, all_fit = _report_lines(folder, unread, counted=False, opening=True)
+    if not all_fit:
+        lines, all_fit = _report_lines(folder, unread, counted=False)
     if not all_fit:
         counted = True
         lines, all_fit = _report_lines(folder, unread, counted=True)
@@ -1729,7 +1759,8 @@ def report(data_dir: Path) -> str:
         "\n".join(lines) if lines else "The log is empty.", "\n"))
 
 
-def _report_lines(folder: Path, unread: _Unread, *, counted: bool) -> tuple[list[str], bool]:
+def _report_lines(folder: Path, unread: _Unread, *, counted: bool,
+                  opening: bool = False) -> tuple[list[str], bool]:
     """The lines of a report in the order of their time, and whether all of them fit.
     ``counted``: past `REPEAT_LINES`, one line stands for the failures of one kind on one day, and
     a refused start that it stands for has no other line."""
@@ -1738,8 +1769,12 @@ def _report_lines(folder: Path, unread: _Unread, *, counted: bool) -> tuple[list
     of_start: dict[object, list[int]] = {}  # Where the lines of each start and its stop are.
     counted_starts: set[object] = set()
     room = REPORT_BYTES
-    for line in _told(folder, unread):
+    for line in _told(folder, unread, opening=opening):
         time_, at, run = cast(str, line["t"]), len(chosen), line["run"]
+        if line["level"] == "fault" and "reason" not in line:
+            reasons = _reasons(line)
+            if reasons and _REASON.admits(reasons[0]):
+                line["reason"] = reasons[0]
         if counted and line["level"] == "fault":
             same = alike.setdefault((time_[:10], *_kind_of(line)), _Alike())
             same.lines += 1
@@ -1778,19 +1813,25 @@ class _Alike:
     """Where the line that stands for the earlier ones is."""
 
 
-def _told(folder: Path, unread: _Unread) -> Iterator[dict[str, object]]:
+def _told(folder: Path, unread: _Unread, *, opening: bool) -> Iterator[dict[str, object]]:
     """What a report tells: the crashes no line tells yet, then of each kind the last lines and
     the notable ones before them, the newest first."""
     yield from _left_crashes(folder, unread) if folder.is_dir() else ()
+    marks = _NOTABLE + _OPENING if opening else _NOTABLE
+    sampled: set[object] = set()
     for kind, most in REPORT_LINES.items():
         seen = 0
         for text in _texts(folder, kind, unread):
             if kind == "calls" and seen >= most:
                 break
             for raw in reversed(text.splitlines()):
-                if seen >= most and not any(mark in raw for mark in _NOTABLE):
+                if seen >= most and not any(mark in raw for mark in marks):
                     continue
                 if (line := read_line(raw)) is not None:
+                    if line.get("phase") == "opening":
+                        if seen >= most and line["run"] in sampled:
+                            continue
+                        sampled.add(line["run"])
                     seen += 1
                     yield line
 
@@ -1847,7 +1888,8 @@ PLACE_WORK: Final[Mapping[Place, Work]] = {
                      Place.PRIVACY_REMOVAL, Place.SUBJECT_PHOTOS_SWEEP), "cleanup"),
     **dict.fromkeys((Place.HISTORY_GENERATION, Place.MEMORY_SOURCES, Place.PRIVATE_VALUES_READ),
                     "read"),
-    Place.IMPORT: "import", Place.LOCAL_MODEL: "local_model",
+    Place.IMPORT: "import", Place.LOCAL_MODEL: "local_model", Place.SOURCE_LABELS: "add",
+    Place.SPEND_READ: "settings", Place.SPEND_WRITE: "settings",
     Place.PHONE: "phone", Place.SETTING_CHANGE: "settings", Place.TRAY: "tray",
     Place.CLOUD: "cloud", Place.ADD_OVERTAKEN: "add",
     Place.PLACES: "places", Place.PLACE_MODELS: "places", Place.USER_DELETION: "delete_user",
@@ -1857,10 +1899,6 @@ _FAULT: Final = b'"level":"fault"'
 _ASKED: Final = b'"event":"request"'
 _REQUEST_ID: Final = re.compile(rb'"req":"(\w+)"')
 _UNUSABLE: Final = frozenset({"schema_invalid", *get_args(ProviderSchemaReason.__value__)})
-_SYSTEM_REASONS: Final = {
-    errno.EACCES: "no_permission", errno.EPERM: "no_permission",
-    errno.EADDRINUSE: "port_in_use",
-}
 _START_REASONS: Final = frozenset({"port_in_use", "settings_not_saved", "workspace_locked"})
 """The codes that say to a person why a start was refused. Any other one names the input that
 was refused, and its words are about a request; the command that started the service said more."""
@@ -1902,12 +1940,14 @@ def faults(data_dir: Path) -> list[Fault] | None:
     found: list[Fault] = []
     of_request: dict[str, Fault] = {}
     alike: dict[tuple[object, ...], list[Fault]] = {}
+    remote: dict[int, set[str]] = {}
     for line in _failures_in(_texts(folder)):
         asked, work = cast(str, line.get("req", "")), _work(line)
+        reasons = _reasons(line)
         fault_ = of_request.get(asked)
         if fault_ is None:
             times = cast(int, line.get("times", 1))
-            same = alike.setdefault((work, line.get("tool"), *_reasons(line)), [])
+            same = alike.setdefault((work, line.get("tool"), *reasons), [])
             if len(same) > REPEAT_LINES:
                 fault_ = same[-1]
                 fault_["times"] += times
@@ -1925,12 +1965,17 @@ def faults(data_dir: Path) -> list[Fault] | None:
                 of_request[asked] = fault_
         elif fault_["work"] == "other" or fault_["work"] == "model" and work != "other":
             fault_["work"] = work
-        reasons = [*fault_["reasons"], *_reasons(line)]
-        if line.get("provider") == "local":
-            # The other lines of the request quote this failure and do not say whose it is.
-            quoted = line.get("provider_error")
-            reasons = [PROGRAM_FAILURES.get(why, why) if why == quoted else why for why in reasons]
-        fault_["reasons"] = list(dict.fromkeys(reasons))
+        if line.get("provider") not in (None, "local"):
+            remote.setdefault(id(fault_), set()).update(reasons)
+        fault_["reasons"] = list(dict.fromkeys([*fault_["reasons"], *reasons]))
+    # A request can quote a local failure without naming the program. Keep the provider
+    # reason too if a separate remote call reported it, in either order.
+    for fault_ in found:
+        reasons = fault_["reasons"]
+        for why, program in PROGRAM_FAILURES.items():
+            if program in reasons and why in reasons and why not in remote.get(id(fault_), ()):
+                fault_["reasons"] = list(dict.fromkeys(
+                    program if reason == why else reason for reason in fault_["reasons"]))
     # What began a fault is said by the line of the request, which may be none itself.
     for text in _texts(folder) if of_request else ():
         for raw in text.splitlines():
@@ -1968,10 +2013,16 @@ def _reasons(line: Mapping[str, object]) -> list[str]:
     one often only says that something within it failed."""
     if line["event"] == "crash":
         return ["crashed"]
+    if line.get("place") == Place.SPEND_READ:
+        return ["spend_reset"]
+    if line.get("place") == Place.SPEND_WRITE:
+        return ["spend_unsaved"]
     if "refusals" in line:
         return ["reply_unusable"]
     entries = [line, *cast(list[dict[str, object]], line.get("causes", []))]
     if line.get("phase") == "providers_unavailable":
+        if isinstance(reason := line.get("reason"), str) and reason != OTHER:
+            return [reason]
         status = line.get("provider_status")
         code = cast(str, line.get("code", "")) if status is None else f"http_{status}"
         return [told_failure(code, here=line.get("provider") == "local",
@@ -1983,9 +2034,12 @@ def _reasons(line: Mapping[str, object]) -> list[str]:
         return sorted(own)
     for entry in reversed(entries):
         answer, code = entry.get("provider_error"), entry.get("inner")
+        if line.get("provider") == "local" and isinstance(answer, str):
+            answer = PROGRAM_FAILURES.get(answer, answer)
         words.extend((
             "reply_unusable" if answer in _UNUSABLE else answer,
             _SYSTEM_REASONS.get(cast(int, entry.get("errno"))),
+            "store_damaged" if names_damage(cast(int | None, entry.get("sqlite"))) else
             fault_of_numbers(cast(int | None, entry.get("errno")),
                              cast(int | None, entry.get("sqlite"))),
             "too_slow" if entry.get("why") == TimeoutError.__name__ else None,

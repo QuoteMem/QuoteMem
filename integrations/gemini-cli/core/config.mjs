@@ -10,12 +10,15 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+import { writableFolder } from './files.mjs';
+import { writeFileAtomic } from './lock.mjs';
 import {
-  MAX_ENV_BYTES, SERVICE_RELEASE, localService, plainHttpUrl, readLines, serviceUrl, setAddress, settingsFile, setupNote
+  MAX_ENV_BYTES, SERVICE_RELEASE, plainHttpUrl, readLines, serviceUrl, setAddress, settingsFile,
+  setupNote,
 } from './autostart.mjs';
 import { thisComputerByName } from './listener.mjs';
 import { homeDir } from './proc.mjs';
-import { resolveToken } from './token.mjs';
+import { destination } from './token.mjs';
 
 export const MAX_ID_CHARS = 1024;
 // Fetch rejects these ports before dispatch, even for a loopback address.
@@ -141,6 +144,7 @@ export function parseEnvFile(text, notes = []) {
  * unreadable file stays untouched.
  */
 export function writePluginUser(file, user) {
+  file = path.join(writableFolder(path.dirname(file)), path.basename(file));
   const lines = (settingsFile(file)?.bytes ?? Buffer.alloc(0)).toString('latin1').split('\n')
     .filter((line) => !/^\s*(?:export\s+)?QUOTEMEM_USER_ID\s*=/.test(line));
   while (lines.at(-1)?.trim() === '') lines.pop();
@@ -152,14 +156,7 @@ export function writePluginUser(file, user) {
       || parseEnvFile(text.toString()).QUOTEMEM_USER_ID !== user) {
     throw new Error('Cannot save the memory name in the plugin settings file');
   }
-  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  const tmp = file + '.' + process.pid + '.tmp';
-  fs.writeFileSync(tmp, text, { mode: 0o600, flag: 'wx' });
-  try {
-    fs.renameSync(tmp, file);
-  } finally {
-    fs.rmSync(tmp, { force: true });
-  }
+  writeFileAtomic(file, text);
 }
 
 /**
@@ -308,10 +305,11 @@ export function resolveSettings(config = {}, env = process.env, host = {}) {
   // it need not be exported where an agent starts. Once the service was set
   // up with `quotemem setup`, a token that does not exist yet is read after
   // the service, started on demand, creates it (`localService`, autostart.mjs).
-  out.localService = out.problem ? null : localService(env, out.url);
-  const token = resolveToken(env, out.url ?? null, out.localService);
+  const token = destination(env, out.problem ? null : out.url);
+  out.localService = token.localService;
   out.token = token.token;
   out.tokenSource = token.source;
+  out.store = token.store;
   if (!out.problem && token.problem) {
     out.problem = token.problem;
   } else if (!out.problem && !out.token && !out.localService?.autostart) {
@@ -426,9 +424,9 @@ export function resolveSettings(config = {}, env = process.env, host = {}) {
   );
 
   const stateDir = pick('stateDir', 'QUOTEMEM_STATE_DIR');
-  out.stateDir = present(stateDir)
-    ? path.resolve(String(stateDir))
-    : host.defaultStateDir || path.join(homeDir(env), '.quotemem', 'default');
+  out.stateDir = writableFolder(present(stateDir)
+    ? String(stateDir)
+    : host.defaultStateDir || path.join(homeDir(env), '.quotemem', 'default'));
   out.client = clientId(host.client, host.version ?? SERVICE_RELEASE);
   if (input.problem) {
     out.problem = input.problem;

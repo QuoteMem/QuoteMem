@@ -1,7 +1,7 @@
 # QuoteMem for the OpenAI Codex CLI
 
 This plugin gives Codex the same automatic memory as the DSH plugin, through
-Codex's lifecycle hooks. The user does nothing and sees nothing:
+Codex's lifecycle hooks.
 
 - **Silent capture.** Every 3 user turns (`QUOTEMEM_CAPTURE_EVERY`), the
   user's messages and Codex's final replies are saved to QuoteMem in the
@@ -10,11 +10,8 @@ Codex's lifecycle hooks. The user does nothing and sees nothing:
   ("where do I live?", "上次我们说的…"), the relevant memories, with their
   quoted source lines, are added to the model's context. They are not shown
   in the terminal.
-- **Silent forget.** When the user asks to forget something ("please forget
-  that I live in Lisbon", "忘掉我的电话号码"), the conversation so far is
-  saved first, then the memory is forgotten. Codex gets one short note so it
-  can confirm. If the request is unclear, the note holds numbered choices, and
-  the user answers with a number in the next message.
+- **[Silent forget](../core/README.md#silent-forget).** The service reads
+  requests in chat. A note can report the result or ask you to choose.
 - **Explicit tools.** The QuoteMem MCP tools (search, forget with
   confirmation, history, provenance, and a list of what is remembered with
   `quotemem_memories`) stay available.
@@ -94,10 +91,8 @@ Options:
   recall. It is added only when `config.toml` sets no `notify` of its own,
   and it stays out of any session where the hooks run.
 
-Install either the plugin or `install.mjs`, not both: both define an MCP
-server named `quotemem`. Duplicate hooks of the same release would do no
-harm, since a message is recorded once. With 0.6.5 or older beside a newer
-one, a message can be saved twice: update or remove the older one.
+Use one installation. Both the plugin and `install.mjs` define an MCP
+server named `quotemem`.
 
 Then run `/hooks` in `codex` and trust the hooks, as above.
 

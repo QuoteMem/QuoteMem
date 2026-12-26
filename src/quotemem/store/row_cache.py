@@ -415,37 +415,6 @@ class ScanExtension:
             self._valid = False
 
 
-class RetirementWatch:
-    """Whether every retirement since one admission token named a permitted key.
-
-    The opener names the rows its own writes and heartbeats retire. Any other
-    retirement, and any full retirement, ends the watch's validity for good;
-    so does ending the watch. This is cache validity, never write authority.
-    """
-
-    __slots__ = ("__weakref__", "token", "violation", "_allowed", "_valid")
-
-    def __init__(self, token: int, allowed: frozenset[tuple[str, str]]) -> None:
-        self.token = token
-        # The first key retired outside ``allowed``, for diagnosis only.
-        self.violation: tuple[str, str] | None = None
-        self._allowed = allowed
-        self._valid = True
-
-    @property
-    def valid(self) -> bool:
-        """Whether only permitted keys were retired since ``token`` while watched."""
-        return self._valid
-
-    def _observe(self, keys: list[tuple[str, str]]) -> None:
-        for key in keys:
-            if key not in self._allowed:
-                if self._valid:
-                    self.violation = key
-                self._valid = False
-                return
-
-
 class BorrowWatch:
     """Whether none of one borrow's keys was retired after its admission token.
 
@@ -518,7 +487,7 @@ class RowCache:
     __slots__ = (
         "_bytes", "_floor", "_lock", "_retired", "_rows", "_seq", "_token", "budget", "capacity",
         "_revision_reads",
-        "_borrows", "_extensions", "_watches", "_journal_ids", "_journal_tokens", "_journal_floor",
+        "_borrows", "_extensions", "_journal_ids", "_journal_tokens", "_journal_floor",
     )
 
     def __init__(
@@ -539,8 +508,6 @@ class RowCache:
         self.budget = budget
         self._revision_reads: dict[int, _RevisionReads] = {}
         self._extensions: set[ScanExtension] = set()
-        # Held weakly: a watch whose opener is gone observes nothing for anyone.
-        self._watches: weakref.WeakSet[RetirementWatch] = weakref.WeakSet()
         # Only borrows still valid; one ends for good on its first observed change.
         self._borrows: weakref.WeakSet[BorrowWatch] = weakref.WeakSet()
         # Every retired Evidence, Run, Control and Item row key in token order
@@ -632,19 +599,6 @@ class RowCache:
             start = bisect_right(self._journal_tokens, token)
             return tuple(dict.fromkeys(
                 identity for named, identity in self._journal_ids[start:] if named == kind))
-
-    def watch_retirements(self, allowed: Iterable[tuple[str, str]]) -> RetirementWatch:
-        """Open a watch over every later retirement, until ``end_watch`` or its collection."""
-        with self._lock:
-            watch = RetirementWatch(self._token, frozenset(allowed))
-            self._watches.add(watch)
-            return watch
-
-    def end_watch(self, watch: RetirementWatch) -> None:
-        """Stop observing for ``watch``; it is no longer valid afterwards."""
-        with self._lock:
-            self._watches.discard(watch)
-            watch._valid = False  # pyright: ignore[reportPrivateUsage]
 
     def watch_borrow(self, keys: Iterable[tuple[str, str]], token: int) -> BorrowWatch:
         """Open a watch whose validity equals ``not changed_since(keys, token)`` from now on.
@@ -796,8 +750,6 @@ class RowCache:
         with self._lock:
             for receipt in self._extensions:
                 receipt._valid = False  # pyright: ignore[reportPrivateUsage]
-            for watch in self._watches:
-                watch._valid = False  # pyright: ignore[reportPrivateUsage]
             self._seq += 1  # Odd: a ledger write is open.
             for borrow in self._borrows:
                 borrow._valid = False  # pyright: ignore[reportPrivateUsage]
@@ -824,7 +776,7 @@ class RowCache:
         """
         with self._lock:
             observed: list[tuple[str, str]] | None = (
-                [] if self._extensions or self._watches or self._borrows else None
+                [] if self._extensions or self._borrows else None
             )
             self._seq += 1  # Odd: a ledger write is open.
             try:
@@ -855,8 +807,6 @@ class RowCache:
                 if observed is not None:
                     for receipt in self._extensions:
                         receipt._observe(observed)  # pyright: ignore[reportPrivateUsage]
-                    for watch in self._watches:
-                        watch._observe(observed)  # pyright: ignore[reportPrivateUsage]
                     ended: list[BorrowWatch] = []
                     for borrow in self._borrows:
                         borrow._observe(observed)  # pyright: ignore[reportPrivateUsage]
@@ -904,6 +854,13 @@ class RowCache:
         for key in forgotten:
             del self._retired[key]
         self._seq += 1  # Even: the floor covers every forgotten entry.
+
+    def retirements_since(self, token: int) -> set[tuple[str, str]] | None:
+        """All keys retired since a scan began, or None if any could have been forgotten."""
+        with self._lock:
+            if token < max(self._floor, self._retired.get(_EVERY_KEY, 0)):
+                return None
+            return {key for key, at in self._retired.items() if at > token}
 
     def changed_since(self, keys: Iterable[tuple[str, str]], token: int) -> bool:
         """Report whether any of ``keys`` may have been mutated after ``token``.

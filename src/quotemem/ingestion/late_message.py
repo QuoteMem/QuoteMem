@@ -36,7 +36,7 @@ from quotemem.core.forget_match import (
     said_parts,
     ties,
 )
-from quotemem.core.forget_reword import code_ranges, code_spans, is_code, year_at
+from quotemem.core.forget_reword import code_ranges, code_spans, is_code, prior_assignment, year_at
 from quotemem.core.forgotten_names import (
     bearer_of,
     naming_statement,
@@ -74,7 +74,7 @@ from quotemem.ingestion.resend_lexicon import asserts_personal_fact
 from quotemem.store.entity_ops import TxnRows
 from quotemem.store.forget_admission import value_phrases
 from quotemem.store.forget_values import memory_said, stored_forms, went_with_message
-from quotemem.store.indexed import TombstoneRows
+from quotemem.store.indexed import MemoryTableRows, TombstoneRows
 from quotemem.store.said_names import name_bearers, said_about
 from quotemem.store.withheld_bytes import opened_tombstone, original_text
 
@@ -387,10 +387,15 @@ def withheld_words(writer: Writer, scope: str, stone: Mapping[str, Any], *, topi
     """What the forget of a tombstone took of what the person had stated, as they said it, where
     the statement does not say it: it only names the ``topic`` of a request ("the old
     address"), or has other words for it, those of another language for example."""
-    terms = fact_terms(stone["statement"])
+    statement = stone["statement"]
+    terms = fact_terms(statement)
+    # An answer cut out of a longer claim belongs to its question. Only a
+    # separately stated clause can also be judged without that context.
+    answer = _words(statement.partition(" — ")[2]) if topic else ()
     return tuple(dict.fromkeys(
         cut.words for cut in _cuts(writer, scope, stone)
         if cut.user and _tells(cut.words) and cut.asserted
+        and (not answer or _words(cut.words) != answer or any(_withheld_clauses(cut, statement)))
         and (topic or len(terms & (said := fact_terms(cut.words))) < min(
             RESTATE_TERMS, len(said)))))
 
@@ -556,6 +561,18 @@ def _said_again(taken: _Taken, text: str, *, user: bool, stands: Callable[[str],
                 yield hit.start, hit.end, False
 
 
+def _corrections(text: str) -> Iterator[tuple[str, int, int]]:
+    """The digest of each denied assignment and where the correction mentions it."""
+    for low, high in request_sentences(text):
+        sentence = text[low:high]
+        if prior := prior_assignment(sentence):
+            statement, head = prior
+            # Leave the separator on the assertion's side of the mask.
+            tail = sentence[len(head):].lstrip(" ,\t\r\n")
+            end = low + len(sentence.rstrip(" .!?。"))
+            yield statement_digest(statement), high - len(tail), end
+
+
 def forgotten_ranges(writer: Writer, scope: str, request: AddRequestV1,
                      received: int) -> LateProjection:
     """Find byte ranges on whole messages, before the first embedding.
@@ -582,6 +599,9 @@ def forgotten_ranges(writer: Writer, scope: str, request: AddRequestV1,
     queued = is_readmission(request.request_id)
     ahead = max(0, max((msg.timestamp or 0) - received for msg in request.messages))
     teaching: bool | None = None
+    pending = {i: msg.content for i, msg in enumerate(request.messages)
+               if msg.role == MESSAGE_ROLE_USER and not msg.entity_bindings}
+    corrections: dict[str, list[tuple[int, int, int]]] = {}
     for stone in txn.pages(query):
         at = stone["created_at"]
         # A dated request counts from its message, and only the user tells a fact
@@ -595,6 +615,17 @@ def forgotten_ranges(writer: Writer, scope: str, request: AddRequestV1,
                    not later(received, msg.timestamp - ahead, at, ran)
                    if msg.role == MESSAGE_ROLE_USER
                    else msg.timestamp - ahead <= max(at, ran or at)))}
+        # A new assertion can teach the value again. Its contrast only mentions it.
+        for i in pending.keys() - old.keys():
+            for claim, start, end in _corrections(pending.pop(i)):
+                corrections.setdefault(claim, []).append((i, start, end))
+        if corrections and (prior := corrections.get(stone["statement_digest"])):
+            heads = MemoryTableRows(scope_kind=query.scope_kind, scope_id=scope,
+                                    statement_digest=stone["statement_digest"])
+            if not any(row["lifecycle_state"] == "active" for row in txn.pages(heads)):
+                for i, start, end in prior:
+                    if i not in old:
+                        found.setdefault(i, []).append((start, end))
         cuts = _cuts(writer, scope, stone) if old else []
         # On the identical source the recorded cut is exact. Matching the statement
         # again can hide values the person explicitly kept.

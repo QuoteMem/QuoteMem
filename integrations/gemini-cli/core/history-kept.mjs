@@ -13,6 +13,7 @@ import { createHmac, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
+import { removeFile, removeTree } from './files.mjs';
 import { stateFolders } from './folders.mjs';
 import { lockOwned, readJson, releaseLock, tryLock, writeFileAtomic } from './lock.mjs';
 import { fileSink, makeLog } from './log.mjs';
@@ -267,7 +268,7 @@ function write(settings, state, now) {
   prune(state.users, state.key, now);
   writeFileAtomic(fileOf(settings), JSON.stringify({ v: 1, users: state.users }));
   for (const name of state.files) {
-    try { fs.unlinkSync(path.join(waitingOf(settings), name)); } catch { /* gone */ }
+    try { removeFile(path.join(waitingOf(settings), name)); } catch { /* gone */ }
   }
   waiting.delete(settings.stateDir);
 }
@@ -498,25 +499,17 @@ export function uncheckedNote({ unchecked, stale, why }) {
 }
 
 /**
- * Remove what is kept in one state folder: the file and the changes waiting
- * beside it. The lock is its holder's to release.
- */
-function dropKept(stateDir) {
-  fs.rmSync(path.join(stateDir, KEPT_FILE), { force: true });
-  fs.rmSync(path.join(stateDir, WAITING_DIR), { recursive: true, force: true });
-  waiting.delete(stateDir);
-}
-
-/**
- * Remove it in every plugin state folder of this person (folders.mjs), as an
- * uninstall and the deletion of a user do. It holds no text; the next
- * answered check keeps the service's ranges anew.
- * @returns {number} folders that could not be cleared.
+ * Drop the ranges and pending changes in each state folder, leaving locks to their owners.
+ * @returns {string[]} Paths that could not be cleared.
  */
 export function dropKeptEverywhere(own, env) {
-  let failed = 0;
+  const left = [];
   for (const dir of stateFolders(own, env)) {
-    try { dropKept(dir); } catch { failed += 1; }
+    const file = path.join(dir, KEPT_FILE);
+    const pending = path.join(dir, WAITING_DIR);
+    try { removeFile(file); } catch (error) { left.push(error.path ?? file); }
+    try { removeTree(pending); } catch (error) { left.push(error.path ?? pending); }
+    waiting.delete(dir);
   }
-  return failed;
+  return left;
 }

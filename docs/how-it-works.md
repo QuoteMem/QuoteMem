@@ -94,11 +94,10 @@ Ask in chat, choose a memory in the console, or use the HTTP prepare and confirm
 For example, "Forget my cat's name" can remove the name and keep the fact that you
 have a cat.
 
-QuoteMem takes what you asked for and keeps the other facts from the same
-message. If it isn't sure, it shows numbered choices, and one of them changes
-nothing. If you forget a person, QuoteMem deletes the whole photo when that
-person is tagged, even if the picture also shows someone else. A receipt can
-flag another spelling for review.
+When a request needs clarification, QuoteMem can offer
+[numbered choices](forgetting.md#answer-a-question-in-chat).
+Check [the preview](forgetting.md#before-you-confirm) for other changes,
+including any photos that will go.
 
 A forget reports `verified` when its checks pass. Read an `incomplete`
 answer to see what needs attention. For one memory ID, the API also

@@ -214,8 +214,8 @@ _FIRST_PERSON: Final = re.compile(r"我|\b(?:I|my|we|our)\b", re.IGNORECASE)
 type _Things = Sequence[tuple[tuple[str, ...], tuple[str, ...], str]]
 
 
-def _thing(words: str, things: _Things = _THINGS) -> str | None:
-    """The English noun of a thing word of a request ("猫" and "kitten" give "cat")."""
+def thing_noun(words: str, things: _Things = _THINGS) -> str | None:
+    """The English noun for a thing word ("猫" and "kitten" give "cat")."""
     folded = words.casefold()
     for english, chinese, noun in things:
         if folded in english or words in chinese:
@@ -254,7 +254,7 @@ def _entry(value: str) -> tuple[Aspect, str | None, tuple[str, ...]] | None:
             return "breed", kind, (*english, *chinese)
     for english, chinese in COLOURS:
         if folded in (form.replace("-", " ") for form in english) or any(
-                value == form or (value.startswith(form) and _thing(value[len(form):]))
+                value == form or (value.startswith(form) and thing_noun(value[len(form):]))
                 for form in chinese):
             return "colour", None, (*english, *chinese)
     return None
@@ -272,7 +272,7 @@ def _claim(text: str) -> DetailRequest | None:
             continue
         aspect, kind, forms = entry
         groups = match.groupdict()
-        thing = _thing(groups["thing"]) if groups.get("thing") else kind
+        thing = thing_noun(groups["thing"]) if groups.get("thing") else kind
         if groups.get("thing") and thing is None:
             continue
         if kind is not None and thing is not None and kind != thing:
@@ -305,14 +305,14 @@ def detail_request(words: str) -> DetailRequest | None:
                              ("breed", (_ZH_BREED, _EN_BREED))):
         for pattern in patterns:
             match = pattern.search(text)
-            if match is not None and (thing := _thing(_first_group(match))) is not None:
+            if match is not None and (thing := thing_noun(_first_group(match))) is not None:
                 return DetailRequest("colour" if aspect == "colour" else "breed", thing)
     for pattern, lead, end in ((_ZH_AGE, _ZH_AGE_LEAD, _ZH_AGE_END),
                                (_EN_AGE, _EN_AGE_LEAD, _EN_AGE_END)):
         match = pattern.search(text)
         if (match is not None and lead.fullmatch(text[:match.start()]) is not None
                 and end.fullmatch(text[match.end():]) is not None
-                and (thing := _thing(_first_group(match), _AGED)) is not None):
+                and (thing := thing_noun(_first_group(match), _AGED)) is not None):
             return DetailRequest("age", thing)
     if (claim := _claim(text)) is not None:
         return claim
@@ -379,7 +379,7 @@ def with_thing(detail: DetailRequest | None, statements: Sequence[str]) -> Detai
             match = pattern.fullmatch(statement.strip())
             if match is not None and match["name"].strip().casefold() == detail.name.casefold():
                 head = match["description"].split()[-1]
-                kind = _thing(head) or next(
+                kind = thing_noun(head) or next(
                     (kind for kind, english, _ in BREEDS
                      if any(match["description"].casefold().endswith(form)
                             for form in english)), None)

@@ -14,14 +14,15 @@ outlives its row here.
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import dataclass, replace
-from itertools import chain
+from dataclasses import dataclass, field, replace
+from itertools import batched, chain
 from typing import TYPE_CHECKING, Any, Final, cast
 
 from quotemem.core.query import ScopeV1
 from quotemem.core.semantic import ScopeKind
-from quotemem.store.indexed import MAX_PAGE_SIZE
+from quotemem.store.indexed import EVIDENCE_TEXT_FIELDS, MAX_PAGE_SIZE
 from quotemem.store.row_cache import copy_row, note_reads, row_binding_bytes, sized_copy
 from quotemem.store.scope_evidence import scope_keys
 
@@ -32,6 +33,7 @@ type Row = dict[str, Any]
 type _Scope = tuple[str, str]
 
 _VECTOR: Final = "embedding"
+_ID_BYTES: Final = 8  # One reference per id in the cursor index.
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,6 +42,10 @@ class _Messages:
 
     rows: Mapping[str, Row]
     size: int
+    ids: tuple[str, ...] = field(init=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "ids", tuple(self.rows))
 
     def forward(self, scope: _Scope, changed: Mapping[str, Row | None]) -> _Messages:
         """This reading with the changed rows of the store in place of those it held."""
@@ -60,7 +66,7 @@ class _Messages:
             last = max(last, identity)
             # Charged in full, also in place of an older image, to stay inside the budget.
             rows[identity], cost = sized_copy(row)
-            size += cost
+            size += cost + _ID_BYTES
         return _Messages(rows if ordered else dict(sorted(rows.items())), size)
 
 
@@ -147,6 +153,20 @@ class ScopeMessages:
         note_reads(chain(scope_keys(_scope(scope)), (("evidence", key) for key in messages.rows)))
         return map(_plain, messages.rows.values())
 
+    def text_page(
+        self, writer: Writer, scope: ScopeV1, after: str | None, limit: int,
+    ) -> list[Row] | None:
+        """Project a page of a complete, unchanged reading, or defer to the store."""
+        kept = self._standing(writer)
+        key = scope.scope_kind, scope.scope_id
+        if kept is None or (messages := kept.scopes.get(key)) is None:
+            return None
+        start = 0 if after is None else bisect_right(messages.ids, after)
+        ids = messages.ids[start:start + limit]
+        note_reads(chain(scope_keys(scope), (("evidence", identity) for identity in ids)))
+        return [copy_row({name: messages.rows[identity][name] for name in EVIDENCE_TEXT_FIELDS})
+                for identity in ids]
+
     def hold(self, writer: Writer, scope: _Scope) -> None:
         """Read a scope whose parts are about to be read one after another, unless it is kept
         or is too large to keep, inside the caller's write scope."""
@@ -158,10 +178,12 @@ class ScopeMessages:
         """Each named part as it is stored, without its vector, for reading only; None for a
         part the store does not hold."""
         found = self.kept(writer, evidence_ids)
-        for key in dict.fromkeys(evidence_ids):
-            if key not in found and (row := writer.get_row("evidence", key)) is not None:
-                del row[_VECTOR]
-                found[key] = row
+        missing = (key for key in dict.fromkeys(evidence_ids) if key not in found)
+        for page in batched(missing, MAX_PAGE_SIZE):
+            for key, row in zip(page, writer.get_rows("evidence", page), strict=True):
+                if row is not None:
+                    del row[_VECTOR]
+                    found[key] = row
         return [found.get(key) for key in evidence_ids]
 
     def kept(self, writer: Writer, evidence_ids: Sequence[str]) -> dict[str, Row]:
@@ -225,7 +247,7 @@ class ScopeMessages:
                     saved[row["object_id"]], cost = sized_copy({
                         key: shared.setdefault(value, value) if type(value) is str
                         and key != "text" else value for key, value in row.items()})
-                    size += cost
+                    size += cost + _ID_BYTES
                     if size > budget:
                         self._outgrown.add(scope)
                         saved.clear()

@@ -417,10 +417,6 @@ from quotemem.store.withheld_bytes import (
 )
 from quotemem.store.writer import MAX_TX_ROWS, RowWrite, Writer, WriteTicket
 
-FORGET_RECEIPT_KINDS = frozenset({
-    "receipt:forget_prepare", "receipt:forget_final", "result_index:erasure_receipt",
-})
-"""The only artifacts the erasure controller writes."""
 _CLAUSE_MARKS = re.compile(r"[,;，；、。！？!?\n]|\.(?=\s|$)")
 """Where a replacer's quote is cut into clauses (``ForgetOwner._mentioning``)."""
 _HAN_RUNS: Final = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]+")
@@ -3846,24 +3842,6 @@ class ForgetOwner(OwnerExact, OwnerWording):
         for form in left:
             terms = terms | shadow_terms(f"the name {named_part(form)}")
         return self._grown_shadow(scope, terms, now, enforces=enforces)
-
-    def record_shadow(self, scope: ScopeV1, texts: Sequence[str]) -> None:
-        """Grow the scope's forget shadow by what forgotten texts name (``forget_shadow:{s}``).
-
-        A complete in-chat forget (``explicit-request-v2``) withholds the request sentences
-        with the fact, so the interactive Search can no longer read what they asked to
-        forget from Evidence; their statements are recorded here instead, as keyed digests.
-        """
-        terms = ForgetShadowTerms()
-        for text in texts:
-            terms = terms | shadow_terms(text)
-        writer = self._writer
-        with writer.write_scope():
-            now = self._clock()
-            rows = self._shadow_rows(scope, self._grown_shadow(scope, terms, now), now, None)
-            if rows:
-                _, plan = writer.plan_rows(rows, None)
-                writer.write_plan(plan)
 
     def _shadow_rows(self, scope: ScopeV1, value: ForgetShadowV1 | None, now: int,
                      run_id: str | None) -> list[RowWrite]:
@@ -8334,7 +8312,7 @@ def abandon_orphan_controllers(writer: Writer, *, now: int) -> list[str]:
 
 
 __all__ = [
-    "FORGET_RECEIPT_KINDS", "FinalScan", "ForgetOutcome", "ForgetOwner", "ForgetPrepared",
+    "FinalScan", "ForgetOutcome", "ForgetOwner", "ForgetPrepared",
     "SpansPrepared", "PlanExceeds",
     "MAX_TX_ROWS", "abandon_orphan_controllers", "check_controller_artifact", "fence_key",
     "end_refused", "finish_left", "intent_key", "owns_erasure_fence", "recover_forgets",

@@ -74,10 +74,10 @@ import threading
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import StrEnum, auto
-from typing import TYPE_CHECKING, Final, Literal, Protocol, cast
+from typing import TYPE_CHECKING, Final, Literal, Protocol, Self, cast
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from quotemem.agent.attachments import (
     PERSON_TYPE,
@@ -150,11 +150,26 @@ _MODEL: Final = "glb"
 
 
 class FigureLook(StrEnum):
-    """Console looks that draw people with selectable figures."""
+    """Console looks with selectable figures."""
 
     ISLES = auto()
     PIXEL = auto()
     REAL = auto()
+
+
+# Separate numbers preserve the subject kind through a rename or a store rebuild.
+_PET_FIRST: Final = 64
+_PET_COUNTS: Final = {FigureLook.REAL: 2, FigureLook.ISLES: 5, FigureLook.PIXEL: 3}
+
+
+def _figure_type(number: int) -> Literal["person", "pet"]:
+    return "pet" if number >= _PET_FIRST else "person"
+
+
+def _valid_figure(pet: bool, look: FigureLook, number: int) -> bool:
+    if pet:
+        return _PET_FIRST <= number < _PET_FIRST + _PET_COUNTS[look]
+    return 0 <= number < _PET_FIRST
 
 
 class FigureRecord(BaseModel):
@@ -163,10 +178,17 @@ class FigureRecord(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
     kind: Literal["figure"] = "figure"
     user_id: str = Field(min_length=1)
-    subject_type: Literal["person"] | Literal["user"]
+    subject_type: Literal["person", "user", "pet"]
     subject_keys: frozenset[str]
     look: FigureLook
-    figure: int = Field(ge=0, le=63)
+    figure: int = Field(strict=True)
+
+    @model_validator(mode="after")
+    def check_figure(self) -> Self:
+        """A pick must belong to the recorded kind and look."""
+        if not _valid_figure(self.subject_type == "pet", self.look, self.figure):
+            raise ValueError("Invalid figure for subject and look")
+        return self
 
 
 type VaultRecord = PhotoRecord | AttachmentRecord | FigureRecord
@@ -550,7 +572,7 @@ class SubjectPhotos(Attachments):
     # Serving --------------------------------------------------------------------------
     def figures(self, user: str, store: PhotoStore,
                 choice: Mapping[str, object] | None = None) -> dict[str, object]:
-        """Read this user's choices, or set one look and return that person's choices."""
+        """Read this user's choices, or set one look and return that subject's choices."""
         served = self._served(user, store)
         if not served.complete or served.subjects is None:
             raise PhotoError("photos_settling", "A forget is pending")
@@ -561,17 +583,20 @@ class SubjectPhotos(Attachments):
             subject = choice.get("entity_id")
             look, number = choice.get("look"), choice.get("figure", -1)
             if not isinstance(subject, str) or not subject or not isinstance(look, str) or (
-                    look not in FigureLook or not (
-                        number is None or type(number) is int and 0 <= number <= 63)):
-                raise PhotoError("invalid_request", "Choose a person, look and figure")
+                    look not in FigureLook or (number is not None and type(number) is not int)):
+                raise PhotoError("invalid_request", "Choose a subject, look and figure")
             found = served.subjects.get(subject)
             if subject == USER_SUBJECT:
                 # The user's own choice never depends on a memory or its quoted messages.
                 keys = "[]"
-            elif found is not None and found.type == PERSON_TYPE:
+                pet = False
+            elif found is not None and found.type in (PERSON_TYPE, "pet"):
                 keys = json.dumps(sorted(found.keys))
+                pet = found.type == "pet"
             else:
-                raise PhotoError("subject_not_found", "This person is not in your memories")
+                raise PhotoError("subject_not_found", "This subject is not in your memories")
+            if number is not None and not _valid_figure(pet, FigureLook(look), number):
+                raise PhotoError("invalid_request", "Choose a figure for this subject and look")
 
             def write(db: sqlite3.Connection) -> dict[str, object]:
                 if db.execute("DELETE FROM figure WHERE user_id=? AND subject_id=? AND look=?",
@@ -961,7 +986,7 @@ class SubjectPhotos(Attachments):
             own = subject == USER_SUBJECT
             if (own or mark == settled.get(user)) and not self.debts.pending(user):
                 yield FigureRecord(
-                    user_id=user, subject_type=USER_SUBJECT if own else PERSON_TYPE,
+                    user_id=user, subject_type=USER_SUBJECT if own else _figure_type(number),
                     subject_keys=frozenset(cast(list[str], json.loads(keys))),
                     look=FigureLook(look), figure=number)
         seal = self._seal()
@@ -1027,7 +1052,7 @@ class SubjectPhotos(Attachments):
                     index = passage_index(view)
                 if isinstance(record, FigureRecord):
                     owner = USER_SUBJECT if record.subject_type == USER_SUBJECT else (
-                        _figure_owner(record.subject_keys, view.subjects))
+                        _figure_owner(record.subject_keys, view.subjects, record.figure))
                     if owner is not None:
                         db.execute("INSERT OR REPLACE INTO figure (user_id, subject_id, look, "
                                    "figure, subject_keys) VALUES (?, ?, ?, ?, ?)",
@@ -1120,10 +1145,11 @@ def _choices(db: sqlite3.Connection, user: str,
     return result
 
 
-def _figure_owner(keys: frozenset[str], live: Mapping[str, LiveSubject]) -> str | None:
-    """Only an unambiguous person retaining all supporting messages can inherit a pick."""
+def _figure_owner(keys: frozenset[str], live: Mapping[str, LiveSubject], number: int,
+                  ) -> str | None:
+    """Only a unique subject of the same kind with all supporting messages inherits a pick."""
     matches = [subject for subject, found in live.items()
-               if subject != USER_SUBJECT and found.type == PERSON_TYPE
+               if subject != USER_SUBJECT and found.type == _figure_type(number)
                and keys and keys <= found.keys]
     return matches[0] if len(matches) == 1 else None
 
@@ -1131,17 +1157,17 @@ def _figure_owner(keys: frozenset[str], live: Mapping[str, LiveSubject]) -> str 
 def _refresh_figures(db: sqlite3.Connection, user: str, live: Mapping[str, LiveSubject], *,
                      forgot: bool) -> None:
     """Keep stable ids. Across an Add, let a unique successor inherit the newest pick per look."""
-    rows = db.execute("SELECT picked, subject_id, look, subject_keys FROM figure "
+    rows = db.execute("SELECT picked, subject_id, look, subject_keys, figure FROM figure "
                       "WHERE user_id=? ORDER BY picked DESC", (user,)).fetchall()
     winners: set[tuple[str, str]] = set()
     removed = False
-    for picked, subject, look, raw in rows:
+    for picked, subject, look, raw, number in rows:
         if subject == USER_SUBJECT:
             continue
         target = subject
-        if subject not in live or live[subject].type != PERSON_TYPE:
+        if subject not in live or live[subject].type != _figure_type(number):
             target = None if forgot else _figure_owner(
-                frozenset(cast(list[str], json.loads(raw))), live)
+                frozenset(cast(list[str], json.loads(raw))), live, number)
         if target is None or (target, look) in winners:
             db.execute("DELETE FROM figure WHERE picked=?", (picked,))
             removed = True

@@ -17,7 +17,7 @@ from typing import Any, ClassVar, Final
 
 import uvicorn
 from starlette.applications import Starlette
-from starlette.types import ASGIApp, Receive, Scope, Send
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from uvicorn.protocols.http.h11_impl import H11Protocol
 from uvicorn.protocols.utils import get_remote_addr
 
@@ -186,7 +186,8 @@ class _TimedH11(H11Protocol):
     whole request, or stopped within the headers of the next, stayed as long as its client:
     4,000 of them took every descriptor, and nobody else was served until they went. The
     deadline runs from accept, and from the first byte of every later request, to the end of
-    the headers.
+    the headers. Each wait for more body bytes has its own idle deadline. Processing a
+    chunk or watching for disconnect after the body does not count against it.
     """
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
@@ -195,6 +196,21 @@ class _TimedH11(H11Protocol):
         self._deadline: asyncio.TimerHandle | None = None
         self._owed = True
         self._started: object = None
+        app: ASGIApp = self.app
+
+        async def timed(scope: Scope, receive: Receive, send: Send) -> None:
+            async def read() -> Message:
+                if not self.cycle.more_body:
+                    return await receive()
+                deadline = self.loop.call_later(self.request_seconds, self.end)
+                try:
+                    return await receive()
+                finally:
+                    deadline.cancel()
+
+            await app(scope, read, send)
+
+        self.app = timed
 
     def connection_made(self, transport: asyncio.Transport) -> None:  # type: ignore[override]
         super().connection_made(transport)

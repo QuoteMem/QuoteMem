@@ -582,7 +582,7 @@ _VERB_LIKE: Final = frozenset({
     "cook", "judge", "pet", "coach", "nurse", "mate", "parent", "baby", "server", "date",
 })
 """Person nouns often used as verbs: a person only after a determiner or ``my``."""
-_GROUPS: Final = frozenset({
+GROUP_NOUNS: Final = frozenset({
     "parents", "folks", "siblings", "brothers", "sisters", "kids", "children", "sons",
     "daughters", "cousins", "friends", "grandparents", "grandkids", "grandchildren", "aunts",
     "uncles", "nieces", "nephews", "neighbors", "neighbours", "roommates", "colleagues",
@@ -592,7 +592,7 @@ _GROUPS: Final = frozenset({
     "husbands", "bosses", "partners", "guests",
 })
 _PEOPLE: Final[dict[str, tuple[str, bool]]] = {
-    **dict.fromkeys(_ANYONE, ("u", False)), **dict.fromkeys(_GROUPS, ("u", True)),
+    **dict.fromkeys(_ANYONE, ("u", False)), **dict.fromkeys(GROUP_NOUNS, ("u", True)),
     **dict.fromkeys(_FEMALE, ("f", False)), **dict.fromkeys(_MALE, ("m", False)),
 }
 """A person noun's gender (``f``, ``m`` or unknown ``u``) and whether it is plural."""

@@ -235,20 +235,21 @@
   }
   QM.subjectHref = webHref;
 
-  /* Each subject wears its identity hue, the one the memory web and the memory universe give it:
-     the same colouring (universe/hues.js) over the same graph, read again with each first page
-     of the list. Until it arrives, or when it cannot be read, a chip is drawn without it. The
-     user is cream there and keeps its own quieter chip here. */
+  /* The first non-user chip requests the anchors for universe/hues.js. Filtering
+     the same list keeps its colours. The user's chip has its own fixed style. */
   var hues = { gen: 0, user: null, css: null };
   QM.loadHueModule = QM.loadHueModule || function () { return import("./universe/hues.js"); };
   function loadHues(user) {
+    if (!user || hues.user === user) { return; }
     var gen = ++hues.gen, read;
     try {
-      read = Promise.all([QM.loadHueModule(), QM.api.graph(user, function () { return gen === hues.gen; })]);
+      var graph = QM.api.graph(user, function () { return gen === hues.gen; });
+      read = Promise.all([QM.loadHueModule(), graph]);
     } catch (e) { return; }
+    hues.user = user;
+    hues.css = null;
     read.then(function (got) {
       if (gen !== hues.gen) { return; }
-      hues.user = user;
       hues.css = got[0].hueCss(got[0].hueData(got[1]));
       paintChips();
     }).catch(function () {});
@@ -272,6 +273,7 @@
   function subjectChip(sub, wide) {
     var type = labelOf("etype.", sub.entity_type || "other");
     var user = sub.entity_id === "user";
+    if (!user) { loadHues(QM.state.user); }
     var tie = sub.tie ? labelOf("tie.", sub.tie) : null;
     var chip = el("a.subj-chip" + (user ? ".is-user" : ""), { href: QM.phone ? null : webHref(sub.entity_id), "data-entity": sub.entity_id,
       on: { keydown: function (e) { e.stopPropagation(); } } },
@@ -659,10 +661,7 @@
     openLinked();
   };
 
-  /* A memory named by the page's link, #memories?memory=<id> ("Open in the table" on the memory
-     universe page): its detail opens once every page of the list is loaded, or a memory that is
-     gone (forgotten meanwhile) says it was not found. The link leaves the address at once, so
-     going back or reloading does not open it again. */
+  /* A link from the universe opens one detail and leaves the address at once. */
   function linkedMemory() {
     var match = /^#memories[?&/](?:[^#]*&)?memory=([^&#]*)/.exec(location.hash || "");
     if (!match) { return null; }
@@ -675,7 +674,7 @@
     var id = linkedMemory();
     if (!id) { return false; }
     try { history.replaceState(null, "", location.pathname + location.search + "#memories"); } catch (e) { /* kept */ }
-    s.linked = id;
+    s.linked = { id: id };
     pendingPlace = null; pendingRows = 0; // the linked memory's detail opens instead
     if (s.filter !== "all") { s.filter = "all"; if (dom.seg) { updateSeg(); } }
     return true;
@@ -685,19 +684,37 @@
     if (s.loadedFor !== QM.state.user + "|" + s.filter) { reload(); } else { settleLink(); }
   }
 
+  function listedRow(user, id) {
+    return QM.api.memories({ user_id: user, status: "all", memory_ids: [id], limit: 1 })
+      .then(function (data) {
+        return listOf(data && data.memories).find(function (m) { return m && m.memory_id === id; });
+      });
+  }
+
+  view.hide = function () { s.linked = null; };
+
   function settleLink() {
-    var id = s.linked;
-    if (!id || s.loading || !QM.state.user || (s.error && !s.items.length)) { return; }
-    var found = s.items.filter(function (m) { return m && m.memory_id === id; })[0];
-    if (found) {
-      s.linked = null;
-      QM.openMemory(id, found);
-    } else if (s.cursor) {
-      loadAll();
-    } else {
-      s.linked = null;
-      QM.toast("info", t("code.memory_not_found"));
+    var link = s.linked, user = QM.state.user, gen = s.gen;
+    if (!link || s.loading || !user || link.gen === gen || (s.error && !s.items.length)) { return; }
+    link.gen = gen;
+    var id = link.id;
+    function current() {
+      return link === s.linked && gen === s.gen && user === QM.state.user && !dom.root.hidden;
     }
+    function show(found) {
+      if (!current()) { return; }
+      s.linked = null;
+      if (!found) { QM.toast("info", t("code.memory_not_found")); return; }
+      QM.state.memoryCache[id] = found;
+      QM.openMemory(id, found);
+    }
+    var row = s.items.find(function (m) { return m && m.memory_id === id; });
+    if (row || !s.cursor) { show(row); return; }
+    listedRow(user, id).then(show, function (error) {
+      if (!current()) { return; }
+      s.linked = null;
+      QM.errorToast(error, "memories.load_failed");
+    });
   }
 
   /* The line shown when other users hold memories the apps did not write (the default user
@@ -986,7 +1003,7 @@
     if (!m.memory_id || (m.status !== "current" && m.status !== "possibly_outdated") ||
         m.held || (QM.held && QM.held.isHeld(m))) { return null; }
     var input = el("input.mt-pick", { type: "checkbox", value: m.memory_id,
-      "data-version": m.versions, "data-revision": m.revision_id,
+      "data-revision": m.revision_id,
       "aria-label": t("memories.pick", { statement: m.statement }),
       on: { change: function () { setChecked(input, input.checked); updateSelection(); } } });
     return el("label.mt-check", input);
@@ -996,7 +1013,7 @@
     var id = input.value;
     if (!on) { checked.delete(id); return; }
     if (checked.size >= selectionLimit || checked.has(id)) { return; }
-    checked.set(id, { memory_id: id, versions: Number(input.dataset.version), expected_revision_id: input.dataset.revision });
+    checked.set(id, { memory_id: id, expected_revision_id: input.dataset.revision });
   }
 
   function togglePage(event) {
@@ -1038,8 +1055,10 @@
   }
 
   function reload(skipHeldRead, filtering) {
-    if (!filtering) { resetSelection(); }
-    if (QM.state.user) { loadHues(QM.state.user); }
+    if (!filtering) {
+      resetSelection();
+      hues.gen++; hues.user = null; hues.css = null;
+    }
     /* Without `loadedFor` the numbers held are another user's, or older than a change. */
     if (!s.loadedFor) { s.pending = false; showHeld(0); s.counts = null; updateSeg(); }
     if (skipHeldRead !== true) { readHeld(); }
@@ -2100,9 +2119,8 @@
       /* An answer read before a change ("memories-changed", which may forget what it names) or
          for a drawer already closed is dropped. */
       var gen = QM.state.memoryGen || 0;
-      QM.api.memories({ user_id: user, status: "all", memory_ids: [memoryId], limit: 1 }).then(function (data) {
+      listedRow(user, memoryId).then(function (row) {
         if (closed || gen !== (QM.state.memoryGen || 0) || user !== QM.state.user) { return; }
-        var row = data && Array.isArray(data.memories) ? data.memories.filter(function (m) { return m && m.memory_id === memoryId; })[0] : null;
         if (!row || !Array.isArray(row.subjects)) { return; }
         QM.state.memoryCache[memoryId] = row;
         /* The header and the actions follow the listed row: a hint (Original text, Ask) names
@@ -2966,31 +2984,14 @@
   };
 
   /* Forget ----------------------------------------------------------------------- */
-  /* List carries the version number. Resolve it to the readable History head
-     in bounded groups, refusing the whole selection if any version moved. */
-  async function selectedPlan(user, rows, dialog, deleting) {
-    var ids = [], changed = [];
-    async function resolve(row) {
-      var id = row.memory_id, head;
-      if (row.expected_revision_id) { return { memory_id: id, expected_revision_id: row.expected_revision_id }; }
-      try {
-        var doc = await QM.api.history(user, id);
-        head = listOf(doc.data && doc.data.entries).find(function (entry) { return entry.memory_id === id; });
-      } catch (error) {
-        if (error.status !== 404) { throw error; }
-      }
-      if (!head || head.redacted || !head.revision_id || head.version !== row.versions) {
-        changed.push(id);
-        return null;
-      }
-      return { memory_id: id, expected_revision_id: head.revision_id };
+  /* Prepare checks every revision from the list against the same store snapshot. */
+  async function selectedPlan(user, ids, deleting) {
+    var changed = ids.filter(function (row) { return !row.expected_revision_id; });
+    if (changed.length) {
+      throw new QM.ApiError(409, "revision_changed", "", {
+        memory_ids: changed.map(function (row) { return row.memory_id; })
+      });
     }
-    for (var i = 0; i < rows.length; i += 6) {
-      if (dialog !== selectionDialog) { return; }
-      ids = ids.concat(await Promise.all(rows.slice(i, i + 6).map(resolve)));
-    }
-    if (dialog !== selectionDialog) { return; }
-    if (changed.length) { throw new QM.ApiError(409, "revision_changed", "", { memory_ids: changed }); }
     if (deleting) {
       var deletion = await QM.api.forgetPrepare({ user_id: user, delete_sources: ids });
       var binding = deletion && deletion.confirmation;
@@ -3195,7 +3196,7 @@
       if (rows) {
         selectionDialog = d;
         busy("forget.preparing", deleting ? "delete.checking" : "forget.preparing_line");
-        selectedPlan(user, rows, d, deleting).then(function (plan) {
+        selectedPlan(user, rows, deleting).then(function (plan) {
           if (selectionDialog !== d) { return; }
           d.setBusy(false);
           showPlan(plan);
@@ -3383,6 +3384,11 @@
         var scope = QM.views.source.sittingLine && QM.views.source.sittingLine(target.sitting, plan.conversation.messages);
         if (scope) { d.body.appendChild(scope); }
         d.body.appendChild(summary);
+      }
+      if (conversation && plan.conversation.said_elsewhere > 0) {
+        d.body.appendChild(el("p.small", {
+          text: tn("delete.elsewhere", plan.conversation.said_elsewhere)
+        }));
       }
       if (plan && plan.continuing) {
         d.body.appendChild(el("p.note", { text: t("forget.series", { total: plan.continuing }) }));
@@ -3704,6 +3710,9 @@
       var still = stillMentioned(answer, function () { d.close(); });
       if (still) { d.body.appendChild(still); }
       if (QM.memoryPhotos) { QM.memoryPhotos.report(d.body, res); }
+      if (res.account && res.account.review_pending) {
+        d.body.appendChild(el("p.note", { role: "status", text: t("forget.review_pending") }));
+      }
       if (res.scope_state === "maintenance_pending") { d.body.appendChild(el("div.note", icon("info"), el("span", { text: t("forget.maintenance") }))); }
       d.body.appendChild(el("p.tiny.muted", { text: t("forget.not_covered") }));
       d.footer.appendChild(el("button.btn.btn-primary", { type: "button", on: { click: function () { d.close(); } } }, el("span", { text: t("common.done") })));

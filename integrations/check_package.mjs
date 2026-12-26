@@ -19,6 +19,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { removeTree } from './core/files.mjs';
 import { check as checkCore, coreFiles } from './core/sync.mjs';
 import { check as checkBundles } from './hooks/bundle.mjs';
 import { npm, packList, unshippedModules } from './check_imports.mjs';
@@ -277,7 +278,7 @@ if (process.argv.includes('--install') && problems.length === 0) {
     expect('require/import of quotemem, quotemem/dsh, quotemem/core, quotemem/opencode, quotemem/openclaw', run(process.execPath, ['-e', probe], { cwd: prefix, env }), /exports ok/);
     installed = { checks: checks.length };
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    removeTree(tmp);
   }
 }
 

@@ -804,12 +804,10 @@ def _said_by_kind(row: CandidateRow, offer: Offer, statements: Sequence[str]) ->
     return Offer(row.memory_id, "cut", kept, sources=told) if kept and told else None
 
 
-def told_once(offers: Iterable[Offer]) -> dict[str, frozenset[str]]:
-    """By memory that the parts reading found one detail in: the terms of that detail and of
-    what the memory says with it, without those of the one it is about."""
-    return {offer.memory_id: content_terms(" ".join(
-        part.text for part in offer.assignment.parts if part.kind != BEARER))
-        for offer in offers if offer.change == "whole" and offer.assignment is not None}
+def told_once(offers: Iterable[Offer]) -> dict[str, Parts]:
+    """The readings of memories with one detail and no smaller change."""
+    return {offer.memory_id: offer.assignment for offer in offers
+            if offer.change == "whole" and offer.assignment is not None}
 
 
 def sole_value(row: CandidateRow, offer: Offer) -> bool:
@@ -2015,16 +2013,6 @@ def _narrower(
     labels = [p.quoted_value for p in (*(p for p in offer.parts if p.id in chosen), rest[-1])
               if any(p.quoted_value in text for text in said)]
     return conflict_labels(labels)
-
-
-def whole_rows(bound: BoundWish) -> BoundWish:
-    """The same wish for its rows whole, with the values it named kept for the check."""
-    wish, rows = bound
-    parts = {part.id: row for row in rows for part in row.parts}
-    return Wish(tuple(replace(
-        target, whole=True,
-        part_ids=tuple(part.id for part in parts[target.part_ids[0]].parts))
-        for target in wish.targets), ()), rows
 
 
 def take_all(rows: tuple[Parts, ...]) -> BoundWish:

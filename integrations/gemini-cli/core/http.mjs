@@ -159,20 +159,26 @@ export async function checkedGet(settings, route, { timeoutMs = 3000, headersOnl
   }
 }
 
-/** Ask the checked local service before keeping words. Silence leaves its last answer in force. */
-export async function refreshPrivacy(settings) {
-  if (!onThisComputer(settings.url)) return;
+/** A header-only status check never starts the service. */
+export async function statusAnswered(settings) {
   try {
     if (!settings.token && settings.localService) {
       settings.token = serviceToken(process.env, settings.localService);
     }
     if (settings.token) {
       const timeoutMs = Math.min(settings.recallTimeoutMs ?? 1000, 1000);
-      await checkedGet(settings, '/agent/status', { headersOnly: true, timeoutMs });
+      const reply = await checkedGet(settings, '/agent/status', { headersOnly: true, timeoutMs });
+      return reply.status === 200;
     }
   } catch {
     // The listener may be starting or stopped.
   }
+  return false;
+}
+
+/** Ask the checked local service before keeping words. Silence leaves its last answer in force. */
+export async function refreshPrivacy(settings) {
+  return onThisComputer(settings.url) && statusAnswered(settings);
 }
 
 // The routes whose successful answers say whether the service keeps secrets.

@@ -127,7 +127,7 @@ from starlette.types import Message, Receive, Scope, Send
 
 from quotemem.agent.chat_folder import PART_BODY
 from quotemem.agent.client import head_revision
-from quotemem.agent.console import peer, versioned
+from quotemem.agent.console import list_pages, peer, versioned
 from quotemem.agent.console.assist import (
     KEEPALIVE_SECONDS,
     Assistant,
@@ -330,7 +330,7 @@ GRAPH_ROUTES: Final[Mapping[str, str]] = {
     "system/tables": "/memory/system/tables", "system/rows": "/memory/system/rows",
     "system/stats": "/memory/system/stats",
     "sessions": "/memory/sessions", "messages": "/memory/messages"}
-"""The store reads whose body the console passes on unchanged, and their service routes: the
+"""The store reads the console relays and their service routes: the
 memory universe page's (a user's memories and their entities, and the short mark that changes
 with each forget), the system data view's (``quotemem.api.memory_system``) and the
 original-text view's (a user's conversations and one conversation's masked messages,
@@ -1818,11 +1818,18 @@ class ConsoleApp:
 
     async def _relay(self, scope: Scope, send: Send, route: str,
                      body: Mapping[str, object], *, respond_async: bool = False) -> None:
-        """Run ``body`` through the gateway and keep free-form labels out of the held list."""
+        """Narrow list replies only after the gateway checks and projects them."""
+        anchors = route == GRAPH_ROUTES["graph"] and body.get("anchors_only") is True
+        if anchors:
+            body = {key: value for key, value in body.items() if key != "anchors_only"}
         status, headers, answer = await self._proxy(scope, route, body,
                                                     respond_async=respond_async)
         if route == REVIEW_ROUTES[HELD_API] and status == 200:
             answer = _held_page(answer)
+        elif status == 200 and anchors:
+            answer = await asyncio.to_thread(_list_page, answer, list_pages.hue_anchors)
+        elif status == 200 and route == GRAPH_ROUTES["sessions"]:
+            answer = await asyncio.to_thread(_list_page, answer, list_pages.conversation_page)
         await self._answer(send, status, None, headers=headers, body=answer)
 
     async def _proxy(self, scope: Scope, route: str, body: Mapping[str, object],
@@ -1889,6 +1896,12 @@ def _instant(value: object) -> bool:
         return isinstance(value, str) and datetime.fromisoformat(value).tzinfo is not None
     except ValueError:
         return False
+
+
+def _list_page(body: bytes, fields: Callable[[dict[str, object]], dict[str, object]]) -> bytes:
+    """Encode the fields of one successful, projected gateway reply."""
+    return json.dumps(fields(json.loads(body)), ensure_ascii=False,
+                      separators=(",", ":")).encode()
 
 
 def _held_page(body: bytes) -> bytes:

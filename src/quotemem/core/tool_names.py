@@ -47,8 +47,8 @@ _SIGNS: Final = "._:-"
 _COLON: Final = re.compile("[:\ufe13\ufe55\uff1a]")
 """A colon, also one a keyboard of another script writes."""
 _UNSEEN: Final = SchemaValidator(core_schema.str_schema(
-    pattern=r"^[\p{Cf}\p{Default_Ignorable_Code_Point}]+$"))
-"""The characters `unseen` names. ``unicodedata`` does not tell the second property."""
+    pattern=r"^[\p{Cf}\p{Default_Ignorable_Code_Point}\u2800]+$"))
+"""Format and default-ignorable characters and the blank Braille cell."""
 
 type NameCheck = Callable[[str], bool | None]
 """Whether a name a tool chose may be shown: False when it holds words a forget took or what
@@ -57,7 +57,7 @@ the privacy setting hides, None when that cannot be told now."""
 
 def unseen(text: str) -> bool:
     """Whether ``text`` holds nothing but characters nobody sees: those of format and those that
-    Unicode has every font leave out, such as a variation selector or a Hangul filler."""
+    Unicode has every font leave out, and the blank Braille cell."""
     return _UNSEEN.isinstance_python(text)
 
 

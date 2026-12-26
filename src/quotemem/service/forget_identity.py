@@ -283,10 +283,6 @@ class StatementIdentity(StatementForgetBase):
                 break
         return (held, written) if held or written else None
 
-# The module's own helpers, imported after the class: the module imports this one
-# just before it defines its class (an import cycle that runs in either order).
-from quotemem.service.forget_statement import _Candidate, _Link, _readable_names
-
 
 def said_neutrally(statement: str, spellings: Sequence[str]) -> str | None:
     """``statement`` with every occurrence of the ``spellings`` (`forgotten_names.occurrences`)
@@ -344,3 +340,7 @@ def _asked_words(statements: Sequence[str]) -> frozenset[str]:
     and of "把Jhon忘掉"."""
     return frozenset(fold(word) for statement in statements
                      for word in _LATIN_RUN.findall(statement)) - COMMON_WORDS
+
+
+# The other module imports the definitions above.
+from quotemem.service.forget_statement import _Candidate, _Link, _readable_names

@@ -45,7 +45,8 @@ name leaves exactly when its naming memory leaves the graph. A name's ``kind`` i
 ``alias``, ``former`` or ``descriptive``: the phrase the statements of an entity declared
 without a name use for it ("the user's neighbor", ``core/entities.StoredNameKind``), in the
 statements' language (English), so every subject an ``agent`` Add makes has a label; one of
-the form "the user's X" is sent as "my X" (`shown_name`).
+the form "the user's X" is sent as "my X" (`shown_name`). A pet carries a closed species
+only when its type or the returned naming evidence identifies one.
 
 The newest `MAX_GRAPH_MEMORIES` memories (by ``told_at_ms``, then id) told before
 ``before_ms`` are kept, within `MAX_GRAPH_BYTES` of encoded memories; ``truncated`` says
@@ -85,7 +86,7 @@ import unicodedata
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import cached_property
-from typing import Annotated, Final, Literal, cast
+from typing import Annotated, Final, Literal, cast, get_args
 
 from pydantic import ConfigDict, Field, field_validator
 
@@ -107,7 +108,17 @@ from quotemem.core.back_reference import (
 from quotemem.core.controls import ForgottenBaseV1
 from quotemem.core.delivery import delivery_projections
 from quotemem.core.entities import DESCRIPTIVE, MemorySnapshotV2
+from quotemem.core.entity_kinds import ENTITY_TYPES as ENTITY_TYPES
+from quotemem.core.entity_kinds import EntityType as EntityType
+from quotemem.core.entity_kinds import graph_type as graph_type
+from quotemem.core.entity_kinds import named_animals
 from quotemem.core.errors import QuoteMemError
+from quotemem.core.forget_match import (
+    direct_user_tie,
+    subject_description,
+    tied_name,
+    ties,
+)
 from quotemem.core.identity import scope_id
 from quotemem.core.query import ReturnedMemoryV1, ScopeV1
 from quotemem.core.readability import Readability, WorldIndex
@@ -139,13 +150,6 @@ SAID_WINDOW_MS: Final = 631_152_000_000
 """Twenty years (of 365.25 days): how long before its row a said time may lie."""
 USER: Final = "user"
 
-type EntityType = Literal["user", "person", "pet", "project", "place", "organization", "group",
-                          "activity", "object", "event", "other"]
-ENTITY_TYPES: Final[frozenset[str]] = frozenset(
-    {"person", "pet", "project", "place", "organization", "group", "activity", "object",
-     "event"})
-"""The stored types an entity keeps; ``user`` is the user's own, every other is ``other``."""
-_TYPE_SPELLINGS: Final[Mapping[str, str]] = {"organisation": "organization"}
 type ToldBasis = Literal["said", "said_clamped", "recorded"]
 type StatusBasis = Literal["ended", "replaced", "unknown"]
 type NameKind = Literal["name", "alias", "former", "descriptive"]
@@ -266,6 +270,9 @@ class GraphNameV1(StrictModel):
     kind: NameKind
 
 
+type Species = Literal["dog", "cat", "rabbit", "bird"]
+
+
 class GraphEntityV1(StrictModel):
     """One entity the graph's memories are anchored to."""
 
@@ -273,6 +280,7 @@ class GraphEntityV1(StrictModel):
     entity_id: str
     entity_type: EntityType
     names: list[GraphNameV1]
+    species: Annotated[Species | None, Field(exclude_if=lambda value: value is None)] = None
     possible_matches: Annotated[list[str], Field(exclude_if=lambda value: not value)] = []
 
 
@@ -387,14 +395,6 @@ def message_indexes(keys: Sequence[tuple[str, str, int]]) -> list[int]:
     """Each quote's message index within one memory: messages numbered by first appearance."""
     seen: dict[tuple[str, str, int], int] = {}
     return [seen.setdefault(key, len(seen)) for key in keys]
-
-
-def graph_type(stored: str) -> EntityType:
-    """An entity's stored free-text type mapped to `ENTITY_TYPES`; anything else is
-    ``other``."""
-    folded = unicodedata.normalize("NFKC", stored).casefold().strip()
-    folded = _TYPE_SPELLINGS.get(folded, folded)
-    return cast(EntityType, folded) if folded in ENTITY_TYPES else "other"
 
 
 def _folded(text: str) -> str:
@@ -739,34 +739,66 @@ def _namings(entries: Sequence[_Told]) -> list[Naming]:
             for entry in entries for naming in entry.memory.document.snapshot.naming]
 
 
+def _species(stored: str, names: list[GraphNameV1], entries: list[_Told]) -> Species | None:
+    """Only a type or a description tied to this animal names its species."""
+    animals = ties("pet")
+    found = set(named_animals(stored))
+    proper = {n.name for n in names if n.kind != "descriptive"}
+    for name in names:
+        if name.kind == "descriptive":
+            found.update(named_animals(name.name))
+    for entry in entries:
+        if entry.memory.status != "current" or entry.source_removed:
+            continue
+        tied = tied_name(entry.statement)
+        if tied and tied[1] in proper:
+            found.update(named_animals(tied[0]))
+        for text in proper:
+            role = subject_description(entry.statement, text)
+            if role:
+                found.update(named_animals(role))
+            for quote in entry.quotes:
+                if quote.role != USER or quote.speaker:
+                    continue
+                prefix, match, rest = quote.text.partition(text)
+                if match and not (rest and rest[0].isascii() and rest[0].isalnum()):
+                    direct = direct_user_tie(prefix)
+                    if direct and len(direct) == 1:
+                        found.update(direct & animals)
+    if len(found) != 1:
+        return None
+    species = found.pop()
+    return cast(Species, species) if species in get_args(Species.__value__) else None
+
+
 def _entities(root: RecallSnapshot, kept: Sequence[_Told], scope: ScopeV1,
               ) -> list[GraphEntityV1]:
     """``user``, then every anchor of the kept memories by first told time, then id."""
-    first: dict[str, int] = {}
+    about: dict[str, list[_Told]] = {}
     for entry in kept:  # Oldest first: the first anchoring memory sets the order.
         for anchor in entry.memory.document.snapshot.anchors or (USER,):
-            first.setdefault(anchor, entry.told_at_ms)
+            about.setdefault(anchor, []).append(entry)
     names = entity_names(_namings(kept))
-    first.pop(USER, None)
-    ordered = sorted(first, key=lambda entity: (first[entity], entity))
+    about.pop(USER, None)
+    ordered = sorted(about, key=lambda entity: (about[entity][0].told_at_ms, entity))
     possible = root.possible_matches(
         scope.scope_id, (anchor for entry in kept
                          if entry.memory.document.row.retired_at is None
                          for anchor in entry.memory.document.snapshot.anchors))
-    return [GraphEntityV1(entity_id=entity, entity_type=_entity_type(root, entity, scope),
-                          possible_matches=possible.get(entity, []),
-                          names=names.get(entity, [])) for entity in (USER, *ordered)]
+    return [_entity(root, entity, scope, names.get(entity, []), about.get(entity, []),
+                    possible.get(entity, [])) for entity in (USER, *ordered)]
 
 
-def _entity_type(root: RecallSnapshot, entity_id: str, scope: ScopeV1) -> EntityType:
-    """The user's ``user``; another entity's mapped type when it is an active entity of
-    the scope, else ``other``."""
-    if entity_id == USER:
-        return "user"
-    row = root.get_entity(entity_id)
-    if row is None or (row.scope_kind, row.scope_id) != (scope.scope_kind, scope.scope_id):
-        return "other"
-    return graph_type(row.entity_type)
+def _entity(root: RecallSnapshot, entity_id: str, scope: ScopeV1, names: list[GraphNameV1],
+            entries: list[_Told], matches: list[str]) -> GraphEntityV1:
+    """Read the type only from an active entity of the scope."""
+    row = None if entity_id == USER else root.get_entity(entity_id)
+    stored = row.entity_type if row and (row.scope_kind, row.scope_id) == (
+        scope.scope_kind, scope.scope_id) else ""
+    kind = "user" if entity_id == USER else graph_type(stored)
+    return GraphEntityV1(entity_id=entity_id, entity_type=kind, names=names,
+                         possible_matches=matches,
+                         species=_species(stored, names, entries) if kind == "pet" else None)
 
 
 @dataclass(frozen=True, slots=True)

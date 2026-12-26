@@ -12,12 +12,15 @@ import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
+import { fileBusy, removeFile, sleepMs, whileBusy, writableFolder } from './files.mjs';
 import { ownerGone, ownerRecord, processIdentity } from './proc.mjs';
 
 // A lock file still empty or half written this long after its creation was
 // left by a process that died between create and write (on a file system
 // without hard links, see createWhole) or cut short by a crash.
 const PARTIAL_STALE_MS = 5000;
+const BUSY_WAIT_MS = 1000;
+const BUSY_WAIT_MAX_MS = 60_000;
 // On Windows the owner's start time is read (a PowerShell start, see
 // ownerGone) only for a lock its live pid has not written for this part of
 // its stale time: a live owner of a long lock refreshes it more often. A
@@ -25,36 +28,6 @@ const PARTIAL_STALE_MS = 5000;
 const QUIET_PART = 3;
 const QUIET_MS = 20_000;
 const quietFor = (staleMs) => (staleMs > 0 ? staleMs / QUIET_PART : QUIET_MS);
-
-// On Windows a file that another process has open, or that was just removed
-// while another process still reads it (it is "pending delete" until then),
-// cannot be renamed over, created again or read: the call fails with EPERM,
-// EACCES or EBUSY for a few milliseconds. Such a call is tried again there,
-// for at most about 0.3 s; on other systems the first failure is final.
-// A virus scanner can hold one for longer: fileBusy tells that failure from the others,
-// and a process that has time waits it out (whileFilesBusy).
-const WINDOWS_BUSY = new Set(['EPERM', 'EACCES', 'EBUSY']);
-const BUSY_TRIES = 25;
-const BUSY_WAIT_MS = 1000;
-const BUSY_WAIT_MAX_MS = 60_000;
-
-/** Whether a file call failed because another process holds the file. */
-export const fileBusy = (error) => WINDOWS_BUSY.has(error?.code);
-
-/**
- * Run `op`, trying it again while Windows reports the file busy.
- * @param {{platform?: string, wait?: Function}} options - for tests.
- */
-function whileBusy(op, { platform = process.platform, wait = sleepMs } = {}) {
-  for (let attempt = 1; ; attempt += 1) {
-    try {
-      return op();
-    } catch (error) {
-      if (platform !== 'win32' || attempt >= BUSY_TRIES || !WINDOWS_BUSY.has(error?.code)) throw error;
-      wait(1 + attempt);
-    }
-  }
-}
 
 /**
  * Run `work` again, after waits from 1 s to 1 min, for as long as it ends because another
@@ -75,23 +48,11 @@ export async function whileFilesBusy(work, { signal, held, limitMs = 3_600_000, 
 }
 
 /**
- * Remove a file; one that is gone already is no failure.
- * @throws {Error} when another process holds it.
- */
-export function removeFile(file) {
-  try {
-    whileBusy(() => fs.unlinkSync(file));
-  } catch (error) {
-    if (error?.code !== 'ENOENT') throw error;
-  }
-}
-
-/**
  * fs.renameSync, tried again while Windows reports the target busy.
- * @param {{platform?: string, rename?: Function, wait?: Function}} options - for tests.
+ * @param {{busyMs?: number, platform?: string, rename?: Function, wait?: Function}} options
  */
-export function renameOver(from, to, { platform = process.platform, rename = fs.renameSync, wait = sleepMs } = {}) {
-  whileBusy(() => rename(from, to), { platform, wait });
+export function renameOver(from, to, { rename = fs.renameSync, ...retry } = {}) {
+  whileBusy(() => rename(from, to), retry);
 }
 
 /**
@@ -114,14 +75,15 @@ export function openExclusive(file, mode, { platform = process.platform, open = 
  * record yet would be taken as held for PARTIAL_STALE_MS. A link refused for
  * another reason (a file system without hard links) gets the file created
  * and written in place. The temporary file is removed on every path.
- * @param {{link?: Function, open?: Function, write?: Function}} options - for tests.
+ * @param {{link?: Function, open?: Function, write?: Function, flush?: boolean}} options
  * @throws {Error} code `EEXIST` when the file is there.
  */
-export function createWhole(file, data, { link = fs.linkSync, open = fs.openSync, write = fs.writeSync } = {}) {
+export function createWhole(file, data, { link = fs.linkSync, open = fs.openSync, write = fs.writeSync, flush = true } = {}) {
   const { tmp, fd } = createTemp(file, open);
   try {
     try {
       writeAll(fd, data, write);
+      if (flush) fs.fsyncSync(fd);
     } finally {
       fs.closeSync(fd);
     }
@@ -139,11 +101,12 @@ export function createWhole(file, data, { link = fs.linkSync, open = fs.openSync
     const made = openExclusive(file, 0o600);
     try {
       writeAll(made, data, write);
+      if (flush) fs.fsyncSync(made);
     } finally {
       fs.closeSync(made);
     }
   } finally {
-    try { whileBusy(() => fs.unlinkSync(tmp)); } catch { /* gone */ }
+    try { removeFile(tmp); } catch { /* gone */ }
   }
 }
 
@@ -158,7 +121,10 @@ function createTemp(file, open) {
     try {
       return { tmp, fd: openExclusive(tmp, 0o600, { open }) };
     } catch (error) {
-      if (error?.code !== 'EEXIST' || attempt >= TEMP_TRIES) throw error;
+      if (error?.code !== 'EEXIST' || attempt >= TEMP_TRIES) {
+        if (error.path === tmp) error.path = file;
+        throw error;
+      }
     }
   }
 }
@@ -182,21 +148,42 @@ function sameFile(a, b) {
   }
 }
 
-function sleepMs(ms) {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+// Some mounts allow the rename but do not support opening or syncing a directory.
+// The new file is already in place. Never suppress a failure to flush its contents.
+function flushFolder(dir) {
+  if (process.platform === 'win32') return;
+  try {
+    const fd = fs.openSync(dir, 'r');
+    try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+  } catch (error) {
+    if (!['EINVAL', 'ENOTSUP', 'EOPNOTSUPP', 'EPERM', 'EISDIR', 'ENOSYS'].includes(error.code)) throw error;
+  }
 }
 
-/** Write a file atomically (temporary file, then rename), mode 0600, creating its folder 0700. */
-export function writeFileAtomic(file, text) {
-  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  const tmp = `${file}.${randomBytes(4).toString('hex')}.tmp`;
+/**
+ * Flush a complete file before publishing its name. A rename alone can survive
+ * a Windows stop with zeroed bytes. Only transient marks opt out of the flush.
+ * Files are private unless the caller supplies the exact mode to retain.
+ */
+export function writeFileAtomic(file, text, { busyMs, mode, flush = true } = {}) {
+  const dir = path.dirname(file);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const { tmp, fd } = createTemp(file, fs.openSync);
   try {
-    fs.writeFileSync(tmp, text, { mode: 0o600 });
-    renameOver(tmp, file);
+    try {
+      fs.writeFileSync(fd, text);
+      if (mode !== undefined) fs.chmodSync(tmp, mode);
+      if (flush) fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    renameOver(tmp, file, { busyMs });
   } catch (error) {
-    try { fs.unlinkSync(tmp); } catch { /* none */ }
+    try { removeFile(tmp); } catch { /* none */ }
+    if (error.path === tmp) error.path = file;
     throw error;
   }
+  if (flush) flushFolder(dir);
 }
 
 const stateKeys = new Map();
@@ -234,6 +221,7 @@ export function stateKey(stateDir) {
         fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
         key = randomBytes(32);
         createWhole(file, key);
+        flushFolder(stateDir);
       } else if (key.length !== 32) {
         if (Date.now() - fs.statSync(file).mtimeMs > STATE_KEY_STALE_MS) key = replaceStateKey(file);
       }
@@ -242,7 +230,7 @@ export function stateKey(stateDir) {
         return key;
       }
     } catch (error) {
-      if (error?.code !== 'EEXIST' && error?.code !== 'ENOENT' && !WINDOWS_BUSY.has(error?.code)) throw error;
+      if (error?.code !== 'EEXIST' && error?.code !== 'ENOENT' && !fileBusy(error)) throw error;
     }
     sleepMs(10);
   } while (performance.now() < deadline);
@@ -263,7 +251,7 @@ function replaceStateKey(file) {
     try {
       writeFileAtomic(file, fresh);
     } catch (error) {
-      if (!WINDOWS_BUSY.has(error?.code)) throw error;
+      if (!fileBusy(error)) throw error;
       return null;
     }
     return fresh;
@@ -343,7 +331,7 @@ function breakStale(file, seen, staleMs, ignoreHost) {
   const guard = `${file}.break`;
   const nonce = randomBytes(8).toString('hex');
   try {
-    createWhole(guard, JSON.stringify(ownerRecord({ nonce, at: Date.now() })));
+    createWhole(guard, JSON.stringify(ownerRecord({ nonce, at: Date.now() })), { flush: false });
   } catch (error) {
     if (error?.code === 'EEXIST') dropGuard(guard, ignoreHost);
     return; // another process is breaking it, or its guard was just removed
@@ -364,7 +352,7 @@ function breakStale(file, seen, staleMs, ignoreHost) {
       // took it between the check and the rename: put it back.
       try { fs.linkSync(aside, file); } catch { /* a third owner exists */ }
     }
-    try { fs.unlinkSync(aside); } catch { /* gone */ }
+    try { removeFile(aside); } catch { /* gone */ }
   } finally {
     releaseOwn(guard, nonce);
   }
@@ -381,16 +369,16 @@ function dropGuard(guard, ignoreHost) {
   const clear = `${guard}.clear`;
   const nonce = randomBytes(8).toString('hex');
   try {
-    createWhole(clear, JSON.stringify(ownerRecord({ nonce, at: Date.now() })));
+    createWhole(clear, JSON.stringify(ownerRecord({ nonce, at: Date.now() })), { flush: false });
   } catch (error) {
     if (error?.code === 'EEXIST' && ownerless(clear, ignoreHost)) {
-      try { fs.unlinkSync(clear); } catch { /* gone */ }
+      try { removeFile(clear); } catch { /* gone */ }
     }
     return;
   }
   try {
     if (ownerless(guard, ignoreHost)) {
-      try { fs.unlinkSync(guard); } catch { /* gone */ }
+      try { removeFile(guard); } catch { /* gone */ }
     }
   } finally {
     releaseOwn(clear, nonce);
@@ -433,13 +421,15 @@ function releaseOwn(file, nonce) {
  * @returns {{file: string, nonce: string} | null} the handle, or null when a live owner holds it.
  */
 export function tryLock(file, { staleMs = 0, ignoreHost = false } = {}) {
-  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  const dir = path.dirname(file);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  file = path.join(writableFolder(dir), path.basename(file));
   for (let round = 0; round < 2; round += 1) {
     const nonce = randomBytes(8).toString('hex');
     try {
-      createWhole(file, JSON.stringify(ownerRecord({ nonce, at: Date.now() })));
+      createWhole(file, JSON.stringify(ownerRecord({ nonce, at: Date.now() })), { flush: false });
     } catch (error) {
-      if (WINDOWS_BUSY.has(error?.code)) return null;
+      if (fileBusy(error)) return null;
       if (error?.code !== 'EEXIST') throw error;
       const state = lockState(file, staleMs, ignoreHost);
       if (!state.exists) continue;
@@ -497,7 +487,7 @@ export function handLock(handle, pid) {
     delete record.since;
     delete record.ticks;
     delete record.started;
-    writeFileAtomic(handle.file, JSON.stringify({ ...record, ...processIdentity(pid) }));
+    writeFileAtomic(handle.file, JSON.stringify({ ...record, ...processIdentity(pid) }), { flush: false });
     return true;
   } catch {
     return false;
@@ -514,7 +504,7 @@ export function adoptLock(file, nonce) {
   const data = readJson(file);
   if (!data || data.nonce !== nonce) return null;
   try {
-    writeFileAtomic(file, JSON.stringify(ownerRecord({ nonce, at: Date.now() })));
+    writeFileAtomic(file, JSON.stringify(ownerRecord({ nonce, at: Date.now() })), { flush: false });
   } catch {
     return null;
   }

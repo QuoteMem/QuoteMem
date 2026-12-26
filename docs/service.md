@@ -115,6 +115,12 @@ quotemem serve   # http://127.0.0.1:28765; the bearer token goes to <data-dir>/t
   `role` (`chat` or `embedding`), the `code` (such as `http_401`), the
   provider's own `provider_code` when its reply gives one (such as
   `Arrearage` or `invalid_api_key`) and a `hint`.
+- `QUOTEMEM_CHAT_REASONING=off` (the default) asks for no thinking from the
+  first call. With `none`, QuoteMem leaves out the parameter until a reply
+  shows thinking. The startup probe and memory calls learn which parameter
+  works for each model. If none works, `/agent/status` shows
+  `thinking_unavailable: true` under `providers.chat` or `providers.judge`.
+  Saving continues without the parameter and may take longer.
 - The service URL is `http://127.0.0.1:28765` by default; `--port` changes
   the port. Once the store is open, the service records its address in
   `<data-dir>/service.json` and removes it when it stops; the plugins and
@@ -141,7 +147,7 @@ quotemem serve   # http://127.0.0.1:28765; the bearer token goes to <data-dir>/t
   denied"; make them writable first:
   `chmod -R u+w <data-dir> && rm -rf <data-dir>`. On Windows,
   `Remove-Item -Recurse -Force <data-dir>` removes it as it is. To remove one
-  user's memories, use `quotemem delete-user` instead.
+  user's memories, use `quotemem delete-user --user-id ID` instead.
 - Without a token in the environment, one is generated into
   `<data-dir>/token` (mode 0600) on the first start. Clients and the commands
   below read it from there. Do not export the token in the shell that starts
@@ -160,11 +166,11 @@ quotemem serve   # http://127.0.0.1:28765; the bearer token goes to <data-dir>/t
   so a new request of any kind cannot connect. Send both again after the next
   start, as the plugins do. An Add whose words were saved is finished after
   that start in any case.
-- When the disk with the memories is full, the requests that need it answer
-  503 `storage_full`; when it cannot be read or written, 503
-  `storage_failed`; both with `Retry-After`. Nothing stored is lost. Free some
-  space or repair the disk: the service goes on by itself, finishes a forget
-  that was interrupted, and takes the same request again. It needs no restart.
+- A memory request can return 503 with `Retry-After` and `storage_full`
+  for a full disk or `storage_failed` for an I/O error. Free space or
+  repair the disk and retry the same request. The service can recover
+  from these errors without a restart. For access errors, check
+  [the folder permissions](#who-can-open-the-data-folder).
   A start on such a disk ends and says so; start the service again once the
   disk works.
 - A request that needs a model gets 429 while none answers. `status: deferred` in
@@ -276,8 +282,8 @@ curl -s http://127.0.0.1:28765/memory/search \
     email address or a phone number (placeholders replace them toward the
     provider, so the check could not compare them);
   - the chat model is neither `deepseek-v4.1-flash` nor that name followed
-    by a date, such as `deepseek-v4.1-flash-1017`, or the provider refuses
-    to turn reasoning off;
+    by a date, such as `deepseek-v4.1-flash-1017`, or the provider rejects
+    or ignores every request to turn thinking off;
   - checks have used a tenth of the day's chat calls or budget, or less
     than a quarter of either is left;
   - a check would bring the user's check calls of the last hour over 240,
@@ -435,42 +441,51 @@ Routes:
 
 ### Forget replies
 
-**Preview and consent.** For a statement, set `shows_preview: true`
-only if the client shows the complete proposed changes and waits for
-the user to approve them. The default is `false`. In that case the
-service checks whether the request covers each change and can ask a
-question before issuing a plan. Send the entire `confirmation` back
-unchanged, including `admission` when present. If it expires, prepare
-again and show the new plan.
+**Prepare.** Send `schema_version: 1`, `user_id`, `client_session_id` and `request_id`
+to `POST /memory/forget/prepare`. Choose one target. A missing or ambiguous
+target gives `422 invalid_request`.
+
+| Target | What to send |
+|---|---|
+| A fact | `statement` with the request in words |
+| One memory | `memory_id` and `expected_revision_id` |
+| A selection | `memory_ids` with 1 to 100 distinct memories, each with both IDs |
+| [Source deletion](#delete-memories-and-conversations) | `conversation` or `delete_sources` |
+
+For a statement, set `shows_preview: true` only if the client shows all changes
+and waits for approval. By default (`false`), the service checks whether the
+request covers each change. For one memory, see
+[the local check](forgetting.md#forget-one-memory-by-id).
+
+- `confirmation_required` gives a plan. Send the entire `confirmation` unchanged
+  to `POST /memory/forget/confirm`, including `admission` when present. After
+  `expires_at`, prepare again and review the new plan.
+- `choose` and `which_one` ask for a reply. See below.
+- `nothing_matched` gives no plan. Read `account` to see why.
+- `completed` gives the `receipt` for an earlier request with the same `request_key`.
 
 **Questions.** A `choose` reply from `POST /memory/forget/prepare` or
 `POST /memory/forget/read` carries `choices` and a `choose_ref`.
 An Add can also report a question in `agent.forgets[]`. Show each
-choice’s number (`n`, 1 to 5) with its `statement`. Words of a message, and
-choices that read alike, carry the sentence they stand in. Where that is the same too,
-the day it was said on follows it (`2026-12-15`). Preserve the numbering even when two
-entries have the same `memory_id`.
+choice's number (`n`, 1 to 5), `statement` and action. Keep the numbers
+even when two entries share a `memory_id`. Show the sentence and date
+when supplied.
 
-| Optional `choices[].takes` | What choosing this number does |
+| `choices[].takes` | What choosing this number does |
 |---|---|
 | `part` | Remove a detail. The statement shows what stays. |
 | `nothing` | Keep this memory unchanged. |
-| `whole` | Remove the whole memory shown. With `memory_id` null, remove the words shown from a message. |
-| Absent | An ordinary numbered match. |
+| `whole` | Remove the memory, or the words shown from a message if `memory_id` is null. |
 
-For a direct preview, send the latest `choose_ref` and the reply as
-`statement` to prepare again for the same user and session. Use one
-explicit number for alternatives on the same memory. Separate matches
-can be chosen together by number. An answer that picks two alternatives, or
-says “all” of a list that holds some, takes nothing: the same list comes back
-with the account’s `reason` `unclear`. An answer in words does what the number
-of the line it names does, in an Add, a read and a prepare alike. The list comes
-back when it names none for sure. If a line can no longer be shown, the question
-is over and the `reason` is `expired`. If another list comes back, show it
-and use its reference. A new list keeps the original ten-minute deadline.
-For `which_one` with `part_only: true`, ask which detail to remove.
+For a direct preview, prepare again for the same user and session.
+Send the latest `choose_ref`, the reply as `statement` and a new `request_id`.
+See [how to answer](forgetting.md#answer-a-question-in-chat). If the reply
+picks two alternatives for one memory, or “all” includes alternatives,
+the list comes back with `reason` set to `unclear`. A new list keeps the
+original deadline. For `which_one` with `part_only: true`, ask which
+detail to remove.
 
-**Nobody there.** A prepare counts as sent by a person. An Add can ask a
+**Nobody there.** A prepare assumes a person can answer by default. An Add can ask a
 question only for one live user turn. It must have exactly one user message,
 with no `forget_turn_key`, `speaker` or `source_participant`. It must not
 have `undated_import` set to true. Its date, if given, must be within 30
@@ -481,8 +496,13 @@ is left and named. Send `"unattended": true` with an Add or a prepare, or set
 if nobody reads the answers. `quotemem bench serve` starts that way; `0` turns
 it off.
 
-**What remains.** Read `status` even when there is a receipt. Look for
-`still_mentions` on the confirm response, on each Add result in
+**What remains.** A confirmation by ID can return schema version 2 or 3.
+Version 3 can report `incomplete` with `remains`. Each entry has `surface`,
+`row_ref`, `kind` and `count`. The kinds are `unchecked`, `restated`, `readable`,
+`protected`, `bundled`, `changed` and `tied`. See
+[Prepare and confirm](forgetting.md#prepare-and-confirm) for retries.
+
+Look for `still_mentions` on the confirm response, on each Add result in
 `agent.forgets[]`, or inside `receipt` when prepare returns the result
 for an existing `request_key`.
 
@@ -498,9 +518,8 @@ for an existing `request_key`.
 **The account.** Every reply to a request to forget carries `account`:
 the confirm response, each Add result in `agent.forgets[]`, the `receipt`
 of a repeated `request_key`, a prepare that issues no confirmation, and every
-reply with `choices`, also of a read. The
-same request gives the same account by every route, again and after a
-restart. `message` is worded for each reply, from the user's current list.
+reply with `choices`, including a read. The service writes `message` from
+the user's current list at delivery.
 
 | Field | Meaning |
 |---|---|
@@ -515,7 +534,7 @@ restart. `message` is worded for each reply, from the user's current list.
 | `search` | Only when a search ended before the last memory. `checked` and `remaining` count memories and sentences. `near` is true when the rest may hold a match: `state` is then never `forgotten`, and the same request goes on from there. `stopped` is `quiet` (two pages named nothing), `budget` (its time or its calls were used up) or `unavailable` (no reader answered) |
 | `message` | The account in English, with the current text of the memories it names. A memory marked sensitive is counted and not quoted |
 
-A field that is empty is omitted, except `state`. `status` keeps its older words.
+Empty fields are omitted. Check `state` even when the reply also gives a `status`.
 A read with `choose_ref` says in `pick` how the question ended when the message
 took nothing of it. The answer is `no` when the reply picked nothing (`none`) or
 its list was over (`expired`). A message about something else ends the question
@@ -548,8 +567,9 @@ user's request. The flag is absent otherwise. Search can supply the
 statement alone to a model.
 
 **Partial Add.** `agent.status` describes saving the message.
-`agent.forget_status` summarizes its forget requests. Read each result
-in `agent.forgets[]` independently. A save is `partial` if any fact was
+Read each result in `agent.forgets[]`. For two or more results,
+`agent.forget_status` is `verified` if every result is `forgotten` and
+`incomplete` otherwise. A save is `partial` if any fact was
 rejected or left unresolved, or if a saved message waits to be read again.
 For a waiting message, `agent.waiting` says since when and why
 ([Messages that wait](#messages-that-wait)).
@@ -641,9 +661,7 @@ A `200` answer of `/memory/forget/confirm`, and of `/memory/add` when its
   An Add keeps the setting its words were first saved under, also when it is sent again,
   finished after a restart or rebuilt into another folder.
   With it off, every answer that carries stored text hides email addresses, phone numbers and
-  the secrets kept earlier. A forget statement's own email addresses and phone numbers are
-  redacted too, so with it off an email address or phone number stored while it was `keep`
-  can be forgotten only by what it is ("forget my work email"), not by writing it out.
+  the secrets kept earlier.
   With the setting on or off, every request to a model provider carries placeholders in
   place of the email addresses, phone numbers and secrets the service recognizes in it and
   of the secrets the data directory keeps. A secret recognized beside its label is
@@ -655,24 +673,16 @@ A `200` answer of `/memory/forget/confirm`, and of `/memory/add` when its
     forget routes and `/agent/status` carries the header `x-quotemem-secrets: kept`, by the
     setting its body was shown under.
   - A client that sends content it did not redact says so with the request header
-    `x-quotemem-secrets: kept`; a service with the setting off then hides every secret it
-    recognizes in that request before anything else, and refuses such a request too large
-    to read with 413 `invalid_request`. A client may also send `x-quotemem-value-salt` (64
-    hex digits).
-  - With the setting off, `/memory/search` replaces each secret the service recognizes
-    in `query` (a string or text parts) and `options`, and a forget prepare in its
-    `statement`, with `[redacted credential]` before it searches, from every client, and
-    `/memory/search` refuses a body too large to read with 413 `invalid_request`.
-    A forget prepare and `/memory/forget/read` keep a value that the user's stored text
-    still holds ([Forget an address, a number or a
-    key](forgetting.md#forget-an-address-a-number-or-a-key)); no answer shows it.
-    In either position, the store's record of each Search holds its query with the
-    secrets hidden.
-  - A prepare can show a kept secret's kind and the last four characters of a value
-    of at least 16 characters. It can list other matching memories in
-    `secrets.also_forgotten` with a memory ID, a masked statement, and `via: value`.
-    A confirmed forget or an Add that sweeps a kept value can return a `secrets` report.
-    See [The sweep report](forgetting.md#the-sweep-report).
+    `x-quotemem-secrets: kept`; with the setting off, the service rejects such a
+    request with 413 `invalid_request` if it is too large to read. A client may
+    also send `x-quotemem-value-salt` (64 hex digits).
+  - With privacy data off, `/memory/search` hides recognized secrets in `query`
+    and `options` before searching. It refuses an oversized body with 413
+    `invalid_request`. In either setting, stored Search queries hide secrets.
+    A forget by statement can still
+    [match a value saved earlier](forgetting.md#forget-an-address-a-number-or-a-key).
+  - See [The sweep report](forgetting.md#the-sweep-report) for `secrets` in
+    a preview, confirmation or Add.
   - If the request supplies `x-quotemem-value-salt`, a sweep can return
     `forgotten_value_digests` and `forgotten_value_windows` for local masking.
     The digests use HMAC-SHA256. Each window gives the length, rolling fingerprint,
@@ -690,21 +700,6 @@ A `200` answer of `/memory/forget/confirm`, and of `/memory/add` when its
 - History and provenance answer 404 `memory_not_found` for an id that names
   no memory of the user: an unknown id, a forgotten memory, or the id of a
   message hit from Search.
-- A forget prepare that names both `statement` and `memory_id`, or neither,
-  answers 422 `invalid_request`. A prepare by statement that matches no
-  memory returns `"status": "nothing_matched"` and `"confirmation": null`.
-- For one memory ID, add `"local_only": true` to the prepare body to
-  check stored text and vectors without a model call. Send the returned
-  confirmation unchanged. Read the [receipt](forgetting.md#forget-one-memory-by-id)
-  for possible repeats. The default check can ask a model about related facts.
-- Forget bodies also carry `schema_version: 1`, `user_id`, `client_session_id` and
-  `request_id`. Send the confirmation before the prepare's `expires_at`.
-- A forget by ID can return a schema version 2 or 3 response. The HTTP client reads
-  both. Version 3 can return `incomplete` with `remains`. An entry gives `surface`,
-  `row_ref`, `kind` and `count`. The response type allows `unchecked`, `restated`,
-  `readable`, `protected`, `bundled` and `changed` as kinds.
-- Treat `incomplete` with `remains` as final. If a confirmation is still in progress,
-  resend the same confirmation. A repeat for a completed request gives the same verdict.
 - Every answer has the header `x-quotemem-request`: ten letters that name the
   request in the log of the service. Show them with an error.
 - The bench route names (`/add`, `/search`, `/memory/why`,
@@ -712,32 +707,8 @@ A `200` answer of `/memory/forget/confirm`, and of `/memory/add` when its
   and `/memory/forget/statement`) answer 422 `invalid_request` here; there
   are no aliases. `quotemem bench serve` keeps them.
 
-Other commands, all with `--help`:
-
-- `quotemem export` writes a backup of the store's source messages and
-  forgets; `quotemem rebuild --from OLD --to NEW` replays one into a new store.
-  They take a store that this release opens. A journal is replayed only by the
-  release that wrote it
-  ([Export and rebuild](architecture.md#export-rebuild-and-deleting-a-user)).
-  Rebuild writes only into the new data folder.
-- `quotemem compact` rewrites the stopped store's database files with only
-  their live rows and with new indexes; `quotemem doctor --compact` runs it
-  ([What stays in the store's files](forgetting.md#what-stays-in-the-stores-files)).
-- `quotemem report` writes a report file about a problem
-  ([Report a problem](#report-a-problem)).
-- `quotemem delete-user --user-id X` erases one user.
-- Use `quotemem repair --user-id <id> --inspect` to see why a user's Add
-  stopped and whether it is in quarantine. Once the cause is cleared, omit
-  `--inspect` to resume it. A message set aside for another try
-  [waits by itself](#messages-that-wait).
-- `delete-user` and `repair` call the running service
-  ([Reaching the service](cli.md#reaching-the-service)).
-- [Commands](cli.md) lists every command.
-- Each command exits 0 on success, 1 on a failure and 2 on a usage error.
-- `install`, `mcp`, `hook`, `doctor`, `setup`, `start`, `status`, `stop`,
-  `autostart` and `uninstall` are commands of the npm package `quotemem`. The Python command answers them with
-  ``that is a plugin command: run `npx quotemem <command>` `` on stderr and
-  exits 2.
+See [Commands](cli.md) for the npm and Python commands, their options and
+[how they find the service](cli.md#reaching-the-service).
 
 ### Messages that wait
 
@@ -785,7 +756,8 @@ file anyway. QuoteMem looks after this itself:
   deleted. The start says so once, in a JSON line with the status
   `closed_to_others`.
 - When another program lets an account in while the service runs, QuoteMem
-  closes the folder again. That can take half a minute. Saving and Search go on.
+  tries to close the folder again. That can take half a minute. If it
+  cannot restore private access, it stops using the folder.
 
 An account that could open the folder before may have read what was in it. For a
 new service token, stop the service, delete `token` in the folder and start it
@@ -796,8 +768,9 @@ folder that does not exist yet, or make it in the ordinary way. Both work. Three
 things help:
 
 - Give QuoteMem a folder of its own. Once memories are in a folder, all that is
-  in it is closed to other accounts, your other files too. Only the home folder
-  is left as it is, and the start refuses it while others can open it.
+  in it is closed to other accounts, including unrelated files. A store
+  in your home folder, one of its parents or a disk root does not give
+  QuoteMem permission to close that folder. Use a private subfolder.
 - Start the service as the person who uses it, not as an administrator.
 - Do not give a sandbox account rights to the folder. QuoteMem takes them away.
   Let the sandbox reach the memories through the service's address.
@@ -1157,22 +1130,19 @@ stays: a memory that another message supports is kept. A message goes whole, so
 save the parts you want to keep first and enter them again. Neither an import nor
 a rebuild brings a deleted message back.
 
-In a terminal, copy a conversation's opaque `conversation` handle from
-`/memory/sessions` and run `quotemem forget --conversation HANDLE --user USER`.
-Review the counts and memory list, then type `yes` to confirm. Over HTTP, send
-the handle in `conversation` alongside `schema_version: 1`, `user_id`,
-`client_session_id` and `request_id` to `/memory/forget/prepare`. The preview's
+Use [the terminal command](cli.md#review-and-confirm-a-forget) or send
+the handle from `/memory/sessions` in `conversation` when you
+[prepare](#forget-replies). The preview's
 `conversation` object counts `messages`, `memories_forgotten` and `memories_kept`.
 A memory in `affected` with `effect` set to `requoted` keeps its statement and
 its independent support elsewhere. The preview includes no message text.
-Send the returned `confirmation` unchanged to `/memory/forget/confirm`.
 The same words in another conversation stay, because you did not ask to delete them:
 `said_elsewhere` in the answer counts those conversations, and the message says so.
 An import skips that user's forgotten conversation and counts its turns under
 `skipped.forgotten_conversation` in the preview and the job totals.
 
 To delete only the messages behind some memories, send `delete_sources` in place
-of `conversation`: a list of `memory_id` with `expected_revision_id`. An import
+of `conversation`. Use the same list format and limit as for `memory_ids`. An import
 still brings in the conversation's new turns.
 
 If the service stops while it deletes a conversation or messages, the next start
@@ -1888,10 +1858,16 @@ token and are schema 1, shaped for the console.
   a forgotten fact and adds something else, the whole message is hidden; a Search
   hides all of it too. So is a part a Search cannot check, such as one a forget
   took words from whose rest could not be embedded; a later forget embeds it, and
-  the rest shows again. A message still being processed has `state` `processing`
+  the rest shows again. A message still being indexed has `state` `processing`
   and no text (while a forget holds any part of it, `withheld`, without its role
   or times); one with nothing left to show is `withheld`. A deleted message, or
   one erased with its user, is not listed at all.
+- The text can be searchable before the service has read it for memories. A shown
+  user message can carry `add_state` — `reading`, `waiting` (with a `waiting_reason`,
+  retried automatically), `held` (an open decision in **Memories**) or `completed`.
+  Only after completion does an empty list of quotes mean **No memory**. A masked
+  message gives no progress details. A link to a decision only appears where the
+  list of held items already identifies that message.
 - Both routes build every field of an answer at one moment of the store, so a
   forget that commits while an answer is built fails the read instead of
   showing what it removes. Each answer carries the view mark it was read under

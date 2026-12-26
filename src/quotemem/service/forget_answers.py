@@ -18,14 +18,14 @@ chat: they neither answer nor end anything.
 
 from __future__ import annotations
 
-import os
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final
 
 from quotemem.core.forget_choice import parse_choice
 from quotemem.core.run_inputs import MESSAGE_ROLE_USER
-from quotemem.core.settings_table import ON, UNATTENDED, start_value
+from quotemem.core.settings import active
+from quotemem.core.settings_table import ON, UNATTENDED
 from quotemem.ingestion.boundary import AddRequestV1
 from quotemem.service.forget_core import At
 
@@ -78,7 +78,7 @@ def _unattended(
     request: AddRequestV1 | MemoryForgetStatementPrepareRequestV1,
 ) -> bool:
     """Whether the request, or the whole server, says that nobody reads its answer."""
-    return request.unattended or start_value(UNATTENDED, os.environ) == ON
+    return request.unattended or active()[UNATTENDED].value == ON
 
 
 def dated_away(message: AddMessageV1, received: int) -> bool:
@@ -106,10 +106,8 @@ def somebody_there(
     Args:
         received: When the store received the request, in milliseconds.
     """
-    if _unattended(request):
-        return False
     if not isinstance(request, AddRequestV1):
-        return True
+        return not _unattended(request)
     return next_turn(request, received) is not None
 
 

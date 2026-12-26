@@ -56,7 +56,12 @@ from quotemem.store.forget_request import request_key
 from quotemem.store.forget_run import ForgetOwner
 from quotemem.store.indexed import MAX_PAGE_SIZE, EntityNameRows, EvidenceRows, IndexedReader
 from quotemem.store.metadata import StrictModel
-from quotemem.store.row_cache import MEMBERSHIP_ANY, membership_family, membership_key
+from quotemem.store.row_cache import (
+    MEMBERSHIP_ANY,
+    BorrowWatch,
+    membership_family,
+    membership_key,
+)
 from quotemem.store.writer import RowWrite, Writer
 
 
@@ -116,12 +121,18 @@ class WriterStore:
         Call it before the reading starts and fill ``read`` (its ``items``, ``revisions``,
         ``evidence`` and ``chains`` ids) while reading. The returned check is true while the
         Writer proves that none of those rows was written or deleted since, no item joined
-        the scope and no revision joined a paged chain (``Writer.is_borrow_unchanged``).
+        the scope and no revision joined a paged chain. The first check opens a watch on
+        the completed reading, with the token from before it started.
         """
         writer = self._writer
         token = writer.storage_epoch
 
+        watch: BorrowWatch | None = None
+
         def unchanged() -> bool:
+            nonlocal watch
+            if watch is not None:
+                return writer.is_watch_unchanged(watch)
             keys: list[tuple[str, str]] = [
                 MEMBERSHIP_ANY, membership_family("item"), membership_family("revision"),
                 membership_key("item", f"{scope_kind}:{scope_id}")]
@@ -129,7 +140,8 @@ class WriterStore:
             keys.extend(("revision", identity) for identity in read.revisions)
             keys.extend(("evidence", identity) for identity in read.evidence)
             keys.extend(membership_key("revision", identity) for identity in read.chains)
-            return writer.is_borrow_unchanged(keys, token)
+            watch = writer.watch_borrowed_rows(keys, token)
+            return writer.is_watch_unchanged(watch)
 
         return unchanged
 

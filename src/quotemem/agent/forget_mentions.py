@@ -181,15 +181,18 @@ def account_message(account: Mapping[str, Any], texts: _Texts) -> str:
             now = _quoted(reworded, texts)
             said.append(f"{'It now reads' if len(reworded) == 1 else 'They now read'}: {now}.")
     if not gone and not reworded and (messages := account.get("messages")):
-        said.append("No memory was forgotten. "
-                    f"Words in {_count(messages, 'message', 'messages')} are hidden.")
+        if state == "nothing":
+            said.append(f"Words in {_count(messages, 'message', 'messages')} are hidden.")
+        else:
+            said.append(f"This request hid words in {_count(messages, 'message', 'messages')} "
+                        "and forgot no memories.")
     elif sentences := account.get("sentences"):
         said.append(f"Words in {_count(sentences, 'sentence', 'sentences')} are hidden.")
     if state == "forgotten" and not said:
         said.append("Forgot it.")
     about = state == "nothing" and reason in _ABOUT
     if state == "nothing":
-        said = [_NOTHING.get(str(reason), "Nothing was changed.")]
+        said.insert(0, _NOTHING.get(str(reason), "Nothing was changed."))
     if lost:
         said.append(f"{_count(lost, 'memory', 'memories')} lost more than you asked for.")
     standing = _heads(left)
@@ -208,6 +211,8 @@ def account_message(account: Mapping[str, Any], texts: _Texts) -> str:
         said.append(_PARTLY.get(str(reason), "Not all of it was done."))
     if unread:
         said.append(f"{_count(unread, 'place was', 'places were')} not checked.")
+    if account.get("review_pending"):
+        said.append("QuoteMem will retry the message check automatically.")
     if near := _quoted(kept, texts):
         said.append(f"Kept, as close but not meant: {near}. Say so if you did mean it.")
     if search:

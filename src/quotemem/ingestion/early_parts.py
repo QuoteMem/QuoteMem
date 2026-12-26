@@ -80,7 +80,7 @@ from typing import TYPE_CHECKING, Any, Final, Protocol, cast
 from quotemem.core import service_log
 from quotemem.core.clock import now_ms as clock_now
 from quotemem.core.errors import QuoteMemError
-from quotemem.core.platform_files import open_private_file
+from quotemem.core.platform_files import open_private_file, replace_private
 from quotemem.core.recall_snapshot import ScopeFence, SourceRowV2
 from quotemem.core.run_inputs import InputMessageV1
 from quotemem.ingestion.boundary import PriorEvidenceSpan
@@ -1592,15 +1592,9 @@ class EarlyParts:
         path = self._fuse_path
         if path is None:
             return
-        staged = path.with_name(path.name + ".tmp")
         try:
-            if staged.exists():
-                staged.unlink()
-            descriptor = open_private_file(staged, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-                stream.write(json.dumps({"format_version": 1, "scopes": dict(fuses),
-                                         "store_until": store}, sort_keys=True) + "\n")
-            os.replace(staged, path)
+            document = {"format_version": 1, "scopes": dict(fuses), "store_until": store}
+            replace_private(path, (json.dumps(document, sort_keys=True) + "\n").encode())
         except (OSError, QuoteMemError):
             # The fuse holds in process memory for this lifetime.
             pass

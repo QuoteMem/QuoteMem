@@ -74,8 +74,9 @@
   /* What must end before a user's part: who, why, and what helps. */
   function waits(list) {
     return list.map(function (wait) {
-      return el("div.note.set-note", icon("info"),
-        el("span", { text: t("kept.wait." + wait.why, { user: QM.userName(wait.user) }) }));
+      var text = t("kept.wait." + wait.why, { user: QM.userName(wait.user) });
+      if (wait.why === "forget") text += " " + t("kept.deletes");
+      return el("div.note.set-note", icon("info"), el("span", { text: text }));
     });
   }
 
@@ -159,6 +160,8 @@
     dlg.body.appendChild(el("p.lead", { text: t("kept.ask.what", { units: units(look.counts) }) }));
     dlg.body.appendChild(line(t("kept.also", { what: also(look) })));
     dlg.body.appendChild(el("p", el("strong", { text: t("kept.ask.undone") }), " " + t("kept.ask.no_copy")));
+    waits(look.waits.filter(function (wait) { return wait.why === "forget"; }))
+      .forEach(function (note) { dlg.body.appendChild(note); });
     dlg.body.appendChild(line(t("kept.ask.short")));
     dlg.body.appendChild(line(t("kept.ask.time")));
     dlg.body.appendChild(el("p", el("strong", { text: t("kept.ask.not_reached") }), " " + t("kept.ask.places")));

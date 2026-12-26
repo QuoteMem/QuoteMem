@@ -43,8 +43,7 @@ up (128 + n is a step ended by signal or console event n, as `quotemem start` re
 program that ends node.exe with TerminateProcess leaves 4294967295, a crash an NTSTATUS such as
 0xC0000005). Such a step says nothing about the service. A start is asked again: `quotemem start`
 waits for a service that is already starting (it answers 503 while it opens) until it serves or is
-gone, and every ask of one start shares one wait (QUOTEMEM_START_DEADLINE, the START_WAIT_MS of
-integrations/cli/open.mjs from the first ask). Once that wait is over, or for any other step, the
+gone. After repeated interruptions, or for any other step, the
 launcher exits 1 and launch.log says how the step ended.
 """
 
@@ -61,7 +60,7 @@ import traceback
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import BinaryIO, Protocol, cast
+from typing import BinaryIO, cast
 
 EXE = "QuoteMem.exe"
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -76,12 +75,9 @@ COULD_NOT = 1
 EXIT_CODES = (0, COULD_NOT, 2, NOT_SET_UP, NO_WINDOW)
 # 128 + n: a step ended by signal or console event n (the shells' and `quotemem start`'s way).
 ENDED_BY_SIGNAL = 128
-# How long `quotemem start` waits for the service (START_WAIT_MS in integrations/cli/open.mjs).
-START_WAIT_S = 60
-# The pause between two looks at the service (pollMs there).
+# Bound repeated crashes of the client, independently of how long a live start takes.
+START_ATTEMPTS = 3
 POLL_S = 0.5
-# The end of that wait, in ms since the epoch, shared by every ask of one start (open.mjs).
-START_DEADLINE = "QUOTEMEM_START_DEADLINE"
 COMMANDS = ("launch", "signin", "setup", "open", "start", "stop", "remove", "uninstall")
 # Other spellings of a command.
 ALIASES = {"autostart": "signin"}
@@ -94,13 +90,7 @@ CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 USAGE = ("usage: QuoteMem.exe [--setup | --open | --start | --stop | signin | --remove | "
          "--uninstall]")
 
-class Node(Protocol):
-    """Runs one quotemem step (its arguments, and variables added to its environment)."""
-
-    def __call__(self, args: Sequence[str], extra: Mapping[str, str] | None = None, /) -> int: ...
-
-
-Clock = Callable[[], float]
+Node = Callable[[Sequence[str]], int]
 Tell = Callable[[str, bool], None]
 Ask = Callable[[str], bool]
 ReadRun = Callable[[], str | None]
@@ -271,8 +261,10 @@ def take_over(layout: Layout, read_run: ReadRun, node: Node) -> list[str]:
         if replaced(folder, python, layout):
             code = node(["stop", f"--runtime={python}"])
             if code != 0:
-                raise RuntimeError(f"The older QuoteMem at {folder} is still open. "
-                                   "Close QuoteMem and its connected agent windows, then try again.")
+                raise RuntimeError(
+                    f"The older QuoteMem at {folder} is still open. "
+                    "Close QuoteMem and its connected agent windows, then try again."
+                )
             notes.append(f"the service of the older copy {folder} stopped (exit {code})")
         else:
             notes.append(f"the service runs from {folder}, a copy of the same or a newer "
@@ -353,7 +345,8 @@ def uninstall_details(output: str) -> str:
                 item = cast("dict[str, object]", step)
                 messages = item.get("lines")
                 if item.get("ok") is False and isinstance(messages, list):
-                    lines.extend(line for line in cast("list[object]", messages) if isinstance(line, str))
+                    lines.extend(line for line in cast("list[object]", messages)
+                                 if isinstance(line, str))
     return "\n".join(lines)
 
 
@@ -415,35 +408,20 @@ def result_of(args: Sequence[str], code: int, log: Path) -> int:
     return COULD_NOT
 
 
-def start_service(node: Node, log: Path, clock: Clock = time.time) -> int:
-    """`quotemem start` until it gives a result, within one start's wait.
-
-    A start that ended without a result (own_result) says nothing about the service, which
-    may well be opening: it is asked again, and that ask waits for the service already
-    starting. Every ask gets the same deadline (START_DEADLINE), so the wait as a whole is
-    the one of a single start: QuoteMem.exe's, when it runs a launcher that was ended again
-    (QuoteMem.cs). Once it is over, COULD_NOT."""
-    deadline = clock() + START_WAIT_S
-    given = os.environ.get(START_DEADLINE, "")
-    if given.isdecimal() and clock() < int(given) / 1000 < deadline:
-        deadline = int(given) / 1000
-    extra = {START_DEADLINE: str(int(deadline * 1000))}
-    while True:
-        code = node(["start"], extra)
-        if own_result(code):
+def start_service(node: Node, log: Path) -> int:
+    """Ask again only if the client ended without reporting the service's state."""
+    for attempt in range(START_ATTEMPTS):
+        code = node(["start"])
+        if own_result(code) or attempt + 1 == START_ATTEMPTS:
             return result_of(["start"], code, log)
-        if clock() >= deadline:
-            note(log, f"quotemem start gave no result ({ended_text(code)}), and the start's "
-                      f"{START_WAIT_S} s wait is over; QuoteMem.exe exits {COULD_NOT}")
-            return COULD_NOT
         note(log, f"quotemem start gave no result ({ended_text(code)}); asking the "
                   "service's state again within the same start")
         time.sleep(POLL_S)
+    return COULD_NOT
 
 
 def run(command: str, layout: Layout, read_run: ReadRun, node: Node, tell: Tell,
-        ask: Ask = _yes, uninstall: Callable[[], tuple[int, str]] | None = None,
-        clock: Clock = time.time) -> int:
+        ask: Ask = _yes, uninstall: Callable[[], tuple[int, str]] | None = None) -> int:
     """Carry out one launcher command; ``node`` runs one quotemem step, ``tell`` shows a box,
     ``ask`` asks a yes-or-no question. The code is always one of the module's exit codes."""
     log = layout.data / "launch.log"
@@ -471,7 +449,7 @@ def run(command: str, layout: Layout, read_run: ReadRun, node: Node, tell: Tell,
             return 1
         for line in notes:
             note(log, line)
-        code = start_service(node, log, clock)
+        code = start_service(node, log)
         if code == NOT_SET_UP:
             return setup_page(shown=clicked)
         if code != 0:
@@ -484,7 +462,7 @@ def run(command: str, layout: Layout, read_run: ReadRun, node: Node, tell: Tell,
     if command == "open":
         return step(["open"], shown=True)
     if command == "start":
-        return start_service(node, log, clock)
+        return start_service(node, log)
     if command == "stop":
         return result_of(["stop"], node(["stop"]), log)
     if command == "uninstall" and not ask(UNINSTALL_QUESTION):
@@ -510,10 +488,8 @@ def _cut(log: Path) -> None:
         pass
 
 
-def run_node(layout: Layout, args: Sequence[str], *, capture: bool = False,
-             extra: Mapping[str, str] | None = None) -> tuple[int, str]:
-    """Run a bundled command with output in launch.log, optionally returning its report.
-    ``extra``: variables added to its environment."""
+def run_node(layout: Layout, args: Sequence[str], *, capture: bool = False) -> tuple[int, str]:
+    """Run a bundled command with output in launch.log, optionally returning its report."""
     log = layout.data / "launch.log"
     command = node_command(layout, args)
     text = b""
@@ -522,8 +498,9 @@ def run_node(layout: Layout, args: Sequence[str], *, capture: bool = False,
         out.flush()
         try:
             finished = subprocess.run(command, cwd=layout.root,
-                                      env={**node_env(layout, os.environ), **(extra or {})},
-                                      stdin=subprocess.DEVNULL, stdout=subprocess.PIPE if capture else out,
+                                      env=node_env(layout, os.environ),
+                                      stdin=subprocess.DEVNULL,
+                                      stdout=subprocess.PIPE if capture else out,
                                       stderr=subprocess.STDOUT, creationflags=CREATE_NO_WINDOW,
                                       check=False)
             code = finished.returncode
@@ -538,8 +515,8 @@ def run_node(layout: Layout, args: Sequence[str], *, capture: bool = False,
 
 
 def hidden_node(layout: Layout) -> Node:
-    def node(args: Sequence[str], extra: Mapping[str, str] | None = None, /) -> int:
-        return run_node(layout, args, extra=extra)[0]
+    def node(args: Sequence[str]) -> int:
+        return run_node(layout, args)[0]
 
     return node
 
@@ -612,8 +589,10 @@ def main(argv: Sequence[str]) -> int:
              True)
         return 2
     try:
-        return run(command, layout, read_run_value, hidden_node(layout), tell,
-                   question_box(log), uninstall=lambda: run_node(layout, ["uninstall", "--json"], capture=True))
+        return run(
+            command, layout, read_run_value, hidden_node(layout), tell, question_box(log),
+            uninstall=lambda: run_node(layout, ["uninstall", "--json"], capture=True),
+        )
     except Exception:  # noqa: BLE001 - pythonw has nowhere else to report it
         with appending(log) as out:
             out.write(traceback.format_exc().encode())

@@ -51,7 +51,7 @@ function inText(labels, small) {
 }
 
 // A form with the words of its labels and its patterns, each compiled when a text first needs
-// it: `search` finds a value, `behind` one right behind another of the same form (a contact).
+// it: `search` finds a value, `behind` one right behind another of the same form.
 function reading(form, classes) {
   let search;
   let behind;
@@ -235,18 +235,43 @@ function hits(reads, text) {
     return needs === null || needs.some((part) => text.includes(part));
   };
   const found = [];
+  const labels = [];
+  const ends = new Set();
+  const value = (form, match) => {
+    const group = Math.max(0, match.findIndex((part, index) => index > 0 && part !== undefined));
+    const [start, stop] = match.indices[group];
+    const end = valueEnd(form.check, match[group], text, start, stop, group === 2);
+    return { form, start, end };
+  };
   for (const read of reads) {
     if (!holds(read)) continue;
     const { form, search, behind } = read;
-    const next = (at) => (behind() && (matchAt(behind(), text, at)
+    if (form.labels.length && behind()) labels.push(read);
+    const next = (at) => ((form.labels.length ? null : behind()) && (matchAt(behind(), text, at)
       ?? (text[at] === ' ' ? matchAt(behind(), text, at + 1) : null)))
       ?? matchAt(search(), text, at);
     for (let match = matchAt(search(), text, 0); match;) {
-      const group = Math.max(0, match.findIndex((part, index) => index > 0 && part !== undefined));
-      const [start, stop] = match.indices[group];
-      const end = valueEnd(form.check, match[group], text, start, stop, group === 2);
-      if (end > start) found.push({ form, start, end });
-      match = next(Math.max(end, match.indices[0][1]));
+      const hit = value(form, match);
+      if (hit.end > hit.start) {
+        found.push(hit);
+        if (form.labels.length && hit.end === match.indices[0][1]) ends.add(hit.end);
+      }
+      match = next(Math.max(hit.end, match.indices[0][1]));
+    }
+  }
+  const pending = [...ends];
+  while (pending.length) {
+    const at = pending.pop();
+    if (at === text.length || /\s/u.test(text[at])) continue;
+    for (const { form, behind } of labels) {
+      const match = matchAt(behind(), text, at);
+      if (!match) continue;
+      const hit = value(form, match);
+      if (hit.end > hit.start && !ends.has(hit.end)) {
+        found.push(hit);
+        ends.add(hit.end);
+        if (hit.end === match.indices[0][1]) pending.push(hit.end);
+      }
     }
   }
   return found;

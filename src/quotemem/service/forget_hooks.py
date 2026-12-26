@@ -10,7 +10,6 @@ Payloads hold ids and coordinates, never stored text, unless a field says so.
 
 from __future__ import annotations
 
-import logging
 import threading
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
@@ -39,19 +38,18 @@ if TYPE_CHECKING:
     from quotemem.store.indexed import IndexedReader
     from quotemem.store.metadata import StrictModel
 
-_log = logging.getLogger(__name__)
-
 type Route = Literal["statement", "in_chat", "by_id"]
 """How a forget was asked: by a statement, inside a chat, or by a memory's id."""
 
 STATEMENT_ROUTE: Final[Route] = "statement"
 
 type VerdictSite = Literal[
+    "conversation_preview",
     "statement_confirm", "statement_spans", "statement_earlier", "statement_cascade",
     "statement_apply", "in_chat", "by_id", "service_statement", "agent_swept",
     "agent_rechecked", "agent_sweeps", "admin_withheld", "admin_secret_sweep", "rebuild",
 ]
-"""A place that answers a forget ``verified`` or ``swept``."""
+"""A check of a forget plan before or after it is carried out."""
 type IncompleteKind = Literal["bundled", "protected", "unchecked", "remains", "refused"]
 """Why a forget that a hook stopped answers ``incomplete``."""
 
@@ -580,6 +578,8 @@ class ReadRequest:
     """The bytes with which later requests of its message ask for the same."""
     unheard: bool = False
     """Unsettled as the provider gave no answer, and no reader called it a request."""
+    reported_replacement: bool = False
+    """The original read reported a replacement. This alone authorizes no change."""
 
     @property
     def refused(self) -> bool:
@@ -616,7 +616,7 @@ class ReadRequest:
 
     @property
     def keeps_rest(self) -> bool:
-        return self.replacement is not None
+        return self.replacement is not None or self.reported_replacement
 
 
 @dataclass(frozen=True, slots=True)

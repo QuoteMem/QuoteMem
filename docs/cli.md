@@ -2,7 +2,8 @@
 
 Every command explains itself with `--help`. The npm command `quotemem` (or
 `npx quotemem`) runs all of them. The Python command does not have the first
-three rows.
+three rows. For those it exits 2 and prints
+`` that is a plugin command: run `npx quotemem <command>` ``.
 
 | Command | What it does |
 |---|---|
@@ -11,7 +12,7 @@ three rows.
 | `install`, `mcp`, `hook` | Connect a tool, or take QuoteMem out of it ([Install matrix](agents.md#install-matrix)) |
 | `open` | [Open the memory console](#open-the-memory-console) |
 | `memories` | [See what is remembered](#see-what-is-remembered) |
-| `forget` | Forget by `--statement TEXT`, `--id ID` or `--conversation HANDLE`. It shows the plan and asks first ([Forgetting](forgetting.md)) |
+| `forget` | [Review and confirm a forget](#review-and-confirm-a-forget) |
 | `import` | Bring in what a tool kept ([Import past conversations](service.md#import-past-conversations)) or [a chat file](chat-file.md) |
 | `settings` | [Show and change the settings](#show-and-change-the-settings) |
 | `place` | [Places](#manage-parallel-city-places) and [3D models](#build-3d-models-of-places-from-your-photos) of Parallel City |
@@ -21,10 +22,29 @@ three rows.
 | `export`, `rebuild` | [Export and rebuild](#export-and-rebuild) |
 | `compact` | Clear the stopped store's free pages ([What stays in the store's files](forgetting.md#what-stays-in-the-stores-files)) |
 | `remove-kept` | [Remove hidden privacy data for good](#remove-hidden-privacy-data-for-good) |
-| `delete-user` | Erase one user ([Run the memory service](service.md#quickstart-quotemem-serve)) |
-| `repair --user-id ID` | Resume a stopped Add. Add `--inspect` to see its state without resuming it ([Messages that wait](service.md#messages-that-wait)) |
+| `delete-user --user-id ID` | [Erase a user](architecture.md#export-rebuild-and-deleting-a-user) |
+| `repair --user-id ID` | [Inspect](service.md#messages-that-wait) with `--inspect` or resume. |
 | `report` | [Report a problem](service.md#report-a-problem) |
 | `bench` | [Benchmarks](benchmarks.md) |
+
+## Review and confirm a forget
+
+Run one command against the [running service](#reaching-the-service).
+
+```bash
+quotemem forget --statement "Forget my cat's name."
+quotemem forget --id ID
+quotemem forget --conversation HANDLE --user USER
+```
+
+Copy an ID from [the memory list](#see-what-is-remembered). Repeat `--id`
+for up to 100 distinct memories. For a [conversation](service.md#delete-memories-and-conversations),
+use its `conversation` handle from `/memory/sessions`.
+
+If you see numbered choices, enter your selection. Check the plan and type
+`yes` to confirm. An empty reply cancels. The command exits 0 for a
+`verified` result. Read [the result](forgetting.md#prepare-and-confirm)
+before trying again.
 
 ## See what is remembered
 
@@ -41,7 +61,8 @@ quotemem memories --html memories.html      # one read-only page with a search b
 
 - Each memory shows the tool that saved it by [its own
   name](service.md#name-your-tool) (`saved by claude-code <version>`, or `saved
-  by an unknown tool` for an Add that named none) and up to three quotes.
+  by an unknown tool` for an Add that named none). The text output shows
+  up to three quotes. JSON and HTML include all the quotes in the listing.
 - `--limit` is 50 by default; with `--html` every memory is listed.
 - `--html FILE` writes a file that only you can read (mode 0600). It holds no
   token and loads nothing from the network. A file already at `FILE` is replaced.
@@ -485,13 +506,10 @@ you do not name stays as in the old folder, and the plan (`--dry-run`) lists
 what goes along and what does not
 ([Export and rebuild](architecture.md#export-rebuild-and-deleting-a-user)).
 
-Both take a store this release can open: one from 0.6.1 or later. A journal
-records the release that wrote it, and `rebuild` refuses one that another
-release wrote. Both refuse before they write anything. They also refuse a
-folder in which a forget or a user's deletion was broken off
-(`erasure_in_progress`): start the service on it for a minute, or longer for a
-user with many memories, which ends it, stop it and try again.
-From 0.6.0 or earlier, [start fresh](service.md#start-fresh).
+Use the same release to export and rebuild a journal. For other stores,
+see [Start fresh](service.md#start-fresh). If you get `erasure_in_progress`,
+start the service on the original folder. Let it finish the deletion,
+then stop it and try again.
 
 ## Reaching the service
 

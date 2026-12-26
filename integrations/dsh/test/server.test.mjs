@@ -11,9 +11,12 @@ import path from 'node:path';
 import { afterEach, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { TOKEN, onAnotherComputer, plan, stopChild, stubServer as createStub, tempDir, waitFor } from '../../core/test/helpers.mjs';
-import { ownerKey } from '../../core/index.mjs';
+import {
+  TOKEN, memoryLog, onAnotherComputer, plan, stopChild, stubServer as createStub, tempDir, waitFor,
+} from '../../core/test/helpers.mjs';
+import { DiskQueue, buildJobs, ownerKey, recentWords, resolveSettings } from '../../core/index.mjs';
 import { LEFT_OUT_MESSAGE, keepsSecrets, noteSecrets } from '../../core/secrets.mjs';
+import { AUTOMATIC_SAVE } from '../../core/format.mjs';
 
 const SERVER = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'server.mjs');
 // A home folder with no QuoteMem files: the server reads no token from the
@@ -308,11 +311,17 @@ test('forget instructions: next to an adapter, the automatic note wins and the r
     return { instructions: init.instructions, prepare: tools.find((t) => t.name === 'quotemem_forget_prepare').description };
   };
   const auto = await listed({ QUOTEMEM_AUTO: '1' });
+  assert.equal(auto.instructions.split(AUTOMATIC_SAVE).length, 2);
   assert.match(auto.instructions, /forgetting are automatic/);
   assert.match(auto.instructions, /\[QuoteMem: automatic forget\]" note is present, follow it and do not call the forget tools/);
   assert.match(auto.prepare, /no "\[QuoteMem: automatic forget\]" note says it was handled/);
   assert.doesNotMatch(auto.prepare, /only after the user agrees/, 'no second confirmation the automatic forget never asks for');
   const plain = await listed({});
+  assert.ok(!plain.instructions.includes(AUTOMATIC_SAVE));
+  const off = await listed({ QUOTEMEM_AUTO: '1', QUOTEMEM_CAPTURE_EVERY: 'off' });
+  assert.ok(!off.instructions.includes(AUTOMATIC_SAVE));
+  const down = await listed({ QUOTEMEM_AUTO: '1', QUOTEMEM_URL: DOWN_URL });
+  assert.ok(!down.instructions.includes(AUTOMATIC_SAVE));
   assert.match(plain.prepare, /call quotemem_forget_confirm only after the user agrees/);
   await server.close();
 });
@@ -1301,7 +1310,7 @@ test('no tool result names an address, a setting or a command to run, whatever f
   const ok = await everyToolResult({ QUOTEMEM_URL: server.url, QUOTEMEM_TOKEN: TOKEN, QUOTEMEM_AUTO: '1' });
   assertQuiet(ok, 'healthy service');
   assert.deepEqual(JSON.parse(ok.text('quotemem_health')), { status: 'ok' });
-  assert.equal(ok.text('quotemem_add'), 'Memory is saved automatically by the QuoteMem plugin, so this conversation is saved already; this tool is off while automatic capture is on.');
+  assert.equal(ok.text('quotemem_add'), 'This tool is off while automatic capture is on.');
   assert.match(ok.err, /"code":"off"/);
 });
 
@@ -1342,6 +1351,38 @@ test('instructions next to an adapter: a forget request without a note goes thro
       assert.match(instructions, /forget only on request through prepare and confirm/);
     }
   }
+});
+
+test('MCP holds back a local store\'s pending messages after a forget', async () => {
+  const server = await stubServer({
+    '/memory/forget/prepare': body => ({ body: {
+      schema_version: 1, status: 'nothing_matched', confirmation: null, expires_at: null,
+      candidates: [], decision: null, request_id: body.request_id,
+    } }),
+  });
+  const home = tempDir('qm-mcp-recent-');
+  const env = {
+    HOME: home, USERPROFILE: home, QUOTEMEM_URL: server.url, QUOTEMEM_USER_ID: 'alice',
+    QUOTEMEM_AUTO: '0', QUOTEMEM_AUTOSTART: '0', QUOTEMEM_DATA_DIR: path.join(home, 'data'),
+  };
+  fs.mkdirSync(env.QUOTEMEM_DATA_DIR);
+  fs.writeFileSync(path.join(env.QUOTEMEM_DATA_DIR, 'token'), TOKEN, { mode: 0o600 });
+  const settings = resolveSettings({}, env);
+  const queue = new DiskQueue(settings, memoryLog());
+  queue.enqueue(buildJobs(settings, 'earlier', 1, 1, [
+    { role: 'user', content: 'I play the cello.', timestamp: Date.now() },
+  ]));
+  const recent = () => recentWords({ settings, env, forgets: 'none' });
+  assert.equal(recent().length, 1);
+  const mcp = startServerIn(home, env);
+  mcp.send({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: {
+    name: 'quotemem_forget_prepare', arguments: { statement: 'my instrument' },
+  } });
+  const result = (await mcp.reply(1)).result;
+  await mcp.stop();
+  assert.equal(JSON.parse(result.content[0].text).status, 'nothing_matched');
+  assert.equal(queue.entries().length, 1);
+  assert.equal(recent().length, 0);
 });
 
 test('MCP keeps only the forget time with and without capture', async () => {

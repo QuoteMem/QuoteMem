@@ -67,13 +67,14 @@ def own_error(error: BaseException) -> BaseException | None:
     return None
 
 
-def _names_damage(database: int | None) -> bool:
+def names_damage(database: int | None) -> bool:
+    """Whether a SQLite result code names damaged data."""
     return database is not None and not {database, database & 0xFF}.isdisjoint(_DAMAGE_CODES)
 
 
 def is_damage(error: BaseException) -> bool:
     """Whether a failure says that the stored data is damaged or its file is another one now."""
-    return _names_damage(getattr(own_error(error), "sqlite_errorcode", None))
+    return names_damage(getattr(own_error(error), "sqlite_errorcode", None))
 
 
 UNREADABLE: Final = "SQLite cannot read it"
@@ -116,7 +117,7 @@ def damaged(name: str, found: str, remedy: Remedy | None = None) -> QuoteMemErro
 
 def fault_of_numbers(system: int | None, database: int | None) -> StorageFault | None:
     """The disk's fault that an ``errno`` or, if there is one, SQLite's result code names."""
-    if _names_damage(database):
+    if names_damage(database):
         return None
     codes, full, failed = ({system}, _FULL_ERRNOS, _FAILED_ERRNOS) if database is None else (
         {database, database & 0xFF}, _FULL_CODES, _FAILED_CODES)

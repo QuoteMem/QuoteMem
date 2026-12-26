@@ -169,7 +169,14 @@ test('the page: guarded by Host, the one-time code and Origin; save writes the s
     release: 'test',
     autostart: { launcher: null },
     check: async (values) => { checks.push(values); return { ok: true }; },
-    start: async (_env, { out }) => { starts.push(Date.now()); out.write('The QuoteMem memory service is running.\n'); return 0; },
+    start: async (_env, { out, progress }) => {
+      const opening = { en: 'Checking the catalog', zh: '正在核对目录' };
+      progress(opening);
+      assert.deepEqual((await call(page, '/api/progress')).json().opening, opening);
+      starts.push(Date.now());
+      out.write('The QuoteMem memory service is running.\n');
+      return 0;
+    },
     open: async (_env, { out }) => { opens.push(Date.now()); out.write('Opened.\n'); return 0; },
   });
   assert.match(page.url, /^http:\/\/127\.0\.0\.1:\d+\/#k=[0-9a-f]{64}$/);
@@ -733,7 +740,7 @@ test('POST /api/uninstall on a Mac: guarded, confirmed, worked out on the server
   code = 5;
   const left = await call(page, '/api/uninstall', { body: { confirm: true } });
   assert.equal(left.json().code, 5, 'the whole report goes in the answer');
-  assert.deepEqual(await page.done, { saved: false, uninstalled: true });
+  assert.deepEqual(await page.done, { saved: false, uninstalled: true, failed: true });
   await assert.rejects(fetch(`http://127.0.0.1:${page.port}/`), 'nothing listens any more');
 
   code = 0;
@@ -892,6 +899,25 @@ test('the page: a check with a local model says how far its download is, in the 
   assert.equal(remote.asked().includes('/api/progress'), false, 'nothing is downloaded for a remote model');
 });
 
+test('the page shows opening progress during save in either language', async () => {
+  const page = pageScript('en');
+  page.save();
+  const opening = {
+    en: 'Checking the catalog · 512 rows · 75 s',
+    zh: '正在核对目录 · 512 行 · 75 秒',
+  };
+  await page.answer('/api/progress', { opening });
+  const text = () => page.$('result').children[0].textContent;
+  assert.equal(text(), opening.en);
+  page.language('zh');
+  assert.equal(text(), opening.zh);
+  page.tick();
+  await page.answer('/api/save', { ok: false, problems: [] });
+  const after = text();
+  await page.answer('/api/progress', { opening });
+  assert.equal(text(), after);
+});
+
 test('the page: Close says "without saving" only while nothing was saved', async () => {
   for (const [lang, unsaved, saved] of [['en', 'Close without saving', 'Close'], ['zh-CN', '不保存，关闭', '关闭']]) {
     const page = pageScript(lang);
@@ -932,6 +958,43 @@ test('the page: each line of a save that says something failed is red, and no ot
   assert.match(last(), /icon in the tray or menu bar, or run `quotemem open`/, 'what to do next');
   page.language('zh');
   assert.match(last(), /托盘或菜单栏里的 QuoteMem 图标，或在终端运行 `quotemem open`/);
+});
+
+test('specific provider remedies follow the language on check and start', async () => {
+  for (const [told, code, en, zh] of [
+    ['model_pattern', 'model_mismatch', /pattern.*build-/, /正则.*build-/],
+    ['unknown_model', 'http_404', /model name/, /模型名称/],
+    ['not_found', 'http_404', /address/, /地址/],
+    ['lookup_failed', 'ConnectError', /host name/, /主机名/],
+    ['connection_refused', 'ConnectError', /port/, /端口/],
+    ['vector_too_long', 'dimension_mismatch', /shorter/, /更短/],
+    ['proxy_failed', 'ProxyError', /proxy/, /代理/],
+    ['certificate_invalid', 'ConnectError', /certificate/, /证书/],
+    ['certificate_time', 'ConnectError', /clock/, /时间/],
+    ['tls_failed', 'ConnectError', /HTTPS/, /HTTPS/],
+    ['arrears', 'http_400', /overdue/, /欠费/],
+  ]) {
+    const page = pageScript('en', { preset: 'custom' });
+    const result = checkOutcome({
+      role: 'chat', code, told, hint: 'English detail',
+      ...(told === 'model_pattern' ? { pattern: 'build-.*' } : {}),
+    }, 1);
+    page.check();
+    await page.answer('/api/check', result);
+    page.save();
+    const reason = { code: 'slow', seconds: 60, problem: result };
+    await page.answer('/api/save', {
+      ok: true, envFile: 'file', apps: [], service: { code: 1, reason },
+    });
+    for (const [language, match] of [['en', en], ['zh', zh]]) {
+      page.language(language);
+      for (const id of ['checkResult', 'result']) {
+        const text = page.$(id).textContent;
+        assert.match(text, match, told + ' ' + text);
+        assert.doesNotMatch(text, /English detail|Alibaba|阿里云/);
+      }
+    }
+  }
 });
 
 test('a refused custom key gets no advice for a preset provider', async () => {
@@ -992,10 +1055,13 @@ test('the page words what the server reports by its code, in both languages; onl
   await page.answer('/api/save', { ...reply, service: { code: 1, message: 'English', reason: { code: 'slow', seconds: 60, log: '/l/service.log', url: 'http://127.0.0.1:1' } } });
   assert.deepEqual(lines(), [
     ['设置已保存到 f。', ''], ['Cursor：未修改。这个文件不是标准 JSON，可能有注释或多余的逗号。', 'bad'], ['登录时不再自动启动 QuoteMem。', ''],
-    ['记忆服务没有启动。等了 60 秒，服务还没有响应，可能仍在启动。请等一分钟再试。日志：/l/service.log', 'bad'],
+    ['记忆服务没有启动。启动已持续 60 秒没有新进展。请查看 /l/service.log。', 'bad'],
   ]);
   page.language('en');
-  assert.deepEqual(lines().at(-1), ['The memory service did not start. The service does not answer yet after 60 seconds. It may still be starting: wait a minute, then try again. Log: /l/service.log', 'bad']);
+  assert.deepEqual(lines().at(-1), [
+    'The memory service did not start. No startup progress for 60 seconds. See /l/service.log.',
+    'bad',
+  ]);
   page.save();
   await page.answer('/api/save', { ...reply, service: { code: 1, message: 'English', reason: { code: 'never-seen' } } });
   assert.deepEqual(lines().slice(-2), [['The memory service did not start.', 'bad'], ['English', 'raw']]);
@@ -1026,7 +1092,13 @@ test('every code the setup page can get has its words in both languages', async 
 
   // A code in the source that its list here or in open.mjs leaves out fails; then each is worded.
   const openText = read('cli', 'open.mjs');
-  const used = found(openText, /fail\(\s*'([^']*)',/g, /\['([a-z-]+)', ['`]the memory/g, /reportOf\('([^']*)'/g, /'ELISTENER' \? '([a-z-]+)' :/g, /'ELISTENER' \? '[a-z-]+' : '([a-z-]+)'/g);
+  const startup = openText.slice(openText.indexOf('async function startup('),
+    openText.indexOf('export const SERVICE_CODES'));
+  const used = [
+    ...found(startup, /(?:return|[?:])\s+\['([a-z-]+)',/g),
+    ...found(openText, /fail\(\s*'([^']*)',/g, /reportOf\('([^']*)'/g,
+      /'ELISTENER' \? '([a-z-]+)' :/g, /'ELISTENER' \? '[a-z-]+' : '([a-z-]+)'/g),
+  ];
   const bare = [...openText.matchAll(/\bfail\((?!code,|\s*'[a-z-]+',|stateCode\(|\.\.\.problem\)|error\?\.code)/g)];
   assert.equal(bare.length, 0, 'every failure of start and open names its code');
   // The states of ensureService that started nothing, as its contract lists them.
@@ -1090,4 +1162,62 @@ test('the page\'s confirmation names the apps the server will move to the Trash'
   const alone = { ...both, apps: ['/Applications/QuoteMem.app'] };
   assert.match(confirmation(alone, 'en'), /moves QuoteMem to the Trash\..* QuoteMem Settings was not beside QuoteMem/);
   assert.match(confirmation(alone, 'zh'), /并把 QuoteMem 移到废纸篓。.*QuoteMem Settings 不在 QuoteMem 旁边/);
+});
+
+test('a failed rule removal on update keeps setup open for retry', async (t) => {
+  const home = path.join(root, 'update');
+  const dir = path.join(home, '.workbuddy');
+  fs.mkdirSync(dir, { recursive: true });
+  for (const name of ['HOME', 'USERPROFILE']) {
+    const old = process.env[name];
+    process.env[name] = home;
+    t.after(() => { process.env[name] = old; });
+  }
+  const page = await startSetupServer({
+    release: 'test', autostart: { launcher: null }, start: async () => 0,
+  });
+  t.after(page.close);
+  page.session = (await call(page, '/api/state')).json().session;
+  const save = async (rule) => (await call(page, '/api/save', {
+    body: { form: { preset: 'fast', key: KEY }, apps: { workbuddy: { on: true, rule } } },
+  })).json();
+  assert.equal((await save(true)).apps[0].done, 'connected');
+  const file = workbuddyRuleFile(path.join(dir, 'mcp.json'));
+  for (const name of ['rmSync', 'unlinkSync']) {
+    const original = fs[name];
+    t.mock.method(fs, name, (at, ...args) => {
+      if (at !== file) return original(at, ...args);
+    });
+  }
+  const result = await save(false);
+  assert.deepEqual([result.ok, result.saved], [false, true]);
+  assert.equal(result.apps[0].done, 'failed');
+  assert.ok(result.apps[0].lines.join(' ').includes(file));
+  assert.equal(fs.readFileSync(file, 'utf8'), WORKBUDDY_RULE);
+  const view = pageScript();
+  view.save();
+  await view.answer('/api/save', result);
+  assert.ok(view.$('result').textContent.includes(file));
+  assert.equal(view.$('save').disabled, false);
+  page.close();
+  assert.equal((await page.done).failed, true);
+});
+
+test('setup retries a remaining Cursor hook even after its MCP file is gone', async (t) => {
+  const home = path.join(root, 'cursor retry');
+  const dir = path.join(home, '.cursor');
+  fs.mkdirSync(dir, { recursive: true });
+  for (const name of ['HOME', 'USERPROFILE']) {
+    const old = process.env[name];
+    process.env[name] = home;
+    t.after(() => { process.env[name] = old; });
+  }
+  const save = (on) => saveSetup({
+    form: { preset: 'fast', key: KEY }, apps: { cursor: { on } },
+  }, { release: 'test', autostart: { launcher: null }, start: async () => 0 });
+  assert.equal((await save(true)).apps[0].done, 'connected');
+  fs.renameSync(path.join(dir, 'mcp.json'), path.join(home, 'aside'));
+  const result = await save(false);
+  assert.equal(result.apps[0]?.done, 'removed');
+  assert.deepEqual(fs.readdirSync(dir), []);
 });

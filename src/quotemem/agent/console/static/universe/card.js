@@ -14,7 +14,8 @@ import { t, tn, formatDate, formatDateTime, memoryDate, number } from "./i18n.js
 import { strength, statusAt, typeColor, entityHues, ownAt } from "./common.js";
 import { openAssistant } from "./assist.js";
 import { ISLES, REAL } from "./skin.js";
-import { choose, chosen, lastChosen } from "./figure-choice.js";
+import { choose, chosen, lastChosen, PET_FIRST } from "./figure-choice.js";
+import { preview } from "./figures.js";
 import { photoIndex, photoShape, photoThumbs, toConsole } from "./data.js";
 
 // the Cloud Isles skin: the subjects' type icons on their chips, as on the name plates (isles-icons.js)
@@ -441,15 +442,13 @@ function entityKey(state, e, at) {
 /* The figures the look has for the person on the card (figures.js), where the view shown draws people:
    { count, index, auto }, or null. Parallel City draws them in the Memory web only. */
 function figuresOf(state, e) {
-  if (!state.figures || (e.id !== "user" && e.type !== "person")) { return null; }
+  if (!state.figures || !["user", "person", "pet"].includes(e.type)) { return null; }
   if (state.view !== "web" && (state.view !== "universe" || REAL)) { return null; }
   const now = state.figures.figures(e.id);
-  return now && now.count > 1 ? now : null;
+  return now && (now.count > 1 || e.type === "pet") ? now : null;
 }
 
-/* "Figure": step through the look's figures for this person, or go back to the automatic one. The map
-   redraws the person by itself (figure-choice.js onChoice). Returns what brings the row up to date; it
-   stays in place then, so the focus and the spoken line do too. */
+/* Keep the buttons and status in place when the figure changes. */
 function figureRow(panel, state, e) {
   const row = el("div", "card-figure");
   row.setAttribute("role", "group");
@@ -460,13 +459,17 @@ function figureRow(panel, state, e) {
   note.setAttribute("aria-hidden", "true"); // read once, as the group's description
   const said = el("span", "sr-only"); // speaks after a press only
   said.setAttribute("role", "status");
+  const pet = e.type === "pet";
+  const look = state.figures.look();
+  const initial = figuresOf(state, e);
   const set = (n) => {
-    choose(state.figures.user, e.id, state.figures.look(), n);
+    choose(state.figures.user, e.id, look, n === null || !pet ? n : PET_FIRST + n);
     const now = figuresOf(state, e);
     if (!now) { return; }
     update();
-    said.textContent = t(n === null ? "card.figure.auto_now" : "card.figure.now",
+    const status = t(n === null ? "card.figure.auto_now" : "card.figure.now",
       { n: number(now.index + 1), count: number(now.count) });
+    said.textContent = pet ? status + " · " + picks[now.index].title : status;
   };
   const step = (by, mark, key) => {
     const b = el("button", "icon-btn");
@@ -485,6 +488,26 @@ function figureRow(panel, state, e) {
   auto.type = "button";
   auto.dataset.fkey = "figure.auto";
   auto.addEventListener("click", () => set(null));
+  const pictures = el("div", "figure-pictures");
+  const named = pet && look === "real";
+  if (named) { pictures.classList.add("figure-named"); }
+  const columns = Math.min(initial.count, 6);
+  pictures.style.gridTemplateColumns = "repeat(" + columns + ", minmax(0, 1fr))";
+  const picks = Array.from({ length: initial.count }, (_, index) => {
+    const { key, position } = preview(look, initial.species, index);
+    const b = el("button", "figure-pick");
+    b.type = "button";
+    b.dataset.fkey = "figure.pick-" + index;
+    b.title = t(key);
+    b.setAttribute("aria-label", b.title);
+    const picture = el("span", "figure-picture");
+    picture.style.backgroundPosition = position;
+    b.appendChild(picture);
+    if (named) { b.appendChild(el("span", "figure-name", b.title)); }
+    b.addEventListener("click", () => set(index));
+    pictures.appendChild(b);
+    return b;
+  });
   function update() {
     const now = figuresOf(state, e);
     if (!now) { return; }
@@ -493,7 +516,8 @@ function figureRow(panel, state, e) {
       ? chosen(state.figures.user, e.id, state.figures.look()) === null
       : lastChosen(state.figures.user, e.id) === null;
     auto.setAttribute("aria-pressed", String(automatic));
-    const random = e.id !== "user" && automatic && state.figures.words(e.id) === undefined;
+    picks.forEach((b, i) => b.setAttribute("aria-pressed", String(now.index === i)));
+    const random = e.type === "person" && automatic && state.figures.words(e.id) === undefined;
     if (random && !note.parentNode) {
       row.appendChild(note);
       row.setAttribute("aria-describedby", note.id);
@@ -502,8 +526,11 @@ function figureRow(panel, state, e) {
       row.removeChild(note);
     }
   }
-  row.append(el("span", "figure-label", t("card.figure")), step(-1, "‹", "figure.prev"), count,
-    step(1, "›", "figure.next"), auto, said);
+  row.appendChild(el("span", "figure-label", t("card.figure")));
+  if (initial.count > 1) {
+    row.append(step(-1, "‹", "figure.prev"), count, step(1, "›", "figure.next"));
+  }
+  row.append(auto, said, pictures);
   update();
   panel.appendChild(row);
   return update;

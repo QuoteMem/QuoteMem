@@ -48,6 +48,8 @@ What a message shows, and never shows:
 - The memories named are those the memory list shows, less any that Search hides. A piece
   names the memories whose readable quotes cover it, so a view highlights only text it
   already shows; a memory's statement is its delivery projection's, as in the list.
+- Indexing lets the text show. Only a released Add result settles whether it was read.
+  A waiting part still needs another reading. A review link needs an open decision.
 
 Every field of an answer (text, previews, tool labels, handles, cursors, times, ids, filter
 matches) is made by one function, `project`, inside the guarded pinned read, from the
@@ -93,7 +95,7 @@ import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import cached_property
-from itertools import batched, pairwise
+from itertools import pairwise
 from typing import Annotated, Final, Literal, Self, cast
 
 from pydantic import ConfigDict, Field, field_validator, model_validator
@@ -137,7 +139,8 @@ from quotemem.core.technical_types import ExternalId
 from quotemem.core.tool_names import NameCheck, shown_tool, unchecked
 from quotemem.providers.auth import AuthProvider, AuthRequest
 from quotemem.publication.add_items import item_key, item_ref
-from quotemem.store.add_review import decisions, positions, tool_of
+from quotemem.store.add_outcome import source_adds
+from quotemem.store.add_review import open_reviews, tool_of
 from quotemem.store.metadata import StrictModel
 from quotemem.store.read_model import StoreReadModel
 from quotemem.store.writer import Writer
@@ -378,6 +381,9 @@ class SourceMessageV1(StrictModel):
     state: MessageState
     pieces: list[MessagePieceV1]
     memory_ids: list[str]
+    add_state: Literal["reading", "waiting", "held", "completed"] | None = Field(
+        default=None, exclude_if=lambda value: value is None)
+    waiting_reason: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class MessageMemoryV1(StrictModel):
@@ -968,6 +974,8 @@ def project(view: SessionsView | MessagesView | HeldPage | NeighbourhoodView, *,
             pieces += _masked_run(run, text) if run else []
             messages.append(message.model_copy(update={
                 "pieces": pieces,
+                **({"add_state": None, "waiting_reason": None}
+                   if pieces != message.pieces else {}),
                 "speaker": None if message.speaker is None else label(message.speaker)}))
         memories = [memory.model_copy(update={"statement": text(memory.statement)})
                     for memory in view.page.memories]
@@ -1147,25 +1155,21 @@ class SourceReading:
                 and (origin is None or part.request_id == origin[1])
                 and (owners is None or part.object_id in owners)}
             visible: list[tuple[MessageOrder, HeldItem]] = []
-            for ids in batched(eligible, 128):
-                for row in self._writer.get_rows("evidence", ids):
-                    if row is None:
+            for row, state, offsets in open_reviews(self._writer, scope.scope_id, eligible):
+                evidence = row["object_id"]
+                tool, _ = shown_tool(tool_of(self._writer.withheld_seal(), row, state),
+                                     None, names)
+                message, position = eligible[evidence]
+                head = message.parts[0]
+                for offset in offsets:
+                    ref = item_ref(evidence, offset // 512, offset % 512)
+                    if refs is not None and ref not in refs:
                         continue
-                    evidence = row["object_id"]
-                    state = decisions(self._writer, scope.scope_id, evidence)
-                    tool, _ = shown_tool(tool_of(self._writer.withheld_seal(), row, state),
-                                         None, names)
-                    message, position = eligible[evidence]
-                    head = message.parts[0]
-                    for offset in positions(row, state):
-                        ref = item_ref(evidence, offset // 512, offset % 512)
-                        if refs is not None and ref not in refs:
-                            continue
-                        visible.append((message.order, HeldItem(
-                            item_ref=ref, said_at_ms=head.source_observed_at,
-                            conversation=conversation_handle(
-                                self._writer.bind_content, scope, head.session_id),
-                            position=position, tool=tool)))
+                    visible.append((message.order, HeldItem(
+                        item_ref=ref, said_at_ms=head.source_observed_at,
+                        conversation=conversation_handle(
+                            self._writer.bind_content, scope, head.session_id),
+                        position=position, tool=tool)))
             visible.sort(key=lambda entry: (entry[0], entry[1].item_ref), reverse=True)
             end = request.offset + request.limit if origin is None else len(visible)
             items = [item for _, item in visible[request.offset:end]]
@@ -1252,6 +1256,7 @@ class SourceReading:
     def messages(self, request: MemoryMessagesRequestV1,
                  mask: Callable[[str], str] | None = None, *,
                  words: Callable[[str], str] | None = None, hidden: bool = False,
+                 capped: bool = False,
                  ) -> SourceAnswer:
         """One page of one conversation as ``/memory/messages`` answers it, made by `project`
         with ``mask`` and ``words`` inside the pinned read. ``hidden``: the privacy-data
@@ -1266,8 +1271,8 @@ class SourceReading:
 
         def build(root: RecallSnapshot, now: int, mark: ViewMark,
                   ) -> tuple[MessagesView, int | None]:
-            reading = self._reading(root, request.scope, now,
-                                    self._hiding(root, request.scope, now))
+            hiding = self._hiding(root, request.scope, now)
+            reading = self._reading(root, request.scope, now, hiding)
             focus: MessageFocusV1 | None = None
             if request.conversation is not None:
                 session = reading.session_of(request.conversation)
@@ -1289,6 +1294,7 @@ class SourceReading:
             end = min(end, len(messages))
             shown = [self._shown(reading, session, index) for index in range(start, end)]
             shown = self._with_speakers(reading, messages[start:end], shown)
+            self._add_states(reading, hiding, messages[start:end], shown, owner, capped)
             named = sorted({memory_id for message in shown for memory_id in message.memory_ids})
             return MessagesView(MemoryMessagesV1(
                 conversation=reading.handle(session), total=len(messages), messages=shown,
@@ -1300,10 +1306,47 @@ class SourceReading:
                 focus=focus, view_mark=None,
             )), reading.until
 
-        answer = self._pinned(request.scope, build, mask, None, words, hidden)
-        if answer is None:
-            raise QuoteMemError("invalid_request", "No such conversation")
-        return answer
+        def cycle() -> tuple[str, str] | None:
+            row = self._writer.get_control(f"lease:finalize:{request.scope.scope_id}")
+            if row is None:
+                return None
+            return row["value"]["state"], row["value"]["owner_run_id"]
+
+        # The lease brackets the pin. A release must not pair a fresh result with
+        # the previous owner's frozen view, even when the privacy mark stands.
+        for _ in range(_PAGE_ATTEMPTS):
+            before_cycle = cycle()
+            owner = before_cycle[1] if before_cycle and before_cycle[0] == "held" else None
+            answer = self._pinned(request.scope, build, mask, None, words, hidden)
+            if answer is None:
+                raise QuoteMemError("invalid_request", "No such conversation")
+            if cycle() == before_cycle:
+                return answer
+        raise QuoteMemError("delivery_busy", "Adds kept changing the conversation")
+
+    def _add_states(self, reading: _Reading, hiding: Hiding, messages: Sequence[_Message],
+                    shown: list[SourceMessageV1], owner: str | None, capped: bool) -> None:
+        """Annotate only this page, and only with facts available at its pin."""
+        visible = {index: message for index, message in enumerate(messages)
+                   if shown[index].state == "shown" and shown[index].role == "user"}
+        eligible = {part.object_id: index for index, message in visible.items()
+                    for part in message.parts if part.withheld_spans and reading.read.p_src(part)
+                    and part.object_id not in hiding.unreviewed.parts}
+        for row, _, _ in open_reviews(self._writer, reading.scope.scope_id, eligible):
+            index = eligible[row["object_id"]]
+            shown[index] = shown[index].model_copy(update={"add_state": "held"})
+        whole = {index: message for index, message in visible.items()
+                 if not any(piece.withheld for piece in shown[index].pieces)
+                 and shown[index].add_state is None}
+        adds = source_adds(self._writer, reading.scope, (msg.add for msg in whole.values()),
+                           owner=owner, capped=capped)
+        for index, message in whole.items():
+            result = adds[message.add]
+            waits = any(part.object_id in result.waiting for part in message.parts)
+            reason = result.reason if waits or not result.finished else None
+            state = "waiting" if reason else "completed" if result.finished else "reading"
+            shown[index] = shown[index].model_copy(update={
+                "add_state": state, "waiting_reason": reason})
 
     # Neighbourhood -----------------------------------------------------------------------
     def neighbourhood(self, request: MemoryNeighbourhoodRequestV1,

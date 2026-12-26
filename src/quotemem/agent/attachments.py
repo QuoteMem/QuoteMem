@@ -334,6 +334,7 @@ def _index(db: sqlite3.Connection | None, user: str, view: LiveMoments, ids: lis
                    for mid in selected}
     counts: Counter[str] = Counter()
     tagged: list[dict[str, object]] = []
+    has_attachments = False
     asking = 0
     if db is not None:
         for item, rev, width, height, state, permission in db.execute(
@@ -350,9 +351,12 @@ def _index(db: sqlite3.Connection | None, user: str, view: LiveMoments, ids: lis
             if subject in tags:
                 tagged.append(row)
             for mid, in db.execute("SELECT memory_id FROM document WHERE photo_id=?", (item,)):
+                if mid in view.memories:
+                    has_attachments = True
                 if mid in selected:
                     selected[mid].append(row)
     return {"memories": selected, "subjects": dict(counts), "tagged": tagged,
+            "has_attachments": has_attachments,
             "suggestions": suggestions, "asking": asking,
             "notice_needed": db is None or not noticed(db, user)}
 

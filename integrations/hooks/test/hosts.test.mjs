@@ -18,6 +18,7 @@ import {
   DiskQueue, FIRST_PROMPT_WAIT_MS, WAITING_HEADER, ownerKey, releaseLock, sha16, tryLock,
 } from '../../core/index.mjs';
 import { reportLines } from '../../core/log.mjs';
+import { AUTOMATIC_SAVE } from '../../core/format.mjs';
 import { hostEnv, nativeInstalled, parseEnvFile } from '../env.mjs';
 import { fallback, hostTime, normalize, render } from '../hosts.mjs';
 
@@ -25,6 +26,7 @@ const HOOKS = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const INTEGRATIONS = path.dirname(HOOKS);
 const RECALL_HEADER = '[QuoteMem: retrieved long-term memory]';
 const FORGET_HEADER = '[QuoteMem: automatic forget]';
+const SAVING_NOTE = `[QuoteMem: automatic saving] ${AUTOMATIC_SAVE}`;
 
 // Windows has no /bin/sh: there a hook command runs through cmd.exe, as
 // Windows hosts run it, with SystemRoot, ComSpec and PATHEXT in its
@@ -133,6 +135,12 @@ function output(result, { empty = false } = {}) {
   return JSON.parse(lines[0]);
 }
 
+function devinSaving(result) {
+  assert.deepEqual(output(result), {
+    hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: SAVING_NOTE },
+  });
+}
+
 function walk(dir) {
   const out = [];
   let entries = [];
@@ -196,9 +204,10 @@ test('Gemini CLI extension: capture, recall, forget and session end through the 
     return before;
   };
 
-  assert.deepEqual(await turn('I prefer tabs over spaces.', 'Noted: tabs.'), {}, 'a plain statement adds nothing');
+  const saving = await turn('I prefer tabs over spaces.', 'Noted: tabs.');
+  assert.ok(saving.hookSpecificOutput.additionalContext.includes(AUTOMATIC_SAVE));
   assert.equal(server.of('/memory/search').length, 0, 'and does not search');
-  await turn('My dog is called Rex.', 'Nice name.');
+  assert.deepEqual(await turn('My dog is called Rex.', 'Nice name.'), {});
   await waitFor(() => server.of('/memory/add').length === 1, 8000, 'the first batch');
   const first = server.of('/memory/add')[0];
   assert.equal(first.headers.authorization, `Bearer ${TOKEN}`);
@@ -345,8 +354,12 @@ test('Cursor 3.20.17 and later: per-turn recall and the forget note in additiona
   assert.match(start.additional_context, /^\[QuoteMem: retrieved long-term memory\][\s\S]*tabs over spaces/);
   assert.equal(server.of('/memory/search').length, 1, 'one digest search');
 
-  // It finished before the first prompt: the prompt adds nothing and searches nothing.
-  assert.deepEqual(output(await run('beforeSubmitPrompt', { generation_id: 'g1', prompt: 'I prefer tabs over spaces.', attachments: [] })), { continue: true });
+  // It finished before the first prompt. Only the saving instruction is due.
+  const note = output(await run('beforeSubmitPrompt', {
+    generation_id: 'g1', prompt: 'I prefer tabs over spaces.', attachments: [],
+  }));
+  assert.equal(note.continue, true);
+  assert.ok(note.additional_context.includes(AUTOMATIC_SAVE));
   assert.equal(server.of('/memory/search').length, 1);
   output(await run('afterAgentResponse', { generation_id: 'g1', text: 'Noted: tabs.' }));
   output(await run('stop', { generation_id: 'g1', status: 'completed', loop_count: 0 }));
@@ -393,7 +406,11 @@ test('Cursor 3.20.17 and later: per-turn recall and the forget note in additiona
   // A first prompt sent before sessionStart finished: the digest comes with
   // the next prompt, once. The prompt itself never searches for it.
   const searches = server.of('/memory/search').length;
-  assert.deepEqual(output(await run('beforeSubmitPrompt', { conversation_id: 'c-2', generation_id: 'h1', prompt: 'Hello there.', attachments: [] })), { continue: true });
+  const early = output(await run('beforeSubmitPrompt', {
+    conversation_id: 'c-2', generation_id: 'h1', prompt: 'Hello there.', attachments: [],
+  }));
+  assert.equal(early.continue, true);
+  assert.ok(early.additional_context.includes(AUTOMATIC_SAVE));
   assert.equal(server.of('/memory/search').length, searches, 'the prompt does not search for the digest');
   assert.match(output(await run('sessionStart', { conversation_id: 'c-2', session_id: 'c-2', is_background_agent: false })).additional_context, /^\[QuoteMem: retrieved long-term memory\]/);
   const late = output(await run('beforeSubmitPrompt', { conversation_id: 'c-2', generation_id: 'h2', prompt: 'Let us start on the parser.', attachments: [] }));
@@ -454,7 +471,8 @@ test('Cursor 3.20.17 and later: a slow service never delays a prompt that is not
   const run = cursorHooks(server, home, { version: '3.24.9', extraEnv: { QUOTEMEM_RECALL_TIMEOUT_MS: '15000' } });
   // The first prompt of a conversation, before sessionStart: no search, no wait.
   const first = await run('beforeSubmitPrompt', { conversation_id: 's-1', generation_id: 'g1', prompt: 'Let us refactor the parser.', attachments: [] });
-  assert.deepEqual(output(first), { continue: true });
+  assert.equal(output(first).continue, true);
+  assert.ok(output(first).additional_context.includes(AUTOMATIC_SAVE));
   assert.ok(first.ms < 2000, `the first prompt took ${first.ms} ms`);
   assert.equal(server.of('/memory/search').length, 0);
   // A memory question waits for recall, but not past Cursor's 15 s hook
@@ -1492,7 +1510,8 @@ test('Cursor: a forget that finished in the background is told in the chat that 
   assert.match(start.additional_context, /^\[QuoteMem: retrieved long-term memory\][\s\S]*tabs over spaces/);
   const recall = output(await prompt('c-2', 'h1', 'What do I prefer for indentation?'));
   assert.match(recall.additional_context, /^\[QuoteMem: retrieved long-term memory\][\s\S]*User prefers tabs over spaces/);
-  assert.doesNotMatch(recall.additional_context, /QuoteMem: automatic forget|forg[eo]t/i);
+  assert.doesNotMatch(recall.additional_context.replace(AUTOMATIC_SAVE, ''),
+    /QuoteMem: automatic forget|forg[eo]t/i);
   await answer('c-2', 'h1', 'Tabs.');
 
   // The chat that asked is told at its next prompt, once.
@@ -1503,7 +1522,9 @@ test('Cursor: a forget that finished in the background is told in the chat that 
   assert.doesNotMatch(told.additional_context, /Start a new chat/);
   assert.doesNotMatch(told.additional_context, /Rex|dog/);
   await answer('c-1', 'g2', 'Rain on the roof.');
-  assert.deepEqual(output(await prompt('c-1', 'g3', 'Another haiku.')), { continue: true }, 'reported once');
+  // Only the first ordinary turn after the forget gets the saving instruction.
+  assert.deepEqual(output(await prompt('c-1', 'g3', 'Another haiku.')),
+    { continue: true, additional_context: SAVING_NOTE });
 });
 
 test('Cursor sessionStart: a forget of the same user still queued holds the digest back; done in time, another user\'s, or unreadable: the usual digest', async () => {
@@ -1539,7 +1560,9 @@ test('Cursor sessionStart: a forget of the same user still queued holds the dige
     assert.ok(heldRun.firstOutMs >= 2500, `waited for the forget (${heldRun.firstOutMs} ms)`);
     assert.ok(heldRun.firstOutMs < 4000, `answered within Cursor's 5 s sessionStart timeout, less its margin (${heldRun.firstOutMs} ms)`);
     // That chat's first prompt adds no late digest.
-    assert.deepEqual(output(await run('beforeSubmitPrompt', { conversation_id: 's-held', generation_id: 'h1', prompt: 'Let us start.', attachments: [] })), { continue: true });
+    assert.deepEqual(output(await run('beforeSubmitPrompt', {
+      conversation_id: 's-held', generation_id: 'h1', prompt: 'Let us start.', attachments: [],
+    })), { continue: true, additional_context: SAVING_NOTE });
 
     // Another user of the same state folder neither waits nor loses the digest.
     const otherRun = await start('s-other', cursorHooks(server, home, { version: '3.24.9', extraEnv: { QUOTEMEM_USER_ID: 'someone-else' } }));
@@ -1610,7 +1633,7 @@ test('Cursor and Devin: a hook timeout the user edited in the hooks file holds; 
   devinHooks.Stop[0].hooks[0].timeout = 2;
   fs.writeFileSync(path.join(project, '.devin', 'hooks.v1.json'), JSON.stringify(devinHooks));
   const devin = (event, fields) => sh(commandOf(devinHooks, event), { hook_event_name: event, session_id: 'd-9', cwd: project, ...fields }, env(server, home, slow));
-  output(await devin('UserPromptSubmit', { prompt_id: 'p1', prompt: 'My bike is blue.' }), { empty: true });
+  devinSaving(await devin('UserPromptSubmit', { prompt_id: 'p1', prompt: 'My bike is blue.' }));
   starts.hold();
   const stop = await devin('Stop', { prompt_id: 'p1', stop_hook_active: false, last_assistant_message: 'Blue bike, noted.' });
   starts.release();
@@ -1714,7 +1737,9 @@ test('a run given its own QUOTEMEM_STATE_DIR and QUOTEMEM_ENV_FILE writes nothin
   // The profile's own state from before, of another user: a Devin turn still pending (a batch every 2).
   // Its idle time is off, so no background flusher waits for that turn during the test.
   const before = devin({ QUOTEMEM_USER_ID: 'someone-else', QUOTEMEM_IDLE_FLUSH_MS: '0' });
-  output(await before('UserPromptSubmit', { session_id: 'd-home', prompt_id: 'p1', prompt: 'My locker code is HERON.' }), { empty: true });
+  devinSaving(await before('UserPromptSubmit', {
+    session_id: 'd-home', prompt_id: 'p1', prompt: 'My locker code is HERON.',
+  }));
   output(await before('Stop', { session_id: 'd-home', prompt_id: 'p1', stop_hook_active: false, last_assistant_message: 'Noted.' }), { empty: true });
   // A run with its own state folder and env file, outside the home.
   const elsewhere = newHome();
@@ -1726,7 +1751,9 @@ test('a run given its own QUOTEMEM_STATE_DIR and QUOTEMEM_ENV_FILE writes nothin
   const snapshot = () => walk(home).map((file) => `${path.relative(home, file)} ${fs.statSync(file).size} ${fs.statSync(file).mtimeMs}`).sort();
   const untouched = snapshot();
   const run = devin(own);
-  output(await run('UserPromptSubmit', { session_id: 'd-own', prompt_id: 'q1', prompt: 'My bike is blue.' }), { empty: true });
+  devinSaving(await run('UserPromptSubmit', {
+    session_id: 'd-own', prompt_id: 'q1', prompt: 'My bike is blue.',
+  }));
   output(await run('Stop', { session_id: 'd-own', prompt_id: 'q1', stop_hook_active: false, last_assistant_message: 'Blue bike, noted.' }), { empty: true });
   output(await run('SessionEnd', { session_id: 'd-own' }), { empty: true });
   output(await cursor('sessionStart', { session_id: 'c-own', conversation_id: 'c-own', is_background_agent: false, composer_mode: 'agent' }));
@@ -1810,9 +1837,10 @@ test('Cline: hook files in ~/.cline/hooks inject recall as contextModification a
   const prompt = (text) => run('UserPromptSubmit', { userPromptSubmit: { prompt: text, attachments: [] } });
   const done = (result) => run('TaskComplete', { taskComplete: { taskMetadata: { taskId: 'task-7', ulid: '', initialTask: '', result } } });
 
-  assert.deepEqual(output(await prompt('I prefer tabs over spaces.')), { cancel: false });
+  assert.deepEqual(output(await prompt('I prefer tabs over spaces.')),
+    { cancel: false, contextModification: SAVING_NOTE });
   assert.deepEqual(output(await done('Noted: tabs.')), { cancel: false });
-  output(await prompt('My dog is called Rex.'));
+  assert.deepEqual(output(await prompt('My dog is called Rex.')), { cancel: false });
   output(await done('Nice name.'));
   await waitFor(() => server.of('/memory/add').length === 1, 8000, 'the first batch');
   assert.equal(server.of('/memory/add')[0].body.session_id, 'cline:task-7');
@@ -1871,6 +1899,7 @@ test('goose: plugin hooks write recall to the MOIM file, clear it at Stop, and c
   const prompt = (text) => run('UserPromptSubmit', { matcher_context: text, message: text, working_dir: '/work/project' });
 
   output(await prompt('I prefer tabs over spaces.'), { empty: true });
+  assert.ok(fs.readFileSync(moim, 'utf8').includes(AUTOMATIC_SAVE));
   output(await run('Stop', { last_assistant_message: 'Noted: tabs.' }), { empty: true });
   output(await prompt('My dog is called Rex.'), { empty: true });
   output(await run('Stop', { last_assistant_message: 'Nice name.' }), { empty: true });
@@ -1932,7 +1961,9 @@ test('Devin before 3000.5.20 (no reply in Stop): a repeated hook records once; u
   const home = newHome();
   const hooks = config('devin/hooks.v1.json');
   const run = (event, fields) => sh(commandOf(hooks, event), { hook_event_name: event, session_id: 'd-1', cwd: '/work/project', ...fields }, env(server, home));
-  output(await run('UserPromptSubmit', { prompt_id: 'p1', prompt: 'I prefer tabs over spaces.' }), { empty: true });
+  devinSaving(await run('UserPromptSubmit', {
+    prompt_id: 'p1', prompt: 'I prefer tabs over spaces.',
+  }));
   output(await run('UserPromptSubmit', { prompt_id: 'p1', prompt: 'I prefer tabs over spaces.' }), { empty: true });
   output(await run('Stop', { prompt_id: 'p1', stop_hook_active: false }), { empty: true });
   const recall = output(await run('UserPromptSubmit', { prompt_id: 'p2', prompt: 'What do I prefer for indentation?' }));
@@ -1952,7 +1983,9 @@ test('Devin: the reply from last_assistant_message, else a transcript, else none
   const childEnv = env(server, home, { QUOTEMEM_CAPTURE_EVERY: '1', DEVIN_PROJECT_DIR: '/work/project' });
   const run = (event, fields) => sh(commandOf(hooks, event), { hook_event_name: event, session_id: 'd-2', ...fields }, childEnv);
   const turn = async (id, prompt, stop) => {
-    output(await run('UserPromptSubmit', { prompt_id: id, prompt }), { empty: !/indentation/.test(prompt) });
+    const result = await run('UserPromptSubmit', { prompt_id: id, prompt });
+    if (id === 'p1') devinSaving(result);
+    else output(result, { empty: !/indentation/.test(prompt) });
     return run('Stop', { prompt_id: id, stop_hook_active: false, ...stop });
   };
   const transcripts = path.join(home, 'transcripts');
@@ -2288,7 +2321,8 @@ test('OpenClaw plugin: prependContext recall, capture from agent_end, forget, pr
     ctx(runId),
   );
 
-  assert.equal(await prompt('r1', 'I prefer tabs over spaces.'), undefined);
+  const note = await prompt('r1', 'I prefer tabs over spaces.');
+  assert.ok(note.prependContext.includes(AUTOMATIC_SAVE));
   await end('r1', 'Noted: tabs.');
   assert.equal(await prompt('r2', 'My dog is called Rex.'), undefined);
   await end('r2', 'Nice name.');
@@ -2422,6 +2456,7 @@ test('MCP: `quotemem-hook mcp` and the bundled launchers serve the tools with th
     try {
       const init = await session.request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '0' } });
       assert.equal(init.result.serverInfo.name, 'quotemem');
+      assert.ok(!init.result.instructions.includes(AUTOMATIC_SAVE));
       session.notify('notifications/initialized', {});
       const names = (await session.request('tools/list', {})).result.tools.map((t) => t.name);
       assert.ok(names.includes('quotemem_search') && names.includes('quotemem_forget_prepare'), names.join(','));
@@ -2550,7 +2585,8 @@ test('model instructions: a forget request without a note is carried out through
     assert.doesNotMatch(read(rel), /get a clear yes|only after the user agrees|after they agree/, rel);
   }
   // Cursor's CLI print mode saves a run only at its end: the model is told the forget is applied to it again then.
-  assert.match(cursor, /In Cursor's CLI\s+print mode, the words of this run are saved only when the run ends; a\s+forget you ask for is applied to them again then/);
+  assert.match(cursor, /In Cursor's CLI\s+print mode with capture on, this run is saved only/);
+  assert.match(cursor, /when it ends\. A\s+forget you ask for is applied to them again then/);
 });
 
 test('bundled copies match their sources', () => {

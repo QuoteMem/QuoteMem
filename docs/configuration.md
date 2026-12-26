@@ -142,7 +142,9 @@ Without anything else this is Qwen3 Embedding 0.6B (Q8_0, 1,024 numbers,
 `quotemem-qwen3-0.6b-q8-v1` in the store). The first check or start downloads
 about 665 MB: the llama.cpp b13304 server from GitHub, and the weights from
 Hugging Face, or from ModelScope when Hugging Face does not answer or is slow.
-Allow 1 GB of free disk space. To use only ModelScope for the weights, set
+Allow 1 GB of free disk space. On minimal Ubuntu, ask an administrator to
+install `libgomp1` if the server reports that `libgomp.so.1` is missing.
+To use only ModelScope for the weights, set
 `QUOTEMEM_LOCAL_MODEL_SOURCE=modelscope` (default `huggingface`). See `NOTICE`
 for the upstream licences.
 
@@ -311,7 +313,7 @@ A service the plugins started in the background says why it stopped in
 | `QUOTEMEM_CHAT_API_KEY` | The key for extraction, labels, forgetting and Search. | a key of visible ASCII characters without blanks | `DASHSCOPE_API_KEY` |
 | `QUOTEMEM_CHAT_MODEL_PATTERN` | What a reply may name as its model, matched against the whole name. | a regular expression | the model's name, or the name and a date |
 | `QUOTEMEM_CHAT_STRUCTURED_OUTPUT` | Ask for replies by a strict schema (json_schema) or in JSON mode (json_object). | `json_schema`, `json_object` | `json_schema` |
-| `QUOTEMEM_CHAT_REASONING` | Ask the chat calls for no thinking (off), or all but the small checks for thinking (high); send no parameter for it (none), only reasoning_effort (effort), or the service's own parameters (passthrough). | `off`, `high`, `none`, `effort`, `passthrough` | `off` |
+| `QUOTEMEM_CHAT_REASONING` | Ask for no thinking from the first call (off) or only after a reply shows thinking (none). Ask for high effort except on small checks (high), send only reasoning_effort (effort) or keep the original parameters (passthrough). | `off`, `high`, `none`, `effort`, `passthrough` | `off` |
 | `QUOTEMEM_JUDGE_PROVIDER` | Who serves the review of new memories. | `dashscope`, `custom` | as chat |
 | `QUOTEMEM_JUDGE_MODEL` | The model that serves the review of new memories, by the provider's name for it. | a model name | as chat |
 | `QUOTEMEM_JUDGE_BASE_URL` | The address of the service that serves the review of new memories. | an https URL (or http on this computer) without credentials | as chat |
@@ -451,9 +453,8 @@ A service the plugins started in the background says why it stopped in
 - **Review** and the way of saving are fixed when a store is made ([Review](#review)), and so
   are the embedding model and the vector size. Starting an existing store with another
   embedding model is refused; use a new data directory or `quotemem rebuild`.
-- **Nobody answers** (`QUOTEMEM_UNATTENDED`). One Add or one `/memory/forget/prepare` can say it
-  with `"unattended": true`. Only an Add with [one live user turn](service.md#forget-replies)
-  can ask a question.
+- **Nobody answers** (`QUOTEMEM_UNATTENDED`). See
+  [which calls can ask a question](service.md#forget-replies).
 - **Votes on a whole memory.** In a broad request, a threshold of `2` allows two of the
   first four votes to take the whole memory. The tie setting then has no effect. With
   the default threshold it applies only to an unresolved split with half the votes for
@@ -482,7 +483,15 @@ tokens and gets about 50 back.
 
 Thinking (`QUOTEMEM_CHAT_REASONING`):
 
-- `off` sends `thinking: {"type": "disabled"}` on every call.
+- `off` asks for no thinking from the first call. `none` starts without a
+  thinking parameter and asks only after a reply shows reasoning.
+- QuoteMem learns from the startup probe and ordinary replies. It tries one
+  parameter at a time. If the provider rejects that parameter, QuoteMem
+  retries the same call with the next one. If the reply still shows thinking,
+  QuoteMem uses the answer and tries the next parameter on the next call.
+  It keeps the first that works until the service stops or you change the
+  endpoint, model or thinking setting. If none works, ordinary calls continue
+  without the parameter. See `thinking_unavailable` in `/agent/status`.
 - `high` sends `thinking: {"type": "enabled"}` and
   `reasoning_effort: "high"` on the calls that may think, first of all the one
   that extracts memories. Thinking counts toward the output bound, so
@@ -490,9 +499,8 @@ Thinking (`QUOTEMEM_CHAT_REASONING`):
   checks that QuoteMem itself sends without thinking, and they go as under
   `off`. With `QUOTEMEM_FORGET_THINKING=paper` those of a forget request may
   think too.
-- Under `off` and `high`, once the provider answers 400 naming `thinking`,
-  later calls leave it out and that call is sent again without it. Under
-  `high`, a call that may think still sends `reasoning_effort`.
+- If the provider rejects `thinking` under `high`, calls that may think
+  still ask for high effort. Calls without thinking use the learned parameter.
 - Under `high`, a reasoning reply that its bound cuts off, or that takes longer
   than `QUOTEMEM_CHAT_REASONING_SECONDS`, is asked again without thinking.
   A cut-off or slow reasoning reply is never used.
@@ -646,7 +654,7 @@ addresses and phone numbers people write. One setting decides whether QuoteMem k
 
 The plugins and the service recognize privacy data by the same rule and replace it with the
 same markers: `[redacted credential]`, `[redacted email]` and `[redacted phone]`. A plugin
-does so on your computer, before it writes a turn to its own files or sends it. The service
+masks the turns it saves on your computer and sends for capture. The service
 does so before an Add stores anything. They recognize as a secret API keys and tokens
 (GitHub, OpenAI-style `sk-`, Stripe, Hugging Face, npm, Slack, Google, AWS, JWT,
 `Bearer` and `Basic` values, long random tokens), private key blocks, user names and
@@ -744,30 +752,29 @@ secrets are hidden, a short kept value (a four-digit code) also hides the same w
 elsewhere in that user's answers. A rebuild without `--privacy-data` takes all of it along,
 still hidden.
 
-Turning the setting off deletes nothing. It changes neither cloud copies and exported files
-nor what your agents have already received and what the plugins hold in their own files. A
-running import stops; start a new preview. To take out what was kept:
+Turning the setting off hides kept values in the store. It does not change
+exports, older cloud copies or what your agents have received. A running
+import stops. Start a new preview. To remove stored values:
 
-- All of it: [remove it for good](#remove-for-good-what-was-kept).
-- One value: forget it, also [by writing the value](forgetting.md#forget-an-address-a-number-or-a-key).
-  An email address or phone number goes with the memories that forget names. It stays in your
-  other memories, unlike a secret, which a forget takes out of them too
-  ([Kept secrets](forgetting.md#kept-secrets)).
+- [Remove all kept values](#remove-for-good-what-was-kept).
+- [Forget one value](forgetting.md#forget-an-address-a-number-or-a-key).
 - Or rebuild into a new folder: `quotemem rebuild --from <old> --to <new> --privacy-data off`
   hides each secret said with a recognized label in every message and forgotten statement it
   replays, also where the value is said again without its label, and redacts every email address
   and phone number (`--privacy-data keep` keeps them instead). Then delete the old folder: a
   rebuild only reads it.
-- Exports and older cloud copies keep the values until you delete them yourself.
 
-The plugins hide privacy data in the turns they save, in the recent messages they give back, in
-recall and in a request to forget. A plugin reads each message alone: a label at the end of one
-message and its value in the next are recognized by the service only. Keep secrets out of
-chats you want to save, especially values with a custom format.
+A plugin masks saved turns and recent messages. When it learns that the
+local service has switched to Off, it cleans the messages it still holds.
+A batch that may have reached the service stays as sent until it answers.
+A plugin checks each message alone. Only the service can recognize a label
+in one message and its value in the next.
 
-The MCP server sends the words of a tool call to the service on this computer
-as they were typed; that service hides the privacy data in them as described
-above.
+The local service can receive a recall query or an MCP tool call as typed.
+For a forget it can also read the current message as typed, so it can find
+a value kept earlier. A queued read can hold that text encrypted on your
+computer. See [plugin privacy](../integrations/core/README.md#privacy-data).
+Plugins and MCP mask recognized privacy data before sending to another computer.
 
 ### Remove for good what was kept
 
@@ -830,9 +837,8 @@ These stay:
   and the vectors. Somebody who has the folder can try a short password or a phone number
   against a fingerprint: change such a password if it is in use.
 - What is outside the data folder: exports, older data folders, backups of the computer, other
-  computers, and what your agents and their providers received. The plugins clean the messages
-  they still hold the next time you use them. They keep an encrypted copy of a forget request
-  for up to a week ([What stays](forgetting.md#what-stays-in-the-stores-files)).
+  computers, and what your agents and their providers received. See
+  [plugin files](../integrations/core/README.md#files-in-the-state-folder).
 
 No program can prove that a disk or a file system keeps no old block.
 

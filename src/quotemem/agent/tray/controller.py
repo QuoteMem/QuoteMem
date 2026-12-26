@@ -677,6 +677,7 @@ class TrayController:
             if self._welcomed:
                 return
             self._welcomed = True
+            starting = _mapping(self._sent).get("state") == "starting"
         folder = self._data_dir / "console"
         marker = folder / WELCOME_MARKER
         try:
@@ -691,14 +692,18 @@ class TrayController:
         except Exception as error:  # noqa: BLE001
             self._fail_once("welcome", error)
         key = "welcome.windows" if self._platform == "win32" else "welcome.click"
+        if starting:
+            key += "_starting"
         self._send({"op": "notify", "title": text(self._language, "welcome.title"),
                     "text": text(self._language, key)})
 
     # Refresh ------------------------------------------------------------------------
     def _set_op(self, state: TrayState, reason: str | None, agents: int,
                 cloud: Mapping[str, object] | None = None, *,
-                cloud_items: bool = True) -> dict[str, object]:
+                cloud_items: bool = True, opening: object = None) -> dict[str, object]:
         line = status_line(self._language, state, reason, agents, _progress(cloud))
+        if state == "starting" and isinstance(opening, str):
+            line = SEPARATOR.join(("QuoteMem", opening))
         items = cloud_menu(self._language, cloud, int(time.time() * 1000),
                            can_sync=self._sync_now is not None) if cloud_items else []
         return {"op": "set", "state": state, "tooltip": line,
@@ -721,7 +726,8 @@ class TrayController:
                 agents = active_agents(self._clients())
             except Exception as error:  # noqa: BLE001
                 self._fail_once("clients", error)
-        return self._set_op(state, reason, agents, cloud), cloud
+        opening = _mapping(_mapping(snapshot).get("opening_text")).get(self._language)
+        return self._set_op(state, reason, agents, cloud, opening=opening), cloud
 
     def _refresh(self, *, force: bool = False) -> None:
         op, cloud = self._view()

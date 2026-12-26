@@ -22,7 +22,8 @@ store, checkpoints its log or vacuums it.
 Right after the mutex is released the photos are checked against the store and copied. A
 check at a state after the copied one is good enough for a copy (``prune_copy``), so a commit
 between the two leaves no photo out. They come before the store's own pages, because every
-later check moves their links on with the store.
+later check moves their links on with the store. When every photo has caught up with
+a newer quiet generation, the copy takes that generation while it is still current.
 """
 
 from __future__ import annotations
@@ -39,6 +40,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, cast
 
+from quotemem.agent.media_vault import settled_through
 from quotemem.agent.photos import prune_copy, shred_seq
 from quotemem.cloud.formats import COPIED_FILES, IDENTITY_FILES, REQUIRED_IDENTITY, CloudError
 from quotemem.cloud.sqlite_pages import ScrubResult, scrub_database
@@ -271,6 +273,27 @@ def take(capture: CloudCapture, *, data_dir: Path, staging: Path,
     now = capture.clock_ms()
     held: list[tuple[str, sqlite3.Connection]] = []
     repair_files: list[str] = []
+
+    def pin() -> tuple[dict[str, tuple[int, int, int]], int, int | None, int,
+                       dict[str, list[int] | None], dict[str, object]]:
+        """Hold a quiet generation and its metadata together under the Writer mutex."""
+        for _, previous in held:
+            previous.close()
+        held.clear()
+        marks = read_marks(writer)
+        seq = cast(int, writer.get_counter("commit_seq"))
+        compacted = compacted_at(capture.root)
+        scrubbed = scrub_seq(writer)
+        changes = file_changes(data_dir)
+        bound = binding(data_dir, writer, main_user)
+        for name in MAIN_DATABASES:
+            connection = sqlite3.connect(_uri(data_dir / name), uri=True,
+                                         isolation_level=None, check_same_thread=False)
+            held.append((name, connection))
+            connection.execute("BEGIN")
+            connection.execute("SELECT count(*) FROM sqlite_schema").fetchone()
+        return marks, seq, compacted, scrubbed, changes, bound
+
     try:
         with writer.mutex:
             reason = quiet_reason(writer, capture.deleting, now=now)
@@ -278,18 +301,7 @@ def take(capture: CloudCapture, *, data_dir: Path, staging: Path,
                 and now - add_wait_since_ms >= QUIET_FORCE_SECONDS * 1000
             if reason is not None and not forced:
                 return Waiting(reason)
-            marks = read_marks(writer)
-            commit_seq = cast(int, writer.get_counter("commit_seq"))
-            compacted = compacted_at(capture.root)
-            scrubbed = scrub_seq(writer)
-            changes = file_changes(data_dir)
-            bound = binding(data_dir, writer, main_user)
-            for name in MAIN_DATABASES:
-                connection = sqlite3.connect(_uri(data_dir / name), uri=True,
-                                             isolation_level=None, check_same_thread=False)
-                held.append((name, connection))
-                connection.execute("BEGIN")
-                connection.execute("SELECT count(*) FROM sqlite_schema").fetchone()
+            marks, commit_seq, compacted, scrubbed, changes, bound = pin()
         needed = staging_bytes(data_dir)
         ensure_private_directory(staging)
         if shutil.disk_usage(staging).free < needed:
@@ -315,6 +327,18 @@ def take(capture: CloudCapture, *, data_dir: Path, staging: Path,
                 settle_photos()
             changes[PHOTOS] = _file_change(data_dir / PHOTOS)  # The check is no news to copy.
         photos = stage_side(PHOTOS)
+        through = None if photos is None else settled_through(photos)
+        if through is not None and through > commit_seq:
+            # A photo can now name a successor absent from the first snapshot. Never
+            # hold a photo read lock across the backup or wait for a quiet generation.
+            with writer.mutex:
+                later = capture.clock_ms()
+                if writer.get_counter("commit_seq") == through and quiet_reason(
+                        writer, capture.deleting, now=later) is None:
+                    copied = changes[PHOTOS]
+                    marks, commit_seq, compacted, scrubbed, changes, bound = pin()
+                    changes[PHOTOS] = copied
+                    now, reason = later, None
         for name, connection in held:
             files.append(_staged_file(name, stage(name, connection)))
             connection.execute("COMMIT")

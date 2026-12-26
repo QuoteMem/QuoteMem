@@ -39,12 +39,17 @@ import re
 from collections.abc import Callable, Collection, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 from typing import Any, Final, Literal, Protocol, cast
 
 from quotemem.core.errors import SettingsRefused
 from quotemem.core.model_identity import endpoint_url, model_name, model_pattern, provider_key
 from quotemem.core.ports import BLOCKED_PORTS
 from quotemem.core.request_budget import DEFAULT_REQUEST_TIMEOUT_SECONDS
+
+type Pairs = tuple[tuple[str, str], ...]
+type Conditions = Pairs | Callable[[str], Pairs]
+"""Other settings that affect a choice, possibly depending on the value chosen."""
 
 type Kind = Literal["switch", "start", "folder"]
 type Earlier = Literal["later", "waiting", "shown", "none"]
@@ -146,9 +151,13 @@ class Number:
         if not math.isfinite(number) or number < self.low or self.above and number == self.low or (
                 self.high is not None and number > self.high):
             return None
-        if number.is_integer():
-            return str(int(number))
-        return None if self.whole else repr(number)
+        if self.whole:
+            try:
+                exact = Decimal(text)
+            except InvalidOperation:
+                return None
+            return str(int(exact)) if exact == exact.to_integral_value() else None
+        return str(int(number)) if number.is_integer() else repr(number)
 
 
 class _Port(Number):
@@ -307,9 +316,9 @@ class Setting:
     group: Group = "operator"
     secret: bool = False
     lenient: bool = False
-    used_with: tuple[tuple[str, str], ...] = ()
+    used_with: Conditions = ()
     partly: str = ""
-    unused_with: tuple[tuple[str, str], ...] = ()
+    unused_with: Conditions = ()
     turned: Turned | None = None
     confirm: str | None = None
     kept_in: str | None = None
@@ -374,8 +383,11 @@ def _role(role: str, label: str, what: str, provider: Words, otherwise: tuple[st
     """The provider, model, address, key and pattern of one role (``core.model_identity``)."""
     name, prefix = role.lower(), f"{PREFIX}{role}_"
     served, model, address, key = otherwise
-    unused = dict.fromkeys(("API_KEY", "MODEL_PATTERN"), _WITH_PROGRAM) | {
-        "PROVIDER": _WITH_COMMAND} if role == "EMBED" else {}
+    unused: dict[str, Conditions] = {}
+    if role == "EMBED":
+        unused = {"API_KEY": _WITH_PROGRAM, "MODEL_PATTERN": _WITH_PROGRAM,
+                  "PROVIDER": lambda value: _WITH_COMMAND if value == "local" else
+                  (*_WITH_COMMAND, *_WITH_HOST)}
     for part, title, doc, values, default in (
         ("PROVIDER", "provider", f"Who serves {what}.", provider, served),
         ("MODEL", "model", f"The model that serves {what}, by the provider's name for it.",
@@ -449,9 +461,9 @@ _SETTINGS: Final = (
             variables=("QUOTEMEM_CHAT_STRUCTURED_OUTPUT",)),
     Setting(name="chat_reasoning", label="thinking", group="person", earlier="waiting",
             part_of=MODELS,
-            doc="Ask the chat calls for no thinking (off), or all but the small checks for "
-                "thinking (high); send no parameter for it (none), only reasoning_effort "
-                "(effort), or the service's own parameters (passthrough).",
+            doc="Ask for no thinking from the first call (off) or only after a reply shows "
+                "thinking (none). Ask for high effort except on small checks (high), send "
+                "only reasoning_effort (effort) or keep the original parameters (passthrough).",
             values=_words(OFF, "high", "none", "effort", "passthrough"), default=OFF,
             variables=("QUOTEMEM_CHAT_REASONING",)),
     Setting(name="chat_reasoning_tokens", label="room for thinking (tokens)", earlier="waiting",
@@ -630,7 +642,8 @@ _SETTINGS: Final = (
             earlier="later",
             doc="Send the extraction of memories a lower reasoning effort (low) or none (none).",
             values=_words("low", "none"), otherwise="as the extraction asks",
-            variables=("QUOTEMEM_EXTRACT_REQUEST_EFFORT",), used_with=_WITH_EFFORT),
+            variables=("QUOTEMEM_EXTRACT_REQUEST_EFFORT",),
+            used_with=lambda value: _WITH_EFFORT if value == "none" else _WITH_OWN_EFFORT),
     Setting(name="add_mode", label="way of saving", group="experiment", kind="folder",
             doc="How a new store makes memories.",
             values=_words("full", "lean-local", "agent"), default="agent", flag="--add-mode"),
@@ -736,7 +749,7 @@ INTERNAL: Final = frozenset({
         "ACCEPTANCE_REPORT", "AUTH_MODE", "CHECK_FROM", "CHECK_PID", "CHECK_UNTIL", "CLIENT",
         "CODEX_BIN", "FLUSHER_SETTINGS", "IDLE_LOCK", "LAUNCH", "LAUNCHER", "PHOTO3D_HELPER",
         "PLUGIN_OPTION_TOKEN", "PLUGIN_OPTION_URL", "PLUGIN_OPTION_USER_ID", "SECRET",
-        "SESSION_DIGEST", "SETUP_WINPTY", "STARTED_DIRECTLY", "START_DEADLINE", "START_PID",
+        "SESSION_DIGEST", "SETUP_WINPTY", "STARTED_DIRECTLY", "START_PID",
         "STOP_PID", "STOP_SINCE", "TEST_LAUNCH_HOLD", "TEST_PROFILE_GUARD", "TOKEN_PATH",
         "UNINSTALL_PID", "UNINSTALL_ROOT", "WORKER_EPOCH", "WORKER_ID")),
 })
@@ -762,7 +775,9 @@ class Given:
 
 def amount_of(value: str) -> float | None:
     """The number a value names; None for no value and for `NO_CAP`."""
-    return None if value in ("", NO_CAP) else float(value)
+    if value in ("", NO_CAP):
+        return None
+    return int(value) if value.isdecimal() else float(value)
 
 
 @dataclass(frozen=True)

@@ -44,21 +44,22 @@ export function modelDownload(env) {
 }
 
 /**
- * A wait of `waitMs` that begins again whenever the download has news.
- * @returns {{over: (next?: number) => boolean}} `over(next)`: whether it has ended, or will have
- *   when it is asked again in `next` milliseconds.
+ * A wait that begins again on download news or another completed opening step.
+ * @returns {{advance: Function, over: (next?: number) => boolean}} Reset the wait or check
+ *   whether it ends within `next` milliseconds.
  */
 export function downloadWait(env, waitMs) {
-  let from = Date.now();
+  let from = performance.now();
   let seen = changedAt(env);
   return {
+    advance() { from = performance.now(); },
     over(next = 0) {
       const at = changedAt(env);
       if (at !== null && at !== seen) {
         seen = at;
-        from = Date.now();
+        from = performance.now();
       }
-      return Date.now() + next > from + waitMs;
+      return performance.now() + next > from + waitMs;
     },
   };
 }

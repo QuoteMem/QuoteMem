@@ -41,6 +41,7 @@ from typing import Annotated, Any, Final, Literal, Self, cast, get_args
 from pydantic import Field, StringConstraints, ValidationError, field_validator, model_validator
 
 from quotemem.core.add_read_view import Sigma
+from quotemem.core.descriptor_repair import exact_name_spans
 from quotemem.core.entities import FORMER, NAME
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.extraction_output import (
@@ -975,9 +976,7 @@ def _external_only_fallback(member: JudgeMemberV8, verdict: JudgeV8) -> JudgeV8 
     Return None for an asked null, a correction whose target round 2 may still bring."""
     if _external_only_asked(member, verdict):
         return None
-    changed = any(relation.relation in _CHANGE_RELATIONS for relation in verdict.relations)
-    fallback = verdict.model_copy(update={
-        "external_only": None, "change_span": verdict.change_span if changed else None})
+    fallback = verdict.model_copy(update={"external_only": None})
     return fallback if _member_fault(member, fallback) is None else None
 
 
@@ -1008,18 +1007,20 @@ def _external_only_asked(member: JudgeMemberV8, verdict: JudgeV8) -> bool:
     )
 
 
-def _unasked_false_dropped(member: JudgeMemberV8, verdict: JudgeV8) -> JudgeV8:
-    """Store an ``external_only`` false that acceptance did not ask as null.
+def _change_span_asked(verdict: JudgeV8) -> bool:
+    """Only a change to a target or an external correction needs a quote."""
+    return verdict.external_only is True or any(
+        relation.relation in _CHANGE_RELATIONS for relation in verdict.relations
+    )
 
-    Outside the asked case the field is null. A false there only denies an
-    external-only repair, which the change relation (the member repairs a target's own
-    fact) or the missing request already says, and resolution reads it as null (reads only true),
-    so the paid verdict is accepted and stored as a null would be. A
-    true there stays malformed.
-    """
-    if verdict.external_only is not False or _external_only_asked(member, verdict):
-        return verdict
-    return verdict.model_copy(update={"external_only": None})
+
+def _unasked_dropped(member: JudgeMemberV8, verdict: JudgeV8) -> JudgeV8:
+    """Store only the correction fields the accepted verdict uses."""
+    if verdict.external_only is False and not _external_only_asked(member, verdict):
+        verdict = verdict.model_copy(update={"external_only": None})
+    if verdict.change_span is not None and not _change_span_asked(verdict):
+        verdict = verdict.model_copy(update={"change_span": None})
+    return verdict
 
 
 def _citation_kept(member: JudgeMemberV8, catalog: Mapping[str, CatalogEntryV8]) -> bool:
@@ -1077,6 +1078,42 @@ def _whole_kept(
     return verdict.model_copy(update={"fidelity": _COMPLETE})
 
 
+def _revised_subject(
+    member: JudgeMemberV8, catalog: Mapping[str, CatalogEntryV8], verdict: JudgeV8,
+) -> JudgeV8:
+    """The judge contradicts the nominated person's naming fact. Different people would
+    be independent. Only the user's own words can supply the omitted confirmation."""
+    if (verdict.entities or not verdict.faithful or len(member.revises) != 1
+            or not member.entity_partition_complete or member.naming
+            or not member.correction_requested
+            or len(member.quotes) != 1 or len(member.anchors) != 2):
+        return verdict
+    owner, subject = member.anchors
+    if (owner.binding != "self" or subject.binding != "nominated" or subject.entity is None
+            or not subject.catalog_complete or subject.candidates != [subject.entity]
+            or subject.mention is not None):
+        return verdict
+    related = [(r.target, r.relation) for r in verdict.relations if r.relation != _INDEPENDENT]
+    if related != [(member.revises[0], "contradicts")]:
+        return verdict
+    head = catalog.get(member.revises[0])
+    entity = catalog[subject.entity]
+    quote, = member.quotes
+    source = catalog[quote.source]
+    if (not isinstance(head, JudgeMemoryEntryV8) or not head.naming
+            or head.about != [subject.entity, owner.entity]
+            or not isinstance(entity, JudgeEntityEntryV8) or entity.entity_type != "person"
+            or not isinstance(source, JudgeMessageEntryV8) or source.role != _USER_ROLE
+            or source.speaker is not None or source.excerpt or quote.text != source.text):
+        return verdict
+    texts = (quote.text, member.statement, head.statement)
+    if not any(n.kind == NAME and all(len(exact_name_spans(n.name, t)) == 1 for t in texts)
+               for n in entity.names):
+        return verdict
+    decision = JudgeEntityVerdictV8(slot=subject.slot, verdict=_CONFIRM, choice=None)
+    return verdict.model_copy(update={"entities": [decision]})
+
+
 def _nulls_answered(member: JudgeMemberV8, verdict: JudgeV8) -> JudgeV8:
     """Fill an asked null the rest of the reply already answers, or return it unchanged.
 
@@ -1097,7 +1134,7 @@ def _nulls_answered(member: JudgeMemberV8, verdict: JudgeV8) -> JudgeV8:
     if verdict.external_only is None and _external_only_asked(member, verdict):
         return verdict.model_copy(update={"external_only": False}) if (
             related and related <= _FOLD_RELATIONS) else verdict
-    if len(member.quotes) == 1 and (related & _CHANGE_RELATIONS or verdict.external_only is True):
+    if len(member.quotes) == 1 and _change_span_asked(verdict):
         return verdict.model_copy(update={"change_span": member.quotes[0].handle})
     return verdict
 
@@ -1359,15 +1396,13 @@ def _member_fault(member: JudgeMemberV8, verdict: JudgeV8) -> JudgeFault | None:
         return "restates_history"
     if sorted(entry.tombstone for entry in verdict.tombstones) != sorted(member.tombstones):
         return "tombstones"
-    changed = any(relation.relation in _CHANGE_RELATIONS for relation in verdict.relations)
     if verdict.external_only is None if _external_only_asked(member, verdict) else (
         verdict.external_only is True
     ):
         return "external_only"
-    if (verdict.change_span is not None) != (changed or verdict.external_only is True) or (
-        verdict.change_span is not None
-        and verdict.change_span not in {quote.handle for quote in member.quotes}
-    ):
+    if _change_span_asked(verdict) and verdict.change_span not in {
+        quote.handle for quote in member.quotes
+    }:
         return "change_span"
     if (verdict.sensitive_attribution is not None) != bool(member.sensitivity_classes):
         return "sensitive_attribution"
@@ -1427,11 +1462,12 @@ def accept_judge_batch(
             acceptance rule is named. A ``confirm`` of a slot that is not judged is dropped
             first (`_unjudged_dropped`), an ``incomplete`` statement that repeats its
             speaker's whole sentence is complete (`_whole_kept`) and an asked null the reply
-            itself answers is filled (`_nulls_answered`); a member refused only for its
-            ``entities`` or its ``external_only`` carries its ``fallback`` (`_entities_fallback`,
+            itself answers is filled (`_nulls_answered`, `_revised_subject`); a member refused for
+            ``entities`` or ``external_only`` carries its ``fallback`` (`_entities_fallback`,
             `_external_only_fallback`), read only for its last reply. An
             accepted ``confirm`` that named its nominee has its choice null, an unasked
-            ``external_only`` false is null, a relation the member's form settles is stored settled;
+            ``external_only`` false and an unused ``change_span`` are null,
+            a relation the member's form settles is stored settled;
             a compound whose subject descriptor only identifies it is atomic;
             an accepted verdict whose reason is
             over the bound or fails the copy check is kept with ``reason_readable``
@@ -1461,6 +1497,7 @@ def accept_judge_batch(
         if _excluded(verdict, constraints.get(item.member_id, NO_CONSTRAINTS)):
             outcomes.append(_refused(item.member_id, "result_schema"))
             continue
+        verdict = _revised_subject(item.member, request.catalog, verdict)
         verdict = _nulls_answered(item.member, _whole_kept(
             item.member, request.catalog, _unjudged_dropped(item.member, verdict)))
         fault = _member_fault(item.member, verdict)
@@ -1468,7 +1505,7 @@ def accept_judge_batch(
             fallback = fallen(item.member, verdict)
             outcomes.append(JudgeMemberAcceptanceV8(
                 item.member_id, None, fault, False, None if fallback is None else _settled(
-                    item.member, request.catalog, _unasked_false_dropped(item.member, fallback),
+                    item.member, request.catalog, _unasked_dropped(item.member, fallback),
                     carries),
                 _entities_shape(item.member, verdict) if fallen is _entities_fallback
                 else None))
@@ -1477,7 +1514,7 @@ def accept_judge_batch(
             JudgeMemberAcceptanceV8(
                 item.member_id,
                 _settled(item.member, request.catalog,
-                         _confirmed(_unasked_false_dropped(item.member, verdict)), carries),
+                         _confirmed(_unasked_dropped(item.member, verdict)), carries),
                 None, _reason_readable(item.member, request.catalog, verdict.reason),
             )
         ))

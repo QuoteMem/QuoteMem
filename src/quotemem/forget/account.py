@@ -158,8 +158,7 @@ class Account:
         waits = question if record.state == OPEN and record.reply is None else None
         if waits is not None and waits.waits_in_chat and not waits.preview:
             return asking(record)
-        went = record.taken or record.reply_sentences or (
-            record.changed is not None and not record.changed.words_only)
+        went = _changed(record, record.taken, record.reply_sentences)
         state: AccountState = record.reply or (
             ASKS if waits is not None and waits.preview else PARTLY if went else NOTHING)
         stop = record.stop
@@ -518,8 +517,9 @@ def close(
     open_places = tuple(left.values())
     beyond = record.unread + max(0, len(open_places) - MAX_UNITS)
     why = LeftOpen(stop=_unanswered(record)).joined(LeftOpen(stop=stop)).stop
-    did = not asks and (bool(taken) or _changed(record, own))
-    sentences, messages = view.counted(_hidden(record, taken, own) if did else ())
+    hidden = _hidden(record, taken, own) if not asks else ()
+    sentences, messages = view.counted(hidden)
+    did = not asks and _changed(record, taken, sentences)
     clean = not open_places and not beyond and why is None and not checking
     account = Account(
         ASKS if asks else (FORGOTTEN if clean else PARTLY) if did else NOTHING, why, record.changed,
@@ -656,8 +656,8 @@ def _reason(record: ForgetRequestV1, left: Sequence[LeftV1], kept: Sequence[Left
     want of room is no failure: the reply counts it."""
     if failed:
         return UNFINISHED
-    if record.answer is not None:
-        return NOTHING_MATCHED  # What they picked was gone before.
+    if record.answer is not None or record.replies_only and not left:
+        return NOTHING_MATCHED
     if offered:
         return UNDECIDED
     ballots = [_ballots(unit) for unit in record.units]
@@ -675,12 +675,11 @@ def _ballots(unit: UnitV1) -> tuple[EffectAnswer, ...]:
     return basis.effect if basis and (basis.ruled or basis.effect) else unit.votes
 
 
-def _changed(record: ForgetRequestV1, own: Sequence[QuoteSpanV1]) -> bool:
-    """Whether a reader finds something otherwise beside the request's own words."""
-    changed = record.changed
-    return changed is not None and bool(
-        changed.taken or changed.reworded or changed.earlier
-        or subtract_spans(changed.withheld, own))
+def _changed(record: ForgetRequestV1, taken: Collection[int], sentences: int) -> bool:
+    """Only a memory change or words beyond the request and its replies count."""
+    if record.changed is None:
+        return bool(taken or sentences)
+    return not record.changed.words_only or bool(sentences and not record.replies_only)
 
 
 def _hidden(record: ForgetRequestV1, taken: Collection[int],

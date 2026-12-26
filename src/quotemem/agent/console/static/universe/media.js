@@ -473,13 +473,16 @@
     return box;
   }
 
+  /* Keep the last count until a fresh one arrives. A context change clears every warning. */
+  let overviewRead = 0;
   async function overview(node) {
-    const ctx = context();
-    node.textContent = "";
-    if (!ctx.current()) { return; }
+    const ctx = context(), read = ++overviewRead;
+    if (!ctx.current()) { node.textContent = ""; return; }
     try {
       const data = await ctx.index([]);
-      if (data.asking) { node.textContent = tn("media.asking", data.asking); }
+      if (read === overviewRead) {
+        node.textContent = data.asking ? tn("media.asking", data.asking) : "";
+      }
     } catch (error) { /* The memory and subject panels report availability. */ }
   }
 

@@ -131,9 +131,11 @@ async def answered(app: ASGIApp, scope: Scope, receive: Receive, send: Send, *,
             if entry.passed_on is None or entry.passed_on != entry.status \
                     or kept.failure is not None or kept.counts:
                 path = cast(str, scope["path"])
+                client = None if path.startswith("/console") else caller(scope)
                 service_log.request(
                     kept, method=cast(str, scope["method"]), route=path,
-                    tool=CONSOLE_CLIENT if path.startswith("/console") else caller(scope).tool,
+                    tool=CONSOLE_CLIENT if client is None else client.tool,
+                    tool_version=client.version if client and client.named else None,
                     status=entry.status, code=code,
                     ms=round((time.monotonic() - started) * 1000), settling=settling())
     return code

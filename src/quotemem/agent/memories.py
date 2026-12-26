@@ -55,7 +55,7 @@ from quotemem.api.memory_list import (
 )
 from quotemem.core.clock import now_ms
 from quotemem.core.errors import QuoteMemError
-from quotemem.core.platform_files import open_private_file
+from quotemem.core.platform_files import open_private_file, sync_descriptor
 from quotemem.core.query import ScopeV1
 from quotemem.core.terminal import notice, printable
 from quotemem.core.time_zone import wall_clock
@@ -496,6 +496,8 @@ def write_private(path: Path, content: str | bytes) -> None:
             with os.fdopen(descriptor, "wb") as stream:
                 descriptor = -1
                 stream.write(data)
+                stream.flush()
+                sync_descriptor(stream.fileno())
             os.replace(staged, path)
         except BaseException:
             if descriptor >= 0:
@@ -511,12 +513,16 @@ def write_private(path: Path, content: str | bytes) -> None:
     follow = 0 if there is not None and stat.S_ISLNK(there.st_mode) else os.O_NOFOLLOW
     descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | follow, 0o600)
     try:
-        if stat.S_ISREG(os.fstat(descriptor).st_mode):
+        regular = stat.S_ISREG(os.fstat(descriptor).st_mode)
+        if regular:
             os.fchmod(descriptor, 0o600)
             os.ftruncate(descriptor, 0)
         with os.fdopen(descriptor, "wb") as stream:
             descriptor = -1
             stream.write(data)
+            if regular:
+                stream.flush()
+                sync_descriptor(stream.fileno())
     finally:
         if descriptor >= 0:
             os.close(descriptor)

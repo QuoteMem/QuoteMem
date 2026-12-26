@@ -297,7 +297,7 @@
   function memoryCard(id, memories, onChip, note) {
     var memory = listed(id, memories);
     var status = String(memory.status || "current");
-    var subjects = Array.isArray(memory.subjects) ? memory.subjects.slice(0, 4) : [];
+    var subjects = Array.isArray(memory.subjects) ? memory.subjects : [];
     var meta = [];
     if (typeof memory.day === "string" && memory.day) {
       meta.push(el("span.assist-mem-day", { text: t("assist.said_on", { date: memory.day }) }));

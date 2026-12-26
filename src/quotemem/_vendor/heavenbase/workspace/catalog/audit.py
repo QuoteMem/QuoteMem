@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from itertools import islice
 from tempfile import SpooledTemporaryFile
 
-from heavenbase.utils import Any, Dict, Generator, Iterable, Iterator, List
+from heavenbase.utils import Any, Callable, Dict, Generator, Iterable, Iterator, List
 
 from ...backends.base import accepts_keyword
 from ...execution.contracts import RowOp
@@ -24,6 +24,15 @@ class _CatalogAuditService:
 
     def __init__(self, workspace: Any):
         self.workspace = workspace
+        self.row_progress: Callable[[int], None] | None = None
+
+    def _audit_rows(self, entity_id: str) -> Iterator[dict[str, Any]]:
+        """Report each page after the audit has consumed its rows under the workspace lock."""
+        store = self.workspace._row_store
+        for page in store.iter_row_pages(entity_id, batch_size=_RECONCILE_PAGE, held=True):
+            yield from page
+            if self.row_progress is not None:
+                self.row_progress(len(page))
 
     def participating_entity_ids(self) -> List[str]:
         """Return user entity ids whose rows publish a Catalog row."""
@@ -46,7 +55,7 @@ class _CatalogAuditService:
             entity_cls = ws.entities[entity_id]
             schema = entity_cls.schema()
             mode = ws._catalog.mode(entity_id)
-            for row in ws._row_store.universe(entity_id).rows():
+            for row in self._audit_rows(entity_id):
                 data = dict(row)
                 ws._materializer.materialize(entity_cls, data)
                 object_id = data.get(schema.pk_name)
@@ -86,7 +95,7 @@ class _CatalogAuditService:
     def rows_by_id(self) -> Dict[str, Dict[str, Any]]:
         """Return current Catalog rows keyed by object_id."""
         rows: Dict[str, Dict[str, Any]] = {}
-        for row in self.workspace._row_store.universe(Catalog.schema().entity_id).rows():
+        for row in self._audit_rows(Catalog.schema().entity_id):
             object_id = row.get("object_id")
             if object_id is not None:
                 rows[object_id] = row

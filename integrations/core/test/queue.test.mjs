@@ -177,6 +177,48 @@ test('locks: exclusive, stale owners broken, released only by the owner', async 
 
 // ------------------------------------------------------------ the queue
 
+test('queue: flush the complete job before publishing it and acknowledging the turn', async (t) => {
+  const settings = await testSettings(DOWN_URL, newDir());
+  const queue = new DiskQueue(settings, memoryLog());
+  const job = addJob(settings, 'S', 1);
+  const { fsyncSync, renameSync } = fs;
+  const events = [];
+  const identity = ({ dev, ino, size }) => [dev, ino, size];
+  t.mock.method(fs, 'fsyncSync', (fd) => {
+    fsyncSync(fd);
+    const stat = fs.fstatSync(fd, { bigint: true });
+    if (stat.isFile()) events.push(['flush', ...identity(stat)]);
+    else if (stat.isDirectory()) events.push(['folder', stat.dev, stat.ino]);
+  });
+  t.mock.method(fs, 'renameSync', (from, to) => {
+    renameSync(from, to);
+    if (path.dirname(to) === queue.dir) events.push(['publish', ...identity(fs.statSync(to, { bigint: true }))]);
+  });
+  assert.equal(queue.enqueue([job]), 1);
+  const [entry] = queue.entries();
+  const saved = identity(fs.statSync(entry.file, { bigint: true }));
+  const dir = fs.statSync(queue.dir, { bigint: true });
+  const expected = [['flush', ...saved], ['publish', ...saved]];
+  if (process.platform !== 'win32') expected.push(['folder', dir.dev, dir.ino]);
+  assert.deepEqual(events, expected);
+});
+
+test('queue: a failed flush leaves the job unpublished and available for retry', async (t) => {
+  const settings = await testSettings(DOWN_URL, newDir());
+  const queue = new DiskQueue(settings, memoryLog());
+  const job = addJob(settings, 'S', 1);
+  const flush = t.mock.method(fs, 'fsyncSync', () => {
+    throw Object.assign(new Error('flush failed'), { code: 'EIO' });
+  });
+  assert.throws(() => queue.enqueue([job]), { code: 'EIO' });
+  assert.deepEqual(fs.readdirSync(queue.dir), []);
+  flush.mock.restore();
+  assert.equal(queue.enqueue([job]), 1);
+  assert.equal(queue.enqueue([job]), 0);
+  const [entry] = queue.entries();
+  assert.equal(JSON.parse(fs.readFileSync(entry.file, 'utf8')).request_id, job.request_id);
+});
+
 test('queue: concurrent writers in several processes, FIFO per writer, dedupe by request id', async () => {
   const stateDir = newDir();
   const writer = (n) => `
@@ -1687,7 +1729,9 @@ test('still mentioned: an in-chat forget keeps the memories sealed, then names t
   const queue = new DiskQueue(settings, memoryLog());
   const given = async (row) => {
     await queue.addChatForgets(core.chatForgetsOf({ agent: { forgets: [{ request: 'my zebra', status: 'forgotten', forgotten: 1, ...row }] } }));
-    assert.doesNotMatch(readable(settings), /fact|zebra|m-Tea/, 'no statement, request or id readable on disk');
+    // A short word can occur by chance inside the sealed base64 payload.
+    assert.doesNotMatch(readable(settings), /\bfact\b|\bzebra\b|m-Tea|x{20}/,
+      'no statement, request or id readable on disk');
     const taken = await queue.takeChatForgets();
     assert.deepEqual(await queue.takeChatForgets(), []);
     return { taken, note: core.chatForgetNote(taken) };
@@ -2134,12 +2178,16 @@ test('flusher: the first try that fails for a reason leaves a warning with the j
   assert.deepEqual(warnings().map(({ event, code, req }) => [event, code, req]), [['retry', 'other', 'bcdfghjkmn']]);
 });
 
-test('flusher: after an outage, a hook that reaches the service makes the waiting jobs due at once; a job the service held back keeps its time', async () => {
+test('flusher: after an outage, a hook that reaches the service makes the waiting jobs due at once; a job the service held back keeps its time', async (t) => {
   const down = await stubServer({});
   const port = down.port;
   await down.close();
   const settings = await testSettings(`http://127.0.0.1:${port}`, newDir(), { retryBaseMs: 600_000, flusherMaxWaitMs: 1000 });
   const queue = new DiskQueue(settings, memoryLog());
+  // A success before the refusal and one after it can share the very same millisecond.
+  const now = Date.now();
+  const clock = t.mock.method(Date, 'now', () => now);
+  queue.noteContact();
   queue.enqueue([addJob(settings, 'S', 1), addJob(settings, 'S', 2)]);
   assert.equal(await runFlusher(settings, memoryLog()), 'waiting', 'refused: the retry is minutes away');
   const job = JSON.parse(fs.readFileSync(queue.entries()[0].file, 'utf8'));
@@ -2154,6 +2202,7 @@ test('flusher: after an outage, a hook that reaches the service makes the waitin
   assert.equal(up.of('/memory/add').length, 0);
   // A hook's search was answered: both batches go now, in order, under their ids.
   queue.noteContact();
+  clock.mock.restore();
   assert.equal(await runFlusher(settings, memoryLog()), 'empty');
   assert.deepEqual(up.of('/memory/add').map((r) => r.body.messages[0].content), ['fact 1', 'fact 2']);
   assert.equal(up.of('/memory/add')[0].body.request_id, job.request_id);

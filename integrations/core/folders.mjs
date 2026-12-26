@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
+import { removeFile, writableFolder } from './files.mjs';
 import { noRoom } from './format.mjs';
 import { sameService } from './listener.mjs';
 import { readJson, writeFileAtomic } from './lock.mjs';
@@ -60,7 +61,14 @@ export function stateFolders(own, env) {
     const dir = readJson(path.join(listed, name))?.dir;
     if (typeof dir === 'string' && path.isAbsolute(dir)) add(dir);
   }
-  return [...dirs];
+  // Count each queue once. Keep the original paths for callers that refuse to remove
+  // files through a link.
+  const folders = new Map();
+  for (const dir of dirs) {
+    const real = writableFolder(dir);
+    if (!folders.has(real)) folders.set(real, dir);
+  }
+  return [...folders.values()];
 }
 
 // A batch queued for less than this is on its way.
@@ -76,7 +84,7 @@ function notSent(job) {
   if (NOT_SENT[why]) return NOT_SENT[why];
   if (why.startsWith('listener')) return 'The program on the service\'s port is not shown to be this user\'s QuoteMem. `quotemem doctor` says more.';
   if (Number(job.unreachableAt) > 0) return 'The service did not answer. `quotemem status` shows whether it runs.';
-  return why ? `The service did not take them (${why}).` : 'Nothing has sent them yet; the next chat does.';
+  return why ? `The service did not take them (${why}).` : 'Nothing has sent them yet.';
 }
 
 // So much is written to see whether a folder takes what a chat or a message needs.
@@ -84,14 +92,14 @@ const TRIED_BYTES = 1 << 16;
 
 // The code of the error with which a folder refuses a new file, or null.
 function refusal(dir) {
-  const file = path.join(dir, `.tried-${process.pid}`);
+  const file = path.join(writableFolder(dir), `.tried-${process.pid}`);
   try {
     fs.writeFileSync(file, Buffer.alloc(TRIED_BYTES), { mode: 0o600 });
     return null;
   } catch (error) {
     return error.code === 'ENOENT' ? null : error.code ?? error.name;
   } finally {
-    try { fs.rmSync(file, { force: true }); } catch { /* the folder refuses that too */ }
+    try { removeFile(file); } catch { /* the folder refuses that too */ }
   }
 }
 
@@ -131,7 +139,9 @@ export function queuedLine(own, env, now = Date.now()) {
   if (waiting.length === 0) return null;
   const oldest = waiting.reduce((first, job) => (job.created < first.created ? job : first));
   const many = waiting.length === 1 ? '1 part of a conversation waits' : `${waiting.length} parts of conversations wait`;
-  return `${many} in the plugins\' queue since ${new Date(oldest.created).toISOString()}. ${notSent(oldest)} They are kept and sent again by themselves.`;
+  const since = new Date(oldest.created).toISOString();
+  return `${many} in the plugins' queue since ${since}. ${notSent(oldest)} `
+    + 'Check the store, user and credential in the plugin settings.';
 }
 
 /**
@@ -141,7 +151,7 @@ export function queuedLine(own, env, now = Date.now()) {
 export function noteUserScope(env, { stateDir, url }, perSender) {
   const file = path.join(stateDir, USER_SCOPE);
   try {
-    if (!perSender) fs.rmSync(file, { force: true });
+    if (!perSender) removeFile(file);
     else if (listStateFolder(env, stateDir)) writeFileAtomic(file, JSON.stringify({ url, at: Date.now() }));
   } catch {
     // Only the doctor's advice is missing.

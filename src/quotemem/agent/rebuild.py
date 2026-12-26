@@ -1206,6 +1206,7 @@ async def replay(
             service.routes, transport=async_transport,
         ),
         measurement=None, inspection=None,
+        start_settings=service.forget_settings,
         controller_factory=service.store.capturing(serving_controller_factory()),
     )
     try:

@@ -44,6 +44,7 @@ from quotemem.core.forget_match import (
     asked_by,
     asks_name,
     chain_ties,
+    clauses,
     command_body,
     direct_user_tie,
     name_only,
@@ -945,6 +946,7 @@ def only_denies(statement: str, clause: str) -> bool:
 
 
 _FIELD_OWNER: Final = "The user's "
+_SPOKEN_OWNER: Final = "my "
 _NEW_FIELD: Final = "new "
 _OLD_FIELD: Final = "old "
 _ASSIGNS: Final = " is "
@@ -968,9 +970,25 @@ def field_assignment(text: str) -> tuple[str, str, str] | None:
     if not sep or not subject.startswith(_FIELD_OWNER):
         return None
     field = subject[len(_FIELD_OWNER):]
-    if not field or "'s " in field or "’s " in field:
+    if not field:
         return None
     return field, current, prior
+
+
+def prior_assignment(sentence: str) -> tuple[str, str] | None:
+    """The complete assignment a correction denies and the words it affirms."""
+    pair = contrast_tail(sentence)
+    if not pair:
+        return None
+    head, prior = pair
+    head = head.removesuffix(".")
+    subject, link, value = head.partition(_ASSIGNS)
+    if (not value or not prior or folded(value) == folded(prior) or negated(head)
+            or len(clauses(head, min_terms=0)) != 1):
+        return None
+    if subject.casefold().startswith(_SPOKEN_OWNER):
+        subject = _FIELD_OWNER + subject[len(_SPOKEN_OWNER):]
+    return subject + link + prior, head
 
 
 def assigns_only(text: str, value: str) -> bool:
@@ -1002,6 +1020,12 @@ def given_value(text: str, field: str, told: str) -> tuple[int, int] | None:
         if content_terms(lead.removesuffix(link.rstrip())) <= content_terms(label):
             return start, spans[-1][2]
     return None
+
+
+def assignment_link(label: str, gap: str) -> bool:
+    """Whether the words just before a separate value end in the assignment itself."""
+    return folded(label + gap).endswith(_field_prefixes("")) and (
+        not gap.strip() or folded(gap) in _field_prefixes(""))
 
 
 def leaves_assignment(suffix: str) -> bool:
@@ -1110,8 +1134,8 @@ class ValueList:
                 return None
         if not self.label:
             return field if prior else None
-        if self.label.startswith("my "):
-            return field if self.label == "my " + field.casefold() else None
+        if self.label.startswith(_SPOKEN_OWNER):
+            return field if self.label == _SPOKEN_OWNER + field.casefold() else None
         if self.inclusive and any(
                 token_contained(self.label + "是" + current, quote) for quote in quotes):
             return field
@@ -1153,10 +1177,11 @@ class ValueList:
             return True
         if assignment := self._assignment(text):
             field, current, prior = assignment
-            if field in fields or self.label == "my " + field.casefold():
+            if field in fields or self.label == _SPOKEN_OWNER + field.casefold():
                 return any(value.casefold() in self.values for value in (current, prior))
         return any(token_contained(owner + field + _ASSIGNS + value, text)
-                   for field in fields for owner in (_FIELD_OWNER, "my ") for value in self.values)
+                   for field in fields for owner in (_FIELD_OWNER, _SPOKEN_OWNER)
+                   for value in self.values)
 
 
 def _kept_value(value: str) -> tuple[str, ...]:
@@ -1556,9 +1581,11 @@ def _kin_word(word: str) -> bool:
             or (word.endswith("s") and word[:-1] in _KIN))
 
 
-def kin_word(word: str) -> bool:
+def kin_word(word: str, *, singular: bool = False) -> bool:
     """Whether a word names a tie to someone or a kind of animal ("儿子", "friend"): never a
-    name (`_kin_word`)."""
+    name (`_kin_word`). The singular form requires one base noun."""
+    if singular:
+        return word.casefold() in _KIN or word in _HAN_KIN
     return _kin_word(word)
 
 

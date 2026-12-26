@@ -432,39 +432,3 @@ def _check_entity_name(row: Mapping[str, Any], *, latest: RowLookup) -> None:
         naming[index]["entity_id"], naming[index]["name"], naming[index]["name_kind"],
     ) != (row["entity_id"], row["name"], row["name_kind"]):
         raise QuoteMemError("parity_mismatch", "A name row is one annotation of its head")
-
-
-def row_anchors(kind: str, row: Mapping[str, Any]) -> frozenset[str]:
-    """Return the entities one NL row is anchored to.
-
-    These key the Writer's entity generations: a write that touches the row
-    invalidates every nomination cache of these entities. A memory is anchored
-    by its primary entity, a version by its snapshot's anchors, an about link
-    by its target, a name or a tombstone by its entity, a candidate by its
-    primary entity and an Evidence part by its SDK bindings.
-
-    Args:
-        kind (str): The row's kind.
-        row (Mapping[str, Any]): The row's strict JSON image.
-
-    Returns:
-        frozenset[str]: Its anchors, ``user`` included; empty for other kinds.
-    """
-    if kind == "item":
-        anchors: set[str] = {row["entity_id"]}
-    elif kind == "revision":
-        snapshot = row["snapshot"]
-        anchors = {snapshot["entity_id"], *snapshot["about_entity_ids"]}
-    elif kind == "link":
-        anchors = {row["target_key"]} if row["link_type"] == "about_entity" else set()
-    elif kind == "entity":
-        anchors = {row["object_id"]}
-    elif kind in {"entity_name", "candidate"}:
-        anchors = {row["entity_id"]}
-    elif kind == "tombstone":
-        anchors = {row["entity_id"], *row["about_entity_ids"]}
-    elif kind == "evidence":
-        anchors = {binding["entity_id"] for binding in row["entity_bindings"] or ()}
-    else:
-        anchors = set()
-    return frozenset(anchor for anchor in anchors if anchor)

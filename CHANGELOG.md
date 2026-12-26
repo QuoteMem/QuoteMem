@@ -4,6 +4,144 @@ All notable changes to QuoteMem are listed here. Dates are UTC.
 
 ## Unreleased
 
+## 0.6.8 - 2026-12-26
+
+**In our large-store test, 0.6.8 halved the time to forget 100 memories.
+Confirmed selections resume after a restart.**
+
+### Before you update
+
+- From **0.6.1 or later**, stop the service, update QuoteMem and start it
+  again with your data folder in place. You do not need `quotemem rebuild`.
+  Once 0.6.8 has used the folder, do not open it with an older release.
+  From **0.6.0 or earlier**, [start fresh](docs/service.md#start-fresh).
+- If you come from 0.6.5 or earlier, also read
+  [Before you update](#before-you-update-2) of 0.6.6.
+- Update the plugins separately. See
+  [Update QuoteMem](docs/agents.md#update-quotemem).
+
+### Large stores and long requests
+
+- Right after a start, forgetting 100 of 18,000 memories took 291 seconds
+  instead of 582 on our test server. A save beside it was accepted after 18
+  seconds instead of 32, retries included. These are medians of four runs.
+- Forgetting several memories takes less time when they share messages.
+  Saves during long deletions reuse startup checks and may still need a retry.
+- Large forget requests apply approved changes in batches. Large deletions
+  use smaller plans.
+- Confirmed selections resume after a restart. QuoteMem tells you when it
+  will retry a message check and how to resume a stalled request.
+- QuoteMem can read a sentence split across stored parts and resume saved
+  votes after a restart. It may ask you to retry while a message is still
+  being saved.
+- Plugins and the pages show the progress of a long start, in English and
+  Chinese, and keep new messages in order until the store is open.
+- The full check of a large store is faster and still reads every row.
+- A long full check reports progress from its first rows on, so the launcher
+  keeps waiting instead of giving up after a minute.
+- Saves that wait for a forget continue as soon as it ends.
+
+### Forgetting
+
+- Conversation previews count other conversations with the same words.
+  Each forget receipt explains what that request hid.
+- When you delete source messages, QuoteMem also hides a fact you asked
+  to forget if those messages identify it unambiguously.
+- Facts kept after a forget now retain their time phrases when repeated.
+- A split vote leaves a choice between people with the same name open.
+- Four readers can agree to forget one field across languages.
+- A short answer to a forget question no longer becomes a memory.
+  A repeated value stays with its field when you ask to forget it.
+- Hiding only a forget request and its replies now reports no match.
+- Fast review checks that a quote backs up news beside a forget request.
+- An extra quote about a change no longer blocks an unrelated fact.
+- Forget settings now apply at startup.
+- A correction keeps the new value and no longer brings back a forgotten one.
+- When you delete one memory, a held request about it no longer shows its text.
+- Another person's habit stays when a forgotten detail had the same time.
+- Forgetting a person also hides one misspelling of the name in a quote.
+
+### Privacy data
+
+- Privacy checks recognize adjacent labelled values. Forget replies warn
+  when a recognizable value may still be visible after its label is hidden.
+- Removing kept values warns when a pending forget could delete memories.
+- An interrupted read no longer holds up confirmed removal of kept values
+  once no request needs it.
+
+### Saving, importing and backups
+
+- An accepted Add waits for a running forget before retrying.
+- Waiting saves can no longer restore a deleted user. Imports resume sooner
+  and skip conversations forgotten while the import was running.
+- Memories are stored in English more reliably. When a translation cannot be
+  accepted, the original wording stays.
+- Facts are kept when a quote names a speaker or relative the model did not
+  list, and when a review shows that a relationship has ended.
+- Chat imports skip hidden messages even without dates. QuoteMem asks before
+  treating a repeated field as an answer.
+- Dataset names must contain more than invisible characters or blank cells.
+- QuoteMem writes a save or a forget to disk before it reports it as done.
+- Backups can follow a photo to its updated memory when the store is quiet.
+- The service closes idle uploads while allowing active ones to finish.
+
+### Plugins and setup
+
+- QuoteMem learns from the replies of each chat model how to turn thinking
+  off, also when setup keeps the provider's default.
+- Plugins tell the model once per chat that saving is automatic, so it stops
+  offering to write copies.
+- On Windows, waiting messages reach their store when its path is written in
+  another case.
+- Apps using the hook SDK can offer memory tools and show forget results
+  and choices in the order they appear in the prompt context.
+- Setup reads UTF-8 settings of agents and desktop apps with a byte order
+  mark and leaves those files untouched if it cannot decode them.
+- Asking for the help of `quotemem delete-user` leaves plugin history alone.
+- On Windows, startup waits for a busy service file.
+- Setup and uninstall check for files left behind and let you retry.
+- Plugins retry marking a forget request for delivery after a disk error.
+- Homebrew upgrades keep the Node link when the stable path is available.
+- Local embeddings work when the server announces `localhost`. On a minimal
+  Ubuntu, QuoteMem names the package that the local server needs.
+- Plugins write queued messages, forget requests and settings to disk before
+  they report them saved.
+- Plugins send waiting messages again as soon as the service answers.
+- Waiting saves and forgets continue after the service changes its port, also
+  on Windows when a path is written in other letter case.
+- Waiting turns keep the account, user and age limit of their own plugin.
+- `quotemem doctor` checks every settings file that setup wrote and gives the
+  repair command. It names missing model files and refused API requests.
+- Removing QuoteMem from Cursor names the rule that you copied by hand.
+
+### Pages and place models
+
+- Original text shows whether a message is being read, waits (and why) or is
+  held for you. **No memory** appears only after the reading is complete.
+- Animals you mention are shown as animals. Many stood in the city as a
+  signpost and were listed as "Other".
+- Pets look and sound like the species your memories name. A species without
+  a figure of its own gets a neutral one.
+- Choose the figure of a person or a pet from small pictures on their card.
+- Place models accept camera JPEGs with embedded thumbnails.
+- The console waits before retrying busy reads and keeps photo reminders
+  visible during refresh. Open import panels notice command-line imports.
+- With tens of thousands of memories, lists read only what they show. Links
+  open one row, and long conversations keep their place while loading.
+- Assistant cards show all known subject names. Free walk explains which
+  controls need a keyboard.
+
+### Reports and settings
+
+- Reports flag database damage, incomplete forgets, local model exits and
+  spending records that could not be read or saved.
+- Reports keep the progress of a slow start, the time of the first search and
+  the plugin versions, and say how many plugin messages still wait.
+- Reports distinguish local and remote model failures in the same request.
+- The private service log records failed forget checks with their request id.
+- Call limits keep their exact whole numbers. Settings explain more conflicts.
+- Updated the guides to forget choices, receipts and plugin privacy.
+
 ## 0.6.7 - 2026-12-26
 
 **0.6.7 forgets just the part you name, and asks the provider far less often
@@ -16,7 +154,7 @@ when you forget many memories at once.**
   Once 0.6.7 has used the folder, do not open it with an older release.
   From **0.6.0 or earlier**, [start fresh](docs/service.md#start-fresh).
 - If you come from 0.6.5 or earlier, also read
-  [Before you update](#before-you-update-1) of 0.6.6.
+  [Before you update](#before-you-update-2) of 0.6.6.
 - Update the plugins separately. See
   [Update QuoteMem](docs/agents.md#update-quotemem).
 

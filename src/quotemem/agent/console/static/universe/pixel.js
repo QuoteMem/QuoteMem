@@ -390,6 +390,11 @@ function drawArt(g, rows, hue, patch = PX.paper) {
   });
 }
 export const PIXEL_ART = Object.freeze({
+  paw: [
+    "............", "............", "....HHHH....", "..HHHHHHHH..", ".HHHppppHHH.",
+    ".HHHppppHHH.", ".HppHHHHppH.", ".HppHppHppH.", ".HHHppppHHH.", ".HHppppppHH.",
+    ".HHppHHppHH.", "..HHHHHHHH..", "....HHHH....", "...eeeeee...", "............", "............",
+  ],
   cat: [
     "............", "............", "...H....H...", "...HH..HH...", "...HHHHHH...", "...HkHHkH...",
     "...HHppHH...", "....HHHH....", "...HHHHHH.H.", "..HHHPPHH.H.", "..HHHPPHHHH.", "..HHHHHHHH..",
@@ -466,17 +471,6 @@ export const PIXEL_ART = Object.freeze({
     ".....ee.....", "....eeee....", "............", "............",
   ],
 });
-
-/* A pet: cat-like, dog-like, rabbit or bird, chosen by id (sitting up, so it stands as tall as
-   the other figures). */
-const PET_KINDS = Object.freeze(["cat", "dog", "rabbit", "bird"]);
-function drawPet(g, h, coat) {
-  const kind = PET_KINDS[h % 4];
-  const patch = [PX.paper, PX.earth, PX.stoneLight][(h >>> 2) % 3];
-  drawArt(g, PIXEL_ART[kind], coat, patch === coat ? PX.paper : patch);
-}
-/* The species this look draws for a pet (lookFor: the id's hash mod 12, then drawPet's mod 4). */
-export function petSpecies(id) { return PET_KINDS[(idHash(id) % 12) % 4]; }
 
 /* The other subject types, one or two pictures each (in the type's hue). */
 export const THING_ART = Object.freeze({
@@ -560,7 +554,13 @@ function lookFor(type, id, hue, hero, figure = (free) => free) {
     const shape = figure(personTraits(hh, false).shape);
     return { key: "person:" + hh + ":" + shape + hue, draw: (g) => drawHuman(g, hh, hue, false, shape) };
   }
-  if (type === "pet") { const hh = h % 12; return { key: "pet:" + hh + hue, draw: (g) => drawPet(g, hh, hue) }; }
+  if (type === "pet") {
+    const pick = figure((h >>> 2) % 3);
+    const kind = pick?.species || "paw";
+    const patch = [PX.paper, PX.earth, PX.stoneLight][pick?.index ?? 0];
+    return { key: "pet:" + kind + patch + hue,
+      draw: (g) => drawArt(g, PIXEL_ART[kind], hue, patch === hue ? PX.paper : patch) };
+  }
   const known = ["place", "organization", "project", "group", "activity", "object", "event"].includes(type) ? type : "other";
   const hh = h % 2;
   return { key: known + ":" + hh + hue, draw: (g) => drawThing(g, known, hh, hue) };

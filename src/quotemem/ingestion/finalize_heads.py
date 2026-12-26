@@ -46,7 +46,7 @@ from quotemem.store.row_cache import (
     membership_key,
     note_unprovable_read,
 )
-from quotemem.store.scope_evidence import EvidenceBinding, RowElement, memoize_evidence_binding
+from quotemem.store.scope_evidence import EvidenceBinding, RowElement
 from quotemem.store.writer import Writer
 
 
@@ -72,7 +72,7 @@ _SUM_MODULUS = 1 << 256
 def support_headers(
     writer: Writer, reader: IndexedReader, query: FinalizeEvidenceQuery,
 ) -> tuple[FinalizeSourceHeaderV1, ...]:
-    """Return exactly the rows ``finalize_evidence_page`` pages return, as headers, in its order.
+    """Return the eligible Evidence headers in support order.
 
     They are selected from the scope's header index
     (``ScopeEvidenceIndex.snapshot``), current as of a token read during this
@@ -91,10 +91,6 @@ def support_headers(
     if any(header.tenant_id != query.tenant_id for header in headers):
         raise QuoteMemError("schema_invalid", "Invalid stored finalize Evidence header")
     return headers
-
-
-_KNOWN = cast(EvidenceBinding, (None, "", -1, -1))
-"""Placeholder of a row whose binding the caller already holds."""
 
 
 def evidence_element(writer: Writer, digest: ContentBindingDigest) -> int:
@@ -179,14 +175,16 @@ def evidence_bindings(
     check before this function reports the changed rows.
     """
     memo = writer.binding_memo()
-    found: list[EvidenceBinding | None] = []
-    for header in headers:
+    found: list[EvidenceBinding | None] = [None] * len(headers)
+    missing: list[int] = []
+    for index, header in enumerate(headers):
         if header.object_id in known:
-            found.append(_KNOWN)
             continue
         memoized = memo.lookup(("row-binding", header.object_id))
-        found.append(None if memoized is MISSING else cast(EvidenceBinding, memoized))
-    missing = [index for index, value in enumerate(found) if value is None]
+        if memoized is MISSING:
+            missing.append(index)
+        else:
+            found[index] = cast(EvidenceBinding, memoized)
     for first in range(0, len(missing), MAX_PAGE_SIZE):
         chunk = missing[first:first + MAX_PAGE_SIZE]
         token = writer.storage_epoch
@@ -200,17 +198,20 @@ def evidence_bindings(
             )) != header:
                 raise QuoteMemError("stale_evidence",
                                     "Finalize Evidence changed during its header scan")
-            found[index] = memoize_evidence_binding(
-                writer, memo, token, row.object_id, partial(row.model_dump, mode="json"))
+            value = EvidenceBinding.read(
+                writer, row.object_id, partial(row.model_dump, mode="json"))
+            value.store(memo, token)
+            found[index] = value
     result: list[ContentBindingDigest | None] = []
     for header, value in zip(headers, found, strict=True):
-        if value is _KNOWN:
+        if value is None and header.object_id in known:
             result.append(None)
             continue
-        if value is None or (value[2], value[3]) != (header.byte_start, header.byte_end):
+        if value is None or (value.byte_start, value.byte_end) != (
+                header.byte_start, header.byte_end):
             raise QuoteMemError("stale_evidence",
                                 "Finalize Evidence changed during its header scan")
-        result.append(value[1])
+        result.append(value.digest)
     return tuple(result)
 
 

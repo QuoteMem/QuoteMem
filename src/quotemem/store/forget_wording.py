@@ -206,11 +206,6 @@ class OwnerWording(ForgetOwnerBase):
         return tuple(word for word in keywords if word not in dropped)
 
 
-# The module's own helpers, imported after the class: the module imports this one
-# just before it defines its class (an import cycle that runs in either order).
-from quotemem.store.forget_run import _contrast_values, _Forgotten, _probe, _quoted_text, _reach
-
-
 def projected_support(
     txn: TxnRows, snapshot: MemorySnapshotV2, wording: ForgetRewordV1, forgotten: _Forgotten,
 ) -> bool:
@@ -536,3 +531,7 @@ def _breed_group(txn: TxnRows, snapshot: MemorySnapshotV2,
              for start, end in existence_leads(text, reworded, attributed[1],
                                                attributed[0]) or ()}
     return bool(keys) and keys <= leads
+
+
+# The other module imports the definitions above.
+from quotemem.store.forget_run import _contrast_values, _Forgotten, _probe, _quoted_text, _reach

@@ -42,8 +42,8 @@ static class QuoteMemLauncher
     const int CouldNot = 1;
     // The highest of launch.pyw's exit codes (4: the setup page found no browser window).
     const int LastCode = 4;
-    // One start's wait and its poll (START_WAIT_MS and pollMs in integrations/cli/open.mjs).
-    const int StartWaitSeconds = 60;
+    // Only repeated crashes of the launcher count against this limit.
+    const int StartAttempts = 3;
     const int PollMs = 500;
     // A log line is tried this often, so it costs a start less than one poll.
     const int NoteTries = 5;
@@ -76,13 +76,9 @@ static class QuoteMemLauncher
         start.UseShellExecute = false;
         start.WorkingDirectory = root;
         // A start says what the service's own state is, so one whose pythonw.exe was ended is
-        // run again, as launch.pyw does with node.exe: every run waits until the same end.
+        // run again, as launch.pyw does with node.exe.
         bool starts = clicked ? Starts("launch") : Starts(args[0]);
-        DateTime end = DateTime.UtcNow.AddSeconds(StartWaitSeconds);
-        if (starts)
-            start.EnvironmentVariables["QUOTEMEM_START_DEADLINE"] =
-                ((long)(end - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalMilliseconds)
-                .ToString(CultureInfo.InvariantCulture);
+        int attempts = 0;
         try
         {
             for (;;)
@@ -97,7 +93,7 @@ static class QuoteMemLauncher
                 // pythonw.exe was ended from outside (TerminateProcess gives -1) or crashed: it
                 // gave no result, and such a code is never passed on.
                 if (code >= 0 && code <= LastCode) return code;
-                bool again = starts && DateTime.UtcNow < end;
+                bool again = starts && ++attempts < StartAttempts;
                 string log = Note(string.Format(CultureInfo.InvariantCulture,
                     "-- pythonw.exe gave no result (exit 0x{0:X8}: another program ended it, or it crashed); {1}",
                     code, again ? "running it again within the same start" : "QuoteMem.exe exits 1"));

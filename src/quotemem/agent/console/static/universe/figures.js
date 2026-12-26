@@ -1,4 +1,7 @@
-/* QuoteMem memory universe: which figure a look draws a person as, and whose voice it greets in.
+/* QuoteMem memory universe: the figures of people and animals and their voices.
+
+   An animal's species comes from its memories. A choice changes the coat within that species.
+   Each look draws one neutral figure for an animal whose species it cannot show.
 
    A look that draws people has a few figures (FIGURES), and gives each person one of them by its own
    free choice, a hash of the subject's id. That choice stands unless something better is known:
@@ -15,15 +18,15 @@
    - words(id)      true for a woman, false for a man, undefined where the user never said;
    - figures(id)    { count, index, auto }: how many the look has, the one drawn and the one without
                     the viewer's choice; null where this look draws no figure of that subject;
-   - hint(id)       { female } for the greeting (sound-voices.js), null where nothing says which. It is
-                    the drawn figure's, else 2. above: so a look that draws no people follows the words.
+   - hint(id)       { species } for a call or { female } for a greeting (sound-voices.js).
+                    A person with no figure follows 2. above.
 
    The words are read from the listing each time the page loads and kept nowhere, so a forgotten word
    decides nothing. No DOM here. */
 
 import { wordsOf } from "./figure-words.js";
-import { chosen, lastChosen } from "./figure-choice.js";
-import { fnv1a } from "./sound-voices.js";
+import { chosen, lastChosen, PET_COUNTS, PET_FIRST } from "./figure-choice.js";
+import { fnv1a, petKind } from "./sound-voices.js";
 
 /* Whom each figure of a look reads as: true a woman, false a man, null either (a ponytail seen from the
    front, a mop of hair), which the words never pick.
@@ -40,8 +43,29 @@ export const FIGURES = Object.freeze({
   pixel: [false, true, false, false, false, false, null, false, true, true, true],
 });
 
+// Cells in real-figure-previews.webp, in the order used by each look.
+const PEOPLE = { real: 0, isles: 11, pixel: 44 };
+const ANIMALS = {
+  real: { dog: 6, cat: 8, bird: 9, neutral: 10 },
+  isles: { dog: 20, cat: 25, bird: 30, rabbit: 35, neutral: 40 },
+  pixel: { dog: 55, cat: 58, bird: 61, rabbit: 64, neutral: 67 },
+};
+
+export function preview(look, species, index) {
+  const animals = ANIMALS[look];
+  const pet = species !== undefined;
+  const kind = pet ? (animals[species] ? species : "neutral") : "person";
+  const cell = (pet ? animals[kind] : PEOPLE[look]) + index;
+  const name = !pet ? look : look === "real" || kind === "neutral" ? kind
+    : look === "isles" && species === "bird" ? "plumage" : look + "Coat";
+  return { position: (cell % 11) * 10 + "% " + Math.floor(cell / 11) * 100 / 6 + "%",
+    key: "card.figure." + name + index };
+}
+
 export function createFigures({ data, user, look = () => "", drawn = () => {} }) {
-  const free = new Map(); // person → the look's free choice
+  const pets = new Map((data?.entities || []).filter((e) => e.type === "pet")
+    .map((e) => [e.id, petKind(e)]));
+  const free = new Map(); // subject → the look's free choice
   let telling = false;
   let said = null;
 
@@ -66,6 +90,14 @@ export function createFigures({ data, user, look = () => "", drawn = () => {} })
     if (!all || !free.has(id)) { return null; }
     const own = chosen(user, id, look());
     const base = free.get(id);
+    if (pets.has(id)) {
+      const species = pets.get(id);
+      const single = !species || (look() === "real" && species !== "dog");
+      const count = single ? 1 : PET_COUNTS[look()];
+      const auto = single ? 0 : base;
+      const pick = own - PET_FIRST;
+      return { count, species, index: pick >= 0 && pick < count ? pick : auto, auto };
+    }
     const picked = own !== null && own < all.length ? own : null;
     // Each look has its own default for You, independent of words and other looks.
     if (id === "user") { return { count: all.length, index: picked ?? base, auto: base }; }
@@ -84,9 +116,11 @@ export function createFigures({ data, user, look = () => "", drawn = () => {} })
       if (!free.has(id) && !telling) { telling = true; queueMicrotask(() => { telling = false; drawn(); }); }
       free.set(id, own);
       const now = figures(id);
+      if (pets.has(id)) { return { species: pets.get(id), index: now?.index ?? own }; }
       return now ? now.index : own;
     },
     hint(id) {
+      if (pets.has(id)) { return { species: pets.get(id) }; }
       const now = figures(id);
       const she = now ? FIGURES[look()][now.index] : null;
       const female = typeof she === "boolean" ? she : known(id);

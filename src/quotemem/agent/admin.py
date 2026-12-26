@@ -70,7 +70,7 @@ import re
 import threading
 import time
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence, Set
-from contextlib import contextmanager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from functools import partial
 from itertools import chain, groupby
@@ -626,6 +626,14 @@ class AgentStore:
         with gate.adding(scope_id("user", user_id)) if gate is not None else nullcontext():
             yield
 
+    def on_erasure_end(
+        self, user_id: str, wake: Callable[[], None],
+    ) -> AbstractContextManager[bool]:
+        """Wake an Add when this user's erasure turns end, if any are active."""
+        captured = self._captured
+        gate = None if captured is None else known_gate(captured.ready.writer)
+        return nullcontext(False) if gate is None else gate.on_idle(scope_id("user", user_id), wake)
+
     def deleting_any(self) -> bool:
         """Whether any user is being deleted (the gateway then reads each Add's user)."""
         with self._lock:
@@ -790,8 +798,8 @@ class AgentStore:
         """
         def read(captured: _Captured) -> SourceAnswer:
             return SourceReading(captured.ready.writer, captured.publisher, captured.auth,
-                                 clock=self._clock_ms).messages(request, mask, words=words,
-                                                                 hidden=hidden)
+                                 clock=self._clock_ms).messages(
+                request, mask, words=words, hidden=hidden, capped=self.capped())
 
         return self._admitted(read)
 
@@ -1643,6 +1651,16 @@ class AgentStore:
         return self._admitted(lambda captured: step(KeptRemoval(
             captured.ready.writer, captured.auth, captured.publisher, clock=self._clock_ms,
             finish=self.finish_add)))
+
+    def flush_log(self) -> None:
+        """Keep the runtime open until the writes behind a public answer are on disk."""
+        def flush(captured: _Captured) -> None:
+            log = captured.ready.writer.runtime.log
+            if log is None:
+                raise StoreClosed("The store is not open")
+            log.flush()
+
+        self._admitted(flush)
 
     def emptied_log(self) -> bool:
         """Empty the write-ahead log, so the store's file holds each page as it is now; False

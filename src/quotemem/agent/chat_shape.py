@@ -808,6 +808,7 @@ class Found:
         when: The times at which each text was said.
         program: The program that wrote the files, where that is known.
         stored: It was not found but stored before.
+        possible_pair: The second text is constant and might be a label.
         replaced: The reading that a person agreed to before and that fits the files too, when
             he chose other fields now.
     """
@@ -821,6 +822,7 @@ class Found:
     program: Program | None = None
     stored: bool = False
     replaced: Reading | None = None
+    possible_pair: bool = False
 
     def says(self, text: str, at: Moment | None) -> bool:
         """Whether one of its messages says a text, at the same time where that is known. Of two
@@ -1045,6 +1047,7 @@ class _Listing:
                 columns[name] = [leaf.get(name) for leaf in leaves]
         self.columns = columns
         self.order = {name: place for place, name in enumerate(columns)}
+        self.repeated: list[Path] = []
         self.texts = self._texts()
 
     def leaves(self, row: Row) -> Iterator[tuple[Path, object]]:
@@ -1097,14 +1100,21 @@ class _Listing:
                 continue
             said = [text_of(value)[0].strip() for value in values]
             filled = [text for text in said if text]
+            if not filled or name not in chosen and len(filled) < 0.3 * size:
+                continue
+            distinct = len(set(filled))
+            # A repeated reply may be one word. A role, address or date is no reply.
+            if len(filled) == size and distinct == 1:
+                value = filled[0]
+                if (value.lower() not in ROLES and any(letter.isalpha() for letter in value)
+                        and not _ADDRESS.match(value) and not _like_dates([value])
+                        and moment_of(value, now_ms=self.now_ms) is None):
+                    self.repeated.append(name)
             prose = sum(_WORDS.search(text) is not None and _ADDRESS.match(text) is None
                         and moment_of(text, now_ms=self.now_ms) is None for text in filled)
-            if not filled or name not in chosen and (
-                    prose < 0.3 * len(filled) or len(filled) < 0.3 * size
-                    or _like_dates(filled)):
+            if name not in chosen and (prose < 0.3 * len(filled) or _like_dates(filled)):
                 continue
-            text = _Text(said, len(filled) / size, len(set(filled)) / len(filled),
-                         sum(map(len, filled)))
+            text = _Text(said, len(filled) / size, distinct / len(filled), sum(map(len, filled)))
             (found if text.distinct >= 0.3 or name in chosen else repeated)[name] = text
         if not found and (mine := self._mine()):
             # Answers that repeat take nothing from a chat in which the person's own words differ.
@@ -1204,6 +1214,7 @@ class _Attempt:
         time = self._time(dates, steps or self._steps(None), unique)
         taken = {self.text, *unique, *paired, *(tree or ()), *([split] if split else [])}
         text, answer = self.text, chosen.get("answer")
+        possible_pair = False
         if answer or "speaker" in chosen:
             speaker, rate = None if answer else chosen.get("speaker"), 0.5
         else:
@@ -1222,7 +1233,14 @@ class _Attempt:
             text, answer = sorted(pair[:2], key=listing.order.__getitem__)
             speaker, rate = None, 0.5
         elif speaker is None and answer is None:
-            return None
+            # A constant reply can also be a label. Offer the pair only as a question.
+            if pair != [text] or len(listing.repeated) != 1 or (
+                    listing.texts.keys() - set(listing.repeated) != {text}):
+                return None
+            answer = listing.repeated[0]
+            possible_pair = True
+            self._ask("exchange", text, answer)
+            rate = 0.5
         elif speaker is not None:
             rivals = [name for name, other in listing.texts.items()
                       if name not in (text, speaker)
@@ -1288,7 +1306,7 @@ class _Attempt:
         answered = listing.choices.answered()
         return Found(reading, tuple(question for question in self.questions
                                     if question.about not in answered),
-                     weight, frozenset(filter(None, said)), when)
+                     weight, frozenset(filter(None, said)), when, possible_pair=possible_pair)
 
     def _other_texts(self, speaker: Path, known: Sequence[Path]) -> list[Path]:
         """Where the words stand in messages of a speaker whose text is empty, when these are one
@@ -1928,6 +1946,7 @@ def find(files: Iterable[list[object]], *, now_ms: int | None = None,
     survey = _Survey(files)
     now = clock.time_ns() // 1_000_000 if now_ms is None else now_ms
     readings: list[Found] = []
+    possible_pairs: list[Found] = []
     nested: list[Path] = []
     absent: NoField | None = None
     chosen = choices.fields.get("messages")
@@ -1944,9 +1963,13 @@ def find(files: Iterable[list[object]], *, now_ms: int | None = None,
             nested.append((*path, listing.inside, Step.EACH))
         try:
             if found := listing.found():
-                readings.append(found)
+                if found.possible_pair:
+                    possible_pairs.append(found)
+                else:
+                    readings.append(found)
         except NoField as missing:
             absent = missing
+    readings = readings or possible_pairs
     if not readings:
         if absent is not None:
             raise absent
@@ -2115,6 +2138,12 @@ class _Applied:
     def __init__(self, reading: Reading, program: Program | None, now_ms: int) -> None:
         self.reading = reading
         self.program = program
+        # A missing time can leave the export unidentified while its messages still
+        # carry the same visibility flags. Keep the inferred reading and dataset.
+        self.unsaid = program.unsaid if program else next((
+            one.unsaid for one in programs() if one.unsaid and not one.reading.signature
+            and (one.reading.messages, one.reading.speaker, one.reading.text) ==
+            (reading.messages, reading.speaker, reading.text)), ())
         self.passed = Passed()
         self.now_ms = now_ms
         self.home, self.inner = _split_path(reading.messages)
@@ -2283,6 +2312,10 @@ class _Applied:
     def _letters(self, text: str) -> str:
         return (mended(text) or text) if self.reading.mend and not text.isascii() else text
 
+    def omission(self, row: Row) -> Unsaid | None:
+        """The sign that excludes this message from the chat and field examples."""
+        return next((sign for sign in self.unsaid if sign.of(row)), None)
+
     def visible(self, rows: Iterable[Row], outline: _Outline,
                 ) -> Iterator[tuple[Row, str | int | None, int | None]]:
         """Rows on the shown branches, without notices, hidden messages and forwarded ones."""
@@ -2292,9 +2325,7 @@ class _Applied:
                 said, moment = reading.moment(row, now_ms=self.now_ms)
                 if said is not None and moment is None:
                     continue  # the names of the columns
-            sign = next((sign for sign in self.program.unsaid if sign.of(row)), None) \
-                if self.program else None
-            if sign is not None:
+            if sign := self.omission(row):
                 setattr(passed, sign.kind, getattr(passed, sign.kind) + 1)
                 continue
             home, name = _key(row, reading.conversation), _key(row, reading.node)
@@ -2491,15 +2522,16 @@ class Field:
     before: str = ""
 
 
-def _fields(messages: Path, values: Iterable[object], now_ms: int) -> list[Field]:
+def _fields(applied: _Applied, values: Iterable[object]) -> list[Field]:
     """The fields of the messages at a path."""
-    rows = _rows_at(messages, values)[1]
+    messages = applied.reading.messages
+    rows = [row for row in _rows_at(messages, values)[1] if not applied.omission(row)]
     kind = next((held for held in (dict, list) for row in rows[:1]
                  if isinstance(row.record, held)), None)
     if kind is None:
         return []
     listing = _Listing(messages, [_Group([row for row in rows if isinstance(row.record, kind)],
-                                         Row(None))], set(), now_ms, CHOICES_LEFT_OPEN)
+                                         Row(None))], set(), applied.now_ms, CHOICES_LEFT_OPEN)
     found: list[Field] = []
     columns = list(listing.columns.items())
     for place, (path, column) in enumerate(columns):
@@ -2665,6 +2697,7 @@ def understand(files: ChatParts, *, encoding: str | None = None, now_ms: int | N
     most = SAMPLE if len(parts) == 1 else SAMPLE // 8
     samples: dict[int, list[object]] = {}  # the files with the most text come first
     shapes: dict[tuple[Path, ...], list[int]] = defaultdict(list)
+    pairs: dict[tuple[Path, ...], list[int]] = defaultdict(list)
     room = SAMPLE
     absent: NoField | None = None
 
@@ -2683,18 +2716,19 @@ def understand(files: ChatParts, *, encoding: str | None = None, now_ms: int | N
         room -= min(part.size, max(most, WHOLE))
         if len(parts) > 1 and (found := look([samples[number]])):
             reading = found.reading
-            shapes[reading.messages, reading.text, reading.speaker or (),
-                   reading.answer or ()].append(number)
-    chosen = max(shapes.values(), key=lambda numbers: sum(
+            group = pairs if found.possible_pair else shapes
+            group[reading.messages, reading.text, reading.speaker or (),
+                  reading.answer or ()].append(number)
+    chosen = max((shapes or pairs).values(), key=lambda numbers: sum(
         parts[number].size for number in numbers), default=list(samples))
     found = look([samples[number] for number in chosen])
     if found is None:
         raise absent or _no_chat(parts)
-    result = Understood(found.reading, list(found.questions), found.program, found.stored,
-                        found.replaced, fields=_fields(found.reading.messages, (
-                            value for number in chosen for value in samples[number]), now))
-    count = ConversationCount(result)
     applied = _Applied(found.reading, found.program, now)
+    fields = _fields(applied, (value for number in chosen for value in samples[number]))
+    result = Understood(found.reading, list(found.questions), found.program, found.stored,
+                        found.replaced, fields=fields)
+    count = ConversationCount(result)
     for number, part in enumerate(parts):
         before, passed = result.messages, Passed()
         for message in applied.part(part, encoding, passed):

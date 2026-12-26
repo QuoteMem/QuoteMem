@@ -415,6 +415,30 @@ test('QUOTEMEM_URL on the earlier default address and no QUOTEMEM_URL share one 
   }
 });
 
+test('a Windows start records its service when the lock is busy for a second', (t) => {
+  const box = home({ uvx: true });
+  const settings = resolveSettings({}, box.env, {});
+  const lock = path.join(box.dir, '.quotemem', 'service.lock');
+  const rename = fs.renameSync;
+  let waited = 0;
+  let starts = 0;
+  const spawnFn = () => {
+    starts++;
+    simulateWindows(t);
+    t.mock.method(Atomics, 'wait', (_array, _index, _value, ms) => { waited += ms; });
+    t.mock.method(fs, 'renameSync', (from, to) => {
+      if (to === lock && waited < 1200) throw Object.assign(new Error('busy'), { code: 'EPERM' });
+      rename(from, to);
+    });
+    return { started: true };
+  };
+  auto.resetAutostartMemo();
+  const result = auto.ensureService(settings, { env: box.env, spawnFn });
+  assert.equal(result.state, 'started');
+  assert.equal(starts, 1);
+  assert.equal(JSON.parse(fs.readFileSync(lock, 'utf8')).url, auto.DEFAULT_URL);
+});
+
 test('a service a tool followed is started again on the default address once it is gone', async () => {
   const service = standIn();
   try {

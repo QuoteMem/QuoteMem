@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import unicodedata
 from collections.abc import Callable, Iterable, Mapping, Sequence, Set
-from itertools import pairwise
 
 from quotemem.core.entities import QuoteSpanV1
 from quotemem.core.forget_consent import PART_WHOLE
 from quotemem.core.forget_detail import detail_question, detail_values, quote_ranges
 from quotemem.core.forget_match import direct_user_tie
 from quotemem.core.forget_reword import (
+    assignment_link,
     assigns_only,
     leaves_assignment,
     listed_values,
@@ -527,15 +527,27 @@ def source_clauses(
             pieces = [(p, t) for p, t in pieces if p.byte_end > span.byte_start + heading]
         if not pieces:
             continue
+        # The value of a whole field is intelligible beside its label. A citation of
+        # either part by a retained memory still needs a separate vote.
+        raw = text.encode()
+        for i in reversed(range(1, len(pieces))):
+            (label, name), (value, body) = pieces[i - 1:i + 1]
+            gap = raw[label.byte_end - span.byte_start:value.byte_start - span.byte_start].decode()
+            link = assignment_link(name, gap)
+            if not (link or leaves_assignment(gap)) or not any(
+                    u.item and u.after is None and u.now and assigns_only(u.now, body)
+                    for u in owners):
+                continue
+            if (link and label not in spoken and value not in spoken
+                    and not any(q.evidence_id == span.evidence_id and q.byte_start < value.byte_end
+                                and label.byte_start < q.byte_end for q in refused)):
+                pair = label.model_copy(update={"byte_end": value.byte_end})
+                pieces[i - 1:i + 1] = [(pair, name + gap + body)]
+            else:
+                fields.setdefault((n, span), {})[label] = value
         own_parts[n, span] = spoken
         plans[n, span] = [p for p, _ in pieces]
         leads[n, span] = dict(_continued(pieces, ranges, partial))
-        for (label, _), (value, body) in pairwise(pieces):
-            gap = text.encode()[label.byte_end - span.byte_start:value.byte_start - span.byte_start]
-            if leaves_assignment(gap.decode()) and any(
-                    u.item and u.after is None and u.now and assigns_only(u.now, body)
-                    for u in owners):
-                fields.setdefault((n, span), {})[label] = value
         for part, body in pieces:
             if part not in shown and part not in spoken and part not in leads[n, span]:
                 shown[part] = Effect(f"source-{len(shown)}", body)

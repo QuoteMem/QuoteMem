@@ -154,12 +154,50 @@ await memory.end({ session });
 A hook must never print anything except its host's output format. Log to a
 file sink, as above.
 
+### Tools in an embedded chat
+
+With the npm package or desktop bundle, pass the same isolated environment
+as the hooks and the chat ID to `hookToolServer(env, session)`. It returns
+`{command, args, env}` for a stdio MCP client, or null in a copy without a
+server. Use that environment alone. Keep the client for the chat so a
+confirmation can reach its preview. Close it on a change of user, service
+or chat. Register the results of `tools/list` only in eligible chats and
+forward calls through `tools/call`. The server hides Add during automatic
+capture. Keep the descriptions and require the user's consent to forget.
+
+Leave `QUOTEMEM_FORGET` at `auto` for a receipt or question on the prompt
+itself. Pass the whole context to the model even when it also contains a
+recall, and send the answer through the same session. With `off`, a saved
+turn can still cause a forget and a later receipt (see [Scope](#scope)).
+
+For a localized viewer, `prompt()` can also return `receipts`, even alongside
+a recall. Show each in order. Each has `status`, `earlier` (a previous request),
+`memories` and `sentences` (counts removed). A `nothing` receipt can
+include the service's `reason`, such as `held` when it could not isolate the
+target. A failed job can report `delivery_busy`. Only `choose` includes `choices`,
+the displayed `n`, `statement` and optional `takes` of each option. Keep these
+in the same chat. Treat pending or unfamiliar outcomes as unconfirmed. Never
+infer success from the counts alone or parse the model's instructions.
+
 ## What HookMemory does
 
 **`prompt({session, turn, text, time})`** returns
 `{context, kind}`, with `kind` one of `'recall'`, `'forget'`, `'unavailable'`,
-`'waiting'`, `'setup'` and null. A `notice` can also warn that the chat
+`'waiting'`, `'setup'`, `'unkept'`, `'saving'` and null. A `notice` can also warn that the chat
 still shows something the user asked to forget.
+
+Pass any nonempty `context` to the model. On the first ordinary message eligible
+for capture with the service available, the hook explains automatic saving
+once. This alone gives `kind: 'saving'`. A retrieved memory still gives
+`kind: 'recall'`. The reminder is due again after `compacted({session})`.
+
+Set `mcpInstructions: true` on `HookMemory` when the model receives the
+QuoteMem MCP server's instructions, as in the paired Claude Code, Codex,
+DSH and OpenCode configurations. Tool definitions alone omit them.
+Gemini CLI, OpenClaw and the shared hook runner (Cursor, Cline, goose and
+Devin) leave the reminder to the hook. Their MCP launcher omits it, so it
+only reaches chats the hook captures. A host without prompt context cannot
+receive a hook reminder.
 
 1. **Idle sweep.** Sessions idle for `QUOTEMEM_IDLE_FLUSH_MS` have their
    pending turns queued. A turn held open for its reply (`hold`) is saved
@@ -241,16 +279,8 @@ still shows something the user asked to forget.
      connection, or two missed deadlines in a row, skips recall for a while
      (30 s, doubling up to 5 minutes). One slow search does not. The skip after
      a refused connection ends as soon as the queue reaches the service.
-   - A forget that was still running when its note was given, and that then
-     forgot nothing, is reported in a short note on the next message.
-   - The block also gives the user's own recent messages that the service
-     cannot search yet (`readRecent`, read before the search, within its
-     deadline): what this state folder's queue holds for the same user and
-     service, sent or not, and the turns its chats hold to send, the chat
-     asking included but not the message being asked. They go in only when
-     the search's answer says that the user has no forget on record
-     (`x-quotemem-forgets: none`). See [Recent messages](#recent-messages). A
-     question the service cannot answer gets its note and no recent message.
+   - The block can include [recent messages](#recent-messages) the
+     service cannot search yet.
    - A question about the user or the past whose search finds nothing, while
      something the user said in another chat is not stored yet, gets a short
      note that says so (`waitingNote`, `kind: 'waiting'`), so the model does
@@ -414,7 +444,9 @@ on; the adapter decides what counts as a subagent.
   The service reads the session's previous batch as context by itself, so
   no earlier turn is sent again; a turn sent twice would be stored twice.
 
-**Privacy data.** With privacy data off, `redactText` masks captured turns.
+### Privacy data
+
+With privacy data off, `redactText` masks captured turns.
 It replaces passwords, keys and tokens, ID and card numbers with
 `[redacted credential]`, email addresses with `[redacted email]` and phone
 numbers with `[redacted phone]`, as the service does.
@@ -439,8 +471,8 @@ capture. One that is only a contact keeps its marker.
 
 A service on this computer gets the original recall query up to its length
 limit. It also reads a message as typed for a forget (`typedRead`) so it
-can find a value kept earlier. A message over 4,000 characters goes to
-that read in shortened form, with markers when privacy data is off.
+can find a value kept earlier. Above 4,000 UTF-16 code units, it gets
+a shortened message with markers when privacy data is off.
 A queued read seals the original when it needs it (`sealTyped`).
 
 A service on this computer that keeps privacy data
@@ -460,8 +492,7 @@ of the others.
 privacy data. A batch that may have reached the service stays as it was
 sent until the service answers. After a forget, the values the
 service lists in `forgotten_value_digests` are masked in the owner's
-session files and unsent queue items (`maskForgotten`). The forget notes kept
-in `forgotten/` stay redacted.
+session files and unsent queue items (`maskForgotten`).
 
 A service on another computer never turns redaction off. What goes to one, the
 MCP server's requests and batches queued earlier too, is redacted as it leaves
@@ -469,8 +500,10 @@ MCP server's requests and batches queued earlier too, is redacted as it leaves
 such a service it tells the user why, once per service and user
 (`captureNotice`).
 
-**The recall gate** (`isMemoryRelated`) is a local keyword test in English and
-Chinese.
+### The recall gate
+
+`isMemoryRelated` is a local keyword test in English and Chinese.
+
 - **`questions` (the default).** A plain first-person statement
   ("I prefer Rust") searches only when the message also asks
   something. So do "remember that …", "I forgot my …" and a decision stated
@@ -485,7 +518,9 @@ The minimum score defaults to 0.3. Both modes skip slash commands and
 messages shorter than `QUOTEMEM_RECALL_MIN_CHARS` (default 2). The query
 uses up to `QUOTEMEM_QUERY_MAX_CHARS` characters (default 2,000).
 
-**What the service returns.** The agent service's `/memory/search` decides what
+### What the service returns
+
+The agent service's `/memory/search` decides what
 comes back; the plugin keeps its order.
 - **Scores.** Each hit's score is a relevance in [0, 1): the query's cosine
   with the text, joined with the share of the query's words it holds. It is
@@ -508,7 +543,8 @@ comes back; the plugin keeps its order.
   A message whose memories are all past is not returned either; its
   memories are, with their statuses.
 
-**Injection.**
+### Injection
+
 - `searchRecall` asks once for the service's largest list (`top_k` 20) and
   inserts the first `QUOTEMEM_TOP_K` hits that fit. The later hits fill in
   when a higher one is too long or was inserted a few turns ago.
@@ -589,9 +625,7 @@ plugins, the service's HTTP routes, its client, or another device. In the
 agent Add mode, a forget the service prepared a plan for counts, even if it
 is never confirmed. So a user with a forget on record gets no recent message, and
 neither does a question whose search gets no answer or an answer without
-the header (an older service). A message said after a forget may state
-again what the forget took, in other words than the request's, and the
-service refuses to store it.
+the header.
 
 They are also held back after the forgets made through the plugins on this
 computer, before the service has them on record: by their hooks, by their
@@ -648,9 +682,9 @@ model goes by the newer message.
 
 ### Detection
 
-The service decides whether a message asks to forget, and what. The plugin sends each user
-message, with the previous one, to `/memory/forget/read`, while the turn is recorded and
-the recall searches. The service's parse answers:
+With automatic forget on, the plugin asks `/memory/forget/read` about
+eligible user messages. It includes the previous user message when available.
+The service can answer:
 
 - `yes`, with its requests: each statement to forget, with the service's key of the request.
   The plugin forgets each one, sending the key with its prepare, and gives no recall that
@@ -665,7 +699,7 @@ the recall searches. The service's parse answers:
   it later either.
 
 A read not answered within the recall's time goes on in the background (a queued forget
-job marked `read`). It forgets what it then finds, and a later message reports it. Meanwhile
+job marked `read`). A later message can report the result. Meanwhile
 the turn's note says the message is still being checked, so the model neither forgets
 anything itself with the memory tools nor tells the user that nothing was forgotten.
 
@@ -685,10 +719,6 @@ the service itself is down.
 A service that cannot read requests (it answers 404) gets no forget from a message: the
 plugin reads no request itself, and logs once that it could not read.
 
-A prepare that finds nothing ends the job. Late batches replay the service-issued
-request key separately for each Add. Only memories quoted entirely from that Add
-and told before the forget can be selected.
-
 ### The flow
 
 1. The plugin queues unsent turns and a forget job. The job sends the user's request to
@@ -697,9 +727,11 @@ and told before the forget can be selected.
 2. When confirmation is still in progress or its response is lost, the plugin can retry
    the same confirmation. It treats `incomplete` with `remains` as final. A plan conflict
    can call for a new prepare.
-3. The plugin reports the result to the agent. If the request takes longer than the
-   hook's wait, the job continues in the background and a later message can carry the
-   result.
+3. The plugin reports the result to the agent. The initial read uses
+   `QUOTEMEM_RECALL_TIMEOUT_MS` (default 3 s). The wait for the result
+   uses `QUOTEMEM_FORGET_TIMEOUT_MS` (default 1.8 s, at most 2.5 s),
+   counted from the message's arrival. The job can continue in the
+   background. A later message can carry the result.
 
 A verified forget passed the service's checks. An incomplete result can report a
 protected name or a memory removed whole because it held other facts. The plugin can
@@ -712,13 +744,9 @@ can reach the same user in another session.
 Every Add mode can also process forget requests in saved conversation turns.
 Read `agent.forgets` on the Add response for its status and counts. The plugin can report
 those counts with a later message. The plugin matches reports from its own forget and the
-Add to avoid counting the same removal twice. For a `which_one` with `part_only: true`,
-the plugin asks which words to forget and says that the rest of the memory stays.
-
-A row of `choices` may say what its number does in `takes`: `part` removes only the asked
-detail and `statement` is the text that stays, `whole` forgets a memory that says more,
-and `nothing` changes nothing. For alternatives on one memory, pick one number. Separate memories can
-be chosen together. The plugin refuses a list with an unknown effect.
+Add to avoid counting the same removal twice. See
+[Forget replies](https://github.com/QuoteMem/QuoteMem/blob/main/docs/service.md#forget-replies) for the choices and counts.
+The plugin refuses a list with an unknown effect.
 
 The first message after a list goes to `/memory/forget/read` with the list's `choose_ref`,
 however late it comes. The service says in `pick` that the reply took nothing (`none`), that
@@ -727,9 +755,7 @@ over (`expired`), and the note says so. A list that comes back after an unclear 
 again. When the service cannot be asked, the list waits for the next message, and one note says
 so for all the messages until the service answers.
 
-`still_mentions` names up to five readable memories that mention the forgotten value and
-were kept, because the user did not ask to forget them; `still_mentions_more` counts the
-others. The note shows them and asks whether they should go too.
+When `still_mentions` lists memories, the note asks whether to forget them too.
 
 A sentence the service could not read or carry out for sure (`not_done`) gives one line for
 all of them. It asks the app's model to mention it only if the user really asked to forget
@@ -756,7 +782,7 @@ outside the plugin's state folder stay with the host agent.
 
 With `QUOTEMEM_FORGET=off` the plugin starts no forget itself. The explicit MCP
 tools still forget. The service still carries out a request it finds in a
-conversation it saves, and a later message reports it.
+conversation it saves. A later message can report it.
 
 ## Files in the state folder
 
@@ -771,9 +797,7 @@ mode 0700 and each file 0600.
 | `idle/<hash>.lock` | The one flusher that waits for the idle chats of one service and credential (host, boot time, pid), refreshed at each wake |
 | `owners/<owner>/owner.json` | An owner whose idle chats that flusher saves: its user, its settings without the token, and a hash of its credential |
 | `state.key` | A random key of the state folder (0600): hashes of a token kept in the folder, and of a message that holds privacy data, are HMACs under it |
-| `forgotten/<owner>.json` (+ `.lock`) | Up to 200 request times, word counts and keyed hashes of folded requests. The encrypted redacted request is dropped after pending turns drain and any expected transcript arrives. Hooks remove expired entries after a week, including for inactive owners. |
-| `forgotten/<owner>.time.json` | Time only for a tools-only forget. Local user erasure removes both files for that service and user. Uninstall removes both kinds for all owners in the configured folders. |
-| `forgotten/state.key` | Random key (0600) for the owner-specific hashes and encrypted requests. Anyone with the profile can read a pending request. |
+| `forgotten/<owner>.time.json` | Latest forget time for recent recall. No request text. |
 | `owners/<owner>/forgets.json` | This owner's forgets still running when their note was given |
 | `owners/<owner>/results/<key>.json` | A forget's outcome, kept for a day. The memories it names are encrypted until its note is given, and gone then |
 | `owners/<owner>/chat-forgets.json` | What the service's in-chat forget did, counts and request-word hashes only, until the next message reports it |
@@ -788,24 +812,17 @@ mode 0700 and each file 0600.
 | `quotemem.log` | Warnings: counts, status, codes, the numbers of queued jobs and the ids the service gave its requests; never text, anything made from it, or the token. The first try of a queued job that fails for a reason names it. Ten equal faults of a day stand as they came, and one line counts the others |
 | `quotemem.debug.log` | The lines of `QUOTEMEM_DEBUG=1`, of the same kind, away from the warnings |
 
-Three kinds of file are shared by every agent, so by default they live in
-`~/.quotemem`, not in one adapter's folder: the forgets kept to apply
-again, and the times of those an MCP server kept with no words
-(`forgotten/`), the native-adapter markers (`native/<host>.json`),
-and the state folders outside `~/.quotemem` that an adapter used
-(`folders/<hash>.json`, each holding one folder's path), whose forgets the
-other agents' recall reads (see [Recent messages](#recent-messages)).
-When the environment sets `QUOTEMEM_STATE_DIR`, the markers go there
-instead, and a kept forget goes to both places (an MCP server and hooks
-that do not share the setting still share the forgets). Set
-`QUOTEMEM_STATE_DIR` only in `~/.quotemem/env`, so the hooks and the MCP
-server use one folder; `quotemem doctor` warns about an MCP server it
-finds with another. A run given a state folder of its own writes nothing
-else under the home, except that folder's file in `~/.quotemem/folders`
-and the local service's own files (`~/.quotemem/service.*`, when
-`quotemem setup` made one and `QUOTEMEM_URL` points at it), which every
-agent shares.
+Hooks and MCP servers record the latest forget time in
+`~/.quotemem/forgotten` and, if set, `QUOTEMEM_STATE_DIR/forgotten`.
+[Recent messages](#recent-messages) explains when this time matters.
+A pending job can still hold the request in the queue.
 
+By default the native adapter markers go in `~/.quotemem/native/<host>.json`.
+With `QUOTEMEM_STATE_DIR` they go under that folder instead. Adapters list
+state folders outside `~/.quotemem` in `~/.quotemem/folders/<hash>.json`,
+one path per file. Set `QUOTEMEM_STATE_DIR` in `~/.quotemem/env` so hooks
+and MCP use the same folder. `quotemem doctor` warns about an MCP server
+it finds with another.
 
 **Writers and the flusher.**
 - Several users may share one state folder (one host profile, several

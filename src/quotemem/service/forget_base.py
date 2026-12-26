@@ -21,7 +21,6 @@ if TYPE_CHECKING:
         MemoryForgetStatementRequestV1,
     )
     from quotemem.core.controls import (
-        ForgetAddEntryV1,
         ForgetAddPartV1,
         ForgetDetailV1,
         ForgetHandledEntryV1,
@@ -328,11 +327,6 @@ if TYPE_CHECKING:
         def _epoch(self, scope: ScopeV1) -> int:
             ...
 
-        def _prepared_claim_spans(
-            self, scope: ScopeV1, request: MemoryForgetStatementRequestV1, record: _PlanRecord,
-        ) -> list[QuoteSpanV1]:
-            ...
-
         def _plan_words(self, scope: ScopeV1, request: MemoryForgetStatementRequestV1,
                         record: _PlanRecord) -> ForgetSeedV1 | None:
             ...
@@ -450,12 +444,6 @@ if TYPE_CHECKING:
             ...
 
         def _active_parts(self, scope: ScopeV1) -> list[dict[str, Any]]:
-            ...
-
-        def _opening_spans(
-            self, scope: ScopeV1, session_id: str, entry: ForgetAddEntryV1, position: int,
-            admitted: str | None = None,
-        ) -> list[QuoteSpanV1] | None:
             ...
 
         def _assignment_spans(
@@ -603,11 +591,6 @@ if TYPE_CHECKING:
             ...
 
         def choices(self, scope: ScopeV1, statement: str) -> list[str]:
-            ...
-
-        def _choice_edit(
-            self, scope: ScopeV1, text: str, memory_id: str, revision_id: str,
-        ) -> tuple[_ProjectedCut, _Candidate | None] | None:
             ...
 
         def people_apart(
@@ -958,19 +941,6 @@ if TYPE_CHECKING:
             ...
 
         def _tombstone_facts(self, scope: ScopeV1) -> list[ForgottenFact]:
-            ...
-
-        def _cascade(
-            self, scope: ScopeV1, authorize: Callable[[], PrincipalGrant], session_id: str,
-            cover: Sequence[QuoteSpanV1], *, enforces: int | None = None,
-            allowed: Set[str] | None = None, names: Set[tuple[str, str]] = frozenset(),
-            ties: Mapping[str, frozenset[str]] | None = None, told: Sequence[str] | None = None,
-            within: Within | None = None,
-            requests: Sequence[str] | None = None, residue: Set[str] | None = None,
-            modifier: bool = False, asked: bool = False, sentences: Sequence[QuoteSpanV1] = (),
-            rewordings: Sequence[ForgetRewordV1] = (), participants: Set[str] = frozenset(),
-            agreed: Mapping[str, str] = MappingProxyType({}),
-        ) -> int:
             ...
 
         def _restating(

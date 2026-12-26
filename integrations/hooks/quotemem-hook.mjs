@@ -28,6 +28,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { removeFile } from './core/files.mjs';
 import {
   HookMemory, SERVICE_RELEASE, cursorCliVersion, cursorPromptContext, endBy,
   fileSink, fitContext, flag, forgetWaitWithin, homeDir, lastAssistantReply, makeLog, namesSecret,
@@ -189,7 +190,7 @@ async function takeReply(settings, session, turn, { open }) {
     if (!kept) return null;
     const usable = typeof kept.text === 'string' && Date.now() - Number(kept.at) <= REPLY_KEEP_MS
       && (known(turn) || Number(kept.at) >= (open?.time ?? Infinity));
-    try { fs.unlinkSync(file); } catch { /* gone */ }
+    try { removeFile(file); } catch { /* gone */ }
     return usable ? kept : null;
   });
 }
@@ -200,7 +201,7 @@ async function holdTurn(settings, session, turn) {
   return withReplies(settings, session, () => {
     const kept = readJson(replyFile(settings, session, turn));
     if (kept && typeof kept.text === 'string') {
-      try { fs.unlinkSync(replyFile(settings, session, turn)); } catch { /* gone */ }
+      try { removeFile(replyFile(settings, session, turn)); } catch { /* gone */ }
       markDone(settings, session, turn, false);
       return kept;
     }
@@ -212,7 +213,7 @@ async function holdTurn(settings, session, turn) {
 // The turn is saved: a later message of it is not kept.
 async function closeReplies(settings, session, turn) {
   await withReplies(settings, session, () => {
-    try { fs.unlinkSync(replyFile(settings, session, turn)); } catch { /* none */ }
+    try { removeFile(replyFile(settings, session, turn)); } catch { /* none */ }
     markDone(settings, session, turn, false);
   });
 }
@@ -237,7 +238,8 @@ function dropReplies(settings, session = null) {
     for (const name of fs.readdirSync(dir)) {
       const file = path.join(dir, name);
       const mine = session !== null && name.startsWith(`${chatKey(session)}.`) && !name.endsWith('.lock');
-      if (mine || (!name.endsWith('.lock') && Date.now() - fs.statSync(file).mtimeMs > REPLY_KEEP_MS)) fs.rmSync(file, { force: true });
+      if (mine || (!name.endsWith('.lock')
+          && Date.now() - fs.statSync(file).mtimeMs > REPLY_KEEP_MS)) removeFile(file);
     }
   } catch {
     // a file left behind is dropped later
@@ -360,7 +362,7 @@ function tellMoim(settings, env, log, { context, kind }) {
   const owed = fs.existsSync(mark) ? unkeptEarlierNote() : null;
   const written = writeMoim(settings, env, log, [owed, context].filter(Boolean).join('\n') || null);
   try {
-    if (written) fs.rmSync(mark, { force: true });
+    if (written) removeFile(mark);
     else if (kind === 'unkept') fs.closeSync(fs.openSync(mark, 'w', 0o600));
   } catch {
     log.warnOnce('moim');
@@ -453,12 +455,12 @@ function dropDigests(settings, session = null) {
     const dir = path.join(settings.stateDir, 'digests');
     if (session !== null) {
       const { mark, text } = digestFiles(settings, session);
-      fs.rmSync(mark, { force: true });
-      fs.rmSync(text, { force: true });
+      removeFile(mark);
+      removeFile(text);
     }
     for (const name of fs.readdirSync(dir)) {
       const file = path.join(dir, name);
-      if (Date.now() - fs.statSync(file).mtimeMs > DIGEST_KEEP_MS) fs.rmSync(file, { force: true });
+      if (Date.now() - fs.statSync(file).mtimeMs > DIGEST_KEEP_MS) removeFile(file);
     }
   } catch {
     // a file left behind only skips a digest
@@ -484,7 +486,7 @@ async function sessionDigest(settings, log, memory) {
   const report = {};
   const block = await searchRecall(settings, DIGEST_QUERY, { breaker, log, report });
   if (JSON.stringify(breaker) !== before) {
-    try { writeFileAtomic(breakerFile, JSON.stringify(breaker)); } catch { /* best effort */ }
+    try { writeFileAtomic(breakerFile, JSON.stringify(breaker), { flush: false }); } catch { /* best effort */ }
   }
   // The service answered: what an outage left queued is sent now.
   if (report.reached) memory.reached();

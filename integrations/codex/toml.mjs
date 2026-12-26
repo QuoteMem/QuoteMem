@@ -16,6 +16,24 @@ function textOf(token) {
     char ? ESCAPES[char] ?? char : String.fromCodePoint(Math.min(0x10ffff, Number.parseInt(short ?? long, 16)))));
 }
 
+/** String values in a flat inline table such as a server's environment. */
+export function inlineStrings(text) {
+  const fields = Object.create(null);
+  let key = '';
+  let value = false;
+  for (const [token] of text.slice(text.indexOf('{') + 1).matchAll(TOKEN)) {
+    if (/^\s$/.test(token) || token.startsWith('#')) continue;
+    if (token === '}') break;
+    if (token === ',') {
+      key = '';
+      value = false;
+    } else if (token === '=') value = true;
+    else if (!value) key += token.length === 1 ? token : textOf(token);
+    else if (token.length > 1) fields[key] = textOf(token);
+  }
+  return fields;
+}
+
 /**
  * The statements of `text` in order, or null when a string, a list or a header has no end.
  * Comments and empty lines belong to none.

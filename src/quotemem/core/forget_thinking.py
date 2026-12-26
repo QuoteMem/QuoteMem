@@ -6,13 +6,12 @@ but runs only after the parser finds a proposal. Both share the ordinary transpo
 
 from __future__ import annotations
 
-import os
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Final
 
-from quotemem.core.settings_table import start_value
+from quotemem.core.settings import active
 
 if TYPE_CHECKING:
     from quotemem.core.inference import ReasoningEffort
@@ -31,7 +30,7 @@ _EFFORT: ContextVar[ReasoningEffort | None] = ContextVar("quotemem_forget_effort
 
 def paper() -> bool:
     """Enable the opt-in policy only for the named setting."""
-    return start_value("forget_thinking", os.environ) == "paper"
+    return active()["forget_thinking"].value == "paper"
 
 
 def budget_ms(released: int) -> int:

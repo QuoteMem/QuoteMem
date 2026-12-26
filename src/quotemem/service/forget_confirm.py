@@ -76,12 +76,19 @@ from quotemem.core.forget_reword import (
     forgotten_values,
     is_code,
     named_part,
+    prior_assignment,
     quoted_projections,
     replaced_values,
     reworded_statement,
     shows,
 )
-from quotemem.core.forget_state import INTENT_TTL_MS, ForgetIntentV1, ForgetRewordV1, ForgetSeedV1
+from quotemem.core.forget_state import (
+    INTENT_TTL_MS,
+    MAX_RESTATING_SPANS,
+    ForgetIntentV1,
+    ForgetRewordV1,
+    ForgetSeedV1,
+)
 from quotemem.core.forgotten_names import occurrences
 from quotemem.core.identity import ContentBindingDigest, IntegrityDigest, integrity_digest
 from quotemem.core.judge_structure import distinctive_words
@@ -459,6 +466,7 @@ class StatementConfirm(StatementForgetBase):
     def memory_swept(
         self, scope: ScopeV1, authorize: Callable[[], PrincipalGrant], *, session_id: str,
         intent_key: str, outcome: ForgetOutcome, before: Before, asked_at: int,
+        owe: Callable[[Sequence[str], Sequence[QuoteSpanV1]], None],
         enforces: int | None = None, preview_key: str | None = None, unread: Unread,
     ) -> tuple[tuple[SpanRef, ...], Before, Unread]:
         """Check, after a complete forget by memory id, what was stored after its prepare read
@@ -665,8 +673,6 @@ class StatementConfirm(StatementForgetBase):
             for at in range(0, len(ranked), MAX_FORGET_CANDIDATES):
                 batch = {text: pending[text] for text in ranked[at:at + MAX_FORGET_CANDIDATES]}
                 batches.append((scores[ranked[at]], statement, batch))
-        if not batches:
-            return (), before, unread
         batches.sort(key=lambda row: row[0], reverse=True)
         send = self._pick_sender(once=True)
         things = {stone.statement for stone in stones if stone.topic}
@@ -707,7 +713,19 @@ class StatementConfirm(StatementForgetBase):
                     for source in spans:
                         if not isinstance(source, str):
                             cleared.extend(_kept_numbers(statement, source, text))
-        return tuple(cleared), before, unread.after(read - left, left)
+        unread = unread.after(read - left, left)
+        # The preview already bound its unread citations. A receipt can also find
+        # messages outside them. Never extend this work past the preview's read.
+        waiting = dict.fromkeys(unread.places)
+        if None in replies and record.read_seq is not None:
+            with writer.write_scope():
+                for span in sorted(left, key=_key):
+                    part = writer.get_row("evidence", span.evidence_id)
+                    if part and part["ingested_commit_seq"] <= record.read_seq:
+                        waiting[span] = None
+        if waiting:
+            owe([stone.object_id for stone in stones], list(waiting))
+        return tuple(cleared), before, unread
 
     def _kept_projections(
         self, key: str, intent: ForgetIntentV1, plans: Sequence[ForgetKeptPlanV1],
@@ -1792,7 +1810,8 @@ class StatementConfirm(StatementForgetBase):
             row for row in self._rows(scope, scoped) if (head := planned_heads.get(row.memory_id))
             is not None and entity in {head.entity_id, *head.about_entity_ids,
                                        *(entry.entity_id for entry in given_naming(head.naming))}])
-            for entity in {entity for entity, _ in found_names} & self._ambiguous(scope)}
+            for entity in ({entity for entity, _ in found_names} & self._ambiguous(scope)
+                           if found_names else ())}
         names = self._forgotten_names(scope, frozenset(), found_names, uncertain=False,
                                       within=within)
         if record.held and record.name_asked and not nick and (
@@ -1946,6 +1965,9 @@ class StatementConfirm(StatementForgetBase):
         own = self._unwithheld(previews.own_words(scope, agreed)) if agreed else []
         if agreed and carry:
             carry = list(within_sources(carry, listing().sources))
+        # One confirmation can name more sources than fit in a single write.
+        room = max(0, MAX_RESTATING_SPANS - len(own))
+        carry, later = carry[:room], carry[room:]
         # All targets go in one forget, so a death leaves all of them or none.
         targets = [*request.targets, *late]
         before_death, edited, held_back = self._earlier_attempts(scope, request)
@@ -1991,12 +2013,12 @@ class StatementConfirm(StatementForgetBase):
                 restated += len(carry)
                 carry, own = [], []
             outcomes.append(outcome)
-        if carry:
-            # No memory forget withheld the sentences: they are forgotten alone.
+        if carry or later:
             given = listing()
-            outcomes.append(self._forget_shown_spans(
-                scope, grant, request, [*carry, *own], consent=given, rewordings=still(given),
-                naming=naming))
+            for page in batched((*carry, *own, *later), MAX_RESTATING_SPANS):
+                outcomes.append(self._forget_shown_spans(
+                    scope, grant, request, page, consent=given, rewordings=still(given),
+                    naming=naming))
         elif request.spans and not request.targets:
             outcomes.append(ForgetStatementOutcomeV1(memory_id=None,
                                                      outcome="forgotten_earlier"))
@@ -2129,6 +2151,7 @@ class StatementConfirm(StatementForgetBase):
         leads += self._finds(
             scope, request.spans, facts, gone=gone, listed=listed,
             taken=[*told, *older], reworded=reworded, read=read,
+            kept=staying(live) if live else frozenset(),
             older=before - current_before, values=list(dict.fromkeys(values)),
             digests=digests, fact=record.told if record.held
             else frozenset[ContentBindingDigest](),
@@ -2551,6 +2574,7 @@ class StatementConfirm(StatementForgetBase):
         gone: Sequence[_Candidate] = (), listed: Sequence[_Candidate] = (),
         taken: Sequence[str] = (), reworded: Sequence[tuple[str, str]] = (),
         read: Set[str] = frozenset(), older: Set[str] = frozenset(),
+        kept: Set[str] = frozenset(),
         values: Sequence[str] = (), digests: Set[ContentBindingDigest] = frozenset(),
         fact: Set[ContentBindingDigest] = frozenset(), hidden: Set[str] = frozenset(),
         near: Sequence[str] = (), named: Sequence[LeftV1] = (), held: Sequence[LeftV1] = (),
@@ -2565,7 +2589,8 @@ class StatementConfirm(StatementForgetBase):
         found = {
             Reader.TIED_LEFT: named, Reader.HELD_LEFT: held,
             Reader.LEFT_TOLD: self._left_told(scope, spans, facts),
-            Reader.LEFT_SHOWN: self._left_shown(scope, spans, facts, gone, listed, taken, older),
+            Reader.LEFT_SHOWN: self._left_shown(
+                scope, spans, facts, gone, listed, taken, older, kept),
             Reader.LEFT_REWORDED: self._left_reworded(scope, reworded, read),
             Reader.LEFT_NAMED: self._left_named(scope, values, digests, fact=fact, hidden=hidden,
                                                 near=near)}
@@ -2880,7 +2905,7 @@ class StatementConfirm(StatementForgetBase):
 
     def _left_shown(self, scope: ScopeV1, spans: Sequence[QuoteSpanV1], facts: Sequence[str],
                     gone: Sequence[_Candidate], listed: Sequence[_Candidate],
-                    taken: Sequence[str], older: Set[str] = frozenset()) -> list[LeftV1]:
+                    taken: Sequence[str], older: Set[str], kept: Set[str]) -> list[LeftV1]:
         """Where a confirmation left readable what it made unreadable or what its prepare
         listed as going, which Search or the list would show.
 
@@ -2935,14 +2960,25 @@ class StatementConfirm(StatementForgetBase):
         with writer.write_scope():
             shown = [(row, texts) for row, texts in shown
                      if all(self._unheld(span, whole=True) for span in row.quotes)]
+        corrections: dict[str, dict[str, str]] = {}
+        for fact in taken:
+            if prior := prior_assignment(fact):
+                claim, head = prior
+                corrections.setdefault(statement_digest(claim), {})[fact] = head
         for row, texts in shown:
+            # A past assignment kept on purpose can be the value a correction denies.
+            # Its quote still has to be checked for the replacement.
+            compare = taken
+            if row.memory_id in kept and row.memory_id not in unseen and (
+                    replacements := corrections.get(statement_digest(row.statement))):
+                compare = [replacements.get(fact, fact) for fact in taken]
             # A place is read only as a whole name of the memory's own, never as a word of a
             # longer one ("Leeds" of "The user's gym is Leeds Fitness.").
             whole = {run for value in forgotten_values(row.statement, [row.statement])
                      if (run := untitled(value))}
-            values = {value for fact in taken
+            values = {value for fact in compare
                       for value in _named_values([row.statement, *texts], fact)} | {
-                place for fact in taken for place in _located_places(fact)
+                place for fact in compare for place in _located_places(fact)
                 if place in whole
                 and any(_shows(place, part, words) for part in (row.statement, *texts))
                 and _own_values(row.statement, [place])} | (
@@ -2954,13 +2990,13 @@ class StatementConfirm(StatementForgetBase):
                 found.extend(map(left_span, row.quotes))
         if not listed:
             return found
-        kept = {row.memory_id for row in current}
+        readable = {row.memory_id for row in current}
         sources = [*facts, *(text for text in withheld_texts(self._writer, spans) if text)]
         # A memory removed with part of its quotes still readable (a rewording that was not
         # written) forgot none of what those parts show: "翠竹" of "The user moved from 莲塘 to
         # 翠竹 last year." over "我去年从莲塘搬到了翠竹" with "从莲塘" withheld.
         removed = [(row.statement, self._quote_pieces(row.quotes)) for row in gone
-                   if row.memory_id not in kept]
+                   if row.memory_id not in readable]
         return [*found, *(LeftV1(memory_id=row.memory_id) for row in listed if any(
             _value_shown(value, row.statement, words) for source in sources
             for value in _named_values([row.statement], source)) or any(

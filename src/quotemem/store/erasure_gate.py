@@ -302,12 +302,18 @@ class _Scope:
     holder: int | None = None
     depth: int = 0
     waiting: list[_Ticket] = field(default_factory=lambda: list[_Ticket]())
+    on_idle: set[Callable[[], None]] = field(default_factory=lambda: set[Callable[[], None]]())
 
     def first(self) -> _Ticket | None:
         """The ticket whose turn is next: the oldest user request, else the oldest one."""
         users = [ticket for ticket in self.waiting if ticket.user]
         pool = users or self.waiting
         return min(pool, key=lambda ticket: ticket.seq) if pool else None
+
+    def wake_adds(self) -> None:
+        """Notify each waiting Add once, under the gate lock."""
+        while self.on_idle:
+            self.on_idle.pop()()
 
 
 @dataclass(frozen=True)
@@ -429,6 +435,28 @@ class ErasureGate:
             return state is not None and (state.holder is not None or bool(state.waiting))
 
     @contextmanager
+    def on_idle(self, scope_id: str, wake: Callable[[], None]) -> Iterator[bool]:
+        """Subscribe an Add to the end of this scope's erasure turns, or return idle.
+
+        The check and subscription share the turn lock. Only a nonblocking notification
+        may run under that lock.
+        """
+        with self._cond:
+            if self._closed:
+                raise QuoteMemError("erasure_in_progress", "The service is stopping")
+            state = self._scopes.get(scope_id)
+            if state is not None:
+                state.on_idle.add(wake)
+        try:
+            yield state is not None
+        finally:
+            if state is not None:
+                with self._cond:
+                    state.on_idle.discard(wake)
+        if self._closed:
+            raise QuoteMemError("erasure_in_progress", "The service is stopping")
+
+    @contextmanager
     def turn(
         self, scope_id: str, *, user: bool, deadline: float | None = None,
         mutex_held: bool = False,
@@ -486,6 +514,7 @@ class ErasureGate:
                     state.holder, state.depth = None, 0
                     if not state.waiting:
                         self._scopes.pop(scope_id, None)
+                        state.wake_adds()
                 self._cond.notify_all()
 
     def retry_fenced[T](self, operation: Callable[[], T], *, deadline: float,
@@ -649,6 +678,11 @@ class ErasureGate:
         with self._cond:
             return (scope_id, key) in self._operations
 
+    def reading(self, scope_id: str) -> bool:
+        """Whether a forget operation is using the scope's request records."""
+        with self._cond:
+            return any(scope == scope_id for scope, _ in self._operations)
+
     def idle(self) -> bool:
         """Whether no thread holds or waits for any scope's turn, no forget operation is
         open and no accepted forget's withheld set is held (expired holds dropped)."""
@@ -660,6 +694,8 @@ class ErasureGate:
         """Stop giving turns: every waiter answers ``erasure_in_progress`` at once."""
         with self._cond:
             self._closed = True
+            for state in self._scopes.values():
+                state.wake_adds()
             self._cond.notify_all()
 
     # Withheld sets ------------------------------------------------------------------------

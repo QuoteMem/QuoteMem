@@ -508,6 +508,13 @@ def bound_length(tokens: Sequence[str]) -> int:
     return len(tokens) - units + -(-units // SEA_UNITS_PER_TOKEN)
 
 
+@privacy_epoch.derived
+def _token_run(text: str) -> str:
+    """A token sequence with a boundary at both ends of each token. No token contains NUL."""
+    tokens = token_seq(text)
+    return "\0" + "\0".join(tokens) + "\0" if tokens else ""
+
+
 def token_contained(needle: str, haystack: str) -> bool:
     """Tell whether one text is token-contained in another.
 
@@ -526,12 +533,8 @@ def token_contained(needle: str, haystack: str) -> bool:
         bool: True when ``needle`` has tokens and they occur contiguously in
             ``haystack``.
     """
-    small = token_seq(needle)
-    if not small:
-        return False
-    # No token contains NUL, so delimiting every token with it turns a
-    # contiguous token match into a plain substring match.
-    return "\0" + "\0".join(small) + "\0" in "\0" + "\0".join(token_seq(haystack)) + "\0"
+    small = _token_run(needle)
+    return bool(small) and small in _token_run(haystack)
 
 
 def canonical_entity_type(text: str) -> str:

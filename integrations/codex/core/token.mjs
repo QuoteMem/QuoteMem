@@ -24,10 +24,13 @@
 // doctor and the MCP server (integrations/dsh/server.mjs, which loads this
 // file from its core folder) all use it. Nothing here throws, and no message
 // names the token.
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { isLoopbackUrl, readEnvFile } from './autostart.mjs';
+import { isLoopbackUrl, localService, readEnvFile } from './autostart.mjs';
+import { writableFolder } from './files.mjs';
+import { pinnedUrl } from './listener.mjs';
 import { homeDir } from './proc.mjs';
 
 const MAX_TOKEN_FILE_BYTES = 4096;
@@ -86,12 +89,51 @@ export function serviceToken(env = process.env, local = null) {
 
 /**
  * The token of `settings` read again, for a program that runs on after the
- * service made a new one in its own file. '' for a token given in the
- * environment or in QUOTEMEM_TOKEN_FILE: this process keeps those.
+ * service made a new one in its own file. Independent credentials stay fixed.
  */
 export function tokenAgain(settings, env = process.env) {
-  if (!settings?.localService || !['service', null, undefined].includes(settings.tokenSource)) return '';
-  return serviceToken(env, settings.localService);
+  const local = settings?.localService;
+  if (!local) return '';
+  if (local.followsStore && settings.tokenSource === 'file') {
+    const token = readTokenFile(path.join(local.dataDir, 'token'));
+    return printable(token) ? token : '';
+  }
+  if (!['service', null, undefined].includes(settings.tokenSource)) return '';
+  return serviceToken(settings.store ? { QUOTEMEM_DATA_DIR: local.dataDir } : env, local);
+}
+
+// Keep the case on disk. A different link or a case-sensitive sibling stays separate.
+function storePath(name) {
+  if (process.platform !== 'win32') return name;
+  const real = writableFolder(name);
+  return real.toLowerCase() === name.toLowerCase() ? real : name;
+}
+
+/**
+ * Bind a local sender to the folder supplying its credential, even before first start.
+ * A separately supplied credential may address another project. Keep both its address
+ * and any explicitly selected data folder in that case.
+ */
+export function destination(env, url) {
+  const local = localService(env, url);
+  const found = resolveToken(env, url, local);
+  // An alias can reach the same listener without permission to start the service.
+  const address = pinnedUrl(url);
+  const listener = local ?? (found.token && address !== url ? localService(env, address) : null);
+  if (!listener) return { ...found, localService: null };
+  const file = serviceTokenFile(env, listener);
+  const folder = storePath(path.dirname(file));
+  const followsStore = found.source === 'service' || (!found.source && listener.autostart)
+    || (found.source === 'file'
+      && storePath(fromHome(env.QUOTEMEM_TOKEN_FILE, env)) === storePath(file))
+    || (found.source === 'env' && Boolean(env.QUOTEMEM_DATA_DIR)
+      && found.token === readTokenFile(file));
+  const identity = followsStore ? folder
+    : listener.configured || env.QUOTEMEM_DATA_DIR ? JSON.stringify([folder, address]) : null;
+  return {
+    ...found, localService: local && { ...local, dataDir: folder, followsStore },
+    store: identity ? createHash('sha256').update(identity).digest('hex') : undefined,
+  };
 }
 
 /**

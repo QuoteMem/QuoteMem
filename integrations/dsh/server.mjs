@@ -61,7 +61,7 @@ async function loadCore() {
 const core = await loadCore();
 
 const SERVER_NAME = 'quotemem';
-const SERVER_VERSION = '0.6.7';
+const SERVER_VERSION = '0.6.8';
 const PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 
 const MAX_ID_CHARS = 1024;
@@ -173,10 +173,10 @@ function readSettings() {
   // QUOTEMEM_TOKEN_FILE names, then, for a service on this computer, its own
   // token. A service set up to start on demand needs none yet: its token is
   // read once it creates it (core/autostart.mjs).
-  const localService = url && core ? core.autostart.localService(env, url) : null;
   const found = core
-    ? core.token.resolveToken(env, url, localService)
+    ? core.token.destination(env, url)
     : { token: env.QUOTEMEM_TOKEN || env.QUOTEMEM_HTTP_AUTH_SECRET || '', problem: null };
+  const localService = found.localService ?? null;
   const token = found.token;
   let tokenProblem = found.problem ? `${found.problem}.` : null;
   if (tokenProblem) {
@@ -205,6 +205,7 @@ function readSettings() {
     displayUrl: url || rawUrl.replace(/\/\/[^@/]*@/, '//'),
     token,
     tokenSource: found.source ?? null,
+    store: found.store,
     tokenProblem,
     localService,
     authMode,
@@ -766,7 +767,7 @@ const HISTORY_ADVICE = 'Disregard the forgotten details in earlier messages, quo
 // Pending turns still get saved. Only the service can apply an earlier forget.
 async function noteForget() {
   if (!settings.url || !core) return;
-  core.recent?.noteForgetTime?.(pluginEnv, { url: settings.url, userId: userId() });
+  core.recent?.noteForgetTime?.(pluginEnv, settings);
   if (settings.autoCapture) {
     await core.hooks?.queueOwnerSessions?.(pluginEnv, {
       client: clientTool, version: SERVER_VERSION
@@ -1515,14 +1516,24 @@ async function agentStatus(signal) {
 // When an agent's automatic-memory plugin saves each conversation, the model
 // does not see quotemem_add there (it would store every turn twice).
 const AUTO_CAPTURED = new Set(settings.autoCapture ? ['quotemem_add'] : []);
+
+// The hooks launcher leaves this instruction to the chat. Other paired adapters
+// rely on initialize, which never starts the service or sends any conversation.
+async function savingInstruction() {
+  if (!core || new URL(import.meta.url).searchParams.get('saving') === 'hook') return '';
+  if (settings.fileProblem || settings.urlProblem || settings.tokenProblem) return '';
+  if (settings.localService && core.lifecycle.pauseEpoch(settings.localService.dir,
+    { release: core.autostart.SERVICE_RELEASE })) return '';
+  return await core.http.statusAnswered(settings) ? core.format.AUTOMATIC_SAVE + ' ' : '';
+}
 const LISTED_TOOLS = TOOLS.filter((tool) => !AUTO_CAPTURED.has(tool.name));
 const SECRETS_NOTED = new Set(['/agent/status', '/memory/add', '/memory/search', '/memory/forget/prepare', '/memory/forget/confirm']);
 
 // Where this server keeps what the service said about secrets: the shared
-// default state folder (or QUOTEMEM_STATE_DIR), per service URL and user.
+// default state folder (or QUOTEMEM_STATE_DIR), per store and user.
 function secretsOwner() {
   const stateDir = pluginEnv.QUOTEMEM_STATE_DIR || path.join(homedir(), '.quotemem', 'default');
-  return { stateDir, url: settings.url, userId: settings.userId };
+  return { stateDir, url: settings.url, userId: settings.userId, store: settings.store };
 }
 
 const TOOL_BY_NAME = new Map(TOOLS.map((tool) => [tool.name, tool]));
@@ -1552,7 +1563,7 @@ async function callTool(params, id) {
       jsonrpc: '2.0',
       id,
       result: {
-        content: [{ type: 'text', text: 'Memory is saved automatically by the QuoteMem plugin, so this conversation is saved already; this tool is off while automatic capture is on.' }],
+        content: [{ type: 'text', text: 'This tool is off while automatic capture is on.' }],
         isError: true,
       },
     };
@@ -1607,7 +1618,15 @@ async function handle(message) {
           capabilities: { tools: { listChanged: false }, resources: {} },
           serverInfo: { name: SERVER_NAME, version: SERVER_VERSION },
           instructions: (settings.autoCapture
-            ? 'QuoteMem long-term memory. Recall, saving and forgetting are automatic. Search only to look again with other words; list memories only when the user asks to see what is remembered. When a "[QuoteMem: automatic forget]" note is present, follow it and do not call the forget tools unless it asks you to. When the user asks to forget something and no such note came, forget it with quotemem_forget_prepare and quotemem_forget_confirm. Never say that something was forgotten unless such a note or a forget tool result says so. If photos are affected, show the full list and wait for agreement before confirming. '
+            ? 'QuoteMem long-term memory. Recall and forgetting are automatic. '
+              + await savingInstruction()
+              + 'Search only to look again with other words. List memories only when the user '
+              + 'asks to see what is remembered. When a "[QuoteMem: automatic forget]" note '
+              + 'is present, follow it and do not call the forget tools unless it asks you to. '
+              + 'When the user asks to forget something and no such note came, forget it with '
+              + 'quotemem_forget_prepare and quotemem_forget_confirm. Never say that something '
+              + 'was forgotten unless such a note or a forget tool result says so. If photos '
+              + 'are affected, show the full list and wait for agreement before confirming. '
             : 'QuoteMem long-term memory. Search before answering about the user\'s past; add durable facts after a turn; forget only on request through prepare and confirm; list memories only when the user asks to see what is remembered. ') + UNTRUSTED,
         },
       };

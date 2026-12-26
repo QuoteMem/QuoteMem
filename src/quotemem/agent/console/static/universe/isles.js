@@ -566,23 +566,12 @@ export function createIsleSky(stage, { sun = new THREE.Vector3(-0.5, 0.6, -0.6),
 /* Shadows by the quality tier: soft (filtered, a 2048 map) on high, hard (one unfiltered 1024 map)
    on medium, none on low, where a baked contact blob under each figure keeps it standing on its
    ground (createContactBlob; stage.isleShadows says which). A software renderer (no GPU) starts
-   the automatic tier at low (isleSoftwareGL, read by the stages). */
+   the automatic tier at low. */
 export const ISLE_SHADOWS = Object.freeze({
   high: Object.freeze({ mode: "soft", size: 2048 }),
   medium: Object.freeze({ mode: "hard", size: 1024 }),
   low: Object.freeze({ mode: "none", size: 0 }),
 });
-const SOFTWARE_GL = /swiftshader|llvmpipe|softpipe|software|basic render/i;
-export function isleSoftwareGL(renderer) {
-  try {
-    const gl = renderer.getContext();
-    const info = gl.getExtension("WEBGL_debug_renderer_info");
-    const name = String(gl.getParameter(info ? info.UNMASKED_RENDERER_WEBGL : gl.RENDERER) || "");
-    return SOFTWARE_GL.test(name);
-  } catch (err) {
-    return false;
-  }
-}
 
 /* Contact blobs: a soft dark disc on the ground under a figure (radius 1, lying flat), drawn only
    while no real-time shadow is (stage.isleShadows "none"). A blob is an anchor placed in its

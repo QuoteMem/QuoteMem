@@ -34,12 +34,12 @@ import { ISLES } from "./skin.js";
 
 /* The Memory web's renderer set-up, sky dome and lights (isles.js), loaded like every isles module: only
    with the Cloud Isles skin (this module itself is loaded only then). */
-const { setupIsleRenderer, isleRender, isleSoftwareGL, createIsleSky, createIsleLights, createContactBlob } = ISLES ? await import("./isles.js") : {};
+const { setupIsleRenderer, isleRender, createIsleSky, createIsleLights, createContactBlob } =
+  ISLES ? await import("./isles.js") : {};
 import { createCloudSea } from "./isles-env.js";
 
 export function setupRoadRenderer(renderer) { setupIsleRenderer(renderer); }
 export function renderRoad(renderer, scene, camera, once = false) { isleRender(renderer, scene, camera, once); }
-export function roadSoftwareGL(renderer) { return isleSoftwareGL(renderer); }
 
 const col = (hex) => new THREE.Color(hex);
 const C = Object.freeze({

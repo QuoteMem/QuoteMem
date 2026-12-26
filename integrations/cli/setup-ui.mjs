@@ -36,7 +36,8 @@ import { downloadWait, modelDownload } from './local-model.mjs';
 import { appWindowCommand, canShowWindow, cmdOpen, cmdStart, launchDetached, openerCommand } from './open.mjs';
 import {
   CHAT_REASONING, DASHSCOPE_URL, DEFAULT_REVIEW, MODEL_STUDIO_CONSOLE, PRESETS, REVIEWS,
-  addressOf, dropModels, fitsStore, keptLines, losesBudget, needsKey, nonKeys, useLocal, checkFailure, lastReport, presetOf, reviewOf, sameHost,
+  addressOf, dropModels, fitsStore, keptLines, losesBudget, needsKey, nonKeys, useLocal,
+  checkProblem, lastReport, presetOf, reviewOf, sameHost,
   savedKey, serialize, serviceSays, storeReview, validUrl, writeServiceEnv,
 } from './service.mjs';
 
@@ -67,8 +68,6 @@ const SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP'];
 export const NO_WINDOW = 4;
 const MAX_BODY = 64 * 1024;
 const HEADER = 'x-quotemem-setup';
-/** The tools the page connects; Cherry Studio is shown as an entry to paste. */
-const WRITABLE = new Set(['workbuddy', 'claude-desktop', 'cursor']);
 const REASONING = { high: CHAT_REASONING.high, off: CHAT_REASONING.off, default: CHAT_REASONING.none };
 const STRUCTURED = new Set(['json_schema', 'json_object']);
 
@@ -178,7 +177,7 @@ export function pageState(env, { release, node = nodePath(), autostart = {} } = 
   const savedPreset = Object.keys(saved).length === 0 ? null : presetOf(saved) ?? 'custom';
   const fixedReview = storeReview(storeDir(env, previous, paths));
   const apps = detectApps({ node }).apps.map((app) => ({
-    tool: app.tool, name: app.name, file: app.file, dir: app.dir, action: WRITABLE.has(app.tool) ? app.action : 'snippet',
+    tool: app.tool, name: app.name, file: app.file, dir: app.dir, action: app.action,
     connected: app.connected, replaces: app.replaces, problem: app.problem, problemCode: app.code ?? null, rule: app.rule ?? null,
     snippet: JSON.stringify({ mcpServers: { quotemem: app.entry } }, null, 2),
   }));
@@ -241,28 +240,14 @@ function uninstallState(env, node, { launcher, platform } = {}) {
     : { kind: 'exe', folder: target.folder, ...keptFolders(env) };
 }
 
-/**
- * The outcome of a key check, for the page: {ok} or {ok: false, kind,
- * model, what, detail}. kind: key (refused), arrears (account overdue), rate
- * (rate limit or quota), access (the model or account is not allowed), config
- * (settings refused), unavailable (a model not reached or not downloaded),
- * runtime (nothing to run the check with), other.
- */
-export function checkOutcome(report, code, preset, said = '') {
+/** The page checks unsaved settings. Keep the service's detail for unknown failures. */
+export function checkOutcome(report, code, stderr = '') {
   if (code === 0) return { ok: true };
-  const model = report?.role === 'embedding' ? 'embedding' : report?.role === 'chat' ? 'chat' : null;
-  const detail = checkFailure(report, code, preset, said).join(' ');
-  const plain = (value) => (typeof value === 'string' && /^[A-Za-z0-9_.-]{1,64}$/.test(value) ? value : null);
-  const http = /^http_([0-9]{3})$/.exec(plain(report?.code) ?? '')?.[1];
-  const providerCode = plain(report?.provider_code);
-  const what = [http ? `HTTP ${http}` : plain(report?.code), providerCode].filter(Boolean).join(' ') || `exit ${code}`;
-  let kind = 'other';
-  if (report?.status === 'failed') kind = report.code === 'provider_unavailable' ? 'unavailable' : 'config';
-  else if (/arrear/i.test(providerCode ?? '')) kind = 'arrears';
-  else if (providerCode === 'AccessDenied' || (http === '403' && !/api.?key/i.test(providerCode ?? ''))) kind = 'access';
-  else if (http === '401' || /api.?key/i.test(providerCode ?? '')) kind = 'key';
-  else if (http === '429') kind = 'rate';
-  return { ok: false, kind, model, what, detail };
+  const detail = report?.upgrade ?? report?.message ?? report?.hint ?? auto.uvFailure(stderr);
+  return {
+    ok: false, ...checkProblem(report, code),
+    detail: typeof detail === 'string' && !/[\p{C}\p{Zl}\p{Zp}]/u.test(detail) ? detail : '',
+  };
 }
 
 // Windows: end a check and the processes it started, and no other. A process
@@ -333,7 +318,6 @@ export function runCheck(values, {
   const runEnv = { ...auto.serviceEnvironment(env, { ...keptLines(previous, values), ...values }), QUOTEMEM_LOCK_SETTINGS: 'on' };
   delete runEnv.QUOTEMEM_FLUSHER_SETTINGS;
   const launcher = given ?? auto.serviceLauncher(runEnv, { release, ...launcherOptions });
-  const preset = presetOf(nonKeys(values));
   if (!launcher) return Promise.resolve({ ok: false, kind: 'runtime', model: null, what: 'no runtime', detail: 'Nothing can run the check: the QuoteMem app\'s Python is missing and uvx is not on PATH.' });
   const cwd = auto.servicePaths(env).dir;
   fs.mkdirSync(cwd, { recursive: true, mode: 0o700 });
@@ -366,7 +350,8 @@ export function runCheck(values, {
       for (const stream of ['stdout', 'stderr']) child[stream].destroy();
       resolve(result);
     };
-    const outcome = (exit) => checkOutcome(lastReport(read.stdout) ?? lastReport(read.stderr), exit, preset, read.stderr);
+    const outcome = (exit) => checkOutcome(
+      lastReport(read.stdout) ?? lastReport(read.stderr), exit, read.stderr);
     function stop() {
       if (answered) return;
       answer({ ...outcome(1), what: 'timeout' });
@@ -404,7 +389,10 @@ function collector() {
  * @param {{form: object, apps?: object, autostart?: boolean}} body - apps:
  *   {tool: {on: boolean, rule?: boolean}} for the detected apps.
  */
-export async function saveSetup(body, { env = process.env, release, node = nodePath(), autostart = {}, start = cmdStart, drop = dropModels } = {}) {
+export async function saveSetup(body, {
+  env = process.env, release, node = nodePath(), autostart = {}, start = cmdStart,
+  drop = dropModels, progress,
+} = {}) {
   if (transientPath(node, { env })) return { ok: false, transient: true };
   const paths = auto.servicePaths(env);
   const previous = auto.readServiceEnv(env) ?? {};
@@ -425,16 +413,17 @@ export async function saveSetup(body, { env = process.env, release, node = nodeP
   const apps = [];
   const wanted = body?.apps && typeof body.apps === 'object' ? body.apps : {};
   for (const app of detectApps({ node }).apps) {
-    if (!WRITABLE.has(app.tool) || app.action !== 'write') continue;
+    if (app.action !== 'write') continue;
     const choice = wanted[app.tool];
-    if (!choice || typeof choice !== 'object') continue;
-    if (choice.on) {
-      const outcome = install(app.tool, { write: true, node, args: { rule: choice.rule !== false } });
-      apps.push({ tool: app.tool, name: app.name, done: outcome.ok ? 'connected' : 'failed', code: outcome.code, lines: outcome.lines });
-    } else if (app.connected || app.rule?.state === 'ours') {
-      const outcome = install(app.tool, { write: true, node, args: { remove: true } });
-      apps.push({ tool: app.tool, name: app.name, done: outcome.ok ? 'removed' : 'failed', code: outcome.code, lines: outcome.lines });
-    }
+    if (typeof choice?.on !== 'boolean') continue;
+    // Only check for orphan hooks when there is no other MCP entry to replace.
+    const checkHooks = app.tool === 'cursor' && !app.replaces;
+    if (!choice.on && !app.connected && app.rule?.state !== 'ours' && !checkHooks) continue;
+    const args = choice.on ? { rule: choice.rule !== false } : { remove: true };
+    const outcome = install(app.tool, { write: true, node, args });
+    if (!choice.on && outcome.ok && !outcome.removed) continue;
+    const done = !outcome.ok ? 'failed' : choice.on ? 'connected' : 'removed';
+    apps.push({ tool: app.tool, name: app.name, done, code: outcome.code, lines: outcome.lines });
   }
 
   let autostartResult = null;
@@ -445,15 +434,28 @@ export async function saveSetup(body, { env = process.env, release, node = nodeP
 
   const { running } = auto.serviceState(env);
   const again = running && (changed || await choseModels(env));
-  if (again) await auto.stopService(env);
+  if (again) {
+    try {
+      await auto.stopService(env);
+    } catch (error) {
+      if (!error.path) throw error;
+      const message = `Could not update ${error.path} (${error.code}).`;
+      return {
+        ok: false, saved: true, envFile: paths.envFile, apps, autostart: autostartResult,
+        service: { code: 1, message },
+      };
+    }
+  }
   const dropped = store && (again || !running) ? await drop(env, { release }) : { stay: false, budget: false };
   const out = collector();
   const err = collector();
-  const waitMs = result.values.QUOTEMEM_EMBED_PROVIDER === 'local' ? CHECK_MS : undefined;
   let reason = null; // why it did not start: a code the page has words for, and its facts
-  const code = await start(env, { release, out, err, waitMs, report: (given) => { reason = given; } });
+  const code = await start(env, {
+    release, out, err, progress, report: (given) => { reason = given; },
+  });
   return {
-    ok: true,
+    ok: !apps.some((app) => app.done === 'failed') && autostartResult?.ok !== false,
+    saved: true,
     envFile: paths.envFile,
     apps,
     autostart: autostartResult,
@@ -488,7 +490,8 @@ const SECURITY_HEADERS = {
 /**
  * Start the setup page's server.
  * @returns {Promise<{url: string, port: number, code: string,
- *   done: Promise<{saved: boolean, uninstalled: boolean}>, close: Function}>} - done:
+ *   done: Promise<{saved: boolean, uninstalled: boolean, failed?: boolean}>,
+ *   close: Function}>} - done:
  *   whether the settings were saved, and whether the page uninstalled the app
  *   (on Windows: started Uninstall QuoteMem.exe).
  */
@@ -502,7 +505,10 @@ export async function startSetupServer({
   let port = 0;
   let saved = false;
   let uninstalled = false;
+  let failed = false;
   let busy = false;
+  let opening = null;
+  const progress = (text) => { opening = text; };
   let closed = false;
   const closing = new AbortController(); // ends a check that still runs
   let finish;
@@ -515,7 +521,7 @@ export async function startSetupServer({
     clearTimeout(idle);
     server.close();
     server.closeAllConnections?.();
-    finish({ saved, uninstalled });
+    finish({ saved, uninstalled, ...(failed ? { failed } : {}) });
   };
   const touch = () => {
     clearTimeout(idle);
@@ -574,7 +580,9 @@ export async function startSetupServer({
     touch();
     try {
       if (isState) return send(res, 200, { ...pageState(env, { release, node, autostart }), session });
-      if (req.method === 'GET' && pathname === '/api/progress') return send(res, 200, { download: modelDownload(env) }); // whatever runs
+      if (req.method === 'GET' && pathname === '/api/progress') {
+        return send(res, 200, { download: modelDownload(env), opening });
+      }
       if (req.method !== 'POST') return send(res, 405, { error: 'method' });
       if (pathname === '/api/close') { // whatever runs
         await readBody(req);
@@ -594,15 +602,20 @@ export async function startSetupServer({
           return send(res, 200, await check(result.values, { env, release, signal: closing.signal }));
         }
         if (pathname === '/api/save') {
-          const result = await saveSetup(body, { env, release, node, autostart, start });
-          if (result.ok) saved = true;
+          const result = await saveSetup(body, { env, release, node, autostart, start, progress });
+          if (result.saved) {
+            saved = true;
+            failed = !result.ok;
+          }
           return send(res, 200, result);
         }
         if (pathname === '/api/open') {
           const out = collector();
           const err = collector();
           let reason = null;
-          const exit = await open(env, { release, out, err, report: (given) => { reason = given; } });
+          const exit = await open(env, {
+            release, out, err, progress, report: (given) => { reason = given; },
+          });
           // Without a browser the command prints its one-time link and succeeds; this page opened nothing.
           const opened = exit === 0 && !reason;
           send(res, 200, { code: opened ? 0 : exit || 1, reason, message: opened ? out.text() : err.text() });
@@ -619,12 +632,14 @@ export async function startSetupServer({
             // the folder can be deleted afterwards.
             const handedOff = await launch([target.uninstaller]);
             uninstalled = handedOff;
+            failed = !handedOff;
             send(res, 200, { handedOff, folder: target.folder });
           } else {
             // The apps may be in the Trash now: the page's files cannot be read any more, so the
             // whole result goes in this answer and the server stops after it.
             const result = await uninstall(target, { env });
             uninstalled = result.code !== 1;
+            failed = result.code !== 0;
             send(res, 200, result);
           }
           if (uninstalled) setImmediate(close);
@@ -632,6 +647,7 @@ export async function startSetupServer({
         }
         return send(res, 404, { error: 'not found' });
       } finally {
+        opening = null;
         busy = false;
         touch();
       }
@@ -651,7 +667,7 @@ export async function startSetupServer({
 
 /**
  * `quotemem setup --ui`.
- * @returns {Promise<number>} 0 once the page closed or expired, or NO_WINDOW when
+ * @returns {Promise<number>} 1 for an unfinished change, 0 otherwise, or NO_WINDOW when
  *   no window opened and nobody reads the output.
  */
 export async function cmdSetupUi(argv, { env = process.env, release, out = process.stdout, err = process.stderr, launch = launchDetached, platform = process.platform } = {}) {
@@ -689,6 +705,5 @@ export async function cmdSetupUi(argv, { env = process.env, release, out = proce
     err.write('No browser window could be opened for the setup page; run `quotemem setup --ui --no-open` in a terminal for its link.\n');
     return NO_WINDOW;
   } else out.write(`Open this link in a browser on this computer (it works once):\n${page.url}\n`);
-  await page.done;
-  return 0;
+  return (await page.done).failed ? 1 : 0;
 }

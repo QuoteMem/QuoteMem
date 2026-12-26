@@ -49,7 +49,7 @@ from quotemem.core.model_identity import DEFAULT_PROVIDER_BASE_URL
 from quotemem.core.provider_budget import ExtractionCallBudgetTrial
 from quotemem.core.request_budget import DEFAULT_REQUEST_CONTRACT_VERSION, RequestContractVersion
 from quotemem.core.service_log import Place
-from quotemem.core.settings import Snapshot, of_start
+from quotemem.core.settings import FORGET_SETTINGS, Snapshot, of_start
 from quotemem.core.settings_table import ON, UNATTENDED, by_default, read_start
 from quotemem.core.technical_types import ExternalId
 from quotemem.core.terminal import notice, say
@@ -535,6 +535,7 @@ def bench_runtime(
     interactive: InteractiveSearch | None = None, concurrency: Concurrency = "bench",
     recorded_query: Callable[[str, str], str] | None = None,
     forget_factory: ForgetFactory = ForgetService,
+    start_settings: Snapshot | None = None,
 ) -> BenchRuntime:
     """Compose ``BenchRuntime`` as ``quotemem bench serve`` serves it.
 
@@ -550,15 +551,20 @@ def bench_runtime(
     ``concurrency="interactive"`` (``quotemem bench serve --concurrency interactive``) serves a
     plugin's one user (``service/runtime.py``). ``recorded_query`` hides a Search's query in
     its ``recall`` row (``api/bench_search.py``). ``forget_factory`` builds the forget
-    operations (``ForgetService`` unless the caller wraps it).
+    operations (``ForgetService`` unless the caller wraps it). A service that has read its
+    settings supplies its snapshot in ``start_settings``.
 
     Raises:
         ValueError: ``judge_members`` beside a caller-built ``controller_factory``.
     """
     if controller_factory is not None and judge_members is not None:
         raise ValueError("judge_members_require_the_serving_controller")
+    if start_settings is None:
+        start = read_start({}, environment, only=FORGET_SETTINGS)
+        start_settings = of_start(start, FORGET_SETTINGS)
     return BenchRuntime(
         workspace, config, environment, job_id=job_id, credentials=credentials,
+        start_settings=start_settings,
         controller_factory=serving_controller_factory(judge_members=judge_members)
         if controller_factory is None else controller_factory,
         search_timeout_seconds=search_timeout_seconds,
@@ -620,7 +626,7 @@ def _serve(
             client=client,
             async_client_factory=None if census is None else partial(CensusAsyncClient, census),
             measurement=collector, inspection=inspection, controller_factory=controller_factory,
-            interactive=_interactive_search(options, said),
+            interactive=_interactive_search(options, said), start_settings=said,
             concurrency=cast(Concurrency, options.concurrency),
         )
         service_exit = asyncio.run(serve_bench(runtime, host=options.host, port=options.port))

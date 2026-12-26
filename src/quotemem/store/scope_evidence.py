@@ -24,7 +24,7 @@ from bisect import bisect_left
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 from quotemem.core.query import ScopeV1
 from quotemem.core.work import FinalizeSourceHeaderV1
@@ -60,30 +60,29 @@ type RowElement = tuple[ContentBindingDigest, int]
 """A row's row-state digest and its evidence-set element (``finalize_heads``)."""
 
 
-type EvidenceBinding = tuple[str | None, ContentBindingDigest, int, int]
-"""Optional canonical body, row digest and byte bounds in the Writer's binding memo."""
+class EvidenceBinding(NamedTuple):
+    """The checked row's identity, digest and byte bounds, without its body."""
 
+    object_id: str
+    digest: ContentBindingDigest
+    byte_start: int
+    byte_end: int
 
-def memoize_evidence_binding(
-    writer: Writer, memo: ScanMemo, token: int, object_id: str,
-    image: Callable[[], Mapping[str, Any]],
-) -> EvidenceBinding:
-    """Bind the full row once. Rendering can serialize its body on demand.
+    @classmethod
+    def read(
+        cls, writer: Writer, object_id: str, image: Callable[[], Mapping[str, Any]],
+    ) -> EvidenceBinding:
+        """Reuse the proven digest or bind the full stored row."""
+        memoized = writer.binding_memo().lookup(("row-binding", object_id))
+        if memoized is not MISSING:
+            return cast(EvidenceBinding, memoized)
+        row = image()
+        return cls(object_id, writer.bind_content("row-state", row),
+                   row["byte_start"], row["byte_end"])
 
-    A row mutation retires both the digest and any serialized body under this key.
-    ``token`` is the admission token the caller read before the row, and ``image`` gives the
-    row's strict JSON image, asked for only when no binding is kept.
-    """
-    key = ("row-binding", object_id)
-    memoized = memo.lookup(key)
-    if memoized is not MISSING:
-        return cast(EvidenceBinding, memoized)
-    row = image()
-    value: EvidenceBinding = (
-        None, writer.bind_content("row-state", row), row["byte_start"], row["byte_end"],
-    )
-    memo.store(key, token, (("evidence", object_id),), value)
-    return value
+    def store(self, memo: ScanMemo, token: int) -> None:
+        """Keep the proof only if the row is unchanged since the read began."""
+        memo.store(("row-binding", self.object_id), token, (("evidence", self.object_id),), self)
 
 
 def scope_keys(scope: ScopeV1) -> tuple[tuple[str, str], ...]:
@@ -129,7 +128,7 @@ class ScopeEvidence:
 
     def eligible(self, freeze_time: int, receipt_high_watermark: int, tenant_id: str,
                  ) -> tuple[FinalizeSourceHeaderV1, ...]:
-        """The rows ``finalize_evidence_page`` returns at one time and commit cutoff.
+        """Eligible Evidence at one time and commit cutoff.
 
         An active row ingested at or before the cutoff that has not expired,
         and no row of whose original message (scope, session, request,

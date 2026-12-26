@@ -231,7 +231,7 @@ from functools import partial
 from importlib.metadata import PackageNotFoundError, version
 from typing import TYPE_CHECKING, Any, Final, Literal, NoReturn, cast
 
-from pydantic import TypeAdapter
+from pydantic import BaseModel, Field, TypeAdapter, ValidationError, ValidationInfo, field_validator
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from quotemem.adapters.http.auth import HTTPCredentials
@@ -273,6 +273,7 @@ from quotemem.agent.request_line import refused as _refused
 from quotemem.agent.routing import ProviderHealth
 from quotemem.agent.secrets import KEPT, SALT_HEADER, SECRETS_HEADER, SecretMatcher
 from quotemem.agent.spend import ASK_AGAIN_SECONDS, REFUSAL_CODE
+from quotemem.agent.tray.strings import opening_text
 from quotemem.agent.users import MAX_USER_ID_CHARS, check_name, user_of
 from quotemem.agent.utterances import Admission, Utterances, turns_header
 from quotemem.agent.value_sweeps import SweepReport, client_digests, client_windows
@@ -322,7 +323,6 @@ MAX_NORMALIZED_BODY = 4 * 1_048_576
 DELETION_RETRY_SECONDS = 30.0
 """How long a deletion of a user that broke off waits until it is gone on with again."""
 MAX_ADMIN_BODY = 65_536
-_REPAIR_ACTIONS = frozenset({"inspect", "resume"})
 _ADD_IDS: Final = TypeAdapter(tuple[ExternalId, ExternalId, ExternalId])
 _READ_ATTEMPTS = 3
 """How often what an answer shows is read because the privacy rule, the view mark or an
@@ -533,6 +533,7 @@ class ProbeRecord:
     code: str | None = None
     hint: str | None = None
     told: str | None = None
+    pattern: str | None = None
     settings: tuple[str, ...] = ()
     at_ms: int | None = None
 
@@ -562,9 +563,11 @@ class AgentState:
     shown: Callable[[Mapping[str, object]], dict[str, object]] = dict
     """How a provider's entry is shown: a key can stand where its model or address should."""
     clock_ms: Callable[[], int] = field(default=now_ms)
+    thinking_unavailable: Callable[[str], bool] = field(default=lambda _role: False)
     phase: Phase = "probing"
     phase_since_ms: int = 0
     _opening_step: str | None = None
+    _opening_count: int = 0
     _step_since_ms: int = 0
     started_at_ms: int = 0
     probe: ProbeRecord = field(default_factory=ProbeRecord)
@@ -622,15 +625,27 @@ class AgentState:
         """Record a fixed bootstrap step name without any store details."""
         with self._lock:
             self._opening_step, self._step_since_ms = step, self.clock_ms()
+            self._opening_count = 0
 
-    def _progress(self) -> dict[str, object]:
+    def opening_rows(self, rows: int) -> None:
+        """Count a completed batch in the current step."""
+        with self._lock:
+            self._opening_count += rows
+
+    def _progress(self, *, private: bool = False) -> dict[str, object]:
         if self.phase != OPENING:
             return {}
         now = self.clock_ms()
-        result: dict[str, object] = {"opening_elapsed_ms": max(0, now - self.phase_since_ms)}
+        elapsed = max(0, now - self.phase_since_ms)
+        result: dict[str, object] = {"opening_elapsed_ms": elapsed}
         if self._opening_step is not None:
             result.update(opening_step=self._opening_step,
                           opening_step_elapsed_ms=max(0, now - self._step_since_ms))
+            if private:
+                result.update(
+                    opening_count=self._opening_count,
+                    opening_text=opening_text(self._opening_step, elapsed, self._opening_count),
+                )
         return result
 
     def startup(self) -> dict[str, object]:
@@ -644,7 +659,7 @@ class AgentState:
             self.probe = ProbeRecord(
                 attempts=self.probe.attempts + 1, ok=result.ok, role=result.role,
                 part=result.part, code=result.code, hint=result.hint, told=result.told,
-                settings=result.settings, at_ms=self.clock_ms())
+                pattern=result.pattern, settings=result.settings, at_ms=self.clock_ms())
 
     def normalized(self, notes: IngestNotes) -> None:
         """Count what normalization changed."""
@@ -732,11 +747,14 @@ class AgentState:
                          "deferred": self.adds_deferred,
                          "refused_deleting": self.adds_refused_deleting},
                 "service": "quotemem", "profile": "agent", "version": _version(),
-                "phase": self.phase, "phase_since_ms": self.phase_since_ms, **self._progress(),
+                "phase": self.phase, "phase_since_ms": self.phase_since_ms,
+                **self._progress(private=True),
                 "started_at_ms": self.started_at_ms, "now_ms": self.clock_ms(),
                 "computer_ms": computer_ms(), "store": dict(self.store),
                 "providers": {role: self.shown(
-                    {**self.endpoints.get(role, {}), **health.get(role, {})})
+                    {**self.endpoints.get(role, {}), **health.get(role, {}),
+                     **({"thinking_unavailable": True} if self.thinking_unavailable(role)
+                        else {})})
                     for role in {**health, **self.endpoints}},
                 "probe": asdict(self.probe),
                 "requests": {route: asdict(counters) for route, counters in self.requests.items()},
@@ -1469,6 +1487,8 @@ class _Delivery:
             note = _forget_note(self.start["status"], shown.value)
             if note is not None:
                 headers.append((b"x-quotemem-forget-note", note))
+                if (request := service_log.served()) is not None:
+                    request.counts["incomplete"] = 1
         await self.send({**self.start, "headers": headers})
         if self.gateway.privacy.version() != shown.revision and (
                 await self._after_headers(read)).value != shown.value:
@@ -1520,6 +1540,64 @@ class _Delivery:
         own = cast(list[tuple[bytes, bytes]], self.start.get("headers", []))
         told = self.path in _MARKED_ROUTES and cast(int, self.start["status"]) < 400
         return [*own, *(position_headers(view) if told else ())]
+
+
+class _HistoryBody(BaseModel, strict=True):
+    """Texts whose offsets the history check reads."""
+
+    user_id: str = Field(min_length=1, max_length=1024)
+    texts: list[str] = Field(max_length=16384)
+
+
+class _ReviewBody(BaseModel, strict=True, extra="forbid"):
+    """Only one held message may be confirmed."""
+
+    user_id: str = Field(min_length=1)
+    action: Literal["confirm", "drop"]
+    item_ref: str
+
+
+class _DropBody(BaseModel, strict=True, extra="forbid"):
+    """Several held messages may be dropped together."""
+
+    user_id: str = Field(min_length=1)
+    action: Literal["drop"]
+    item_refs: list[object]
+
+
+class _SettingBody(BaseModel, strict=True, extra="forbid", loc_by_alias=False):
+    """A setting request. The models owner reads its own value and revision."""
+
+    name: str
+    value: object
+    confirm: str | None = None
+    revision: object = None
+    when: Literal["next_start"] | None = Field(default=None, alias="from")
+
+    @field_validator("value")
+    @classmethod
+    def _value(cls, value: object, info: ValidationInfo) -> object:
+        if not isinstance(value, str | None) and not (
+                info.data.get("name") == MODELS and info.context):
+            raise ValueError("Expected a setting value")
+        return value
+
+    @field_validator("when")
+    @classmethod
+    def _later(cls, when: str | None, info: ValidationInfo) -> str:
+        if when is None or info.data.get("value") is not None:
+            raise ValueError("Only a reset can be deferred")
+        return when
+
+
+class _AdminBody(BaseModel, strict=True):
+    """The user named by an administrative request."""
+
+    user_id: str = Field(min_length=1, max_length=MAX_USER_ID_CHARS)
+
+
+class _RepairBody(_AdminBody):
+    action: Literal["inspect", "resume"] = "inspect"
 
 
 class AgentGateway:
@@ -1673,30 +1751,33 @@ class AgentGateway:
             200 with the setting as the status reports it and the new ``revision``, and
             ``"follow_up": "failed"`` when the change holds but something after it failed
             (``core.settings.Changed.answer``); else the refusal's status and its ``code``
-            (`SETTING_REFUSALS`), or 500 ``settings_not_saved`` when the folder cannot be
-            written, and nothing changed. A change of the models and ``settings_changed`` say
+            (`SETTING_REFUSALS`), 503 on a disk fault or 500 ``settings_not_saved`` on another
+            write failure. A change of the models and ``settings_changed`` say
             what the ``models`` are now, and another refusal of them which part it is ``about``.
         """
-        fields = cast(dict[str, object], request) if isinstance(request, dict) else {}
-        name, value, confirm = fields.get("name"), fields.get("value"), fields.get("confirm")
-        settings, models = self.settings, self.models if name == MODELS else None
-        later = fields.get("from") == "next_start" and value is None
-        if (settings is None or not isinstance(name, str) or "value" not in fields
-                or not isinstance(value, str | None) and models is None
-                or not isinstance(confirm, str | None) or "from" in fields and not later
-                or fields.keys() - {"name", "value", "confirm", "from", "revision"}):
+        settings = self.settings
+        try:
+            body = _SettingBody.model_validate(request, context=self.models is not None)
+        except ValidationError as error:
+            service_log.hidden(error, status=400, unnamed=False)
+            body = None
+        if settings is None or body is None:
             return 400, {"code": "invalid_request", "message":
                          'The body is {"name": "...", "value": "..." or null, "confirm": "..."}'}
+        name, value = body.name, body.value
+        models = self.models if name == MODELS else None
         try:
-            if later:
+            if body.when:
                 changed = await asyncio.to_thread(settings.forget, name)
             elif models is not None:
-                changed = await asyncio.to_thread(models.change, value, fields.get("revision"))
+                changed = await asyncio.to_thread(models.change, value, body.revision)
             else:
                 changed = await asyncio.to_thread(settings.change, name, cast(str | None, value),
-                                                  confirm)
+                                                  body.confirm)
         except QuoteMemError as error:
             service_log.hidden(error)
+            if fault := storage_fault(error):
+                return 503, {"code": fault, "message": in_words(error)}
             answer: dict[str, object] = {"code": error.code, "message": in_words(error)}
             if models is not None and (about := getattr(error, "about", None)):
                 answer["about"] = about
@@ -1872,15 +1953,21 @@ class AgentGateway:
                            [(b"retry-after", b"5")])
             return
         fields = await _json_body(receive, MAX_ADMIN_BODY) or {}
-        user_id = fields.get("user_id")
-        if not isinstance(user_id, str) or not 0 < len(user_id) <= MAX_USER_ID_CHARS:
-            await _respond(send, 400, {"code": "invalid_request",
-                                       "message": "A JSON body with user_id is required: "
-                                                  f"1 to {MAX_USER_ID_CHARS} characters"})
-            return
-        record.user_id = user_id
         try:
-            if path == "/agent/admin/delete-user":
+            admin = (_AdminBody if path == "/agent/admin/delete-user" else
+                     _RepairBody).model_validate(fields)
+        except ValidationError as error:
+            service_log.hidden(error, status=400, unnamed=False)
+            message = ("action is inspect or resume" if error.errors()[0]["loc"] == ("action",)
+                       else f"A JSON body with user_id is required: 1 to {MAX_USER_ID_CHARS} "
+                            "characters")
+            await _respond(send, 400, {"code": "invalid_request", "message": message})
+            return
+        user_id = record.user_id = admin.user_id
+        try:
+            if isinstance(admin, _RepairBody):
+                result = await asyncio.to_thread(store.repair, user_id, admin.action)
+            else:
                 if fields.get("confirm") != user_id:
                     await _respond(send, 400, {
                         "code": "confirmation_required",
@@ -1893,13 +1980,6 @@ class AgentGateway:
                     server[1] if server is not None and is_loopback(server[0]) else None)
                 if self.photos is not None:
                     result = {**result, **await self.photo_notice()}
-            else:
-                action = fields.get("action", "inspect")
-                if not isinstance(action, str) or action not in _REPAIR_ACTIONS:
-                    await _respond(send, 400, {"code": "invalid_request",
-                                               "message": "action is inspect or resume"})
-                    return
-                result = await asyncio.to_thread(store.repair, user_id, cast(Any, action))
         except Exception as error:
             if is_passing(error):
                 await _refused(send, error)
@@ -1928,22 +2008,17 @@ class AgentGateway:
             return
         body, _, complete = await _read_body(receive, MAX_NORMALIZED_BODY)
         try:
-            fields = _object(request_json(body)) if complete else None
-            user = fields.get("user_id") if fields else None
-            texts = fields.get("texts") if fields else None
-            if (not isinstance(user, str) or not 0 < len(user) <= 1024
-                    or not isinstance(texts, list) or len(cast(list[object], texts)) > 16384
-                    or not all(isinstance(text, str) for text in cast(list[object], texts))):
-                raise ValueError
-            user.encode()
-            for text in cast(list[str], texts):
+            request = _HistoryBody.model_validate(request_json(body) if complete else None)
+            request.user_id.encode()
+            for text in request.texts:
                 text.encode()
-        except (ValueError, RecursionError):
+        except (ValueError, RecursionError) as error:
+            service_log.hidden(error, status=422, unnamed=False)
             await _refuse(send, "invalid_request")
             return
-        record.user_id = user
+        record.user_id = request.user_id
         try:
-            answer = await asyncio.to_thread(store.history_ranges, user, cast(list[str], texts))
+            answer = await asyncio.to_thread(store.history_ranges, request.user_id, request.texts)
         except Exception as error:
             await _refused(send, error)
             return
@@ -1961,31 +2036,24 @@ class AgentGateway:
             return
         body, _, complete = await _read_body(receive, MAX_LIST_BODY)
         try:
-            request = (_object(request_json(body))
-                       if complete and len(body) <= MAX_LIST_BODY else None)
-        except (ValueError, RecursionError):
-            request = None
-        fields = request or {}
-        user, ref, action = fields.get("user_id"), fields.get("item_ref"), fields.get("action")
-        if (not isinstance(user, str) or not user or not isinstance(action, str)
-                or action not in ("confirm", "drop") or len(fields) != 3):
+            fields = (_object(request_json(body))
+                      if complete and len(body) <= MAX_LIST_BODY else None)
+            request = (_DropBody if fields and "item_refs" in fields else
+                       _ReviewBody).model_validate(fields)
+        except (ValueError, RecursionError) as error:
+            service_log.hidden(error, status=422, unnamed=False)
             await _refuse(send, "invalid_request")
             return
-        record.user_id = user
+        user = record.user_id = request.user_id
         try:
-            if action == "drop" and "item_refs" in fields:
-                refs = fields["item_refs"]
-                if not isinstance(refs, list):
-                    raise QuoteMemError("invalid_request", "Expected item references")
-                selected = cast(list[object], refs)
-                dropped = await asyncio.to_thread(store.drop_held, user, selected)
+            if isinstance(request, _DropBody):
+                dropped = await asyncio.to_thread(store.drop_held, user, request.item_refs)
                 await _respond(send, 200, {"status": "dropped", "dropped": dropped,
-                                           "unavailable": len(selected) - dropped})
+                                           "unavailable": len(request.item_refs) - dropped})
                 return
-            if not isinstance(ref, str):
-                raise QuoteMemError("invalid_request", "Expected one item reference")
+            ref = request.item_ref
             kept = await asyncio.to_thread(
-                store.held_add, user, ref, drop=action == "drop")
+                store.held_add, user, ref, drop=request.action == "drop")
         except Exception as error:
             await _refused(send, error)
             return
@@ -3039,8 +3107,13 @@ class AgentGateway:
             await _refuse(send, "invalid_request")
             return
         if inner is None:
+            startup = self.state.startup()
+            # A busy delivery keeps its place and its request id in the sender's queue.
+            busy = startup["phase"] == OPENING and path in {
+                "/memory/add", "/memory/forget/read", FORGET_PREPARE, FORGET_CONFIRM,
+            }
             await _respond(send, 503, {
-                "code": "service_unhealthy", **self.state.startup(),
+                "code": "delivery_busy" if busy else "service_unhealthy", **startup,
                 "message": "Memory is starting or its providers are unavailable",
             }, [(b"retry-after", b"5")])
             return
@@ -3243,6 +3316,11 @@ class AgentGateway:
             if message["type"] == "http.response.start":
                 replying.close()
                 answered = cast(int, message["status"])
+                # A plugin may discard its only copy on receipt. Include replays:
+                # the previous reply may have failed at the flush itself.
+                if (self.store is not None and answered in (200, 202)
+                        and (path == "/add" or path in _FORGET_CONFIRMS)):
+                    await _finished(asyncio.to_thread(self.store.flush_log))
                 status.append(answered)
                 # The answer is the commit point of the gateway's own records: the
                 # utterance ledger and an acknowledged Add's source stamp are written

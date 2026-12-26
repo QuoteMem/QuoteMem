@@ -65,8 +65,8 @@ export function messageHash(settings, value, words = value) {
 const LOCAL_DEFAULT = new RegExp(`^(http://(?:127\\.0\\.0\\.1|localhost|\\[::1\\]|0\\.0\\.0\\.0|\\[::\\])):${DEFAULT_PORT}$`, 'i');
 
 /** The owner of a user's memory at one service: what keeps users and services apart in one state folder. */
-export function ownerKey(url, userId) {
-  const text = String(url ?? '').replace(LOCAL_DEFAULT, `$1:${EARLIER_DEFAULT_PORT}`);
+export function ownerKey(url, userId, store) {
+  const text = store ?? String(url ?? '').replace(LOCAL_DEFAULT, `$1:${EARLIER_DEFAULT_PORT}`);
   return sha16(['owner', text, String(userId ?? '')]);
 }
 
@@ -204,7 +204,7 @@ export function buildJobs(settings, sessionId, firstTurn, lastTurn, messages, no
     return {
       request_id: requestId,
       body: { user_id: settings.userId, session_id: session, request_id: requestId, messages: chunk },
-      url: settings.url,
+      url: settings.url, store: settings.store,
       // Captured as written for a service that keeps privacy data: sent saying so.
       ...(verbatim || declared ? { secrets: 'kept' } : {}),
       created: now,

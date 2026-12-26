@@ -120,7 +120,7 @@ from quotemem.agent.settings import (
     token_source,
 )
 from quotemem.agent.sources import SOURCES_FILE, MemorySources
-from quotemem.agent.spend import SPEND_FILE, CheckSpend, SpendGuard, SpendLimits
+from quotemem.agent.spend import SPEND_FILE, SpendGuard, SpendLimits
 from quotemem.agent.tray.controller import TrayController
 from quotemem.agent.users import (
     MAX_USER_ID_CHARS,
@@ -151,6 +151,7 @@ from quotemem.core.platform_files import (
 from quotemem.core.request_budget import DEFAULT_REQUEST_CONTRACT_VERSION
 from quotemem.core.service_log import Place
 from quotemem.core.settings import (
+    FORGET_SETTINGS,
     KEEP,
     MODELS,
     OFF,
@@ -160,6 +161,7 @@ from quotemem.core.settings import (
     Settings,
     Snapshot,
     Start,
+    of_start,
     read_start,
 )
 from quotemem.core.terminal import notice
@@ -311,6 +313,8 @@ class AgentService:
     privacy: Privacy
     """What the privacy-data switch does, with the registry of kept secret values, opened
     once the folder keeps or kept privacy data."""
+    forget_settings: Snapshot
+    """The start values used for forgets, also when a rebuild supplies only folder switches."""
     early_search: bool = True
     """Whether Search shows what was just said before it is stored (``QUOTEMEM_EARLY_SEARCH``)."""
     check_routes: ProviderRoutes | None = None
@@ -428,6 +432,7 @@ def compose(options: AgentServeOptions, environment: Mapping[str, str],
             "token_source": token_source,
         },
         health=routes.health, endpoints=_endpoints(models),
+        thinking_unavailable=routes.thinking_unavailable,
         shown=lambda document: settings.now().all_marked(document),
     )
     main_user = (options.default_user_id if options.multi_user or options.user_configured
@@ -453,7 +458,7 @@ def compose(options: AgentServeOptions, environment: Mapping[str, str],
         # chat model comes last: it only informs.
         models = served.of(now)
         routes.use(models)
-        check.use(_without_thinking(models))
+        check.use(models, share=routes)
         state.endpoints = _endpoints(models)
         served.stop_unused(models.embedding)
         store.read_waiting_again()
@@ -530,7 +535,8 @@ def compose(options: AgentServeOptions, environment: Mapping[str, str],
     gateway.removal.stopping = lambda: state.phase == STOPPING
     store.taking_out = gateway.removal.busy
     return AgentService(options, workspace, config, routes, credentials, state, gateway,
-                        store, settings, privacy, early_search, check, cloud)
+                        store, settings, privacy, of_start(start, FORGET_SETTINGS),
+                        early_search, check, cloud)
 
 
 def _remembered(start: Start, environment: Mapping[str, str],
@@ -595,23 +601,8 @@ def _made_with(dimensions: int, add_mode: str, review: str) -> dict[str, str]:
 
 
 def check_routes(routes: ProviderRoutes) -> ProviderRoutes:
-    """The early check's view of ``routes``: the same endpoints, PII scrubbing and secret
-    placeholders (``ProviderRoutes.secrets``), every chat call without extended thinking and
-    failed (never sent again without it) when the provider refuses the parameter, its own
-    health record, and its own share of the spend guard (`CheckSpend`)."""
-    spend, models = routes.spend, _without_thinking(routes.models)
-    return ProviderRoutes(
-        models.chat, models.embedding, routes.dimensions,
-        spend=CheckSpend(spend) if isinstance(spend, SpendGuard) else None,
-        scrub=routes.scrub, secrets=routes.secrets, strict_thinking=True,
-        judge=models.judge, prices=models.prices,
-    )
-
-
-def _without_thinking(models: Models) -> Models:
-    judge = models.judge
-    return replace(models, chat=replace(models.chat, reasoning="off"),
-                   judge=None if judge is None else replace(judge, reasoning="off"))
+    """The early check shares the chat controls with its own health and spending limits."""
+    return routes.check_view()
 
 
 def early_check_settings(
@@ -621,7 +612,7 @@ def early_check_settings(
     route view, early search off, or a Search profile other than the interactive one.
 
     Each Add reads whether the chat model of that moment is the one the check was measured with
-    (``measured_for_early_check``) and takes the ``thinking`` parameter. Otherwise the Add is
+    (``measured_for_early_check``) and can turn off thinking. Otherwise the Add is
     ``unsupported`` and waits for its review, until the models change again."""
     view = service.check_routes
     if client is None or view is None or not service.early_search or (
@@ -634,7 +625,7 @@ def early_check_settings(
     routes = service.routes
     return EarlyCheckSettings(
         scrub=routes.scrub, pii=has_pii, inference=inference,
-        thinking_refused=lambda: routes.thinking_refused() or view.thinking_refused() or (
+        thinking_refused=lambda: routes.thinking_unavailable() or (
             not measured_for_early_check(routes.chat.model)),
         admit=spend.admit_check if spend is not None else lambda: True,
         fuse_path=service.options.data_dir.expanduser().resolve() / FUSE_FILE,
@@ -695,6 +686,7 @@ def check(
     now = settings.now()
     return {
         "status": "checked", "ok": ok, "role": role, "code": code,
+        "part": result.part, "told": result.told, "pattern": result.pattern,
         "hint": hint, "provider_code": result.provider_code, "store": store,
         "settings": now.report(),
         "providers": {asked: now.all_marked({**endpoint, **providers.get(asked, {})})
@@ -780,6 +772,14 @@ class _Housekeeping(threading.Thread):
 
     def _close_folder(self) -> None:
         validate_private_path(self._folder, directory=True)
+
+    def settle_sources(self) -> None:
+        """Finish checking tool names before a clean stop closes the store to new reads.
+
+        A client may stop the service as soon as it gets a list, while that request's
+        post-response cleanup still has store reads to make.
+        """
+        self._step(Place.MEMORY_SOURCES_SWEEP, self._sweep_sources)
 
     def _sweep_sources(self) -> None:
         sources = self._sources
@@ -879,12 +879,12 @@ class _ProviderWait:
             service_log.phase("providers_ready")
             return 0
         behind = () if result.failure is None else result.failure.trace
-        refused = (result.part, result.code,
+        refused = (result.part, result.code, result.told,
                    *((error.exception_type, error.errno) for error in behind))
         if refused != self._refused:
             self._refused = refused
             service_log.providers_unavailable(result.part, result.code, here=result.here,
-                                              error=result.failure)
+                                              error=result.failure, reason=result.told)
         if result.code == "calibration_failed":
             raise QuoteMemError("provider_unavailable", result.hint or "Calibration failed")
         pause, self._pause = self._pause, min(self._pause * 2, MAX_PROBE_BACKOFF_SECONDS)
@@ -991,6 +991,7 @@ def agent_runtime(
         request_contract_version=DEFAULT_REQUEST_CONTRACT_VERSION, client=client,
         async_client_factory=lambda: RoutedAsyncClient(service.routes, transport=async_transport),
         measurement=None, inspection=None,
+        start_settings=service.forget_settings,
         controller_factory=service.store.capturing(serving_controller_factory()),
         interactive=InteractiveSearch.within(options.search_deadline_seconds,
                                              early_parts=service.early_search)
@@ -1005,6 +1006,7 @@ def agent_runtime(
         service_log.phase("step", step=step)
 
     runtime.opening_progress = progress
+    runtime.opening_rows = service.state.opening_rows
     service.state.followups_running = runtime.followups_running
     service.state.add_forgets = runtime.add_forgets
     service.state.swept_forgets = partial(runtime.add_forgets, swept=True)
@@ -1253,6 +1255,8 @@ async def _serve_bound(
         # serve_bench wraps the runtime once it started, so the store is open and its
         # lock held: no other service of this data directory runs when it is recorded.
         service_log.hold_store()
+        if imports is not None and runtime.followups is not None:
+            runtime.followups.on_end = imports.add_ended
         wrapped = front(app)
         if phone is not None:
             phone.start()
@@ -1279,6 +1283,8 @@ async def _serve_bound(
         if service.gateway.place_models is not None:
             # Stops a running build (its engine process too); it is queued again at start.
             await asyncio.to_thread(service.gateway.place_models.jobs.stop)
+        if clean:
+            await asyncio.to_thread(housekeeping.settle_sources)
         if clean and photos is not None:
             # A last settle while the store is open: an export of the stopped folder carries
             # only photos checked after the store's last change (``SubjectPhotos.records``).

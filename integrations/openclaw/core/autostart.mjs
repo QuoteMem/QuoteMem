@@ -57,12 +57,13 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
 
+import { removeFile } from './files.mjs';
 import { lifecycleGate, paused, resumeAfterInstall, resumeLifecycle } from './lifecycle.mjs';
 import { lockOwned, readJson, releaseLock, tryLock, writeFileAtomic } from './lock.mjs';
 import { DIRECT_START_FILE, alive, bootTime, homeDir, hostName, ownerGone, powershellEnv, powershellPath, processIdentity, recordOutlived, spawnDetached, timeLeft, windowsStartLimit } from './proc.mjs';
 
 /** The service release these plugins start; check_package.mjs keeps it equal to package.json. */
-export const SERVICE_RELEASE = '0.6.7';
+export const SERVICE_RELEASE = '0.6.8';
 /** Where `quotemem serve` listens unless told otherwise (the service's DEFAULT_PORT). */
 export const DEFAULT_PORT = 28765;
 /** The service URL when nothing else names one. */
@@ -806,7 +807,7 @@ function stateOf({ lock }, { checkCommand }) {
 function removeLock(file, nonce) {
   const data = readJson(file);
   if (data && (nonce === undefined || data.nonce === nonce)) {
-    try { fs.unlinkSync(file); } catch { /* gone */ }
+    removeFile(file);
   }
 }
 
@@ -1188,13 +1189,15 @@ function startService(settings, local, { env, log, spawnFn, platform, bundleFrom
       child = null;
       return { state: 'starting' };
     }
+    // Windows can hold the starter's lock for over a second. Wait under the lifecycle
+    // gate for the handoff to the child, without starting a second process.
     writeFileAtomic(paths.lock, JSON.stringify({
       host: hostName(), boot: bootTime(), pid, nonce: handle.nonce,
       startedAt: Date.now(), url: startUrl, release: SERVICE_RELEASE, runtime: launcher.kind, log: paths.log,
       ...(uvx ? {} : { runtimeCommand: launcher.command }),
       ...(pid === null ? {} : processIdentity(pid)),
       starter: process.pid, ...(child.via ? { via: child.via } : {}),
-    }));
+    }), { busyMs: 2000, flush: false });
     child.unref?.();
     log?.debug?.(`started the memory service, pid ${pid ?? 'unknown'}`);
     return { state: 'started', pid, url: startUrl, ...(failure ? { reason: failure } : {}) };
@@ -1362,7 +1365,7 @@ export function replaceOlder(settings, { env = process.env, log, spawnFn = spawn
   if (marked?.nonce === record.nonce && now >= marked.at && now - marked.at < REPLACE_AGAIN_MS) return { state: 'restarting', pid: record.pid };
   if (!/^(node|bun)(\.exe)?$/i.test(path.basename(process.execPath))) return { state: 'older' };
   try {
-    writeFileAtomic(mark, JSON.stringify({ nonce: record.nonce, pid: record.pid, at: now }));
+    writeFileAtomic(mark, JSON.stringify({ nonce: record.nonce, pid: record.pid, at: now }), { flush: false });
     // A URL QuoteMem chose (not QUOTEMEM_URL) restarts on the default address.
     const restart = settings.urlSource && settings.urlSource !== 'env' ? DEFAULT_URL : settings.url;
     const child = spawnFn(process.execPath, [fileURLToPath(import.meta.url), '--replace', paths.lock, String(record.nonce), String(record.pid), restart], { env, cwd: paths.dir, label: 'quotemem replace', log, mark: path.join(paths.dir, DIRECT_START_FILE) });
@@ -1397,5 +1400,9 @@ if (process.argv[2] === '--check-lock' && process.argv[1] && path.resolve(proces
 }
 // `node autostart.mjs --replace <lock> <nonce> <pid> <url>`: replaceOlder's background step.
 if (process.argv[2] === '--replace' && process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  replaceRecorded(process.argv[3], process.argv[4], Number(process.argv[5]), process.argv[6]).catch(() => {});
+  const [, , , lock, nonce, pid, url] = process.argv;
+  replaceRecorded(lock, nonce, Number(pid), url).catch((error) => {
+    if (error.path) console.error(`Could not update ${error.path} (${error.code}).`);
+    process.exitCode = 1;
+  });
 }

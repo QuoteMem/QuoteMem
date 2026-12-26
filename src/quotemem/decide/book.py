@@ -5,9 +5,7 @@ that stops and runs again reads its votes back (``typed_call.resume``). It holds
 offsets only. The operation removes its records when it ends (`KeptBook.finish`), and with
 them what an operation that never ended left more than a day ago.
 
-A small question asked beside a much larger call, and the reading of a message for what it asks
-to forget, keep theirs in memory instead (`MemoryBook`): the process that asks again reads them
-back, and a restart costs the small questions once more.
+Small questions use a MemoryBook. An unfinished forget reading stays with its turn.
 """
 
 from __future__ import annotations
@@ -55,6 +53,14 @@ class MemoryBook:
             self._records.move_to_end((scope_id, record.input_digest))
             while len(self._records) > MAX_IN_MEMORY:
                 self._records.popitem(last=False)
+
+    def answers(self) -> dict[str, list[DecisionRecordV1]]:
+        """The answers by operation, in insertion order within each operation."""
+        found: dict[str, list[DecisionRecordV1]] = {}
+        with self._lock:
+            for (scope, _), record in self._records.items():
+                found.setdefault(scope, []).append(record)
+        return found
 
 
 class ControlStore(Protocol):

@@ -282,10 +282,10 @@ test('notes: pending forgets are not claimed done, labels stay internal, an outa
   const waiting = core.waitingNote();
   assert.ok(waiting.startsWith(`${core.WAITING_HEADER} `));
   assert.match(waiting, /something the user said in another chat is not stored in long-term/);
-  // The sentence the recall block says it with.
-  const later = /What the user says is saved automatically .*? do not ask the user to save it\./;
-  assert.equal(later.exec(waiting)?.[0], later.exec(block.text)?.[0]);
-  assert.ok(later.test(waiting));
+  for (const text of [waiting, block.text]) {
+    assert.match(text, /A miss doesn't mean it wasn't saved/);
+    assert.doesNotMatch(text, /saved automatically/);
+  }
 });
 
 test('completed forget notes omit the words and recommend a new chat only for transcript hosts', () => {

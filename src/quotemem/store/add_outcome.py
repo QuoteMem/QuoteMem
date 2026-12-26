@@ -37,6 +37,7 @@ from quotemem.core.errors import QuoteMemError
 from quotemem.core.extraction_records import ErasedProposalV1
 from quotemem.core.forget_remainder import remainder_text
 from quotemem.core.identity import ArtifactId, ContentBindingDigest, control_id
+from quotemem.core.log_words import waiting_reason
 from quotemem.core.outcome_table import outcome_rule
 from quotemem.core.proposal import ProposalV2
 from quotemem.core.query import ScopeV1
@@ -387,6 +388,48 @@ def stored_adds(
         writer, scope, dict.fromkeys(chain.from_iterable(keys.values())),
         check=writer.probe_storage_owner)
     return {request for request, own in keys.items() if not visible.isdisjoint(own)}
+
+
+@dataclass(frozen=True, slots=True)
+class SourceAdd:
+    """A visible result can still have individual parts waiting to be read again."""
+
+    finished: bool
+    waiting: frozenset[str] = frozenset()
+    reason: str | None = None
+
+
+def source_adds(
+    writer: Writer, scope: ScopeV1, requests: Iterable[RequestCoordinate], *,
+    owner: str | None, capped: bool,
+) -> dict[RequestCoordinate, SourceAdd]:
+    """Read a page's distinct Adds in batches. Evidence already names the admitted ids.
+
+    The same result and release proof as `stored_adds` covers both normal and skipped
+    owners. A saved result alone does not settle the parts left in `add_waiting`.
+    """
+    from quotemem.store.owner_pause import current_pause
+
+    keys = {request_key(writer, scope, *pair): pair for pair in set(requests)}
+    finished = _with_visible_results(writer, scope, keys, check=writer.probe_storage_owner)
+    pause = current_pause(writer, owner) if owner and len(finished) < len(keys) else None
+    stopped = None if pause is None else waiting_reason(
+        pause.error_class, pause.status, capped=capped)
+    results: dict[RequestCoordinate, SourceAdd] = {}
+    for batch in batched(keys, 128):
+        ids = [control_id(f"add_waiting:{scope.scope_id}:{key}") for key in batch]
+        for key, row in zip(batch, writer.get_rows("control", ids), strict=True):
+            record = None if row is None else waiting_value(row)
+            if record is not None and record.request_key != key:
+                raise QuoteMemError("binding_mismatch", "A waiting Add changed its request")
+            done = key in finished
+            if record is not None and record.evidence_ids:
+                results[keys[key]] = SourceAdd(
+                    done, frozenset(record.evidence_ids),
+                    waiting_reason(record.error_class, record.status))
+            else:
+                results[keys[key]] = SourceAdd(done, reason=None if done else stopped)
+    return results
 
 
 def completion_requests(

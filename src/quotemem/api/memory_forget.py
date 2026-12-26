@@ -41,6 +41,7 @@ from quotemem.api.memory_many import (
 from quotemem.core.entities import QuoteSpanV1
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.forget import ForgetAccountV1, ForgetReceiptV3
+from quotemem.core.forget_consent import MAX_CONSENT_SOURCES
 from quotemem.core.forget_match import Exclusion
 from quotemem.core.forget_pick import (
     FORGET_PICK_PROMPT_VERSION,
@@ -51,7 +52,6 @@ from quotemem.core.forget_pick import (
     Role,
     Stage,
 )
-from quotemem.core.forget_state import MAX_RESTATING_SPANS
 from quotemem.core.identity import ULID, ArtifactId, IntegrityDigest
 from quotemem.core.technical_types import (
     ContentDigest,
@@ -306,7 +306,7 @@ class MemoryForgetStatementRequestV1(_SourceSelection):
             if not self.spans or self.span_intent or self.bundled or self.statement:
                 raise ValueError("A conversation plan selects whole messages")
             return self
-        if len(self.targets) > MAX_FORGET_TARGETS or len(self.spans) > MAX_RESTATING_SPANS:
+        if len(self.targets) > MAX_FORGET_TARGETS or len(self.spans) > MAX_CONSENT_SOURCES:
             raise ValueError("Statement selection exceeds its bounds")
         if not self.targets and not self.spans:
             raise ValueError("A statement plan forgets a memory or a sentence")
@@ -425,6 +425,7 @@ class ConversationCountsV1(StrictModel):
     memories_forgotten: NonNegativeInt
     memories_kept: NonNegativeInt
     shared: bool = Field(default=False, exclude_if=lambda value: not value)
+    said_elsewhere: Annotated[NonNegativeInt, Field(exclude_if=lambda value: not value)] = 0
 
 
 CHOOSE: Final = "choose"

@@ -430,8 +430,6 @@ class ForgetAddRequestV1(StrictModel):
 
 MAX_FORGET_ADD_PARTS: Final = 16
 """User messages of one Add whose request ranges ``forget_add:{s}`` keeps."""
-MAX_FORGET_ADD_RANGES: Final = 16
-"""Request ranges one message keeps."""
 MAX_FORGET_ADD_ASKED: Final = 8
 """Asked quotes one request range keeps."""
 
@@ -463,7 +461,8 @@ class ForgetAddPartV1(StrictModel):
     requests it settled, none for a message it read as asking nothing."""
 
     ordinal: NonNegativeInt
-    requests: Annotated[list[ForgetAddRangeV1], Field(max_length=MAX_FORGET_ADD_RANGES)] = []
+    requests: list[ForgetAddRangeV1] = []
+    """Every range of the admitted requests, including repeated commands."""
 
 
 class ForgetAddEntryV1(StrictModel):

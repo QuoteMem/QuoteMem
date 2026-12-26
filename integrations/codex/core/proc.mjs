@@ -7,6 +7,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+import { removeDirectory, removeFile, sleepMs } from './files.mjs';
+
 // Windows passes every inheritable handle of a process to each process it
 // starts, whatever the new process's stdio is (Node's spawn always asks for
 // that). A hook holds such handles of the program that ran the agent tool:
@@ -233,30 +235,22 @@ function windowsLaunch(command, args, { env, cwd, logFile, label, started, claim
   return powershellEnv(launchEnv);
 }
 
-function sleepSync(ms) {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-}
-
 /**
  * Remove a file or folder of a Windows start (the pid file, the `started`
  * mark, the claim folder), never throwing: the cmd that wrote one may still
  * hold it, and Windows then refuses its removal (EPERM, EACCES or EBUSY) for
  * a moment. It is tried again for at most about 0.3 s; one left in the
  * temporary folder is harmless (each start names its own).
- * @param {{rm?: Function, wait?: Function}} hooks - for tests.
  * @returns {boolean} whether it is gone.
  */
-export function removeLaunchFile(file, { rm = fs.rmSync, wait = sleepSync } = {}) {
-  for (let attempt = 1; attempt <= 10; attempt += 1) {
-    try {
-      rm(file, { recursive: true, force: true });
-      return true;
-    } catch (error) {
-      if (!['EPERM', 'EACCES', 'EBUSY'].includes(error?.code)) return false;
-      if (attempt < 10) wait(5 * attempt);
-    }
+export function removeLaunchFile(file, { rm, wait, directory = false } = {}) {
+  try {
+    if (directory) removeDirectory(file);
+    else removeFile(file, { unlink: rm, platform: 'win32', wait });
+    return true;
+  } catch {
+    return false;
   }
-  return false;
 }
 
 function readPid(file) {
@@ -378,7 +372,9 @@ export function spawnDetached(command, args = [], options = {}) {
   // wrote its own pid never asked for a start.
   const ran = !run.error || run.error.code === 'ETIMEDOUT';
   const end = Date.now() + (ran && fs.existsSync(launch.self) ? LAUNCH_SETTLE_MS : 0);
-  while (readPid(launch.pidFile) === null && !fs.existsSync(launch.started) && Date.now() < end) sleepSync(25);
+  while (readPid(launch.pidFile) === null && !fs.existsSync(launch.started) && Date.now() < end) {
+    sleepMs(25);
+  }
   return finishLaunch(launch, command, args, options, ran ? `it exited ${run.status ?? run.error?.code}` : (run.error?.code ?? 'it could not run'));
 }
 
@@ -430,7 +426,9 @@ function finishLaunch(launch, command, args, { env = process.env, cwd, logFile =
       log?.debug?.(`started a background process through ${via}, pid ${pid}`);
       // The cmd WMI started made the claim and runs the program, or no cmd
       // of WMI can still make it: no other start of it waits for it.
-      if (via === 'wmi' || readLine(launch.pidFile, 2, 'held') === 'free') removeLaunchFile(launch.claim);
+      if (via === 'wmi' || readLine(launch.pidFile, 2, 'held') === 'free') {
+        removeLaunchFile(launch.claim, { directory: true });
+      }
       return { pid, via, on: () => {} };
     }
     if (fs.existsSync(launch.started)) return { pid: null, started: true, on: () => {} };

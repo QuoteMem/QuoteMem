@@ -149,6 +149,7 @@
     QM.on("added", function (back) {
       if (back && !root.hidden && !s.open) { load(); } else { s.old = true; }
     });
+    QM.on("overview", refreshAdds);
     QM.on("serving", function () { s.user = null; if (!root.hidden) { load(); } });
     QM.on("lang", function () {
       dom.filter.setAttribute("aria-label", t("source.filter"));
@@ -275,17 +276,18 @@
             missing(); return;
           }
           last = end.position;
-          api("messages", Object.assign({}, body, { cursor: data.next_cursor }), told).then(received, failed);
+          body = Object.assign({}, body, { cursor: data.next_cursor });
+          api("messages", body, told).then(received, failed);
           return;
         }
       }
-      s.open = { conversation: data.conversation, target: target, total: data.total,
+      s.open = { conversation: data.conversation, target: target, total: data.total, checks: [],
         messages: data.messages || [],
         memories: memoryMap({}, data.memories), next: data.next_cursor, prev: data.prev_cursor,
         focus: positioned ? { position: target.position } : data.focus || null };
+      watchAdds(s.open, body, data);
       render();
-      if (s.open.focus) { scrollToFocus(); }
-      else { window.scrollTo(0, 0); }
+      if (!s.open.focus) { window.scrollTo(0, 0); }
       if (s.user !== user) {
         s.gen += 1; s.user = user; s.sessions = []; s.next = null; s.pending = false;
         s.loading = true; more();
@@ -311,13 +313,58 @@
     return into;
   }
 
+  /* Only pages with unfinished work need another look. Keep their original opaque cursors
+     and read at most one per overview tick, including retries that end without a new Add. */
+  function watchAdds(open, body, data) {
+    var pending = (data.messages || []).filter(function (m) {
+      return m.state === "processing" || m.add_state === "reading" || m.add_state === "waiting";
+    });
+    if (pending.length) { open.checks.push({ body: body, pending: pending }); }
+  }
+
+  function refreshAdds() {
+    var open = s.open;
+    if (!open || !open.checks || !open.checks.length || open.checking || open.paging ||
+        dom.root.hidden || s.settling !== null) { return; }
+    var check = open.checks.shift();
+    function current() { return s.open === open && QM.state.user === check.body.user_id; }
+    open.checking = true;
+    api("messages", check.body, current).then(function (data) {
+      open.checking = false;
+      if (!current() || !under(data.view_mark)) { return; }
+      var rows = data.messages || [], changedRows = [], checked = [];
+      for (var i = 0; i < check.pending.length; i++) {
+        var old = check.pending[i], index = old.position - open.messages[0].position;
+        var fresh = rows.length && rows[old.position - rows[0].position];
+        /* A backdated message can move a page. Never attach its result to another row. */
+        if (!fresh || open.messages[index] !== old || fresh.received_at_ms !== old.received_at_ms ||
+            (old.state === "shown" && messageText(fresh) !== messageText(old))) {
+          dropAll(); return;
+        }
+        open.messages[index] = fresh;
+        checked.push(fresh);
+        if (JSON.stringify(old) !== JSON.stringify(fresh)) { changedRows.push(fresh); }
+      }
+      watchAdds(open, check.body, { messages: checked });
+      if (changedRows.length) {
+        s.old = true;
+        memoryMap(open.memories, data.memories);
+        open.updateRows(changedRows);
+      }
+    }, function () {
+      open.checking = false;
+      if (current()) { open.checks.push(check); }
+    });
+  }
+
   /* Earlier (before) or later (cursor) messages of the open conversation, under its mark. */
   function page(direction) {
     var open = s.open;
+    if (open.paging) { return; }
     var body = { schema_version: 1, user_id: QM.state.user, conversation: open.conversation, limit: PAGE };
     body[direction === "earlier" ? "before" : "cursor"] = direction === "earlier" ? open.prev : open.next;
     open.paging = direction;
-    render();
+    open.drawPage([]);
     api("messages", body, function () { return s.open === open; }).then(function (data) {
       if (s.open !== open || !under(data.view_mark)) { return; }
       open.paging = null;
@@ -330,10 +377,11 @@
         open.next = data.next_cursor;
       }
       open.total = data.total;
-      render();
+      watchAdds(open, body, data);
+      open.drawPage(data.messages || [], direction === "earlier");
     }, function (error) {
       if (s.open !== open) { return; }
-      open.paging = null; QM.errorToast(error); render();
+      open.paging = null; QM.errorToast(error); open.drawPage([]);
     });
   }
 
@@ -387,7 +435,8 @@
     }
     if (pending) { dom.body.appendChild(pending); }
     /* The service matched the filter (s.query) against the shown text; the rows are its. */
-    dom.count.textContent = tn("source.conversations", s.sessions.length);
+    dom.count.textContent = s.next ? tn("source.conversations_loaded", s.sessions.length)
+      : tn("source.conversations", s.sessions.length);
     var list = el("div.src-sessions", { role: "list" });
     s.sessions.forEach(function (entry, index) { list.appendChild(sessionRow(entry, index)); });
     dom.body.appendChild(list);
@@ -523,9 +572,10 @@
         icon("check"), el("span", { text: t("source.forgotten") })));
       return;
     }
+    var total = el("span.muted");
     var head = el("div.src-conv-head",
       el("div.src-conv-title", icon("quote"), el("span", { text: t("source.conversation") })),
-      typeof open.total === "number" ? el("span.muted", { text: tn("source.messages", open.total) }) : null);
+      total);
     dom.body.appendChild(head);
     if (open.error) {
       var problem = open.gone ? t("code.not_found") : QM.describeError(open.error);
@@ -543,24 +593,64 @@
       })[0], open));
     }
     var q = s.filter.trim().toLowerCase();
-    if (open.prev) {
-      dom.body.appendChild(el("div.src-more", el("button.btn.btn-secondary", { type: "button", disabled: !!open.paging,
-        on: { click: function () { page("earlier"); } } }, el("span", { text: t("source.earlier") }))));
+    var drawing = false;
+    function control(direction, label) {
+      var button = el("button.btn.btn-secondary", { type: "button",
+        on: { click: function () { page(direction); } } }, el("span", { text: label }));
+      var box = dom.body.appendChild(el("div.src-more", button));
+      return function (cursor) {
+        button.disabled = drawing || !!open.paging;
+        box.hidden = !cursor;
+      };
     }
-    var list = el("ol.src-messages");
-    var matched = 0;
-    open.messages.forEach(function (message) {
-      if (q && messageText(message).toLowerCase().indexOf(q) < 0) { return; }
-      matched += 1;
-      list.appendChild(messageItem(message, open, q));
-    });
-    if (q) { dom.count.textContent = tn("source.matches", matched); }
-    dom.body.appendChild(list);
-    if (q && !matched) { dom.body.appendChild(el("div.note", icon("info"), el("span", { text: t("source.no_match") }))); }
-    if (open.next) {
-      dom.body.appendChild(el("div.src-more", el("button.btn.btn-secondary", { type: "button", disabled: !!open.paging,
-        on: { click: function () { page("later"); } } }, el("span", { text: t("source.later") }))));
+    var earlier = open.prev && control("earlier", t("source.earlier"));
+    var list = dom.body.appendChild(el("ol.src-messages"));
+    var empty = q && dom.body.appendChild(el("div.note", icon("info"), el("span")));
+    var later = open.next && control("later", t("source.later"));
+    /* A new filter or language replaces this renderer. A page under the same mark
+       only adds its own rows, in order, on the requested side of the list. */
+    function drawPage(messages, before) {
+      var first = before && list.firstChild;
+      messages.forEach(function (message) {
+        if (q && messageText(message).toLowerCase().indexOf(q) < 0) { return; }
+        var item = messageItem(message, open, q);
+        if (first) { list.insertBefore(item, first); } else { list.appendChild(item); }
+      });
+      var matched = list.childNodes.length;
+      if (q) {
+        dom.count.textContent = tn("source.matches", matched);
+        empty.hidden = drawing || !!matched;
+        empty.lastChild.textContent = empty.hidden ? "" : t("source.no_match");
+      }
+      total.textContent = typeof open.total === "number" ? tn("source.messages", open.total) : "";
+      if (earlier) { earlier(open.prev); }
+      if (later) { later(open.next); }
     }
+    /* A page can arrive while a new filter is still drawing the previous rows. */
+    function received(messages, before) {
+      if (drawing && messages.length) { render(); return; }
+      drawPage(messages, before);
+    }
+    var focus = open.focus && !open.drawPage;
+    open.drawPage = received;
+    open.updateRows = function (messages) {
+      if (drawing || q) { render(); return; }
+      messages.forEach(function (message) {
+        var item = list.querySelector('[data-position="' + message.position + '"]');
+        if (item) { item.replaceWith(messageItem(message, open, q)); }
+      });
+    };
+    var rows = open.messages;
+    function drawFrom(start) {
+      if (s.open !== open || open.drawPage !== received) { return; }
+      var end = start + PAGE;
+      drawing = end < rows.length;
+      list.setAttribute("aria-busy", String(drawing));
+      drawPage(rows.slice(start, end));
+      if (drawing) { window.requestAnimationFrame(function () { drawFrom(end); }); }
+      else if (focus) { scrollToFocus(); }
+    }
+    drawFrom(0);
   }
 
   function who(message) {
@@ -616,14 +706,24 @@
           el("span.src-chip-text", { text: m.statement || id })));
       });
       item.appendChild(chips);
-    } else if (message.role === "user" && !hides) {
+    }
+    if (message.add_state === "held") {
+      item.appendChild(el("button.link-btn.small", { type: "button", text: t("source.held"),
+        title: t("held.open"), on: { click: function () { QM.held.open(QM.state.user); } } }));
+    } else if (message.add_state === "waiting") {
+      item.appendChild(el("p.src-unmade-line", { text: t("source.waiting",
+        { why: QM.faultText([message.waiting_reason]) }) }));
+    } else if (message.add_state === "reading") {
+      item.appendChild(el("p.src-processing.small", icon("refresh", "icon-sm"),
+        el("span", { text: t("source.reading") })));
+    } else if (message.add_state === "completed" && !hides &&
+               message.role === "user" && !(message.memory_ids || []).length) {
       unmade(item);
     }
     return item;
   }
 
-  /* The words were read and made no memory (nothing is missing here that a forget took). Most
-     small talk is so: a word beside the time says it, and opens the sentence that tells what to do. */
+  /* A completed reading with no visible quote. */
   function unmade(item) {
     var line = el("p.src-unmade-line", { hidden: true, text: t("source.made_none") });
     var sign = el("button.src-unmade", { type: "button", "aria-expanded": "false", text: t("source.unmade"), on: { click: function () {

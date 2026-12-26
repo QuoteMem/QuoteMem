@@ -396,12 +396,12 @@ def withheld_text(text: str, part_start: int, ranges: Iterable[tuple[int, int]])
     return raw.decode(_UTF8, errors=_REPLACE)
 
 
-def message_rows(parts: Iterable[Mapping[str, Any]],
-                 kept: Mapping[str, Sequence[tuple[int, int]]] | None = None,
-                 named: Mapping[str, Sequence[tuple[int, int]]] | None = None) -> Iterator[Row]:
-    """One row per Evidence message, its readable parts joined in order, with the character
-    ranges of ``kept`` and of ``named`` (by part: the byte ranges, in message coordinates, that
-    such a memory quotes)."""
+type _Ranges = Mapping[str, Sequence[tuple[int, int]]]
+type _Message = tuple[Row, list[Mapping[str, Any]]]
+
+
+def _messages(parts: Iterable[Mapping[str, Any]]) -> Iterator[_Message]:
+    """Join each readable message once, retaining its sources for per-plan marks."""
     messages: dict[tuple[str, str, int], list[Mapping[str, Any]]] = {}
     for part in parts:
         if part.get("state") not in _READABLE_STATES or not part.get("text"):
@@ -412,30 +412,49 @@ def message_rows(parts: Iterable[Mapping[str, Any]],
         group.sort(key=lambda part: int(part["part_no"]))
         pieces: list[str] = []
         offsets: list[tuple[int, str]] = []
-        quoted: list[tuple[int, int]] = []
-        others: list[tuple[int, int]] = []
         length = 0
         for part in group:
             spans = cast("list[Mapping[str, Any]]", part.get("withheld_spans") or [])
             ranges = [(int(span["byte_start"]), int(span["byte_end"])) for span in spans]
             text = withheld_text(str(part["text"]), int(part["byte_start"]), ranges)
-            raw = str(part["text"]).encode(_UTF8)
-            for quotes, found in ((kept, quoted), (named, others)):
-                for start, end in (quotes or {}).get(str(part["object_id"]), ()):
-                    low = max(start - int(part["byte_start"]), 0)
-                    high = min(end - int(part["byte_start"]), len(raw))
-                    if low < high:
-                        found.append((length + len(raw[:low].decode(_UTF8, errors="ignore")),
-                                      length + len(raw[:high].decode(_UTF8, errors="ignore"))))
             offsets.append((length, str(part["object_id"])))
             pieces.append(text)
             length += len(text)
         first = group[0]
         yield Row(Surface.EVIDENCE, str(first["object_id"]),
                   max(int(part.get("ingested_commit_seq") or 0) for part in group),
-                  "".join(pieces), tuple(offsets), tuple(quoted), tuple(others),
-                  session=str(first["session_id"]),
-                  byte_starts=tuple(int(part["byte_start"]) for part in group))
+                  "".join(pieces), tuple(offsets), session=str(first["session_id"]),
+                  byte_starts=tuple(int(part["byte_start"]) for part in group)), group
+
+
+def _marked_messages(messages: Iterable[_Message], kept: _Ranges, named: _Ranges) -> Iterator[Row]:
+    """Map this reader's byte ranges to characters in the joined messages."""
+    if not kept and not named:
+        for row, _ in messages:
+            yield row
+        return
+    for row, group in messages:
+        if not any(ref in kept or ref in named for _, ref in row.parts):
+            yield row
+            continue
+        quoted: list[tuple[int, int]] = []
+        others: list[tuple[int, int]] = []
+        for (length, ref), part in zip(row.parts, group, strict=True):
+            raw = str(part["text"]).encode(_UTF8)
+            for quotes, found in ((kept, quoted), (named, others)):
+                for start, end in quotes.get(ref, ()):
+                    low = max(start - int(part["byte_start"]), 0)
+                    high = min(end - int(part["byte_start"]), len(raw))
+                    if low < high:
+                        found.append((length + len(raw[:low].decode(_UTF8, errors="ignore")),
+                                      length + len(raw[:high].decode(_UTF8, errors="ignore"))))
+        yield replace(row, kept=tuple(quoted), named=tuple(others))
+
+
+def message_rows(parts: Iterable[Mapping[str, Any]], kept: _Ranges | None = None,
+                 named: _Ranges | None = None) -> Iterator[Row]:
+    """Join readable parts in order and mark the quotes of kept and named memories."""
+    yield from _marked_messages(_messages(parts), kept or {}, named or {})
 
 
 # --- the store's readers ------------------------------------------------------------------
@@ -529,9 +548,9 @@ class _MemoryRead:
 
 _Reading = dict[tuple[int, str, str], tuple[Callable[[], bool], list["Row"]]]
 _READING: ContextVar[_Reading | None] = ContextVar("forget_kernel_reading", default=None)
-_Parts = dict[tuple[int, str, str], tuple[Callable[[], bool], list[dict[str, Any]]]]
+_Parts = dict[tuple[int, str, str], tuple[Callable[[], bool], list[_Message]]]
 _PARTS: ContextVar[_Parts | None] = ContextVar("forget_kernel_parts", default=None)
-"""The Evidence parts a reading paged, by store and scope, with the proof they still hold."""
+"""The Evidence messages a reading joined, by store and scope, with the proof they still hold."""
 
 
 @contextmanager
@@ -804,15 +823,16 @@ class StoreSurfaces:
         if shared is None or proof is None:
             yield from message_rows(parts(), self.kept_reads().quotes, self.kept_reads().named)
             return
-        # Inside `one_reading`, a later reader takes the parts the first paged while no
-        # Evidence row was written or deleted since; each reader joins and marks its own.
+        # Inside `one_reading`, a later reader takes the messages the first joined while no
+        # Evidence row was written or deleted since; each reader marks its own.
         key = (id(getattr(self.store, "writer", self.store)), scope_kind, scope_id)
         known = shared.get(key)
         if known is None or not known[0]():
             # The proof's token is read before the first part is.
             unchanged: Callable[[], bool] = proof()
-            known = shared[key] = (unchanged, list(parts()))
-        yield from message_rows(known[1], self.kept_reads().quotes, self.kept_reads().named)
+            known = shared[key] = (unchanged, list(_messages(parts())))
+        reads = self.kept_reads()
+        yield from _marked_messages(known[1], reads.quotes, reads.named)
 
     def names(self, scope_kind: str, scope_id: str) -> Iterator[Row]:
         """Every entity name row."""

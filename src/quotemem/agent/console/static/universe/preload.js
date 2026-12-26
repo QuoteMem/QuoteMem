@@ -181,15 +181,9 @@
     return now.mark !== held.mark && (!held.during || Date.now() - held.at >= MARK_STEPS_MS);
   }
 
-  /* Reads something a running forget may hold up: its steps slow the read, or refuse it (429, or
-     503 with photos_settling for a photo). A read refused so costs the service, and with it the
-     forget, its time: while a forget runs it is asked for again only after MARK_STEPS_MS, and at
-     once when the forget has ended, which `look` (the mark's answer, null when there is none) is
-     asked for a longer moment apart each time.
-     When no forget runs, a refused read is asked for REFUSED_MOST more times. `told`, when given,
-     hears whether one runs when the answer is slow or refused, and ends the asking by answering
-     false. A model provider that is away (provider_unavailable) holds nothing: its refusal
-     stands. */
+  /* Retry a busy read after Retry-After seconds at the earliest. During a forget only
+     the mark is cheap to read. Ask for the data again when it ends or after MARK_STEPS_MS.
+     A slow read tells the view whether a forget runs. The view can stop it with false. */
   var REFUSED_MOST = 3;
   var REFUSED_WAIT_MS = 800;
   function heldUp(refusal) {
@@ -201,26 +195,29 @@
     function answer() {
       if (!told) { return read(); }
       var here = false, slow = window.setTimeout(async function () {
-        var seen = await look();
+        var seen = await look?.();
         if (!here) { told(pendingForget(seen)); }
       }, REFUSED_WAIT_MS);
       return read().finally(function () { here = true; window.clearTimeout(slow); });
     }
     async function runs(refusal) {
-      var running = pendingForget(await look());
+      var running = pendingForget(await look?.());
       if (told && told(running) === false) { throw refusal; }
       return running;
     }
     for (;;) {
       try { return await answer(); } catch (refusal) {
         if (!heldUp(refusal)) { throw refusal; }
-        var since = Date.now(), running = await runs(refusal);
+        var since = Date.now(), running = pendingForget(await look?.());
         if (!running && ++refused > REFUSED_MOST) { throw refusal; }
+        var remaining = (refusal.retryAfter || 0) * 1000, delay = wait;
         do {
-          await new Promise(function (resolve) { window.setTimeout(resolve, wait); });
-          wait = Math.min(2 * wait, MARK_EVERY_MS);
+          await new Promise(function (resolve) { window.setTimeout(resolve, delay); });
+          remaining -= delay;
           running = await runs(refusal);
-        } while (running && Date.now() - since < MARK_STEPS_MS);
+          wait = Math.min(2 * wait, MARK_EVERY_MS);
+          delay = running && Date.now() - since < MARK_STEPS_MS ? wait : remaining;
+        } while (delay > 0);
       }
     }
   }

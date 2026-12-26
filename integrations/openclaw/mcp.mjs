@@ -28,4 +28,6 @@ if (!server) {
 // Cursor print mode can deliver the first evidence of a chat at its end.
 const target = pathToFileURL(server);
 target.searchParams.set('transcript', '1');
+// Only the hook knows whether this chat is captured, including on shared channels.
+target.searchParams.set('saving', 'hook');
 await import(target.href);

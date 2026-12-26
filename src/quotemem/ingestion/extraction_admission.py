@@ -5,7 +5,7 @@ deployment profile, so replay recomputes it exactly. It applies mechanical
 rules only, in this order: the whole output, the declarations, each fact
 in reply order (its groups, statement, secret and sensitivity floor, user
 attestation, anchors and fields), then in-reply duplicates and the 128-fact
-cap. Language and referents are the judge's.
+cap. An admitted statement without Latin prose can get one English wording before storage.
 
 A fault of one item costs that item: a group, an anchor or a field is dropped
 or masked, and a fact whose own rule fails is refused with its outcome code
@@ -240,6 +240,7 @@ from quotemem.core.statement import (
     canonical_statement,
     entity_handle_spans,
     is_name,
+    keeps_signs,
     name_norm,
     own_token,
     statement_digest,
@@ -610,6 +611,42 @@ class AdmittedFact:
     referents: tuple[str, ...]
     clause_start: int | None = None
 
+    def translation_names(self, context: ExtractionContext) -> tuple[str, ...] | None:
+        """Names to preserve in an English wording, or None when English is possible.
+
+        A name can use any script. The rest of even a short English sentence needs Latin
+        letters. Script alone cannot distinguish English from other Latin prose.
+        """
+        if self.statement.isascii() or self.duplicate_of is not None:
+            return None
+        names = {row.name for row in self.naming}
+        names.update(a.name for a in self.anchors if a.kind == "new" and a.name)
+        existing = {a.entity_id for a in self.anchors if a.kind == "existing"}
+        names.update(row.name for entry in context.catalog.entries if entry.entity_id in existing
+                     for row in entry.names)
+        written = tuple(sorted(name for name in names if exact_name_spans(name, self.statement)))
+        rest = _prose(self.statement, written)
+        if not rest or any(unicodedata.name(c, "").startswith("LATIN ") for c in rest):
+            return None
+        return written
+
+    def translated(self, text: str, names: Sequence[str]) -> AdmittedFact | None:
+        """The same fact with Latin prose and its names and figures intact, pending admission."""
+        try:
+            text = canonical_statement(text)
+        except ValueError:
+            return None
+        prose = _prose(text, names)
+        if (not any(c.isascii() for c in prose) or _prose(self.statement, names) in prose
+                or (uses_user_wording(text) and not uses_user_wording(self.statement)
+                    and not any(a.kind == "user" for a in self.anchors))
+                or any(len(exact_name_spans(name, text))
+                       != len(exact_name_spans(name, self.statement)) for name in names)
+                or Counter(re.findall(r"\d+", text)) != Counter(re.findall(r"\d+", self.statement))
+                or not keeps_signs(self.statement, text)):
+            return None
+        return replace(self, statement=text, statement_digest=statement_digest(text))
+
     @property
     def spans(self) -> tuple[QuoteSpanV1, ...]:
         """Every distinct located span of its groups, in group order."""
@@ -620,6 +657,13 @@ class AdmittedFact:
     def evidence_ids(self) -> tuple[str, ...]:
         """The Evidence parts it cites, sorted."""
         return tuple(sorted({span.evidence_id for span in self.spans}))
+
+
+def _prose(text: str, names: Sequence[str]) -> str:
+    """Letters outside explicitly named spans."""
+    named = {i for name in names for a, b in exact_name_spans(name, text) for i in range(a, b)}
+    words = "".join(c for i, c in enumerate(text) if i not in named)
+    return "".join(c for c in unicodedata.normalize("NFKC", words) if c.isalpha())
 
 
 @dataclass(frozen=True, slots=True)
@@ -2096,15 +2140,6 @@ def _parse_requested(quote: _Quote, ranges: _Ranges) -> bool:
                for start, end in ranges.get(quote.source.source_id, ()))
 
 
-def asked_sentences(text: str) -> tuple[tuple[int, int], ...]:
-    """The sentences of a user message in which admission reads an ask to forget (`_asks`) or
-    the in-chat request rules read a request: the Add side's request parse reads these."""
-    alone = _alone(text)
-    return tuple((start, end) for start, end in request_sentences(text)
-                 if _asks(text[start:end], alone=alone)
-                 or is_request(text[start:end], complete=True))
-
-
 def _numbers(text: str) -> set[str]:
     return {re.sub(r"\D", "", found) for found in _NUMBER.findall(text)}
 
@@ -2685,7 +2720,7 @@ def _claim_supported(claim: str, evidence: Sequence[str], requested: frozenset[s
 
 def _independent_claim(
     fact: FactV12, original: Sequence[_Group], support: Sequence[str], parsed: _Ranges,
-    context: ExtractionContext,
+    context: ExtractionContext, *, model_review: bool,
 ) -> tuple[FactV12, bool] | None:
     """Keep what the person told in a sentence of its own without the instruction beside it.
 
@@ -2768,6 +2803,11 @@ def _independent_claim(
                 return None
             unread = unread or said == "unread"
             kept_text += body[start:end]
+    # Local review assumes support. After removing an instruction, a claim in the
+    # same script must share something with the news beyond the requested words.
+    if (cited and not model_review and not other_script(kept_text, quotes)
+            and not _terms(hanfold_text(kept_text)) & given):
+        return None
     excluded = asked | (clause_words(targets) - words)
     return fact.model_copy(update={
         "statement": kept_text + fact.statement[len(body):],
@@ -4958,7 +4998,8 @@ def admit(
     reply: ExtractOutputV12, context: ExtractionContext, profile: Profile, *,
     pipeline_version: str, implied_health_rule: bool = False, self_identity: bool = False,
     question_support_rule: bool = False, plain_corrections: bool = False,
-    names_rules: bool = False, replayed_requests: frozenset[tuple[int, int]] = frozenset(),
+    names_rules: bool = False, model_review: bool = True,
+    replayed_requests: frozenset[tuple[int, int]] = frozenset(),
 ) -> Admission:
     """Admit one structurally valid extract-v12 reply against its frozen context.
 
@@ -4982,6 +5023,7 @@ def admit(
             user's own turns is admitted as the user.
         question_support_rule (bool): The owner policy's quote grounding rule is
             ``no-question-support-v1`` (`_question_grounded`).
+        model_review: Whether a reader can check a paraphrase against a reduced quote.
         plain_corrections (bool): The owner policy is an ``agent`` release
             (``extraction_policy.agent_release``): an admitted fact keeps no
             ``corrects_text``. A plugin batch states the value it replaces in its own
@@ -5107,7 +5149,8 @@ def admit(
                     if _lost_beside(groups, context):
                         refuse(position, "no_valid_group")
                     continue
-                claim = _independent_claim(fact, groups, support, ranges, context)
+                claim = _independent_claim(fact, groups, support, ranges, context,
+                                           model_review=model_review)
                 if claim is not None and any(group.cut for group in grounded) and not (
                         clause_words(claim[0].statement) <= clause_words(" ".join(support))):
                     # Only a reader can tell that the words left of its quote give the fact.
@@ -5514,7 +5557,7 @@ def replay_admission(
     stored: ExtractionAdmissionV2 | None, *, pipeline_version: str,
     implied_health_rule: bool = False, self_identity: bool = False,
     question_support_rule: bool = False, plain_corrections: bool = False,
-    names_rules: bool = False,
+    names_rules: bool = False, model_review: bool = True,
 ) -> Admission:
     """Recompute the admission of a stored reply and require its stored record.
 
@@ -5535,6 +5578,7 @@ def replay_admission(
             ``no-question-support-v1`` (``admit``).
         plain_corrections (bool): The owner policy is an ``agent`` release (``admit``).
         names_rules (bool): The owner policy's names rules hold (``admit``).
+        model_review: Whether the frozen review can check a paraphrase.
 
     Returns:
         Admission: The recomputed admission.
@@ -5548,7 +5592,7 @@ def replay_admission(
         reply, context, profile, pipeline_version=pipeline_version,
         implied_health_rule=implied_health_rule, self_identity=self_identity,
         question_support_rule=question_support_rule, plain_corrections=plain_corrections,
-        names_rules=names_rules,
+        names_rules=names_rules, model_review=model_review,
     )
     if admission.record != stored and stored is not None and question_support_rule:
         # A reply admitted with the request parse dropped some groups as requests; the replay
@@ -5561,7 +5605,7 @@ def replay_admission(
                 implied_health_rule=implied_health_rule, self_identity=self_identity,
                 question_support_rule=question_support_rule,
                 plain_corrections=plain_corrections, names_rules=names_rules,
-                replayed_requests=replayed,
+                model_review=model_review, replayed_requests=replayed,
             )
     if admission.record != stored or admission.check_mismatch:
         raise QuoteMemError("binding_mismatch", "Admission replay computed a different record")

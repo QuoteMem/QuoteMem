@@ -70,7 +70,7 @@ ERROR_CODES: Final = frozenset({
     "revision_changed", "run_terminal", "schema_invalid", "schema_mismatch", "scope_cancel",
     "scope_denied", "scope_quarantined", "secret_rejected", "service_stopping", "service_unhealthy",
     "service_unreachable", "settings_changed", "settings_locked", "settings_not_saved",
-    "shape_log_unwritable", "spend_cap_reached", "stale_evidence", "stale_publication", "start",
+    "shape_log_unwritable", "spend_cap_reached", "stale_evidence", "start",
     "stopping", "storage_conflict", "storage_failed", "storage_full", "store_unavailable",
     "subject_not_found",
     "subject_type_refused", "superseded_in_add", "supplemented", "support_budget_exceeded",

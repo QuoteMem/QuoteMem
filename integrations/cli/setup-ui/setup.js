@@ -27,7 +27,8 @@ const TEXT = {
     keyWhere: 'Get a key (China region) at',
     chatUrl: 'Chat model base URL', chatModel: 'Chat model name', chatKey: 'Chat API key',
     structured: 'Structured output', reasoning: 'Thinking',
-    reasoningDefault: 'the provider\'s default', reasoningOff: 'off', reasoningHigh: 'high',
+    reasoningDefault: 'Ask to turn it off if a reply shows thinking',
+    reasoningOff: 'Ask to turn it off from the start', reasoningHigh: 'High',
     embedUrl: 'Embedding base URL (empty: the chat URL)', embedModel: 'Embedding model name', embedKey: 'Embedding API key (empty: the chat key on the same host, none for a server on this computer)',
     review: 'Review of new memories',
     reviewStandard: 'standard (recommended): the model checks memories that may update stored ones',
@@ -38,7 +39,21 @@ const TEXT = {
     checkOk: 'Both models answer.',
     checkCustomKey: 'The key was refused. Check the key for this provider.',
     checkKey: 'The key was refused. Use a Model Studio key from the China region, not a DeepSeek key.',
-    checkArrears: 'The Alibaba Cloud account is overdue. Top it up, then check again.',
+    checkArrears: 'The provider account is overdue. Top it up, then check again.',
+    checkJudge: 'judge model',
+    checkWaiting: 'The service is waiting for a model and will retry. {why}',
+    'check-model_pattern': 'The reply does not match the full model name pattern {pattern}. '
+      + 'Check {setting}.',
+    'check-other_model': 'Check the model name against the name the provider returns.',
+    'check-unknown_model': 'The provider does not recognize the model name. Check its spelling.',
+    'check-not_found': 'Check the base address first. If it is correct, check the model name.',
+    'check-lookup_failed': 'The host name could not be resolved. Check the provider address.',
+    'check-connection_refused': 'Connection refused. Check the port in the provider address.',
+    'check-vector_too_long': 'Choose an embedding model with shorter vectors for this store.',
+    'check-proxy_failed': 'The proxy connection failed. Check the service’s proxy settings.',
+    'check-certificate_invalid': 'TLS verification failed. Check the server’s certificate chain.',
+    'check-certificate_time': 'The certificate is outside its valid dates. Check the clock.',
+    'check-tls_failed': 'The TLS connection failed. Check whether the server supports HTTPS.',
     checkRate: 'The provider is rate limiting or out of quota. Try again later.',
     checkConfig: 'These settings were refused.',
     checkRuntime: 'The check could not run.', checkTimeout: 'The check took too long. Try again.',
@@ -65,6 +80,7 @@ const TEXT = {
     missing: 'needed', invalid: 'not valid', url: 'an https URL without a user name or password', fixed: 'cannot change for an existing store',
     saved: 'Settings saved to {file}.',
     appConnected: '{name}: connected.', appRemoved: '{name}: QuoteMem taken out.', appFailed: '{name}: not changed. {why}',
+    appIncomplete: '{name} could not finish the change. Try again.',
     nextWorkBuddy: 'In WorkBuddy: open Settings > MCP, click Trust for quotemem, then restart WorkBuddy.',
     nextClaude: 'Quit Claude Desktop fully (also from the tray) and start it again.',
     nextCursor: 'Restart Cursor.',
@@ -92,7 +108,7 @@ const TEXT = {
     'service-no-uvx': 'uv is missing, and QuoteMem needs it here. Install uv (https://docs.astral.sh/uv/), or use the QuoteMem desktop app.',
     'service-other-url': 'Another app already started the service at a different address. Use the same QUOTEMEM_URL everywhere, or none.',
     'service-failed': 'The log may say why: {log}',
-    'service-slow': 'The service does not answer yet after {seconds} seconds. It may still be starting: wait a minute, then try again. Log: {log}',
+    'service-slow': 'No startup progress for {seconds} seconds. See {log}.',
     'service-unreachable': 'The service at {url} does not answer. Wait a minute, then try again.',
     'service-old': 'The service at {url} is an older release without a console. Stop it, then try again.',
     'service-token': 'The service refused the token of this computer. `quotemem doctor` says why.',
@@ -149,7 +165,8 @@ const TEXT = {
     keyWhere: '在这里获取 Key（中国内地地域）：',
     chatUrl: '对话模型 Base URL', chatModel: '对话模型名称', chatKey: '对话模型 API Key',
     structured: '结构化输出', reasoning: '思考',
-    reasoningDefault: '服务商默认', reasoningOff: '关闭', reasoningHigh: '高',
+    reasoningDefault: '发现模型在思考后再请求关闭', reasoningOff: '从一开始就请求关闭',
+    reasoningHigh: '高',
     embedUrl: '向量模型 Base URL（留空：同对话模型）', embedModel: '向量模型名称', embedKey: '向量模型 API Key（留空：同一主机则同对话模型，本机服务可不填）',
     review: '新记忆的审核',
     reviewStandard: '标准（推荐）：可能更新已有记忆时由模型审核',
@@ -160,7 +177,20 @@ const TEXT = {
     checkOk: '两个模型都能正常回答。',
     checkCustomKey: 'Key 被拒绝。请检查这家服务商的 Key。',
     checkKey: 'Key 被拒绝。请使用百炼中国内地地域的 Key，不要用 DeepSeek 平台的 Key。',
-    checkArrears: '阿里云账号欠费，请充值后再检查。',
+    checkArrears: '服务商账号欠费，请充值后再检查。',
+    checkJudge: '评审模型',
+    checkWaiting: '服务正在等待模型响应，会自动重试。{why}',
+    'check-model_pattern': '回复里的模型名称与正则表达式 {pattern} 不完全匹配。请检查 {setting}。',
+    'check-other_model': '请核对填写的模型名称和服务商返回的名称。',
+    'check-unknown_model': '服务商无法识别这个模型名称。请检查拼写。',
+    'check-not_found': '请先检查服务地址。地址正确的话，再核对模型名称。',
+    'check-lookup_failed': '无法解析主机名。请检查模型服务地址。',
+    'check-connection_refused': '连接被拒绝。请检查模型服务地址中的端口。',
+    'check-vector_too_long': '向量超过了记忆库的维度上限。请选择向量更短的模型。',
+    'check-proxy_failed': '代理连接失败。请检查记忆服务使用的代理设置。',
+    'check-certificate_invalid': '无法验证 TLS 证书。请检查服务器的证书链。',
+    'check-certificate_time': '当前时间不在证书有效期内。请核对电脑时间。',
+    'check-tls_failed': 'TLS 连接失败。请检查服务器是否支持 HTTPS。',
     checkRate: '服务商限流或额度用完，请稍后再试。',
     checkConfig: '这些设置被拒绝。',
     checkRuntime: '无法运行检查。', checkTimeout: '检查超时，请再试一次。',
@@ -187,6 +217,7 @@ const TEXT = {
     missing: '必填', invalid: '格式不对', url: '需要 https 地址，且不含用户名和密码', fixed: '已有记忆库，不能修改',
     saved: '设置已保存到 {file}。',
     appConnected: '{name}：已连接。', appRemoved: '{name}：已移除 QuoteMem。', appFailed: '{name}：未修改。{why}',
+    appIncomplete: '{name} 的更改未完成，请重试。',
     nextWorkBuddy: '在 WorkBuddy 中：打开 设置 > MCP，为 quotemem 点击「信任」，然后重启 WorkBuddy。',
     nextClaude: '完全退出 Claude Desktop（包括托盘图标），再重新打开。',
     nextCursor: '重启 Cursor。',
@@ -213,7 +244,7 @@ const TEXT = {
     'service-no-uvx': '这里需要 uv，但没有找到。请安装 uv（https://docs.astral.sh/uv/），或使用 QuoteMem 桌面应用。',
     'service-other-url': '另一个应用已经用不同的地址启动了服务。请在所有应用中使用同一个 QUOTEMEM_URL，或都不设置。',
     'service-failed': '原因可能在日志里：{log}',
-    'service-slow': '等了 {seconds} 秒，服务还没有响应，可能仍在启动。请等一分钟再试。日志：{log}',
+    'service-slow': '启动已持续 {seconds} 秒没有新进展。请查看 {log}。',
     'service-unreachable': '{url} 上的服务没有响应。请等一分钟再试。',
     'service-old': '{url} 上的服务是旧版本，没有控制台。请先停止它，再试一次。',
     'service-token': '服务拒绝了这台电脑的令牌。运行 `quotemem doctor` 可以查看原因。',
@@ -275,6 +306,10 @@ const t = (name, vars = {}) => (TEXT[lang][name] ?? TEXT.en[name] ?? name).repla
  * the service itself said, or for a code the page does not know the original text.
  */
 function reason(group, report, raw = '') {
+  if (group === 'service' && report?.problem && checkLabel(report.problem.kind)) {
+    const why = checkText(report.problem, preset() === 'custom');
+    return { why: t('checkWaiting', { why }) };
+  }
   const name = `${group}-${report?.code}`;
   return Object.hasOwn(TEXT.en, name) ? { why: t(name, report), raw: report.reason } : { why: '', raw };
 }
@@ -495,16 +530,24 @@ function sayCheck(draw, { cls = '', raw = '', fix = false } = {}) {
   }, { fix });
 }
 
-/** What a failed check says: the kind's text, then the model and the provider's code. */
-function checkText({ kind, model, what }, custom) {
-  if (what === 'timeout') return t('checkTimeout');
-  const name = t({
-    key: custom ? 'checkCustomKey' : 'checkKey', arrears: 'checkArrears', rate: 'checkRate',
+function checkLabel(kind) {
+  if (Object.hasOwn(TEXT.en, 'check-' + kind)) return 'check-' + kind;
+  return {
+    key: 'checkKey', arrears: 'checkArrears', rate: 'checkRate',
     config: 'checkConfig', access: 'checkAccess', unavailable: 'checkUnavailable',
     runtime: 'checkRuntime',
-  }[kind] ?? 'checkOther');
+  }[kind];
+}
+
+/** What a failed check says: the kind's text, then the model and the provider's code. */
+function checkText({ kind, model, what, pattern }, custom) {
+  if (what === 'timeout') return t('checkTimeout');
+  const part = { chat: 'CHAT', embedding: 'EMBED', judge: 'JUDGE' }[model];
+  const label = kind === 'key' && custom ? 'checkCustomKey' : checkLabel(kind);
+  const name = t(label ?? 'checkOther', { pattern, setting: `QUOTEMEM_${part}_MODEL_PATTERN` });
   if (kind === 'runtime') return name;
-  const at = [model ? t(model === 'chat' ? 'checkChat' : 'checkEmbedding') : null, what].filter(Boolean).join(', ');
+  const role = { chat: 'checkChat', embedding: 'checkEmbedding', judge: 'checkJudge' }[model];
+  const at = [role ? t(role) : null, what].filter(Boolean).join(', ');
   return at ? `${name} (${at})` : name;
 }
 
@@ -523,17 +566,17 @@ function downloadText({ name, source, received, size, rate, retryIn }) {
 }
 
 /**
- * While a step that may download the local model runs, `tell(draw)` shows how far that is in the
- * box `id`. Returns what ends it. The box is busy meanwhile: a screen reader reads the result only.
+ * Show opening or download progress until the caller finishes.
  */
-function followDownload(id, tell) {
+function followProgress(id, tell, fallback = 'localWait') {
   const box = $(id);
   let on = true;
   box.setAttribute('aria-busy', 'true');
   const look = async () => {
-    const { download } = await api('/api/progress').catch(() => ({}));
+    const { download, opening } = await api('/api/progress').catch(() => ({}));
     if (!on) return;
-    tell(() => (download ? downloadText(download) : t('localWait')));
+    tell(() => opening?.[lang] ||
+      (download && fallback === 'localWait' ? downloadText(download) : t(fallback)));
     setTimeout(() => { if (on) look(); }, 1000);
   };
   look();
@@ -546,7 +589,7 @@ function followDownload(id, tell) {
 async function check() {
   const local = usesLocalModel();
   sayCheck(() => t(local ? 'localWait' : 'checking'));
-  const ended = local ? followDownload('checkResult', (draw) => sayCheck(draw)) : () => {};
+  const ended = local ? followProgress('checkResult', (draw) => sayCheck(draw)) : () => {};
   running.check = true;
   showRunning();
   try {
@@ -557,7 +600,8 @@ async function check() {
     else if (result.ok) sayCheck(() => t('checkOk'), { cls: 'good' });
     else {
       // These kinds do not tell why; the check's own words do.
-      const raw = ['config', 'unavailable', 'other'].includes(result.kind) && result.what !== 'timeout' ? result.detail : '';
+      const detail = !checkLabel(result.kind) || ['config', 'unavailable'].includes(result.kind);
+      const raw = detail && result.what !== 'timeout' ? result.detail : '';
       sayCheck(() => checkText(result, submitted.preset === 'custom'), { cls: 'bad', raw });
     }
   } catch (error) {
@@ -575,25 +619,28 @@ async function save() {
   closeLabel('closeSaved');
   const local = usesLocalModel();
   say(() => [t(local ? 'localWait' : 'saving')]);
-  const ended = local ? followDownload('result', (draw) => say(() => [draw()])) : () => {};
+  const ended = followProgress('result', (draw) => say(() => [draw()]),
+    local ? 'localWait' : 'saving');
   try {
     const body = { form: form(), apps: appChoices() };
     if (state.autostart.supported) body.autostart = $('autostart').checked;
     const result = await api('/api/save', body).finally(ended);
     markProblems(result.problems);
-    if (!result.ok) {
+    if (!result.ok && !result.saved) {
       closeLabel(before); // nothing was written
       say(() => [[t(result.transient ? 'transient' : 'fix'), 'bad']], { fix: !result.transient });
       running.save = false;
       return;
     }
-    const started = result.service.code === 0;
+    const started = result.ok && result.service.code === 0;
     say(() => [...savedLines(result), started ? t('opening') : null]);
     if (!started) {
       running.save = false;
       return;
     }
-    const opened = await api('/api/open', {}).catch((error) => ({ code: 1, error }));
+    const stop = followProgress('result',
+      (draw) => say(() => [...savedLines(result), draw()]), 'opening');
+    const opened = await api('/api/open', {}).catch((error) => ({ code: 1, error })).finally(stop);
     if (opened.code !== 0) {
       if (closed) return;
       // The settings are saved and the service runs: the page stays usable, and says how to open the console.
@@ -629,7 +676,10 @@ function savedLines(result) {
       lines.push(t('appConnected', { name: app.name }));
       next.push(t({ workbuddy: 'nextWorkBuddy', 'claude-desktop': 'nextClaude', cursor: 'nextCursor' }[app.tool]));
     } else if (app.done === 'removed') lines.push(t('appRemoved', { name: app.name }));
-    else lines.push(...failed('appFailed', reason('app', app, app.lines.join(' ')), { name: app.name }));
+    else {
+      const name = app.code === 'incomplete' ? 'appIncomplete' : 'appFailed';
+      lines.push(...failed(name, reason('app', app, app.lines.join(' ')), { name: app.name }));
+    }
   }
   if (result.autostart) {
     const { ok, message } = result.autostart;
@@ -640,7 +690,11 @@ function savedLines(result) {
   if (result.modelsStay) lines.push([t('modelsStay'), 'bad']);
   if (result.budgetGone) lines.push([t('budgetGone'), 'bad']);
   if (result.service.code === 0) lines.push(t('running'));
-  else lines.push(...failed('notRunning', reason('service', result.service.reason, result.service.message)));
+  else {
+    const why = reason('service', result.service.reason, result.service.message);
+    if (result.service.reason?.problem && !why.raw) lines.push([why.why, 'bad']);
+    else lines.push(...failed('notRunning', why));
+  }
   return [...lines, ...next];
 }
 

@@ -32,12 +32,8 @@ Change service settings on the computer running the service.
 
 Before storing a message, a plugin asks the local service whether to keep
 privacy data. If it cannot reach the service it uses the last answer, or
-Off if it has none. Off also masks the messages kept on your computer, and
-clears the sealed previous prompt if it held privacy data. A message that
-may have reached the service stays as it was sent until the service
-answers. The local service gets recall questions and the messages it reads for
-a request to forget as typed. Plugins
-and MCP mask recognized privacy data before sending to another computer.
+Off if it has none. See [Privacy data](configuration.md#privacy-data) for what the plugin
+masks, what waits on disk and what the local service reads as typed.
 
 The plugin log contains event names, codes, counts and request IDs. It keeps
 two files of up to 256 KiB each. Each file has ten equal faults of a day, and
@@ -64,8 +60,12 @@ Quick start (to run a clone instead, follow "From a clone" below):
    |---|---|---|
    | `default` (recommended) | The competition configuration: chat `deepseek-v4.1-flash-1017` with thinking at high effort, embeddings `qwen3.7-text-embedding` (1024 dimensions), both through Alibaba Cloud Model Studio (DashScope), one API key | Saving memories is slower: a large batch of corrections can take several minutes. Thinking tokens are billed as output tokens. |
    | `fast` | The same models and key, thinking off | Memories are saved in seconds. |
-   | `custom` | Any OpenAI-compatible chat and embedding endpoints, models and keys; structured output `json_schema` or `json_object`; thinking off, high or the provider's default | Yours to choose |
+   | `custom` | Your own OpenAI-compatible chat and embedding models | Yours to choose |
    | `local` | The chat model and key of `fast`, with [embeddings on this computer](configuration.md#embeddings-on-this-computer) | About 665 MB to download once |
+
+   With `custom` you choose the endpoints, keys and structured output
+   (`json_schema` or `json_object`). You can ask for no thinking immediately
+   or when detected, or choose high effort.
 
    Once models are saved, a fifth choice keeps them, and Enter takes it.
 
@@ -89,8 +89,10 @@ Quick start (to run a clone instead, follow "From a clone" below):
    setup` again (`--preset fast` skips the question), then `npx quotemem stop`
    and `npx quotemem start`. A line of `~/.quotemem/service.env` works, too:
    each `QUOTEMEM_*` value there overrides the preset, for example
-   `QUOTEMEM_CHAT_REASONING=off` turns thinking off. What you saved last
-   counts. For scripts,
+   `QUOTEMEM_CHAT_REASONING=off` asks for no thinking from the first call.
+   With `--chat-reasoning default` (`none`), QuoteMem first sends no thinking
+   parameter. If a reply shows thinking, QuoteMem learns how to turn it off
+   for that model. What you saved last counts. For scripts,
    `npx quotemem setup --yes --preset default|fast|custom|local --review fast|standard|full` asks nothing and
    takes the keys from `QUOTEMEM_CHAT_API_KEY` and `QUOTEMEM_EMBED_API_KEY`
    (or `DASHSCOPE_API_KEY` for the presets); `npx quotemem setup --help`
@@ -309,7 +311,7 @@ text from before QuoteMem was in it is kept as `<file>.quotemem.bak`.
 `quotemem doctor` checks the settings, the token, the service, its
 autostart and `uvx`; `quotemem doctor --compact` runs `uvx quotemem compact`,
 which rewrites the stopped store without its free pages
-([What stays in the store's files](forgetting.md)). The service's own
+([What stays in the store's files](forgetting.md#what-stays-in-the-stores-files)). The service's own
 commands also run through this
 command: `quotemem serve`, `check`, `settings`, `remove-kept`, `memories`, `import`, `forget`,
 `place`, `phone`, `cloud`, `export`, `rebuild`, `compact`, `delete-user`, `repair`, `report` and
@@ -365,11 +367,13 @@ but QuoteMem is deleted. Without `--write` the command shows what it would do.
 For one tool, run `quotemem install <tool> --remove --write`.
 
 It finds the files in the list `~/.quotemem/connected.json` and in each tool's
-usual place; for Devin and Continue that is the folder you run it in. QuoteMem
-0.6.5 and earlier listed only Cursor, Claude Desktop and WorkBuddy. For a
-project or a folder that such a release set up, run
-`quotemem install devin --remove --write` (or `continue`) in the project, or
-name the folder with the option that set it up.
+usual place. For Devin and Continue, run
+`quotemem install devin --remove --write` (or `continue`) in the project,
+or name the folder with the option that set it up.
+
+For Cursor, the command leaves the rule you copied by hand in place.
+Remove `.cursor/rules/quotemem.mdc` in each project where you no longer
+use QuoteMem. Save any edits you need first.
 
 A plugin that the tool installed itself is removed there.
 `quotemem install <tool> --remove` prints how:
@@ -445,46 +449,26 @@ transcript to its model.
 
 ### Saving and recalling turns
 
-"Seamless" means the agent's own hooks or plugin do the work: the
-conversation is saved every few turns, memory questions get the relevant
-quoted memories as hidden context, and "forget …" requests are carried out
-and confirmed through a note to the model. The plugins read everyday
-requests such as "forget Ben's name" and "could you please not remember my
-phone number?" The done note counts related memories without quoting them
-and counts reworded memories separately. A follow-up note reports any extra
-removals from saving the request turn. The user calls no tool. When a
-new chat starts, the same agent's other chats' unsent turns go out, and the
-new chat's first question about memory waits up to 3 s for them to be
-stored. For a chat's first turn, when the service has no earlier batch of
-the user to complete first, it waits only for 0.8 s after the service saved
-it: the service can search it by then.
-What the user said in the last minutes in the same agent that the service
-cannot search yet comes with a memory question too, read from the plugin's
-own files and marked as said recently: its words are not stored yet (see
-integrations/core/README.md, Recent messages). None comes for a user with
-any forget on record, which the service says in each Search answer, nor
-for a week after a forget made through the plugins on this computer, by
-their hooks or their MCP servers.
-When depends on whether the agent reports a chat's end:
-- **Cursor and Cline** (a closed Cursor tab runs no session end, a closed
-  console may run none; Cline has none): at the new chat's start (Cursor)
-  and at its first prompt,
-  every other chat with no turn running goes out at once. A fact said seconds
-  before in a chat closed just now is then in the new chat's first memory
-  question, from the service when it can search it within those 3 s, else as
-  a recent message, unless a forget, a word of forgetting or a credential
-  holds the recent messages back (a credential does not when the service
-  keeps secrets, [Privacy data](configuration.md#privacy-data)). A chat whose turn still runs keeps its
-  batch, and goes once it has been idle a minute.
-- **Claude Code, Codex, Gemini CLI, Devin, goose, OpenCode, OpenClaw and
-  DSH**: a closed chat goes out at its own session end. A new chat sends the
-  other chats only once they have been idle a minute, at its start (Claude
-  Code, Codex) or at any of its prompts in its first 10 minutes, so chats in
-  use (many workers at once) keep their batches. A fact said seconds before
-  in a chat left open goes out at the new chat's first hook after that chat
-  has been idle a minute; until the service can search it, a memory question
-  in the same agent gets it as a recent message, unless a forget, a word of
-  forgetting or a credential holds the recent messages back.
+A seamless plugin saves turns in batches and can give the model quoted
+memories when you ask about the past. You can ask it to forget in chat.
+A note can tell the model what happened or
+[ask you to choose](forgetting.md#answer-a-question-in-chat).
+
+A new chat can send unsaved turns from other chats in the same agent.
+If the first prompt asks about memory, it waits up to 3 s for those
+batches. See [how the hook waits](../integrations/core/README.md#what-hookmemory-does).
+
+- **Cursor and Cline** send other chats with no turn running at the first
+  prompt. Cursor also does this at session start. A chat with a turn still
+  running waits until it has been idle a minute.
+- **Claude Code, Codex, Gemini CLI, Devin, goose, OpenCode, OpenClaw and DSH**
+  send other chats idle for a minute at prompts in the first 10 minutes.
+  Claude Code and Codex also check at session start.
+
+A memory question can include your recent words from the plugin's files
+before the service can search them. A forget on record at the service
+blocks these messages. See [Recent messages](../integrations/core/README.md#recent-messages)
+for the local checks, including the week after a forget through a plugin.
 
 Otherwise a chat's last turns go out when it ends, or before a forget. A
 chat's last turns are saved once it has been idle for 5 minutes
@@ -499,11 +483,9 @@ later hook, after a retry delay of up to 5 minutes, or at once when a hook's
 search reaches the service again. Turns queued when an agent's console is
 closed also go out on a later hook.
 
-After a forget, the plugins leave out recent messages for a week. To do
-that they record when it happened in `~/.quotemem/forgotten` or under
-`QUOTEMEM_STATE_DIR/forgotten`. Those records contain timestamps only.
-The next hook or sender removes expired records. A pending forget still
-needs its request in the queue until the service answers.
+The [plugin files](../integrations/core/README.md#files-in-the-state-folder)
+include a timestamp for recent recall. A pending forget can still hold the
+request in the queue.
 
 ## Desktop apps
 

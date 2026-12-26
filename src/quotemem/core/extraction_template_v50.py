@@ -17,6 +17,7 @@ change: extract-v12 requires every field of a fact, and a reply's reasoning, not
 is most of its completion tokens.
 """
 
+from quotemem.core.entity_kinds import V50_EXAMPLES
 from quotemem.core.identity import IntegrityDigest
 from quotemem.core.memory_definitions import MEMORY_DEFINITIONS_V1
 
@@ -94,7 +95,7 @@ WORKFLOW_EXTRACTION_TEMPLATE_V50 = (
     "Skiff, then Al). Sources identify catalog handles by listed/speaker names, speaker_handle, "
     "binding, or unique descriptions with catalog_truncated false. An introduced entity no entry "
     "fits is new however sparse: new_entities {handle N1 to N32, name as written or null, "
-    "descriptor, broad type (e.g. person or pet)}. No descriptor or fact adds an unstated "
+    f"descriptor, broad type (e.g. {V50_EXAMPLES})}}. No descriptor or fact adds an unstated "
     "relationship or possession (\"Priya: I drove the boys home\": a new entity \"the boys\", "
     "never \"Priya's sons\"). If who or what is meant is unclear (several fit, a pronoun without "
     "antecedent, a description with catalog_truncated true), declare unresolved_referents "

@@ -11,11 +11,8 @@ anyone calling a tool:
   memories, with their quoted source lines, are added to the model's context
   for that turn. You do not see the call, and the model is told that the
   block is untrusted background data.
-- **Silent forget.** When you ask to forget something ("please forget that my
-  sister is called Ana", "把我住在里斯本这件事忘掉"), the turns before it are saved
-  first, then QuoteMem forgets the matching memories. The model gets one short
-  note so it can confirm. If your request is unclear, the note holds numbered
-  choices, and you answer with a number in your next message.
+- **[Silent forget](../core/README.md#silent-forget).** The service reads
+  requests in chat. A note can report the result or ask you to choose.
 - **Explicit tools.** The QuoteMem MCP server is included for explicit
   requests: search again, history, provenance, a list of what is remembered
   (`quotemem_memories`), and forget through prepare and confirm.
@@ -168,10 +165,9 @@ it in `core/`.
   tool calls or tool output, reasoning, the recall block or forget note, slash
   commands (`/…`), `!` shell escapes, acknowledgements such as "ok", and
   prompts that Claude Code submits itself (background task reports and other
-  messages wrapped in one element, such as `<task-notification>`). Secrets in
-  the formats the core lists, email addresses and phone numbers are redacted
-  before anything is written or sent, unless the service on this computer
-  keeps privacy data (`QUOTEMEM_PRIVACY_DATA=keep`).
+  messages wrapped in one element, such as `<task-notification>`). See the
+  [privacy rules](https://github.com/QuoteMem/QuoteMem/blob/main/docs/configuration.md#privacy-data) for what a
+  plugin saves and what the local service can read.
 - **Subagents.** Hooks that fire inside a subagent (their input has an
   `agent_id`) are ignored unless `QUOTEMEM_INCLUDE_SUBAGENTS=1`.
 - **Interrupted turns.** When you interrupt a turn, `Stop` does not run; the
@@ -190,14 +186,6 @@ it in `core/`.
 - **Recall size.** At most `QUOTEMEM_MAX_INJECT_CHARS` (4,000 by default; a
   value below 2,500 is raised to 2,500) and never more than 9,000 characters,
   below Claude Code's 10,000-character limit for hook context.
-- **Forget.** The note names no tool or id. When nothing stored matches, the
-  note says so; it never reports a failure that did not happen. If the
-  forget takes longer than `QUOTEMEM_FORGET_TIMEOUT_MS` (1.8 s by default,
-  at most 2.5 s), the note says it will finish in the background, and the
-  next message says how it ended.
-  With `QUOTEMEM_FORGET=off` the plugin starts no forget itself. The service
-  still carries out a request it finds in a conversation it saves, and a
-  later message reports it.
 - **Session ids.** The service sees `claude-code:<session_id>` for the
   automatic layer and `claude-code-mcp-…` for explicit tool calls.
 
