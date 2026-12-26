@@ -15,6 +15,12 @@ instead of embedding the values again (``ForgetOwner.carry_seed_values``); they 
 A privacy erase that deletes the tombstone deletes them in the same transaction
 (``Writer.apply_privacy_erase``). A tombstone without one (written before they were kept, by a
 forget resumed after a restart, or by a rebuild into another space) has no values.
+
+A forget of sentences writes the words of a request ("the old address") as well as what a
+memory said ("Boris is the user's neighbour.", in every rebuild). Its tombstone says here which
+of the two its words are (`ForgetValuesV1.stated`, `memory_said`).
+The deletion of a message or conversation writes here that nobody asked to forget what its
+tombstones say (`ForgetValuesV1.with_message`, `went_with_message`).
 """
 
 from __future__ import annotations
@@ -111,17 +117,22 @@ class ForgetValuesV1(StrictModel):
         sealed: The vectors as little-endian 32-bit floats, one after another, sealed for the
             Control's key (`values_key`).
         forms: Keyed translation index, sealed separately when present.
+        stated: Whether the tombstone of a forget of sentences holds what a memory said.
+        with_message: Whether the deletion of a message or conversation left the tombstone.
     """
 
     space: Annotated[str, Field(min_length=1, max_length=256)]
     count: Annotated[int, Field(ge=0, le=MAX_VALUES)]
     sealed: SealedBytesV1
     forms: SealedBytesV1 | None = Field(default=None, exclude_if=lambda value: value is None)
+    with_message: bool = Field(default=False, exclude_if=lambda value: not value)
+    stated: bool = Field(default=False, exclude_if=lambda value: not value)
 
     @model_validator(mode="after")
-    def require_index(self) -> Self:
-        """An empty vector set is valid only with a sealed assertion index."""
-        if not self.count and self.forms is None:
+    def require_content(self) -> Self:
+        """An empty vector set is valid only with a sealed assertion index or the word of what
+        the tombstone holds."""
+        if not self.count and self.forms is None and not (self.stated or self.with_message):
             raise ValueError("Missing sealed assertion index")
         return self
 
@@ -133,7 +144,8 @@ def values_key(scope_id: str, tombstone_id: str) -> str:
 
 def sealed_values(seal: WithheldSeal, scope_id: str, tombstone_id: str, space: str,
                   vectors: Sequence[Sequence[float]],
-                  forms: FormIndexV1 | None = None) -> ForgetValuesV1:
+                  forms: FormIndexV1 | None = None, *,
+                  stated: bool = False, with_message: bool = False) -> ForgetValuesV1:
     """A tombstone's value vectors sealed for its Control (`values_key`)."""
     packed = b"".join(struct.pack(f"<{len(vector)}f", *vector) for vector in vectors)
     key = values_key(scope_id, tombstone_id).encode()
@@ -142,7 +154,23 @@ def sealed_values(seal: WithheldSeal, scope_id: str, tombstone_id: str, space: s
         sealed=SealedBytesV1.model_validate(seal.seal_bytes(key, packed)),
         forms=None if forms is None else SealedBytesV1.model_validate(
             seal.seal_bytes(key + b":forms", forms.model_dump_json().encode())),
+        stated=stated, with_message=with_message,
     )
+
+
+def memory_said(writer: Writer, scope_id: str, tombstone_id: str) -> bool:
+    """Whether the tombstone of a forget of sentences holds what a memory said, and not the
+    words of a request. One written without this word says False: then its grammar decides
+    (``relearn.only_names``), so that a request goes on hiding what tells of its thing."""
+    row = writer.get_control(values_key(scope_id, tombstone_id))
+    return row is not None and bool(row["value"].get("stated"))
+
+
+def went_with_message(writer: Writer, scope_id: str, tombstone_id: str) -> bool:
+    """Whether the deletion of a message or conversation left a tombstone. One without the word
+    was asked for: what it names stays hidden."""
+    row = writer.get_control(values_key(scope_id, tombstone_id))
+    return row is not None and bool(row["value"].get("with_message"))
 
 
 def stored_forms(writer: Writer, scope_id: str, tombstone_id: str) -> FormIndexV1 | None:

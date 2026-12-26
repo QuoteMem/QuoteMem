@@ -67,7 +67,8 @@ store, and each route reads and writes only the part of the user it names.
    the same, a supplement, an update, a correction or a contradiction, and
    whether it restates a forgotten fact. A verdict that would end a current
    memory, or deny a fact as forgotten, is confirmed by more votes
-   ([Review](#review)).
+   ([Review](#review)). In the `agent` mode review only names a forgotten
+   fact, and a vote of its own decides whether it is told again.
 6. An update writes a new memory with a link to the old one. Reads show the
    old memory as `past`, and one history shows the whole chain. Versions
    never change once written ([Writing](#writing)).
@@ -594,7 +595,9 @@ the user's own words in a message dated after the forget and shows no name a
 forget took, it goes on to review. A fact that shows such a name is settled
 first by the name rule (**Names** under [Forgetting](#forgetting)). A fact
 that is close to a tombstone, but not the same, also goes on to review, which
-decides whether it restates the forgotten fact.
+says whether it restates the forgotten fact. In the `agent` mode that only
+names the pair for the vote on what is told again, before the Add commits
+([forgetting.md](forgetting.md)). In the other modes it refuses the fact.
 
 A fact that a current memory already states, citing the same words, changes
 nothing (`restatement_satisfied`). Duplicates within one Add are folded into
@@ -646,7 +649,10 @@ Who reviews depends on the review mode:
 A verdict that would end a current memory, or deny a fact as forgotten, is
 confirmed. The fact is sent alone again, up to two more times, and the
 verdict that two answers share decides. Without a majority, a denial stands
-and no memory is ended.
+and no memory is ended. In the `agent` Add mode no verdict denies a fact as
+forgotten. There review confirms whether the user tells a forgotten fact anew
+in a message dated after the forget. If not, the vote on what is told again
+decides about that fact too.
 
 When the model's answer names a fact's person or thing in a way that does not
 fit what it was asked, the fact is sent again. An answer that only confirms

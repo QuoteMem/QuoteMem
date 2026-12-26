@@ -72,8 +72,9 @@ JSON object per line, keys sorted. Lines in order:
    of objects (`JournalStatementV1`): each ``statement`` and what its tombstone kept
    besides its words, ``vector`` and its ``space`` (the tombstone's vector) and
    ``values`` and their ``values_space`` (its value vectors, ``store.forget_values``),
-   each vector the base64 of its little-endian 64-bit floats; a statement written
-   without them (a journal made by hand) has none. A rebuild opens them and forgets
+   each vector the base64 of its little-endian 64-bit floats. A memory's words have
+   ``stated``, a name has its ``bearer``, and a deletion of a message has ``with_message``.
+   A rebuild opens the statements and forgets
    them again at their place in time among the Adds (before the first Add ingested
    after ``at_ms``), so a restatement the user made after a forget meets that forget
    as it did in the store: each statement is tombstoned over the withheld markers
@@ -390,13 +391,17 @@ class JournalStatementV1(_Record):
     values: list[str] = Field(default_factory=list[str], exclude_if=lambda value: not value)
     values_space: Annotated[str, Field(min_length=1)] | None = None
     forms: FormIndexV1 | None = None
+    stated: bool = Field(default=False, exclude_if=lambda value: not value)
+    with_message: bool = Field(default=False, exclude_if=lambda value: not value)
+    bearer: ULID | None = None
 
 
 @dataclass(frozen=True)
 class ForgottenVectors:
     """What the store a statement was forgotten in kept of it besides its words: its
-    tombstone's vector and that vector's embedding space, and the vectors of its values
-    (``store.forget_values``) with theirs. A rebuild into the same space finds and checks
+    tombstone's vector and that vector's embedding space, the vectors of its values
+    (``store.forget_values``) with theirs, and whether the words are what a memory said and not
+    those of a request (``stated``). A rebuild into the same space finds and checks
     the statement by them, so it never embeds the statement or its values
     (``quotemem.agent.rebuild``)."""
 
@@ -405,6 +410,9 @@ class ForgottenVectors:
     values: tuple[tuple[float, ...], ...] = ()
     values_space: str = ""
     forms: FormIndexV1 | None = None
+    stated: bool = False
+    with_message: bool = False
+    bearer: str | None = None
 
 
 @dataclass(frozen=True)
@@ -507,6 +515,7 @@ def _sealed_statement(statement: str, vectors: ForgottenVectors | None) -> dict[
         statement=statement, vector=_packed(vectors.vector), space=vectors.space,
         values=[_packed(value) for value in vectors.values] if kept else [],
         values_space=vectors.values_space if kept else None, forms=vectors.forms,
+        stated=vectors.stated, with_message=vectors.with_message, bearer=vectors.bearer,
     ).model_dump(mode="json", exclude_none=True)
 
 
@@ -528,7 +537,7 @@ def _opened_statement(value: object) -> tuple[str, ForgottenVectors | None]:
         return item.statement, None
     return item.statement, ForgottenVectors(
         _unpacked(item.vector), item.space, tuple(_unpacked(value) for value in item.values),
-        item.values_space or "", item.forms)
+        item.values_space or "", item.forms, item.stated, item.with_message, item.bearer)
 
 
 def seal_forget(key: JournalKey, forget: Forget,

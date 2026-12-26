@@ -236,7 +236,7 @@ def has_content(text: str) -> bool:
     return any(not c.isspace() and not unicodedata.category(c).startswith("P") for c in text)
 
 
-def _unique(text: str, phrase: str) -> int | None:
+def unique_at(text: str, phrase: str) -> int | None:
     """Where a phrase stands, if it stands there once. The same letters inside a longer word
     are no second place: "I" of "I speak Italian"."""
     if not has_content(phrase):
@@ -253,10 +253,10 @@ def _anchor(source: Source, piece: PhraseV1) -> QuoteSpanV1 | None:
     if piece.q >= len(source.quotes):
         return None
     span, text = source.quotes[piece.q]
-    start = _unique(text, piece.quoted)
+    start = unique_at(text, piece.quoted)
     if start is None or len(text.encode()) != span.byte_end - span.byte_start:
         return None
-    if _unique(piece.quoted, piece.quoted_value) is None:
+    if unique_at(piece.quoted, piece.quoted_value) is None:
         return None
     offset = span.byte_start + len(text[:start].encode())
     return QuoteSpanV1(
@@ -297,6 +297,12 @@ def _ground(source: Source, reading: ReadingV1, *, quoted: bool = True) -> Parts
     if kinds.count(BEARER) != 1 or kinds.count(RELATION) != 1:
         return None
     statement = source.statement
+    # The statement orders the phrases, whatever order the reader named them in.
+    places = [unique_at(statement, piece.text) for piece in reading.parts]
+    if None not in places:
+        reading = reading.model_copy(update={"parts": [
+            piece for _, _, piece in sorted(zip(
+                places, range(len(places)), reading.parts, strict=True))]})
     cursor = 0
     parts: list[Part] = []
     required: list[str] = []
@@ -305,7 +311,7 @@ def _ground(source: Source, reading: ReadingV1, *, quoted: bool = True) -> Parts
         if (
             i == len(reading.parts) - 1
             and not piece.required
-            and piece.kind == VALUE
+            and not _structural(piece)
             and not has_content(piece.text)
             and piece.text == piece.quoted
             and piece.text == statement[cursor:]
@@ -322,10 +328,10 @@ def _ground(source: Source, reading: ReadingV1, *, quoted: bool = True) -> Parts
             or quoted and piece.quoted != piece.quoted_value
         ):
             return None
-        start = _unique(statement, piece.text)
+        start = unique_at(statement, piece.text)
         if start is None or start < cursor or has_content(statement[cursor:start]):
             return None
-        if _unique(piece.text, piece.value) is None:
+        if unique_at(piece.text, piece.value) is None:
             return None
         span = _anchor(source, piece) if quoted else None
         if quoted and (span is None or any(_overlaps(old, span) for old in spans)):
@@ -372,7 +378,7 @@ def _aligned_purchase(source: Source, row: ReadingV1) -> tuple[Part, ...]:
     if (actor.kind != BEARER or actor.q >= len(source.quotes)
             or source.quotes[actor.q][1] != source.statement
             or any(p.q != actor.q or p.quoted != p.text or p.value not in ("", p.text)
-                   or p.quoted_value != p.value or _unique(source.statement, p.text) is None
+                   or p.quoted_value != p.value or unique_at(source.statement, p.text) is None
                    for p in parts)):
         return ()
     if len(parts) == 5 and parts[1].kind == RELATION and parts[-1].kind == TIME:
@@ -431,14 +437,14 @@ def _aligned_place(source: Source, row: ReadingV1) -> tuple[Part, ...]:
     if (any(p.q != actor.q or p.quoted != p.text or p.value not in ("", p.text)
             or p.quoted_value != p.value for p in row.parts)
             or actor.q >= len(source.quotes) or source.quotes[actor.q][1] != source.statement
-            or city.required or _unique(source.statement, city.text) is None):
+            or city.required or unique_at(source.statement, city.text) is None):
         return ()
     if tail and tail[0].kind == RELATION:
         if len(left.text) != 1 or tail[0].required == left.required:
             return ()
         action = tail.pop().text
     else:
-        if not left.required or _unique(left.text, city.text) != 1:
+        if not left.required or unique_at(left.text, city.text) != 1:
             return ()
         action = left.text[1 + len(city.text):]
     prefix = left.text[0] + city.text
@@ -534,9 +540,9 @@ def _phrases(source: Source, reading: ReadingV1) -> tuple[Part, ...]:
     for i, piece in enumerate(reading.parts):
         if not piece.value and not piece.quoted_value:
             piece = piece.model_copy(update={"value": piece.text, "quoted_value": piece.quoted})
-        start = _unique(statement, piece.text)
+        start = unique_at(statement, piece.text)
         span = None
-        if start is not None and _unique(piece.text, piece.value) is not None:
+        if start is not None and unique_at(piece.text, piece.value) is not None:
             span = _anchor(source, piece)
         if _structural(piece) and (
             span is None or not piece.required

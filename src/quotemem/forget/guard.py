@@ -37,6 +37,7 @@ from quotemem.core.forget_left import (
     _PLACE_BEFORE,  # pyright: ignore[reportPrivateUsage]
     _PLACE_WORD,  # pyright: ignore[reportPrivateUsage]
     _WHEN,  # pyright: ignore[reportPrivateUsage]
+    tells_now,
     user_verb,
     verb_stem,
 )
@@ -546,12 +547,24 @@ def _direct_owner(description: str, prefix: str) -> bool:
     return bool(cited and cited <= roles)
 
 
-def names_bearer(tie: tuple[str, str], clause: str) -> bool:
-    """A name can follow the user's relationship directly or with a naming verb."""
+def names_bearer(tie: tuple[str, str], clause: str) -> bool | None:
+    """True for a current direct tie, False for a past naming, None without either."""
     description, name = tie
-    return not negated(clause) and any(
-        clause[start:end] == name and _direct_owner(description, _HAN_ONE.sub("", clause[:start]))
-        for start, end in occurrences(name, clause))
+    if negated(clause):
+        return None
+    for start, end in occurrences(name, clause):
+        if clause[start:end] != name:
+            continue
+        prefix = clause[:start]
+        direct = _direct_owner(description, _HAN_ONE.sub("", prefix))
+        if not direct and not gives_name(clause[:end], name):
+            continue
+        # The copula carries the tense of the naming, even before a later predicate.
+        if not tells_now(NAME_LINK.sub("", prefix)):
+            return False
+        if direct:
+            return True
+    return None
 
 
 def _attribute_support(before: str, after: str, quotes: Sequence[str]) -> bool:

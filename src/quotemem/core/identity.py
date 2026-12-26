@@ -8,7 +8,6 @@ import json
 import math
 import re
 import secrets
-import time
 from array import array
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
@@ -21,6 +20,7 @@ from typing import Annotated, Any, ClassVar, Final, Self, cast
 from pydantic import BaseModel, GetCoreSchemaHandler, StringConstraints
 from pydantic_core import CoreSchema, core_schema, to_json
 
+from quotemem.core.clock import now_ms
 from quotemem.core.errors import QuoteMemError
 
 
@@ -475,7 +475,11 @@ def scope_id(scope_kind: str, raw: str) -> str:
 
 
 def new_ulid() -> str:
-    """Create a 128-bit ULID using current milliseconds and cryptographic entropy."""
-    value = ((time.time_ns() // 1_000_000) << 80) | secrets.randbits(80)
+    """Create a 128-bit ULID using the service's milliseconds and cryptographic entropy.
+
+    Rows are read in the order of their ids from the last one read, so the ids go forward as the
+    stored times do (``core.clock``), also when the computer's clock is set back.
+    """
+    value = (now_ms() << 80) | secrets.randbits(80)
     alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
     return "".join(alphabet[(value >> shift) & 31] for shift in range(125, -1, -5))

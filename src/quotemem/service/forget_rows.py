@@ -29,6 +29,7 @@ from quotemem.forget.units import CandidateRow, standing
 from quotemem.service.forget_evidence import grouped_quotes, original_evidence, quote_texts
 from quotemem.store.candidate_rows import candidate_rows
 from quotemem.store.entity_ops import TxnRows
+from quotemem.store.forget_request import span_counts
 
 if TYPE_CHECKING:
     from quotemem.core.entities import QuoteSpanV1
@@ -137,6 +138,10 @@ class StoreRows:
                     "byte_end": at + len(text[start:end].encode())}), text[start:end]
         return found
 
+    def counted(self, spans: Sequence[QuoteSpanV1]) -> tuple[int, int]:
+        """How many sentences the spans lie in, and how many messages."""
+        return span_counts(self._writer, spans)
+
     def days(self, spans: Sequence[QuoteSpanV1]) -> Mapping[QuoteSpanV1, str]:
         """The day the message of each span was said on, on its sender's clock."""
         found: dict[QuoteSpanV1, str] = {}
@@ -211,6 +216,9 @@ class ReachedRows:
     def sentences(
         self, spans: Sequence[QuoteSpanV1]) -> Mapping[QuoteSpanV1, tuple[QuoteSpanV1, str]]:
         return self.every.sentences(spans)
+
+    def counted(self, spans: Sequence[QuoteSpanV1]) -> tuple[int, int]:
+        return self.every.counted(spans)
 
     def days(self, spans: Sequence[QuoteSpanV1]) -> Mapping[QuoteSpanV1, str]:
         return self.every.days(spans)

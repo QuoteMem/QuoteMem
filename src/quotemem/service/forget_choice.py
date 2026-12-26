@@ -13,7 +13,6 @@ from typing import TYPE_CHECKING, Literal, NamedTuple, cast
 
 from quotemem.api.memory_forget import (
     PART_IS_DONE,
-    WORDS_WITHHELD,
     ChoiceTake,
     ForgetChoiceV1,
     ForgetReadRequestV1,
@@ -405,9 +404,6 @@ class ForgetChoices:
             "forgotten": len(changed.taken) if changed is not None else record.forgotten,
             "withheld_spans": account.sentences, "earlier": False, "bundled": 0, "account": told,
         }
-        if account.complete and account.words_only:
-            # "Forgotten" is said of memories: a picked line can be words of a message alone.
-            receipt["message"] = WORDS_WITHHELD
         if account.left:
             receipt["remains"] = told["left"]
         return [_with_tie(receipt)], not answer.other

@@ -13,9 +13,9 @@ import math
 import re
 import string
 import unicodedata
-from collections.abc import Callable, Iterable, Sequence, Set
+from collections.abc import Callable, Iterable, Iterator, Sequence, Set
 from dataclasses import dataclass, field, replace
-from itertools import chain, groupby, pairwise
+from itertools import chain, groupby, islice, pairwise
 from operator import itemgetter
 from typing import Final, Literal
 
@@ -26,7 +26,8 @@ from quotemem.core.ended_parts import replaced_text
 from quotemem.core.entities import USER, LinkType, MemorySnapshotV2, QuoteSpanV1, SupersedeRelation
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.forget import MAX_FORGET_SOURCES, MAX_FORGET_TOMBSTONES
-from quotemem.core.forget_match import TIES, clauses, probe, tied_name
+from quotemem.core.forget_detail import _FIRST_PERSON  # pyright: ignore[reportPrivateUsage]
+from quotemem.core.forget_match import TIES, clauses, negated, probe, tied_name
 from quotemem.core.forget_reword import asked_values
 from quotemem.core.forget_state import MAX_FORGET_CHAIN
 from quotemem.core.forgotten_names import names_of, occurrences
@@ -58,6 +59,7 @@ from quotemem.core.privacy import (
 )
 from quotemem.core.privacy_words import FORGOTTEN
 from quotemem.core.recall_agent import request_sentences
+from quotemem.core.relearn import discourse_word, other_person, pronoun
 from quotemem.core.sensitivity_rules import classify
 from quotemem.core.shared_clause import shared_clauses, spoken_clauses
 from quotemem.core.statement import (
@@ -622,13 +624,13 @@ def value_terms(target: str) -> frozenset[str]:
     return found or _own_terms(text)
 
 
-def _verb_index(tokens: list[str], *, possessed: bool) -> int:
+def _verb_index(tokens: list[str]) -> int:
     """Locate the predicate, counting the possessed noun for the value reading."""
     at = 0
     # The subject: "I", "the user", a possessive and its noun, or a name.
     while at < len(tokens) and tokens[at] in ("the", "a", "an", "i", "user", "my", "we"):
         at += 1
-    if possessed and at < len(tokens) and tokens[at - 1:at] in (["my"], ["user's"]):
+    if at < len(tokens) and tokens[at - 1:at] in (["my"], ["user's"]):
         at += 1
     if at < len(tokens) and tokens[at] in ("user's", "my"):
         at += 2
@@ -643,7 +645,7 @@ def _value_words(target: str, *, whole: bool = False) -> set[str]:
     the target's value only by these, so "works in Pudong now, not Xuhui" names none. With
     ``whole``, every word after the verb, adjuncts too ("allergic to peanuts")."""
     tokens = _tokens_of(target)
-    at = _verb_index(tokens, possessed=True)
+    at = _verb_index(tokens)
     kept: list[str] = []
     found = False
     for token in tokens[at + 1:]:  # the verb, tokens[at], names no value of its own
@@ -651,7 +653,18 @@ def _value_words(target: str, *, whole: bool = False) -> set[str]:
             break
         kept.append(token)
         found = found or bool(distinctive_words(token))
-    return distinctive_words(" ".join(kept)) or distinctive_words(target)
+    return distinctive_words(" ".join(kept)) or (
+        set() if _value_in_other_script(target, at) else distinctive_words(target))
+
+
+def _value_in_other_script(target: str, at: int) -> bool:
+    """Whether an English statement says its value in Han, Kana or Hangul, where `value_terms`
+    reads it: a term stands after its verb, the English word number ``at`` ("The user's bench is
+    泽姆吉."). One before the verb names whom it is about ("The user's friend 小雅 snores.")."""
+    text = _normalized(target)
+    verb = next(islice(_WORD.finditer(text), at, None), None)
+    return verb is not None and not _own_script(text[:verb.end()]) and bool(
+        _own_terms(text[verb.end():]))
 
 
 def _tokens_of(text: str) -> list[str]:
@@ -753,47 +766,111 @@ def _beyond_han(clause: str, target: str, core: Set[str]) -> bool:
                and character not in _NEUTRAL_HAN for character in text[low:high])
 
 
+_ANSWERED_TO: Final = str.maketrans("你您", "我我")
+_OWN_ACT: Final = re.compile(
+    r"(?:我|\b(?:I|we)\b).*?(?:\bthat\b|(?=\byour?\b|[你您]))", re.IGNORECASE)
+"""What the assistant says it does with a thing it was told, up to that thing."""
+
+
+def _told_back(clause: str) -> str:
+    """What a clause of a reply says beside the assistant's own act: "your sister is pregnant"
+    of "I won't remember that your sister is pregnant"."""
+    own = _OWN_ACT.search(clause)
+    return clause if own is None or content_words(
+        clause[:own.start()]) - _ACKNOWLEDGED else clause[own.end():]
+
+
 def echoes(clause: str, values: Sequence[str]) -> bool:
-    """Whether a clause of the assistant's reply states a forgotten value: it names a value of
-    one of ``values`` (their statements and quoted words: ``_value_words``, ``value_terms``)
-    and either says nothing that one does not (every English word naming something, a
-    category included, ``content_words``, acknowledgements aside; every Han, Kana or Hangul
-    character, light ones aside), or, naming no other person, states it with its predicate
-    (the value's verb) or two more of its words (its time, place or club). "Shanghai, noted.",
-    "You live in Shanghai" and "Saturday morning badminton at your club in Xuhui is a standing
-    date" state a forgotten value; "Shanghai has great food", "Have a nice Saturday",
-    "Tencent is a great company" and "Climbing for you, badminton for Mei" state none, nor
-    does "数据平台开发很有意思" a forgotten interview at 青川数据."""
+    """A restatement by the assistant, with the same subject and polarity.
+
+    An acknowledgement can go with a value. Extra words can follow a restatement
+    supported by several of its own details, but cannot change what bears the value.
+    """
+    clause = _told_back(clause)
+    if ("?" in clause or "？" in clause or _FIRST_PERSON.search(clause)
+            or pronoun(clause, token_seq(clause))):
+        return False
+    # A reply says "你" of what the person told with "我".
+    clause = clause.translate(_ANSWERED_TO)
     words = {word for word in content_words(clause) if word.isascii()} - _ACKNOWLEDGED
     marks = {character for character in clause
              if own_token(character) and character not in _NEUTRAL_HAN
              and character not in _ACKNOWLEDGED_HAN}
     terms = shown_terms(clause)
     for value in values:
+        if negated(clause) != negated(value):
+            continue
+        if other_person(value, token_seq(value)) and not (
+                token_contained("user", value) or other_person(clause, token_seq(clause))):
+            continue
+        known = content_words(value)
         if marks:
-            core = value_terms(value)
-            if terms & core and (
-                    (marks <= set(value) and words <= content_words(value)) or (
-                        len(terms & (_own_terms(value) - core)) >= 2
-                        and not any(word in clause for word in _PEOPLE
-                                    if not word.isascii()))):
+            if terms & value_terms(value) and marks <= set(value) and words <= known:
                 return True
         elif named := words & _value_words(value):
-            if words <= content_words(value):
+            extra = words - known
+            if not extra or all(map(discourse_word, extra)):
                 return True
-            told = (words - named) & content_words(value)
-            verb = _verb_of(value)
-            if not _names_other(clause, value) and (len(told) >= 2 or verb is not None and (
-                    verb in {_stem(token) for token in _tokens_of(clause)})):
-                return True
+            if len((words - named) & known) < 2 or _names_other(clause, value):
+                continue
+            # In a paraphrase the value introduces details already known.
+            # A new description after a complete assignment is not an echo.
+            seen = False
+            for word in _tokens_of(clause):
+                here = content_words(word)
+                if here & extra:
+                    break
+                if seen and here & (known - named):
+                    return True
+                seen |= bool(here & named)
     return False
 
 
-def _verb_of(target: str) -> str | None:
-    """The stem of a target's verb, after its subject ("play" of "I play badminton ...")."""
-    tokens = _tokens_of(target)
-    at = _verb_index(tokens, possessed=False)
-    return _stem(tokens[at]) if at < len(tokens) else None
+CLAUSE_MARKS: Final = re.compile(r"[,;，；、。！？!?\n]|\.(?=\s|$)")
+CONJUNCTS: Final = re.compile(r"\s+(?:and|but|while|whereas)\s+|[和并而且但]", re.IGNORECASE)
+"""What joins two conjuncts of one clause, each read on its own as an echo."""
+
+
+def _reply_parts(text: str, start: int, end: int) -> Iterator[tuple[int, int]]:
+    """Reply clauses and conjuncts, without surrounding whitespace or acknowledgements."""
+    for mark in [*CLAUSE_MARKS.finditer(text, start, end), None]:
+        stop = mark.start() if mark else end
+        for cut in [*CONJUNCTS.finditer(text, start, stop), None]:
+            piece = text[start:cut.start() if cut else stop]
+            part = piece.strip()
+            if part and (content_words(part) - _ACKNOWLEDGED or any(
+                    own_token(c) and c not in _ACKNOWLEDGED_HAN | _NEUTRAL_HAN for c in part)):
+                low = start + len(piece) - len(piece.lstrip())
+                yield low, low + len(part)
+            if cut:
+                start = cut.end()
+        if mark:
+            start = mark.end()
+
+
+def _bare_item(text: str) -> bool:
+    """A bare alternative, without an article, subject pronoun or connecting verb."""
+    words = token_seq(text)
+    return bool(words) and all(not own_token(word) and content_words(word) for word in words)
+
+
+def echo_clauses(text: str, values: Sequence[str]) -> Iterator[tuple[int, int]]:
+    """A question or a list of alternatives is no assertion of the value of one item."""
+    for start, end in request_sentences(text):
+        if "?" in text[start:end] or "？" in text[start:end] or "、" in text[start:end]:
+            continue
+        parts = list(_reply_parts(text, start, end))
+        for index, (low, high) in enumerate(parts):
+            if index and _bare_item(text[low:high]):
+                continue
+            if index + 1 < len(parts):
+                left, right = parts[index + 1]
+                if _bare_item(text[left:right]) or (
+                        CONJUNCTS.search(text[high:left])
+                        and any(own_token(c) for c in text[high:right])):
+                    continue
+            if echoes(text[low:high], values):
+                yield low, high
 
 
 def _names_other(clause: str, value: str) -> bool:

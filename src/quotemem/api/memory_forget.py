@@ -554,9 +554,6 @@ def unasked_notice(request: str, statements: Sequence[str]) -> str:
     return "\n".join(lines)
 
 
-WORDS_WITHHELD = ("No memory was read as telling this. The words that tell it in your messages are "
-                  "withheld.")
-"""What a report says when a request took words of messages and no memory."""
 PART_IS_DONE = "What was clear is already forgotten. The lines are what is left to decide."
 """What a report says beside a question when the request has changed something already."""
 SPELLING_HELP: Final = (
@@ -642,6 +639,9 @@ class MemoryForgetStatementResponseV1(StrictModel):
     """What a hook that stopped the forget said remains (``incomplete``): surfaces, rows, kinds
     and counts, never text."""
     account: Annotated[ForgetAccountV1 | None, Field(exclude_if=lambda value: value is None)] = None
+    said_elsewhere: Annotated[NonNegativeInt, Field(exclude_if=lambda value: not value)] = 0
+    """The other conversations that still say words of a deleted one. They stay, as nobody
+    asked for those."""
 
 
 MAX_READ_TEXT_CHARS = 4000

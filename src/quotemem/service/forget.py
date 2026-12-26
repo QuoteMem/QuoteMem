@@ -31,7 +31,6 @@ from quotemem.api.bench_service import SearchOperation
 from quotemem.api.memory_forget import (
     MAX_READ_REQUESTS,
     SPELLING_HELP,
-    WORDS_WITHHELD,
     ForgetStatementAffectedV1,
     ForgetStatementOutcomeV1,
     MemoryForgetPreparedV2,
@@ -195,6 +194,7 @@ from quotemem.service.request_key import (
 from quotemem.service.typed_words import TypedReads, TypedWords
 from quotemem.store.add_outcome import read_admitted_add, waiting_add
 from quotemem.store.add_outcome import request_key as add_key
+from quotemem.store.candidate_rows import corrected_words
 from quotemem.store.consent import PlanExceeds
 from quotemem.store.erasure_gate import gate_for, hold_generation
 from quotemem.store.forget_admission import names_replaced, names_value, naming_parts
@@ -210,6 +210,7 @@ from quotemem.store.forget_ledger import (
 )
 from quotemem.store.forget_request import (
     ForgetRequests,
+    asked_as,
     awaited,
     echo_sources,
     request_id,
@@ -226,6 +227,8 @@ from quotemem.store.writer import Writer
 type ChatWatch = Callable[[str, str, str], AbstractContextManager[object]]
 """What runs around one in-chat forget run that asks to forget something, given the Add's
 user, session and request ids."""
+type Shares = tuple[Mapping[str, Sequence[QuoteSpanV1]], Sequence[QuoteSpanV1]]
+"""What the words of each selected memory show, and the citations they place only in part."""
 
 
 def _replaced_source(
@@ -530,7 +533,7 @@ class ForgetService:
         *, unresolved: list[QuoteSpanV1], stays: list[StayV1],
         searches: list[TopicSearchV1 | None], readings: ClauseReadings,
         selection: Set[str] = frozenset(),
-        shares: Callable[[], Mapping[str, Sequence[QuoteSpanV1]]] | None = None,
+        shares: Callable[[], Shares] | None = None,
     ) -> tuple[MemoryForgetPreparedV2, tuple[QuoteSpanV1, ...], tuple[ItemRef, ...]]:
         """Read one selected head for a single or grouped preview, the sentences that repeat it
         and the other memories that tell it. Issue no write intent.
@@ -695,19 +698,21 @@ class ForgetService:
 
     def _told_clauses(
         self, scope: ScopeV1, memory_id: str, voted: Sequence[QuoteSpanV1],
-        shares: Callable[[], Mapping[str, Sequence[QuoteSpanV1]]], reworded: Collection[str],
+        shares: Callable[[], Shares], reworded: Collection[str],
         readings: ClauseReadings,
     ) -> Settled:
         """What readers find of a selected memory in those of its citations of which neither its
-        words nor the ``voted`` ones hide anything. The memories that go with it need nothing
-        there."""
+        words nor the ``voted`` ones hide anything, or which its words place only in part. The
+        memories that go with it need nothing there."""
         statements = self._statement_forget()
         head = statements._heads(scope, [memory_id])[memory_id]  # pyright: ignore[reportPrivateUsage]
-        unknown = [quote for quote in head.quote_spans if not within_sources([quote], voted)]
+        own, partly = shares()
+        told = subtract_spans(own[memory_id], partly)
+        unknown = [quote for quote in self._untold(scope, memory_id, head.quote_spans, told)
+                   if subtract_spans([quote], voted) and (
+                       quote in partly or self._untold(scope, memory_id, [quote], voted))]
         if not unknown:
             return Settled()
-        own = shares()
-        unknown = [quote for quote in unknown if not within_sources([quote], own[memory_id])]
         heads = self._owner.citing_heads(scope, {quote.evidence_id for quote in unknown})
         return statements.told_clauses(
             scope, memory_id, unknown,
@@ -715,13 +720,22 @@ class ForgetService:
             list(statements._heads(scope, sorted(own)).values()),  # pyright: ignore[reportPrivateUsage]
             [*voted, *(span for spans in own.values() for span in spans)], readings)
 
+    def _untold(
+        self, scope: ScopeV1, memory_id: str, quotes: Sequence[QuoteSpanV1],
+        told: Sequence[QuoteSpanV1],
+    ) -> list[QuoteSpanV1]:
+        """Those of a memory's ``quotes`` of which ``told`` holds nothing that tells the memory.
+        Words that only call a value wrong do not say what it tells now."""
+        told = subtract_spans(told, corrected_words(self._writer, scope, memory_id))
+        return [quote for quote in quotes if not within_sources([quote], told)]
+
     def _shares(
         self, scope: ScopeV1, reworded: Collection[str], selected: Collection[str],
-    ) -> dict[str, tuple[QuoteSpanV1, ...]]:
-        """What the words of each of the ``selected`` memories show that its forget hides."""
+    ) -> Shares:
+        """What the words of each of the ``selected`` memories show that its forget hides, and
+        the citations those words place only in part."""
         shares: dict[str, tuple[QuoteSpanV1, ...]] = dict.fromkeys(selected, ())
-        self._selection_cuts(scope, reworded, (), selected, shares)
-        return shares
+        return shares, self._selection_cuts(scope, reworded, (), selected, shares).unread
 
     def _selection_cuts(
         self, scope: ScopeV1, reworded: Collection[str], repeats: Sequence[QuoteSpanV1],
@@ -743,6 +757,7 @@ class ForgetService:
     def _left_open(
         self, scope: ScopeV1, memory_id: str, unresolved: Sequence[QuoteSpanV1],
         own: Sequence[QuoteSpanV1], settled: Sequence[QuoteSpanV1],
+        unread: Sequence[QuoteSpanV1],
     ) -> tuple[QuoteSpanV1, ...]:
         """What the preview of a selected memory leaves readable and the answer names as not
         checked: the ``unresolved`` sentences, and its citations where nothing of them is among
@@ -754,10 +769,13 @@ class ForgetService:
             unresolved: The sentences nobody could say tell it.
             own: The words that go, or stay for another memory, because they tell this one.
             settled: All words that go or are named as staying.
+            unread: Citations the selection could only place in part.
         """
         cover = self._statement_forget()._heads(  # pyright: ignore[reportPrivateUsage]
             scope, [memory_id])[memory_id].quote_spans
-        places = dict.fromkeys((*(() if within_sources(cover, own) else cover), *unresolved))
+        untold = self._untold(scope, memory_id, cover, own)
+        places = dict.fromkeys((*(cover if len(untold) == len(cover) else ()),
+                                *within_sources(cover, unread), *unresolved))
         left = [span for place in places for span in subtract_spans([place], settled)]
         return tuple(dict.fromkeys(
             span for span, text in zip(left, quote_texts(self._writer, left), strict=True)
@@ -791,8 +809,8 @@ class ForgetService:
                       for row in prepared.edits if row.memory_id in request.reword]
             stays = [*settled.stays, *stays]
             named = (*cuts, *(stay.span for stay in stays))
-            unseen = () if request.local_only else self._left_open(
-                scope, request.memory_id, unresolved, named, named)
+            unseen = self._left_open(
+                scope, request.memory_id, unresolved, named, named, settled.unread)
             Previews(self._writer, self._now).show(
                 scope, grant, key=key, rows=shown, sources=within_sources(sources, cuts),
                 tells=tells, exact=True, unseen=unseen, stays=stays,
@@ -1255,7 +1273,7 @@ class ForgetService:
         """
         record_id = request_id(self._writer, scope, session, turn, places)
         stored = self._records.load(scope, record_id)
-        if stored is None:
+        if stored is None or stored.lapsed:
             record_id = self._core.read(scope, said, text, places, principal=grant.principal_id,
                                         session=session, turn=turn)
             stored = self._records.load(scope, record_id)
@@ -1479,9 +1497,16 @@ class ForgetService:
     ) -> MemoryForgetStatementPreparedV1:
         self._check_original(scope, request, plan)
         if plan.state in (NOTHING_MATCHED, WHICH_ONE):
+            # The plan says only how it ended. The request's record says why, and what is left.
+            record = asked_as(self._writer, scope, plan.request_key,
+                              session=request.client_session_id, turn=request.request_id)
+            ended = None if record is None else self._core.told(scope, record.id)
+            account = None if ended is None or ended.account.state != NOTHING else (
+                ended.account.public)
             return MemoryForgetStatementPreparedV1(
                 status=plan.state, confirmation=None, expires_at=None, candidates=[],
                 decision=None, request_key=plan.request_key,
+                account=account,
             )
         confirmation = restore_statement_resume(
             self._writer, scope, ContentBindingDigest(plan.plan_id), user_id=request.user_id,
@@ -1576,6 +1601,10 @@ class ForgetService:
                         self._writer.reading_revisions()):
                     with run_of(None):
                         planner = self._statement_forget()
+                        if before is None and request_id is not None:
+                            key = next((row.record for row in asked if row.record), None)
+                            if key and (first := self._records.load(scope, key)):
+                                before = planner.before_newer(scope, first)
                         if before is not None:
                             planner = planner.within(
                                 scope, before, command=(session_id, request_id)
@@ -1866,17 +1895,10 @@ class ForgetService:
             named = {r.row_ref for r in remains if r.surface == Surface.MEMORY_HEAD.value}
             extra = [ForgetRemainV1(surface=Surface.MEMORY_HEAD.value, row_ref=mid,
                                     kind="bundled") for mid in result.lost if mid not in named]
-            # "Forgotten" is said of memories: here words of messages are withheld and no more.
-            # The Add's own forget said which it was; a confirmed list names what it changed.
             stated = receipt.receipt.statement
-            words = receipt.status == "forgotten" and not receipt.forgotten and bool(
-                receipt.withheld) and (result.status == NOTHING_MATCHED if checkpoint.from_add
-                                       else stated is not None and not stated.affected)
             reports.append({
                 "request": asked, "request_key": receipt.request_key,
-                "status": NOTHING_MATCHED if words else (
-                    INCOMPLETE if result.lost else receipt.status),
-                **({"message": WORDS_WITHHELD} if words else {}),
+                "status": INCOMPLETE if result.lost else receipt.status,
                 "forgotten": receipt.forgotten,
                 "withheld_spans": receipt.withheld, "earlier": receipt.earlier,
                 "bundled": sum(remain.count for remain in (*remains, *extra)

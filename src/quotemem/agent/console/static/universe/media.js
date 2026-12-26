@@ -18,7 +18,8 @@
     async function call(route, body, entry) {
       if (!current()) { throw new Error(t("media.changed")); }
       const request = { user_id: user, ...body };
-      const result = entry ? await QM.subjectPhotos.write(route, request, entry) : await QM.api.subjectPhotos(route, request);
+      const result = entry ? await QM.subjectPhotos.write(route, request, entry)
+        : await QM.api.readPhotos(route, request, current);
       if (!current()) { throw new Error(t("media.changed")); }
       if (result && result.vault_set_aside && !warned) {
         warned = true;

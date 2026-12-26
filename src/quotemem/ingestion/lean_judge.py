@@ -18,7 +18,8 @@ answers each judge-batch-v8 request locally and deterministically:
   ``identity_unresolved`` exactly as before;
 - a sensitive member's attribution is ``direct`` (resolution still requires a
   user-supported quote for it);
-- a current memory of the same kind, time and ordered identifiers whose statement is a near copy
+- a current memory of the same kind, time (``_same_time``) and ordered identifiers whose
+  statement is a near copy
   of the member's (token Jaccard at least ``SAME_JACCARD``), its words written with the same
   signs (``keeps_signs``: "$500" is not "€500"), is ``same``;
 - when the member states an explicit correction (``judge_structure.explicit_correction``:
@@ -54,7 +55,7 @@ model's (``providers/bindings.judge_binding_for_policy``).
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Final
 
 from quotemem.core import forget_reword
@@ -75,6 +76,7 @@ from quotemem.core.judge_output import (
     JudgeMemoryEntryV8,
     JudgeMessageEntryV8,
     JudgeRelationV8,
+    JudgeTimeV8,
     JudgeTombstoneVerdictV8,
     JudgeV8,
     request_constraints,
@@ -85,9 +87,11 @@ from quotemem.core.judge_structure import (
     correction_parts,
     explicit_correction,
     same_field,
+    without_time_phrases,
 )
 from quotemem.core.statement import folded, keeps_signs, token_seq
 from quotemem.core.written_names import name_words
+from quotemem.ingestion.temporal_lexicon import names_time_of_day
 from quotemem.providers.bindings import LEAN_JUDGE_MODEL
 from quotemem.providers.contracts import InferenceRequest, InferenceResult
 
@@ -139,11 +143,22 @@ def _field(run: re.Match[str]) -> tuple[str, str]:
     return run.string[:run.start()], run.string[run.end():]
 
 
+def _same_time(left: JudgeTimeV8, right: JudgeTimeV8) -> bool:
+    """Compare resolved dates across languages. Keep the wording for undated times, hours
+    and parts of a day that the date alone cannot distinguish."""
+    if left.valid_from is None and left.valid_to is None or left.granularity == "HOUR" or any(
+            names_time_of_day(time.text or "") for time in (left, right)):
+        return left == right
+    return (left.valid_from, left.valid_to, left.granularity) == (
+        right.valid_from, right.valid_to, right.granularity)
+
+
 def _same(member: JudgeMemberV8, words: frozenset[str], entry: CatalogEntryV8) -> bool:
     """Whether a target is a current memory stating the member's fact again."""
     return (
         isinstance(entry, JudgeMemoryEntryV8) and entry.kind == member.kind
-        and entry.time == member.time and _jaccard(words, _tokens(entry.statement)) >= SAME_JACCARD
+        and _same_time(member.time, entry.time)
+        and _jaccard(words, _tokens(entry.statement)) >= SAME_JACCARD
         and _identifiers(member.statement) == _identifiers(entry.statement)
         and keeps_signs(member.statement, entry.statement)
         and keeps_signs(entry.statement, member.statement)
@@ -177,9 +192,10 @@ def _latest_quote(
     return handle, said_at
 
 
-def _number_change(statement: str, prior: str, source: str, *, cue_matches: bool) -> bool:
-    """Match one complete value on each side of the same field in the cited direction."""
-    current, denied = correction_parts(statement)
+def _number_change(statement: str, current: str, denied: str, prior: str, source: str, *,
+                   cue_matches: bool) -> bool:
+    """Match one complete value on each side of the same field in the cited direction. The
+    ``statement`` says the ``current`` value and the ``denied`` one."""
     proposed, previous = _identifier_runs(current), _identifier_runs(prior)
     if len(proposed) != 1 or len(previous) != 1:
         return False
@@ -218,17 +234,36 @@ def _named_kind_change(statement: str, current: str, prior: str, source: str) ->
 
 
 def _matches(member: JudgeMemberV8, entry: JudgeMemoryEntryV8, source: str) -> bool:
-    """Check the earlier assertion against the correction's field and displaced value."""
-    current, denied = correction_parts(member.statement)
-    prior, _ = correction_parts(entry.statement)
-    cue = token_seq(member.corrects_text or "")
+    """Check the earlier assertion against the correction's field and displaced value.
+
+    "The user's locker is now 12." and "... is 13, not 12." name one field: words that say only
+    when a value holds are not compared. Such a word can be the value ("starts now, not at
+    noon"), so the texts are compared as written first.
+    """
+    return any(_displaces(member, entry, source, read) for read in (str, without_time_phrases))
+
+
+def _displaces(member: JudgeMemberV8, entry: JudgeMemoryEntryV8, source: str,
+               read: Callable[[str], str]) -> bool:
+    """`_matches`, with every text compared as ``read`` gives it."""
+    current, denied = map(read, correction_parts(member.statement))
+    prior = read(correction_parts(entry.statement)[0])
+    cue = token_seq(read(member.corrects_text or ""))
     held, stated = token_seq(prior), token_seq(current)
-    if not member.revises and cue != token_seq(entry.statement):
+    if not member.revises and cue != token_seq(read(entry.statement)):
         return False
-    if _identifiers(current) or _identifiers(prior) or _identifiers(denied):
-        return _number_change(member.statement, prior, source, cue_matches=cue == held)
-    if not explicit_correction(member.statement, member.corrects_text):
+    if _number_change(member.statement, current, denied, prior, source, cue_matches=cue == held):
+        return True
+    kept = _identifiers(current)
+    lost = [number for number in _identifiers(prior) if number not in kept]
+    if (not explicit_correction(member.statement, member.corrects_text)
+            or denied and _identifiers(denied) != lost):
         return False
+    replaced = token_seq(denied)
+    label = held[:-len(replaced)] if replaced and not _identifiers(denied) else []
+    if label and held[len(label):] == replaced and any(
+            same_field(stated[:end], label) for end in range(1, len(stated))):
+        return True
     # The contrast can repeat part of the predicate ("not in London"). Require
     # it to cover the first difference, even with a qualifier after the old value.
     pairs = zip(held, stated, strict=False)
@@ -237,7 +272,8 @@ def _matches(member: JudgeMemberV8, entry: JudgeMemoryEntryV8, source: str) -> b
         return _named_kind_change(member.statement, current, prior, source)
     if prefix < 2 or prefix == min(len(held), len(stated)):
         return False
-    replaced = token_seq(denied)
+    if _identifiers(held[prefix]) and _identifiers(stated[prefix]):
+        return False  # The number itself differs: `_number_change` has decided.
     if replaced:
         return any(held[start:start + len(replaced)] == replaced
                    for start in range(max(0, prefix - len(replaced) + 1), prefix + 1))

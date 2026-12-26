@@ -14,7 +14,11 @@ reject a member another verdict of that consequence supports. Without a majority
 stays as it is: a denial stands, and a member whose verdicts disagree on which heads it
 ends, or how, is resolved by its first verdict with each head it ends read ``unclear``, so
 it settles ``relation_unclear`` and ends nothing, and each ``told_again`` read ``restates``,
-so a forget no majority found told again keeps the member out.
+so a forget no majority found told again keeps the member out. Where a vote on the round's
+facts follows (``ingestion.repeat_check``), a ``restates`` only names a pair for that vote and
+denies nothing here. That vote does not ask whether the user tells the fact anew, so of what
+they said after the forget (``told_after``) a ``restates`` needs confirmation like a
+``told_again``.
 
 The standing verdict's relation to a same-Add sibling is one more sample the votes did not
 compare: ``same`` or ``supplement`` folds the member and its sibling into one write, and
@@ -52,6 +56,9 @@ DENIED: Final = "denied"
 TOLD_AGAIN: Final = ("", "told_again")
 """The part of a consequence that lets a forgotten fact the user told again back in: one
 marker for every ``told_again`` of the ballot, whichever tombstones they name."""
+NOT_ANEW: Final = ("", "restates")
+"""The part of a consequence that names a forgotten fact in the user's own later words for the
+vote on repeats, as not told anew."""
 SIBLING_FOLDS: Final = frozenset({"same", "supplement", "update", "correct", "retract"})
 """Relations that fold a same-Add sibling into the member's write or supersede it."""
 
@@ -86,29 +93,36 @@ def denies(verdict: JudgeV8) -> bool:
         entry.verdict == "restates" for entry in verdict.tombstones)
 
 
-def consequence(verdict: JudgeV8, heads: Collection[str]) -> Consequence:
+def consequence(verdict: JudgeV8, heads: Collection[str], *, repeat_vote: bool = False,
+                told_after: Collection[str] = ()) -> Consequence:
     """Return what a verdict alone would do to memory.
 
     Args:
         verdict (JudgeV8): An accepted verdict.
         heads (Collection[str]): The member's ``issued_heads``.
+        repeat_vote (bool): A later vote decides whether the member states a forgotten fact,
+            so the verdict alone never denies it.
+        told_after (Collection[str]): The member's tombstones whose forget the user's own words
+            came after.
 
     Returns:
         Consequence: ``DENIED`` when it denies the member; else, for a supported member,
             the (head, relation) pairs it ends, with `TOLD_AGAIN` when it finds a forgotten
-            fact told again; else the empty set, since an unsupported member writes nothing.
+            fact told again and `NOT_ANEW` when a later vote is to hold one that the user could
+            have told again; else the empty set, since an unsupported member writes nothing.
             Which of the member's tombstones each ballot finds told again is not compared:
             ballots that agree the member tells a forgotten fact again, and restates none,
             agree on letting it in, and the standing ballot's own tombstone verdicts stand.
     """
-    if denies(verdict):
+    if not repeat_vote and denies(verdict):
         return DENIED
     if verdict.support != _SUPPORTED:
         return frozenset()
-    told = {TOLD_AGAIN} if any(entry.verdict == "told_again"
-                               for entry in verdict.tombstones) else set[tuple[str, str]]()
+    told = {TOLD_AGAIN for entry in verdict.tombstones if entry.verdict == "told_again"}
+    held = {NOT_ANEW for entry in verdict.tombstones
+            if entry.verdict == "restates" and entry.tombstone in told_after}
     return frozenset((item.target, item.relation) for item in verdict.relations
-                     if item.relation in ENDING_RELATIONS and item.target in heads) | told
+                     if item.relation in ENDING_RELATIONS and item.target in heads) | told | held
 
 
 def consequential(found: Consequence) -> bool:
@@ -210,6 +224,16 @@ def unclear_endings(verdict: JudgeV8, heads: Collection[str]) -> JudgeV8:
         entry.model_copy(update={"verdict": "restates"}) if entry.verdict == "told_again"
         else entry for entry in verdict.tombstones
     ]})
+
+
+def undenied(verdict: JudgeV8) -> JudgeV8:
+    """The verdict without its denials, for a round whose repeats a vote decides: each
+    ``restates`` reads ``other``."""
+    if not any(entry.verdict == "restates" for entry in verdict.tombstones):
+        return verdict
+    return verdict.model_copy(update={"tombstones": [
+        entry.model_copy(update={"verdict": "other"}) if entry.verdict == "restates" else entry
+        for entry in verdict.tombstones]})
 
 
 def issued_siblings(targets: Sequence[str],

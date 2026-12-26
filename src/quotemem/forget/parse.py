@@ -50,14 +50,15 @@ from quotemem.core.early_check import beyond_latin
 from quotemem.core.entities import USER, QuoteSpanV1
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.forget_cut import list_bounds
-from quotemem.core.forget_left import ask_clause
-from quotemem.core.forget_match import negated, prohibits_forget
+from quotemem.core.forget_left import ask_clause, asked_characters
+from quotemem.core.forget_match import clauses, negated, prohibits_forget
 from quotemem.core.forget_pick import MAX_FORGET_STATEMENT_CHARS
 from quotemem.core.forget_remainder import readable_text, says
 from quotemem.core.forget_reword import (
     change_parts,
     code_ranges,
     command_object,
+    given_value,
     listed_values,
     possessive_reference,
 )
@@ -66,6 +67,7 @@ from quotemem.core.identity import ContentBindingDigest, forget_turn_binding
 from quotemem.core.message_offsets import MessageByte, MessageOffsets, RenderedByte
 from quotemem.core.privacy import clause_pieces, naming_value
 from quotemem.core.privacy_rule import contacts
+from quotemem.core.privacy_words import MASK
 from quotemem.core.query import ScopeV1
 from quotemem.core.quote_location import NormalizedText
 from quotemem.core.readability import WITHHELD_MARKER
@@ -142,6 +144,7 @@ from quotemem.service.forget_hooks import (
     ReadVariant,
     SentenceParse,
     add_read_slot,
+    egress,
 )
 from quotemem.service.request_key import RequestSpan, mint, turn_context
 from quotemem.store.forget_ledger import (
@@ -449,11 +452,16 @@ def _located(quote: QuoteV1, texts: Mapping[str, str],
     source = None if key is None else texts.get(key)
     if key is None or key == HELD or source is None or not words:
         return None
-    normalized = unicodedata.normalize("NFC", source)
-    at = normalized.find(words)
-    if at < 0 or normalized.find(words, at + 1) >= 0:
+    shown = unicodedata.normalize("NFC", source)
+    start = shown.find(words)
+    end = start + len(words)
+    if start < 0 or shown.find(words, start + 1) >= 0:
         return None
-    return key, at, at + len(words)
+    # A run of masks needs context and cannot be quoted in part.
+    if (not words.strip(MASK) or words.startswith(MASK) and start and shown[start - 1] == MASK
+            or words.endswith(MASK) and shown.startswith(MASK, end)):
+        return None
+    return key, start, end
 
 
 def _coordinates(quotes: Sequence[QuoteV1], texts: Mapping[str, str],
@@ -477,10 +485,14 @@ def read(reply: ParseReplyV1, texts: Mapping[str, str],
         return {"request": reply.request, "kind": "none" if denied else _UNSURE,
                 "about": "none", "asked": "[]", "scope": "[]", "replacement": "null",
                 "none_reason": reply.none_reason if denied else _UNSURE}
+    replacements = [] if reply.replacement is None else [reply.replacement]
+    if any(MASK in quote.text for quote in (*reply.asked, *reply.scope, *replacements)):
+        # The guard preserves positions. Only the values it hid may stand for a quoted mask.
+        shown = egress("/chat/completions", dict(texts))
+        texts = {key: value for key, value in shown.items() if isinstance(value, str)}
     asked = _coordinates(reply.asked, texts, target)
     scope = _coordinates(reply.scope, texts, target)
-    replacement = _coordinates(
-        [] if reply.replacement is None else [reply.replacement], texts, target)
+    replacement = _coordinates(replacements, texts, target)
     if asked is None or scope is None or replacement is None:
         return None
     return {"request": reply.request, "kind": reply.kind, "about": reply.about, "asked": asked,
@@ -2159,6 +2171,9 @@ def _read_fresh(contexts: Sequence[ParseContext], fresh: Sequence[int],
     rows = {position: [row for sentence in found[position]
                        for row in each(contexts[position], sentence, quoted)]
             for position in fresh}
+    if quoted is not None:
+        rows = {position: [_known_value(contexts[position], row, quoted) for row in found_rows]
+                for position, found_rows in rows.items()}
     return [(contexts[position], tuple(
         _each_once(contexts[position], rows[position]) if turn else rows[position]))
         for position in fresh]
@@ -2209,6 +2224,33 @@ def _requests_of(context: ParseContext, found: Parse, current: _Attested | None)
                 continue
         rows.append(row.model_copy(update={"later": True}) if rows and row.settled else row)
     return rows
+
+
+def _known_value(context: ParseContext, row: Parse, stored: _Attested) -> Parse:
+    """A request whose "new value" the store already held says which value it asks for.
+
+    "Forget my locker code, it is 4471." gives no new code where an earlier memory says that
+    the code is 4471. As a replacement, the value would be kept from the forget and stored
+    again beside it. It is one more name of what is asked, and nothing is told besides.
+    """
+    told = row.replacement
+    if (told is None or row.kind != VALUE or len(row.asked) != 1 or PREVIOUS in (
+            told.source, row.asked[0].source)):
+        return row
+    field, said = context.words(row.asked[0]), context.words(told)
+    values: list[tuple[int, int]] = []
+
+    def gives(text: str) -> bool:
+        if value := given_value(text, field, said):
+            values.append(value)
+        return bool(value)
+
+    if not stored((), gives):
+        return row
+    start, end = values[-1]
+    value = told.model_copy(update={"start": told.start + start, "end": told.start + end})
+    return row.model_copy(update={"replacement": None, "asked": sorted(
+        (*row.asked, value), key=lambda part: part.start)})
 
 
 def _one_request_of(
@@ -3295,8 +3337,9 @@ def _current_object(store: HookStore, scope_kind: str, scope_id: str,
                     across: Callable[[str], bool] | None = None) -> bool:
     """Only current personal statements count. The incoming Add cannot prove itself.
 
-    A readable quote can additionally attest a name boundary between two
-    already authorized objects. It never supplies authority for a command.
+    A statement or a readable quote can additionally attest what `across` looks for: a name
+    boundary between two already authorized objects, or a value told again beside the request.
+    It never supplies authority for a command.
     """
     reader = store.indexed_reader()
     query = MemoryTableRows(scope_kind=cast(Any, scope_kind), scope_id=scope_id,
@@ -3310,7 +3353,9 @@ def _current_object(store: HookStore, scope_kind: str, scope_id: str,
             if row is None:
                 continue
             snapshot = row["snapshot"]
-            if any(token_contained(obj, str(snapshot["statement"])) for obj in objects):
+            statement = str(snapshot["statement"])
+            if any(token_contained(obj, statement) for obj in objects) or (
+                    across is not None and across(statement)):
                 if request_id is None or not _written_by(
                         store, scope_kind, scope_id, request_id, row["evidence_ids"]):
                     return True
@@ -3392,14 +3437,41 @@ def _written_by(store: HookStore, scope_kind: str, scope_id: str, request_id: st
                     if head is not None and own.intersection(head["evidence_ids"])}
 
 
+def _stored_texts(store: HookStore, scope_id: str, refs: Sequence[str]) -> Iterator[str]:
+    """What the Search hits ``refs`` hold in the user's store: a memory's statement and its
+    quotes, a message part's text, each without its withheld ranges. A hit as Search renders it
+    has words of the service beside them ("Status: current", a notice, dates)."""
+    items = [row for row in store.get_rows("item", refs) if row is not None]
+    heads = store.get_rows("revision", [str(row["current_revision_id"]) for row in items])
+    snapshots = [head["snapshot"] for head in heads if head is not None]
+    yield from (str(snapshot["statement"]) for snapshot in snapshots)
+    quotes = [QuoteSpanV1.model_validate(q) for snapshot in snapshots
+              for q in snapshot.get("quote_spans", ())]
+    ids = list(dict.fromkeys((*refs, *(quote.evidence_id for quote in quotes))))
+    parts = {key: row for key, row in zip(ids, store.get_rows("evidence", ids), strict=True)
+             if row is not None and row["text"]}
+    said = {key: readable_text(str(row["text"]), int(row["byte_start"]), [
+        (span["byte_start"], span["byte_end"]) for span in row["withheld_spans"] or ()])
+        for key, row in parts.items()}
+    yield from (said[ref] for ref in refs if ref in said)
+    for quote in quotes:
+        if quote.evidence_id in said:
+            base = int(parts[quote.evidence_id]["byte_start"])
+            yield said[quote.evidence_id].encode()[
+                quote.byte_start - base:quote.byte_end - base].decode()
+    if store.early_texts is not None:
+        yield from (words for ref, words in store.early_texts(scope_id) if ref in refs)
+
+
 def held_names(store: HookStore, scope_kind: str, scope_id: str, text: str, *,
                but: str | None = None) -> tuple[str, ...]:
     """The words of ``text`` the scope's memories hold, at most `MAX_HELD`, in message order:
     its entity names (entity name rows, token for token as names are stored,
     `statement.name_norm`), and, of each sentence that gives none, the content words
-    (`content_terms`) that a lexical Search of the sentence finds in a stored memory, adjacent
-    ones joined as the message writes them ("Corvane Labs" of "The user works at Corvane
-    Labs.": a company is no entity). The parse
+    (`content_terms`) that a lexical Search of the sentence, else of its clauses, finds in a
+    stored memory, adjacent ones joined as the message writes them ("Corvane Labs" of "The user
+    works at Corvane Labs.": a company is no entity), and the things a Han request names with one
+    character ("忘掉梨。", `asked_characters`). The parse
     reads a bare "forget X" of held words as a request and of any other as a dismissal. Only
     words the message itself says are shown, and never as held by the Add ``but`` that says
     them, whose messages are stored before they are read."""
@@ -3422,7 +3494,8 @@ def held_names(store: HookStore, scope_kind: str, scope_id: str, text: str, *,
         # Each sentence has its own Search: of several requests in one message a Search of the
         # whole finds what most of its words name, and the others would read as dismissals.
         said = text[start:end]
-        terms = content_terms(said)
+        alone = asked_characters(said)
+        terms = content_terms(said) | alone
         if not terms or any(f" {name_norm(name)} " in f" {name_norm(said)} " for name in found):
             continue
         for probe in (store.search_probe, store.search_embedded if beyond_latin(said) else None):
@@ -3432,14 +3505,24 @@ def held_names(store: HookStore, scope_kind: str, scope_id: str, text: str, *,
             # keyword route found a held word).
             if probe is None:
                 continue
-            hits = list(probe(scope_id, [said]))
-            own = set[str]() if but is None or not hits else _written_by(
-                store, scope_kind, scope_id, but, list(dict.fromkeys(ref for ref, _ in hits)))
-            stored = {term for ref, content in hits if ref not in own
-                      for term in content_terms(content)} & terms
-            if words := _runs(said, stored):
-                found.update(dict.fromkeys(words))
-                break
+            # A Search finds what most of the query's words name. In a sentence that says more
+            # than its request ("Forget Thai and Mexican, only remember Italian.") the words of
+            # each clause are found by the clause.
+            parts = clauses(said, min_terms=1)
+            for queries in ([said], parts if len(parts) > 1 else ()):
+                hits = list(dict.fromkeys(
+                    ref for ref, _ in probe(scope_id, queries))) if queries else []
+                own = set[str]() if but is None or not hits else _written_by(
+                    store, scope_kind, scope_id, but, hits)
+                stored = {term for words in _stored_texts(
+                    store, scope_id, [ref for ref in hits if ref not in own])
+                    for term in content_terms(words) | alone.intersection(token_seq(words))} & terms
+                if words := _runs(said, stored):
+                    break
+            else:
+                continue
+            found.update(dict.fromkeys(words))
+            break
     return tuple(found)[:MAX_HELD]
 
 

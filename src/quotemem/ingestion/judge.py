@@ -48,7 +48,7 @@ from __future__ import annotations
 import contextvars
 import logging
 import threading
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -320,7 +320,8 @@ class JudgeStage:
                  binding: InferenceBindingV1, bind: ContentBinder, owner_run_id: str,
                  packing: PackingRuleV1 = FULL_PACKING,
                  output_bound: OutputBound = BATCHED_OUTPUT_TOKENS,
-                 written: bool = False, forgotten: ForgottenReads | None = None) -> None:
+                 written: bool = False, forgotten: ForgottenReads | None = None,
+                 repeat_vote: bool = False) -> None:
         """Bind the owner's records, provider, frozen judge binding and keyed binder.
 
         ``packing`` is the full mode's rule, or the batched packing's
@@ -331,7 +332,9 @@ class JudgeStage:
         every mode, whose members `may_be_written` keep a last reply with entity slips as
         unsure. In every mode a member keeps a last reply with an ``external_only`` slip as
         claiming no external-only repair. ``forgotten``: what the acceptance reads of a
-        nominated tombstone beside a member (``judge_batch.ForgottenReads``).
+        nominated tombstone beside a member (``judge_batch.ForgottenReads``). ``repeat_vote``:
+        a later vote decides which member states a forgotten fact (``repeat_check``), so a
+        ``restates`` of what the user did not say after the forget needs no confirmation.
         """
         if binding.purpose != "judge" or binding.concurrency is None:
             raise QuoteMemError("binding_mismatch",
@@ -342,11 +345,19 @@ class JudgeStage:
         self._output_bound = output_bound
         self._written = written
         self._forgotten = forgotten
+        self._repeat_vote = repeat_vote
         self._ballots: dict[int, JudgeRecords] = {}
         self._ballots_lock = threading.Lock()
         self.requests: tuple[tuple[PositionKey, ...], ...] = ()
         self.votes: tuple[tuple[PositionKey, int], ...] = ()
         self.cancelled: tuple[tuple[int, tuple[PositionKey, ...]], ...] = ()
+
+    def consequence(self, member: ReviewMemberV1, verdict: JudgeV8,
+                    issued: Collection[str]) -> Consequence:
+        """What a verdict on ``member`` alone would do to memory (`judge_confirmation`), given
+        its ``issued`` heads."""
+        return consequence(verdict, issued, repeat_vote=self._repeat_vote,
+                           told_after=member.input.member.told_after)
 
     def _vote_records(self, number: int) -> JudgeRecords:
         """The records of vote ``number``, one object per stage for every thread."""
@@ -518,7 +529,7 @@ class JudgeStage:
         keeps the confirmation open, one unavailable closes it, and `standing` deciding
         closes it.
         """
-        found: list[Consequence] = [consequence(cast(JudgeV8, ballot.verdict), issued)
+        found: list[Consequence] = [self.consequence(member, cast(JudgeV8, ballot.verdict), issued)
                                     for ballot in ballots]
         supported = [cast(JudgeV8, ballot.verdict).support == "supported" for ballot in ballots]
         for earlier in range(number, later):
@@ -527,7 +538,7 @@ class JudgeStage:
                 return True
             if vote.verdict is None:
                 return False
-            found.append(consequence(vote.verdict, issued))
+            found.append(self.consequence(member, vote.verdict, issued))
             supported.append(vote.verdict.support == "supported")
             if standing(found, closed=False, supported=supported) is not None:
                 return False
@@ -565,7 +576,7 @@ class JudgeStage:
                 continue
             key = member.position_key
             issued[key] = issued_heads(member.input.member.targets, member.input.catalog)
-            first = consequence(judgment.verdict, issued[key])
+            first = self.consequence(member, judgment.verdict, issued[key])
             if consequential(first):
                 ballots[key], found[key] = [judgment], [first]
         sent: list[tuple[PositionKey, int]] = []
@@ -604,7 +615,7 @@ class JudgeStage:
                 closed = vote is None or vote.verdict is None
                 if vote is not None and vote.verdict is not None:
                     ballots[key].append(vote)
-                    found[key].append(consequence(vote.verdict, issued[key]))
+                    found[key].append(self.consequence(member, vote.verdict, issued[key]))
                 decision = standing(found[key], closed=closed, supported=[
                     cast(JudgeV8, ballot.verdict).support == "supported"
                     for ballot in ballots[key]])
@@ -689,7 +700,7 @@ class _VotesAhead:
             if judgment is None or judgment.verdict is None:
                 continue
             issued = issued_heads(member.input.member.targets, member.input.catalog)
-            first = consequence(judgment.verdict, issued)
+            first = self._stage.consequence(member, judgment.verdict, issued)
             if consequential(first):
                 work.append(partial(self._vote, member, issued, (judgment,), (first,), 2))
         return work
@@ -706,7 +717,7 @@ class _VotesAhead:
         if vote is None or vote.verdict is None or number >= CONFIRMATION_VOTES:
             return ()
         ballots = (*ballots, vote)
-        found = (*found, consequence(vote.verdict, issued))
+        found = (*found, self._stage.consequence(member, vote.verdict, issued))
         if standing(list(found), closed=False, supported=[
             cast(JudgeV8, ballot.verdict).support == "supported" for ballot in ballots
         ]) is not None:

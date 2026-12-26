@@ -201,7 +201,13 @@ from quotemem.core.forget_state import (
     ForgetRewordV1,
     ForgetSeedV1,
 )
-from quotemem.core.forgotten_names import gives, occurrences, tie_of
+from quotemem.core.forgotten_names import (
+    bearer_of,
+    gives,
+    naming_statement,
+    occurrences,
+    tie_of,
+)
 from quotemem.core.forgotten_values import marked
 from quotemem.core.identity import ContentBindingDigest, new_ulid
 from quotemem.core.inference import (
@@ -365,6 +371,7 @@ from quotemem.store.forget_values import (
     sealed_values,
     thaw_gates,
     values_key,
+    went_with_message,
 )
 from quotemem.store.indexed import (
     MAX_IN_VALUES,
@@ -398,6 +405,7 @@ from quotemem.store.read_model import StoreReadModel
 from quotemem.store.readable_effect import EntryKind, ReadableRows, StoredRows, remaining, returns
 from quotemem.store.records_scrub import nudge as records_nudge
 from quotemem.store.records_scrub import pending_rows
+from quotemem.store.said_names import name_bearers
 from quotemem.store.scope_reading import ScopeReading
 from quotemem.store.withheld_bytes import (
     filled_row,
@@ -1943,7 +1951,8 @@ class ForgetOwner(OwnerExact, OwnerWording):
                 break
         return None if not earlier else ForgetSeedV1(
             statement=earlier[0].statement, embedding=earlier[0].embedding,
-            embedding_space=earlier[0].embedding_space, entity_id=earlier[0].entity_id)
+            embedding_space=earlier[0].embedding_space, entity_id=earlier[0].entity_id,
+            stated=True)
 
     def _asked_names(self, scope: ScopeV1, consent: ConsentV1, revisions: Sequence[str],
                      ) -> list[ContentBindingDigest]:
@@ -3474,7 +3483,7 @@ class ForgetOwner(OwnerExact, OwnerWording):
 
     def _values_rows(self, scope: ScopeV1, fence: ErasureFenceV1, now: int,
                      created: Sequence[tuple[str, str, str]]) -> list[RowWrite]:
-        """Write the sealed gate and optional value vectors with their tombstone.
+        """Write the gate, optional vectors and origin of each tombstone.
 
         A restart may have lost the optional prefill, but the admitting fence
         still holds the index. No need to embed the original again.
@@ -3483,12 +3492,19 @@ class ForgetOwner(OwnerExact, OwnerWording):
         stored = thaw_gates(seal, scope.scope_id, fence.worker_run_id, fence.sealed_gates)
         valued = self._valued.get(fence.controller_run_id, {})
         rows: list[RowWrite] = []
+        deleted = _deletes_message(fence)
+        seed = fence.seed
+        origin = None if seed is None else statement_digest(seed.stone)
         for stone, digest, space in created:
-            if stone not in stored and digest not in valued:
+            own = seed if digest == origin else None
+            with_message = deleted or (own is not None and own.with_message)
+            stated = fence.memory_id is None and (own is None or own.stated)
+            if stone not in stored and digest not in valued and not (stated or with_message):
                 continue
             name, vectors, forms = valued.get(digest, (space, [], None))
             saved = sealed_values(seal, scope.scope_id, stone, name or space, vectors,
-                                  stored.get(stone, forms))
+                                  stored.get(stone, forms), stated=stated,
+                                  with_message=with_message)
             rows.append(RowWrite("control", self._writer.materialize_control(
                 values_key(scope.scope_id, stone), saved.model_dump(mode="json"),
                 0, now, fence.worker_run_id)))
@@ -4030,7 +4046,7 @@ class ForgetOwner(OwnerExact, OwnerWording):
         # Persist the original cutoff at creation. A tombstone cannot be
         # rewritten later without advancing the erasure epoch.
         at = now if fence.replay_at is None else fence.replay_at
-        naming = None if fence.naming is None else self._naming_row(scope, fence, versions, at)
+        naming = self._naming_row(scope, fence, versions, at)
         if naming is not None:
             # The name the request asked, apart: no count or list names it.
             txn.put("tombstone", sealed_tombstone(writer.withheld_seal(), naming))
@@ -4177,9 +4193,14 @@ class ForgetOwner(OwnerExact, OwnerWording):
                     sources = sources | {span.evidence_id}
         if not sources:
             raise PlanExceeds("consent_exceeded", "A proposed seed has no approved support")
+        about: list[str] = []
+        if seed.bearer is not None and (tied := tie_of(seed.stone)) is not None:
+            # A rebuilt name has a new local bearer. An erased one keeps its opaque anchor.
+            known = name_bearers(self._open_txn(scope, None, now), tied[0], by=now)
+            about = list(known) if len(known) == 1 and USER not in known else [seed.bearer]
         return TombstoneRowV1.model_validate({
             "object_id": tombstone_id, "scope_kind": scope.scope_kind,
-            "scope_id": scope.scope_id, "entity_id": seed.entity_id, "about_entity_ids": [],
+            "scope_id": scope.scope_id, "entity_id": seed.entity_id, "about_entity_ids": about,
             "statement": seed.stone, "statement_digest": statement_digest(seed.stone),
             "kind": "state", "valid_from": None, "valid_to": None,
             "time_granularity": "unanchored", "embedding": list(seed.embedding),
@@ -4189,38 +4210,67 @@ class ForgetOwner(OwnerExact, OwnerWording):
             "forget_run_id": fence.worker_run_id, "created_at": now,
         }).model_dump(mode="json")
 
+    def _name_asked(
+        self, scope: ScopeV1, fence: ErasureFenceV1, versions: Sequence[Row],
+    ) -> ForgetSeedV1 | None:
+        """The name a forget asks: its request's (``ErasureFenceV1.naming``), or the one that a
+        version it takes gives, where the only tombstone of that version is the one a deleted
+        message left (``went_with_message``): a stored tombstone is not written again."""
+        if fence.naming is not None or _deletes_message(fence):
+            return fence.naming
+        for version in versions:
+            said = version["snapshot"]
+            tied = tie_of(said["statement"])
+            bearer = bearer_of(said["entity_id"], said["about_entity_ids"], said["statement"])
+            naming = None if tied is None else naming_statement(tied[0])
+            if naming is not None and bearer is not None and any(
+                    row["entity_id"] == said["entity_id"]
+                    and went_with_message(self._writer, scope.scope_id, row["object_id"])
+                    for row in self._pages(TombstoneRows(
+                        scope_kind=scope.scope_kind, scope_id=scope.scope_id,
+                        statement_digest=said["statement_digest"]))):
+                return ForgetSeedV1(
+                    statement=naming, embedding=said["embedding"],
+                    embedding_space=said["embedding_space"], entity_id=bearer)
+        return None
+
     def _naming_row(
         self, scope: ScopeV1, fence: ErasureFenceV1, versions: Sequence[Row], now: int,
     ) -> dict[str, Any] | None:
-        """The tombstone of the name the forget's request asked (``ErasureFenceV1.naming``,
-        "A thing is named 瑞金医院."), so a later Add withholds the name
-        (``core/forgotten_names``): it cites the Evidence of the forgotten versions whose
-        statement shows the name. None when none shows it, when one of the forget's own
-        tombstones or a stored one gives the name already (`gives`: an entity forget with a
-        naming memory), or while an entity bears it (a naming memory left readable, or one a
-        later forget of the same request takes)."""
-        naming = fence.naming
-        assert naming is not None
-        tied = tie_of(naming.statement)
-        if tied is None:
+        """The tombstone of the name a forget asks (`_name_asked`, "A thing is named 瑞金医院."),
+        so a later Add withholds the name (``core/forgotten_names``): it cites the Evidence of
+        the forgotten versions whose statement shows the name. None when none shows it, when one
+        of the forget's own tombstones or a stored one gives the name already (`gives`: an
+        entity forget with a naming memory; one that a deleted message left does not count), or
+        while an entity bears it (a naming memory left readable, or one a later forget of the
+        same request takes)."""
+        naming = self._name_asked(scope, fence, versions)
+        tied = None if naming is None else tie_of(naming.statement)
+        if naming is None or tied is None:
             return None
         name = tied[0]
+        norm = name_norm(name)
         sources = sorted({evidence_id for row in versions
                           if occurrences(name, row["snapshot"]["statement"])
                           for evidence_id in row["evidence_ids"]})
-        if not sources:
+        if not sources or not norm:
             return None
-        own = [(row["snapshot"]["entity_id"], row["snapshot"]["about_entity_ids"],
+        unasked: set[tuple[str, str]] = set()
+        for row in opened_tombstones(self._writer, self._pages(TombstoneRows(
+                scope_kind=scope.scope_kind, scope_id=scope.scope_id, after_tombstone_seq=0))):
+            if gives(name, row["entity_id"], row["about_entity_ids"], row["statement"]):
+                if not went_with_message(self._writer, scope.scope_id, row["object_id"]):
+                    return None
+                unasked.add((row["entity_id"], row["statement"]))
+        own = [(row["object_id"], row["snapshot"]["entity_id"], row["snapshot"]["about_entity_ids"],
                 row["snapshot"]["statement"]) for row in versions]
         if fence.seed is not None:
-            own.append((fence.seed.entity_id, [], fence.seed.stone))
-        stored = [(row["entity_id"], row["about_entity_ids"], row["statement"])
-                  for row in opened_tombstones(self._writer, self._pages(TombstoneRows(
-                      scope_kind=scope.scope_kind, scope_id=scope.scope_id,
-                      after_tombstone_seq=0)))]
-        norm = name_norm(name)
-        if any(gives(name, *stone) for stone in [*own, *stored]) or not norm or any(
-                row["name_norm"] == norm for row in self._pages(EntityNameRows(
+            own.append(("", fence.seed.entity_id, [], fence.seed.stone))
+        giving = {version: (entity, statement) for version, entity, about, statement in own
+                  if gives(name, entity, about, statement)}
+        if not unasked.issuperset(giving.values()) or any(
+                row["name_norm"] == norm and row["naming_revision_id"] not in giving
+                for row in self._pages(EntityNameRows(
                     scope_kind=scope.scope_kind, scope_id=scope.scope_id,
                     name_norms=(norm,)))):
             return None
@@ -7306,6 +7356,11 @@ class ForgetOwner(OwnerExact, OwnerWording):
             "created_at": now if self._replay_at is None else self._replay_at,
             "started_at": now, "updated_at": now,
         }
+
+
+def _deletes_message(fence: ErasureFenceV1) -> bool:
+    """Whether a forget deletes a message or conversation: nobody asked for what it said."""
+    return fence.consent is not None and fence.consent.admin_kind == "conversation"
 
 
 def _within(span: QuoteSpanV1, ranges: Sequence[tuple[int, int]]) -> bool:

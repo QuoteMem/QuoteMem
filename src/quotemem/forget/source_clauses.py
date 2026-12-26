@@ -7,6 +7,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence, Set
 from itertools import pairwise
 
 from quotemem.core.entities import QuoteSpanV1
+from quotemem.core.forget_consent import PART_WHOLE
 from quotemem.core.forget_detail import detail_question, detail_values, quote_ranges
 from quotemem.core.forget_match import direct_user_tie
 from quotemem.core.forget_reword import (
@@ -24,13 +25,14 @@ from quotemem.core.privacy import (
     fact_terms,
     naming_value,
     shown_terms,
+    word_start,
 )
 from quotemem.core.recall_agent import request_sentences
 from quotemem.core.statement import token_contained, token_seq, token_spans
 from quotemem.forget.effect import Effect
 from quotemem.forget.last_offer import leaves_statement
 from quotemem.forget.request_record import CUT, UnitV1
-from quotemem.forget.units import CandidateRow, cites_cut, standing
+from quotemem.forget.units import CandidateRow, cites_cut, standing, subtract_spans
 
 type _Choice = tuple[int, QuoteSpanV1]
 
@@ -102,7 +104,7 @@ def _bearing(part: QuoteSpanV1, body: str) -> tuple[QuoteSpanV1, str]:
              if clause_words(word)]
     if not terms:
         return part, body
-    low, high = terms[0][0], terms[-1][1]
+    low, high = word_start(body, terms[0][0]), terms[-1][1]
     return part.model_copy(update={
         "byte_start": part.byte_start + len(body[:low].encode()),
         "byte_end": part.byte_start + len(body[:high].encode())}), body[low:high]
@@ -476,6 +478,10 @@ def source_clauses(
         if all(u.change == CUT and u.details for u in owners):
             continue
         own = [rows[u.row] for u in owners if u.row in rows]
+        # What a memory that goes put right goes along, whatever the voters say of it alone.
+        wrong = subtract_spans([span], subtract_spans([span], [
+            q for u in owners if u.change == PART_WHOLE and u.row in rows
+            for q in rows[u.row].wrong]))
         quoted = any(cites_cut((span,), row.quotes) for row in own)
         joined = any(u.item is None and u.n in grouped for u in owners)
         # The person may choose the very sentence already read and
@@ -491,6 +497,8 @@ def source_clauses(
         additional = joined or bool(own and not quoted and any(u.after is None for u in owners))
         clauses, aligned, shared = _clause_ranges(
             text, span, owners, own, rows, refused_rows, additional)
+        aligned = [*aligned, *((q.byte_start - span.byte_start, q.byte_end - span.byte_start)
+                               for q in wrong)]
         ranges = [(span.byte_start + a, span.byte_start + b) for a, b in clauses]
         gaps = _unspoken(text, own)
         # Choosing a memory rather than just its spelling includes that
@@ -506,6 +514,7 @@ def source_clauses(
         if not additional and not any(part in refused for part, _ in pieces):
             spoken, partial, pieces = _spoken_pieces(
                 span, text, pieces, aligned, shared, ranges, own, spellings, fact_terms(request))
+        spoken.update(part for part, _ in pieces if not subtract_spans([part], wrong))
         if not additional and not gaps and not shared and len(pieces) <= 1:
             continue
         if quoted and not joined and not shared and all(

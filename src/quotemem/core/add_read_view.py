@@ -384,6 +384,9 @@ class TombstoneRecord:
     thing: bool = False
     """Whether its statement only names what a request asked to forget (``relearn.only_names``);
     False when the forget was not read."""
+    with_message: bool = False
+    """Whether the deletion of a message or conversation left it, giving a name
+    (``forget_values.went_with_message``)."""
 
 
 @runtime_checkable

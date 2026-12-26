@@ -107,6 +107,7 @@ from quotemem.store.add_outcome import (
 from quotemem.store.extraction_budget import OwnerUnitAccounting
 from quotemem.store.finalize_privacy import held_ticket
 from quotemem.store.finalize_ticket import FinalizeLeaseTicket
+from quotemem.store.forget_values import memory_said, went_with_message
 from quotemem.store.owner_lease import (
     end_abandoned_reviews,
     persist_finalize_input,
@@ -818,6 +819,8 @@ class WriterOwnerSessions:
             writer.indexed_reader(), scope,
             sequence=partial(writer.get_counter, f"tombstone_seq:{scope.scope_id}"), check=check,
             seal=writer.withheld_seal(), runs=partial(writer.get_rows, "run"),
+            stated=partial(memory_said, writer, scope.scope_id),
+            with_message=partial(went_with_message, writer, scope.scope_id),
         )
         try:
             yield index

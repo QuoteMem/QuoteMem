@@ -216,6 +216,7 @@ _CONTRACTED: Final = frozenset({
     "wouldn", "can", "couldn", "shouldn", "mustn", "mightn", "needn", "ain",
 })
 """Tokens that a following ``t`` (from ``n't``) turns into a negation."""
+_ARTICLES: Final = frozenset({"the", "a", "an"})
 _FUNCTION: Final = frozenset({
     "the", "a", "an", "is", "are", "was", "were", "am", "be", "been", "being", "do", "does",
     "did", "s", "will", "would", "shall", "should", "can", "could", "may", "might", "must",
@@ -244,6 +245,7 @@ _TIME_PHRASES: Final = tuple(phrase.replace(" ", r"\s+") for phrase in (
 """The only phrases a single replacement may open or close with (rule 11). Each names when
 the new value holds and no other fact: "since the user broke an ankle" or "after moving to
 Hangzhou for a job" carries one, so an open time phrase is never read."""
+_HOLDS_NOW: Final = re.compile(rf"\b(?:{'|'.join(_TIME_PHRASES)})\b", re.IGNORECASE)
 _REPLACEMENT_JOINS: Final = _CONJUNCTIONS | frozenset({
     "who", "whom", "whose", "which", "that", "where", "when", "while", "whereas", "because",
     "although", "though", "if", "unless", "named", "called", "with", "without", "since",
@@ -856,22 +858,36 @@ def correction_parts(statement: str) -> tuple[str, str]:
     return _named_replacement(statement) or _replacement(statement) or (statement, "")
 
 
+def without_time_phrases(text: str) -> str:
+    """A text without the phrases that say only when it holds: "is now 4B" says "is 4B"."""
+    return _HOLDS_NOW.sub(" ", text)
+
+
 def same_field(current: Sequence[str], prior: Sequence[str]) -> bool:
-    """Compare ordered field labels, allowing an earlier value marked as past.
+    """Match a field in order, with a past marker, or with its qualifier moved as a unit.
 
-    Args:
-        current: The label tokens before the proposed identifier.
-        prior: The corresponding tokens on the nominated head.
-
-    Returns:
-        Whether the labels match exactly or differ only by a past marker
-        that also declares the earlier value ended.
+    "The code of the user's locker is" and "the user's locker code is" name one field.
+    The order inside the qualifier matters, as do all the words that identify the owner.
     """
     if current == prior:
         return True
-    return (bool(current) and len(prior) == len(current) + 1
+    if (current and len(prior) == len(current) + 1
             and list(current) == [word for word in prior
-                                  if word not in _PAST_MARKERS or word not in _ENDING_WORDS])
+                                  if word not in _PAST_MARKERS or word not in _ENDING_WORDS]):
+        return True
+    full, short = (prior, current) if len(prior) > len(current) else (current, prior)
+    if not short or full[-1] != short[-1] or full[-1] not in _COPULAS:
+        return False
+    start = int(full[0] in _ARTICLES)
+    if len(full) != len(short) + start + 1:
+        return False
+    for index, word in enumerate(full):
+        if word in _PREPOSITIONS:
+            field = full[start:index]
+            owner = full[index + 1:-1]
+            return (bool(field and owner) and not _FUNCTION.intersection(field)
+                    and list(short[:-1]) == [*owner, *field])
+    return False
 
 
 def explicit_correction(statement: str, corrects_text: str | None) -> bool:
@@ -1331,7 +1347,7 @@ def _self_words(text: str, *, reporter: str | None, source: bool) -> list[str]:
             out.append(_SELF)
         elif not source and introduced and word in ("himself", "herself", "themselves"):
             out.extend((_SELF, "self"))
-        elif word not in ({"the", "a", "an"} | intensifiers):
+        elif word not in (_ARTICLES | intensifiers):
             out.append(_SELF_GRAMMAR.get(word, word))
         index += 1
     return out

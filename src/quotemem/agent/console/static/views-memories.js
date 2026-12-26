@@ -243,7 +243,9 @@
   QM.loadHueModule = QM.loadHueModule || function () { return import("./universe/hues.js"); };
   function loadHues(user) {
     var gen = ++hues.gen, read;
-    try { read = Promise.all([QM.loadHueModule(), QM.api.graph(user)]); } catch (e) { return; }
+    try {
+      read = Promise.all([QM.loadHueModule(), QM.api.graph(user, function () { return gen === hues.gen; })]);
+    } catch (e) { return; }
     read.then(function (got) {
       if (gen !== hues.gen) { return; }
       hues.user = user;
@@ -3638,6 +3640,7 @@
         d.body.appendChild(el(result.ok ? "div.note" : "div.note.note-danger", { role: "status" },
           icon(result.ok ? "check" : "alert"), el("span", { text: result.ok
             ? t("delete.done", { messages: tn("source.messages", counts.messages), memories: tn("source.memories", res.forgotten) }) : t("delete.incomplete") })));
+        if (res.said_elsewhere > 0) { d.body.appendChild(el("p.small", { text: tn("delete.elsewhere", res.said_elsewhere) })); }
         if (QM.memoryPhotos) { QM.memoryPhotos.report(d.body, res); }
         d.footer.appendChild(el("button.btn.btn-primary", { type: "button", text: t("common.done"),
           on: { click: function () { d.close(); } } }));
@@ -3685,7 +3688,9 @@
       d.body.appendChild(forgotHead(result.state, answer));
       var list = el("div.items");
       if (rows) { selectionReceipt(d, rows, res, shownPlan); }
-      else {
+      else if (QM.forgetWords(res)) {
+        list.appendChild(el("div.item", el("span.item-icon.warn", icon("quote")), el("div.item-body", { text: QM.forgetWords(res) })));
+      } else {
         if (memories !== null) { list.appendChild(el("div.item", el("span.item-icon.danger", icon("eraser")), el("div.item-body", { text: tn("forget.n_memories", memories) }))); }
         if (sentences !== null) { list.appendChild(el("div.item", el("span.item-icon.warn", icon("quote")), el("div.item-body", { text: tn("forget.n_sentences", sentences) }))); }
         if (tombstones !== null) { list.appendChild(el("div.item", el("span.item-icon.ink", icon("lock")), el("div.item-body", { text: tn("forget.n_tombstones", tombstones) }))); }

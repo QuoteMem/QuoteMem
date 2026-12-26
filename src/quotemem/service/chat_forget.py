@@ -47,7 +47,6 @@ from typing import Final, Protocol, TypedDict, cast, runtime_checkable
 from quotemem.api.memory_forget import (
     SPELLING_HELP,
     SPELLING_READ,
-    WORDS_WITHHELD,
     choice_question,
 )
 from quotemem.core import service_log
@@ -687,8 +686,6 @@ def _reported(row: ChatForgetRequest) -> dict[str, object]:
         report.update(possible_matches=labels, message=choice_question(labels)
                       if row.status == "which_one" else SPELLING_READ
                       if row.status == "forgotten" else SPELLING_HELP)
-    elif row.status == NOTHING_MATCHED and row.withheld:
-        report["message"] = WORDS_WITHHELD
     if row.unchecked_evidence:
         surface = Surface.EVIDENCE.value
         remains.append(ForgetRemainV1(surface=surface, row_ref=surface, kind="unchecked",

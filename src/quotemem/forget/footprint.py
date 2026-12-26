@@ -232,6 +232,7 @@ def read_words(rows: Iterable[CandidateRow], cuts: Sequence[QuoteSpanV1]) -> Ite
 def left_by(
     going: Iterable[UnitV1], rows: Mapping[str, CandidateRow], hides: Sequence[QuoteSpanV1],
     refused: Sequence[QuoteSpanV1] = (),
+    sentences: Mapping[QuoteSpanV1, tuple[QuoteSpanV1, str]] | None = None,
 ) -> LeftOpen:
     """What changes of a request ask for and leave: the words that a memory which stays needs
     (``stays``), and the citations of a whole memory that support it together and keep every
@@ -244,6 +245,7 @@ def left_by(
         hides: The bytes the changes hide in the end. What they leave of a citation whose words
             are not found was left for its memory.
         refused: The clauses the votes refused by themselves. Nobody asked for those.
+        sentences: Of each hidden range the sentence it stands in, with its place.
     """
     units = tuple(going)
     going = [unit for unit in units if unit.item is not None and unit.row in rows]
@@ -289,31 +291,38 @@ def left_by(
                 needs.append(Need(row.memory_id, quote, (
                     subtract_spans(part, hides) if words is None else words),
                     statement="" if words is None else row.statement))
+    values = {value: [key for key, row in rows.items()
+                      if row.readable and key not in changed
+                      and value in _inside(value, row.quotes)]
+              for value in _values_left(units, hides, read, sentences or {})}
     return LeftOpen(
-        tuple(left_span(part) for part in subtract_spans(intact, refused)
-              if clause_words(read(part) or "")),
-        stays=(*_values_left(units, rows, changed, hides, read),
+        (*(left_span(part) for part in subtract_spans(intact, refused)
+           if clause_words(read(part) or "")),
+         *(left_span(value) for value, keys in values.items() if not keys)),
+        stays=(*(StayV1(memory_id=key, span=value) for value, keys in values.items()
+                 for key in keys),
                *settle(asked, needs, read, told=[rows[u.row].statement for u in going]).stays))
 
 
 def _values_left(
-    units: Sequence[UnitV1], rows: Mapping[str, CandidateRow], changed: Collection[str],
-    hides: Sequence[QuoteSpanV1], read: Callable[[QuoteSpanV1], str | None],
-) -> Iterator[StayV1]:
-    """The values in a voted message range that stay readable because a memory which stays
-    quotes them, however that memory writes them."""
-    for unit in units:
-        if unit.item is not None or not unit.now:
-            continue
-        for source in unit.sources:
-            if source.byte_end - source.byte_start != len(unit.now.encode()):
-                continue
-            for span, value in secrets_in(source, unit.now):
-                if _inside(span, hides) or read(span) != value:
-                    continue
-                for key, row in rows.items():
-                    if row.readable and key not in changed and span in _inside(span, row.quotes):
-                        yield StayV1(memory_id=key, span=span)
+    units: Sequence[UnitV1], hides: Sequence[QuoteSpanV1],
+    read: Callable[[QuoteSpanV1], str | None],
+    sentences: Mapping[QuoteSpanV1, tuple[QuoteSpanV1, str]],
+) -> Iterator[QuoteSpanV1]:
+    """The passwords, keys and numbers that were asked for and stay readable: those of a voted
+    message range, and the one that hidden words lead up to. Behind "My GitHub token is" it is
+    what was asked for, whatever a reader said of the value by itself."""
+    found = {span: None for unit in units if unit.item is None and unit.now
+             for source in unit.sources
+             if source.byte_end - source.byte_start == len(unit.now.encode())
+             for span, value in secrets_in(source, unit.now) if read(span) == value}
+    for gone, (sentence, text) in sentences.items():
+        for span, _ in secrets_in(sentence, text):
+            between = text.encode()[max(0, gone.byte_end - sentence.byte_start):
+                                    span.byte_start - sentence.byte_start]
+            if gone.byte_end <= span.byte_start and not clause_words(between.decode()):
+                found[span] = None
+    yield from (span for span in found if not _inside(span, hides))
 
 
 def secrets_in(source: QuoteSpanV1, text: str) -> Iterator[tuple[QuoteSpanV1, str]]:
@@ -473,17 +482,23 @@ def support_after(
     for group in need.groups:
         parts = [(part, text) for quote in group for part in subtract_spans([quote], gone)
                  if clause_words(text := read(part) or "")]
+        left.update(dict.fromkeys(part for part, _ in parts))
+        texts = [text for _, text in parts]
+        if tie:
+            names = [(clause, names_bearer(tie, clause))
+                     for part, text in parts for _, clause in passages(part, text)]
+            if any(current for _, current in names):
+                return None
+            # A past naming can share every word of the claim. Only a reader can use it.
+            if any(current is False for _, current in names):
+                texts = [clause for clause, current in names if current is None]
         if any(assigns_only(need.statement, text) or name and not place(text, name).missing
-               for _, text in parts):
+               for text in texts):
             return None
-        if tie and any(names_bearer(tie, clause)
-                       for part, text in parts for _, clause in passages(part, text)):
-            return None
-        placed = [place(text, need.statement) for _, text in parts]
+        placed = [place(text, need.statement) for text in texts]
         if need.statement and any(one.held for one in placed) and not (
                 placed[0].missing.intersection(*(one.missing for one in placed))):
             return None
-        left.update(dict.fromkeys(part for part, _ in parts))
     runs = tuple(_joined(left))
     return Support(need.memory_id, need.statement, runs, together(runs, read))
 
@@ -491,7 +506,10 @@ def support_after(
 def needs_reading(
     statement: str, quote: QuoteSpanV1, text: str, leaving: Collection[str],
 ) -> bool:
-    """A partial match to an assertion cannot place a paraphrased predicate."""
+    """A past naming or a partial match needs a check of the surviving words."""
+    if (tie := tied_name(statement)) and any(
+            names_bearer(tie, clause) is False for _, clause in passages(quote, text)):
+        return True
     return (not bound_spans(statement, text, quote, protect=True)
             and bool(place(text, statement, [(other, ()) for other in leaving]).missing))
 

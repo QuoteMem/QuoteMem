@@ -4,6 +4,108 @@ All notable changes to QuoteMem are listed here. Dates are UTC.
 
 ## Unreleased
 
+## 0.6.7 - 2026-12-26
+
+**0.6.7 forgets just the part you name, and asks the provider far less often
+when you forget many memories at once.**
+
+### Before you update
+
+- From **0.6.1 or later**, stop the service, update QuoteMem and start it
+  again with your data folder in place. You do not need `quotemem rebuild`.
+  Once 0.6.7 has used the folder, do not open it with an older release.
+  From **0.6.0 or earlier**, [start fresh](docs/service.md#start-fresh).
+- If you come from 0.6.5 or earlier, also read
+  [Before you update](#before-you-update-1) of 0.6.6.
+- Update the plugins separately. See
+  [Update QuoteMem](docs/agents.md#update-quotemem).
+
+### Forgetting a part
+
+- “Forget Thai” in a memory that lists Thai, Mexican and vegetarian
+  restaurants takes only Thai, with or without somebody there to confirm.
+- With nobody there to confirm, a whole memory goes only when four readings
+  ask for all of it. If the readings ask only for a detail, the rest stays.
+- “Forget apples and pears” and “forget my phone number” go through with
+  nobody there to confirm, also when the memory is in another language.
+- “Forget my mixer” takes the whole memory “The mixer is Oak, not Elm”, also
+  when the request is in another language. It took only “not Elm” before.
+- You can forget one item in a list such as “leeks, onions, radishes”.
+- You can forget something named with a single Chinese character.
+- Forgetting a cat’s name can keep where the cat is from, even if the readers
+  did not separate the sentence into parts.
+- Forgetting a name can also remove a nickname given in the same sentence.
+- “Forget what I paid” now goes through when all readers ask for the amount.
+
+### Understanding a request
+
+- A request is understood with other words beside it, such as “Forget Thai
+  please, my doctor told me that spicy food upsets my stomach”.
+- “Forget my locker code, it is 4471” forgets the code. It no longer stores
+  the number again.
+- “Forget the name Omar” asks which one you mean if two people have that name.
+- A chat request can refer to a date you forgot earlier. QuoteMem matches
+  masked words only against the text the provider saw.
+- If the assistant repeated a value you want forgotten, the question now
+  lets you choose the memory as well as the sentence in the reply.
+- Picking one of two people with the same name also hides the sentence
+  about the person you chose.
+- A lone word between hidden passages no longer blocks forgetting a person.
+- Forgetting 100 memories at once takes far fewer calls to the provider.
+
+### What stays hidden
+
+- After you ask to forget a person, their name stays hidden in later messages
+  even when a memory about someone else still mentions it.
+- Rebuilding or importing an older message keeps forgotten names hidden.
+  Deleting a message can still leave a name that other memories use.
+- One vote decides whether a later message repeats a forgotten fact, even
+  in different words such as “I avoid coffee” and “I never drink coffee”.
+- A forgotten detail about someone with a Chinese name stays hidden from
+  the review model.
+- If a plugin sends a repeat alongside a forget request, the repeat stays
+  hidden while the provider is unavailable.
+- Chinese place names starting with 地 or 过 can now be hidden in full.
+- A fact you tell in a later sentence of the same message can give a name
+  again, even alongside other news.
+
+### What the reply says
+
+- When you forget a memory by ID, the reply tells you if its only quote
+  stays intact with another memory.
+- When a forget request hides only words, the reply says how many messages
+  contain those words. It counts each message and sentence once, even if
+  the text was split into parts.
+- If a password remains readable just after its hidden label, the reply
+  points out where it remains.
+- When you delete a conversation, the reply counts other conversations
+  that still contain the same words.
+- Resending a request that forgot nothing tells you why and what remains.
+
+### Saving and correcting memories
+
+- Fast review can recognize a correction when the words change order.
+  It keeps distinct journeys and relatives separate.
+- Fast review understands corrections such as “today, not tomorrow” and
+  “13, not 12”. It keeps morning and evening events separate and can
+  recognize the same dated event described in two languages.
+- QuoteMem checks whether a past name still describes a current relationship.
+- A rebuild keeps an earlier value when its replacement came after a forget.
+
+### After an interruption
+
+- When no reader is available, forgetting by ID keeps unrelated words and
+  reports any part it could not check.
+- A message goes on being saved at once if a forget request stops its save
+  halfway. In rare cases it waited for many minutes before.
+- A pending forget request can resume after a timeout. It keeps its original
+  place in the conversation and spares later messages dated after it.
+- The console waits for a running forget request and retries the read.
+- Cloud copies resume when the disk has room again.
+- A retry that succeeds after a refusal no longer appears as a failure.
+  If a later attempt fails, the log shows the first actual fault.
+- New IDs follow the service clock if you set the computer clock back.
+
 ## 0.6.6 - 2026-12-26
 
 - **Import past chats.** Choose **Import chats** in **Memories** or run

@@ -542,7 +542,7 @@ test('quotemem_add tells what a request to forget in the messages did, state by 
     assert.match(mixed.next, /1 stored memory was forgotten.*2 more sentences/s);
     assert.ok(mixed.next.indexOf('1 stored memory') < mixed.next.indexOf(statement));
     assert.doesNotMatch(mixed.next, /nothing was forgotten/i);
-    const only = await add({ status: 'nothing_matched', withheld_spans: 1 });
+    const only = await add({ status: 'forgotten', withheld_spans: 1 });
     assert.match(only.next, /1 sentence of the saved conversation/);
   }
   const choose = await add({ status: 'forgotten', forgotten: 1 }, { status: 'choose', choose_ref: 'opaque-ref', choices: list });

@@ -122,15 +122,17 @@ from quotemem.service.forget_hooks import (
 from quotemem.service.forget_parts import (
     BoundWish,
     keep_labels,
+    one_reading,
     read_sources,
     split,
 )
 from quotemem.service.forget_sequence import WriterStore
+from quotemem.service.forget_who import outside, told_later
 from quotemem.store.entity_ops import TxnRows
 from quotemem.store.erasure_gate import gate_for
 from quotemem.store.forget_admission import event_participant, names_replaced
 from quotemem.store.forget_ledger import NOTHING_MATCHED, WHICH_ONE
-from quotemem.store.forget_request import protected_reply
+from quotemem.store.forget_request import load, protected_reply
 from quotemem.store.forget_run import naming_only
 from quotemem.store.forget_wording import add_report_digest
 from quotemem.store.indexed import EvidenceRows
@@ -893,7 +895,8 @@ class StatementChat(StatementForgetBase):
         tags = [(self._request_tag(scope, key), *(
             self._request_tag(scope, alias) for alias, named in aliases.items() if named == key))
             for key in keys]
-        with gate_for(self._writer).operation(scope.scope_id, keys, aliases=aliases):
+        with gate_for(self._writer).operation(scope.scope_id, keys, aliases=aliases), (
+                one_reading()):
             # Unbound callers can supply a single bundle as several clauses.
             # A group of whole referents uses the shared identity resolution.
             if request_id is None or len(statements) <= 1 or all(row.whole for row in asked):
@@ -2387,6 +2390,9 @@ class StatementChat(StatementForgetBase):
                      and position in (
                          everyone if _key(span) in asked_before else
                          takers.get(_key(span), everyone))]
+            if found and (kept := load(self._writer, scope, record)) is not None:
+                # What the person told after this request stays as it was told, names included.
+                found = outside(found, told_later(owner, scope, kept))
             told = tuple(span for span in found if _key(span) in judged)
             listed = self.listed_memories(
                 scope, words, seeds[position] if position < len(seeds) else words)

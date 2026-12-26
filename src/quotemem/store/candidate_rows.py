@@ -7,16 +7,23 @@ earlier versions of its own that a correction replaced.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator, Sequence
 from typing import TYPE_CHECKING, Final, cast
 
+from quotemem.core.clock import now_ms
+from quotemem.core.ended_parts import replaced_part, replaced_text
 from quotemem.core.entities import DESCRIPTIVE, USER, MemorySnapshotV2, QuoteSpanV1, given_naming
 from quotemem.core.forgotten_names import tie_of
 from quotemem.core.privacy import reached
+from quotemem.core.recall_agent import request_sentences
 from quotemem.core.run_inputs import MESSAGE_ROLE_USER
+from quotemem.forget.footprint import passages
+from quotemem.forget.guard import bound_spans
 from quotemem.forget.units import CandidateRow
 from quotemem.identity.records import IdentityFieldsV1
 from quotemem.store.entity_ops import Row, TxnRows
+from quotemem.store.forget_admission import echo_clauses
+from quotemem.store.indexed import EvidenceRows
 from quotemem.store.memory_commit import readability
 
 if TYPE_CHECKING:
@@ -75,6 +82,78 @@ class _Reader:
             identity = row["previous_revision_id"]
         return found
 
+    def corrected(
+        self, versions: Sequence[Row], digest: str,
+    ) -> Iterator[tuple[str, str, tuple[QuoteSpanV1, ...]]]:
+        """(revision id, statement, quotes) of each version that still reads and that a later
+        one of the same memory put right. ``digest`` is of what the memory says now."""
+        replaced = False
+        for version in versions:
+            content = MemorySnapshotV2.model_validate(version["snapshot"])
+            if (replaced and not content.erased and self._read.p_ver(content)
+                    and content.statement_digest != digest):
+                yield version["object_id"], content.statement, tuple(content.quote_spans)
+            replaced = replaced or version["reason_code"] in _REPLACES
+
+    def _repeated(self, quote: QuoteSpanV1, values: Sequence[str]) -> Iterator[QuoteSpanV1]:
+        """The clauses of the assistant's replies that state what a quote tells, in the same
+        conversation: "Noted: your shelf is Elm."."""
+        told = self._txn.get("evidence", quote.evidence_id)
+        for row in () if told is None else self._txn.pages(EvidenceRows(
+                scope_kind=self._txn.scope_kind, scope_id=self._txn.scope_id,
+                session_id=told["session_id"])):
+            text = str(row["text"])
+            for low, high in echo_clauses(text, values) if (
+                    row["kind"] == "assistant_message") else ():
+                first = row["byte_start"] + len(text[:low].encode())
+                span = QuoteSpanV1(evidence_id=row["object_id"], byte_start=first,
+                                   byte_end=first + len(text[low:high].encode()))
+                if self._read.p_span(span):
+                    yield span
+
+    def wrong(self, versions: Sequence[Row], unread: list[QuoteSpanV1] | None = None,
+              ) -> tuple[QuoteSpanV1, ...]:
+        """Where a memory's messages tell what it later put right: the quotes of those versions,
+        and the parts of its own quotes that call a value wrong.
+
+        A memory that goes takes them along, however it was chosen: without the correction the
+        mistake would read as if it had never been wrong. Of a quote that tells the mistake in
+        clauses of its own only those count. What the assistant repeated of it goes too.
+        """
+        head = MemorySnapshotV2.model_validate(versions[0]["snapshot"])
+        found: list[QuoteSpanV1] = []
+        for _, statement, quotes in self.corrected(versions, head.statement_digest):
+            for quote in quotes:
+                if quote not in head.quote_spans:
+                    text, _ = self._text(quote)
+                    single = len(list(passages(quote, text))) == 1
+                    aligned = bound_spans(statement, text, quote, told=single)
+                    if not aligned and single:
+                        aligned = (quote,)
+                    if text and not aligned and unread is not None:
+                        unread.append(quote)
+                    found.extend(aligned)
+                    # A translation can bind a sole assertion. It cannot lend other
+                    # assertions in the citation to the assistant's restatement.
+                    values = (statement, text) if single else (statement,)
+                    found.extend(self._repeated(quote, values))
+        denies = bool(found) or replaced_part(head.statement) is not None
+        for quote in head.quote_spans if denies else ():
+            text, _ = self._text(quote)
+            sentences = request_sentences(text)
+            for low, high in sentences:
+                body = text[low:high]
+                base = quote.byte_start + len(text[:low].encode())
+                span = quote.model_copy(update={
+                    "byte_start": base, "byte_end": base + len(body.encode())})
+                if len(sentences) > 1 and not bound_spans(head.statement, body, span, told=False):
+                    continue
+                found.extend(span.model_copy(update={
+                    "byte_start": base + len(body[:start].encode()),
+                    "byte_end": base + len(body[:end].encode())})
+                    for start, end in replaced_text(body))
+        return tuple(dict.fromkeys(found))
+
     def row(self, item: Row, why: str = "") -> CandidateRow | None:
         versions = self.versions(item)
         if not versions:
@@ -84,21 +163,11 @@ class _Reader:
         if snapshot.erased:
             return None
         snapshot = self._txn.named_as_told(head, snapshot)
+        prior_sources = list(self.corrected(versions, snapshot.statement_digest))
         earlier: list[tuple[str, str]] = []
-        earlier_quotes: list[QuoteSpanV1] = []
-        prior_sources: list[tuple[str, str, tuple[QuoteSpanV1, ...]]] = []
-        replaced = head["reason_code"] in _REPLACES
-        for version in versions[1:]:
-            content = MemorySnapshotV2.model_validate(version["snapshot"])
-            if (replaced and not content.erased and self._read.p_ver(content)
-                    and content.statement_digest != snapshot.statement_digest):
-                if content.statement not in {text for _, text in earlier}:
-                    earlier.append((version["object_id"], content.statement))
-                prior_sources.append((version["object_id"], content.statement,
-                                      tuple(content.quote_spans)))
-                earlier_quotes += [span for span in content.quote_spans
-                                   if span not in earlier_quotes]
-            replaced = replaced or version["reason_code"] in _REPLACES
+        for revision_id, statement, _ in prior_sources:
+            if statement not in {text for _, text in earlier}:
+                earlier.append((revision_id, statement))
         ended: list[str] = []
         corrects: list[tuple[str, str]] = []
         for version in versions:
@@ -122,7 +191,9 @@ class _Reader:
             entity_id=snapshot.entity_id, about=tuple(snapshot.about_entity_ids),
             names=tuple(dict.fromkeys(entry.name for entry in given_naming(snapshot.naming))),
             keywords=tuple(snapshot.keywords), earlier=tuple(earlier),
-            prior_sources=tuple(prior_sources), earlier_quotes=tuple(earlier_quotes),
+            prior_sources=tuple(prior_sources), earlier_quotes=tuple(dict.fromkeys(
+                span for _, _, quotes in prior_sources for span in quotes)),
+            wrong=self.wrong(versions) if replaced_part(snapshot.statement) is not None else (),
             replaces=tuple(dict.fromkeys(ended)),
             corrects=tuple(dict.fromkeys(corrects)),
             around=tuple(found for span in snapshot.quote_spans
@@ -155,6 +226,20 @@ class _Reader:
             for span in identity.as_written]
         return tuple(sorted(identity.possible_links())), tuple(
             dict.fromkeys(text for text in written if text))
+
+
+def corrected_words(
+    writer: Writer, scope: ScopeV1, memory_id: str, *, now: int | None = None,
+    unread: list[QuoteSpanV1] | None = None,
+) -> tuple[QuoteSpanV1, ...]:
+    """Where a memory's messages tell what it later put right (`_Reader.wrong`)."""
+    with writer.write_scope():
+        txn = TxnRows(writer, scope.scope_kind, scope.scope_id, 0,
+                      now_ms() if now is None else now, "")
+        reader = _Reader(txn)
+        item = txn.get("item", memory_id)
+        versions = [] if item is None else reader.versions(item)
+        return reader.wrong(versions, unread) if versions else ()
 
 
 def candidate_rows(

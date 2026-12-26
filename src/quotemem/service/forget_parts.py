@@ -19,13 +19,16 @@ from pydantic import TypeAdapter, ValidationError
 
 from quotemem.core import forget_thinking
 from quotemem.core.controls import MAX_STATEMENT_RESUME_CHARS, ForgetKeptPlanV1
+from quotemem.core.early_check import in_another_script
 from quotemem.core.entities import USER, MemorySnapshotV2, QuoteSpanV1
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.forget_cut import (
     _CARRIED,  # pyright: ignore[reportPrivateUsage]
+    _OWN_WORDS,  # pyright: ignore[reportPrivateUsage]
     denied,
     enumerations,
     introducer,
+    itemized,
     omitted_interval,
     optional_details,
     parallel_parts,
@@ -213,6 +216,27 @@ def _offered(source: Source) -> bool:
     )
 
 
+type _Text = tuple[str, str, str, tuple[tuple[QuoteSpanV1, str], ...]]
+_READ: contextvars.ContextVar[dict[_Text, Parts] | None] = contextvars.ContextVar(
+    "forget_parts_read", default=None)
+
+
+def _text_of(source: Source) -> _Text:
+    return source.memory_id, source.revision_id, source.statement, source.quotes
+
+
+@contextmanager
+def one_reading() -> Iterator[None]:
+    """Of a memory whose parts a reading of this turn told, no other place asks again.
+
+    A second reading of the same text is often poorer and would take the place of the first."""
+    token = _READ.set({})
+    try:
+        yield
+    finally:
+        _READ.reset(token)
+
+
 def split(sources: Sequence[Source], *, send: Send | None, vote: int = 1) -> Split:
     """Ask once for one bounded page. Never send internal keys or the request.
 
@@ -261,6 +285,10 @@ def split(sources: Sequence[Source], *, send: Send | None, vote: int = 1) -> Spl
         )
         if response is not None and isinstance(response.output, ForgetPartsReplyV1):
             reading = response.output
+            if [r.id for r in reading.rows] == [h for h, _ in offered]:
+                reading = reading.model_copy(update={"rows": [
+                    itemized(source, row) for (_, source), row in zip(
+                        offered, reading.rows, strict=True)]})
     elapsed = int(1000 * (monotonic() - started))
     rows = ground(offered, reading if elapsed <= budget else None)
     if (reading and elapsed <= budget
@@ -271,6 +299,9 @@ def split(sources: Sequence[Source], *, send: Send | None, vote: int = 1) -> Spl
             for (_, source), proposal, row in zip(offered, reading.rows, rows, strict=True)
         )
     failed = sum(row.parts[0].kind == WHOLE for row in rows)
+    if (turn := _READ.get()) is not None:
+        turn.update({_text_of(source): row for (_, source), row in zip(offered, rows, strict=True)
+                     if row.parts[0].kind != WHOLE})
     known = {h: row for (h, _), row in zip(offered, rows, strict=True)}
     result = tuple(known[h] if h in known else whole(s, h) for h, s in pairs)
     loose: dict[str, Parts] = {}
@@ -422,10 +453,12 @@ def cut_offers(
     predicate cannot stand without gives no offer: the memory is about it. Two details the
     person names together are one change, so each combination is offered too. A row the reading
     splits no detail off is offered without what it names with a connector (`_smaller`).
-    On an indivisible assignment the whole offer identifies its only value by source span.
+    A memory read as one detail is offered whole, with that detail's source span (`told_once`).
 
     A row that comes back without parts is read once more: that is a poor answer, not a plain
     memory (of 39 recorded rows 35 had their parts in a later reading).
+    Where the statement is a translation, a reader rarely lays it over its quotes. The second
+    reading then shows the statement alone (`_by_itself`).
 
     Args:
         statements: The request's words, for a name omitted from a repeated sentence,
@@ -439,11 +472,34 @@ def cut_offers(
         row.memory_id, row.revision_id, row.entity_id, row.statement,
         tuple((span, text) for span, text in zip(row.quotes, row.quote_texts, strict=True)
               if text)) for row in rows}
-    read = _read([source for source in sources.values() if _offered(source)], send, 1)
-    read |= _read([sources[key] for key, row in read.items() if row.parts[0].kind == WHOLE],
-                  send, 2)
+    turn = _READ.get() or {}
+    read = {key: turn[text] for key, source in sources.items()
+            if (text := _text_of(source)) in turn}
+    read |= _read([source for key, source in sources.items()
+                   if key not in read and _offered(source)], send, 1)
+    poor = [sources[key] for key, row in read.items() if row.parts[0].kind == WHOLE]
+    apart = {source.memory_id for source in poor
+             if in_another_script(source.statement, (text for _, text in source.quotes))}
+    read |= _read([source for source in poor if source.memory_id not in apart], send, 2)
+    read |= {key: _unquoted(row) for key, row in _read(
+        [_by_itself(source) for source in poor if source.memory_id in apart], send, 2).items()}
     return tuple(offer for row in rows for offer in _smaller(
         row, sources[row.memory_id], read.get(row.memory_id), statements))
+
+
+def _by_itself(source: Source) -> Source:
+    """The statement as its own only quote."""
+    first = source.quotes[0][0]
+    said = first.model_copy(update={
+        "byte_start": 0, "byte_end": len(source.statement.encode())})
+    return replace(source, quotes=((said, source.statement),))
+
+
+def _unquoted(row: Parts) -> Parts:
+    """The parts of a statement that was read `_by_itself`, as `core.forget_parts.stated` gives
+    them: none names a byte of a message."""
+    return replace(row, sources=(), parts=tuple(
+        replace(part, quote=None) if part.kind != WHOLE else part for part in row.parts))
 
 
 def _read(sources: Sequence[Source], send: Send, vote: int) -> dict[str, Parts]:
@@ -718,8 +774,10 @@ def _smaller(
     found = found or _named_places(row)
     if row.names:
         found = [item for offer in found for item in undivided(offer, row, statements)]
-    if not found and read is not None and (value := _sole_value(row, read)):
-        return [Offer(row.memory_id, "whole", sources=(value,), assignment=read)]
+    if not found and read is not None and len(only := [
+            part for part in read.parts if part.kind not in (BEARER, RELATION, WHOLE)]) == 1:
+        told = only[0].quote
+        return [Offer(row.memory_id, "whole", sources=(told,) if told else (), assignment=read)]
     return [_said_by_kind(row, offer, statements) or offer for offer in found]
 
 
@@ -744,6 +802,14 @@ def _said_by_kind(row: CandidateRow, offer: Offer, statements: Sequence[str]) ->
     told = standing([(span, text) for span, text in zip(
         row.quotes, row.quote_texts, strict=False) if text], (detail[0].quoted_value,))
     return Offer(row.memory_id, "cut", kept, sources=told) if kept and told else None
+
+
+def told_once(offers: Iterable[Offer]) -> dict[str, frozenset[str]]:
+    """By memory that the parts reading found one detail in: the terms of that detail and of
+    what the memory says with it, without those of the one it is about."""
+    return {offer.memory_id: content_terms(" ".join(
+        part.text for part in offer.assignment.parts if part.kind != BEARER))
+        for offer in offers if offer.change == "whole" and offer.assignment is not None}
 
 
 def sole_value(row: CandidateRow, offer: Offer) -> bool:
@@ -1137,6 +1203,11 @@ def list_places(offers: Sequence[Offer]) -> dict[str, frozenset[tuple[int, int]]
     return found
 
 
+_LEANING: Final = _OWN_WORDS - {"one", "two", "three"} | {"last", "next"}
+"""Words that only say which or whose the next word's thing is ("every" of "every morning"). A
+count says something by itself."""
+
+
 def separate_ends(
     offer: Offer, row: CandidateRow, statements: Sequence[str],
 ) -> Iterator[tuple[str, str]]:
@@ -1144,7 +1215,10 @@ def separate_ends(
 
     The words naming a single person or place identify one referent.
     Keep those together, as well as the connector before the value. A member of a list leaves
-    it as one thing: "green" of "green tea and coffee" would stand there as another.
+    it as one thing: "green" of "green tea and coffee" would stand there as another. Nor does a
+    time leave the word that says which one it is (`_LEANING`): without its morning, "The user
+    drinks tea every." says nothing. The article of a value stays an end: a sentence may not
+    stand without the whole value ("gave Ines a spare key"), and then the person is asked.
     """
     read = offer.assignment
     if not read or len(offer.details) != 1:
@@ -1160,9 +1234,12 @@ def separate_ends(
             continue
         tokens = token_spans(value, original=True)
         offset = len(part.text) - len(value)
-        for (_, _, end), (_, start, _) in zip(tokens, tokens[1:], strict=False):
+        for at, ((_, _, end), (_, start, _)) in enumerate(zip(tokens, tokens[1:], strict=False)):
             gap = value[end:start]
             if gap and not gap.isspace():
+                continue
+            if part.kind == TIME and all(
+                    word.casefold() in _LEANING for word, _, _ in tokens[:at + 1]):
                 continue
             if _held(part.text, offset + start, row, statements):
                 continue
@@ -1265,6 +1342,8 @@ def undivided(offer: Offer, row: CandidateRow, said: Sequence[str]) -> list[Offe
     """
     if not offer.details:
         return [offer]
+    if _repeats_list(offer, said):
+        return []
     text, raw = row.statement, row.statement.encode()
     places = [(len(raw[:low].decode()), len(raw[:high].decode()))
               for low, high in sorted(offer.details)]
@@ -1281,6 +1360,26 @@ def undivided(offer: Offer, row: CandidateRow, said: Sequence[str]) -> list[Offe
             return []
     return [offer if runs == places else replace(offer, details=tuple(
         (len(text[:low].encode()), len(text[:high].encode())) for low, high in runs))]
+
+
+def _repeats_list(offer: Offer, said: Sequence[str]) -> bool:
+    """Whether the request holds together a list the change would divide, as the person told
+    it: "苹果和梨" of a memory that says "apples and pears"."""
+    read = offer.assignment
+    for listed in enumerations(read) if read else ():
+        spans = [part.quote for part in listed.parts if part.quote is not None]
+        if len(spans) < len(listed.parts) or not any(
+                low < part.end and part.start < high
+                for low, high in offer.details for part in listed.parts):
+            continue
+        low, high = min(s.byte_start for s in spans), max(s.byte_end for s in spans)
+        for source, text in read.sources if read else ():
+            if all(span.evidence_id == source.evidence_id for span in spans) and (
+                    source.byte_start <= low and high <= source.byte_end):
+                phrase = text.encode()[low - source.byte_start:high - source.byte_start]
+                if any(token_contained(phrase.decode(errors="ignore"), words) for words in said):
+                    return True
+    return False
 
 
 def _same_loss(text: str, low: int, high: int) -> Iterator[tuple[int, int]]:

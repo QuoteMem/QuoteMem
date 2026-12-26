@@ -208,10 +208,14 @@ In the `agent` Add mode, review can treat your own later statement as a new fact
 service must have received the message after the forget, and the message's timestamp must
 also be after it. In a plugin's chat, a message with the same timestamp as your request counts
 too if it arrives once the forget has run. It must state the fact directly. The same rule applies
-when your own words give a name again. A reviewed repetition in an assistant reply or
+when your own words give a name again. A later message can mention the fact without telling it
+anew ("Please stop bringing up my swimming lessons."). Review names such a mention, and the
+readings below decide whether it is hidden. A reviewed repetition in an assistant reply or
 tool result can be hidden without hiding the other sentences.
 
-With each Add, the model reads what may repeat a forgotten fact in other words. The first two
+With each Add, the model reads what may repeat a forgotten fact in other words, and what the
+review of a new statement took for one. These readings alone decide, before anything of the
+message shows. The first two
 readings decide if they agree. Otherwise two more are asked, and a fifth if those four leave no
 majority. If three do not agree, nothing more is hidden. The same check covers what other Adds save while a forget runs, and there an undecided
 text makes the answer `incomplete`.
@@ -223,9 +227,12 @@ another price or another thing, and stays. So a sentence that repeats a part of 
 something of its own can stay readable after a yes, with the price, the name or the matter that
 you had forgotten in it ("The kettle for 35 pounds broke after a week."). A sentence that denies
 the fact is no repeat, and can stay with the forgotten word in it ("I live in Wuxi, not Suzhou.").
+A denial that you had forgotten can return in other words ("I avoid coffee." after "I never drink
+coffee."). When review names it as the forgotten fact, the readings alone decide.
 
 If the provider refuses these questions again and again while it answers others, the words decide.
-A text that says half of the forgotten words, or shows the forgotten value, is hidden and waits
+A text that says half of the forgotten words, or shows the forgotten value, or that the review
+took for the forgotten fact, is hidden and waits
 under [**Waiting for your decision**](service.md#review-held-items) in **Memories**.
 The others stay.
 
@@ -489,7 +496,11 @@ What you will notice most:
   of them, even when the reply says “forgotten”. Ask for one thing in each
   sentence.
 - **One detail of a memory.** QuoteMem may ask for the exact words or offer
-  only the whole memory or nothing. Choose nothing to keep the memory.
+  only the whole memory or nothing. Choose nothing to keep the memory. This
+  happens with a place or thing right after the verb, such as the trail in
+  “I walk the Silver Heron Loop on Sundays”.
+  If most readers take two details for one, both go: “Forget what I paid” can
+  take all of “I paid Ana 720 euros”.
 - **“No longer”.** If you say that something is no longer true and ask to
   forget it, a new memory can stay that says it ended.
 

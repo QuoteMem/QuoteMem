@@ -40,6 +40,7 @@ question beside it found somebody of whom the user tells (`tells_of_somebody`). 
 facts gets it when the unit renders no authenticated-self source and a fact refers to the user
 while quoting a source a participant speaks: the user says nothing in the unit, so the extractor
 wrote the user for that participant, and admission refuses the fact (``user_unattested``).
+A reply that lost every fact because it mixed news with a request gets the same one call.
 The fresh call's reply stands, even when it is empty or repeats the
 fault, and so does a first reply that the owner has no time to repeat. Every logical call
 has its own durable allowance in the owner's per-unit call accounting, and
@@ -491,13 +492,15 @@ qualify. Readable stretches are tested separately, never joined across redaction
 """
 
 
-def needs_fresh_call(reply: ExtractOutputV12, context: ExtractionContext) -> bool:
+def needs_fresh_call(reply: ExtractOutputV12, context: ExtractionContext,
+                     admission: Admission | None = None) -> bool:
     """Tell whether a unit's first reply gets the one fresh call.
 
     Args:
         reply (ExtractOutputV12): The unit's first reply, already contract-valid
             (a whole-output fault never reaches here).
         context (ExtractionContext): The unit's frozen context.
+        admission: How the first reply used the request's words.
 
     Returns:
         bool: True when the reply states no nonblank fact and either declares a new entity
@@ -512,11 +515,19 @@ def needs_fresh_call(reply: ExtractOutputV12, context: ExtractionContext) -> boo
             or when it states facts and one writes the user for a participant of a
             unit the user is not in (`writes_user_for_participant`), or no quote of it
             covers a fresh sentence with that personal-assertion shape
-            (`leaves_assertion_unquoted`).
+            (`leaves_assertion_unquoted`), or admission lost everything beside a request.
     """
     # Blank statements are malformed positions, never a fact for this decision.
     # A mixed reply is not empty; only a blank-only one shares the empty triggers.
     if any(fact.statement.strip() for fact in reply.facts):
+        # A request alone is silently omitted. A refusal records something lost
+        # beside it. A fresh reply replaces the first, so protect any admitted fact.
+        if admission and not admission.facts and (record := admission.record):
+            lost = {item.position for item in admission.refused if item.rule == "no_valid_group"}
+            if (any(g.position in lost and g.rule == "quote_request" for g in record.groups)
+                    and any(row.refuses for source in record.request_readings
+                            for row in source.sentences)):
+                return True
         return (writes_user_for_participant(reply, context)
                 or leaves_assertion_unquoted(reply, context))
     if (reply.new_entities or reply.unresolved_referents
@@ -694,7 +705,7 @@ def extract_unit(
         if made is None:
             return None
         first = made
-    if not needs_fresh_call(first.reply, context):
+    if not needs_fresh_call(first.reply, context, first.admission):
         if 1 in stored:
             raise QuoteMemError("binding_mismatch",
                                 "A unit's first reply needed no fresh call yet was replaced")

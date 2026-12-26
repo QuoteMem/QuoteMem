@@ -69,6 +69,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from functools import partial
 from typing import TYPE_CHECKING, Any, Final, Literal, cast, get_args
 
 from pydantic import ValidationError
@@ -164,7 +165,8 @@ from quotemem.store.entity_ops import (
     support_union,
 )
 from quotemem.store.forget_admission import forgotten_keywords
-from quotemem.store.indexed import EntityNameRows, EntityRows, EvidenceRows, TombstoneRows
+from quotemem.store.forget_values import went_with_message
+from quotemem.store.indexed import EntityRows, EvidenceRows, TombstoneRows
 from quotemem.store.memory_commit import (
     Clock,
     DispositionV1,
@@ -184,6 +186,7 @@ from quotemem.store.memory_commit import (
     withhold_spans,
     write_disposition,
 )
+from quotemem.store.said_names import memories_about, name_bearers, said_about
 from quotemem.store.withheld_bytes import opened_tombstones, original_row
 from quotemem.structure.read import binding_of, resolve_hits, structure_of
 from quotemem.structure.records import (
@@ -594,17 +597,12 @@ class _Build:
                 TombstoneRows(scope_kind=txn.scope_kind, scope_id=txn.scope_id,
                               after_tombstone_seq=0)), lambda _row: True)))
 
-            def bearers(name: str) -> list[str]:
-                norm = name_norm(name)
-                return [row["entity_id"] for row in txn.merged(
-                    "entity_name", txn.pages(EntityNameRows(
-                        scope_kind=txn.scope_kind, scope_id=txn.scope_id, name_norms=(norm,))),
-                    lambda row: row["name_norm"] == norm)] if norm else []
-
             self.names = forgotten_names(sorted(
                 (str(row["object_id"]), str(row["entity_id"]),
                  tuple(str(entity) for entity in row["about_entity_ids"]), str(row["statement"]))
-                for row in rows if row["statement"]), bearers)
+                for row in rows if row["statement"]),
+                partial(name_bearers, txn), partial(said_about, txn),
+                partial(went_with_message, txn.writer, txn.scope_id))
         if not self.names:
             return []
         spans = [span for group in groups for span in group]
@@ -1128,16 +1126,6 @@ def _repair_heads(build: _Build, member: ComponentMemberV1,
         build.repaired.add(repair.memory_id)
 
 
-def _about(txn: TxnRows, entity_id: str) -> list[str]:
-    """The memories whose head anchors or is about an entity, in id order."""
-    found = {str(row["object_id"]) for row in txn.memories_of(entity_id)}
-    for link in txn.links_to("about_entity", entity_id):
-        revision = txn.get("revision", str(link["source_revision_id"]))
-        if revision is not None:
-            found.add(str(revision["memory_id"]))
-    return sorted(found)
-
-
 def _unname_siblings(build: _Build, member: ComponentMemberV1) -> None:
     """Requote the memories about an entity a correction renamed that state no name but
     quote the old one (``core/replaced_names``, the ``agent`` mode).
@@ -1194,11 +1182,11 @@ def _unname_siblings(build: _Build, member: ComponentMemberV1) -> None:
     renamed = {(entity_id, name) for key, name in member.renamed
                if (entity_id := build.entity(key, mint=False)) is not None}
     for entity_id, name in sorted(set(_replaced(txn, head)) | renamed):
-        others = _bearers(txn, name_norm(name)) - {entity_id}
+        others = name_bearers(txn, name) - {entity_id}
         given = [entry.name for entry in corrected.naming
                  if entry.entity_id == entity_id and entry.name_kind in GIVEN_KINDS]
-        about = set(_about(txn, entity_id))
-        for memory_id in sorted(about | reworded):
+        told_of = set(memories_about(txn, entity_id))
+        for memory_id in sorted(told_of | reworded):
             if memory_id == final.memory_id:
                 continue
             sibling = txn.get("item", memory_id)
@@ -1213,7 +1201,7 @@ def _unname_siblings(build: _Build, member: ComponentMemberV1) -> None:
             groups = None if occurrences(name, snapshot.statement) else _unnamed_groups(
                 txn, snapshot, name, told, given)
             if groups is None:
-                if (memory_id in about and not others and memory_id not in linked
+                if (memory_id in told_of and not others and memory_id not in linked
                         and _shows(txn, snapshot, name)):
                     # No requote hides the old name: the correction questions the memory,
                     # which reads as possibly outdated, as a contradiction does.
@@ -1287,13 +1275,6 @@ def _replaced(txn: TxnRows, head: Row) -> list[tuple[str, str]]:
     return sorted((entity_id, name) for entity_id, name in found
                   if entity_id != USER and name_norm(name) and not any(
                       occurrences(name, own.name) for own in current))
-
-
-def _bearers(txn: TxnRows, norm: str) -> set[str]:
-    """The entities a name (its ``name_norm``) is an ``entity_name`` row of."""
-    return {str(row["entity_id"]) for row in txn.merged("entity_name", txn.pages(
-        EntityNameRows(scope_kind=txn.scope_kind, scope_id=txn.scope_id, name_norms=(norm,))),
-        lambda row: row["name_norm"] == norm)}
 
 
 def _unnamed_groups(txn: TxnRows, snapshot: MemorySnapshotV2, name: str,

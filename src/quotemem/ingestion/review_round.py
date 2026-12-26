@@ -35,7 +35,7 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence, Set
 from dataclasses import dataclass, field, replace
 from types import MappingProxyType
-from typing import Any, Final, Protocol, get_args, runtime_checkable
+from typing import Any, Final, Literal, Protocol, get_args, runtime_checkable
 
 from quotemem.core.add_read_view import (
     AddReadView,
@@ -72,6 +72,7 @@ from quotemem.core.extraction_context import ExtractContextV2
 from quotemem.core.extraction_output import NameKind
 from quotemem.core.forget_match import direct_user_tie, negated, word_ties
 from quotemem.core.forget_reword import change_parts, existence_of, separate_assignments
+from quotemem.core.judge_confirmation import undenied
 from quotemem.core.judge_output import JudgeV8
 from quotemem.core.judge_structure import ended_parts, explicit_correction, one_replacement
 from quotemem.core.neighbor_snapshot import NEAR_NAME, NeighborSnapshotV1, RevisesRouteV1
@@ -968,22 +969,55 @@ def relations(prepared: PreparedMemberV1, judged: JudgedMemberV1, *,
             if item.target in by_handle}
 
 
+@dataclass(frozen=True, slots=True)
+class RestatedV1:
+    """What the judge named for the vote on repeats, of one member (`restated`).
+
+    Attributes:
+        tombstones: The forgotten facts it read the member as stating, by object id.
+        groups: The quotes that speak of the member, by support group.
+    """
+
+    tombstones: frozenset[str]
+    groups: tuple[tuple[QuoteSpanV1, ...], ...]
+
+
 def told_again(prepared: PreparedMemberV1, judged: JudgedMemberV1, *,
                bind: ContentBinder) -> frozenset[str]:
     """The tombstones the member's standing verdict found ``told_again``, by object id: only
     ones its nomination issued as told after (``relearned``), so acceptance's own check holds
     here too."""
+    return _tombstones(prepared, judged, "told_again", bind=bind) & frozenset(
+        prepared.nomination.relearned)
+
+
+def _tombstones(prepared: PreparedMemberV1, judged: JudgedMemberV1,
+                read: Literal["told_again", "restates"], *, bind: ContentBinder) -> frozenset[str]:
+    """The issued tombstones the member's standing verdict ``read`` so, by object id."""
     judgment = judged.judgment
     verdict = None if judgment is None else judgment.verdict
     if verdict is None:
         return frozenset()
     handles = assign_handles(prepared.nomination, bind)
-    told = frozenset(prepared.nomination.relearned)
     by_handle = {handles[make_handle_key("forgotten", item.record.object_id)]:
-                 item.record.object_id for item in prepared.nomination.tombstones
-                 if item.record.object_id in told}
+                 item.record.object_id for item in prepared.nomination.tombstones}
     return frozenset(by_handle[entry.tombstone] for entry in verdict.tombstones
-                     if entry.verdict == "told_again" and entry.tombstone in by_handle)
+                     if entry.verdict == read and entry.tombstone in by_handle)
+
+
+def restated(prepared: PreparedMemberV1, judged: JudgedMemberV1, *,
+             bind: ContentBinder) -> RestatedV1 | None:
+    """What the member's standing verdict names for the vote on repeats (``repeat_check``): the
+    tombstones it read ``restates``, with the quotes that speak of the member, stating it or
+    contradicting it; None when it named none or no quote speaks of it."""
+    stones = _tombstones(prepared, judged, "restates", bind=bind)
+    if not stones or judged.judgment is None or judged.judgment.verdict is None:
+        return None
+    member = prepared.nomination.member
+    groups = tuple(tuple(member.quotes[index] for index in group) for group, support in zip(
+        member.groups, judged.judgment.verdict.group_support, strict=True)
+        if support != "insufficient")
+    return RestatedV1(stones, groups) if groups else None
 
 
 def siblings(nomination: NominationV1) -> frozenset[PositionKey]:
@@ -1135,7 +1169,7 @@ def _target(target: NominatedTargetV1, handles: Mapping[HandleKey, str],
 
 def resolution_member(
     prepared: PreparedMemberV1, judged: JudgedMemberV1 | None, view: AddReadView, *,
-    bind: ContentBinder, denied: bool = False,
+    bind: ContentBinder, denied: bool = False, repeat_vote: bool = False,
 ) -> ResolutionMemberV1:
     """Build one member's resolution input from its nomination and judge outcome.
 
@@ -1155,6 +1189,8 @@ def resolution_member(
         bind (ContentBinder): The workspace's keyed binder (handles).
         denied (bool): A vote found that it states a forgotten fact, whatever the judge
             says of it (``repeat_check``).
+        repeat_vote (bool): Such a vote decides alone: the judge's own ``restates`` denies
+            nothing.
 
     Returns:
         ResolutionMemberV1: The member as ``resolve`` reads it.
@@ -1184,6 +1220,8 @@ def resolution_member(
         verdict = judged.judgment.verdict
         if verdict is None:
             settled = "review_unavailable"
+        elif repeat_vote:
+            verdict = undenied(verdict)
     # Only a correction's wait ends. A member that is not one carries the code
     # only as the duplicate of an unresolved correction and resolves on its verdict.
     settle = (verdict is not None and prepared.pending is not None and prepared.pending.settles
@@ -2193,12 +2231,16 @@ class RoundCommitInputsV1:
             of quiet and unreviewed re-entered members, and expiries.
         members: Every component member's commit input, by position.
         mints: The round's get-or-create keys.
+        restated: What the judge named for the vote on repeats (`restated`), by position;
+            empty where no vote runs.
     """
 
     plan: ResolutionPlanV1
     rejection: tuple[RejectionEntryV1, ...]
     members: dict[PositionKey, ComponentMemberV1]
     mints: dict[str, MintV1]
+    restated: Mapping[PositionKey, RestatedV1] = field(
+        default_factory=dict[PositionKey, RestatedV1])
 
 
 def _resting(
@@ -2228,6 +2270,7 @@ def round_commit_inputs(
     denied: Mapping[PositionKey, tuple[QuoteSpanV1, ...]] = MappingProxyType({}),
     rests: Mapping[PositionKey, Mapping[QuoteSpanV1, tuple[QuoteSpanV1, ...]]] = (
         MappingProxyType({})),
+    repeat_vote: bool = False,
 ) -> RoundCommitInputsV1:
     """Turn one prepared, judged round into `commit_round`'s inputs.
 
@@ -2263,6 +2306,8 @@ def round_commit_inputs(
         denied: The members a vote found stating a forgotten fact, each with the spans its
             rejection withholds (``repeat_check``).
         rests: What each other member keeps of a quote that holds some of those spans.
+        repeat_vote: That vote alone denies a member; what the judge read as a forgotten
+            fact is only named for it (`restated`).
 
     Returns:
         RoundCommitInputsV1: The plan, rejection entries, component members and mints.
@@ -2295,7 +2340,7 @@ def round_commit_inputs(
     members = [
         *context_members,
         *(resolution_member(item, outcomes.get(item.position_key), view, bind=bind,
-                            denied=item.position_key in denied)
+                            denied=item.position_key in denied, repeat_vote=repeat_vote)
           for item in prepared.members if not item.expire),
     ]
     directed: dict[PositionKey, PreparedMemberV1] = {}
@@ -2369,8 +2414,11 @@ def round_commit_inputs(
                                              candidate_id=rows.get(key),
                                              withheld=denied.get(
                                                  key, resolutions[key].withheld)))
+    named = {} if not repeat_vote else {
+        key: found for key, outcome in outcomes.items()
+        if (found := restated(prepared.member(key), outcome, bind=bind)) is not None}
     return RoundCommitInputsV1(plan, tuple(sorted(rejection, key=lambda entry: entry.order)),
-                               members, keys)
+                               members, keys, named)
 
 
 # Round 2 ----------------------------------------------------------------------

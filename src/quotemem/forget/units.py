@@ -35,7 +35,7 @@ from quotemem.core.forget_consent import (
     ItemRef,
 )
 from quotemem.core.forget_detail import EN_PLAIN, choice_number
-from quotemem.core.forget_left import value_candidates, verb_stem
+from quotemem.core.forget_left import in_longer_name, value_candidates, verb_stem
 from quotemem.core.forget_match import (
     HONORIFIC,
     chain_ties,
@@ -156,6 +156,10 @@ class CandidateRow:
     correction or an update replaced: never one that a supplement or a merge only extended."""
     earlier_quotes: tuple[QuoteSpanV1, ...] = ()
     """What those earlier versions quote."""
+    wrong: tuple[QuoteSpanV1, ...] = ()
+    """Where the messages tell a mistake that the statement itself calls wrong
+    (``candidate_rows.corrected_words``): the words that go with the memory. An earlier version
+    that it does not name is voted by itself."""
     replaces: tuple[str, ...] = ()
     """The memories this row's versions ended or revised, by link."""
     around: tuple[tuple[QuoteSpanV1, str], ...] = field(default=(), repr=False)
@@ -805,7 +809,8 @@ class _Builder:
         # the head cannot also take them when the votes leave that version alone.
         if row.earlier and replaced_part(row.statement) is None:
             own = subtract_spans(own, subtract_spans(row.earlier_quotes, row.quotes))
-        self._add(number, row, PART_WHOLE, None, (*own, *more))
+        repeated = subtract_spans(row.wrong, (*row.quotes, *row.earlier_quotes))
+        self._add(number, row, PART_WHOLE, None, (*own, *repeated, *more))
         # Without a correction the statement it corrected would come back as if it had
         # never been wrong, so both go.
         for memory_id, revision_id in row.corrects:
@@ -1119,7 +1124,7 @@ def name_offers(
             row.statement, names=dict.fromkeys(named, tie), values=())
         after = reworded[0] if reworded is not None else None
         if after is None:
-            after = existence_of(row.statement)
+            after = existence_of(row.statement, named)
         digest = None if after is None else statement_digest(after)
         if digest is not None and digest not in said:
             said.add(digest)
@@ -1144,6 +1149,11 @@ def _names_borne(rows: Iterable[CandidateRow]) -> dict[str, set[str]]:
         if len(bearers) == 1:
             names = {name for name in (*row.names, *row.labels) if token_seq(name)}
             if names:
+                # The memory that says who he is may write in full the name kept short:
+                # "Tilda Voskin is the user's boss." of a stored "Tilda".
+                given = tied_name(row.statement)
+                if given and any(shows(given[1], name) for name in names):
+                    names.add(given[1])
                 borne.setdefault(next(iter(bearers)), set()).update(names)
     return borne
 
@@ -1169,7 +1179,7 @@ def _name_wording(
     """A wording the store can reproduce from a name, its tie or a named member."""
     if _only_name(now, after, forms, ties):
         return True
-    if member_removed(now, after) in forms or after == existence_of(now):
+    if member_removed(now, after) in forms or after == existence_of(now, forms):
         return True
     # A namesake may keep the name and lose only the denial about the other bearer.
     for name in forms:
@@ -1248,10 +1258,16 @@ def _of_the_tie(
     when that fact quotes only the words following the name."""
     if len(ties) != 1:
         return None
-    (tie,), (name, *others) = ties, sorted(names, key=len, reverse=True)
+    full = {name for name in names if not any(
+        name != other and shows(other, name) for other in names)}
+    # A tie in place of half a name would leave the other half: "The user's boss Voskin".
+    if any(in_longer_name(row.statement, *found.span()) for name in full
+           for found in value_pattern(name).finditer(row.statement)):
+        return None
+    (tie,), (name, *others) = ties, sorted(full, key=len, reverse=True)
     left = row.statement.removeprefix(name)
-    if (named and not others and left.startswith(" ") and not shows(tie + left, name)
-            and _same_mention(row, name, named)):
+    if (named and not others and left.startswith(" ") and _same_mention(row, name, named)
+            and not any(shows(tie + left, form) for form in names)):
         return tie[:1].upper() + tie[1:] + left
     if not cut or not all(any(
             token_contained(form, text) or misspelt_in(text, form) for text in row.quote_texts)
@@ -1259,7 +1275,8 @@ def _of_the_tie(
         return None
     relation = user_tie((name, tie))
     if relation is None:
-        return None if others or left == row.statement or shows(left, name) else tie + left
+        return None if others or left == row.statement or any(
+            shows(left, form) for form in names) else tie + left
     titled = {match.group() for name in names for match in re.finditer(
         HONORIFIC + re.escape(name), row.statement)} or names
     told = reworded_statement(

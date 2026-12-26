@@ -1,6 +1,6 @@
 [project]
 name = "quotemem"
-version = "0.6.6"
+version = "0.6.7"
 description = "QuoteMem: auditable agent memory with quoted evidence, versioned supersession and forgetting"
 readme = "README.md"
 license = "MIT"

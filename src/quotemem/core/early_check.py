@@ -30,7 +30,7 @@ import re
 import secrets
 import unicodedata
 from collections import Counter
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import Annotated, Any, Final, Literal
 
@@ -38,6 +38,7 @@ from pydantic import Field, StrictBool
 
 from quotemem.core.common_words import COMMON_WORDS, FUNCTION_WORDS
 from quotemem.core.extraction_output import AdvertisedRequest
+from quotemem.core.statement import token_seq
 from quotemem.store.metadata import StrictModel
 
 EARLY_CHECK_SCHEMA_ID: Final = "early-check-v2"
@@ -522,6 +523,17 @@ def letter_scripts(text: str) -> Counter[str]:
 def beyond_latin(text: str) -> bool:
     """Whether ``text`` holds a letter of a script other than Latin (`letter_scripts`)."""
     return any(script != _SCRIPTS[0] for script in letter_scripts(text))
+
+
+def in_another_script(statement: str, quotes: Iterable[str]) -> bool:
+    """Whether the quotes of a statement in Latin letters are in another script and hold no word
+    of it: it is a translation, and comparing its words with theirs says nothing."""
+    def latin(text: str) -> set[str]:
+        return {token for token in token_seq(text) if token.isalpha() and not beyond_latin(token)}
+
+    quoted = " ".join(quotes)
+    return bool(told := latin(statement)) and beyond_latin(quoted) and told.isdisjoint(
+        latin(quoted))
 
 
 def _fold(word: str) -> str:

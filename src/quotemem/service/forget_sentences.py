@@ -18,12 +18,13 @@ withholds a byte.
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Final, Protocol
 
 from quotemem.core.forget_pick import MAX_FORGET_CANDIDATES, PART
-from quotemem.core.recall_agent import request_sentences
+from quotemem.core.recall_agent import content_terms, request_sentences
 from quotemem.core.statement import statement_digest, token_seq
 from quotemem.forget.request_record import UnitV1
 
@@ -98,6 +99,38 @@ def _pages[T](rows: Sequence[T]) -> list[Sequence[T]]:
             for start in range(0, len(rows), MAX_FORGET_CANDIDATES)]
 
 
+def _nearest(
+    texts: Sequence[str], rows: Sequence[CandidateRow],
+) -> list[list[list[Sequence[CandidateRow]]]]:
+    """For each sentence the rows in the order they are asked about: steps of pages, a step
+    being asked at once.
+
+    A row is near by the words the sentence shares with its statement and with the words it
+    quotes (a memory is stored in English, whatever was said), a word that few of the rows hold
+    counting for more: of a hundred "kayak trip" rows the number tells them apart. A sentence
+    that shares no word with any row has no nearest one, so all of them are one step, as is one
+    page.
+    """
+    if len(rows) <= MAX_FORGET_CANDIDATES:
+        return [[_pages(rows)] for _ in texts]
+    terms = [content_terms(" ".join((row.statement, *row.quote_texts))) for row in rows]
+    held = Counter(term for some in terms for term in some)
+    ordered: list[list[list[Sequence[CandidateRow]]]] = []
+    for text in texts:
+        said = content_terms(text)
+        near = [sum(1 / held[term] for term in said & some) for some in terms]
+        ordered.append([_pages(rows)] if not any(near) else [
+            [page] for page in _pages([rows[at] for at in sorted(
+                range(len(rows)), key=lambda at: -near[at])])])
+    return ordered
+
+
+def _quotes(row: CandidateRow, span: QuoteSpanV1) -> bool:
+    """Whether the row is made of words of this sentence."""
+    return any(quote.evidence_id == span.evidence_id and quote.byte_start < span.byte_end
+               and span.byte_start < quote.byte_end for quote in row.quotes)
+
+
 def _told(pick: ForgetPickV1) -> set[int]:
     """The candidates a pick says tell the target or a part of it."""
     return {*pick.targets, *(i for i, role in enumerate(pick.roles) if role in ("same_fact", PART))}
@@ -161,18 +194,31 @@ class SentencePick:
         """Which rows each picked sentence tells: the same pick with the sentence as target.
 
         With one row to go with, a sentence that tells the asked fact still has to tell the
-        row's: the row can be there for a name alone.
+        row's: the row can be there for a name alone. Of more rows than one pick takes, the
+        nearest to the sentence are asked about first (`_nearest`), and the next ones only while
+        a pick names one that is not made of this sentence (`_quotes`): a hundred trips would
+        otherwise be a thousand picks.
         """
-        jobs = [(entry, page) for entry in picked for page in _pages(rows)]
         of_row: dict[str, dict[QuoteSpanV1, None]] = {}
         placed: set[QuoteSpanV1] = set()
-        for ((span, text), page), pick in zip(jobs, self._ask(
-                [(text, [row.statement for row in page]) for (_, text), page in jobs]),
-                strict=True):
-            for i in _told(pick):
-                if self.veto(text, page[i].statement) is None:
-                    of_row.setdefault(page[i].memory_id, {})[span] = None
-                    placed.add(span)
+        waiting: list[tuple[QuoteSpanV1, str, list[list[Sequence[CandidateRow]]]]] = [
+            (span, text, steps) for (span, text), steps in zip(
+            picked, _nearest([text for _, text in picked], rows), strict=True)]
+        while waiting:
+            jobs = [(at, page) for at, (_, _, steps) in enumerate(waiting) for page in steps[0]]
+            further: set[int] = set()
+            for (at, page), pick in zip(jobs, self._ask(
+                    [(waiting[at][1], [row.statement for row in page]) for at, page in jobs]),
+                    strict=True):
+                span, text, _ = waiting[at]
+                for i in _told(pick):
+                    if self.veto(text, page[i].statement) is None:
+                        of_row.setdefault(page[i].memory_id, {})[span] = None
+                        placed.add(span)
+                        if not _quotes(page[i], span):
+                            further.add(at)
+            waiting = [(span, text, steps[1:]) for at, (span, text, steps) in enumerate(waiting)
+                       if at in further and len(steps) > 1]
         return PickedSentences(
             {memory_id: tuple(found) for memory_id, found in of_row.items()},
             tuple(entry for entry in picked if entry[0] not in placed))

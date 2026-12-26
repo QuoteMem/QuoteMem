@@ -887,9 +887,14 @@ class OwnerRounds:
             raise stopped[0]
         return result
 
-    @staticmethod
+    def _votes(self, owner: RoundSession) -> bool:
+        """Whether the vote on repeats alone decides what states a forgotten fact, and the
+        judge only names it: where the user can teach a forgotten fact again (`relearns`).
+        Elsewhere the judge's ``restates`` refuses it for good."""
+        return self.repeats is not None and relearns(owner.policy)
+
     def _inputs(
-        owner: RoundSession, result: OwnerRound, prepared: RoundPreparationV1,
+        self, owner: RoundSession, result: OwnerRound, prepared: RoundPreparationV1,
         outcome: ExtractionOutcome, view: AddReadView,
         told: Told | None = None,
     ) -> RoundCommitInputsV1:
@@ -900,6 +905,7 @@ class OwnerRounds:
             weights=_weights(owner.policy), candidates=result.candidates,
             context=result.context, kind_bound=agent_release(owner.policy),
             request_ranges=outcome.request_ranges, denied=told.repeats, rests=told.rests,
+            repeat_vote=self._votes(owner),
         )
 
     def _refuse_repeats(
@@ -1035,7 +1041,7 @@ class OwnerRounds:
             for member in prepared.review:
                 self.observe(member.input, view)
         if prepared.review:
-            vote = self.repeats is not None and relearns(owner.policy)
+            vote = self._votes(owner)
             stage: JudgeStage | TargetedJudgeStage = JudgeStage(
                 records, judge_provider(owner.policy, owner.watched(self.provider),
                                         repeat_vote=vote),
@@ -1045,12 +1051,12 @@ class OwnerRounds:
                 output_bound=AGENT_OUTPUT_TOKENS if agent_release(owner.policy)
                 else BATCHED_OUTPUT_TOKENS, written=True,
                 forgotten=_forgotten_reads(view, writer, owner.embedder,
-                                           list(prepared.review)))
+                                           list(prepared.review)), repeat_vote=vote)
             if gate is not None and lean is not None and lean_records is not None:
                 stage = TargetedJudgeStage(stage, JudgeStage(
                     lean_records, LeanLocalJudge(repeat_vote=vote), binding=lean,
-                    bind=writer.bind_content,
-                    owner_run_id=owner.run_id), gate)
+                    bind=writer.bind_content, owner_run_id=owner.run_id,
+                    repeat_vote=vote), gate)
             result.judged = {item.position_key: item
                              for item in stage.review(list(prepared.review), result.round)}
             result.requests = stage.requests

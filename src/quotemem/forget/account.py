@@ -30,7 +30,7 @@ from typing import Final, Literal, Protocol
 from quotemem.core.entities import QuoteSpanV1
 from quotemem.core.forget import AccountState, ForgetAccountV1, TopicSearchV1
 from quotemem.core.forget_consent import VOTE_ASKED, VOTE_NOT_ASKED, EffectAnswer
-from quotemem.core.forget_receipts import ForgetChangedV1, StayV1, sentence_count
+from quotemem.core.forget_receipts import ForgetChangedV1, StayV1
 from quotemem.core.placement import Says, Words
 from quotemem.core.query import ScopeV1
 from quotemem.core.statement import token_seq
@@ -102,6 +102,10 @@ class View(Protocol):
 
     def said(self, spans: Sequence[QuoteSpanV1]) -> Sequence[tuple[QuoteSpanV1, str]]: ...
 
+    def counted(self, spans: Sequence[QuoteSpanV1]) -> tuple[int, int]:
+        """How many sentences the words lie in, and how many messages."""
+        ...
+
     def given(self, scope: ScopeV1, memory_ids: Sequence[str]) -> Mapping[str, Head]: ...
 
     def pool(self, scope: ScopeV1) -> Sequence[Head]: ...
@@ -118,6 +122,7 @@ class Account:
         stop: Why nothing, or not everything, happened.
         changed: What a reader finds otherwise; None where the store has not said it.
         sentences: The sentences whose words were withheld, without the request's own.
+        messages: How many messages those sentences are in.
         left: The places that stay open, each with why.
         kept: The places the votes refused or the person did not pick.
         unread: Open places beyond those ``left`` has room for.
@@ -137,6 +142,7 @@ class Account:
     """The store refused every change it was asked for."""
     checking: bool = False
     search: TopicSearchV1 | None = None
+    messages: int = 0
 
     def __post_init__(self) -> None:
         """A search that may still find something limits what a write or a sweep can certify."""
@@ -166,7 +172,8 @@ class Account:
             state, stop, record.changed, record.reply_sentences,
             (*record.left, *(left_span(span, unread=True) for span in record.unseen)),
             record.kept, record.unread if state != ASKS else 0, record.state == FAILED,
-            record.checking, record.topic.search if record.topic else None)
+            record.checking, record.topic.search if record.topic else None,
+            record.reply_messages)
 
     @classmethod
     def found(cls, leads: LeftOpen, search: TopicSearchV1 | None = None) -> Account:
@@ -179,7 +186,8 @@ class Account:
                    search=search)
 
     @classmethod
-    def joined(cls, accounts: Sequence[Account], own: Iterable[QuoteSpanV1] = ()) -> Account:
+    def joined(cls, accounts: Sequence[Account], view: View,
+               own: Iterable[QuoteSpanV1] = ()) -> Account:
         """The account of one selection that was confirmed in several lists. A list whose
         every row had gone with an earlier one adds nothing, and a sentence two of them hid
         words of is one. ``own`` are the bytes of the request itself."""
@@ -191,17 +199,26 @@ class Account:
         stop = LeftOpen().joined(*(LeftOpen(stop=account.stop) for account in accounts)).stop
         each = [account.changed for account in accounts if account.changed is not None]
         changed = reduce(ForgetChangedV1.joined, each) if each else None
+        sentences, messages = (
+            (sum(account.sentences for account in accounts),
+             sum(account.messages for account in accounts)) if changed is None else
+            view.counted(subtract_spans(changed.withheld, own)))
         return cls(accounts[0].state if len(states) == 1 else PARTLY, stop, changed,
-                   sum(account.sentences for account in accounts) if changed is None else
-                   sentence_count(subtract_spans(changed.withheld, own)), left, kept,
+                   sentences, left, kept,
                    max(account.unread for account in accounts),
                    checking=any(account.checking for account in accounts),
-                   search=TopicSearchV1.told(account.search for account in accounts))
+                   search=TopicSearchV1.told(account.search for account in accounts),
+                   messages=messages)
 
     @property
     def words_only(self) -> bool:
         """It took words of messages and no memory, nor an earlier version of one."""
         return self.changed is not None and self.changed.words_only
+
+    @property
+    def no_memory(self) -> bool:
+        """It is done and took no memory. Words of messages may have gone."""
+        return self.status() == "nothing_matched" or self.complete and self.words_only
 
     @property
     def complete(self) -> bool:
@@ -217,8 +234,8 @@ class Account:
         """The account as a reply carries it."""
         changed = self.changed
         return ForgetAccountV1(
-            state=self.state, reason=self.reason, sentences=self.sentences, unread=self.unread,
-            search=self.search,
+            state=self.state, reason=self.reason, sentences=self.sentences,
+            messages=self.messages, unread=self.unread, search=self.search,
             gone=[] if changed is None else list(changed.taken),
             reworded=[] if changed is None else list(changed.reworded),
             left=list(dict.fromkeys(place.remain for place in self.left)),
@@ -277,14 +294,15 @@ class Account:
         if not gone:
             return self.again(leads, view, scope, checking=checking)
         before = self.changed or ForgetChangedV1()
-        hidden = [span for place in gone if (span := place.span)]
+        hidden = tuple(span for place in gone if (span := place.span))
+        was, now = view.counted(before.withheld), view.counted((*before.withheld, *hidden))
         return replace(
             self, state=PARTLY if self.state == NOTHING else self.state,
             stop=None if self.state == NOTHING and self.stop != UNFINISHED else self.stop,
             changed=before.joined(ForgetChangedV1(
                 taken=tuple(place.memory_id for place in gone if place.memory_id),
-                withheld=tuple(hidden))),
-            sentences=self.sentences + sentence_count(subtract_spans(hidden, before.withheld)),
+                withheld=hidden)),
+            sentences=self.sentences + now[0] - was[0], messages=self.messages + now[1] - was[1],
             kept=tuple(place for place in self.kept if place not in gone)).again(
                 leads, view, scope, checking=checking)
 
@@ -296,13 +314,13 @@ class Account:
             return "failed"
         return PARTLY if self.reason == UNFINISHED else "left" if units else NOTHING
 
-    def status(self, *, words_match: bool = False) -> StatusWord:
-        """The older word of a reply. ``forgotten`` is said of memories: where only words of
-        messages went the word is ``nothing_matched``, unless ``words_match``."""
+    def status(self) -> StatusWord:
+        """The older word of a reply. Whether memories went or words of messages alone is in
+        its counts."""
         if self.state == ASKS:
             return "which_one"
         if self.state == FORGOTTEN:
-            return "nothing_matched" if self.words_only and not words_match else "forgotten"
+            return "forgotten"
         if self.search and self.search.near:
             return "incomplete"
         return "incomplete" if self.state == PARTLY or self.reason in (
@@ -501,12 +519,13 @@ def close(
     beyond = record.unread + max(0, len(open_places) - MAX_UNITS)
     why = LeftOpen(stop=_unanswered(record)).joined(LeftOpen(stop=stop)).stop
     did = not asks and (bool(taken) or _changed(record, own))
+    sentences, messages = view.counted(_hidden(record, taken, own) if did else ())
     clean = not open_places and not beyond and why is None and not checking
     account = Account(
         ASKS if asks else (FORGOTTEN if clean else PARTLY) if did else NOTHING, why, record.changed,
-        _sentences(record, taken, own) if did else 0, open_places[:MAX_UNITS],
+        sentences, open_places[:MAX_UNITS],
         tuple(kept.values())[:MAX_UNITS], beyond, failed, checking,
-        record.topic.search if record.topic else None)
+        record.topic.search if record.topic else None, messages)
     if account.state == NOTHING and record.answer is not None and not record.answer.numbers:
         # The person has just read what they leave.
         return replace(account, stop=DECLINED, kept=())
@@ -664,12 +683,13 @@ def _changed(record: ForgetRequestV1, own: Sequence[QuoteSpanV1]) -> bool:
         or subtract_spans(changed.withheld, own))
 
 
-def _sentences(record: ForgetRequestV1, taken: Collection[int],
-               own: Sequence[QuoteSpanV1]) -> int:
+def _hidden(record: ForgetRequestV1, taken: Collection[int],
+            own: Sequence[QuoteSpanV1]) -> Sequence[QuoteSpanV1]:
+    """The words of messages that went, without the request's own."""
     if record.changed is not None:
-        return sentence_count(subtract_spans(record.changed.withheld, own))
-    return sentence_count(span for unit in record.units if unit.item is None
-                          and unit.n in taken for span in unit.sources)
+        return subtract_spans(record.changed.withheld, own)
+    return [span for unit in record.units if unit.item is None and unit.n in taken
+            for span in unit.sources]
 
 
 def _answered(record: ForgetRequestV1) -> tuple[Set[int], Set[int]]:

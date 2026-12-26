@@ -2465,11 +2465,20 @@ def _lost_beside(groups: Sequence[_Group], context: ExtractionContext) -> bool:
     for quote in (quote for group in groups for quote in group.quotes
                   if quote.source.fresh and quote.source.attribution.authenticated_self):
         rows = context.request_parses.get(quote.source.source_id, ())
-        within = [row for row in rows if (row.refuses or row.hidden)
-                  and row.start <= quote.char_start and quote.char_end <= row.end]
-        if (rows and not within) or any(
-                low < quote.char_end and quote.char_start < high
-                for row in within if row.refuses for low, high in _news(quote.source.text, row)):
+        text = quote.source.text
+        # One quote can span several requests. Only whitespace may separate them.
+        through = quote.char_start
+        for row in sorted(rows, key=lambda part: part.start):
+            if not (row.refuses or row.hidden) or row.end <= quote.char_start:
+                continue
+            if row.start >= quote.char_end:
+                break
+            if text[through:row.start].strip() or row.refuses and any(
+                    low < quote.char_end and quote.char_start < high
+                    for low, high in _news(text, row)):
+                return True
+            through = max(through, row.end)
+        if rows and text[through:quote.char_end].strip():
             return True
     return False
 

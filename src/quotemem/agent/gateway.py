@@ -965,7 +965,8 @@ def add_report(
           counts a memory the same Add's complete forget removed, such as the record of a
           forget request; null when the items are unknown;
         - ``forgets``: one entry per in-chat forget request the Add carried out: ``request`` (the
-          user's words as extracted), ``status`` (``forgotten``, ``nothing_matched``,
+          user's words as extracted), ``status`` (``forgotten``, of memories or of words
+          in messages alone, as its counts say, ``nothing_matched``,
           ``pending``, or ``not_done`` with a ``message`` when it did not run because its
           values could not be hidden first: say it again), ``forgotten`` (memories),
           ``withheld_spans`` (the sentences in which words are hidden, those the forgotten

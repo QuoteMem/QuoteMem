@@ -1494,9 +1494,10 @@ class AddController:
                     break
                 if self._is_allowance_ended(scope, ticket.owner_run_id) or (
                     self._read_stop_cause(ticket.owner_run_id) is not None
-                ):
+                ) or self._lease_owner(scope) != ticket.owner_run_id:
                     # A retired owner refuses every submission until it is
-                    # resumed; the outer pass recovers it.
+                    # resumed; the outer pass recovers it. One whose lease a forget
+                    # cancelled never is: the outer pass admits the next owner.
                     break
                 generation = writer.mutex.progress_generation
                 writer.mutex.wait_for_progress(
@@ -1883,13 +1884,16 @@ class AddController:
 
     # Scope state ---------------------------------------------------------------------------
 
-    def _finalize_active(self, scope: ScopeV1) -> bool:
+    def _lease_owner(self, scope: ScopeV1) -> str | None:
+        """The owner that holds or prepares the scope's cycle; None between two cycles."""
         raw = self._ready.writer.get_control(f"lease:finalize:{scope.scope_id}")
-        if raw is None:
-            return False
-        return isinstance(
-            ControlRowV1.model_validate(raw).value, PreparingFinalizeLeaseV1 | HeldFinalizeLeaseV1,
-        )
+        lease = None if raw is None else ControlRowV1.model_validate(raw).value
+        if isinstance(lease, PreparingFinalizeLeaseV1 | HeldFinalizeLeaseV1):
+            return lease.owner_run_id
+        return None
+
+    def _finalize_active(self, scope: ScopeV1) -> bool:
+        return self._lease_owner(scope) is not None
 
     def _scope_unavailable(self, scope: ScopeV1) -> bool:
         """Recognize a durable scope quarantine or actual scoped privacy ownership."""

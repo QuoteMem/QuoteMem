@@ -652,9 +652,10 @@ _ZH_ASKING: Final = re.compile(
     r"^\s*(?:请|麻烦|帮我|你|把)*(?:忘[掉记了]|删[掉除了]|[去清]掉|别记得?)")
 _GIVEN_ASKED: Final = (
     re.compile(rf"{_GIVEN}['\u2019]s\s+(?:(?:first|last|full)\s+)?name{_END}"),
-    re.compile(rf"[Tt]he\s+(?:(?:first|last|full)\s+)?name\s+of\s+{_GIVEN}{_END}"),
+    re.compile(rf"[Tt]he\s+(?:(?:first|last|full)\s+)?name\s+(?:of\s+)?{_GIVEN}{_END}"),
     re.compile(r"(?P<given>[A-Za-z][A-Za-z'\u2019-]*(?: [A-Za-z][A-Za-z'\u2019-]*)?"
-               rf"|(?:(?![的我你他她它们])[\u4e00-\u9fff]){{2,4}})\s*的?(?:名字|全名){_ZH_END}"),
+               r"|(?:(?![的我你他她它们]|[这那]个?(?:名字|全名))[\u4e00-\u9fff]){2,4})"
+               rf"\s*(?:的|[这那]个?)?(?:名字|全名){_ZH_END}"),
 )
 """A request naming the one whose name it asks by that name alone (`given_request`)."""
 _BARE_GIVEN = r"[A-Z][\w'\u2019-]*(?: [A-Z][\w'\u2019-]*)?"
@@ -699,7 +700,8 @@ def prohibits_forget(text: str) -> bool:
 
 def given_request(words: str) -> NameRequest | None:
     """A request to forget the name of someone it names by that name alone, with no tie:
-    "forget Ben's name", "忘掉Emma的名字", "Emma的名字", "忘掉志强的名字"; None
+    "forget Ben's name", "forget the name Ben", "忘掉Emma的名字", "Emma的名字", "忘掉志强的
+    名字", "忘掉志强这个名字"; None
     for any other, a request naming a tie included (`name_request`)."""
     text = _ZH_ASKING.sub("", _ASKING.sub("", words.strip(), count=1), count=1).strip()
     given = next((m["given"] for p in _GIVEN_ASKED if (m := p.fullmatch(text))), None)

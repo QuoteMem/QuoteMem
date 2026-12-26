@@ -6,7 +6,8 @@ an Add kept apart under the same name. What names them goes with the forget, so 
 before the write (`who_was_asked`) and looked for after it (`names_left`).
 
 Both only read, call no model and take nothing. What they find is named in the reply. A name
-somebody else may bear is offered and never counted as this person's.
+somebody else may bear is offered and never counted as this person's. What the person told
+only after the request (`told_later`) is none of it.
 
 ``service.forget_rescan`` calls both around every carry-out (``service.forget_after``).
 """
@@ -20,12 +21,15 @@ from typing import TYPE_CHECKING
 from quotemem.core.entities import given_naming
 from quotemem.core.forget_match import asks_name, command_body, nickname_request
 from quotemem.core.forget_reword import shows
+from quotemem.core.recall_agent import request_sentences
+from quotemem.core.run_inputs import MESSAGE_ROLE_USER
 from quotemem.core.statement import token_contained, token_seq
 from quotemem.core.written_names import misspelt_in
 from quotemem.decide.policy import is_refused
 from quotemem.forget.parse import command_objects
 from quotemem.forget.request_record import (
     DROP_ASIDE,
+    PERSON,
     REWORD,
     ForgetRequestV1,
     rows_refused,
@@ -38,6 +42,7 @@ from quotemem.service.forget_evidence import readable_pieces
 from quotemem.service.forget_messages import MESSAGE
 
 if TYPE_CHECKING:
+    from quotemem.core.entities import QuoteSpanV1
     from quotemem.core.query import ScopeV1
     from quotemem.service.forget_person import PersonRecord, ToldSentence
     from quotemem.service.forget_statement import StatementForget
@@ -85,6 +90,40 @@ class NamesLeft:
 
 
 NOBODY = Asked()
+
+
+def told_later(forget: StatementForget, scope: ScopeV1,
+               record: ForgetRequestV1) -> dict[str, tuple[QuoteSpanV1, ...]]:
+    """The standing memories that the person told only after a request, each with its quotes: in
+    a later message, or in a later sentence of the one that asks. They stay, and so does every
+    word of them; a sentence that no memory quotes tells nothing of its own."""
+    bound, place = record.said.received_seq, record.said.evidence
+    asked_to = max((end for _, end in record.in_message(record.asked)), default=None)
+    if record.origin != PERSON or not bound or place is None or asked_to is None:
+        return {}
+
+    def later(quote: QuoteSpanV1) -> bool:
+        part = forget._writer.get_row("evidence", quote.evidence_id)
+        if part is None or part["role"] != MESSAGE_ROLE_USER:
+            return False
+        if (part["session_id"], part["request_id"]) != place[:2]:
+            return part["ingested_commit_seq"] > bound
+        if part["ordinal"] != place[2]:
+            return part["ordinal"] > place[2]
+        text, base = part["text"], part["byte_start"]
+        ends = (base + len(text[:end].encode()) for _, end in request_sentences(text))
+        return quote.byte_start >= next((end for end in ends if end >= asked_to), asked_to)
+
+    return {memory_id: tuple(head.quote_spans) for memory_id, head in forget._stored(scope)
+            if head.quote_spans and all(map(later, head.quote_spans))}
+
+
+def outside(spans: Iterable[QuoteSpanV1],
+            later: Mapping[str, Sequence[QuoteSpanV1]]) -> list[QuoteSpanV1]:
+    """The ``spans`` that lie in no quote of what was told ``later``."""
+    return [span for span in spans if not any(
+        quote.evidence_id == span.evidence_id and quote.byte_start <= span.byte_start
+        and span.byte_end <= quote.byte_end for quotes in later.values() for quote in quotes)]
 
 
 def who_was_asked(
@@ -170,12 +209,17 @@ def names_kept(
         and not shows(unit.after or "", name) for unit in gone))
 
 
-def names_left(forget: StatementForget, scope: ScopeV1, asked: Asked) -> NamesLeft:
-    """What a reader still finds of the people a request took, after the write."""
+def names_left(forget: StatementForget, scope: ScopeV1, asked: Asked,
+               later: Mapping[str, Sequence[QuoteSpanV1]]) -> NamesLeft:
+    """What a reader still finds of the people a request took, after the write, but for what the
+    person told ``later``."""
     people = asked.whole | asked.named
     memories = [row.memory_id for row in forget._person_rows(scope, asked.records, asked.whole)]
-    messages = [span.evidence_id for span in forget._person_spans(scope, asked.records, people)]
-    messages += forget._told_left(scope, asked.records, people, asked.told)
+    messages = [span.evidence_id for span in outside(
+        forget._person_spans(scope, asked.records, people), later)]
+    messages += forget._told_left(scope, asked.records, people, [
+        told for told in asked.told
+        if not told.quoted or any(memory_id not in later for memory_id, _, _ in told.quoted)])
     if asked.apart:
         memories += [row.memory_id for row in forget._held_due(
             scope, (), asked.whole, recorded=asked.apart)[1]]
@@ -199,8 +243,9 @@ def names_left(forget: StatementForget, scope: ScopeV1, asked: Asked) -> NamesLe
             scope, asked.spellings, set(asked.renames)).items():
         messages.append(message)
         matches |= dict.fromkeys(words)
-    return NamesLeft((*_memories(forget, scope, memories), *_messages(forget, messages)),
-                     tuple(matches))
+    return NamesLeft((*_memories(forget, scope, [
+        memory_id for memory_id in memories if memory_id not in later]),
+        *_messages(forget, messages)), tuple(matches))
 
 
 def _memories(forget: StatementForget, scope: ScopeV1,

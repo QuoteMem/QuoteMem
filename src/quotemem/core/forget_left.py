@@ -45,6 +45,7 @@ from quotemem.core.forget_reword import (
     forgotten_values,
     is_code,
     kind_word,
+    lone_characters,
     named_part,
     year_at,
 )
@@ -670,6 +671,12 @@ def asked_fact(request: str) -> str:
     return _FACT_LEAD.sub("", without_ask(ask_clause(request)), count=1).strip(" .\u3002")
 
 
+def field_words(asked: str) -> str:
+    """What asks for a detail names it by, without the question word: "I paid" of "what I
+    paid"."""
+    return _DETAIL_ASK.sub("", asked, count=1)
+
+
 def states_fact(request: str) -> bool:
     """Whether a request's ask (`ask_clause`) states a fact ("forget that I sing in a choir",
     the Han "forget that I work at ..."), not only the thing it asks to forget ("forget the
@@ -711,6 +718,14 @@ def _local_part(word: str, address: str) -> bool:
     long one is read in one pass."""
     local = re.search(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]*$", address.partition("@")[0])
     return local is not None and word.casefold() == local.group().casefold()
+
+
+def asked_characters(request: str) -> frozenset[str]:
+    """The things a Han request names with one character each ("梨" of "忘掉梨。", "猫" and "狗"
+    of "把猫和狗忘掉吧"). What only points at something ("忘掉这事") names none."""
+    found = _HAN_OBJECT.match(request)
+    value = (found["moved"] or found["object"] or "").strip() if found else ""
+    return frozenset() if value.startswith(("这", "那")) else lone_characters(value)
 
 
 def _han_object(request: str) -> str | None:
@@ -1023,7 +1038,7 @@ def code_shown(value: str, text: str) -> bool:
     return False
 
 
-def _in_longer_name(text: str, start: int, end: int) -> bool:
+def in_longer_name(text: str, start: int, end: int) -> bool:
     """Whether the word at ``text[start:end]`` is part of a longer name: another capitalized
     word right before it that is no title or sentence opener ("Ada" of "Ada Okonkwo"; not
     "Prof." of "Prof. Hartigan" nor "When" of "When Hartigan retired"), or one right after it
@@ -1040,11 +1055,11 @@ def _in_longer_name(text: str, start: int, end: int) -> bool:
 def _whole(value: str, text: str) -> list[re.Match[str]]:
     """Where ``text`` shows a capitalized Latin ``value`` as whole words as written (an
     apostrophe either way: "O\u2019Neill" for "O'Neill"), a value of one word only where it
-    stands alone, not inside a longer name (`_in_longer_name`)."""
+    stands alone, not inside a longer name (`in_longer_name`)."""
     body = re.sub("['\u2019]", "['\u2019]", r"\s+".join(re.escape(part) for part in value.split()))
     return [found for found in re.finditer(
         rf"(?<![\w'\u2019]){body}(?!\w)(?!['\u2019][{_UPPER}])", text)
-            if len(value.split()) > 1 or not _in_longer_name(text, *found.span())]
+            if len(value.split()) > 1 or not in_longer_name(text, *found.span())]
 
 
 def value_shown(value: str, text: str) -> bool:

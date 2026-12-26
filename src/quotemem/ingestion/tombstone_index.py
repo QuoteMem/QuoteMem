@@ -9,6 +9,7 @@ the owner's callbacks before calling ``close``; no index enters RecallSnapshot.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from functools import partial
 from itertools import batched
 from typing import Any, Final
 
@@ -17,6 +18,7 @@ from pydantic import ValidationError
 from quotemem.core.add_read_view import TombstoneRecord
 from quotemem.core.entities import is_sealed_statement
 from quotemem.core.errors import QuoteMemError
+from quotemem.core.forgotten_names import tie_of
 from quotemem.core.query import ScopeV1
 from quotemem.core.semantic import ScopeKind
 from quotemem.ingestion.relearn import only_names
@@ -58,6 +60,8 @@ class TombstoneIndex:
     def load(
         cls, reader: IndexedReader, scope: ScopeV1, *, sequence: Callable[[], int],
         check: Callable[[], None], seal: WithheldSeal, runs: RunRows | None = None,
+        stated: Callable[[str], bool] = lambda _tombstone: False,
+        with_message: Callable[[str], bool] = lambda _tombstone: False,
     ) -> TombstoneIndex:
         """Stream a complete scope in 1,024-row chunks and verify its sequence.
 
@@ -73,6 +77,11 @@ class TombstoneIndex:
             runs: Reads the forget Runs, for an owner that asks what was told after them
                 (``TombstoneRecord.ran``) or sends a statement (``TombstoneRecord.thing``);
                 None for one that does neither.
+            stated: Whether a tombstone, by its id, says that its words are what a memory said
+                (``forget_values.memory_said``); given with ``runs``.
+            with_message: Whether the deletion of a message left a tombstone, by its id
+                (``forget_values.went_with_message``), for an owner that reads the names the
+                forgets took (``TombstoneRecord.with_message``).
 
         Returns:
             A fully loaded index implementing ``TombstoneSource``.
@@ -88,7 +97,8 @@ class TombstoneIndex:
         index = cls(scope, current, sequence=sequence, check=check)
         try:
             rows: list[TombstoneRecord] = []
-            for chunk in batched(index._stream(reader, seal, runs), TOMBSTONE_CHUNK_SIZE):
+            for chunk in batched(
+                    index._stream(reader, seal, runs, stated, with_message), TOMBSTONE_CHUNK_SIZE):
                 for row in chunk:
                     key = (row.entity_id, row.statement_digest)
                     if key in index._keys:
@@ -105,6 +115,8 @@ class TombstoneIndex:
 
     def _stream(
         self, reader: IndexedReader, seal: WithheldSeal, runs: RunRows | None,
+        stated: Callable[[str], bool],
+        with_message: Callable[[str], bool],
     ) -> Iterator[TombstoneRecord]:
         query = TombstoneRows(scope_kind=self.scope_kind, scope_id=self.scope_id)
         after: str | None = None
@@ -141,7 +153,10 @@ class TombstoneIndex:
                     time_granularity=row.time_granularity, embedding=tuple(row.embedding),
                     embedding_space=row.embedding_space, tombstone_seq=row.tombstone_seq,
                     created_at=row.created_at, ran=None if run is None else run["created_at"],
-                    thing=run is not None and only_names(run, row.statement),
+                    thing=run is not None and only_names(
+                        run, row.statement, partial(stated, row.object_id)),
+                    with_message=tie_of(row.statement) is not None and with_message(
+                        row.object_id),
                 )
             if len(page) < MAX_PAGE_SIZE:
                 return

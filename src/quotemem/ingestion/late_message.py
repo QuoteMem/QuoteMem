@@ -12,9 +12,10 @@ from __future__ import annotations
 import re
 import time
 from bisect import bisect_left, bisect_right
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from difflib import SequenceMatcher
+from functools import partial
 from operator import itemgetter
 from typing import TYPE_CHECKING, Any, Final
 
@@ -36,7 +37,14 @@ from quotemem.core.forget_match import (
     ties,
 )
 from quotemem.core.forget_reword import code_ranges, code_spans, is_code, year_at
-from quotemem.core.forgotten_names import occurrences, tie_of
+from quotemem.core.forgotten_names import (
+    bearer_of,
+    naming_statement,
+    occurrences,
+    still_said,
+    tie_of,
+    user_tie,
+)
 from quotemem.core.privacy import clause_words, fact_terms, leads, naming_value
 from quotemem.core.readability import WITHHELD_MARKER
 from quotemem.core.readmission import is_readmission
@@ -65,8 +73,9 @@ from quotemem.ingestion.relearn import asserts, only_names
 from quotemem.ingestion.resend_lexicon import asserts_personal_fact
 from quotemem.store.entity_ops import TxnRows
 from quotemem.store.forget_admission import value_phrases
-from quotemem.store.forget_values import stored_forms
+from quotemem.store.forget_values import memory_said, stored_forms, went_with_message
 from quotemem.store.indexed import TombstoneRows
+from quotemem.store.said_names import name_bearers, said_about
 from quotemem.store.withheld_bytes import opened_tombstone, original_text
 
 if TYPE_CHECKING:
@@ -249,6 +258,8 @@ class _Taken:
     names: frozenset[str]
     """Other names, and a detail of one word that the forget cut out. They go wherever they
     stand, and nothing else with them."""
+    given: frozenset[str]
+    """Names a memory gave. They stay where the list goes on saying them (`still_said`)."""
     codes: tuple[str, ...]
     values: tuple[tuple[NeedleKind, str], ...]
 
@@ -425,15 +436,16 @@ def _names_a_thing(text: str, start: int, end: int) -> bool:
         low < end and start < high for low, high in sum_ranges(text))
 
 
-def _taken(statement: str, run: Mapping[str, Any] | None, cuts: Sequence[_Cut]) -> _Taken:
-    """What a forgotten statement, and what its forget (``run``) withheld, show by themselves.
+def _taken(statement: str, cuts: Sequence[_Cut], *, topic: bool,
+           with_message: bool = False) -> _Taken:
+    """What a forgotten statement, and what its forget withheld (``cuts``), show by themselves.
 
-    A statement can only name what to forget ("the old address"). A sentence with these words
-    tells nothing yet, and only what the person themself told counts. Where the run took the
-    answer and none of the question's words, the question tells nothing but the names in it.
+    A statement can only name what to forget (``topic``: "the old address"). A sentence with
+    these words tells nothing yet, and only what the person themself told counts. Where the
+    forget took the answer and none of the question's words, the question tells nothing but the
+    names in it.
     """
     asked, _, answered = statement.partition(" — ")
-    topic = run is not None and only_names(run, asked)
     question, stated, answer = asked, clause_words(asked), _words(answered)
     others = [cut.words for cut in cuts if _words(cut.words) != answer]
     if answer and len(others) < len(cuts) and not any(
@@ -461,13 +473,20 @@ def _taken(statement: str, run: Mapping[str, Any] | None, cuts: Sequence[_Cut]) 
         for clause in _withheld_clauses(cut, statement):
             whole = topic and len(fact_terms(clause)) >= RESTATE_TERMS
             (facts if whole else told).add(_words(clause))
-    given = tie_of(question)
-    names = {given[0] if given is not None else naming_value(question.strip()),
+    tied = tie_of(question)
+    names = {tied[0] if tied is not None else naming_value(question.strip()),
              *(request.given for request in name_request(question))}
     sources = [asked, answered, *(cut.words for cut in cuts if topic and cut.user)]
     # One Han character is part of too many words to be anybody's name by itself.
     names = {name for name in names if name and (
         len(tokens := token_seq(name)) > 1 or tokens and not own_token(tokens[0]))}
+    # A naming memory can itself serve as the tombstone of the requested name.
+    # A relationship or a deleted message alone gives no such scope.
+    given = frozenset(name for name in names
+                      if not topic and naming_statement(name) != statement)
+    if (not with_message and tied and tied[0] in names and not user_tie(tied)
+            and tied[1] != "the user"):
+        things.add(tied[0])
     if topic:
         # A request lists names ("Tamsin and Theo") or says whose they are ("my friend Tamsin").
         listed = whole_object(probe(asked))
@@ -477,16 +496,25 @@ def _taken(statement: str, run: Mapping[str, Any] | None, cuts: Sequence[_Cut]) 
             things.add(who)
     return _Taken(
         frozenset(facts), frozenset(told), frozenset(things),
-        frozenset(names.union(named) - things),
+        frozenset(names.union(named) - things), given,
         tuple(dict.fromkeys(code for source in sources for code in _codes(source))),
         tuple(dict.fromkeys(
             (kind, value) for source in sources for kind, value in text_values(source)
             if kind is NeedleKind.SECRET or "@" in value)))
 
 
-def _said_again(taken: _Taken, text: str, *, user: bool) -> Iterator[tuple[int, int, bool]]:
+def _said_still(txn: TxnRows, stone: Mapping[str, Any], name: str) -> bool:
+    """Whether a name that a forgotten statement gave is told all the same (`still_said`)."""
+    bearer = bearer_of(stone["entity_id"], stone["about_entity_ids"], stone["statement"])
+    return still_said(name, bearer, partial(name_bearers, txn, by=stone["created_at"]),
+                      partial(said_about, txn, name=name),
+                      with_message=went_with_message(txn.writer, txn.scope_id, stone["object_id"]))
+
+
+def _said_again(taken: _Taken, text: str, *, user: bool, stands: Callable[[str], bool],
+                ) -> Iterator[tuple[int, int, bool]]:
     """Where a text of the ``user`` or of a reply shows a forgotten fact by itself, and whether
-    it tells the fact there."""
+    it tells the fact there. ``stands``: whether a name given in the fact is told all the same."""
     tokens = _tokens(text)
     words = [word for word, _, _ in tokens]
     sentence = request_sentences(text)
@@ -506,12 +534,15 @@ def _said_again(taken: _Taken, text: str, *, user: bool) -> Iterator[tuple[int, 
             # A clause that says nothing else goes with its closing mark.
             start, end = whole.get((at, last), (tokens[at][1], tokens[last][2]))
             yield start, end, _asserted(text, sentence, start, end)
-    for thing in taken.things:
-        for start, end in occurrences(thing, text):
-            yield _told_of(thing, text, sentence, start, end, user=user)
-    for name in taken.names:
-        for start, end in occurrences(name, text):
-            yield start, end, False
+    for name in taken.things | taken.names:
+        places = occurrences(name, text)
+        if places and name in taken.given and stands(name):
+            continue
+        for start, end in places:
+            if name in taken.things:
+                yield _told_of(name, text, sentence, start, end, user=user)
+            else:
+                yield start, end, False
     for code in taken.codes:
         for start, end in code_spans(code, text):
             if _names_a_thing(text, start, end):
@@ -602,7 +633,11 @@ def forgotten_ranges(writer: Writer, scope: str, request: AddRequestV1,
         opened = opened_tombstone(writer, stone)
         assert opened is not None
         statement = opened["statement"]
-        taken = _taken(statement, run, cuts)
+        taken = _taken(
+            statement, cuts, topic=run is not None and only_names(
+                run, statement, partial(memory_said, writer, scope, stone["object_id"])),
+            with_message=bool(tie_of(statement)) and went_with_message(
+                writer, scope, stone["object_id"]))
         for i, cut in copies:
             # A detail cut out of what the person still tells is nothing to decide on.
             if cut.asserted and _words(cut.words) in taken.facts or any(
@@ -610,7 +645,8 @@ def forgotten_ranges(writer: Writer, scope: str, request: AddRequestV1,
                 reviews[i, cut.start, cut.end] = statement_digest(statement)
         for i, text in old.items():
             again = list(_said_again(
-                taken, text, user=request.messages[i].role == MESSAGE_ROLE_USER))
+                taken, text, user=request.messages[i].role == MESSAGE_ROLE_USER,
+                stands=partial(_said_still, txn, opened)))
             if forms is not None and not different_action(forms, statement, text):
                 again += ((start, end, False)
                           for start, end in translated_ranges([(forms, statement)], text))

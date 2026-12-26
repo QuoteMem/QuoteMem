@@ -21,9 +21,9 @@ rest. The journal is for backup and rebuild within the same release:
   erased), and when it ended, which the journal names as ``retired`` so a rebuild
   ends it again at the same point of the replay. A range a memory still active
   also quotes is left out and counted (``ambiguous_retired``). For a user who has a
-  forget, the quoted ranges of each memory still active and its statement's digest,
-  which the journal names as ``held`` so a rebuild's safety pass keeps what the store
-  kept.
+  forget, the quoted ranges of each memory still shown, as current or as past, and its
+  statement's digest, which the journal names as ``held`` so a rebuild's forgets keep what
+  the store kept.
 
 The privacy-data switch, as a start of the service would find it (``core.settings``), decides
 what the export shows, as it decides what every answer of the service shows
@@ -99,8 +99,9 @@ from quotemem.agent.secrets import REDACTION, SecretMatcher
 from quotemem.agent.settings import no_store
 from quotemem.core.clock import computer_ms, now_ms
 from quotemem.core.controls import AddReviewV1, ForgetSeriesV1
-from quotemem.core.entities import EndedV1, SourceRole, is_sealed_statement
+from quotemem.core.entities import USER, EndedV1, SourceRole, is_sealed_statement
 from quotemem.core.errors import QuoteMemError
+from quotemem.core.forgotten_names import bearer_of
 from quotemem.core.platform_files import (
     OWNER_LOCK_NAME,
     exclusive_owner,
@@ -139,7 +140,7 @@ _TOMBSTONE_COLUMNS: Final = (
     "object_id", "scope_kind", "scope_id", "statement", "forget_run_id", "tombstone_seq",
     "created_at", "embedding", "embedding_space",
 )
-_TOMBSTONE_OPTIONAL: Final = ("statement_digest",)
+_TOMBSTONE_OPTIONAL: Final = ("statement_digest", "entity_id", "about_entity_ids")
 _ENDED: Final[Mapping[str, Literal["update", "correct", "retract"]]] = {
     "superseded": "update", "corrected": "correct", "retracted": "retract",
 }
@@ -451,8 +452,9 @@ def _memory_ranges(
     words cannot tell the ended memory from the current one. A store without these
     tables has none.
 
-    A memory still active of a user with a tombstone (`_forgetting`) is held: its head's
-    quotes are returned with its statement's digest (``journal.held_digest``).
+    A memory of a user with a tombstone (`_forgetting`), active or ended, is held: its head's
+    quotes are returned with its statement's digest (``journal.held_digest``). A forget in a
+    rebuild reads the past ones too, and one that ended was current before.
     """
     tables = {name: _columns(connection, name) for name in (MEMORY_TABLE, REVISION_TABLE,
                                                              LINK_TABLE, EVIDENCE_TABLE)}
@@ -515,8 +517,8 @@ def _memory_ranges(
         'i."ended", i."history_from" '
         f'FROM "{MEMORY_TABLE}" AS i '
         f'JOIN "{REVISION_TABLE}" AS r ON r."object_id" = i."current_revision_id" '
-        'WHERE i."scope_kind" = ? AND i."lifecycle_state" IN (?, ?) ORDER BY i."object_id"',
-        ("active", "user", "active", "superseded"),
+        'WHERE i."scope_kind" = ? AND i."lifecycle_state" IN (?, ?, ?, ?) ORDER BY i."object_id"',
+        ("active", "user", "active", *_ENDED),
     )
     for scope, memory, active, raw, end, floor in cast(
             Iterator[tuple[str, str, bool, object, object, int | None]], cursor):
@@ -539,10 +541,9 @@ def _memory_ranges(
             removed.setdefault(source[:3], []).append(JournalRemovedV1(
                 memory_id=memory, history_from=floor,
                 end_at=None if end is None else EndedV1.model_validate(_json(end))))
-        if not active:
-            continue
         for _, key, start, stop, _ in spans:
-            current.setdefault(key, []).append((start, stop))
+            if active:
+                current.setdefault(key, []).append((start, stop))
             if digest is not None:
                 held.setdefault(key, []).append((start, stop, digest, floor))
     states = tuple(_ENDED)
@@ -836,15 +837,19 @@ def _vector(raw: object) -> tuple[float, ...]:
 
 
 def _tombstone_vectors(
-    connection: sqlite3.Connection, row: Mapping[str, Any], seal: Callable[[], WithheldSeal],
+    connection: sqlite3.Connection, row: Mapping[str, Any], seal: Callable[[], WithheldSeal], *,
+    stated: bool, statement: str,
 ) -> ForgottenVectors:
-    """What a tombstone row kept besides its statement: its vector and space, and the value
-    vectors of its Control (``store.forget_values``), opened with the store's key."""
+    """What a tombstone row kept besides its statement: its vector and space, the value
+    vectors of its Control (``store.forget_values``), opened with the store's key, and whether
+    its words are what a memory said: its Control says so, or its forget took a memory
+    (``stated``)."""
     scope, tombstone = cast(str, row["scope_id"]), cast(str, row["object_id"])
     stored = connection.execute(
         f'SELECT "value" FROM "{CONTROL_TABLE}" WHERE "key" = ?',
         (values_key(scope, tombstone),)).fetchone()
     space, values, forms = "", (), None
+    with_message = False
     if stored is not None:
         decoded = _json(stored[0])
         if not isinstance(decoded, dict):
@@ -853,13 +858,27 @@ def _tombstone_vectors(
         space, opened = opened_values(seal(), scope, tombstone, data)
         forms = opened_forms(seal(), scope, tombstone, data)
         values = tuple(tuple(value) for value in opened)
+        stated = stated or bool(data.get("stated"))
+        with_message = bool(data.get("with_message"))
+    about = cast(list[str], _json(row.get("about_entity_ids")) or [])
+    bearer = bearer_of(row.get("entity_id", USER), about, statement)
     return ForgottenVectors(_vector(row["embedding"]), cast(str, row["embedding_space"]),
-                            values, space, forms)
+                            values, space, forms, stated, with_message, bearer)
+
+
+def _memory_forgets(connection: sqlite3.Connection) -> frozenset[str]:
+    """The Runs of the forgets that took a memory by its id."""
+    if not _columns(connection, RUN_TABLE):
+        return frozenset()
+    return frozenset(run for run, in connection.execute(
+        f'SELECT "object_id" FROM "{RUN_TABLE}" WHERE "run_kind" = ? AND "target_kind" = ?',
+        ("forget", "memory")))
 
 
 def _forgets(
     connection: sqlite3.Connection, users: Mapping[str, str], seal: Callable[[], WithheldSeal],
 ) -> list[Forget]:
+    took = _memory_forgets(connection)
     operations: dict[tuple[str, str], tuple[int, dict[str, ForgottenVectors]]] = {}
     for row in _rows(
         connection, TOMBSTONE_TABLE, _TOMBSTONE_COLUMNS, _TOMBSTONE_OPTIONAL,
@@ -873,7 +892,8 @@ def _forgets(
         if is_sealed_statement(statement, cast(str, row.get("statement_digest", ""))):
             statement = seal().open_statement(key[0], cast(str, row["object_id"]), statement)
         if statement and statement not in statements:
-            statements[statement] = _tombstone_vectors(connection, row, seal)
+            statements[statement] = _tombstone_vectors(
+                connection, row, seal, stated=key[1] in took, statement=statement)
         operations[key] = (min(at, int(row["created_at"])), statements)
     return [
         Forget(users[scope], at, tuple(statements), tuple(statements.values()))

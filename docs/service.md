@@ -508,6 +508,7 @@ restart. `message` is worded for each reply, from the user's current list.
 | `reason` | Why nothing, or not everything, happened: `nothing_matched`, `refused` (what looked close was read as something else), `held` (it was read as meant, and a rule kept it because more could go with it), `undecided` (the readings did not agree), `unfinished` (a step could not be completed; ask again), `unclear` (beside `choices`: the answer did not say for sure which lines it picks), `declined` (the message after the question picked no line that takes anything) or `expired` (the question was no longer open, so its answer took nothing). A place that nobody read for want of room is no `unfinished` step: it is in `left` as `unchecked` |
 | `gone`, `reworded` | The memory ids no read shows any more, and those that now read otherwise |
 | `sentences` | How many sentences have words hidden, without the request's own |
+| `messages` | How many messages those sentences are in. When only words of messages went, `message` says that no memory was forgotten and names this number |
 | `left` | What can still be read, or was not checked, in the form of `remains`. Beside `choices`: what may be meant too and no line takes, `protected` where a line would take words that stay |
 | `kept` | What shows the asked words and stays, because it was read as something else, the user did not pick it, or it only gives the date of what went as the date of another fact |
 | `unread` | How many places are still open beyond those listed in `left` |
@@ -1165,6 +1166,8 @@ the handle in `conversation` alongside `schema_version: 1`, `user_id`,
 A memory in `affected` with `effect` set to `requoted` keeps its statement and
 its independent support elsewhere. The preview includes no message text.
 Send the returned `confirmation` unchanged to `/memory/forget/confirm`.
+The same words in another conversation stay, because you did not ask to delete them:
+`said_elsewhere` in the answer counts those conversations, and the message says so.
 An import skips that user's forgotten conversation and counts its turns under
 `skipped.forgotten_conversation` in the preview and the job totals.
 

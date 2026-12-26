@@ -68,6 +68,7 @@ from quotemem.core.forget_match import (
     Exclusion,
     asks_name,
     exclusion,
+    given_request,
     nickname_request,
     probe,
 )
@@ -1604,7 +1605,11 @@ class StatementPrepare(StatementForgetBase):
     def people_apart(self, scope: ScopeV1, statement: str, *, whole: bool) -> tuple[str, ...]:
         """The people one asked name belongs to when the request does not say which
         (`_alternatives`), by entity id; nothing for a request that means one of them. What a
-        memory calls somebody no fact names counts like a given name."""
+        memory calls somebody no fact names counts like a given name. "The name Omar" means
+        the same people as "Omar", whose name alone is asked for."""
+        given = given_request(statement)
+        if given and given.given:
+            statement = given.given
         person = _bare_bearer(statement)
         if not (whole or person) or asks_name(statement):
             return ()

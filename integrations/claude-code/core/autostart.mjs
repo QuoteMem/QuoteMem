@@ -62,7 +62,7 @@ import { lockOwned, readJson, releaseLock, tryLock, writeFileAtomic } from './lo
 import { DIRECT_START_FILE, alive, bootTime, homeDir, hostName, ownerGone, powershellEnv, powershellPath, processIdentity, recordOutlived, spawnDetached, timeLeft, windowsStartLimit } from './proc.mjs';
 
 /** The service release these plugins start; check_package.mjs keeps it equal to package.json. */
-export const SERVICE_RELEASE = '0.6.6';
+export const SERVICE_RELEASE = '0.6.7';
 /** Where `quotemem serve` listens unless told otherwise (the service's DEFAULT_PORT). */
 export const DEFAULT_PORT = 28765;
 /** The service URL when nothing else names one. */

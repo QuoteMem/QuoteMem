@@ -12,13 +12,14 @@ what needs no review, using indexed lookups only:
    tombstone and its judge decides whether those words tell the fact again;
 2. a ``p_mem`` head with the same digest, primary and about set that already cites
    every located span leaves it unchanged ``restatement_satisfied``, when it
-   asks for no revision; otherwise (2b) an active memory with that digest,
-   primary and about set whose head fails ``p_ver``, a sibling a forget left
-   without a usable group, gains the position's groups as new support
-   (``merged_support``, a ``merge``): independent new support makes it readable
-   again, and only the new groups render, so nothing withheld does. Its head is
-   never shown to a provider; a later position restoring the same memory in the
-   owner is that position's duplicate;
+   asks for no revision. So does, in the ``agent`` mode, a memory that says the name of a
+   forgotten bare naming told again from before its forget (`_names_again`). Otherwise
+   (2b), an active memory with that digest, primary and about set whose head fails
+   ``p_ver``, a sibling a forget left without a usable group, gains the position's
+   groups as new support (``merged_support``, a ``merge``): independent new support
+   makes it readable again, and only the new groups render, so nothing withheld does.
+   Its head is never shown to a provider; a later position restoring the same memory in
+   the owner is that position's duplicate;
 3. a position equal to an earlier one (the duplicate criteria across the
    owner's units, or an in-reply merge) is that one's duplicate: its groups
    join the representative's before review when they fit, else it is
@@ -89,6 +90,7 @@ from quotemem.core.forgotten_names import (
     without_set_aside,
 )
 from quotemem.core.identity import canonical_json
+from quotemem.core.naming_syntax import bare_naming
 from quotemem.core.proposal import Concern
 from quotemem.core.recall_agent import sentences
 from quotemem.core.relearn import Forgotten, after, group_told, relearned
@@ -261,6 +263,27 @@ def _holds(head: MemoryRecord, fact: AdmittedFact, primary: str, about: set[str]
     )
 
 
+def _names_again(fact: AdmittedFact, view: AddReadView) -> tuple[str, MemoryRecord] | None:
+    """Whose name a forgotten bare naming ("A person is named Ann.") gives that a message from
+    before its forget says again, and a memory that still says it. The naming went with the
+    message that told it, and the name did not (`forgotten_names`): it is no news, and nothing
+    of the message goes."""
+    named = bare_naming(fact.statement)
+    stones = [] if named is None else [record for record in view.tombstones()
+                                       if record.statement_digest == fact.statement_digest]
+    if named is None or not stones or any(told_after(
+            (group_told(((view.evidence(span.evidence_id), span.byte_start, span.byte_end)
+                         for span in group), asserts) for group in fact.groups),
+            stone.created_at, stone.ran) for stone in stones):
+        return None
+    bearers = {entity.entity_id for entity in view.entities_by_name(name_norm(named[1]))}.union(
+        filter(None, (bearer_of(stone.entity_id, stone.about_entity_ids, stone.statement)
+                      for stone in stones))) - {USER}
+    return next(((bearer, record) for record in view.heads() for bearer in record.head.anchors
+                 if bearer in bearers
+                 and occurrences(named[1], record.head.snapshot.statement)), None)
+
+
 def settle(units: Sequence[UnitFacts], view: AddReadView, *, owner_run_id: str,
            relearn: bool = False, parts: Sequence[str] = ()) -> Settlement:
     """Settle an owner's admitted positions at the settlement pin.
@@ -356,6 +379,14 @@ def settle(units: Sequence[UnitFacts], view: AddReadView, *, owner_run_id: str,
             # A naming of a name a forget took from its only bearer (`_without_forgotten_names`).
             settled[key] = settlement(key, "denied_by_forget", tombstone_id=refused[key])
             withheld.update((span_key(span), span) for span in fact.spans)
+            return
+        if relearn and (named := _names_again(fact, view)) is not None:
+            primaries[key], holder = named
+            settled[key] = settlement(
+                key, "restatement_satisfied", memory_id=holder.memory_id,
+                revision_id=holder.current_revision_id,
+            )
+            lifecycles[key] = holder.lifecycle_state
             return
         if tombstone is not None and relearn and told_after(
                 (group_told(((view.evidence(span.evidence_id), span.byte_start, span.byte_end)
@@ -477,6 +508,22 @@ def settle(units: Sequence[UnitFacts], view: AddReadView, *, owner_run_id: str,
     )
 
 
+def _taken_names(view: AddReadView) -> tuple[ForgottenName, ...]:
+    """The names that the scope's forgets took (`forgotten_names`)."""
+    def statements(entity: str) -> Iterable[tuple[str, str]]:
+        known = view.entity(entity) is not None
+        for record in view.heads():
+            if not known or entity in record.head.anchors:
+                yield record.head.snapshot.entity_id, record.head.snapshot.statement
+
+    records = {record.object_id: record for record in view.tombstones()}
+    return forgotten_names(
+        ((record.object_id, record.entity_id, record.about_entity_ids, record.statement)
+         for record in records.values()),
+        lambda name: (entity.entity_id for entity in view.entities_by_name(name_norm(name))),
+        statements, lambda tombstone: records[tombstone].with_message)
+
+
 def _without_forgotten_names(
     units: Sequence[UnitFacts], view: AddReadView, owner_run_id: str, parts: Sequence[str],
 ) -> tuple[list[UnitFacts], dict[PositionKey, AdmittedFact], dict[PositionKey, str],
@@ -522,10 +569,7 @@ def _without_forgotten_names(
     review then keeps it or not. A sentence of the user's in ``parts`` that no position
     quotes meets no cut: its occurrences are withheld on their own (``forgotten_names.unquoted``,
     ``Settlement.unquoted_cut``)."""
-    names = forgotten_names(
-        ((record.object_id, record.entity_id, record.about_entity_ids, record.statement)
-         for record in view.tombstones()),
-        lambda name: (entity.entity_id for entity in view.entities_by_name(name_norm(name))))
+    names = _taken_names(view)
     positions = [((owner_run_id, unit.unit_no, fact.position), unit.unit_no, fact)
                  for unit in units for fact in unit.facts]
     names = (*names, *_requested_names(positions, view, owner_run_id,
@@ -597,10 +641,7 @@ def _written_near_forgotten(
     Settlement refuses them ``denied_by_forget``: a fact kept as written is stored on an entity
     of its own, which no name rule ties to the one that bore the name, so "Bela had the baby."
     after a forget took the name Bella would show the name again under another spelling."""
-    names = forgotten_names(
-        ((record.object_id, record.entity_id, record.about_entity_ids, record.statement)
-         for record in view.tombstones()),
-        lambda name: (entity.entity_id for entity in view.entities_by_name(name_norm(name))))
+    names = _taken_names(view)
     found: dict[PositionKey, str] = {}
     for unit in units if names else ():
         for fact in unit.facts:
@@ -701,6 +742,12 @@ def _overlaps(span: QuoteSpanV1, other: QuoteSpanV1) -> bool:
         span.byte_start < other.byte_end and other.byte_start < span.byte_end)
 
 
+def _within(span: QuoteSpanV1, others: Iterable[QuoteSpanV1]) -> bool:
+    """Whether one of the other spans holds all of a span."""
+    return any(other.evidence_id == span.evidence_id and other.byte_start <= span.byte_start
+               and span.byte_end <= other.byte_end for other in others)
+
+
 def _carries(choice: EntityChoiceV1, name: ForgottenName) -> bool:
     """Whether a new entity carries a forgotten name, in its name or its descriptor, or an
     unresolved referent in its mention."""
@@ -743,6 +790,7 @@ class _NamePlan:
             (character offsets).
         spans: The same occurrences as byte spans, in the order of the offsets in ``held``.
         said: Each position's quoted sentences.
+        retaught: The user's words that give the name again (`without_retaught`).
     """
 
     name: ForgottenName
@@ -756,6 +804,7 @@ class _NamePlan:
     spans: tuple[QuoteSpanV1, ...]
     role: Callable[[EntityChoiceV1, int, str], Role]
     said: dict[PositionKey, str]
+    retaught: tuple[QuoteSpanV1, ...] = ()
 
     @staticmethod
     def of(name: ForgottenName, positions: Sequence[tuple[PositionKey, int, AdmittedFact]],
@@ -871,12 +920,10 @@ class _NamePlan:
         spans: list[QuoteSpanV1] = []
         offsets = (offset for part in self.held.values() for offset in part)
         for offset, span in zip(offsets, self.spans, strict=True):
-            if not any(own.evidence_id == span.evidence_id
-                       and own.byte_start <= span.byte_start and span.byte_end <= own.byte_end
-                       for own in quotes):
+            if not _within(span, quotes):
                 held.setdefault(span.evidence_id, []).append(offset)
                 spans.append(span)
-        return replace(self, held=held, spans=tuple(spans))
+        return replace(self, held=held, spans=tuple(spans), retaught=tuple(quotes))
 
     def _roles(self, key: PositionKey, fact: AdmittedFact) -> tuple[Role, ...]:
         """The roles of a position's anchors as they are now (an earlier name may have
@@ -973,7 +1020,8 @@ class _NamePlan:
             return self._refused(key, fact, ())
         if name.name.casefold() in names_of(fact.statement,
                                              (naming.name for naming in fact.naming)):
-            if self._relearned(fact, tombstone) or (key not in self.about and not hits):
+            if self._relearned(fact, tombstone) or self._given_again(fact) or (
+                    key not in self.about and not hits):
                 return fact, False, ()
             if name.name.casefold() in names_of(fact.statement):
                 return self._refused(key, fact, hits)
@@ -1087,6 +1135,17 @@ class _NamePlan:
             kept.append(piece)
         return kept
 
+    def _former(self, fact: AdmittedFact) -> bool:
+        """Whether the parse marks the name a former one of whom the fact names."""
+        return any(naming.name_kind == FORMER and name_norm(naming.name) == name_norm(
+            self.name.name) for naming in fact.naming)
+
+    def _given_again(self, fact: AdmittedFact) -> bool:
+        """Whether a naming quotes only words by which another fact gives the name again. "A
+        person is named Ann." of "I have a colleague called Ann." restates nothing by itself."""
+        return not self._former(fact) and all(
+            _within(span, self.retaught) for span in fact.spans)
+
     def _relearned(self, fact: AdmittedFact, tombstone: TombstoneRecord) -> bool:
         """The user's own later words give the name again: they restate the forgotten naming
         and give the name (`gives_name`); a sentence merely mentioning the name ("Anna called
@@ -1094,8 +1153,7 @@ class _NamePlan:
         request that only asked for the name (`_requested_names`), the user's dated words
         giving a name after it teach it again. A name the parse marks former ("she used to be
         called Clara and is now Mia") is set aside, never given again."""
-        if any(naming.name_kind == FORMER and name_norm(naming.name) == name_norm(self.name.name)
-               for naming in fact.naming):
+        if self._former(fact):
             return False
         told = [group_told(((self.view.evidence(span.evidence_id), span.byte_start,
                              span.byte_end) for span in group), asserts)

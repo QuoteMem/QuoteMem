@@ -375,7 +375,9 @@ class CloudService:
                 self.tick()
             except Exception as error:  # noqa: BLE001 - the scheduler never dies of a run
                 service_log.fault(service_log.Place.CLOUD, error)
-                self._failed(None, "cloud_run_failed", type(error).__name__, privacy=False)
+                # On a full disk the state cannot be written either: the next write holds it.
+                with contextlib.suppress(OSError):
+                    self._failed(None, "cloud_run_failed", type(error).__name__, privacy=False)
             self._wake.wait(self._tick_seconds)
             self._wake.clear()
 

@@ -9,11 +9,13 @@ show the name either.
 
 `forgotten_names` reads the names a forget took from the scope's tombstones: a non-user entity's
 naming or tie statement ("The user's cat is named bob.", "Priya is the user's manager.") whose
-name exactly one known entity bears. The extraction may anchor such a statement on the user
-first ("The user has a sister named Anna."); its tombstone is then the user's, and the one it
-names is the other entity it is about (`bearer_of`). A name another entity or the user also
-bears, a single Han character, and an alias ("Ben is also known as Benjamin") are none: those
-memories go on as before.
+name exactly one known entity bears and no memory of that one still says: a name that the user's
+list goes on showing ("Priya's car is a Fiat." after the conversation that told of "my partner
+Priya" was deleted) is not taken. The extraction may anchor such a statement on the user first
+("The user has a sister named Anna."); its tombstone is then the user's, and the one it names is
+the other entity it is about (`bearer_of`). A name another entity or the user also bears, a
+single Han character, and an alias ("Ben is also known as Benjamin") are none: those memories go
+on as before.
 
 For one such name, `occurrences` finds it in a text in each of its forms (`name_forms`; a Latin
 name as whole words, a capitalized one in Latin text as written or capitalized; a Han name as
@@ -392,15 +394,39 @@ def asked_name(words: str, told: Iterable[str]) -> str | None:
     for statement in told:
         for start, end in occurrences(words, statement):
             found = statement[start:end]
-            if (not latin_words(found) or name_words(found)) and (
-                    naming_statement(found) is not None):
+            if _reads_as_name(found) and naming_statement(found) is not None:
                 return found
     return None
+
+
+def _reads_as_name(words: str) -> bool:
+    """Whether words are written as a name is: "瑞金医院", "Priya", and not "the hospital", nor
+    the month of "moved to Oslo in May" (`written_names.name_words`)."""
+    return not latin_words(words) or bool(name_words(words))
+
+
+def still_said[Bearer: (str, str | None)](
+    name: str, bearer: Bearer, bearers: Callable[[str], Iterable[str]],
+    statements: Callable[[Bearer], Iterable[tuple[str, str]]], *, with_message: bool,
+) -> bool:
+    """A bearer can still be named by their own memories. Only a message deletion lets
+    another subject's memory speak for them. A rebuild may leave the bearer unknown."""
+    if not set(bearers(name)) <= {bearer}:
+        return True
+    if bearer is None and not with_message:
+        return False
+    return any(
+        _reads_as_name(statement[start:end])
+        for subject, statement in statements(bearer)
+        if subject == bearer or with_message
+        for start, end in occurrences(name, statement))
 
 
 def forgotten_names(
     tombstones: Iterable[tuple[str, str, Iterable[str], str]],
     bearers: Callable[[str], Iterable[str]],
+    statements: Callable[[str], Iterable[tuple[str, str]]],
+    with_message: Callable[[str], bool],
 ) -> tuple[ForgottenName, ...]:
     """The names the scope's forgets took, each from exactly one known entity.
 
@@ -409,13 +435,22 @@ def forgotten_names(
             statement)``, in ``object_id`` order.
         bearers: The active entities a name (its ``name_norm``'s source text) is readable
             on now, the user included.
+        statements: What the active memories about an entity say, each with the entity that
+            it is about first ("The user's sister Mei knows Priya.": Mei).
+        with_message: Whether a tombstone, by its ``object_id``, was left by the deletion of a
+            message or conversation (``forget_values.went_with_message``).
 
     Returns:
         One entry per name, by its first tombstone: a naming or tie statement (`tie_of`)
         of a non-user entity (`bearer_of`) whose name no other entity's tombstone gives and
-        no other entity bears now, and that is more than one Han character.
+        no other entity bears now, and that is more than one Han character. A name is not
+        taken while a memory of its bearer himself says it as a name (`_reads_as_name`): the
+        forget took one fact about him, and not who he is. One that went only with deleted
+        messages, which nobody asked to forget, is not taken while anybody's memory about him
+        says it. Where a forget asked, the tombstones of deleted messages do not count.
     """
     found: dict[str, list[ForgottenName]] = {}
+    asked: dict[str, list[ForgottenName]] = {}
     for object_id, entity_id, about, statement in tombstones:
         tied = tie_of(statement)
         bearer = bearer_of(entity_id, about, statement)
@@ -425,12 +460,15 @@ def forgotten_names(
         tokens = token_seq(name)
         if not tokens or (len(tokens) == 1 and own_token(tokens[0])):
             continue
-        found.setdefault(name.casefold(), []).append(
-            ForgottenName(bearer, name, tie, object_id))
+        given = ForgottenName(bearer, name, tie, object_id)
+        found.setdefault(name.casefold(), []).append(given)
+        if not with_message(object_id):
+            asked.setdefault(name.casefold(), []).append(given)
     return tuple(
-        entries[0] for _key, entries in sorted(found.items())
+        entries[0] for key, entries in sorted((found | asked).items())
         if len({entry.entity_id for entry in entries}) == 1
-        and set(bearers(entries[0].name)) <= {entries[0].entity_id})
+        and not still_said(entries[0].name, entries[0].entity_id, bearers, statements,
+                           with_message=key not in asked))
 
 
 def occurrences(name: str, text: str) -> list[tuple[int, int]]:

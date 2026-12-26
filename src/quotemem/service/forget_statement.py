@@ -338,6 +338,7 @@ from quotemem.core.forget_reword import (
     listed_values,
     member_removed,
     named_part,
+    only_denies,
     quoted_apposition,
     quoted_projections,
     replaced_values,
@@ -504,11 +505,13 @@ from quotemem.store.entity_ops import TxnRows
 from quotemem.store.erasure_gate import hold_generation
 from quotemem.store.forget_admission import (
     CLAUSE_COSINE,
+    CLAUSE_MARKS,
+    CONJUNCTS,
     DENSE_FLOOR,
     asks_colour,
     asks_modifier,
     cites_value,
-    echoes,
+    echo_clauses,
     names_another,
     names_apart,
     names_replaced,
@@ -535,7 +538,7 @@ from quotemem.store.forget_run import (
     own_name_terms,
     workspace_embedding,
 )
-from quotemem.store.forget_values import stored_values
+from quotemem.store.forget_values import memory_said, stored_values
 from quotemem.store.forget_wording import add_report_digest, update_targets
 from quotemem.store.indexed import (
     MAX_PAGE_SIZE,
@@ -764,6 +767,8 @@ class _Candidate:
     told_again: frozenset[str] = frozenset()
     """The tombstones the Add judge found the user told again after their forget
     (``MemorySnapshotV2.told_again``): a relearn check never takes the memory for them."""
+    restates: frozenset[str] = field(default=frozenset(), kw_only=True, compare=False)
+    """The tombstones the Add judge read a new fact as stating (``repeat_check.NewFactV1``)."""
 
     head: MemorySnapshotV2 | None = field(default=None, kw_only=True, compare=False, repr=False)
     """The snapshot it was read from, whose unit vector every reader shares."""
@@ -1775,9 +1780,11 @@ def _with_names(spans: Sequence[QuoteSpanV1], names: Sequence[QuoteSpanV1],
     return kept
 
 
-PICKS_AT_ONCE: Final = 128
+PICKS_AT_ONCE: Final = 32
 """How many picks of one round run at the same time. A request for hundreds of memories has
-thousands, and each is a thread that opens more for its votes."""
+hundreds, and each is a thread that opens more for its votes. All at once they wait for each
+other at the provider: at 128, a line that serves ten at a time kept some waiting past the
+time limit of a call, and each was paid for and asked again."""
 
 
 def _rounds[T](calls: Sequence[Callable[[], T]]) -> list[T]:
@@ -1817,14 +1824,9 @@ type _Picked = tuple[
     list[QuoteSpanV1]]
 
 
-_CLAUSE_MARKS: Final = re.compile(r"[,;，；、。！？!?\n]|\.(?=\s|$)")
-_CONJUNCTS: Final = re.compile(r"\s+(?:and|but|while|whereas)\s+|[和并而且但]", re.IGNORECASE)
-"""What joins two conjuncts of one clause, each read on its own as an echo (``_echoes``)."""
-
-
 def one_clause(text: str) -> bool:
     """Whether no mark or conjunct cuts a text into clauses."""
-    return _CLAUSE_MARKS.search(text) is None and _CONJUNCTS.search(text) is None
+    return CLAUSE_MARKS.search(text) is None and CONJUNCTS.search(text) is None
 
 
 def _key(span: QuoteSpanV1) -> tuple[str, int, int]:
@@ -3775,7 +3777,7 @@ _GAVE_UP: Final = re.compile(
     r"卖|辞|离开|搬走|搬离|搬出|退掉|退了|"
     r"\b(?:sold|traded in|left|quit|gave up|got rid of|moved out of)\b", re.IGNORECASE)
 """What tells that a value was given up, never that one was taken up ("换了一辆", "got a")."""
-_CHANGE_CUT: Final = re.compile(_CLAUSE_MARKS.pattern + r"|\s+(?:and|but|then)\s+", re.IGNORECASE)
+_CHANGE_CUT: Final = re.compile(CLAUSE_MARKS.pattern + r"|\s+(?:and|but|then)\s+", re.IGNORECASE)
 
 
 def _given_up(text: str, low: int, high: int, gone: Sequence[str], stated: Sequence[str],
@@ -3908,7 +3910,7 @@ def _naming_clauses(span: QuoteSpanV1, text: str, statements: Sequence[str], *,
     old = any(old_value(statement) is not None or _OLD_ASKED.search(statement)
               for statement in statements)
     values = [*statements, *forgotten]
-    for end in [*(match.start() for match in _CLAUSE_MARKS.finditer(text)), len(text)]:
+    for end in [*(match.start() for match in CLAUSE_MARKS.finditer(text)), len(text)]:
         clause = text[start:end]
         lead = start + len(clause) - len(clause.lstrip())
         body = clause.strip()
@@ -5563,7 +5565,7 @@ class StatementForget(StatementChat, StatementPrepare, StatementRescan, Statemen
                 # a primary school" would still tell which school of "实验小学" for "忘掉我女儿在
                 # 哪个学校上学"; "works at a company" tells no more than "哪家公司".
                 found = None
-            existence = existence_of(text) if given else None
+            existence = existence_of(text, given) if given else None
             tie = next(iter(given.values()), "")
             # The one the tie names is kept only when no other memory tells of it ("The user
             # has a cat and a dog." beside "The user's dog is named 豆豆."), or when another
@@ -8163,8 +8165,11 @@ class StatementForget(StatementChat, StatementPrepare, StatementRescan, Statemen
         pick = pick_targets(statement, [text for _, text in pieces], sender, rounds=_rounds,
                             minimal=False)
         roles: dict[int, list[str]] = {}
-        for (index, _), role in zip(pieces, pick.roles, strict=True):
-            roles.setdefault(index, []).append(role)
+        for (index, part), role in zip(pieces, pick.roles, strict=True):
+            found = roles.setdefault(index, [])
+            # "not the spruce." names nothing by itself: it is told with the value it corrects.
+            found.append(found[-1] if role == UNRELATED and found
+                         and only_denies(picked[index].statement, part) else role)
         return roles, pick.calls
 
     def _phrase(self, statement: str) -> tuple[_Phrase | None, int]:
@@ -9246,26 +9251,12 @@ class StatementForget(StatementChat, StatementPrepare, StatementRescan, Statemen
                                         byte_start=first, byte_end=last))
             if row["kind"] != "assistant_message" or row["session_id"] not in sessions:
                 continue
-            start = 0
-            for end in [*(match.start() for match in _CLAUSE_MARKS.finditer(text)), len(text)]:
-                clause = text[start:end]
-                lead = start + len(clause) - len(clause.lstrip())
-                body = clause.strip()
-                # "Badminton on Saturdays and a job at Tencent": each conjunct on its own.
-                at = 0
-                for cut in [*(match for match in _CONJUNCTS.finditer(body)), None]:
-                    piece = body[at:cut.start() if cut is not None else len(body)]
-                    part = piece.strip()
-                    if part and echoes(part, values):
-                        offset = lead + at + len(piece) - len(piece.lstrip())
-                        first = row["byte_start"] + len(text[:offset].encode("utf-8"))
-                        last = first + len(part.encode("utf-8"))
-                        if not _covered(first, last, held):
-                            found.append(QuoteSpanV1(evidence_id=row["object_id"],
-                                                     byte_start=first, byte_end=last))
-                    if cut is not None:
-                        at = cut.end()
-                start = end + 1
+            for low, high in echo_clauses(text, values):
+                first = row["byte_start"] + len(text[:low].encode("utf-8"))
+                last = first + len(text[low:high].encode("utf-8"))
+                if not _covered(first, last, held):
+                    found.append(QuoteSpanV1(evidence_id=row["object_id"],
+                                             byte_start=first, byte_end=last))
         for roles in copies.values():
             if {MESSAGE_ROLE_USER, MESSAGE_ROLE_ASSISTANT, MESSAGE_ROLE_TOOL} <= roles.keys():
                 found.extend(chain.from_iterable(roles.values()))
@@ -9355,7 +9346,7 @@ class StatementForget(StatementChat, StatementPrepare, StatementRescan, Statemen
                     row["statement"], tuple(row["embedding"]), row["embedding_space"],
                     max(row["created_at"], times[row["object_id"]]), row["entity_id"],
                     scope_id=row["scope_id"], object_id=row["object_id"],
-                    ran=run.get("created_at"), topic=only_names(run, row["statement"]))
+                    ran=run.get("created_at"), topic=self._only_names(run, row))
                 if stone.statement and (stone.statement not in found
                                         or stone.when > found[stone.statement].when):
                     found[stone.statement] = stone
@@ -9836,7 +9827,7 @@ class StatementForget(StatementChat, StatementPrepare, StatementRescan, Statemen
             runs = self._runs_of(rows)
             for row in opened_tombstones(writer, rows):
                 run = runs.get(row["forget_run_id"], {})
-                topic = only_names(run, row["statement"])
+                topic = self._only_names(run, row)
                 stone = _Stone(
                     row["statement"], tuple(row["embedding"]), row["embedding_space"],
                     row["created_at"], row["entity_id"], scope_id=row["scope_id"],
@@ -9847,6 +9838,11 @@ class StatementForget(StatementChat, StatementPrepare, StatementRescan, Statemen
                                         or stone.when > found[stone.statement].when):
                     found[stone.statement] = stone
         return list(found.values())
+
+    def _only_names(self, run: Mapping[str, Any], stone: Mapping[str, Any]) -> bool:
+        """Whether an opened tombstone of a forget ``run`` only names its thing."""
+        return only_names(run, stone["statement"], functools.partial(
+            memory_said, self._writer, stone["scope_id"], stone["object_id"]))
 
     def _runs_of(
         self, tombstones: Iterable[Mapping[str, Any]],

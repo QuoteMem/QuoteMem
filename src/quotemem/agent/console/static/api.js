@@ -73,12 +73,13 @@
     });
   }
 
-  /* A read for a view that is drawn as soon as it can be: `told`, when given, hears whether a
-     running forget holds the answer up, and the read waits for it (universe/preload.js). */
-  function waiting(userId, read, told) {
-    return told ? window.QMUniverse.delivered(read, function () {
-      return QM.api.graphMark(userId).catch(function () { return null; });
-    }, told) : read();
+  /* Reads what the service holds of a user. A running forget can refuse it: it waits for the
+     forget and asks again (universe/preload.js). `told`, when given, hears whether one holds the
+     answer up, and ends the asking by answering false, as an aborted `signal` does. */
+  function read(route, body, told, signal) {
+    return window.QMUniverse.delivered(function () { return request("POST", route, body, signal); }, function () {
+      return QM.api.graphMark(body.user_id).catch(function () { return null; });
+    }, told || (signal && function () { return !signal.aborted; }));
   }
 
   /* What an error says: the page's words for its code, then the service's own message. The
@@ -351,24 +352,23 @@
     faults: function () { return request("GET", "faults"); },
     /* "listed": what the user holds now, for the picker (app.js). */
     memories: function (body, told) {
-      return waiting(body.user_id, function () { return request("POST", "memories", body).then(QM.diarySources); }, told)
-        .then(function (data) {
-          if (data && data.counts) { QM.emit("listed", { user: body.user_id, counts: data.counts }); }
-          return data;
-        });
+      return read("memories", body, told).then(QM.diarySources).then(function (data) {
+        if (data && data.counts) { QM.emit("listed", { user: body.user_id, counts: data.counts }); }
+        return data;
+      });
     },
     /* The user's memory graph, as the memory universe reads it (the subjects' hues). */
-    graph: function (userId) { return request("POST", "graph", { schema_version: 1, user_id: userId }); },
-    history: function (userId, memoryId, signal) { return request("POST", "history", { user_id: userId, memory_id: memoryId }, signal); },
-    provenance: function (userId, memoryId, signal) { return request("POST", "provenance", { user_id: userId, memory_id: memoryId }, signal); },
+    graph: function (userId, told) { return read("graph", { schema_version: 1, user_id: userId }, told); },
+    history: function (userId, memoryId, signal) { return read("history", { user_id: userId, memory_id: memoryId }, null, signal); },
+    provenance: function (userId, memoryId, signal) { return read("provenance", { user_id: userId, memory_id: memoryId }, null, signal); },
     /* A memory's neighbourhood (the memory drawer): its subjects, the other memories of its
        message, those sharing a subject and its change links. */
-    neighbourhood: function (userId, memoryId, signal) { return request("POST", "neighbourhood", { user_id: userId, memory_id: memoryId }, signal); },
+    neighbourhood: function (userId, memoryId, signal) { return read("neighbourhood", { user_id: userId, memory_id: memoryId }, null, signal); },
     /* The Why of an Add item that wrote no memory: its cited words a read still shows. */
-    itemProvenance: function (userId, item) { return request("POST", "provenance", { user_id: userId, item: item }); },
-    search: function (userId, query, topK) { return request("POST", "search", { user_id: userId, query: query, top_k: topK || 10 }); },
+    itemProvenance: function (userId, item) { return read("provenance", { user_id: userId, item: item }); },
+    search: function (userId, query, topK) { return read("search", { user_id: userId, query: query, top_k: topK || 10 }); },
     heldItems: function (userId, limit, offset) {
-      return request("POST", "add-held", { user_id: userId, limit: limit, offset: offset });
+      return read("add-held", { user_id: userId, limit: limit, offset: offset });
     },
     addReview: function (userId, ref, action) {
       var body = Array.isArray(ref) ? { user_id: userId, item_refs: ref, action: "drop" }
@@ -392,8 +392,9 @@
       });
     },
     tray: function (visible) { return request("POST", "tray", { visible: visible }); },
-    /* The subjects' photos (views-photos.js): subject-photos and subject-photo/<action>. */
-    subjectPhotos: function (route, body) { return request("POST", route, body); },
+    /* The photos (views-photos.js, universe/media.js): a read of them, and a change. */
+    readPhotos: function (route, body, told) { return read(route, body, told); },
+    changePhotos: function (route, body) { return request("POST", route, body); },
     providers: function () { return request("GET", "providers"); },
     /* `parts` are the fields that change, null for none; `revision` that of what they are
        changed from (`providers`). */
@@ -408,9 +409,7 @@
     },
     cloud: function (method, route, body) { return request(method, "cloud/" + route, body); },
     /* The original-text view: "sessions" or "messages" (views-source.js). */
-    source: function (route, body, told) {
-      return waiting(body.user_id, function () { return request("POST", route, body); }, told);
-    },
+    source: function (route, body, told) { return read(route, body, told); },
     imports: function () { return request("GET", "imports"); },
     importFile: function (part, signal) { return request("POST", "import/file", part, signal); },
     importPreview: function (body) { return request("POST", "import/preview", body); },
@@ -419,9 +418,9 @@
     /* One step of the removal of kept privacy data (views-kept.js). */
     removeKept: function (action, body) { return request("POST", "remove-kept/" + action, body || {}); },
     /* The system data view (views-system.js). */
-    systemTables: function (userId) { return request("POST", "system/tables", { schema_version: 1, user_id: userId }); },
-    systemRows: function (body) { return request("POST", "system/rows", Object.assign({ schema_version: 1 }, body)); },
-    systemStats: function (body) { return request("POST", "system/stats", Object.assign({ schema_version: 1 }, body)); },
+    systemTables: function (userId) { return read("system/tables", { schema_version: 1, user_id: userId }); },
+    systemRows: function (body) { return read("system/rows", Object.assign({ schema_version: 1 }, body)); },
+    systemStats: function (body) { return read("system/stats", Object.assign({ schema_version: 1 }, body)); },
     graphMark: function (userId) { return request("POST", "graph_mark", { schema_version: 1, user_id: userId }); },
   };
 })();

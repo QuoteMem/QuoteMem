@@ -82,6 +82,7 @@ from quotemem.providers.contracts import EmbeddingProvider, EmbeddingRequest, Em
 from quotemem.store.add_review import offer_review
 from quotemem.store.domain import EvidenceRowV1, SessionTargetRunRowV1
 from quotemem.store.forget_admission import masked_forgotten
+from quotemem.store.forget_values import memory_said
 from quotemem.store.indexed import IndexedReader
 from quotemem.store.memory_commit import withheld_row
 from quotemem.store.owed_adds import owed_adds
@@ -1108,6 +1109,7 @@ class AddService:
                 writer.indexed_reader(), ScopeV1(scope_kind="user", scope_id=scope_id),
                 sequence=partial(writer.get_counter, f"tombstone_seq:{scope_id}"), check=check,
                 seal=writer.withheld_seal(), runs=partial(writer.get_rows, "run"),
+                stated=partial(memory_said, writer, scope_id),
             )
         except Exception:  # noqa: BLE001 - unreadable statements hold the scope
             return None

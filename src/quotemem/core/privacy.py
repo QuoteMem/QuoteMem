@@ -481,6 +481,37 @@ def leads(token: str) -> bool:
     return token in _LEAD or token in _HAN_LIGHT
 
 
+_LEANING: Final = frozenset("地得着过")
+"""Han particles that lean on the word before them ("慢慢地", "去过"). Each of them begins many
+a word as well ("地窖", "过道")."""
+
+
+def word_start(text: str, at: int) -> int:
+    """Where the word begins that the character at ``at`` belongs to.
+
+    A light character that leans on a word before it is a particle. With no word there it begins
+    the next one: "我的地窖" tells "地窖", and "慢慢地走" tells "走". Where a word does stand
+    before it the text does not show which of the two it is ("去地窖"), and it is read as a
+    particle.
+
+    Args:
+        text: A quote or a clause.
+        at: The offset of a character that carries a fact.
+
+    Returns:
+        ``at``, or the offset of the character before it.
+    """
+    first = at
+    while first and text[first - 1] in _LEANING:
+        first -= 1
+    if first == at or not own_token(text[at]):
+        return at
+    before = text[:first].replace("用户", " ")[-1:]
+    leans = before.isalnum() and before not in _HAN_LIGHT
+    # One that leans leaves the next one nothing to lean on: "去过地窖" is "去过" and "地窖".
+    return at - 1 if leans == ((at - first) % 2 == 0) else at
+
+
 @privacy_epoch.derived
 def shown_terms(text: str) -> frozenset[str]:
     """The terms a text shows, as ``fact_terms`` forbids them: its words of other scripts,

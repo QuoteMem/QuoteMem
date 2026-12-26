@@ -11,7 +11,7 @@ from collections.abc import Callable, Collection, Mapping, Sequence, Set
 from dataclasses import dataclass
 from types import MappingProxyType
 
-from quotemem.core.early_check import letter_scripts
+from quotemem.core.early_check import in_another_script, letter_scripts
 from quotemem.core.ended_parts import replaced_part
 from quotemem.core.entities import USER, QuoteSpanV1
 from quotemem.core.forget_consent import VOTE_NOT_ASKED, EffectAnswer
@@ -197,13 +197,14 @@ class Readings:
             return "none"
         if whole_allowed(votes):
             if row in self.beside or (
-                    reopen and not even(votes) and self._unrequested_parts(unit)):
+                    reopen and not even(votes) and self._unrequested_parts(unit, current)):
                 return "none"
             return "whole"
         return SMALLER if smaller_allowed(votes) else "none"
 
-    def _unrequested_parts(self, unit: UnitV1) -> bool:
-        """Do not revive a whole when no loss in its exact partition was approved.
+    def _unrequested_parts(self, unit: UnitV1, row: CandidateRow) -> bool:
+        """Do not revive a whole when no loss in its exact partition was approved, nor when
+        each was: then the details were meant, and not what the ballot keeps without them.
 
         A separate ballot can explicitly keep the assertion without its details.
         In that case at least one of those details must itself be asked for.
@@ -216,13 +217,13 @@ class Readings:
                 or not _rendered(cut)):
             return False
         raw = unit.now.encode()
-        for pair in cut.details:
-            key = self.details.get((unit.row, pair), "")
-            detail = self.shown.get(key)
-            if (detail and detail.now == _piece(raw, *pair).strip(" ,;，；、")
-                    and detail.after is None and verdict(self.first.get(key, ())) == ASKED):
-                return False
-        return True
+        asked = [detail.now == _piece(raw, *pair).strip(" ,;，；、") and detail.after is None
+                 and verdict(self.first.get(key, ())) == ASKED for pair in cut.details
+                 if (detail := self.shown.get(key := self.details.get((unit.row, pair), "")))]
+        if not any(asked):
+            return True
+        return (len(asked) == len(cut.details) and all(asked)
+                and not _dependent_remainder(row, cut))
 
     def cited_part(self, unit: UnitV1) -> bool:
         """A classified member may contain the target without being wholly requested."""
@@ -253,9 +254,18 @@ class Readings:
             lost = name or lost_words(unit.now, unit.after)
             key = self.names.get((unit.n, name), effect_key(unit)) if name else effect_key(unit)
             detail = self.votes(key, lost)
+        rest = self.votes(remainder_key(row), unit.after)
+        if not rest and len(unit.details) == 1 and unit.now and context:
+            # Of a list the shortest text keeps one member, so for that member's own cut it is
+            # no rest. What such a cut leaves was put to the same votes detail by detail, and
+            # they stand for it if they say of every one that it was not asked for.
+            stays = [self.votes(key, _piece(unit.now.encode(), *pair).strip(" ,;，；、"))
+                     for (other, pair), key in self.details.items()
+                     if other == row and pair not in unit.details]
+            if stays and all(verdict(votes) == VOTE_NOT_ASKED for votes in stays):
+                rest = stays[0]
         return BasisV1(
-            context=context, effect=detail,
-            remainder=self.votes(remainder_key(row), unit.after),
+            context=context, effect=detail, remainder=rest,
             roles=(roles.get("same_fact", 0), roles.get(PART, 0), roles.get(IDENTITY, 0),
                    roles.get(UNRELATED, 0), slot.calls if slot else 0),
             nominated=bool(slot and slot.nominated), split=self.split,
@@ -483,6 +493,10 @@ def _matches(unit: UnitV1, row: CandidateRow, offers: Sequence[Offer],
         if (len(row.quotes) == len(row.quote_texts) == 1
                 and translated_cut(unit, unit.now, unit.after, row.quotes[0], row.quote_texts[0])):
             return True
+        # A translation shares no word with its citation. The readers have judged both halves;
+        # here what is left must only read as a sentence.
+        if unit.sources and _rendered(unit) and in_another_script(unit.now, row.quote_texts):
+            return valid_edit(unit.now, unit.after, (unit.now,), details=unit.details)
         mapped = [o.assignment for o in offers if o.memory_id == unit.row
                   and o.assignment is not None and o.after == unit.after
                   and o.details == unit.details]
@@ -544,7 +558,7 @@ def _projection(
     if row.called:
         names.add(row.called[0])
     names.update(p for p in phrases if p and token_contained(p, before))
-    if after in (existence_of(before), thing_named(before, names)):
+    if after in (existence_of(before), existence_of(before, names), thing_named(before, names)):
         return True
     # A person without a tie is "someone", which claims no more than the name did.
     replacement = tie or (NEUTRAL if row.people else None)
@@ -1047,8 +1061,10 @@ def _dependent_remainder(row: CandidateRow, cut: UnitV1) -> bool:
     if not cut.after or not cut.sources or not row.quote_texts or not all(row.quote_texts):
         return False
     if len(row.quotes) == 1:
+        told = ((row.statement,) if in_another_script(row.statement, row.quote_texts)
+                else row.quote_texts)
         return not support_left(row, cut) and not valid_edit(
-            row.statement, cut.after, row.quote_texts, details=cut.details)
+            row.statement, cut.after, told, details=cut.details)
     if len(row.quotes) != 2 or len(row.quote_texts) != 2 or len(cut.sources) != 1:
         return False
     earlier, later = row.quotes
@@ -1354,6 +1370,11 @@ def _placements(
     return placed if missing and not missing[0].intersection(*missing[1:]) else {}
 
 
+def cited_in_full(row: CandidateRow, rows: Mapping[str, CandidateRow]) -> bool:
+    """Whether its citations show every word of a memory, so that a cut finds them there."""
+    return bool(_placements(row, row.statement, rows, frozenset()))
+
+
 def _cited_names(
     row: CandidateRow, span: QuoteSpanV1, rows: Mapping[str, CandidateRow],
 ) -> set[str]:
@@ -1482,7 +1503,7 @@ def _whole_bounds(
     """A fragment left by subtraction must still have a positive witness."""
     if not sources or not row or not unit.now:
         return ()
-    positive = list(_framed_value(row, sources, rows, phrases or selectors))
+    positive = [*_framed_value(row, sources, rows, phrases or selectors), *row.wrong]
     reviewed = readings.positive.get((unit.n, unit.row), ())
     pair = _relation(row)
     for q, found in _placements(row, unit.now, rows, going).items():

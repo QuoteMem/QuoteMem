@@ -89,6 +89,7 @@ class ForgetAccountV1(StrictModel):
         gone: Memories no reader finds any more.
         reworded: Memories that now read otherwise.
         sentences: Sentences whose words are hidden, without the request's own.
+        messages: How many messages those sentences are in.
         left: What can still be read of what was asked, or that nobody could check.
         kept: What looked close and stays: the votes, or the person, said it was not meant.
         unread: Places nobody checked beyond those ``left`` names.
@@ -103,6 +104,7 @@ class ForgetAccountV1(StrictModel):
     gone: Annotated[list[_MemoryId], Field(exclude_if=lambda value: not value)] = []
     reworded: Annotated[list[_MemoryId], Field(exclude_if=lambda value: not value)] = []
     sentences: Annotated[NonNegativeInt, Field(exclude_if=lambda value: not value)] = 0
+    messages: Annotated[NonNegativeInt, Field(exclude_if=lambda value: not value)] = 0
     left: Annotated[list[ForgetRemainV1], Field(exclude_if=lambda value: not value)] = []
     kept: Annotated[list[ForgetRemainV1], Field(exclude_if=lambda value: not value)] = []
     unread: Annotated[NonNegativeInt, Field(exclude_if=lambda value: not value)] = 0

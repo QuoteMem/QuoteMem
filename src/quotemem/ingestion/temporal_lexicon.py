@@ -76,11 +76,15 @@ def _table[T](rows: Mapping[str, T]) -> Mapping[str, T]:
 
 
 _YESTERDAY, _TODAY, _TOMORROW = -1, 0, 1
+NIGHTS: Final[Mapping[str, int]] = _table({
+    "tonight": _TODAY, "今晚": _TODAY, "明晚": _TOMORROW,
+})
+"""The words of `DAYS` that name the night of their day."""
 DAYS: Final[Mapping[str, int]] = _table({
     # English and Chinese (the earlier vocabulary).
-    "yesterday": _YESTERDAY, "today": _TODAY, "tomorrow": _TOMORROW, "tonight": _TODAY,
+    "yesterday": _YESTERDAY, "today": _TODAY, "tomorrow": _TOMORROW,
     "昨天": _YESTERDAY, "今天": _TODAY, "明天": _TOMORROW,
-    "前天": -2, "后天": 2, "後天": 2, "今晚": _TODAY, "明晚": _TOMORROW,
+    "前天": -2, "后天": 2, "後天": 2, **NIGHTS,
     # Chinese and Japanese: 昨日, 今日 and 明日 are written alike in both.
     "昨日": _YESTERDAY, "今日": _TODAY, "明日": _TOMORROW,
     "きのう": _YESTERDAY, "きょう": _TODAY, "あした": _TOMORROW, "あす": _TOMORROW,
@@ -828,6 +832,13 @@ def time_of_day_days(text: str) -> tuple[str, ...]:
         if _EN_HEAD.fullmatch(head) and _english_clock_valid(head):
             days.append(tail)
     return tuple(day for day in dict.fromkeys(days) if day == day.strip(" ,"))
+
+
+def names_time_of_day(text: str) -> bool:
+    """Whether an expression names a part or an hour of its day ("tonight", "6 March 2022 in
+    the morning"), which the window of that day does not show."""
+    folded = fold_time(text)
+    return folded in NIGHTS or bool(time_of_day_days(folded))
 
 
 GREGORIAN_LIMIT: Final = 2400

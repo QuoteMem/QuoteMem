@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from itertools import groupby
 
 from quotemem.core.forget_match import about_user, denials, negated
-from quotemem.core.privacy import clause_pieces, clause_words, fact_terms, leads
+from quotemem.core.privacy import clause_pieces, clause_words, fact_terms, leads, word_start
 from quotemem.core.recall_agent import request_sentences
 from quotemem.core.relearn import by_user
 from quotemem.core.statement import number_spans, own_token, token_spans, whole_numbers
@@ -67,6 +67,9 @@ class Words:
         self.pieces = [piece for start, end in request_sentences(text)
                        for piece in clause_pieces(text, start, end)]
         self.clauses = [self.within([piece]) for piece in self.pieces]
+        self.begins = [len(text[:word_start(text, start)].encode("utf-8"))
+                       for _, start, _ in self.tokens]
+        """The byte where the word of each token begins, a light first character with it."""
         first = {inside[0] for inside in self.clauses if inside}
         self.lead = list(range(len(self.tokens)))
         """For each token the first of the pronouns and articles that lead up to it."""
@@ -113,8 +116,9 @@ class Words:
 
     def bytes(self, runs: Sequence[tuple[int, int]], *, lead: bool = False) -> ByteRanges:
         """The bytes of ``runs`` in text order, with what ``lead``s up to them."""
-        return tuple(sorted((self.places[self.lead[first] if lead else first][0],
-                             self.places[last][1]) for first, last in runs))
+        return tuple(sorted((
+            self.places[self.lead[first]][0] if lead else self.begins[first],
+            self.places[last][1]) for first, last in runs))
 
 
 @dataclass(frozen=True, slots=True)

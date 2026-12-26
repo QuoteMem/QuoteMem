@@ -606,6 +606,7 @@ class ForgetRequestV1(_Frozen):
         reply: What the person was told when it was carried out. The same request sent again
             says the same.
         reply_sentences: The count of sentences in that reply, kept when the units go.
+        reply_messages: The count of the messages they are in.
         left: Places that may still tell the fact, by ids: what the votes left open, then what
             can still be read of it after the write. Both outlive the end, so an answer and a
             resend never say more than the forget did, nor less.
@@ -673,6 +674,7 @@ class ForgetRequestV1(_Frozen):
     reply: Literal["forgotten", "partly"] | None = Field(default=None, exclude_if=_absent)
     topic: TopicProgressV1 | None = Field(default=None, exclude_if=_absent)
     reply_sentences: NonNegativeInt = Field(default=0, exclude_if=lambda value: not value)
+    reply_messages: NonNegativeInt = Field(default=0, exclude_if=lambda value: not value)
     left: Annotated[tuple[LeftV1, ...], BeforeValidator(_array),
                     Field(max_length=MAX_UNITS, exclude_if=_absent)] = ()
     kept: Annotated[tuple[LeftV1, ...], BeforeValidator(_array),
@@ -695,6 +697,8 @@ class ForgetRequestV1(_Frozen):
     updated_at: Timestamp
     expires_at: Timestamp | None = Field(default=None, exclude_if=_absent)
     """When it ends by itself; once ended, when it is deleted."""
+    timed_out: bool = Field(default=False, exclude_if=lambda value: not value)
+    """The sweep ended the reading. An explicit end can come just as late."""
 
     @model_validator(mode="after")
     def holds_together(self) -> Self:
@@ -751,6 +755,14 @@ class ForgetRequestV1(_Frozen):
         """Whether it only waits for messages to be read (`awaited`) and nobody carries it out
         now."""
         return self.state == READ and self.awaited is not None
+
+    @property
+    def lapsed(self) -> bool:
+        """Only an interrupted reading can start again. Release precedes the reply."""
+        return (self.timed_out and self.state == EXPIRED and self.origin == PERSON
+                and self.question is None and self.answer is None and self.awaited is None
+                and self.changed is None and not self.taken and self.receipt is None
+                and self.reply is None)
 
     def waits(self, now: int) -> bool:
         """Whether the question can still be answered at ``now``.
@@ -838,8 +850,18 @@ def move(record: ForgetRequestV1, state: RecordState,
         **changes, "state": state})
 
 
+def going(record: ForgetRequestV1) -> None:
+    """Raises:
+        QuoteMemError: ``intent_expired`` for a request whose time ended while a run still read
+            it. The run is tried again, and it is read anew.
+    """
+    if record.lapsed:
+        raise QuoteMemError("intent_expired", "The forget request is read again")
+
+
 def ended(record: ForgetRequestV1, state: RecordState, *, now: int,
-          taken: Sequence[int] = (), receipt: str | None = None) -> ForgetRequestV1:
+          taken: Sequence[int] = (), receipt: str | None = None,
+          timed_out: bool = False) -> ForgetRequestV1:
     """``record`` at its end: nothing it held of any text stays."""
     if state not in ENDS:
         raise QuoteMemError("operation_conflict", "A forget request does not end so")
@@ -847,7 +869,7 @@ def ended(record: ForgetRequestV1, state: RecordState, *, now: int,
     answer = record.answer
     return move(
         record, state, words=None, limits=(), selects=(), told=None, named=(), whole=False,
-        units=(), supported=(), sources=(),
+        units=(), supported=(), sources=(), timed_out=timed_out,
         answer=None if answer is None else answer.model_copy(update={"words": None}),
         updated_at=now, taken=numbers, about=about(record, taken), refused=refused(record, numbers),
         forgotten=record.forgotten + counted(record, taken),

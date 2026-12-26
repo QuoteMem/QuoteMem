@@ -46,6 +46,7 @@ from quotemem.core.forget_left import (
     bare_fact,
     fact_names,
     fact_verbs,
+    field_words,
     request_values,
     restates_fact,
     states_fact,
@@ -56,8 +57,8 @@ from quotemem.core.forget_match import chain_ties
 from quotemem.core.forget_reword import assigns_only
 from quotemem.core.forgotten_names import tie_of, user_tie
 from quotemem.core.privacy import naming_value
-from quotemem.core.recall_agent import content_terms, request_sentences
-from quotemem.core.statement import token_contained, token_seq
+from quotemem.core.recall_agent import GENERIC, content_terms, request_sentences, word_stem
+from quotemem.core.statement import own_token, token_contained, token_seq, token_spans
 from quotemem.core.technical_types import ReadKind
 from quotemem.core.written_names import misspelt_in
 from quotemem.decide.policy import as_votes, at_most, beside, is_refused, one_mind
@@ -137,6 +138,8 @@ class Facts:
     """The memories whose every value the request lists (``Proposal.listed``)."""
     protected: frozenset[str] = frozenset()
     """The previous clarification limited these memories to a smaller change."""
+    once: Mapping[str, frozenset[str]] = field(default_factory=dict[str, frozenset[str]])
+    """By memory that the parts reading found one detail in: what it says beside its bearer."""
     part: frozenset[str] = frozenset()
     """The memories the pick read and did not call the asked fact itself."""
     reached: frozenset[str] = frozenset()
@@ -596,6 +599,14 @@ def _asked_places(record: ForgetRequestV1) -> tuple[tuple[int, int], ...]:
     return tuple(found)
 
 
+def _asked_words(facts: Facts) -> Sequence[str]:
+    """The words that name what is asked for, without the command. All of the request where
+    their place is not known."""
+    raw = (facts.record.words or "").encode("utf-8")
+    return [raw[low:high].decode("utf-8", errors="ignore")
+            for low, high in _asked_places(facts.record)] or facts.statements
+
+
 def _told_and_asked(record: ForgetRequestV1) -> tuple[str, str]:
     """What the message says beside the words it asks with, and those words.
 
@@ -904,17 +915,68 @@ def _ends_in_value(row: CandidateRow, asked: str, terms: frozenset[str], message
     return False
 
 
-def _more_than_one_value(row: CandidateRow, terms: frozenset[str]) -> bool:
-    """Both accounts say more than the request and any one value.
+def _left_over(text: str, phrases: Iterable[str]) -> frozenset[str]:
+    """The content terms of what a text says outside these phrases. Writing without spaces has
+    terms across the end of a phrase as well (the last character of a word with the verb after
+    it), which say nothing."""
+    tokens = token_spans(text, original=True)
+    words = [word for word, _, _ in tokens]
+    taken = {at for phrase in phrases if (target := token_seq(phrase))
+             for first in range(len(words) - len(target) + 1)
+             if words[first:first + len(target)] == target
+             for at in range(first, first + len(target))}
+    found, run = set[str](), list[int]()
+    for at in range(len(tokens) + 1):
+        if at < len(tokens) and at not in taken:
+            run.append(at)
+        elif run:
+            found |= content_terms(text[tokens[run[0]][1]:tokens[run[-1]][2]])
+            run.clear()
+    return frozenset(found)
 
-    An independently known name is still a value, even for a linked entity.
+
+def _tells_more(
+    text: str, row: CandidateRow, asked: Sequence[str], terms: frozenset[str],
+) -> bool:
+    """Whether a text says more than the request and any one value of the memory.
+
+    An independently known name is still a value, even for a linked entity. So is a number or
+    an address the memory was not indexed by, where the memory shows every word that names what
+    is asked for: "The user's gym is Birch Hall." does not say that it was the first. In writing
+    without spaces nothing shows where a value ends, so none is read there.
     """
-    def more(text: str) -> bool:
-        left = content_terms(text) - terms
-        return len(left) > 1 and not any(
-            left <= content_terms(value) for value in (*row.keywords, *row.names))
+    told = {word_stem(term) for said in (row.statement, *_support_texts(row))
+            for term in content_terms(said)}
+    shown = {word_stem(term) for words in asked
+             for term in content_terms(field_words(words)) - GENERIC} <= told
+    values = (value for value in value_candidates(text) if shown and not any(map(
+        own_token, token_seq(value))))
+    return len(_left_over(text, asked) - terms) > 1 and not any(
+        _left_over(text, (*asked, value)) - terms <= content_terms(value)
+        for value in (*row.keywords, *row.names, *values))
 
-    return more(row.statement) and any(more(text) for text in _support_texts(row))
+
+def _more_than_one_value(
+    row: CandidateRow, asked: Sequence[str], terms: frozenset[str],
+    once: frozenset[str] = frozenset(),
+) -> bool:
+    """Both accounts say more than the request and any one value. Where the parts reading found
+    one detail (``once``), only what it left out and no name is another value."""
+    if once and not content_terms(row.statement) - terms - once - GENERIC - content_terms(
+            " ".join(row.names)):
+        return False
+    return _tells_more(row.statement, row, asked, terms) and any(
+        _tells_more(text, row, asked, terms) for text in _support_texts(row))
+
+
+def _one_value_said(row: CandidateRow, asked: Sequence[str], terms: frozenset[str]) -> bool:
+    """A statement in another language shares no word with the request, so its index says
+    nothing of what was left out. There the person's own words tell: each account has the words
+    asked for and one value."""
+    supports = _support_texts(row)
+    return bool(supports) and not terms & content_terms(row.statement) and all(
+        token_contained(words, text) for words in asked for text in supports) and not any(
+        _tells_more(text, row, asked, terms) for text in supports)
 
 
 def _unsettled_detail(facts: Facts, divided: set[str]) -> set[str]:
@@ -933,7 +995,7 @@ def _unsettled_detail(facts: Facts, divided: set[str]) -> set[str]:
     if not single and facts.kind not in (_ATTRIBUTE, _VALUE, None):
         return set()
     asked = " ".join(facts.statements)
-    terms = content_terms(asked)
+    named, terms = _asked_words(facts), content_terms(asked)
     found: set[str] = set()
     for unit in facts.units:
         if not _whole(unit) or unit.item is None:
@@ -966,22 +1028,23 @@ def _unsettled_detail(facts: Facts, divided: set[str]) -> set[str]:
             continue
         # A pure naming assignment has one value. Its relation and its
         # assigned name can both be indexed without telling a second fact.
-        if key in facts.assigned:
+        if key in facts.assigned or _one_value_said(row, named, terms):
             continue
         bearer = _bearer(row)
-        # The words that identify a field can occur in both its old and its new value.
+        # What the versions of a memory share names its field: it is no second value, also where
+        # the request writes the field in another language.
         later = facts.rows.get(unit.followed_by) if unit.followed_by else None
-        if (facts.kind in (_ATTRIBUTE, _VALUE) and not later and not row.earlier
-                and _more_than_one_value(row, terms)
+        versions = [*((later.statement,) if later else ()), *(text for _, text in row.earlier),
+                    *(facts.rows[mid].statement for mid in row.replaces if mid in facts.rows)]
+        if (facts.kind in (_ATTRIBUTE, _VALUE) and not versions
+                and _more_than_one_value(
+                    row, named, terms, facts.once.get(key, frozenset()))
                 and not (facts.kind == _VALUE and _ends_in_value(
                     row, asked, terms, facts.record.words or asked))):
             found.add(key)
             continue
-        earlier = [facts.rows[mid].statement for mid in row.replaces
-                   if facts.kind is None and mid in facts.rows]
         values = [value for value in row.keywords if value not in bearer
-                  and not (later and token_contained(value, later.statement))
-                  and not any(token_contained(value, before) for before in earlier)
+                  and not any(token_contained(value, version) for version in versions)
                   and token_contained(value, row.statement) and not token_contained(value, asked)]
         if any(not token_contained(a, b) and not token_contained(b, a)
                for i, a in enumerate(values) for b in values[:i]):
@@ -1097,7 +1160,10 @@ def scope_boundaries(facts: Facts) -> Iterator[Verdict]:
         if facts.kind != _FACT:
             part.update(facts.reached)
         if facts.kind in _DETAIL_KINDS:
-            part.update(divided)
+            # "not nine" is no detail beside "at ten" but the old value of the same field. Where
+            # every vote asks for both, a person is asked, and with nobody there two more readers.
+            part.update(unit.row for unit in facts.units
+                        if not _whole(unit) and unit.change != DROP_ASIDE)
     alone = set[str]() if facts.only_asked else _old_half_alone(facts) - divided
     part -= facts.theirs | facts.selected | facts.told
     held = dict.fromkeys(

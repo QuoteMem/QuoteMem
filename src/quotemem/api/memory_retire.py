@@ -107,14 +107,14 @@ def _pages(writer: Writer, query: IndexedQuery) -> Iterable[dict[str, Any]]:
         after = page[-1]["object_id"]
 
 
-def _active_heads(
-    writer: Writer, scope: ScopeV1,
+def _heads(
+    writer: Writer, scope: ScopeV1, *states: str,
 ) -> Iterable[tuple[dict[str, Any], dict[str, Any]]]:
-    """Each active memory of ``scope`` and its head revision, page by page."""
+    """Each memory of ``scope`` in one of ``states`` and its head revision, page by page."""
     for item in _pages(
         writer, MemoryTableRows(scope_kind=scope.scope_kind, scope_id=scope.scope_id)
     ):
-        if item["lifecycle_state"] != "active":
+        if item["lifecycle_state"] not in states:
             continue
         head = writer.get_row("revision", item["current_revision_id"])
         if head is not None:
@@ -147,7 +147,7 @@ def memories_quoting(
     if not parts:
         return []
     found: list[RetirementProof] = []
-    for item, head in _active_heads(writer, scope):
+    for item, head in _heads(writer, scope, "active"):
         matching = dict.fromkeys(
             named for span in head["snapshot"]["quote_spans"]
             if (located := parts.get(span["evidence_id"])) is not None
@@ -163,8 +163,8 @@ def memories_held(
     writer: Writer, scope: ScopeV1, held: Set[tuple[QuotedRange, str]],
     digest: Callable[[str], str],
 ) -> frozenset[str]:
-    """The ids of the active memories of ``scope`` every quote of which draws on a range of
-    ``held`` named with ``digest`` of the memory's statement.
+    """The ids of the memories of ``scope``, current or past, every quote of which draws on a
+    range of ``held`` named with ``digest`` of its statement.
 
     ``held`` pairs each quoted range of a memory an old store held with its statement's
     digest (``journal.JournalHeldV1``). A memory the new store drew with the same statement
@@ -188,7 +188,7 @@ def memories_held(
     if not parts:
         return frozenset()
     found: set[str] = set()
-    for item, head in _active_heads(writer, scope):
+    for item, head in _heads(writer, scope, "active", *ENDED_LIFECYCLE.values()):
         spans = head["snapshot"]["quote_spans"]
         statement = digest(head["snapshot"]["statement"])
         if spans and all(

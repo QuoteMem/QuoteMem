@@ -12,7 +12,7 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import batched
 from typing import TYPE_CHECKING
 
@@ -284,9 +284,9 @@ def _left(writer: Writer, spans: Sequence[QuoteSpanV1]) -> list[QuoteSpanV1]:
             and _active_evidence(row) and not taken_whole(row["withheld_spans"])]
 
 
-def _handles(writer: Writer, scope: ScopeV1, spans: Sequence[QuoteSpanV1]) -> dict[str, str]:
-    """The conversation each message part of a selection lies in."""
-    rows = writer.get_rows("evidence", [span.evidence_id for span in spans])
+def _handles(writer: Writer, scope: ScopeV1, parts: Iterable[str]) -> dict[str, str]:
+    """The conversation each of these message parts lies in."""
+    rows = writer.get_rows("evidence", list(parts))
     return {row["object_id"]: conversation_handle(writer.bind_content, scope, row["session_id"])
             for row in rows if row is not None}
 
@@ -390,6 +390,17 @@ def _ending(service: ForgetService, scope: ScopeV1,
         raise
 
 
+def _asked(plan: MemoryForgetStatementRequestV1, found: LeftOpen) -> tuple[LeftOpen, set[str]]:
+    """What a check found of the selection, and the messages of other conversations that say
+    the same words. Those stay, as nobody asked for them."""
+    if plan.delete_sources:
+        return found, set()
+    selected = {span.evidence_id for span in plan.spans}
+    others = {place.evidence_id for place in found.left if place.evidence_id is not None} - selected
+    return replace(found, left=tuple(
+        place for place in found.left if place.evidence_id not in others)), others
+
+
 def confirm(service: ForgetService, scope: ScopeV1, grant: PrincipalGrant,
             plan: MemoryForgetStatementRequestV1) -> MemoryForgetStatementResponseV1:
     """Recompute both sides before the first change, under one erasure turn. The same
@@ -413,7 +424,7 @@ def confirm(service: ForgetService, scope: ScopeV1, grant: PrincipalGrant,
                 work = _Accepted(plan=plan, kept=[m.memory_id for m in selected.keep])
             else:
                 work = _Accepted.model_validate_json(_words(service, key, stored[1]))
-            handles = _handles(writer, scope, plan.spans)
+            handles = _handles(writer, scope, (span.evidence_id for span in plan.spans))
             memories: list[ConsentV1] = []
             messages: list[tuple[str, ConsentV1]] = []
             with _ending(service, scope, plan) as ended:
@@ -462,9 +473,10 @@ def confirm(service: ForgetService, scope: ScopeV1, grant: PrincipalGrant,
             "statement_confirm", "statement", scope.scope_id, plan.plan_binding, ids,
             forget_hooks.facts_of(plan.plan_binding), store=WriterStore(writer, service._now)),
             True)
+        asked, elsewhere = _asked(plan, verdict_places(writer, verdict))
         account = previews.settle_all(
             scope, work.lists, service._statement_forget()._candidate_rows,
-            leads=leads.joined(verdict_places(writer, verdict)))
+            leads=leads.joined(asked))
         verified = account.complete
         answer = MemoryForgetStatementResponseV1(
             status="verified" if verified else "incomplete",
@@ -477,6 +489,7 @@ def confirm(service: ForgetService, scope: ScopeV1, grant: PrincipalGrant,
             withheld_spans=account.sentences,
             affected=[ForgetStatementAffectedV1(memory_id=mid, effect="requoted")
                       for mid in work.kept if mid in remaining],
+            said_elsewhere=len(set(_handles(writer, scope, elsewhere).values())),
             account=account.public,
             scope_state="maintenance_pending" if service._scope_state(scope) else "ready")
         series._save(key, version + 1, record.model_copy(update={

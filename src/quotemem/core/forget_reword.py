@@ -47,6 +47,7 @@ from quotemem.core.forget_match import (
     command_body,
     direct_user_tie,
     name_only,
+    negated,
     quote_tie_conflict,
     tied_name,
     ties,
@@ -59,7 +60,7 @@ from quotemem.core.judge_structure import (
     _REPLACEMENT_JOINS,  # pyright: ignore[reportPrivateUsage]
     _TIME_PHRASES,  # pyright: ignore[reportPrivateUsage]
 )
-from quotemem.core.recall_agent import name_question_rest
+from quotemem.core.recall_agent import content_terms, name_question_rest
 from quotemem.core.statement import (
     canonical_statement,
     entity_handle_spans,
@@ -111,9 +112,12 @@ _NOT_TIES: Final = frozenset({"name", "names", "nickname", "real name", "full na
 _NAMED_NOUN: Final = (r"(\b(?:a|an|the)\s+[a-z][a-z-]*)\s+(?:named|called)\s+{value}"
                       r"(?=[\s.,;]|$)")
 """A noun phrase the value names ("a company named 青柠科技"): the noun stays, the name goes."""
-_NAMING_VERB: Final = re.compile(
-    r"\b(?:named|called|nicknamed|renamed|known\s+as|name\s+is)\s*$", re.IGNORECASE)
+_NAMING_WORD: Final = r"\b(?:named|called|nicknamed|renamed|known\s+as|name\s+is)"
+_NAMING_VERB: Final = re.compile(rf"{_NAMING_WORD}\s*$", re.IGNORECASE)
 """A name right after a naming verb states the name itself: such a memory is no rewording's."""
+_NAMED_AGAIN: Final = re.compile(
+    rf"(?:\s+(?:and|also|is|was))*\s+(?P<verb>{_NAMING_WORD})\s+", re.IGNORECASE)
+"""What gives the same bearer another name right after the first (" and nicknamed ")."""
 _POSSESSED: Final = re.compile(
     r"(?:\bthe user['’]s|\b(?:his|her|their|its))"
     rf"(?P<words>(?: (?:[a-z][a-z'’-]*|{_HAN_TIE})){{1,4}}{_SIDE}?)(?P<gap>,? )$", re.IGNORECASE)
@@ -935,6 +939,11 @@ def contrast_tail(statement: str) -> tuple[str, str] | None:
     return None
 
 
+def only_denies(statement: str, clause: str) -> bool:
+    """Whether a clause of a statement is no more than the value it says does not hold."""
+    return any(token_seq(clause) == token_seq(match.group()) for match in _contrasts(statement))
+
+
 _FIELD_OWNER: Final = "The user's "
 _NEW_FIELD: Final = "new "
 _OLD_FIELD: Final = "old "
@@ -972,6 +981,27 @@ def assigns_only(text: str, value: str) -> bool:
 
 def _field_prefixes(label: str) -> tuple[str, str]:
     return label + _ASSIGNS, label + "是"
+
+
+def given_value(text: str, field: str, told: str) -> tuple[int, int] | None:
+    """Where ``told`` gives the value ("it is 4471") that ``text`` already gives for the one
+    field ``field`` names ("My locker code is 4471."); None when it says anything else.
+
+    A list, a former value or any other word beside it is another assertion. So is a value
+    told with words of its own ("I like coffee"): those say more than which value is meant.
+    """
+    wanted, spans = content_terms(field), token_spans(told, original=True)
+    for link in _field_prefixes(""):
+        label, found, value = folded(_without_stop(text)).partition(link)
+        size = len(tokens := token_seq(value))
+        if (not found or not size or not wanted or not wanted <= content_terms(label)
+                or [token for token, _, _ in spans[-size:]] != tokens or negated(told)):
+            continue
+        start = spans[-size][1]
+        lead = folded(told[:start]).rstrip()
+        if content_terms(lead.removesuffix(link.rstrip())) <= content_terms(label):
+            return start, spans[-1][2]
+    return None
 
 
 def leaves_assignment(suffix: str) -> bool:
@@ -1383,6 +1413,13 @@ _HAN_LIGHT: Final = re.compile(
 """Han words that name no place or thing: no run of a quote's that a value aligns with."""
 
 
+def lone_characters(text: str) -> frozenset[str]:
+    """The Han characters of ``text`` that are a word alone, its light characters aside: "猫" and
+    "狗" of "我的猫和狗", none of "苹果"."""
+    runs = re.findall(r"[\u3400-\u9fff\uf900-\ufaff]+", _HAN_LIGHT.sub(" ", text))
+    return frozenset(run for run in runs if len(run) == 1)
+
+
 def aligned_values(statement: str, quotes: Sequence[str], sources: Sequence[str]) -> list[str]:
     """The Latin values of an English statement that its Han quote tells as the Han words the
     ``sources`` share ("Shanghai" of "The user moved from Shanghai to Hangzhou last month."
@@ -1438,10 +1475,11 @@ def keeps_predicate(statement: str, reworded: str, tie: str | None = None,
     morning."; "The user's son walks every morning." does not, nor does "The user went
     hiking on Sunday." keep "The user went hiking with Tom and Lucas on Sunday." when only
     Tom is removed."""
-    if reworded in (existence_of(statement), thing_named(statement),
+    gone = left_out(statement, reworded) if removed is None else removed
+    if reworded in (existence_of(statement), existence_of(statement, gone),
+                    thing_named(statement),
                     owner_has(statement, statement.partition(" is ")[0])):
         return True
-    gone = left_out(statement, reworded) if removed is None else removed
     removed = {token for run in gone for token in token_seq(run)}
     # One member left of two agrees with one ("is the user's friend" of "are the user's
     # friends"): the words are read with no number.
@@ -1532,7 +1570,9 @@ _HAD: Final = frozenset({
 "piano teacher", a "plant"."""
 
 
-_EXISTENCE: Final = (_TIES[0], _TIES[3], _TIES[4])
+_HAS_NAMED: Final = _TIES[3]
+"""The naming that stands after the one it names: "The user has a cat named Bob."."""
+_EXISTENCE: Final = (_TIES[0], _HAS_NAMED, _TIES[4])
 """The ties that also say the user has the one they name: "The user's cat is named Bob.",
 "The user has a cat named Bob.", "Bob is the user's cat."."""
 
@@ -1613,13 +1653,18 @@ def owner_has(statement: str, name: str) -> str | None:
     return f"{whose[0].upper()}{whose[1:]} has {_article(thing)} {thing}."
 
 
-def existence_of(statement: str) -> str | None:
+def existence_of(statement: str, names: Collection[str] = ()) -> str | None:
     """What a statement tying a name to a person, animal or plant of the user's says besides
     the name ("The user has a cat." of "The user's cat is named Bob.", "The user's daughter
     has a piano teacher." of "陈雅琴 is the user's daughter's piano teacher."): the existence a
     forget of the name keeps when no other memory says it, "The user has a wife." of "The
     user's wife is Sofia." too (`told_tie`); None for any other statement, or a tie naming no
-    one the user has (`_KIN`, `_HAD`)."""
+    one the user has (`_KIN`, `_HAD`).
+
+    The stored ``names`` tell where the name ends: "The user has a cat named Bob from Leeds."
+    also says where the cat is from. Another name goes with it, and all that is said of that
+    one: "Bob and called Bobby at home". None where what follows cannot stand without the name.
+    """
     matches = (pattern.fullmatch(statement.strip()) for pattern in _EXISTENCE)
     match = next((match for match in matches if match is not None), None)
     told = told_tie(statement) if match is None else None
@@ -1630,11 +1675,30 @@ def existence_of(statement: str) -> str | None:
     head = description.split()[-1]
     if not (_kin_word(head) or head in _HAD) or description in _NOT_TIES:
         return None
+    more = "" if match is None else _after_name(match["name"], names)
+    if more and (match is None or match.re is not _HAS_NAMED
+                 or token_seq(more)[0] not in _LIGHT or _NAMED_AGAIN.match(more)):
+        return None
     owner, _, had = description.rpartition("'s ")
     article = _article(had)
     if owner:
-        return f"The user's {owner} has {article} {had}."
-    return f"The user has {article} {had}."
+        return f"The user's {owner} has {article} {had}{more}."
+    return f"The user has {article} {had}{more}."
+
+
+def _after_name(told: str, names: Collection[str]) -> str:
+    """What follows one of the stored ``names`` where a statement gives it: " from Leeds" of
+    "Bob from Leeds". Nothing where the name goes on ("Rose" of "Bob Rose", "of the Sea" of
+    "Star of the Sea") or another one follows ("or Bobby", "and nicknamed Bobby")."""
+    ends = [match.end() for name in names if (match := value_pattern(name).match(told))]
+    more = told[max(ends):] if ends else ""
+    if not more.lstrip()[:1].islower() or more.split()[0] in ("of", "or"):
+        return ""
+    if again := _NAMED_AGAIN.match(more):
+        # "and called her in May" may give no name.
+        if not (again["verb"] == "called" and more[again.end():][:1].islower()):
+            return ""
+    return more
 
 
 def _parenthesis_of(statement: str, value: str, form: str) -> bool:

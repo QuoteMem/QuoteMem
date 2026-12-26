@@ -31,10 +31,13 @@ from quotemem.core.forget_parts import (
     Part,
     PartKind,
     Parts,
+    PhraseV1,
     ReadingV1,
     Source,
     Wish,
     ground,
+    has_content,
+    unique_at,
 )
 from quotemem.core.forget_reword import (
     _DANGLING,  # pyright: ignore[reportPrivateUsage]
@@ -55,6 +58,10 @@ from quotemem.core.recall_agent import content_terms, sentences
 from quotemem.core.statement import canonical_statement, token_contained, token_seq, token_spans
 
 _SEPARATORS = ",，、"
+_SEPARATED: Final = re.compile(rf"\s*[{_SEPARATORS}]\s*")
+_BESIDE: Final = re.compile(rf"\s*[{_SEPARATORS}]\s*|\s+")
+"""What stands between two members of a list where no word joins them. In a quote whose
+statement gives the whole list, a space is enough ("leeks onions radishes")."""
 _OWN_WORDS: Final = _STARTS | _DETERMINERS | _POSSESSIVES - {"s"}
 _OWNER: Final = re.compile(
     rf"(?:(?:{'|'.join(sorted(_STARTS))})\s+)?\w+['’]s\s+"
@@ -719,9 +726,34 @@ def introducer(kind: PartKind, phrase: str) -> int:
     return len(phrase) - len(words) + found.end() if found and found.end() < len(words) else 0
 
 
-def _track(raw: bytes, kind: PartKind, phrases: Sequence[_Phrase]) -> _Track | None:
+def _set_apart(
+    raw: bytes, first: int, phrases: Sequence[_Phrase], between: re.Pattern[str],
+) -> ListBounds | None:
+    """A list without a word before its last member ("leeks, onions, radishes"): each phrase is
+    a member, and nothing but ``between`` stands between two of them."""
+    text = raw[first:phrases[-1][1]].decode()
+    spans: list[tuple[int, int]] = []
+    for low, high, _, _ in phrases:
+        start, end = (len(raw[first:max(at, first)].decode()) for at in (low, high))
+        member = text[start:end]
+        start += len(member) - len(member.lstrip(_SEPARATORS + " "))
+        if start >= end or spans and not between.fullmatch(text[spans[-1][1]:start]):
+            return None
+        spans.append((start, end))
+    words = tuple(text[low:high].casefold() for low, high in spans)
+    if len(set(words)) < len(words) or denials(text) or any(
+            token_seq(word)[:1] and token_seq(word)[0] in LIST_JOINS for word in words):
+        return None
+    return ListBounds(text, words, tuple(spans))
+
+
+def _track(
+    raw: bytes, kind: PartKind, phrases: Sequence[_Phrase],
+    between: re.Pattern[str] | None = None,
+) -> _Track | None:
     """Each member occupies its own phrase. Only an article, an owner, a count, a preposition
-    or a prefix that all of them share may precede its value."""
+    or a prefix that all of them share may precede its value. ``between`` tells what sets them
+    apart where no word joins them (`_set_apart`)."""
     start, end = phrases[0][0], phrases[-1][1]
     previous = start
     for low, high, phrase, _ in phrases:
@@ -733,7 +765,7 @@ def _track(raw: bytes, kind: PartKind, phrases: Sequence[_Phrase]) -> _Track | N
         return None
     first = start + (0 if any(own[1:]) else len(phrases[0][2][:own[0]].encode()))
     text = raw[first:end].decode()
-    bounds = list_bounds(text)
+    bounds = list_bounds(text) or between and _set_apart(raw, first, phrases, between)
     if not bounds or len(bounds.words) != len(phrases):
         return None
     prefixes: set[str] = set()
@@ -830,10 +862,85 @@ def _same_members(said: ListBounds, cited: ListBounds) -> bool:
         for word in (*given[:at], *given[at + 1:]))
 
 
+def itemized(source: Source, reading: ReadingV1) -> ReadingV1:
+    """The reading with the members of a list told apart, where it gives several of them as one
+    phrase, or the word that joins them as a phrase of its own. The statement and the quote
+    both show the members, whatever the reader took for one."""
+    statement = source.statement
+    placed = [(at, piece) for piece in reading.parts if has_content(piece.text)
+              if (at := unique_at(statement, piece.text)) is not None and piece.q < len(
+                  source.quotes)]
+    if len(placed) != sum(has_content(piece.text) for piece in reading.parts):
+        return reading
+    placed.sort(key=lambda pair: pair[0])
+    found: list[PhraseV1] = []
+    for syntax, run in groupby(placed, key=lambda pair: pair[1].kind in (BEARER, RELATION)):
+        pairs = list(run)
+        while pairs:
+            size, told = 1, [pairs[0][1]]
+            for length in range(0 if syntax else len(pairs), 0, -1):
+                if members := _members(source, pairs[:length]):
+                    size, told = length, members
+                    break
+            found += told
+            del pairs[:size]
+    if found == [piece for _, piece in placed]:
+        return reading
+    return reading.model_copy(update={"parts": found})
+
+
+def _members(source: Source, pairs: Sequence[tuple[int, PhraseV1]]) -> list[PhraseV1]:
+    """The members of the list that neighbouring phrases of a reading tell together, each with
+    the word that joins it; none where the reading tells them apart, or needs them all."""
+    first, last = pairs[0], pairs[-1]
+    said = _run_of(source.statement, first[0], last[0] + len(last[1].text))
+    text = source.quotes[first[1].q][1]
+    places = [(at, at + len(piece.quoted)) for _, piece in pairs
+              if piece.q == first[1].q and (at := unique_at(text, piece.quoted)) is not None]
+    if (said is None or len(places) != len(pairs) or all(piece.required for _, piece in pairs)
+            or places != sorted(places)):
+        return []
+    cited = _run_of(text, places[0][0], places[-1][1])
+    if cited is None or not _same_members(said[1], cited[1]):
+        return []
+    held = [sum(at <= said[0] + low and said[0] + high <= at + len(piece.text)
+                for low, high in said[1].spans) for at, piece in pairs]
+    if not any(count > 1 or not count and set(token_seq(piece.text)) <= set(LIST_JOINS)
+               for count, (_, piece) in zip(held, pairs, strict=True)):
+        return []
+    members = [piece for count, (_, piece) in zip(held, pairs, strict=True) if count]
+    kinds = {piece.kind for piece in members}
+    if len(kinds) != 1 or COMPANION in kinds or NAME in kinds and len(pairs) == 1:
+        return []  # "Simon and Garfunkel", given as one name, is one.
+    return [members[0].model_copy(update={
+        "text": phrase, "quoted": quoted, "value": value, "quoted_value": quoted_value,
+        "required": False}) for (phrase, value), (quoted, quoted_value) in zip(
+            _phrases_of(*said), _phrases_of(*cited), strict=True)]
+
+
+def _run_of(text: str, start: int, end: int) -> tuple[int, ListBounds] | None:
+    """Where the words between two places start, and the list they are."""
+    start += len(text[start:end]) - len(text[start:end].lstrip(f" {_SEPARATORS}"))
+    bounds = list_bounds(text[start:end].rstrip(f" {_SEPARATORS}.。!！?？"))
+    return bounds and (start, bounds)
+
+
+def _phrases_of(start: int, bounds: ListBounds) -> list[tuple[str, str]]:
+    """Each member of a list with the word that joins it, and the member alone."""
+    found: list[tuple[str, str]] = []
+    before = 0
+    for low, high in bounds.spans:
+        found.append((bounds.text[before:high].lstrip(f" {_SEPARATORS}"), bounds.text[low:high]))
+        before = high
+    return found
+
+
 def _listed(row: Parts, parts: tuple[Part, ...], *, object_stays: bool) -> Enumeration | None:
-    """The list these neighbouring parts make up, or None."""
+    """The list these neighbouring parts make up, or None. Two phrases with a comma alone
+    between them can be one thing and what it is ("Rex, a beagle"), three are a list."""
     kind = parts[0].kind
-    said = _track(row.statement.encode(), kind, [(p.start, p.end, p.text, p.value) for p in parts])
+    said = _track(row.statement.encode(), kind, [(p.start, p.end, p.text, p.value) for p in parts],
+                  _SEPARATED if len(parts) > 2 else None)
     if said is None:
         return None
     if not row.sources:
@@ -853,7 +960,7 @@ def _listed(row: Parts, parts: tuple[Part, ...], *, object_stays: bool) -> Enume
         return None
     cited = _track(raw, kind, [(p.quote.byte_start - span.byte_start,
                                 p.quote.byte_end - span.byte_start, p.quoted, p.quoted_value)
-                               for p in parts if p.quote])
+                               for p in parts if p.quote], _BESIDE)
     if cited is not None and _same_members(said.bounds, cited.bounds):
         low = span.byte_start
         return Enumeration(parts, said, replace(cited, start=cited.start + low,
@@ -865,17 +972,16 @@ def _listed(row: Parts, parts: tuple[Part, ...], *, object_stays: bool) -> Enume
 
 def enumerations(row: Parts) -> tuple[Enumeration, ...]:
     """The lists among the parts of a memory: neighbours of one kind that the statement, and
-    the one quote they stand in, enumerate. A noun after the list that the memory cannot lose
-    is no member of it ("Greek and Thai" of "Greek and Thai restaurants")."""
+    the one quote they stand in, enumerate. A noun after the list is no member of it ("Greek
+    and Thai" of "Greek and Thai restaurants")."""
     found: list[Enumeration] = []
     for kind, group in groupby(row.parts, key=lambda part: part.kind):
         parts = tuple(group)
         if kind not in (VALUE, NAME, PLACE, TIME) or len(parts) < 2:
             continue
         listed = _listed(row, parts, object_stays=False)
-        if listed is None and len(parts) > 2 and parts[-1].id in row.required and (
-                parts[-2].end < parts[-1].start):
-            listed = _listed(row, parts[:-1], object_stays=True)
+        if listed is None and len(parts) > 2 and parts[-2].end < parts[-1].start:
+            listed = _listed(row, parts[:-1], object_stays=parts[-1].id in row.required)
         if listed is not None:
             found.append(listed)
     return tuple(found)
@@ -966,6 +1072,10 @@ def optional_details(row: Parts) -> tuple[Parts, tuple[Part, ...]]:
         return row, ()
     row = _handed(row)
     row = replace(row, parts=tuple(_connected(row, part) for part in row.parts))
+    # A sentence needs one member of a list, whichever: none is required beside an optional one.
+    row = replace(row, required=tuple(key for key in row.required if not any(
+        key in (ids := {part.id for part in listed.parts}) and ids - set(row.required)
+        for listed in enumerations(row))))
     told = replaced_part(row.statement)
     start = 0 if told is None else len(row.statement[:row.statement.find(told[1])
                                                      + len(told[1])].encode())

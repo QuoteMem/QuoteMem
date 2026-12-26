@@ -29,7 +29,16 @@ from quotemem.core.forget_consent import (
     VOTE_NOT_ASKED,
     VOTE_UNSURE,
 )
-from quotemem.decide.policy import SMALLER, half_refused, is_refused, maybe_asked, support, verdict
+from quotemem.decide.policy import (
+    SMALLER,
+    full,
+    half_refused,
+    is_refused,
+    maybe_asked,
+    one_mind,
+    support,
+    verdict,
+)
 from quotemem.forget.request_record import (
     CUT,
     REWORD,
@@ -161,9 +170,11 @@ def decide(units: Sequence[UnitV1], *, answerable: bool = True) -> Decision:
             take -= {n for n in own if n != big.n}
             settled = [big.n]
         elif _all(apart, VOTE_NOT_ASKED) or everything and not any(
-                len(numbers[n]) > 1 for n in own):
-            # Asked for everything, a whole memory contains each smaller change of it, and the
-            # older one it replaced goes by its own votes.
+                len(numbers[n]) > 1 for n in own) or (
+                    full(big.votes) and one_mind(big.votes, VOTE_ASKED) and not own):
+            # Asked for everything, or for this one by four readers who saw no smaller change to
+            # ask for, a whole memory contains each smaller change of it, and the older one it
+            # replaced goes by its own votes.
             take -= {unit.n for unit in cuts} | set(own)
             settled = [big.n]
         elif named := [unit.n for unit in smaller if unit.change == REWORD and unit.n in agreed]:

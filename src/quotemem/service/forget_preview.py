@@ -15,7 +15,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass, field, replace
-from itertools import batched
+from itertools import batched, chain
 from typing import TYPE_CHECKING, Final
 
 from quotemem.core.early_check import letter_scripts
@@ -35,6 +35,8 @@ from quotemem.core.forget_consent import (
 from quotemem.core.forget_detail import (
     _FIRST_PERSON,  # pyright: ignore[reportPrivateUsage]
     _MEMORY,  # pyright: ignore[reportPrivateUsage]
+    _ZH_CLAIMS,  # pyright: ignore[reportPrivateUsage]
+    _thing,  # pyright: ignore[reportPrivateUsage]
 )
 from quotemem.core.forget_left import (
     _BARE_FACT,  # pyright: ignore[reportPrivateUsage]
@@ -56,6 +58,7 @@ from quotemem.core.forget_reword import (
     _HAN_LIGHT,  # pyright: ignore[reportPrivateUsage]
     LIST_JOINS,
     _field_prefixes,  # pyright: ignore[reportPrivateUsage]
+    field_assignment,
 )
 from quotemem.core.judge_structure import (
     _ATTRIBUTE_NAME,  # pyright: ignore[reportPrivateUsage]
@@ -72,7 +75,7 @@ from quotemem.core.recall_agent import request_sentences, states_change
 from quotemem.core.run_inputs import MESSAGE_ROLE_ASSISTANT, MESSAGE_ROLE_USER
 from quotemem.core.statement import own_token, statement_digest, token_seq, token_spans
 from quotemem.forget.account import NOTHING, Account, View, carried, close
-from quotemem.forget.footprint import Settled, Support
+from quotemem.forget.footprint import Settled, Support, passages
 from quotemem.forget.guard import bound_spans, same_statement
 from quotemem.forget.request_record import (
     DONE,
@@ -94,6 +97,7 @@ from quotemem.forget.request_record import (
 from quotemem.forget.units import subtract_spans
 from quotemem.ingestion.forget_requests import points_back
 from quotemem.service.forget_evidence import original_evidence, quote_texts
+from quotemem.store.candidate_rows import corrected_words
 from quotemem.store.forget_admission import (
     _HAN_GENERIC,  # pyright: ignore[reportPrivateUsage]
     _HAN_PLACE,  # pyright: ignore[reportPrivateUsage]
@@ -667,6 +671,26 @@ def _remaining_attribute(
     return (quote.model_copy(update={"byte_start": stop + len(tail[:tail.index(link)].encode())}),)
 
 
+def _sole_words(
+    head: MemorySnapshotV2, quote: QuoteSpanV1, text: str, kept: Iterable[QuoteSpanV1],
+) -> tuple[QuoteSpanV1, ...]:
+    """A sole citation can also tell a fact no memory holds. Bind only the selected words."""
+    raw = text.encode()
+    if (len(head.quote_spans) != 1 or len(raw) != quote.byte_end - quote.byte_start
+            or within_sources([quote], kept) or negated(head.statement) != negated(text)
+            or sum(bool(clause_words(words)) for _, words in passages(quote, text)) != 1):
+        return ()
+    # One personal field with the same subject and one short translated value.
+    said = _ZH_CLAIMS[0].fullmatch(text)
+    field = field_assignment(head.statement)
+    if (said and field and not field[2] and head.anchors == (USER,)
+            and _thing(field[0]) == _thing(said["thing"]) and _short_complement(said["value"])):
+        return (quote,)
+    return tuple(quote.model_copy(update={
+        "byte_start": quote.byte_start + start, "byte_end": quote.byte_start + end})
+        for start, end in place(text, head.statement).own if raw.count(raw[start:end]) == 1)
+
+
 def _translated_role(
     head: MemorySnapshotV2, quote: QuoteSpanV1, text: str, kept: Sequence[str],
 ) -> tuple[QuoteSpanV1, ...]:
@@ -702,50 +726,6 @@ def _translated_role(
         "byte_end": quote.byte_start + end}),)
 
 
-def _corrected_pair(
-    writer: Writer, mid: str, head: MemorySnapshotV2, spans: Sequence[QuoteSpanV1],
-) -> tuple[QuoteSpanV1, ...]:
-    """Bind a single value correction and its earlier version under the same selected ID."""
-    from quotemem.core.entities import MemorySnapshotV2
-
-    if len(head.quote_spans) != 1 or len(spans) < 2:
-        return ()
-    with writer.write_scope():
-        item = writer.get_row("item", mid)
-        if item is None:
-            return ()
-        current = writer.get_row("revision", item["current_revision_id"])
-        if not current or not current["previous_revision_id"]:
-            return ()
-        previous = writer.get_row("revision", current["previous_revision_id"])
-        if (not previous or previous["memory_id"] != mid
-                or previous["version"] < (item.get("history_from") or 1)):
-            return ()
-        old = MemorySnapshotV2.model_validate(previous["snapshot"])
-    if old.anchors != head.anchors or len(old.quote_spans) != 1:
-        return ()
-    prior, latest = old.quote_spans[0], head.quote_spans[0]
-    if prior not in spans or prior.evidence_id == latest.evidence_id:
-        return ()
-    before, after = token_seq(old.statement), token_seq(head.statement)
-    if len(before) != len(after) or negated(old.statement) or negated(head.statement):
-        return ()
-    removed = [a for a, b in zip(before, after, strict=True) if a != b]
-    if len(removed) != 1 or removed[0] in after or before.count(removed[0]) != 1:
-        return ()
-    candidates = [s for s in spans if s.evidence_id == latest.evidence_id
-                  and latest.byte_start <= s.byte_start and s.byte_end == latest.byte_end]
-    if len(candidates) != 1:
-        return ()
-    said, corrected = quote_texts(writer, (prior, candidates[0]))
-    words = token_seq(corrected)
-    if (same_statement(old.statement, said) and words[:-2] == after
-            and words[-1:] == removed and negated(words[-2]) and len(request_sentences(
-                corrected)) == 1 and len(clause_pieces(corrected)) == 2):
-        return prior, candidates[0]
-    return ()
-
-
 def selected_sources(
     writer: Writer, owner: ForgetOwner, scope: ScopeV1, selected: Collection[str],
     spans: Sequence[QuoteSpanV1], *, repeats: Sequence[QuoteSpanV1] = (),
@@ -761,6 +741,10 @@ def selected_sources(
     """
     if not spans:
         return Settled()
+    unread: list[QuoteSpanV1] = []
+    wrong = {key: corrected_words(writer, scope, key, unread=unread) for key in sorted(selected)}
+    # Of what they put right, the plan holds only what their versions quote.
+    spans = [*spans, *subtract_spans(chain.from_iterable(wrong.values()), spans)]
     heads = owner.citing_heads(scope, {span.evidence_id for span in spans})
     positive = list(repeats)
     protected: list[QuoteSpanV1] = []
@@ -778,7 +762,7 @@ def selected_sources(
         quotes = head.quote_spans
         # What the votes found inside its own quotes divides them from a memory that stays.
         shared.extend(within_sources(repeats, quotes))
-        own = list(_corrected_pair(writer, key, head, spans))
+        own = list(wrong[key])
         support = quote_texts(writer, quotes)
         for quote, text in zip(quotes, support, strict=True):
             aligned = bound_spans(head.statement, text, quote)
@@ -799,13 +783,19 @@ def selected_sources(
                 own.append(quote)
             elif not aligned and _separate_predicate(writer, head, quote, text, kept):
                 own.append(quote)
-            elif not aligned and len(quotes) == 1 and not kept and head.anchors == (USER,):
-                own.extend(_speaker_prefix(head.statement, quote, text))
-            elif not aligned and kept:
-                own.extend(_named_predicate(writer, head, quote, text, kept)
-                           or _continued_selection(head.statement, quote, text, kept))
             elif not aligned:
-                own.extend(_remaining_attribute(writer, head, quote, text, support))
+                if kept:
+                    said = (_named_predicate(writer, head, quote, text, kept)
+                            or _continued_selection(head.statement, quote, text, kept))
+                elif len(quotes) == 1 and head.anchors == (USER,):
+                    said = _speaker_prefix(head.statement, quote, text)
+                else:
+                    said = _remaining_attribute(writer, head, quote, text, support)
+                if not said:
+                    said = _sole_words(head, quote, text, kept)
+                    if said and said != (quote,):
+                        unread.append(quote)
+                own.extend(said)
         positive.extend(own)
         if by_item is not None:
             by_item[key] = tuple(own)
@@ -821,7 +811,7 @@ def selected_sources(
     if by_item is not None:
         for key in selected:
             by_item[key] = within_sources(by_item.get(key, ()), cuts.withheld)
-    return cuts
+    return replace(cuts, unread=(*cuts.unread, *unread)) if unread else cuts
 
 
 @dataclass(frozen=True, slots=True)
@@ -1051,7 +1041,7 @@ class Previews:
                     settled.append(replace(Account.found(leads), changed=found.changed))
             elif (account := self.settle(scope, record, view, leads=leads)) is not None:
                 settled.append(account)
-        return Account.joined(settled or [Account.found(leads)], own)
+        return Account.joined(settled or [Account.found(leads)], view, own)
 
     def close(self, scope: ScopeV1, records: Iterable[str], *, done: bool) -> None:
         """End the records: what they held of any text goes. Each keeps how many of its rows

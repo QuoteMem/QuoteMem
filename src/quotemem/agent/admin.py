@@ -1776,7 +1776,10 @@ class AgentStore:
             owner = self._admin_owner(captured, replay_at)
             vector, values = _carried(writer, statement, vectors)
             seed = ForgetSeedV1(statement=canonical_statement(statement),
-                                embedding=list(vector[0]), embedding_space=vector[1])
+                                embedding=list(vector[0]), embedding_space=vector[1],
+                                stated=vectors is not None and vectors.stated,
+                                with_message=vectors is not None and vectors.with_message,
+                                bearer=None if vectors is None else vectors.bearer)
             owner.carry_seed_values(values, None if vectors is None else vectors.forms)
             for part in _span_pages(spans):
                 facts = AdminFacts(spans=part, seeded=True,
@@ -1789,7 +1792,7 @@ class AgentStore:
 
     def held_memories(self, user_id: str,
                       held: Set[tuple[QuotedRange, str]]) -> frozenset[str]:
-        """The ids of the user's active memories an old store held when it was exported: each
+        """The ids of the user's memories an old store held when it was exported: each
         quotes only ranges of ``held`` named with its statement's digest
         (``journal.held_digest``, ``api.memory_retire.memories_held``)."""
         def run(captured: _Captured) -> frozenset[str]:
@@ -1810,7 +1813,7 @@ class AgentStore:
 
         A rebuild's safety pass (``quotemem.agent.rebuild``): ``sources`` are the (session id,
         request id) of the user's Adds the old store took at or before the forget, and only
-        a current memory drawn from their Evidence alone is forgotten
+        a memory, current or past, drawn from their Evidence alone is forgotten
         (``StatementForget.forget_earlier``). A shared name or topic can nominate a memory.
         The store checks that the proposed memories belong to the earlier Adds before
         admitting the replay. A later restatement is untouched.

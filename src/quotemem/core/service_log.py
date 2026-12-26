@@ -1074,6 +1074,11 @@ _log: _Log = _Log(installed=False)
 
 
 # A request ----------------------------------------------------------------------------------------
+def _refused(status: int | None, passes: bool) -> bool:
+    """A refusal for now or a client error can precede another try."""
+    return passes or status is not None and 400 <= status < 500
+
+
 @dataclass(slots=True)
 class Request:
     """What the line of one request, or of the background work it began, will say."""
@@ -1085,7 +1090,7 @@ class Request:
     """The numbers of its line (`log_words.Count`); others are left out."""
     person: int | None = None
     failure: dict[str, object] | None = None
-    """The first failure behind the answer; the errors that follow only wrap it."""
+    """The first fault, or the first refusal if nothing failed."""
     chosen: int | None = None
     """The status chosen for the answer to that failure; it is not sent when whoever asked has
     gone."""
@@ -1103,11 +1108,12 @@ class Request:
         self.person = _log.people.of(user_id)
 
     def failed(self, error: BaseException, status: int | None = None) -> None:
-        """Keep the failure behind the answer and its ``status``, unless an earlier one is
-        kept."""
-        if self.failure is None:
+        """Keep the first fault even when an earlier try was refused."""
+        passes = refused_for_now(error)
+        if self.failure is None or (
+                _refused(self.chosen, self.passes) and not _refused(status, passes)):
             self.failure, self.chosen = _failure(error), status
-            self.passes = refused_for_now(error)
+            self.passes = passes
 
     def follows(self, earlier: Request) -> None:
         """This request asks about, or starts again, the background work of an earlier one."""
@@ -1486,7 +1492,9 @@ def request(
             the expected answer and no fault, as that of a refusal for now is.
     """
     meant = request.chosen if status is None else status
-    failed = meant is None or meant >= 500 or meant < 400
+    # A try that was refused, or refused for now, before the one that answered failed nothing.
+    again = status is not None and status < 400 and _refused(request.chosen, request.passes)
+    failed = not again and (meant is None or meant >= 500 or meant < 400)
     waited = meant == 503 and (settling or request.passes)
     fault_line = not waited and (
         failed and request.failure is not None or meant is not None and meant >= 500)

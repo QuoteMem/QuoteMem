@@ -120,6 +120,15 @@ class ForgetSeedV1(StrictModel):
     """What the tombstone says where it may not say ``statement``: the words with a mark in
     place of each value of privacy data (``ForgetOwner._as_left``). The forget itself works
     with ``statement`` until it ends. Fixed when its intent is issued; left out otherwise."""
+    stated: Annotated[bool, Field(exclude_if=lambda value: not value)] = False
+    """Whether ``statement`` is what a memory said and not the words of a request. The
+    tombstone says it too (``ForgetValuesV1.stated``)."""
+
+    with_message: Annotated[bool, Field(exclude_if=lambda value: not value)] = False
+    """Whether a replayed statement went only with its message."""
+    bearer: Annotated[ULID | None, OpaqueIdSpec("local"),
+                      Field(exclude_if=lambda value: value is None)] = None
+    """The bearer of a name in a replayed statement, even if no memory of them remains."""
 
     @property
     def stone(self) -> str:

@@ -52,6 +52,7 @@ from quotemem.ingestion.forget_requests import (
 from quotemem.service.forget_base import StatementForgetBase
 from quotemem.service.forget_evidence import _active_original
 from quotemem.store.entity_ops import TxnRows
+from quotemem.store.forget_admission import CONJUNCTS
 from quotemem.store.indexed import CandidateRows, EvidenceRows, MemoryTableRows, RevisionRows
 
 _OPEN = ("pending", "expired", "unchanged")
@@ -554,7 +555,8 @@ class StatementPerson(StatementForgetBase):
             kept = sorted((low, high) for memory_id, low, high in sentence.quoted
                           if memory_id not in gone)
             if sentence.beside is not None and (not kept or sentence.beside):
-                if not sentence.beside and self._tells(span):
+                # One word alone between withheld ones ("'s", "的") tells nothing of anybody.
+                if not sentence.beside and self._tells(span, words=2):
                     unsure.append(span.evidence_id)
                 continue
             at = span.byte_start
@@ -565,9 +567,9 @@ class StatementPerson(StatementForgetBase):
                 at = max(at, high)
         return rest, list(dict.fromkeys(unsure))
 
-    def _tells(self, span: QuoteSpanV1) -> bool:
-        """Whether a range still shows a word."""
-        return any(token_seq(piece) for piece in self._quote_pieces([span]))
+    def _tells(self, span: QuoteSpanV1, words: int = 1) -> bool:
+        """Whether a readable piece of a range still shows this many words."""
+        return any(len(token_seq(piece)) >= words for piece in self._quote_pieces([span]))
 
     def _told_left(self, scope: ScopeV1, records: Mapping[str, PersonRecord],
                    people: Set[str], told: Sequence[ToldSentence]) -> list[str]:
@@ -697,7 +699,7 @@ def _beside(text: str, hits: Sequence[tuple[int, int]], mine: Set[str],
     # spelling on both sides of the join, even when neither has an entity.
     if hits and any(_han(text[start:end]) for start, end in hits):
         for start, end in hits:
-            if any(text[at:at + 1] == "、" or _CONJUNCTS.match(text, at)
+            if any(text[at:at + 1] == "、" or CONJUNCTS.match(text, at)
                    for at in (end, start - 1) if at >= 0):
                 return True
     if lists or any(occurrences(name, rest) for name in others) or _names(rest, frozenset()):
@@ -713,7 +715,6 @@ def _beside(text: str, hits: Sequence[tuple[int, int]], mine: Set[str],
 # just before it defines its class (an import cycle that runs in either order).
 from quotemem.service.forget_statement import (
     _CLAUSE_OPENER,
-    _CONJUNCTS,
     _Candidate,
     _evidence_pages,
     _han,

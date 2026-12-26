@@ -12,7 +12,7 @@ refusing a real restatement that happens to name forgetting only keeps the fact 
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any, Final
 
 from quotemem.core.forget_left import user_verb
@@ -41,12 +41,14 @@ def asserts(text: str) -> bool:
             and not is_request(text, complete=True) and not only_questions([text]))
 
 
-def only_names(run: Mapping[str, Any], words: str) -> bool:
+def only_names(run: Mapping[str, Any], words: str, stated: Callable[[], bool]) -> bool:
     """Whether the words that a forget ``run`` kept only name what to forget ("the old
-    address"): its request found no memory, and what it asked says nothing of the person."""
+    address"): its request found no memory, and what it asked says nothing of the person.
+    ``stated`` is the tombstone's own word that they are what a memory said
+    (``forget_values.memory_said``): "Boris is the user's neighbour." names no neighbour."""
     asked = words.partition(" — ")[0]
     return (run.get("target_kind") == "scope" and user_verb(asked) is None
-            and not asserts_personal_fact(asked))
+            and not asserts_personal_fact(asked) and not stated())
 
 
 def told_after(groups: Iterable[Told | None], at: int, ran: int | None) -> bool:

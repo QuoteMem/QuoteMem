@@ -59,7 +59,13 @@ from quotemem.forget.request_record import (
     left_span,
 )
 from quotemem.forget.source_context import as_shown, in_place
-from quotemem.forget.units import effect_key, effects, lost_words, subtract_spans
+from quotemem.forget.units import (
+    effect_key,
+    effects,
+    lost_words,
+    remainder_key,
+    subtract_spans,
+)
 from quotemem.forget_kernel.api import Surface
 from quotemem.forget_kernel.surfaces import ReadableEvidenceState, Row, StoreSurfaces, message_rows
 from quotemem.forget_kernel.views import (
@@ -1191,9 +1197,14 @@ def complete(
         raw.update(results)
         smaller = {u.row for u, e in batch if u.after and
                    verdict(results.get(e.memory_id, ())) == VOTE_ASKED}
+        # Refused, what the asked change leaves says that a vote for the whole meant that change.
+        meant = {row for row in smaller
+                 if verdict(results.get(remainder_key(row), ())) == VOTE_NOT_ASKED}
         for unit, effect in batch:
             votes = results.get(effect.memory_id, ())
             reviewed.append(unit)
+            if unit.change == WHOLE and unit.row in meant:
+                continue
             if verdict(votes) == VOTE_ASKED:
                 fresh.append(unit)
                 settled.append(unit)

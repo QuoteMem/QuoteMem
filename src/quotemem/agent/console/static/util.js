@@ -698,7 +698,6 @@
     if (f.status !== "choose" && f.status !== "which_one" && QM.forgetReason(f)) { return QM.forgetReason(f); }
     if (changed(f) && QM.forgetRest(f)) { return "add.r_forget_rest"; }
     if (f.status === "left" && changed(f)) { return "add.r_forget_left_part"; }
-    if (f.status === "nothing_matched" && f.withheld_spans > 0) { return "forget.words_withheld"; }
     if (f.status === "choose" || f.status === "which_one") {
       if (changed(f)) { return "add.r_forget_choose"; }
       var rows = f.choices || [];
@@ -709,8 +708,16 @@
     return FORGET_LINE[f.status] || "add.r_forget_pending";
   };
 
+  /* What a forget says that hid words of messages and took no memory, or "" for any other. */
+  QM.forgetWords = function (f) {
+    var account = f.account || {};
+    return account.messages > 0 && !(account.gone || []).length && !(account.reworded || []).length
+      ? QM.tn("forget.words_hidden", account.messages) : "";
+  };
+
   QM.forgetCounts = function (f) {
-    var parts = [];
+    var parts = [], words = QM.forgetWords(f);
+    if (words) { return words; }
     if (f.forgotten > 0) { parts.push(QM.tn("forget.n_memories", f.forgotten)); }
     if (f.withheld_spans > 0) {
       parts.push(QM.tn(parts.length ? "forget.n_more_sentences" : "forget.n_sentences", f.withheld_spans));
@@ -720,8 +727,7 @@
 
   /* The service's standard notices (api/memory_forget.py) and the console's own words for them. */
   var NOTICES = {
-    "What was clear is already forgotten. The lines are what is left to decide.": "forget.part_done",
-    "No memory was read as telling this. The words that tell it in your messages are withheld.": "forget.words_withheld"
+    "What was clear is already forgotten. The lines are what is left to decide.": "forget.part_done"
   };
 
   /* Translate the standard notices. Keep a specific explanation as plain text. */
@@ -738,7 +744,6 @@
       return notice ? notice + " " + QM.t("add.r_forget_choose") : QM.t(QM.forgetLine(f));
     }
     if (f.status === "nothing_matched") {
-      if (f.withheld_spans > 0 && !f.forgotten && !f.message) { return notice + " · " + QM.t("forget.words_withheld"); }
       if (notice) { return notice; }
       if (QM.forgetReason(f)) { return [QM.t("forget.nothing_done"), QM.t(QM.forgetReason(f)), stays].filter(Boolean).join(" · "); }
       if (f.earlier && f.earlier.in_chat === "forgotten") { return QM.t("forget.earlier_in_chat"); }

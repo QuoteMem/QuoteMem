@@ -13,7 +13,7 @@ nothing is taken, hidden or written here.
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
@@ -50,7 +50,14 @@ from quotemem.service.forget_outcome import (
     still_joined,
 )
 from quotemem.service.forget_sequence import WriterStore, prepare_facts, previous_parts
-from quotemem.service.forget_who import NOBODY, Asked, names_left, who_was_asked
+from quotemem.service.forget_who import (
+    NOBODY,
+    Asked,
+    names_left,
+    outside,
+    told_later,
+    who_was_asked,
+)
 from quotemem.store.entity_ops import TxnRows
 from quotemem.store.indexed import EvidenceRows
 
@@ -143,6 +150,19 @@ def _named(remains: Iterable[Finding | RemainRef],
                     0, "", row.row_ref, MESSAGE, reason=STILL_MENTIONS, message=row.row_ref,
                     span=None if at is None else QuoteSpanV1(
                         evidence_id=row.row_ref, byte_start=at[0], byte_end=at[1]))
+
+
+def _told_before(remains: Iterable[Finding | RemainRef], memories: Mapping[str, str],
+                 later: Mapping[str, tuple[QuoteSpanV1, ...]]) -> Iterable[Finding | RemainRef]:
+    """The findings but for the memories the person told ``later`` than the request and the
+    bytes of a message that those quote."""
+    for row in remains:
+        if row.surface not in _MESSAGES or not row.spans:
+            if memories.get(row.row_ref) not in later:
+                yield row
+        elif kept := outside((QuoteSpanV1(evidence_id=row.row_ref, byte_start=start, byte_end=end)
+                              for start, end in row.spans), later):
+            yield replace(row, spans=tuple((span.byte_start, span.byte_end) for span in kept))
 
 
 def _answer_left(forget: StatementForget, act: CarriedOut,
@@ -295,8 +315,12 @@ def last_look(forget: StatementForget, act: CarriedOut) -> Found:
     answers = _answer_left(forget, act, before.cuts)
     joined = still_joined(
         act.scope, forget._candidate_rows.heads, before.links, forget._quote_texts)
-    names = names_left(forget, act.scope, before.who)
+    taken = {unit.row for unit in record.units if unit.n in act.taken}
+    later = {key: quotes for key, quotes in told_later(forget, act.scope, record).items()
+             if key not in taken}
+    names = names_left(forget, act.scope, before.who, later)
     denied = _denied_left(forget, act, standing)
-    return Found(left=(*_named(told, memories), *answers, *others, *denied, *(
-        message_left(ref, text) for ref, text in joined.items()), *names.left),
+    return Found(left=(*_named(_told_before(told, memories, later), memories), *answers,
+                       *others, *denied, *(message_left(ref, text) for ref, text in joined.items()),
+                       *names.left),
                  stop=UNFINISHED if unfinished else None, matches=names.matches)

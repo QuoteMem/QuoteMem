@@ -3040,7 +3040,7 @@ class StatementConfirm(StatementForgetBase):
                 if snapshot.embedding_space and any(snapshot.embedding):
                     return ForgetSeedV1(statement=canonical_statement(snapshot.statement),
                                         embedding=list(snapshot.embedding),
-                                        embedding_space=snapshot.embedding_space)
+                                        embedding_space=snapshot.embedding_space, stated=True)
         return None
 
     def _target_quotes(self, targets: Sequence[ForgetStatementTargetV1]) -> list[QuoteSpanV1]:

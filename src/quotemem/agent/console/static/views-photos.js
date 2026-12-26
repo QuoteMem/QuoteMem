@@ -24,8 +24,6 @@
 
   var state = { user: null, photos: {}, loaded: null, notice: true, asked: {}, cells: [], dialogs: [] };
 
-  function call(route, body) { return QM.api.subjectPhotos(route, body); }
-
   /* Retry only a busy album. Keep one body (including the upload id) and stop when
      the dialog or user changes. An ambiguous network failure is never replayed here. */
   async function write(route, body, entry) {
@@ -33,7 +31,7 @@
     let line, dismiss;
     try {
       for (let attempt = 0; ; attempt++) {
-        try { return await call(route, body); }
+        try { return await QM.api.changePhotos(route, body); }
         catch (error) {
           if (error.status !== 503 || error.code !== "photos_settling") { throw error; }
           if (error.message && error.message.includes("quotemem doctor")) {
@@ -86,7 +84,7 @@
     if (userId !== state.user) { closeDialogs(); reset(userId); }
     if (state.loaded && !force) { return state.loaded; }
     var asked = state.user;
-    state.loaded = call("subject-photos", { user_id: asked }).then(function (data) {
+    state.loaded = QM.api.readPhotos("subject-photos", { user_id: asked }, function () { return asked === state.user; }).then(function (data) {
       if (asked !== state.user) { return state.photos; }
       state.photos = {};
       (data.photos || []).forEach(function (photo) { state.photos[photo.subject_id] = photo; });
@@ -228,7 +226,7 @@
 
   /* The full picture replaces the thumbnail once it arrives; nothing of it is kept. */
   function full(subject, photo, image) {
-    call("subject-photo/get", { user_id: state.user, subject_id: subject.subject_id }).then(function (data) {
+    QM.api.readPhotos("subject-photo/get", { user_id: state.user, subject_id: subject.subject_id }).then(function (data) {
       var now = state.photos[subject.subject_id];
       if (now && now.rev === photo.rev && image.isConnected) { image.src = data.image; }
     }, function () { /* the thumbnail stays */ });

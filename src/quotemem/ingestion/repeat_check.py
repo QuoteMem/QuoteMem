@@ -2,15 +2,17 @@
 
 Only a reader can tell that other words state a forgotten fact, so it is put to a vote. So is a
 fact told in the sentence of a request of its own Add ("Forget my locker code, it is 4471."):
-it is the thing to forget, or news beside it. The vote runs once the judge's verdicts are in and
-before the round commits: a fact the user asked to forget is not readable while its vote waits,
-and an old one never ends the fact that holds now.
+it is the thing to forget, or news beside it. What the judge reads as a forgotten fact
+(``restates``) it only names for the vote, which alone decides, whenever it was said: what the
+user tells anew after the forget the judge calls ``told_again``. The vote runs once the judge's
+verdicts are in and before the round commits: a fact the user asked to forget is not readable
+while its vote waits, and an old one never ends the fact that holds now.
 
 - The provider is out: the owner pauses here, as at any other stage, and nothing of its Adds
   shows until the vote is answered.
 - The provider answers others and not this vote: after ``UNREAD_TRIES`` tries of its own the
-  vote counts as a yes for what restates the forgotten words or shows their value, and as a no
-  for what only shares a word with them.
+  vote counts as a yes for what the judge named, what restates the forgotten words and what
+  shows their value, and as a no for what only shares a word with them.
 
 The round leaves out a fact with a yes and withholds the clauses that told it, in the same
 commit. Each is offered to the person, who decides: with a yes nothing the person said is lost
@@ -84,6 +86,9 @@ class NewFactV1:
         support_groups: Those groups, as indices into ``quote_spans``.
         told_again: The tombstones the judge found the user told again after their forget.
         asked: What the requests ask to forget whose part of its message the fact was told in.
+        restates: The tombstones the judge read it as stating, which the vote is asked about.
+        written: The round writes it. One it does not write is asked about for its words, when
+            the judge named it.
     """
 
     position_key: PositionKey
@@ -94,6 +99,8 @@ class NewFactV1:
     support_groups: tuple[tuple[int, ...], ...]
     told_again: frozenset[str]
     asked: tuple[str, ...] = ()
+    restates: frozenset[str] = frozenset()
+    written: bool = True
 
 
 class RepeatCheck(Protocol):
@@ -108,7 +115,7 @@ class RepeatCheck(Protocol):
         Args:
             scope: The user.
             adds: The request ids of the owner's Adds.
-            facts: The facts about to be written.
+            facts: The facts about to be written, and those the judge named.
             provider: The provider the readings are asked of.
             sentences: Ask about the sentences of the Adds too.
             refused: Whether the provider answers others and did not give the missing readings.
@@ -123,15 +130,18 @@ def new_facts(
     prepared: RoundPreparationV1, inputs: RoundCommitInputsV1,
     request_ranges: Mapping[tuple[str, int], RequestRanges],
 ) -> list[NewFactV1]:
-    """The facts a round's plan writes, in the plan's order, each with what the requests beside
-    its quotes ask for (``request_ranges``, by owner and unit)."""
+    """The facts a round's plan writes, in the plan's order, then those it does not write and the
+    judge named for the vote, each with what the requests beside its quotes ask for
+    (``request_ranges``, by owner and unit)."""
+    writes = {key: member for key, member in inputs.members.items()
+              if member.resolution.write is not None}
     found: list[NewFactV1] = []
-    for key, member in inputs.members.items():
-        write = member.resolution.write
-        if write is None:
-            continue
+    for key in dict.fromkeys((*writes, *inputs.restated)):
+        named, member = inputs.restated.get(key), writes.get(key)
+        write = None if member is None else member.resolution.write
+        groups = write.groups if write is not None else named.groups if named is not None else ()
         source = prepared.member(key).loaded.member
-        spans = {_place(span): span for group in write.groups for span in group}
+        spans = {_place(span): span for group in groups for span in group}
         index = {place: position for position, place in enumerate(sorted(spans))}
         read = request_ranges.get(key[:2], {})
         asked = {words: None for evidence, start, end in index if evidence in read
@@ -140,8 +150,9 @@ def new_facts(
         found.append(NewFactV1(
             key, source.statement, source.vector, source.embedding_space,
             tuple(spans[place] for place in index),
-            tuple(tuple(index[_place(span)] for span in group) for group in write.groups),
-            member.fence.told_again, tuple(asked)))
+            tuple(tuple(index[_place(span)] for span in group) for group in groups),
+            frozenset() if member is None else member.fence.told_again, tuple(asked),
+            frozenset() if named is None else named.tombstones, member is not None))
     return found
 
 

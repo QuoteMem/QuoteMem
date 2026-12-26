@@ -955,7 +955,7 @@ export function chatForgetText(items, { keepsTranscript = false } = {}) {
     const unreadable = Number(item.unreadable) || 0;
     const rewritten = Number(item.reworded) || 0;
     const removed = memories + sentences + dependents > 0;
-    if ((item.status === 'forgotten' || item.status === 'nothing_matched' && sentences > 0 || left) && (removed || unreadable + rewritten > 0)) {
+    if ((item.status === 'forgotten' || left) && (removed || unreadable + rewritten > 0)) {
       completed = true;
       named ||= still !== '';
       asks ||= still !== '' && !left;

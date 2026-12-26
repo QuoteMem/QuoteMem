@@ -313,7 +313,7 @@ class GroupedForget:
             step.restating = list(within_sources(step.restating, cuts))
             step.unseen = service._left_open(
                 scope, mid, step.unseen, (*by_item.get(mid, ()), *step.restating, *kept),
-                (*cuts, *kept))
+                (*cuts, *kept), settled.unread)
         confirmation = MemoryManyConfirmV1(
             schema_version=1, user_id=request.user_id, request_id=request.request_id,
             client_session_id=request.client_session_id, memory_ids=request.memory_ids,

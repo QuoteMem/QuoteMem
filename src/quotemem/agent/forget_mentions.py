@@ -180,7 +180,10 @@ def account_message(account: Mapping[str, Any], texts: _Texts) -> str:
         if _statements(reworded, texts):
             now = _quoted(reworded, texts)
             said.append(f"{'It now reads' if len(reworded) == 1 else 'They now read'}: {now}.")
-    if sentences := account.get("sentences"):
+    if not gone and not reworded and (messages := account.get("messages")):
+        said.append("No memory was forgotten. "
+                    f"Words in {_count(messages, 'message', 'messages')} are hidden.")
+    elif sentences := account.get("sentences"):
         said.append(f"Words in {_count(sentences, 'sentence', 'sentences')} are hidden.")
     if state == "forgotten" and not said:
         said.append("Forgot it.")
@@ -225,6 +228,15 @@ def _searched(search: Mapping[str, Any]) -> str:
     return (f"Checked {_count(checked, 'memory', 'memories')} for this topic. "
             f"{_count(rest, 'memory remains', 'memories remain')} to check. "
             "Send the same request again to go on.")
+
+
+def _elsewhere(report: Mapping[str, Any]) -> str:
+    """What the answer about a deleted conversation says of the others that share its words."""
+    count = report.get("said_elsewhere")
+    if not count:
+        return ""
+    others = _count(count, "other conversation", "other conversations")
+    return f" Some of its words also stand in {others}, which you did not delete."
 
 
 def _reports(answer: dict[str, Any]) -> list[dict[str, Any]]:
@@ -275,7 +287,7 @@ def with_mentions(store: AgentStore, user: str, body: bytes, request: bytes | No
     for report, ids in selections:
         account = _object(report.get("account"))
         if account and (message := account_message(account, shown)):
-            account["message"] = message
+            account["message"] = message + _elsewhere(report)
             told = True
         asked = _asked(report, request)
         others = [mid for mid in ids if mid in shown and mid not in asked]

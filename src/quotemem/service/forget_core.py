@@ -51,10 +51,9 @@ from quotemem.core.forget import ForgetRemainV1, RemainKind, TopicSearchV1
 from quotemem.core.forget_choice import numbered_reply
 from quotemem.core.forget_consent import PART_VERSIONS, ItemRef
 from quotemem.core.forget_left import user_verb
-from quotemem.core.forget_match import asks_name, command_body
+from quotemem.core.forget_match import asks_name, command_body, given_request
 from quotemem.core.forget_parts import MAX_ROWS, TIME
 from quotemem.core.forget_pick import unsaid
-from quotemem.core.forget_receipts import sentence_count
 from quotemem.core.forget_reword import left_out, reworded_statement, shows, thing_named
 from quotemem.core.forget_state import MAX_FORGET_CHAIN, ForgetSeedV1
 from quotemem.core.forgotten_names import (
@@ -101,6 +100,7 @@ from quotemem.forget.account import (
 from quotemem.forget.coverage import (
     Readings,
     carry_details,
+    cited_in_full,
     classified_carriers,
     elected_units,
     project,
@@ -142,6 +142,8 @@ from quotemem.forget.request_record import (
     TopicProgressV1,
     UnitV1,
     asked_about,
+    displayed,
+    going,
     left_span,
     searched,
 )
@@ -249,6 +251,7 @@ from quotemem.service.forget_parts import (
     separate_ends,
     sole_value,
     takes_only_a_name,
+    told_once,
     told_with,
     undivided,
     word_cuts,
@@ -371,6 +374,10 @@ class Rows(Protocol):
     def sentences(
         self, spans: Sequence[QuoteSpanV1]) -> Mapping[QuoteSpanV1, tuple[QuoteSpanV1, str]]:
         """The sentence of a message each span stands in, with its place."""
+        ...
+
+    def counted(self, spans: Sequence[QuoteSpanV1]) -> tuple[int, int]:
+        """How many sentences the spans lie in, and how many messages."""
         ...
 
     def days(self, spans: Sequence[QuoteSpanV1]) -> Mapping[QuoteSpanV1, str]:
@@ -797,6 +804,17 @@ def _reason(unit: UnitV1) -> str:
 def _bearers(row: CandidateRow) -> frozenset[str]:
     """Whom a row is about beside the user."""
     return frozenset({row.entity_id, *row.about} - {_USER, ""})
+
+
+def says_given(pool: Iterable[CandidateRow], asked: Iterable[str]) -> frozenset[str]:
+    """The memories of one person each that say the name the words ``asked`` give ("the name
+    Omar", "Omar"). A reader may call them mere identity, yet they are what the request means."""
+    given = [found.given if (found := given_request(text)) and found.given else text
+             for text in asked]
+    return frozenset(
+        row.memory_id for row in pool if len(_bearers(row)) == 1
+        and any(shows(row.statement, name) and any(shows(name, one) for one in given)
+                for name in (*row.names, *row.labels)))
 
 
 def same_name(rows: Iterable[CandidateRow], pool: Iterable[CandidateRow]) -> dict[str, str]:
@@ -1419,6 +1437,7 @@ class ForgetCore:
         """
         record = self._record(scope, record_id)
         if record.state in _END_STATES:
+            going(record)
             return self._ended(record)
         if record.state == _OPEN:
             return self._standing(scope, record)
@@ -1450,6 +1469,7 @@ class ForgetCore:
         """
         record = self._record(scope, record_id)
         if record.state in _END_STATES:
+            going(record)
             return self._ended(record)
         if record.state == _OPEN:
             return self._standing(scope, record)
@@ -1609,12 +1629,13 @@ class ForgetCore:
             self._records.end(
                 scope, record_id, _FAILED if state == _FAILED else _DONE,
                 (1,) if done else (), carried.receipts[-1] if carried.receipts else None)
+        sentences, messages = self._rows.counted(carried.withheld)
         return Outcome(record_id=consent.request, state=state, done=done, left=left,
                        mentions=followed.left, receipts=carried.receipts, followed=followed,
                        account=Account(FORGOTTEN if state == FORGOTTEN else PARTLY if done
                                        or carried.withheld else NOTHING,
-                                       followed.stop, carried.changed,
-                                       sentence_count(carried.withheld)))
+                                       followed.stop, carried.changed, sentences,
+                                       messages=messages))
 
     # Units and votes --------------------------------------------------------------------
     @contextmanager
@@ -1674,8 +1695,9 @@ class ForgetCore:
             people = self._matching_people(record, pool.values())
             if len(people) > 1:
                 proposal = replace(proposal, people=people)
-        if apart := self._apart(scope, proposal, pool):
-            # Nobody votes on who or which was meant: without an answer nothing goes.
+
+        def ask_which(apart: tuple[UnitV1, ...]) -> ForgetRequestV1:
+            """Only the person can decide who or which was meant."""
             alternatives = self._bounded(apart)
             choices = self._bounded_by(record, alternatives, prior=prior, unresolved=unresolved,
                                        rows=pool, choosing=choosing)
@@ -1693,6 +1715,9 @@ class ForgetCore:
                     TopicSearchV1.quiet(len(proposal.judged), len(proposal.past))))
             self._records.record_votes(scope, record.id, {})
             return self._record(scope, record.id)
+
+        if apart := self._apart(scope, proposal, pool):
+            return ask_which(apart)
         told_by = _reach_bound(record)
         rows = self._candidates(scope, proposal, statements, pool, told_by)
         # A limit the memories place holds what says its words (`_protected`) and nothing else.
@@ -1720,16 +1745,27 @@ class ForgetCore:
                  *(offer.memory_id for offer in proposal.offers)}
         passed_over, nameless = frozenset[str](), list[Offer]()
         if proposal.naming:
-            same = same_name([rows[mid] for mid in named if mid in rows], pool.values())
+            # The pick found nothing by the name alone. Where two people bear it, no reader
+            # can say who was meant.
+            phrases = self._phrases(record)
+            if not named and len(phrases) == 1 and not (
+                    keeps or record.selects or proposal.selects or record.told
+                    or proposal.refers) and (
+                    shared := self._shared_name(scope, proposal, phrases[0], pool, told_by)):
+                return ask_which(shared)
+            given = says_given(pool.values(), statements)
+            same = same_name([*(rows[mid] for mid in named if mid in rows),
+                              *(pool[mid] for mid in given)], pool.values())
             for mid, row in self._rows.heads(scope, sorted(same.keys() - rows.keys())).items():
                 if _told_before(row, told_by):
                     rows[mid] = row
-            passed_over = frozenset(same.keys() & rows.keys() - named)
+            found = same.keys() & rows.keys() - named
+            passed_over = frozenset(found - given)
             nameless = [
-                Offer(mid, _REWORD, told[0], name_group(rows[mid])) for mid in passed_over
+                Offer(mid, _REWORD, told[0], name_group(rows[mid])) for mid in rows if mid in found
                 if (told := reworded_statement(rows[mid].statement, names={}, values=[same[mid]],
                                                apposed=True)) is not None]
-            named |= passed_over
+            named |= found
         reached = frozenset(memory_id for memory_id, row in rows.items()
                             if memory_id not in named and row.lifecycle == _ACTIVE)
         picked = self._sentences(statements, proposal.sentences, tuple(
@@ -1754,6 +1790,7 @@ class ForgetCore:
         bare = [row for row in rows.values() if row.memory_id in named
                 and row.memory_id not in offered and row.readable]
         silent, sole = set[str](), set[str]()
+        once: Mapping[str, frozenset[str]] = {}
         if bare and statements:
             # A cut the parts reading offers is one more line to vote on. It names a row
             # that is already a candidate, or it is dropped.
@@ -1766,6 +1803,7 @@ class ForgetCore:
                 quoted = tuple(text for _, text in self._rows.said(parts[0].sources))
                 if len(quoted) == 1 and quoted == self._phrases(record):
                     sole.add(parts[0].memory_id)
+            once = told_once(parts)
             parts = [offer for offer in parts if offer.change != WHOLE]
             said = {(offer.memory_id, offer.after) for offer in parts}
             offers = [*(offer for offer in offers
@@ -1827,8 +1865,11 @@ class ForgetCore:
             offers = [offer for offer in offers if offer.change != _CUT or not (
                 texts := rows[offer.memory_id].quote_texts) or not says_no_more(
                 " ".join(texts), wanted) or any(says_more_often(text, wanted) for text in texts)]
+        parted = {offer.memory_id for offer in offers if offer.details}
         offers = [piece for offer in offers
                   for piece in undivided(offer, rows[offer.memory_id], statements)]
+        # The request holds together all that these memories list: "apples and pears".
+        all_named = parted - {offer.memory_id for offer in offers}
         listed = set[str]() if keeps or proposal.naming else proposal.listed_in(rows)
         # A memory of that person alone still tells of them without their name.
         selected = listed | whose.keys() if whole_person and not keeps else listed
@@ -2168,7 +2209,8 @@ class ForgetCore:
             """What the rows alone decide is written into the votes before the table sees them.
             What a rule only infers about a row holds it no longer where four readers asked for
             all of it (``sure``) and meant it so: in a request about a topic, where they ask for
-            the rest of a memory as well, or for an old value, which the memory calls so."""
+            the rest of a memory as well, for an old value, which the memory calls so, or for
+            all that the memory lists (``all_named``)."""
             voted = tuple(unit.model_copy(update={"votes": given.get((unit.n, unit.row), ())})
                           for unit in eligible)
             # What most readers asked for goes as well, so the rules read it as asked.
@@ -2199,10 +2241,11 @@ class ForgetCore:
                 theirs=frozenset(whose),
                 kind=kind, selects=proposal.selects, limited=limited, only_asked=only_asked,
                 alone=alone, selected=chosen, told=told_whole, all_of=proposal.all_of,
-                protected=protected))
+                protected=protected, once=once))
             four = {unit.row for unit in units if _whole(unit) and effect_key(unit) in sure}
-            if stored.old or any(remainder_key(row) in sure for row in four):
-                found = tuple(v for v in found if not (v.inferred and v.row in four))
+            if not (stored.old or any(remainder_key(row) in sure for row in four)):
+                four &= all_named
+            found = tuple(v for v in found if not (v.inferred and v.row in four))
             return bound_votes(voted, given, found, keeps=keeps), found
 
         original_units = tuple(units)
@@ -2235,6 +2278,17 @@ class ForgetCore:
             _, verdicts = ruled({**votes, **settle(held=pieced.keys())}, sure)
             bound, verdicts = ruled({**votes, **settle(held=pieced.keys() | {
                 verdict.row for verdict in verdicts if verdict.whole})}, sure)
+            # What four readers decided about a whole memory stands with their own votes: the
+            # table then sees no doubt in the older one that they asked for beside it.
+            entirely = {(u.n, u.row): ballots[effect_key(u)] for u in eligible
+                        if _whole(u) and u.row in undecided and effect_key(u) in sure
+                        and one_mind(bound.get((u.n, u.row), ()), _VOTE_ASKED)}
+            bound = {**bound, **entirely}
+            # The old half of such a memory goes with it. The number it shares with the older
+            # memory is then a number of that one alone, which goes by its own votes.
+            eligible = tuple(u for u in eligible if not (
+                u.change == DROP_ASIDE and any(row == u.row for _, row in entirely)
+                and any(other.n == u.n and other.row != u.row for other in eligible)))
         rest = {row for row in asked_remainders(units, ballots)
                 if remainder_key(row) not in refused_rest} - told_whole if (
                     only_asked) else set[str]()
@@ -2513,7 +2567,8 @@ class ForgetCore:
             left_open = left_open.joined(
                 self._clauses_left(questions, clauses, unchecked, gone),
                 left_by(_first_asked(pairs, pieces, goes, along), rows, gone,
-                        self._clauses_refused(questions, clauses, unchecked)))
+                        self._clauses_refused(questions, clauses, unchecked),
+                        self._rows.sentences(gone)))
             _all_heard(record, heard)
             self._records.close_units(
                 scope, record.id, pieces, mentions, left_open,
@@ -2608,12 +2663,22 @@ class ForgetCore:
         self, record: ForgetRequestV1, rows: Mapping[str, CandidateRow],
         units: Sequence[UnitV1], votes: Mapping[tuple[int, str], tuple[EffectAnswer, ...]],
     ) -> tuple[tuple[UnitV1, ...], dict[tuple[int, str], tuple[EffectAnswer, ...]]]:
-        """Apply the same source and edit tests to lines only an answer can select."""
-        return project(
+        """Apply the same source and edit tests to lines only an answer can select.
+
+        The person picks what a memory says. Where its citations tell that in other words, no
+        test finds the words, and the line takes the citations whole. The store keeps what a
+        memory that stays needs of them (``footprint.settle``).
+        """
+        projected, ballots = project(
             record, [(u, u) for u in units], Readings.capture(Proposal(), units, (), {}, {}),
             votes, phrases=self._anchors(self._phrases(record), record.whole, record),
             rows=rows, offers=(), read=self._rows.said, proposed=set(), constrained=set(),
             identified=set())
+        return tuple(
+            line.model_copy(update={"sources": unit.sources})
+            if _whole(unit) and (row := rows.get(unit.row)) is not None
+            and not cited_in_full(row, rows) else line
+            for unit, line in zip(units, projected, strict=True)), ballots
 
     def _supplement(
         self, scope: ScopeV1, record: ForgetRequestV1, phrases: Sequence[str],
@@ -3020,13 +3085,16 @@ class ForgetCore:
     def _referents(
         proposal: Proposal, phrases: Sequence[str], pool: Mapping[str, CandidateRow],
     ) -> Proposal:
-        """A single possessive description can fit several people or qualified objects."""
+        """A singular description can fit several people or qualified objects."""
         from quotemem.core.judge_structure import (
             _singular_noun,  # pyright: ignore[reportPrivateUsage]
         )
 
-        if len(phrases) != 1 or not (noun := bare_tie(phrases[0])):
+        if len(phrases) != 1:
             return proposal
+        possessive = bare_tie(phrases[0])
+        article, _, rest = phrases[0].casefold().partition(" ")
+        noun = possessive or (rest if article == "the" else "")
         words = token_seq(noun)
         if not words or _singular_noun(words[-1]) != words[-1]:
             return proposal
@@ -3038,8 +3106,9 @@ class ForgetCore:
             role = user_tie(row.called or tie_of(row.statement))
             ids = {row.entity_id, *row.about} - {_USER, ""}
             _, owned, description = row.statement.casefold().partition(USER_TIE_PREFIX)
-            if len(ids) == 1 and (role and token_contained(noun, role)
-                                  or owned and token_contained(noun, description)):
+            if possessive and len(ids) == 1 and (
+                    role and token_contained(noun, role)
+                    or owned and token_contained(noun, description)):
                 people.update(ids)
             # Two different modifiers of the very same noun are not evidence
             # that the user's single description named both objects.
@@ -3075,6 +3144,27 @@ class ForgetCore:
                              and len(_bearers(row)) == 1
                              and any(token_seq(name) == words for name in row.names)
                              for person in _bearers(row)}))
+
+    def _shared_name(
+        self, scope: ScopeV1, proposal: Proposal, phrase: str,
+        pool: Mapping[str, CandidateRow], told_by: int | None,
+    ) -> tuple[UnitV1, ...]:
+        """Offer only the facts that give the one name written in an unanswered name request."""
+        shared: dict[tuple[str, ...], dict[str, CandidateRow]] = {}
+        for mid, row in pool.items():
+            if (not row.readable or row.sensitive or row.lifecycle != _ACTIVE
+                    or not _told_before(row, told_by) or len(_bearers(row)) != 1):
+                continue
+            for name in row.names:
+                if shows(phrase, name) and shows(row.statement, name):
+                    shared.setdefault(tuple(token_seq(name)), {})[mid] = row
+        if len(shared) != 1:
+            return ()
+        matches, = shared.values()
+        people = {person for row in matches.values() for person in _bearers(row)}
+        if len(people) < 2:
+            return ()
+        return self._apart(scope, replace(proposal, people=tuple(sorted(people))), matches)
 
     def _apart(self, scope: ScopeV1, proposal: Proposal,
                pool: Mapping[str, CandidateRow]) -> tuple[UnitV1, ...]:
@@ -3657,7 +3747,9 @@ class ForgetCore:
         most readings called the asked fact ``itself`` is in doubt, the person may take it,
         some vote asked for it or could not tell, and the agreed change touches no such
         memory, the person is asked first, as `_decide` asks (`still_open`), with that change as
-        one more line: a preview takes nothing anyway. Any other row in doubt is named as left.
+        one more line: a preview takes nothing anyway. Agreed sentences alone take no memory at
+        all, so they always wait then, and go with whichever memory the person picks. Any other
+        row in doubt is named as left.
         """
         decision = self._settled_for(record, at)
         if not decision.take:
@@ -3669,13 +3761,17 @@ class ForgetCore:
         doubted = {n for line in open_decision.ask for n in line}
         subject = {unit.n for unit in record.units if unit.row in itself and _whole(unit)
                    and not unit.protected and maybe_asked(unit.votes)}
-        touched = {unit.row for unit in record.units if unit.n in decision.take}
-        if (waits and not selects and subject & doubted and not touched & itself
+        taken = [unit for unit in record.units if unit.n in decision.take]
+        touched = {unit.row for unit in taken}
+        sentences = all(unit.item is None for unit in taken)
+        if ((waits or sentences) and not selects and subject & doubted and not touched & itself
                 and self._answerable(record, at)):
             # Nothing is taken before the confirmation: the agreed change is one more choice.
+            agreed = tuple(open_decision.take)
             asking = replace(open_decision, take=(),
-                             ask=(*open_decision.ask, tuple(open_decision.take)))
-            question = self._question(scope, record, asking, at, bind, itself=itself)
+                             ask=open_decision.ask if sentences else (*open_decision.ask, agreed))
+            question = self._question(scope, record, asking, at, bind, itself=itself,
+                                      waits=agreed if sentences else ())
             if question is not None:
                 return self._close_out(scope, record, _Ran(), at, question=question)
         record = self._supported(scope, record, decision.take, send=send, bind=bind)
@@ -3947,7 +4043,8 @@ class ForgetCore:
 
         ``waits`` are the numbers every vote asked for that wait for the answer. The request may
         mean another memory instead, so one line takes them together and no other line does. A
-        sentence alone is no other memory: when it says words of theirs, its line takes them too.
+        sentence alone is no other memory: when it says words of theirs, its line takes them too,
+        and when they are sentences alone, every line takes them.
 
         ``itself``: the memories most readings called the asked fact. While every choice of
         one of them that a vote asked for, or could not tell, is held, no list stands in for it.
@@ -3991,12 +4088,16 @@ class ForgetCore:
         room = set(_covering(shown, record.units, MAX_LINES - (2 if waits else 1)))
         shown = [line for line in shown if line in room]
         told = [span for unit in record.units if unit.n in waits for span in unit.sources]
-        with_them = {unit.n for unit in record.units if unit.item is None
-                     and subtract_spans(told, unit.sources) != subtract_spans(told, ())}
+        with_them = set(numbers) if all(
+            unit.item is None for unit in record.units if unit.n in waits) else {
+                unit.n for unit in record.units if unit.item is None
+                and subtract_spans(told, unit.sources) != subtract_spans(told, ())}
         taking = [*([tuple(waits)] if waits else []),
                   *((*line, *waits) if with_them.intersection(line) else line for line in shown)]
-        lines = (*(line for line in taking if not whole & set(line)), (),
-                 *(line for line in taking if whole & set(line)))
+        # A line stands where what it shows belongs, not what it takes along.
+        rests = [whole.issuperset(line) for line in displayed(taking)]
+        lines = (*(line for line, rest in zip(taking, rests, strict=True) if not rest), (),
+                 *(line for line, rest in zip(taking, rests, strict=True) if rest))
         now = self._clock()
         in_chat = (at.person and record.said.role == _USER and not record.said.imported)
         return QuestionV1(
