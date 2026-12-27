@@ -4,7 +4,7 @@ All notable changes to QuoteMem are listed here. Dates are UTC.
 
 ## Unreleased
 
-## 0.6.9
+## 0.6.9 - 2026-12-27
 
 **Start with a new data folder. You can move it, correct who a memory
 is about and explore Parallel City by touch.**
