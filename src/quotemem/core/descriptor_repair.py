@@ -688,7 +688,7 @@ def _possessed_kin(before: str, after: str) -> bool:
         second["rest"], placed)
 
 
-def _person_position(before: str, after: str) -> bool:
+def person_position(before: str, after: str) -> bool:
     """Whether a name stands where it reads as a person or an animal, so a possessive
     description may stand for it: before a possessive that gives a person or an animal tied
     to them (`_possessed_kin`); as the subject that starts the statement, in a list with the user
@@ -824,7 +824,7 @@ def _nameless(before: str, after: str, descriptor: str | None,
     leading appositive (with ``relational``, one naming the renamed one's tie or a possessive
     description with no other tie), else the
     possessive description ``relational`` where a noun phrase of its own can stand, the name
-    reads as the person or the animal (`_person_position`) and no bracket, dash or bare
+    reads as the person or the animal (`person_position`) and no bracket, dash or bare
     apostrophe follows it, else "the" and the descriptor where a noun phrase can; never a
     name that is part of a business's or a place's name (`_named_place`), part of a longer
     name, one of the names a plural description heads, or a name a description of someone
@@ -868,7 +868,7 @@ def _nameless(before: str, after: str, descriptor: str | None,
     if relational is not None and (_identified(after) or _NAMING_BEFORE.search(before)):
         return None
     if (relational is not None and not _IN_PHRASE.search(before) and _stands(before, after)
-            and not _APPOSED.match(after) and _person_position(before, after)):
+            and not _APPOSED.match(after) and person_position(before, after)):
         new = relational
     elif descriptor is not None and _STANDS_ALONE.search(before):
         new = f"the {descriptor}"
@@ -903,7 +903,7 @@ def repaired_statement(
     no other tie ("Joe, a chef, cooked" and "Tom, the user's neighbor, waved" are not
     reworded); otherwise, with ``relational`` and no title before the name, it becomes that
     possessive description where the name reads as the person or the animal
-    (`_person_position`): as the subject that starts the statement ("Tom is very strict.",
+    (`person_position`): as the subject that starts the statement ("Tom is very strict.",
     "Joe moved to Seattle.", "Joe and the user went fishing."), right after "The user and",
     after "with" where its phrase ends ("went bowling with Joe."), after a verb whose object
     is a person or an animal ("met Joe", "rode Thunder"), or before a possessive that gives a

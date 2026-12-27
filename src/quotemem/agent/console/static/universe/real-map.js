@@ -512,6 +512,7 @@ export function createAreaMap(surface, world, t, { choose, focus, still }) {
     return el;
   };
   const card = node("div", surface, "roam-map");
+  card.setAttribute("data-float-avoid", "");
   const canvas = node("canvas", card, "roam-map-ground");
   canvas.setAttribute("aria-hidden", "true");
   const title = node("strong", card, "roam-map-name");
@@ -524,7 +525,7 @@ export function createAreaMap(surface, world, t, { choose, focus, still }) {
   let plan = null, chart = null, whole = null, job = 0, tiles = [], wanted = [], tiling = 0;
   let large = false, width = 0, small = 0, full = 0, dpr = 1, dirty = true;
   let wait = 0, heading = null, turned = 0, ease = 0;   // ease: 0 on foot, 1 at the wheel
-  let near = 1, scale = 0, follow = true;  // the wheel's zoom, small and large
+  let near = 1, scale = 0, follow = true;  // the zoom, small and large
   const middle = { x: 0, z: 0 };
   let goalNow = null, course = null, route = [], names = new Map();
   const labels = [];
@@ -532,6 +533,7 @@ export function createAreaMap(surface, world, t, { choose, focus, still }) {
   function label() {
     title.textContent = world.names?.[getLang()] ?? t("place." + world.place);
     open.setAttribute("aria-label", t("real.map.open"));
+    open.textContent = t("real.map");
     close.setAttribute("aria-label", t("real.map.close"));
     if (large) { card.setAttribute("aria-label", t("real.map")); }
     names.clear();
@@ -611,15 +613,17 @@ export function createAreaMap(surface, world, t, { choose, focus, still }) {
   const place = (o, out) => { fromSite(o.x, o.z, q); return toScreen(view, q.x, q.z, out); };
 
   /* the frame */
-  // As large as the page has room for: under its own top edge, which moves with the panels beside the
-  // scene, and clear of the action box, over it or beside it.
+  // Above the controls or beside them, whichever leaves more room.
+  const obstacles = [".roam-box", ".roam-stick", ".roam-fast", ".roam-brake"]
+    .map((selector) => surface.querySelector(selector)).filter(Boolean);
   function largest() {
     const { clientHeight: h } = surface, right = card.offsetLeft + card.offsetWidth;
     const top = parseFloat(getComputedStyle(card).getPropertyValue("--top"));
     let most = Math.min(560, h * 0.72, h - top - 12, right - 10);
-    const box = surface.querySelector(".roam-box"), r = box?.getBoundingClientRect();
-    if (r?.height) {
-      const s = surface.getBoundingClientRect();
+    const s = surface.getBoundingClientRect();
+    for (const control of obstacles) {
+      const r = control.getBoundingClientRect();
+      if (!r.height) { continue; }
       most = Math.min(most, Math.max(r.top - s.top - top - 8, right - (r.right - s.left) - 8));
     }
     return 2 * Math.floor(Math.max(small, most) / 2);
@@ -641,7 +645,7 @@ export function createAreaMap(surface, world, t, { choose, focus, still }) {
     if (!large && card.clientWidth && !card.classList.contains("is-moving")) { small = full = card.clientWidth; }
     measure();
   });
-  for (const el of [card, surface, surface.querySelector(".roam-box")]) { if (el) { watch.observe(el); } }
+  for (const el of [card, surface, ...obstacles]) { watch.observe(el); }
   // a panel that opens beside the scene moves the card without a change of size
   const panels = new MutationObserver(fit);
   panels.observe(document.body, { attributes: true, attributeFilter: ["class"] });
@@ -992,7 +996,27 @@ export function createAreaMap(surface, world, t, { choose, focus, still }) {
   }
 
   /* the pointer: nothing on the card reaches the camera under it */
-  let drag = null, slid = false;
+  const contacts = new Map();
+  let slid = false, beside = null;
+  function cancel() {
+    contacts.clear();
+    beside = null;
+    slid = false;
+  }
+  function zoom(by, centre) {
+    if (!chart) { return; }
+    if (!large) { near = clamp(near * by, 0.5, 2.6); }
+    else {
+      const next = clamp(scale * by, ...limits());
+      if (!follow) {
+        spot(centre);
+        middle.x += (p.x - full / 2) * (1 / scale - 1 / next);
+        middle.z += (p.y - full / 2) * (1 / scale - 1 / next);
+      }
+      scale = next;
+    }
+    dirty = true;
+  }
   const spot = (ev) => { const r = canvas.getBoundingClientRect(); p.x = ev.clientX - r.left; p.y = ev.clientY - r.top; return p; };
   function under(x, y) {
     let best = null, least = 14;
@@ -1006,71 +1030,75 @@ export function createAreaMap(surface, world, t, { choose, focus, still }) {
   }
   card.addEventListener("pointerdown", (ev) => {
     ev.stopPropagation();
-    slid = false;
-    drag = { id: ev.pointerId, x: ev.clientX, y: ev.clientY };
+    if (contacts.size >= 2 || ev.target === close) { return; }
+    slid = contacts.size > 0;
+    contacts.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
     if (large && ev.target === canvas) { canvas.setPointerCapture(ev.pointerId); }
   });
   card.addEventListener("pointermove", (ev) => {
-    if (drag?.id !== ev.pointerId) {
+    const drag = contacts.get(ev.pointerId);
+    if (!drag) {
       if (large && ev.target === canvas) { spot(ev); canvas.classList.toggle("is-over", Boolean(under(p.x, p.y))); }
       return;
     }
     const dx = ev.clientX - drag.x, dy = ev.clientY - drag.y;
     if (!slid && Math.hypot(dx, dy) < 5) { return; }
     slid = true;
-    if (!large) { return; }
-    follow = false;
-    middle.x -= dx / scale; middle.z -= dy / scale;
+    if (contacts.size === 2) {
+      const [a, b] = contacts.values();
+      const other = a === drag ? b : a;
+      const gap = (x, y) => Math.max(1, Math.hypot(x - other.x, y - other.y));
+      zoom(gap(ev.clientX, ev.clientY) / gap(drag.x, drag.y), {
+        clientX: (ev.clientX + other.x) / 2, clientY: (ev.clientY + other.y) / 2,
+      });
+    } else if (large) {
+      follow = false;
+      middle.x -= dx / scale; middle.z -= dy / scale;
+      dirty = true;
+    }
     drag.x = ev.clientX; drag.y = ev.clientY;
-    dirty = true;
   });
   card.addEventListener("pointerup", (ev) => {
-    if (drag && large && !slid && ev.target === canvas) {
+    if (contacts.delete(ev.pointerId) && large && !slid && ev.target === canvas) {
       spot(ev);
       const a = under(p.x, p.y);
       if (a) { choose(a.goal, a.text); dirty = true; }
     }
-    drag = null;
     focus();
   });
-  card.addEventListener("pointercancel", () => { drag = null; });
+  for (const name of ["pointercancel", "lostpointercapture"]) {
+    card.addEventListener(name, (ev) => contacts.delete(ev.pointerId));
+  }
   open.addEventListener("click", () => { if (!slid) { toggle(true); } slid = false; });
   close.addEventListener("click", () => toggle(false));
   card.addEventListener("wheel", (ev) => {
     ev.stopPropagation();
     if (ev.ctrlKey || !chart) { return; }
     ev.preventDefault();
-    const by = Math.exp(-clamp(ev.deltaY * (ev.deltaMode ? 16 : 1), -120, 120) * 0.0022);
-    if (!large) { near = clamp(near * by, 0.5, 2.6); }
-    else {
-      const next = clamp(scale * by, ...limits());
-      if (!follow) { // about the pointer
-        spot(ev);
-        middle.x += (p.x - full / 2) * (1 / scale - 1 / next);
-        middle.z += (p.y - full / 2) * (1 / scale - 1 / next);
-      }
-      scale = next;
-    }
-    dirty = true;
+    zoom(Math.exp(-clamp(ev.deltaY * (ev.deltaMode ? 16 : 1), -120, 120) * 0.0022), ev);
   }, { passive: false });
   // a click beside the larger map puts it away; a drag there still turns the camera
-  let beside = null;
   const events = new AbortController();
   // a press on the card let go of elsewhere is over too, and no click follows it
   window.addEventListener("pointerup", (ev) => {
-    if (!card.contains(ev.target)) { drag = null; slid = false; }
+    if (!card.contains(ev.target) && contacts.delete(ev.pointerId) && !contacts.size) {
+      slid = false;
+    }
   }, { capture: true, signal: events.signal });
   surface.addEventListener("pointerdown", (ev) => {
-    beside = large && !ev.target.closest("button,select,.roam-card") ? { x: ev.clientX, y: ev.clientY } : null;
+    if (large && !ev.target.closest("button,select,.roam-card")) {
+      beside = { id: ev.pointerId, x: ev.clientX, y: ev.clientY };
+    }
   }, { signal: events.signal });
   surface.addEventListener("pointerup", (ev) => {
-    if (beside && Math.hypot(ev.clientX - beside.x, ev.clientY - beside.y) < 5) { toggle(false); }
+    if (!beside || beside.id !== ev.pointerId) { return; }
+    if (Math.hypot(ev.clientX - beside.x, ev.clientY - beside.y) < 5) { toggle(false); }
     beside = null;
   }, { signal: events.signal });
 
   label();
   return {
-    update, toggle, label,
+    update, toggle, label, cancel,
     get large() { return large; },
     // the walk is over: the card fades with the surface as it is, only its sharp ground goes
     rest() {
@@ -1085,7 +1113,7 @@ export function createAreaMap(surface, world, t, { choose, focus, still }) {
       full = width = 0;
       heading = null;
       near = 1;
-      drag = beside = null;
+      cancel();
       for (const o of things.people) { o.who = null; }
     },
     dispose() {

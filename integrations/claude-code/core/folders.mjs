@@ -1,19 +1,18 @@
 // The plugin state folders shared by capture, forget and background shutdown.
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { removeFile, writableFolder } from './files.mjs';
+import { removeDirectory, removeFile, writableFolder } from './files.mjs';
 import { noRoom } from './format.mjs';
 import { sameService } from './listener.mjs';
 import { readJson, writeFileAtomic } from './lock.mjs';
-import { homeDir } from './proc.mjs';
+import { homeDir, hostName, ownerGone, ownerRecord } from './proc.mjs';
 
-// There while the agent of this folder asks its service for one user per sender. It holds for a
-// week after that agent last started or was written to: one turned off or removed says nothing.
+const GATEWAYS = 'gateways';
 const USER_SCOPE = 'user-scope.json';
 const USER_SCOPE_KEEP_MS = 7 * 86_400_000;
-const FOLDER_PARTS = ['queue', 'sessions', 'owners', 'workers', 'quotemem.log', USER_SCOPE];
+const FOLDER_PARTS = ['queue', 'sessions', 'owners', 'workers', 'quotemem.log', GATEWAYS];
 const holdsState = (dir) => FOLDER_PARTS.some((part) => fs.existsSync(path.join(dir, part)));
 
 export function namesIn(dir) {
@@ -25,8 +24,10 @@ export function listStateFolder(env, dir) {
   try {
     const resolved = path.resolve(dir);
     const root = path.join(homeDir(env ?? {}), '.quotemem');
-    if (path.dirname(resolved) === root || resolved === root) return true;
-    const key = createHash('sha256').update(JSON.stringify(resolved)).digest('hex').slice(0, 16);
+    const pinned = writableFolder(root);
+    const folder = writableFolder(resolved);
+    if (path.dirname(folder) === pinned || folder === pinned) return true;
+    const key = createHash('sha256').update(JSON.stringify(folder)).digest('hex').slice(0, 16);
     const file = path.join(root, 'folders', `${key}.json`);
     if (!fs.existsSync(file)) writeFileAtomic(file, JSON.stringify({ version: 1, dir: resolved }));
     return true;
@@ -75,6 +76,8 @@ export function stateFolders(own, env) {
 const ON_ITS_WAY_MS = 5 * 60_000;
 const NOT_SENT = {
   delivery_busy: 'The service is still working on earlier ones.',
+  private_dataset: 'The dataset name contains private data. These messages stay here for the '
+    + 'original user. For future saves use a local service or a name without private data.',
   repair_required: 'The service cannot read its record of an earlier one. Restart it; if they still wait then, `quotemem report` makes a file for an issue.',
   multi_user_required: 'The service keeps one user, and they are another user\'s. Set QUOTEMEM_MULTI_USER=1 on it and restart it.',
 };
@@ -133,7 +136,10 @@ export function queuedLine(own, env, now = Date.now()) {
   for (const dir of stateFolders(own, env)) {
     for (const name of namesIn(path.join(dir, 'queue'))) {
       const job = name.endsWith('.json') ? readJson(path.join(dir, 'queue', name)) : null;
-      if (Array.isArray(job?.body?.messages) && !job.accepted && now - job.created > ON_ITS_WAY_MS) waiting.push(job);
+      if (!Array.isArray(job?.body?.messages) || job.accepted) continue;
+      if (job.lastFailure === 'private_dataset' || now - job.created > ON_ITS_WAY_MS) {
+        waiting.push(job);
+      }
     }
   }
   if (waiting.length === 0) return null;
@@ -144,27 +150,49 @@ export function queuedLine(own, env, now = Date.now()) {
     + 'Check the store, user and credential in the plugin settings.';
 }
 
-/**
- * An agent that several people can write to starts, or is written to: whether it asks for
- * one user per sender.
- */
-export function noteUserScope(env, { stateDir, url }, perSender) {
-  const file = path.join(stateDir, USER_SCOPE);
+// A gateway releases only its own registration, even when the plugin is reloaded in place.
+function dropScope(file) {
   try {
-    if (!perSender) removeFile(file);
-    else if (listStateFolder(env, stateDir)) writeFileAtomic(file, JSON.stringify({ url, at: Date.now() }));
-  } catch {
-    // Only the doctor's advice is missing.
-  }
+    removeFile(file);
+    removeDirectory(path.dirname(file));
+  } catch { /* A dead process no longer counts even if its record remains. */ }
 }
 
-/**
- * Whether an agent of this computer asks the service at `url` for users beside
- * its main one (OpenClaw's `userScope: sender`).
- */
+/** Register a gateway that asks for one user per sender. */
+export function registerUserScope(env, { stateDir, url }, tracked) {
+  const id = randomBytes(16).toString('hex');
+  const file = path.join(writableFolder(stateDir), GATEWAYS, id, USER_SCOPE);
+  let stopped = false;
+  const refresh = () => {
+    try {
+      if (stopped || !listStateFolder(env, stateDir)) return;
+      writeFileAtomic(file, JSON.stringify(ownerRecord({ url, tracked, at: Date.now() })));
+    } catch { /* Only the doctor's advice is missing. */ }
+  };
+  refresh();
+  return { refresh, stop() {
+    stopped = true;
+    dropScope(file);
+  } };
+}
+
+/** Whether a gateway of this computer asks the service for one user per sender. */
 export function asksForMoreUsers(own, env, url) {
   return stateFolders(own, env).some((dir) => {
-    const asked = readJson(path.join(dir, USER_SCOPE));
-    return asked && Date.now() - asked.at < USER_SCOPE_KEEP_MS && sameService(asked.url, url);
+    const gateways = path.join(dir, GATEWAYS);
+    return namesIn(gateways).some((id) => {
+      if (!/^[0-9a-f]{32}$/.test(id)) return false;
+      const file = path.join(gateways, id, USER_SCOPE);
+      const record = readJson(file);
+      if (!Number.isSafeInteger(record?.pid) || record.pid < 1) return false;
+      const local = record.host === hostName();
+      if (local && ownerGone(record, record.pid, record.at, { quietMs: 20_000 })) {
+        dropScope(file);
+        return false;
+      }
+      // Without an unload signal or a local process, only recent activity proves use.
+      const live = (local && record.tracked) || Date.now() - record.at < USER_SCOPE_KEEP_MS;
+      return live && sameService(record.url, url);
+    });
   });
 }

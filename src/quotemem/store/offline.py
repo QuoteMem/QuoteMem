@@ -42,14 +42,20 @@ from quotemem.core.platform_files import (
     sqlite_uri,
     validate_private_file,
 )
-from quotemem.core.storage_faults import UNREADABLE, Remedy, damaged, is_damage
+from quotemem.core.storage_faults import UNREADABLE, Remedy, damage_in, damaged, is_damage
 from quotemem.store.artifact_read import read_logical_artifact
 from quotemem.store.entities import (
     PhysicalSchemaSpec,
     build_entity_classes,
     physical_schema_description,
 )
-from quotemem.store.hb_runtime import StorageOwner, packaged_bootstrap, reader_privacy
+from quotemem.store.hb_runtime import (
+    DECLARATIONS,
+    MAIN_POOL,
+    StorageOwner,
+    packaged_bootstrap,
+    reader_privacy,
+)
 from quotemem.store.layout import StorageLayout, layout_for_binding
 from quotemem.store.metadata import StrictModel
 from quotemem.store.normalization import NORMALIZED_SCHEMA_SPECS
@@ -59,8 +65,6 @@ if TYPE_CHECKING:
 
 _READ_BYTES: Final = 1 << 20
 """How much of a database file is read at once before it is checked."""
-_DECLARATIONS: Final = frozenset({"sys_metaschema", "hb_gram_meta"})
-"""The tables in which HeavenBase describes a store. Every other table holds what is stored."""
 UNCLOSED: Final = (
     "The store was not closed: what used it ended abruptly. Start the memory service once "
     "(`quotemem start`, or `quotemem serve`), which puts the store in order")
@@ -565,7 +569,7 @@ def remove_unfinished_start(root: Path) -> None:
 
     A new store is made one statement at a time, each committed alone, and a start that ends in
     between leaves any part of it. The store holds nothing of anybody until its binding is
-    written: until then every table is empty but `_DECLARATIONS`. A database that holds more, or
+    written: until then every table is empty but `DECLARATIONS`. A database that holds more, or
     that cannot be read, is left to `probe_workspace_layout`. The caller holds the store's
     exclusive owner and has no database open. ``memory.db`` goes last, so that a start that ends
     here is followed by one that does the same.
@@ -579,10 +583,19 @@ def remove_unfinished_start(root: Path) -> None:
             names = {name for (name,) in database.execute(
                 "SELECT name FROM sqlite_master WHERE type = 'table'")}
             if any(database.execute(f'SELECT 1 FROM "{name}" LIMIT 1').fetchone()
-                   for name in names - _DECLARATIONS):
+                   for name in names - DECLARATIONS):
+                return
+            # SQLite can miss orphan entries in partial indexes. QuoteMem creates none.
+            partial = database.execute(
+                "SELECT 1 FROM sqlite_master AS t, pragma_index_list(t.name) AS i "
+                "WHERE t.type = 'table' AND i.partial LIMIT 1").fetchone()
+            # A damaged index can hide the last row, or hold its only remaining copy.
+            if partial is None and damage_in(database) is not None:
                 return
     except (OSError, QuoteMemError, sqlite3.Error):
         return
+    if partial is not None:
+        raise QuoteMemError("schema_mismatch", "memory.db has an unsupported partial index")
     for name in ("hb-system.db", path.name):
         for suffix in ("-wal", "-shm", "-journal", ""):
             (root / (name + suffix)).unlink(missing_ok=True)
@@ -591,6 +604,7 @@ def remove_unfinished_start(root: Path) -> None:
 def probe_workspace_layout(
     root: Path, *, workspace_id: str, db_uuid: str, tenant_id: str,
     dimension: int, validate_owner: Callable[[], None],
+    check_location: Callable[[str], None] | None = None,
 ) -> StorageLayout:
     """Read the closed binding before runtime construction under a held owner.
 
@@ -657,7 +671,7 @@ def probe_workspace_layout(
         stack.callback(system.dispose)
         # A rebuild reads only memory.db.
         _check_whole(system, system_descriptor, system_path.name, read, unreadable="rebuild")
-        _verify_registry(system, root, workspace_id, read)
+        _verify_registry(system, root, workspace_id, read, check_location)
         validate_system()
         validate()
         return layout
@@ -736,6 +750,7 @@ def _verify_layout(
 def _verify_registry(
     database: Any, root: Path, workspace_id: str,
     read: Callable[[Any, Any], list[dict[str, Any]]],
+    check_location: Callable[[str], None] | None = None,
 ) -> None:
     """Verify HB's retained registry without constructing a workspace."""
     from heavenbase.context.registry import _schema  # pyright: ignore[reportPrivateUsage]
@@ -757,8 +772,11 @@ def _verify_registry(
     )
     if type(row["revision"]) is not int or row["revision"] < 1:
         raise QuoteMemError("parity_mismatch", "Workspace registry revision is invalid")
-    codec.verify(row["revision"], row["payload"], row["digest"])
-    state = codec.decode(row["payload"])
+    try:
+        codec.verify(row["revision"], row["payload"], row["digest"])
+        state = codec.decode(row["payload"])
+    except Exception as error:
+        raise damaged("hb-system.db", "its registry does not verify", "rebuild") from error
     if set(state.items) != {workspace_id}:
         raise QuoteMemError("workspace_binding_mismatch", "Existing workspace registry differs")
     spec = WorkspaceSpec.from_dict(state.items[workspace_id])
@@ -772,7 +790,14 @@ def _verify_registry(
         backends["main"].get("type") != "sqlite"
     ):
         raise QuoteMemError("workspace_binding_mismatch", "Workspace database route differs")
-    if backends["main"].get("database") != local_uri(root / "memory.db"):
+    route = backends["main"].get("database")
+    if check_location is not None:
+        if not isinstance(route, str) or backends["main"] != {
+            "type": "sqlite", "database": route, "pool": MAIN_POOL,
+        }:
+            raise QuoteMemError("workspace_binding_mismatch", "Workspace database route differs")
+        check_location(route)
+    elif route != local_uri(root / "memory.db"):
         raise QuoteMemError("workspace_moved", "This store was made in another folder")
 
 

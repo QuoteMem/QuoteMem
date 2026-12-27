@@ -201,6 +201,9 @@ def build(
         entities[entity] = IdentityFieldsV1(
             state="complete", held_apart_from=held,
             same_as=None if before is None else before.same_as,
+            manual_link=before is not None and before.manual_link,
+            decisions=[] if before is None else before.decisions,
+            parted_from=None if before is None else before.parted_from,
             held_reason=record.reason if held else None,
             as_written=_spans(record.written),
             not_names=[] if before is None else list(before.not_names),

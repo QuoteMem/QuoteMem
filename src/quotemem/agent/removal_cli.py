@@ -124,7 +124,8 @@ def _show(look: Mapping[str, Any]) -> bool:
 
 GOES: Final = (
     "In each of these memories and messages, every password, key, address and phone number is "
-    "replaced by a mark. The rest of every sentence stays, and no memory is deleted. The note "
+    "replaced by a mark. The same word in an unrelated message can become visible again. "
+    "A pending forget request resumes and can delete the memories it names. The note "
     "\"why was this saved\" of these memories and of some saved after them, and what was typed "
     "into Search, go too.\n"
     "This cannot be undone. No copy is kept, and no backup key helps. Somebody who has this "
@@ -165,11 +166,10 @@ def _ended(now: Mapping[str, Any]) -> int:
             f"{result['files']} files of the folder were read again: no value was found.")
         if result["inside"]:
             say(f"The characters of {_many(result['inside'], 'value', 'values')} also stand "
-                "inside a longer word, such as an order number or a link, or in another user's "
-                "words. Off shows them there, so they stay.")
+                "in ordinary words, links, order numbers or another user's text.")
         if result["short"]:
-            say(f"{_many(result['short'], 'value', 'values')} could only be checked in the "
-                "entries, not in the raw files.")
+            say(f"{_many(result['short'], 'value', 'values')} matched entries in a file "
+                "that had too little space for a rewrite.")
         for name in result["logs"]:
             say(f"The old log file {name} held a value and was deleted.")
         say("If a tool was not used since, it cleans its own waiting messages the next time. A "

@@ -98,7 +98,6 @@ from quotemem.ingestion.forget_requests import (
     lived_value,
     old_value,
     points_at,
-    points_back,
     request_reach,
     requested,
     tells_new,
@@ -2293,8 +2292,8 @@ class StatementChat(StatementForgetBase):
                 listed=listed, still_tells=frozenset(still_tells[position]),
                 people=people[position], all_of=position in all_of,
                 named_people=self.choice_named(scope, words) if people[position] else {},
-                refers=seeds[position] if position < len(seeds) and points_back(words)
-                and not token_contained(seeds[position], words) else "",
+                refers=resolved_reference(words, seeds[position], reading)
+                if position < len(seeds) else "",
                 naming=position in names_asked,
                 part=tuple(sorted(doubted[position])),
                 classifications=tuple(evidence.get(position, ())),
@@ -2363,12 +2362,19 @@ class StatementChat(StatementForgetBase):
         total = outcome.withheld if spans is None else spans
         extra = total if outcome.changed is None or account.words_only else min(
             total, sum(not row.memory_id for row in outcome.done))
+        public = account.public
+        remains = [row.model_copy(update={"surface": "memory"})
+                   if row.surface == "memory_head" else row for row in public.left]
+        # A failed check may name a surface outside the account's memories and messages.
+        named = {(row.surface, row.row_ref) for row in remains}
+        remains.extend(row for row in map(remain_of, outcome.mentions)
+                       if (row.surface, row.row_ref) not in named)
         return ChatForgetRequest(
             words, status, outcome.removed, extra, 0, False,
             withheld_spans=total if total != extra else None,
             unchecked_evidence=account.unread + (account.reason == UNFINISHED),
             possible_matches=() if outcome.followed is None else outcome.followed.matches,
-            remains=tuple(map(remain_of, outcome.mentions[:MAX_REMAINS])), account=account.public)
+            remains=tuple(remains[:MAX_REMAINS]), account=public)
 
     def _requoted_names(
         self, scope: ScopeV1, spans: Sequence[QuoteSpanV1], skip: Collection[str], *,
@@ -2624,6 +2630,7 @@ from quotemem.service.forget_statement import (
     not_the_fact,
     places_checked,
     read_on,
+    resolved_reference,
     said_neutrally,
     sentence_classifications,
     the_fact_itself,

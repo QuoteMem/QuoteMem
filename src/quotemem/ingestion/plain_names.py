@@ -5,9 +5,9 @@ English, French, Spanish or German (``core/early_check.marked_terms``), do not s
 is ("my landlord", "a gecko", "hamsters") and are no part of a path, an address or an
 identifier (`written_words`). A name that is also a common word ("rose", "will") is therefore
 not asked about. In any other language most words look like names, so there nearly every message
-asks. The sign decides only whether anything is asked. `ask` sends one
-question for all of an extraction unit's fresh messages of the user, at the same time as the
-extraction, and none for a name somebody listed already bears: the extraction knows them by it.
+asks. The sign decides only whether anything is asked. `ask` reads the fresh messages of
+the user beside extraction. Two sentences sharing a candidate can be read separately. A name
+somebody listed already bears goes out of the question: the extraction knows them by it.
 Where it leaves them out of a fact all the same, `about` asks the same question of that name,
 also in a writing that has no capitals (``person_names.left_out``). A question without an answer
 leaves the Add as the extraction made it. An answer given is kept for the Add (`ask`), so a
@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from typing import Final, cast
 
 from quotemem.core.category_terms import category_terms
-from quotemem.core.descriptor_repair import DETERMINED
+from quotemem.core.descriptor_repair import DETERMINED, exact_name_spans
 from quotemem.core.early_check import marked_terms
 from quotemem.core.judge_structure import is_person_noun
 from quotemem.core.plain_names import (
@@ -40,7 +40,7 @@ from quotemem.core.privacy_rule import MARKER
 from quotemem.core.privacy_rule import find as private_values
 from quotemem.core.recall_agent import request_sentences
 from quotemem.core.statement import UNSPACED_SCRIPTS, token_seq
-from quotemem.core.written_names import fold
+from quotemem.core.written_names import fold, is_initials
 from quotemem.decide.book import MemoryBook
 from quotemem.decide.typed_call import (
     Ballot,
@@ -116,12 +116,6 @@ def names_somebody(before: str) -> bool:
     return any(map(is_person_noun, token_seq(_CLAUSE.split(before[:given.start()])[-1])))
 
 
-def is_initials(name: str) -> bool:
-    """Whether a name is short and without a vowel, as initials are ("zc", "JB")."""
-    return len(name) <= 3 and name.isascii() and name.isalpha() and not (
-        set("aeiou") & set(name.lower()))
-
-
 def _may_name(word: str, before: str = "") -> bool:
     """Whether a word looks like a name in small letters, and not like what somebody or
     something is: a known kind of person or animal, or a word after an article."""
@@ -163,18 +157,27 @@ def plain_names(text: str) -> tuple[str, ...]:
     return tuple(dict.fromkeys(found))
 
 
+type Readings = Mapping[tuple[str, str], PlainAnswer]
+"""Answers by spelling and sentence. Only the answer codes reach the stored record."""
+
+
 @dataclass(frozen=True, slots=True)
 class PlainNames:
     """The answers of one question by name, and the record of them."""
 
     answers: Mapping[str, PlainAnswer]
     record: PlainNamesV1
+    readings: Readings
 
     def joined(self, later: PlainNames) -> PlainNames:
         """These answers and those of a second question of the same extraction."""
-        return PlainNames({**self.answers, **later.answers}, PlainNamesV1(
+        answers = dict(self.answers)
+        for word, answer in later.answers.items():
+            if answers.get(word) not in SOMEBODY or answer == "person":
+                answers[word] = answer
+        return PlainNames(answers, PlainNamesV1(
             answers=[*self.record.answers, *later.record.answers],
-            model=self.record.model or later.record.model))
+            model=self.record.model or later.record.model), {**self.readings, **later.readings})
 
 
 def _render(inputs: Inputs, ballot: Ballot) -> str:
@@ -251,6 +254,32 @@ def about(sentences: Iterable[str], names: Iterable[str]) -> Inputs:
                     for at, name in enumerate(dict.fromkeys(names))])
 
 
+def separate(
+    asked: Inputs, *, remaining: int, fresh: ExtractionContext | None = None,
+) -> tuple[Inputs, Inputs] | None:
+    """Give two sentences sharing a spelling independent answers within the item budget."""
+    if len(asked.texts) != 2:
+        return None
+    first, second = asked.texts.values()
+    names = [one.fields["text"] for one in asked.candidates]
+    if fresh:
+        # Leave room for names the extraction may leave out, even in other sentences.
+        left = [name for name in plain_names(first) if name in names]
+        right = [name for name in plain_names(second) if name in names]
+        if not set(left).intersection(right):
+            return None
+        remaining -= sum(
+            1 for source in fresh.sources if source.fresh and source.attribution.authenticated_self
+            for text in source.readable_texts() for word in token_seq(text) if word not in names)
+    else:
+        left = [name for name in names if exact_name_spans(name, first)]
+        right = [name for name in names if exact_name_spans(name, second)]
+    if (len(left) + len(right) > remaining or not set(left).intersection(right)
+            or set(names) != set(left).union(right)):
+        return None
+    return about([first], left), about([second], right)
+
+
 def shown(asked: Inputs) -> list[str]:
     """Every text of the user that a question carries."""
     return [*asked.texts.values(), *(one.fields["text"] for one in asked.candidates)]
@@ -259,8 +288,22 @@ def shown(asked: Inputs) -> list[str]:
 def tells_of_somebody(record: PlainNamesV1 | None, context: ExtractionContext) -> bool:
     """Whether the answers found a person and a sentence that is no question writes a name asked
     about: a reply without a fact then left out what the user told of them."""
-    return record is not None and "person" in record.answers and any(
-        not is_question(sentence) for sentence, _ in _written(context))
+    if record is None or "person" not in record.answers:
+        return False
+    asked = question(context)
+    if not asked:
+        return False
+    pair = separate(asked, remaining=MAX_PLAIN_NAMES, fresh=context)
+    if pair:
+        start = 0
+        for part in pair:
+            end = start + len(part.candidates)
+            sentence, = part.texts.values()
+            if "person" in record.answers[start:end] and not is_question(sentence):
+                return True
+            start = end
+        return False
+    return any(not is_question(sentence) for sentence in asked.texts.values())
 
 
 def ask(asked: Inputs, *, send: Send, bind: Bind, add: str,
@@ -268,17 +311,22 @@ def ask(asked: Inputs, *, send: Send, bind: Bind, add: str,
     """Ask one question of the Add whose owner run is ``add``, or read back the answer the Add
     was given before. Without a valid answer every name is ``unanswered``."""
     names = [one.fields["text"] for one in asked.candidates]
+
+    def result(record: PlainNamesV1) -> PlainNames:
+        answers = dict(zip(names, record.answers, strict=True))
+        return PlainNames(answers, record, {(name, text): answer for name, answer in answers.items()
+                                            for text in asked.texts.values() if name in text})
+
     if previous is not None:
         # The frozen unit asks these names first. A later question depends on the extraction.
         saved = previous.answers[:len(names)]
         if len(saved) == len(names) and "unanswered" not in saved:
-            return PlainNames(dict(zip(names, saved, strict=True)),
-                              PlainNamesV1(answers=saved, model=previous.model))
+            return result(PlainNamesV1(answers=saved, model=previous.model))
     with keeping(_ANSWERED, add):
         decision = call_kept(_SPEC, asked, send=send, bind=bind, operation="extract",
                              store_version=0)
     answers: list[PlainAnswer] = [
         cast("PlainAnswer", decision.outcomes[one.id].value or "unanswered")
         for one in asked.candidates]
-    return PlainNames(dict(zip(names, answers, strict=True)), PlainNamesV1(
+    return result(PlainNamesV1(
         answers=answers, model=next((vote.model for vote in decision.record.votes), None)))

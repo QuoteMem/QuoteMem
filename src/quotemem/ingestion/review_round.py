@@ -74,7 +74,12 @@ from quotemem.core.forget_match import direct_user_tie, negated, word_ties
 from quotemem.core.forget_reword import change_parts, existence_of, separate_assignments
 from quotemem.core.judge_confirmation import undenied
 from quotemem.core.judge_output import JudgeV8
-from quotemem.core.judge_structure import ended_parts, explicit_correction, one_replacement
+from quotemem.core.judge_structure import (
+    ended_parts,
+    explicit_correction,
+    one_replacement,
+    unrelated,
+)
 from quotemem.core.neighbor_snapshot import NEAR_NAME, NeighborSnapshotV1, RevisesRouteV1
 from quotemem.core.own_name import own_statement
 from quotemem.core.privacy import naming_value
@@ -179,7 +184,7 @@ from quotemem.ingestion.reentry import (
     touch,
     wake_digest,
 )
-from quotemem.ingestion.sources import Attribution, LabelView
+from quotemem.ingestion.sources import Attribution, LabelView, speaker_label
 from quotemem.store.commit_fence import CAUSE_ORDER, FenceMemberV1, FinalV1
 from quotemem.store.component_commit import ComponentMemberV1, MintV1
 from quotemem.store.memory_commit import DispositionV1, PositionV1, RejectionEntryV1
@@ -1379,16 +1384,31 @@ def _replaced(members: Iterable[PreparedMemberV1]) -> dict[PositionKey, frozense
     return found
 
 
-def _separate_values(
+def _speaker_predicate(item: PreparedMemberV1) -> str:
+    """The assertion after the sole speaker's name, without a chat identifier."""
+    who, = item.attributions
+    proposal = item.loaded.proposal
+    if (proposal.kind != "event" or who.speaker_conflict or len(proposal.anchors) != 1
+            or proposal.naming
+            or proposal.revises or proposal.corrects_text):
+        return ""
+    if who.authenticated_self:
+        return proposal.statement if proposal.anchors[0].kind == "user" else ""
+    if not who.speaker or who.speaker != who.metadata_speaker:
+        return ""
+    prefix = speaker_label(who.speaker) + " "
+    return proposal.statement[len(prefix):] if proposal.statement.startswith(prefix) else ""
+
+
+def _separate_claims(
     proposals: Iterable[PreparedMemberV1], members: Sequence[ResolutionMemberV1],
     view: AddReadView,
 ) -> set[tuple[PositionKey, PositionKey]]:
-    """Sibling assignments backed by distinct clauses of one user message."""
-    statements = {item.position_key: item.loaded.proposal.statement for item in proposals
-                  if item.pending is None and not item.invalidated and len(item.attributions) == 1
-                  and item.attributions[0].authenticated_self}
+    """Independent statements backed by distinct clauses of one user message."""
+    items = {item.position_key: item for item in proposals
+             if item.pending is None and not item.invalidated and len(item.attributions) == 1}
     quotes = {m.position_key: m.quotes[0].span for m in members if len(m.quotes) == 1
-              and m.quotes[0].user_message and m.position_key in statements}
+              and m.quotes[0].user_message and m.position_key in items}
     separate: set[tuple[PositionKey, PositionKey]] = set()
     for member in members:
         key = member.position_key
@@ -1403,11 +1423,23 @@ def _separate_values(
                 continue
             if a != b and a.byte_start < b.byte_end and b.byte_start < a.byte_end:
                 continue
+            # A supplement must carry the earlier event, including its time.
+            if (a != b and items[other].loaded.proposal.time_expr.kind != "none"
+                    and items[key].loaded.proposal.time_expr.kind == "none"
+                    and member.verdict and any(
+                    r.target == target.handle and r.relation == "supplement"
+                    for r in member.verdict.relations) and unrelated(
+                        _speaker_predicate(items[key]), _speaker_predicate(items[other]))):
+                separate.add((key, other))
+                continue
+            if not all(items[k].attributions[0].authenticated_self for k in (key, other)):
+                continue
             left, right = _span_text(view, a), _span_text(view, b)
             for new, old, before, after in ((key, other, left, right), (other, key, right, left)):
                 if a == b:
                     before, after = change_parts(before)
-                if separate_assignments(statements[new], statements[old], before, after):
+                if separate_assignments(items[new].loaded.proposal.statement,
+                                        items[old].loaded.proposal.statement, before, after):
                     separate.add((key, other))
                     break
     return separate
@@ -2362,7 +2394,7 @@ def round_commit_inputs(
     kept, carried = _kept_names(prepared.members, frozenset(directed))
     plan = resolve(members, prepared.round,
                    kinds=_kinds((*context, *prepared.members)) if kind_bound else None,
-                   separate=_separate_values(prepared.members, members, view)
+                   separate=_separate_claims(prepared.members, members, view)
                    if kind_bound else frozenset(),
                    replaced=_replaced(prepared.members) if kind_bound else None,
                    requested=_told_with_request(members, view, request_ranges or {})

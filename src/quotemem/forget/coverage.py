@@ -6,9 +6,11 @@ its evidence. In particular a vote on one detail is not a judgment on its bearer
 
 from __future__ import annotations
 
+import unicodedata
 from collections import Counter
-from collections.abc import Callable, Collection, Mapping, Sequence, Set
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence, Set
 from dataclasses import dataclass
+from itertools import pairwise
 from types import MappingProxyType
 
 from quotemem.core.early_check import in_another_script, letter_scripts
@@ -28,6 +30,7 @@ from quotemem.core.forget_parts import BEARER, NAME, RELATION, has_content
 from quotemem.core.forget_pick import IDENTITY, PART, UNRELATED
 from quotemem.core.forget_reword import (
     existence_of,
+    field_assignment,
     keeps_predicate,
     left_out,
     linked_projection,
@@ -39,14 +42,15 @@ from quotemem.core.forget_reword import (
     thing_named,
     value_pattern,
 )
-from quotemem.core.forgotten_names import NEUTRAL, USER_TIE_PREFIX, tie_of, user_tie
+from quotemem.core.forgotten_names import NEUTRAL, USER_TIE_PREFIX, gives_name, tie_of, user_tie
 from quotemem.core.judge_structure import (
     _PLACE_PREPOSITIONS,  # pyright: ignore[reportPrivateUsage]
 )
 from quotemem.core.own_name import own_statement, states_naming
 from quotemem.core.placement import Placement, place
 from quotemem.core.privacy import clause_pieces, clause_words, naming_value, support_words
-from quotemem.core.recall_agent import content_terms
+from quotemem.core.recall_agent import content_terms, request_sentences
+from quotemem.core.relearn import other_person
 from quotemem.core.statement import statement_digest, token_contained, token_seq
 from quotemem.decide.policy import (
     SMALLER,
@@ -91,6 +95,7 @@ from quotemem.forget.units import (
     CandidateRow,
     Offer,
     effect_key,
+    initials_intro,
     lost_words,
     name_taken,
     refused_beside,
@@ -158,6 +163,11 @@ class Readings:
             frozenset((*proposal.itself, *proposal.same_fact, *proposal.part, *proposal.listed)),
             frozenset(proposal.itself), proposal.apart, proposal.naming,
             refused_beside(units, first, lists), positive or {})
+
+    def whole_subject(self, record: ForgetRequestV1) -> bool:
+        """The request and its readings agree on one subject without restrictions."""
+        return (record.whole and self.broad and not (record.limits or record.selects
+                or record.told or self.naming or self.selects))
 
     def votes(self, key: str, text: str | None, after: str | None = None) -> Ballots:
         shown = self.shown.get(key)
@@ -343,6 +353,8 @@ def _tie(row: CandidateRow, rows: Mapping[str, CandidateRow], after: str) -> str
             left_out(row.statement, ""))
         if role and token_contained(USER_TIE_PREFIX + role, after):
             ties = {USER_TIE_PREFIX + role}
+        if not ties and (intro := initials_intro(row, rows.values())):
+            ties = {USER_TIE_PREFIX + intro[1]}
     return next(iter(ties)) if len(ties) == 1 else None
 
 
@@ -662,7 +674,8 @@ def _supported(
     if unit.change == DROP_ASIDE:
         # The same approved replacement may be represented by a separate older unit.
         return approved and (not refused or not calls and not readings.broad)
-    if unit.details and refused and calls and unrelated * 2 > calls and not proof.nominated:
+    # Nomination lets readers see a detail. It cannot overrule both readings of its owner.
+    if unit.details and refused and unrelated * 2 > calls:
         return False
     if unit.details and refused and not member:
         if anchored or calls and not (
@@ -1571,6 +1584,190 @@ def _whole_bounds(
     return subtract_spans(sources, outside) if outside else sources
 
 
+def _crossing_parts(chain: Sequence[CandidateRow]) -> list[QuoteSpanV1]:
+    """Place one clause from left to right. Each citation must tell its own new words."""
+    sentence = ""
+    parts: list[QuoteSpanV1] = []
+    for index, row in enumerate(chain):
+        q, = row.quotes
+        text = _surface(row, q, "")
+        start = parts[-1].byte_end if parts else q.byte_start
+        overlap = start - q.byte_start
+        if not text or start >= q.byte_end or negated(text) != negated(row.statement):
+            return []
+        if index:
+            common = _piece(text.encode(), 0, overlap)
+            if (q.byte_start <= chain[index - 1].quotes[0].byte_start
+                    or not clause_words(common) or not sentence.endswith(common)):
+                return []
+        # The preceding assertion may supply the subject of the next one.
+        found = place(text, row.statement, [
+            (chain[index - 1].statement, [(0, overlap)])] if index else [])
+        if found.unknown or found.missing or not any(end > overlap for _, end in found.own):
+            return []
+        sentence += text.encode()[overlap:].decode()
+        parts.append(q.model_copy(update={"byte_start": start}))
+    if (len(request_sentences(sentence)) != 1 or len(clause_pieces(sentence)) != 1
+            or other_person(sentence, token_seq(sentence))
+            or any(unicodedata.category(c).startswith("S") for c in sentence)):
+        return []
+    return parts
+
+
+def _whole_citation(
+    unit: UnitV1, readings: Readings, rows: Mapping[str, CandidateRow],
+) -> bool:
+    """A current, agreed whole supported by a single quote and no reserved remainder."""
+    if (unit.choosable or unit.protected or not unit.sources
+            or readings.decision(unit.row, rows, unit=unit) != WHOLE):
+        return False
+    row = rows[unit.row]
+    rest = remainder_key(unit.row)
+    return (len(row.quotes) == 1 and row.groups == ((0,),) and not row.corrects
+            and (rest not in readings.shown or one_mind(readings.first.get(rest, ()), ASKED)))
+
+
+def _reserved(
+    approved: Collection[str], rows: Mapping[str, CandidateRow], withheld: Collection[QuoteSpanV1],
+) -> list[QuoteSpanV1]:
+    """Citations held for another memory or decision."""
+    return [*withheld, *(q for row in rows.values() for q in row.earlier_quotes),
+            *(q for mid, row in rows.items() if mid not in approved for q in row.quotes)]
+
+
+def _crossings(
+    approved: Collection[str], rows: Mapping[str, CandidateRow], held: Collection[QuoteSpanV1],
+) -> Iterator[tuple[list[CandidateRow], list[QuoteSpanV1]]]:
+    """A whole clause with no citation held for another memory or decision."""
+    selected = [rows[mid] for mid in approved]
+    for span in subtract_spans((row.quotes[0] for row in selected), ()):
+        if subtract_spans((span,), held) != (span,):
+            continue
+        chain = sorted((row for row in selected if not subtract_spans(row.quotes, (span,))),
+                       key=lambda row: row.quotes[0].byte_start)
+        if len(chain) >= 2 and (parts := _crossing_parts(chain)):
+            yield chain, parts
+
+
+def _compatible_bearers(first: CandidateRow, second: CandidateRow) -> bool:
+    """An incidental reference cannot identify two different named objects."""
+    def bearers(row: CandidateRow) -> set[str]:
+        if row.entity_id and row.entity_id != USER:
+            return {row.entity_id}
+        return set(row.about) - {USER, ""}
+
+    left, right = bearers(first), bearers(second)
+    return not left or not right or not left.isdisjoint(right)
+
+
+def _named_remainder(
+    row: CandidateRow, field: str, value: str, readings: Readings,
+) -> tuple[str, str] | None:
+    """One assignment can supply both values through its voted partition."""
+    cut = readings.partitions.get(row.memory_id)
+    if (not cut or not cut.item or cut.item.revision_id != row.revision_id
+            or cut.now != row.statement or not cut.after or not _rendered(cut)):
+        return None
+    rest = field_assignment(cut.after)
+    if not rest or rest[0] != field or rest[2] or not value.startswith(rest[1]):
+        return None
+    suffix = value[len(rest[1]):].strip()
+    names = [name for name in row.names if gives_name(suffix, name, initial=True)]
+    return (names[0], rest[1]) if len(names) == 1 else None
+
+
+def shared_descriptions(
+    units: Iterable[UnitV1], readings: Readings, rows: Mapping[str, CandidateRow],
+    withheld: Collection[QuoteSpanV1],
+) -> Iterator[tuple[str, str, str]]:
+    """A name and description of the same subject quoted in one message."""
+    approved = {u.row for u in units
+                if _whole_citation(u, readings, rows) and not rows[u.row].sensitive}
+    if not approved:
+        return
+    held = _reserved(approved, rows, withheld)
+    # A single field can have both a name and a value. Each can quote
+    # just its part of the sentence, or both can quote all of it.
+    subjects: dict[tuple[str, str], list[tuple[CandidateRow, str]]] = {}
+    for key in sorted(approved):
+        row = rows[key]
+        assignment = field_assignment(row.statement)
+        if assignment and not assignment[2] and row.quote_texts:
+            subject = row.quotes[0].evidence_id, assignment[0]
+            subjects.setdefault(subject, []).append((row, assignment[1]))
+    for (source, field), facts in subjects.items():
+        if any(subtract_spans(r.quotes, held) != r.quotes
+               or not _surface(r, r.quotes[0], "")
+               or any(negated(text) or other_person(text, token_seq(text))
+                      for text in (*r.quote_texts, *(t for _, t in r.around)))
+               for r, _ in facts):
+            continue
+        if len(facts) == 1:
+            (owner, value), = facts
+            named = _named_remainder(owner, field, value, readings)
+            if not named:
+                continue
+            description = owner
+            name, value = named
+        elif len(facts) == 2:
+            (owner, _), (description, value) = sorted(
+                facts, key=lambda fact: naming_value(fact[0].statement) is None)
+            # Only the placement of the entire clause can prove crossing quotes.
+            a, b = sorted((owner.quotes[0], description.quotes[0]), key=lambda q: q.byte_start)
+            if a.byte_start < b.byte_start < a.byte_end < b.byte_end:
+                continue
+            name = naming_value(owner.statement)
+        else:
+            continue
+        if (name and name in owner.names and not naming_value(description.statement)
+                and _compatible_bearers(owner, description)
+                and not negated(description.statement) and not token_contained(name, value)
+                and token_contained(name, owner.quote_texts[0])
+                and token_contained(value, description.quote_texts[0])):
+            yield source, name, value
+    for chain, _ in _crossings(approved, rows, held):
+        for first, second in pairwise(chain):
+            if not _compatible_bearers(first, second):
+                continue
+            a, b = first.quotes[0], second.quotes[0]
+            common = _surface(first, a.model_copy(update={"byte_start": b.byte_start}), "")
+            for owner in (first, second):
+                name = naming_value(owner.statement)
+                if (name and name in owner.names and token_contained(name, owner.quote_texts[0])
+                        and not token_contained(name, common)):
+                    yield a.evidence_id, name, common
+
+
+def _complete_crossings(
+    units: list[UnitV1], readings: Readings, votes: Mapping[Keys, Ballots],
+    rows: Mapping[str, CandidateRow], proposed: set[int], constrained: set[str],
+    withheld: Collection[QuoteSpanV1],
+) -> None:
+    """Recover joint support that a plan for either memory alone must protect."""
+    limited = {u.row for u in units if u.after and (u.n in proposed or not u.basis
+               or not one_mind(u.basis.effect, ASKED))}
+    approved: dict[str, int] = {}
+    for index, u in enumerate(units):
+        if (u.change != WHOLE or u.n not in proposed or u.row in constrained or u.row in limited
+                or not u.basis or u.basis.blocked
+                or not one_mind(u.basis.context, ASKED) or not one_mind(votes[u.n, u.row], ASKED)
+                or not _whole_citation(u, readings, rows)):
+            continue
+        approved[u.row] = index
+    if len(approved) < 2:
+        return
+    for chain, parts in _crossings(approved, rows, _reserved(approved, rows, withheld)):
+        owners = [approved[row.memory_id] for row in chain]
+        if any(subtract_spans((part,), units[i].sources) == (part,)
+               for i, part in zip(owners, parts, strict=True)):
+            continue
+        for i, part in zip(owners, parts, strict=True):
+            unit = units[i]
+            if subtract_spans((part,), unit.sources):
+                sources = subtract_spans((*unit.sources, part), ())
+                units[i] = unit.model_copy(update={"sources": sources})
+
+
 def _claim_sources(
     record: ForgetRequestV1, old: UnitV1, proof: BasisV1, row: CandidateRow | None,
     readings: Readings, details: DetailReadings, rows: Mapping[str, CandidateRow],
@@ -1798,6 +1995,7 @@ def project(
     reviewed: UnitV1 | None = None,
     detail_readings: DetailReadings | None = None,
     contexts: Mapping[str, tuple[QuoteSpanV1, ...]] | None = None,
+    withheld: Collection[QuoteSpanV1] = (),
 ) -> tuple[tuple[UnitV1, ...], dict[Keys, Ballots]]:
     """Freeze eligibility on the numbered row and map votes to the final byte coordinates."""
     details = detail_readings or DetailReadings()
@@ -1821,6 +2019,31 @@ def project(
     # Some replacements are shown once as the old assertion, under the same number.
     previous = {(u.n, u.followed_by): u for u, _ in pairs if u.followed_by
                 and verdict(readings.basis(u).context) == ASKED}
+
+    def is_named(unit: UnitV1, row: CandidateRow | None, proof: BasisV1, answers: Ballots,
+                 sources: tuple[QuoteSpanV1, ...]) -> bool:
+        """Membership can come from the words, a bearer or a confirmed spelling."""
+        if row is None:
+            return False
+        if readings.broad and unit.change == WHOLE and any(
+            terms.intersection(content_terms(text))
+            for text in (row.statement, *row.quote_texts, *row.names, *row.labels)
+        ):
+            return True
+        if (unit.change == WHOLE and not record.limits and not record.selects
+                and verdict(proof.effect) == ASKED and verdict(answers) == ASKED):
+            if (readings.broad and readings.slots and not proof.roles[-1]
+                    and _shared_subject(row, rows, pairs, readings)):
+                return True
+            if not readings.split:
+                if (row.confirmed_person and unit.row in identified and readings.broad
+                        and verdict(proof.context) == ASKED):
+                    return True
+                if unit.row in elected and (unit.row in confirmed or row.quotes == sources
+                        and _same_bearer(row, rows, elected, phrases)):
+                    return True
+        return _named_alias(unit, row, proof, readings, aliases)
+
     for old, new in pairs:
         proof, safe, source_tie = bind(old, new)
         answers = votes.get((old.n, old.row), ())
@@ -1830,21 +2053,7 @@ def project(
         if majority and old.change == WHOLE:
             safe = (safe and answers == proof.context and old.item == new.item
                     and readings.decision(old.row, rows, unit=new) == WHOLE)
-        named = bool(row and readings.broad and old.change == WHOLE and any(
-            terms.intersection(content_terms(text))
-            for text in (row.statement, *row.quote_texts, *row.names, *row.labels)))
-        if (not named and row and readings.broad and readings.slots and not proof.roles[-1]
-                and old.change == WHOLE and not record.limits
-                and not record.selects and verdict(proof.effect) == ASKED
-                and verdict(answers) == ASKED):
-            named = _shared_subject(row, rows, pairs, readings)
-        if (not named and row and old.change == WHOLE and old.row in elected
-                and not readings.split and not record.limits and not record.selects
-                and verdict(proof.effect) == ASKED and verdict(answers) == ASKED
-                and (old.row in confirmed or row.quotes == sources and _same_bearer(
-                    row, rows, elected, phrases))):
-            named = True
-        named = named or row is not None and _named_alias(old, row, proof, readings, aliases)
+        named = is_named(old, row, proof, answers, sources)
         selection = selectors if old.change == CUT and not phrases else phrases
         eligible = _supported(old, proof, readings, selection, answers, details, anchored, named)
         if _same_review(reviewed, old, new, answers) or details.refined(old) and (
@@ -1939,4 +2148,6 @@ def project(
             "choosable": new.choosable or (blocked and not kept_source),
         }))
         mapped[new.n, result[-1].row] = answers
+    if readings.whole_subject(record):
+        _complete_crossings(result, readings, mapped, rows, proposed, constrained, withheld)
     return tuple(result), mapped

@@ -61,12 +61,12 @@ def unseen(text: str) -> bool:
     return _UNSEEN.isinstance_python(text)
 
 
-def after_reserved(name: str, word: str) -> str | None:
+def after_reserved(name: str, word: str, *, limit: int = MAX_NAME) -> str | None:
     """What follows the ``<word>:`` a name begins with, as written; None for any other name.
 
     ``word`` is reserved however a person writes it: in any letter case, with spaces around
-    it, full-width, or with characters nobody sees (`unseen`)."""
-    colon = _COLON.search(name, 0, MAX_NAME)
+    it, full-width, or with characters nobody sees (`unseen`). The caller bounds the prefix."""
+    colon = _COLON.search(name, 0, limit)
     if colon is None:
         return None
     said = unicodedata.normalize("NFKC", name[:colon.start()])
@@ -74,16 +74,16 @@ def after_reserved(name: str, word: str) -> str | None:
     return name[colon.end():] if seen.strip().casefold() == word else None
 
 
-def like_reserved(name: str, word: str) -> bool:
+def like_reserved(name: str, word: str, *, limit: int) -> bool:
     """Whether a name that is no ``<word>:`` (`after_reserved`) can be taken for one: a letter of
     another script stands among those of the word, another sign that is not ASCII stands for the
     colon, or something of it is written like ``%3A``, however often."""
-    if after_reserved(name, word) is not None:
+    if after_reserved(name, word, limit=limit) is not None:
         return False
-    said = name[:MAX_NAME]
+    said = name[:limit]
     while (read := urllib.parse.unquote(said)) != said:
         said = read
-    if after_reserved(said, word) is not None:
+    if after_reserved(said, word, limit=limit) is not None:
         return True
     # Each letter as it is compared, and the character that stands for it.
     seen = [(letter, own) for own in unicodedata.normalize("NFD", said)

@@ -113,6 +113,7 @@ from quotemem.service.forget_answers import (
     answer_turn,
     chat_turn,
     dated_away,
+    has_forget_turn,
     next_turn,
 )
 from quotemem.service.forget_choice import ForgetChoices
@@ -206,6 +207,7 @@ from quotemem.store.forget_ledger import (
     ForgetTurnCoordinate,
     ForgetTurnRequestsV1,
     LedgerError,
+    PreviousWordsV1,
     ledger_of,
 )
 from quotemem.store.forget_request import (
@@ -369,14 +371,6 @@ def _is_user_role(role: str) -> bool:
     return role == "user"
 
 
-def _has_forget_turn(request: AddRequestV1) -> bool:
-    """Check whether the Add can resolve its user's message turn."""
-    return any(
-        message.may_ask and message.forget_turn_key is not None
-        for message in request.messages
-    )
-
-
 class ForgetService:
     """The single Writer's forget owner behind the prepare/confirm routes.
 
@@ -400,6 +394,7 @@ class ForgetService:
         clock: Callable[[], int] | None = None, chat_watch: ChatWatch | None = None,
     ) -> None:
         self._writer: Writer = ready.writer
+        self._publisher = publisher
         self._chat_watch = chat_watch
         self._auth = auth
         self._controller = controller
@@ -1211,7 +1206,7 @@ class ForgetService:
                     record, turn, read, reading = self._issued(scope, grant, request, key)
                     turn_id, stated = str(turn.binding), request.statement
                     issued = record
-                    typed = self._as_typed(scope, grant, request, key, reading)
+                    typed = self._as_typed(scope, grant, request, key, reading, read.previous)
                     if typed is not None:
                         record, turn_id, reading = typed
                         request = request.model_copy(update={
@@ -1354,7 +1349,7 @@ class ForgetService:
         scope, _ = self._scope(request.user_id)
         placed = [(row.words, chat_turn(request.request_id, row.ordinal), row.at.places, False)
                   for row in asked if row.at is not None and row.ordinal is not None]
-        if _has_forget_turn(request):
+        if has_forget_turn(request):
             placed += [(str(row.key), chat_turn(request.request_id, row.ordinal)
                         if row.turn is None else str(row.turn.binding),
                         request_places(row.reading), row.turn is not None)
@@ -1425,7 +1420,7 @@ class ForgetService:
 
     def _as_typed(
         self, scope: ScopeV1, grant: PrincipalGrant, request: MemoryForgetStatementPrepareRequestV1,
-        key: ContentBindingDigest, reading: ReadRequest,
+        key: ContentBindingDigest, reading: ReadRequest, prior: PreviousWordsV1 | None,
     ) -> tuple[str, str, ReadRequest] | None:
         """The issued request as the person typed it, with a record of its own and its turn;
         None when it names no value the user's stored text still holds (`typed_words`). The
@@ -1435,6 +1430,11 @@ class ForgetService:
         if kept is None:
             return None
         words, previous = kept
+        if any(quote.source == "previous" for quote in reading.asked):
+            previous = self._typed.restore(
+                self._writer, self._publisher, scope, prior, previous)
+            if not words.names_value(reading, previous):
+                return None
         typed, turn = words.reading(reading, previous), _typed_turn(key)
         return self._core.read(
             scope, SaidV1(route="plugin", role="user"), words.typed, request_places(typed),
@@ -1734,7 +1734,7 @@ class ForgetService:
         Raises:
             QuoteMemError: The scope or a prepared operation moved before it could be applied.
         """
-        if not _has_forget_turn(request):
+        if not has_forget_turn(request):
             return self._forget_answer(request)
         scope, grant = self._scope(request.user_id)
         self._link_turns(scope, request)
@@ -1878,7 +1878,7 @@ class ForgetService:
             Keyed report rows in original message and sentence order, or None when the
             established chat report owns the result.
         """
-        if not _has_forget_turn(request):
+        if not has_forget_turn(request):
             return None
         scope, _ = self._scope(request.user_id)
         reads = self._add_forget_reads(scope, request, include_staged=False)
@@ -1942,6 +1942,11 @@ class ForgetService:
             if offer is not None:
                 report.update(offer.report)
                 break
+        # A tagged request with no match has a checkpoint but no statement receipt.
+        for report in reports:
+            if report["status"] == NOTHING_MATCHED and "account" not in report:
+                report["account"] = Account(
+                    NOTHING, NOTHING_MATCHED, unplaced=True).public.model_dump(mode="json")
         return reports
 
     def _add_forget_reads(
@@ -2006,20 +2011,23 @@ class ForgetService:
         """
         scope, _ = self._scope(request.user_id)
         said = self._words_of(scope, request.text)
-        before = self._typed.before(scope.scope_id, request.client_session_id, said,
-                                    self._words_of(scope, request.previous))
+        before = self._words_of(scope, request.previous)
+        prior = self._typed.previous(
+            self._writer, scope, request.client_session_id, said, before,
+            request.turn_key, request.previous_turn_key)
         request = request.model_copy(update={"text": said.shown, "previous": before.shown})
         if request.choose_ref is not None:
             if request.progress is not None:
                 raise QuoteMemError("invalid_request", "Choose or check progress separately")
             return self._choices.read(
-                request, request.choose_ref, lambda: self._read_alone(request, said, before))
-        return self._read_alone(request, said, before)
+                request, request.choose_ref, lambda: self._read_alone(request, said, before, prior))
+        return self._read_alone(request, said, before, prior)
 
-    def _read_alone(self, request: MemoryForgetReadRequestV1, said: TypedWords,
-                    before: TypedWords) -> MemoryForgetReadResponseV1:
-        """The requests of a message that answers no question (`read_forget_requests`), ``said``
-        as typed after ``before``."""
+    def _read_alone(
+        self, request: MemoryForgetReadRequestV1, said: TypedWords, before: TypedWords,
+        prior: PreviousWordsV1 | None,
+    ) -> MemoryForgetReadResponseV1:
+        """Read a message that answers no question and bind a previous message it quotes."""
         if request.progress is not None and not request.text:
             scope, grant = self._scope(request.user_id)
             progress = self.series.progress(scope, grant, request.progress)
@@ -2054,10 +2062,13 @@ class ForgetService:
         read = read_record(found, key, context, len(text.encode()), bind=store.bind_content)
         registered = registered_user(self._writer, scope.scope_id) is not None
         if read is not None and registered:
+            if prior and any(quote.source == "previous" for row in found for quote in row.asked):
+                read = read.model_copy(update={"previous": prior})
             # Kept before the caller can act on it: the turn's Add reads it here. A user
             # nothing was ever stored for has no forget an Add could lose.
             kept = ledger.keep_turn(scope.scope_id, turn, read)
             read = kept if kept.context == context else read
+        pinned = read is not None and read.previous is not None
         # A turn its Add read first keeps the keys that reading was kept under.
         first = {} if read is None else {
             (entry.sentence_start, entry.target): ContentBindingDigest(entry.request_key)
@@ -2065,7 +2076,8 @@ class ForgetService:
 
         def keep(request_key: RequestKey, row: ReadRequest) -> None:
             if registered:
-                if said.names_value(row, before):
+                if said.names_value(row, before) or (
+                        pinned and any(quote.source == "previous" for quote in row.asked)):
                     self._typed.keep(scope.scope_id, request_key, said, before)
                 self._keyed_record(
                     scope, grant, user=request.user_id, session=request.client_session_id,

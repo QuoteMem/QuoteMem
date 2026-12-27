@@ -146,10 +146,21 @@ class WriterLeaseV1(StrictModel):
 
 
 class ScopeRegistrationV1(StrictModel):
-    """Preserve the external scope identity for collision checks."""
+    """Keep a collision check after a user's name leaves the directory."""
 
     scope_kind: Literal["user", "project", "agent", "organization"]
-    raw_external_id: ExternalId
+    raw_external_id: ExternalId | None
+    erased_binding: ContentDigest | None = Field(default=None, exclude_if=lambda v: v is None)
+
+    @model_validator(mode="after")
+    def check_identity(self) -> Self:
+        """Only an erased user may have a binding in place of the external id."""
+        if self.erased_binding is None:
+            if self.raw_external_id is None:
+                raise ValueError("Scope registration requires an identity")
+        elif self.scope_kind != "user" or self.raw_external_id is not None:
+            raise ValueError("Only an erased user can have an identity binding")
+        return self
 
 
 class ScopeQuarantineV1(StrictModel):
@@ -637,7 +648,7 @@ class ForgetKeptPlanV1(StrictModel):
             (``forget_admission.asks_modifier``): the confirmation forgets as the prepare
             planned it, keeping a survivor about that thing (``ForgetIntentV1.modifier_only``).
         name_or_all: Whether the user's words ask a name (``forget_match.asks_name``) or
-            everything about someone (``forget_run.asks_everything``): the
+            everything about someone (``forget_match.asks_everything``): the
             confirmation's cascade takes the memories still showing a bare name it takes as
             the asked name's residue, as the prepare named them.
         rewordings: The memories the confirmation rewords instead of taking them.
@@ -1051,7 +1062,7 @@ class UserDeletionV1(StrictModel):
 
 
 class OwedAddV1(StrictModel):
-    """An ordered Add whose forget work is not done: ``add_owed:{s}:{request_key}``
+    """An Add awaiting re-admission or forget work: ``add_owed:{s}:{request_key}``
     (``store.owed_adds``). The next start of the service completes it without a second send.
 
     Attributes:

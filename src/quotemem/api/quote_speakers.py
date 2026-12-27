@@ -60,6 +60,7 @@ def evidence_record(row: EvidenceRowV1) -> EvidenceRecord:
         entity_bindings=tuple(row.entity_bindings or ()),
         utc_offset_minutes=None if descriptor is None else descriptor.utc_offset_minutes,
         clock_ahead_ms=0 if descriptor is None else descriptor.clock_ahead_ms or 0,
+        after_write_ms=None if descriptor is None else descriptor.after_write_ms,
     )
 
 

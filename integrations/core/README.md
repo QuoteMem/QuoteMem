@@ -45,19 +45,27 @@ takes OpenAI-compatible endpoints. The file's settings override the preset.
 
 Setup also asks for the review (`QUOTEMEM_REVIEW`). Choose `fast`,
 `standard` (the default) or `full`. To change it for an existing store,
-use `quotemem rebuild --review` with a new data directory.
+use [rebuild](https://github.com/QuoteMem/QuoteMem/blob/main/docs/architecture.md#export-rebuild-and-deleting-a-user)
+with a new data folder and the new `--review` setting.
+
+On the computer running the service, `npx quotemem open` opens the console.
+In the **Memory web**, merge cards for the same person or split a card
+that mixes up two people.
+In **Parallel City**, walk or drive with touch controls, jump onto a car
+and see cars push each other in a collision.
+To [move the data folder](https://github.com/QuoteMem/QuoteMem/blob/main/docs/service.md#move-a-data-folder),
+quit your agents and stop the service first.
 
 `autostart.mjs` starts the service when a request to a loopback service URL
 (`QUOTEMEM_URL` unset, or `localhost`, `127.0.0.1`, `[::1]`) finds nothing
 listening:
 
-- `http.mjs` calls `ensureService` on a refused connection. It is synchronous
-  and quick: it starts `uvx --from quotemem==<release> quotemem serve` fully
-  detached, holding none of the hook's handles (its own session; on
-  Windows hidden, through `Start-Process`: see Flusher lifetime), with
-  `service.env` over only the base of this environment (paths, locale,
-  proxies and `UV_*`; never a token, data folder or model setting, so the
-  service is the same whichever tool starts it), and output to
+- `http.mjs` calls `ensureService` on a refused connection. It uses the
+  matching desktop app's Python when available. Otherwise it runs
+  `uvx --from quotemem==<release> quotemem serve` (with the `tray` extra
+  when needed). The service runs separately from the hook. It reads model
+  and data folder settings from `service.env` and inherits only basic
+  settings such as paths, locale, proxies and `UV_*`. Output goes to
   `~/.quotemem/service.log` (moved to `service.log.1` at each start, cut
   when it passes 4 MiB; what the service did and what failed is in the log in
   its data folder, and `quotemem report` makes a file of that to send).
@@ -69,6 +77,17 @@ listening:
   server, the commands and the setup page pass it on. The
   request itself still fails, so recall is skipped with the usual note and
   captures stay in the disk queue; later requests find the service. A start in progress does not open the recall breaker.
+- When the service refuses the folder with `schema_mismatch`, plugins show
+  the reason and stop trying to restart it. After a change to the database,
+  settings or release, they can start it again. A manual start also retries.
+  Pending saves and forget requests wait for their original store.
+  [Starting fresh](https://github.com/QuoteMem/QuoteMem/blob/main/docs/service.md#start-fresh)
+  does not send them to the new store, even at the same path. Plugins keep
+  a hash of the database ID for each queue under
+  `~/.local/state/quotemem/queues/`. These files contain no messages.
+  A verified move keeps the same queue. Reopen your agent after changing
+  stores. A hook still running for the old store holds back its requests,
+  even if the new store uses the same token.
 - One instance only, across every tool and process: the starter takes
   `~/.quotemem/service.lock` exclusively and records the service's pid and
   start time. The lock file is written beside its place and linked into it
@@ -83,18 +102,26 @@ listening:
   The lock serves every port: a tool whose `QUOTEMEM_URL` names another
   port than the running instance gets one note to use the same URL
   everywhere.
+- Without a URL override, npm client commands using the main folder's own
+  credential can also find it on a custom port. The listener must prove
+  that it holds the nonce in that folder's service record. A second data
+  folder needs its own credential if its token comes from `service.env`.
 - No token needs configuring: `resolveSettings` reads the service's own
   `<data-dir>/token` (data folder from `QUOTEMEM_DATA_DIR` or `XDG_DATA_HOME`
   in `service.env`, else `~/.local/share/quotemem`, as the started service
   decides it), and before the first
   start, a set-up service counts as configured; the token is read once the
   service has created it.
-- Without `service.env` or without `uvx` nothing starts; the first memory
-  question of a session that cannot be searched also gets one note saying
-  how to set it up. `QUOTEMEM_AUTOSTART=0` turns starting off. A non-loopback
-  URL never starts anything.
-- The service keeps running after the tools exit; `quotemem stop` stops the
-  recorded instance only, after checking its command line.
+- On Windows the queue, CLI and doctor use the names on disk for the parts
+  of the data path that exist. A short name identifies the same folder.
+  A different junction still identifies a separate store.
+- Automatic startup needs a configured `service.env` and either the
+  matching app or `uvx`. The first memory question that cannot be searched
+  can carry a setup note. `QUOTEMEM_AUTOSTART=0` turns starting off.
+  A non-loopback URL never starts anything.
+- The service keeps running after the tools exit. `npx quotemem stop`
+  stops the recorded service and its background senders and pauses
+  automatic starts. Run `npx quotemem start` to resume.
 - Before any request that carries the token to a service on this computer,
   `http.mjs` and the MCP server run `checkListener` (`listener.mjs`): the
   program on the port must prove it holds the token (`GET /agent/listener`);
@@ -358,6 +385,9 @@ keeps a summary with counts. The sender also cuts unread results down
 to summaries when it cleans up after a minute.
 
 For a transcript or a late result it saves the summary straight away.
+Cleanup drops encrypted memory names after a minute or when the note is read.
+A closed question can still reach its chat. If a host fails to write the
+note, the next prompt can report the outcome again.
 One exception is a memory that still mentions a forgotten value
 (`still_mentions`). Its words can wait encrypted for a later note.
 If another forget removed something meanwhile, that note leaves them out.
@@ -375,16 +405,20 @@ one already waits for this service and credential. That flusher sends the queue,
 until the oldest such chat's idle time is over (by the wall clock, at most a
 minute per timer, so it acts within a minute of the computer waking). Then
 it queues those turns exactly as `sweep()` does, and sends them. A turn
-written meanwhile moves the time. It exits when nothing waits, when
-`QUOTEMEM_IDLE_FLUSH_MS` or capture is off, or an hour after the idle time
-(a chat still in use then goes to a new flusher). One flusher waits per
+written meanwhile moves the time. The flusher checks each owner's current
+idle settings when it wakes. It exits when no chats or retries are waiting.
+An hour past the idle interval, it hands a busy chat to a new flusher
+when it would next sleep. An active send can finish first. Separate
+version folders can keep the previous sender in use. One flusher waits per
 service and credential (token and auth mode) in a state folder, for all its
 owners (each OpenClaw channel sender is one): it holds
 `idle/<hash>.lock`, which the hook takes for it before the start, so hooks
 at once start one. It saves each owner's chats with that owner's own
-settings, read from `owners/<owner>/owner.json`, which each hook writes
-(the settings without the token, and a hash of the credential). The
-settings reach it in its environment, the token too, never in its
+settings, read from `owners/<owner>/owner.json`, which only the hooks write
+(the settings without the token, and a hash of the credential). A chat
+using the store's own token follows that store through first startup and
+token changes. An independent credential must still match. The settings
+reach the flusher in its environment, the token too, never in its
 arguments. A flusher started directly on Windows (below) only sends the
 queue and exits: the next hook saves the idle chats.
 
@@ -397,7 +431,9 @@ Code and Codex adapters call it from their session-start hook.
 **`compacted({session})`**: the host compacted the chat, so the memories
 shown in it are gone and may be shown again. Claude Code and Codex say it
 with a session start (`source: "compact"`), Gemini CLI with `PreCompress`,
-OpenCode 1.x with `session.compacted`, OpenClaw with `after_compaction`.
+Cursor with `preCompact`, Devin with `PostCompaction`,
+OpenCode 1.x with `session.compacted`, OpenCode
+2.x with `session.compaction.ended` and OpenClaw with `after_compaction`.
 DSH listens for `agent/created` with source `compact` or `clear`. Without
 a signal, the plugin waits `QUOTEMEM_RECALL_REPEAT_TURNS` user turns.
 
@@ -422,8 +458,8 @@ transcript's reply when there is one.
 
 ## Rules every adapter keeps
 
-**Messages that are captured.** Only the user's own messages and the final
-assistant reply go into a batch. These never do:
+**Messages that are captured.** Adapters save the user's own messages and
+the final assistant reply. When the host identifies them, adapters skip
 - tool calls and tool output;
 - reasoning;
 - harness or plugin context, including QuoteMem's own recall block and note;
@@ -446,7 +482,11 @@ on; the adapter decides what counts as a subagent.
 
 ### Privacy data
 
-With privacy data off, `redactText` masks captured turns.
+Before saving words, `HookMemory` asks the local service for its privacy
+setting (`/agent/status`). If it gets no answer, it uses the last setting
+it saw, or Off if it has never seen one.
+
+With privacy data off, `redactText` masks recognized values in captured turns.
 It replaces passwords, keys and tokens, ID and card numbers with
 `[redacted credential]`, email addresses with `[redacted email]` and phone
 numbers with `[redacted phone]`, as the service does.
@@ -482,17 +522,19 @@ A service on this computer that keeps privacy data
 (`redactFor`) what it captures, keeps, recalls and sends to forget, no longer
 holds recent messages back for a credential, and sends
 `x-quotemem-secrets: kept` with `x-quotemem-value-salt` on its requests. An
-answer without the header removes the file, and the privacy data in the
-owner's `sessions/`, `replies/`, `digests/` and `queue/` and in every file
-goose read its context from meanwhile (`secrets.json` lists them), in every
-state folder of this computer that kept it for this service, however its
-address is written: the first agent that hears of the switch cleans the files
-of the others.
-`writeWords` writes all of these, and asks once more at the write whether the service keeps
-privacy data. A batch that may have reached the service stays as it was
-sent until the service answers. After a forget, the values the
-service lists in `forgotten_value_digests` are masked in the owner's
-session files and unsent queue items (`maskForgotten`).
+answer without the header cancels pending Keep writes and moves the
+permission to a separate cleanup file. The plugin redacts new writes
+immediately. It checks the other owners of this service on every Off
+response. A busy file stays listed for another attempt, even if its writer
+has yet to publish it. An earlier cleanup cannot clear a new request.
+
+`writeWords` checks permission when saving sessions, replies, digests and
+unsent jobs. `writeContext` also checks that the permission lists the
+exact goose context path. If registration fails, the plugin masks private
+values before writing to that path. A batch that may have reached the service stays as it was
+sent until the service answers. After a forget, `maskForgotten` uses
+`forgotten_value_digests` and `forgotten_value_windows` from the service
+to mask matching values in the owner's session files and unsent jobs.
 
 A service on another computer never turns redaction off. What goes to one, the
 MCP server's requests and batches queued earlier too, is redacted as it leaves
@@ -548,13 +590,14 @@ comes back; the plugin keeps its order.
 - `searchRecall` asks once for the service's largest list (`top_k` 20) and
   inserts the first `QUOTEMEM_TOP_K` hits that fit. The later hits fill in
   when a higher one is too long or was inserted a few turns ago.
-- An empty result inserts nothing: no block, no note.
+- With no hits or recent messages to show, there is no recall block.
+  A separate note can say that another chat is still waiting to be saved.
 - Gated recall adds no score threshold of its own: the service's floor
   applies. `QUOTEMEM_RECALL_MIN_SCORE` sets one, from 0 to below 1 (any other
   value is reported as a warning and not used); `always` mode uses 0.3, a
   step above the service's floor of 0.25.
 - `formatRecall` marks the block as retrieved long-term memory and as
-  untrusted data, and keeps each hit's quoted source line. It adds whole
+  untrusted data, and keeps available source quotes. It adds whole
   hits until `QUOTEMEM_MAX_INJECT_CHARS` is reached. When no hit fits whole,
   the first one longer than the whole block goes in cut to fit: each long line
   ends at a sentence (marked …), and its first quoted source line stays.
@@ -654,8 +697,8 @@ None is given:
   (`mayAskToForget`): the service may read such a message as a request that
   the plugin does not. Nor when the message being asked has one.
 
-Nor is a message given from a chat in which a message of the user or a line
-of the assistant ("Paste your API key:") stated or announced a password, a
+With privacy data off, the plugin also holds back recent messages from
+a chat in which the user or assistant stated or announced a password, a
 key, a token or a code in the 30 minutes before the oldest message that may
 be given, so in the last hour (`namesSecret`): a label with
 a separator and a value (`password: …`, "my API key is …", `OPENAI_API_KEY=…`,
@@ -665,9 +708,9 @@ message, whose value may come in the next one, or a key or token of a known
 form. In the service's
 other languages a label in Latin letters counts the same way, also after a
 few words and that language's copula ("Mi contraseña del banco es …"); one
-in another script counts anywhere in a message. The service refuses to
-store a batch that states one, even when its value comes in the next
-message. A reading of the files that takes longer than 300 ms
+in another script counts anywhere in a message. This lets the service
+check a value whose label appeared in a previous message before the
+plugin shows it. A reading of the files that takes longer than 300 ms
 (`RECENT_READ_MS`) gives none. The search gets what is left of its deadline.
 A question that then gets no hit either gets the note that something said in
 another chat is not stored yet (`waitingNote`), when something is.
@@ -737,7 +780,8 @@ A verified forget passed the service's checks. An incomplete result can report a
 protected name or a memory removed whole because it held other facts. The plugin can
 report the reason and counts from the result. A later note uses counts and omits the
 forgotten words. A plain success waits for the same session. Other results
-can reach the same user in another session.
+can reach the same user in another session. Until the host publishes a
+pending reply, the queue report counts its folder without showing the words.
 
 ### In-chat forgets of the service
 
@@ -776,9 +820,10 @@ match a forget job to an Add report.
 
 ### Scope
 
-The plugin can mask kept-secret matches in its own session and unsent queue files when
-the service returns `forgotten_value_digests`. The host agent's transcripts and files
-outside the plugin's state folder stay with the host agent.
+Forgetting can [mask matching values](#privacy-data) in the plugin's
+own files. The agent keeps its original transcript. Some plugins can
+[mask older messages](https://github.com/QuoteMem/QuoteMem/blob/main/docs/agents.md#resuming-a-chat-after-a-forget)
+in the copy sent to the model.
 
 With `QUOTEMEM_FORGET=off` the plugin starts no forget itself. The explicit MCP
 tools still forget. The service still carries out a request it finds in a
@@ -789,23 +834,40 @@ conversation it saves. A later message can report it.
 The folder is `QUOTEMEM_STATE_DIR`, or the adapter's default. The folder is
 mode 0700 and each file 0600.
 
+The queue owner combines the configured user ID with the store. For
+the local service, the sender normally follows the data folder. For a
+remote service it uses the address. A separate token can tie the queue
+to the address as well as the folder. Waiting jobs can follow a local
+port change. On Windows, short and long names share a queue while
+different links to the same folder keep separate queues.
+
+After a move on the same account, waiting jobs can follow a local store
+if QuoteMem recorded its previous location. The queue files stay on the
+computer where the agent ran. `npx quotemem start` wakes senders for
+the current user and store. Run `npx quotemem doctor` to see which jobs
+still need their original sender, credentials or settings.
+
 | Path | Content |
 |---|---|
-| `queue/<stamp>-<pid>-<seq>-<owner>-<key>.json` | One job (a /memory/add batch or a forget), written atomically; FIFO by name. `owner` is one user (`QUOTEMEM_USER_ID`) at one service (`QUOTEMEM_URL`) |
+| `queue/<stamp>-<pid>-<seq>-<owner>-<key>.json` | One job (a batch, a forget or a check for forget requests), written atomically and sorted by name |
 | `owners/<owner>/state.json` | When this owner's writes are paused after a refused token; when a batch was last stored; when the service last read a request to forget in a batch it stored (`chatForgetAt`) |
 | `owners/<owner>/flusher.lock` | This owner's one running flusher (host, boot time, pid), refreshed every 10 s |
 | `idle/<hash>.lock` | The one flusher that waits for the idle chats of one service and credential (host, boot time, pid), refreshed at each wake |
 | `owners/<owner>/owner.json` | An owner whose idle chats that flusher saves: its user, its settings without the token, and a hash of its credential |
 | `state.key` | A random key of the state folder (0600): hashes of a token kept in the folder, and of a message that holds privacy data, are HMACs under it |
 | `forgotten/<owner>.time.json` | Latest forget time for recent recall. No request text. |
-| `owners/<owner>/forgets.json` | This owner's forgets still running when their note was given |
-| `owners/<owner>/results/<key>.json` | A forget's outcome, kept for a day. The memories it names are encrypted until its note is given, and gone then |
-| `owners/<owner>/chat-forgets.json` | What the service's in-chat forget did, counts and request-word hashes only, until the next message reports it |
-| `sessions/<hash>.json` (+ `.lock`) | A session's open turn, pending turns, encrypted previous prompt (cleared at session end) and recall memory, and when the user or the assistant last stated or announced a password, a key, a token or a code in it (`secretAt`); the hash covers the owner (the user and the service URL), so a session is never sent as another user's, nor to another service |
+| `capture.reserve` | Up to 256 KiB for a session write when space runs out. No chat data. |
+| `owners/<owner>/forgets.json` | Pending request IDs, chat IDs and the process writing the note |
+| `owners/<owner>/results/<key>.json` | Forget outcome and question status, kept for a day. |
+| `owners/<owner>/chat-forgets.json` | Forget counts, request hashes and published batch IDs |
+| `sessions/<hash>.json` (+ `.lock`) | The session's open turn, pending turns, encrypted previous prompt (cleared at session end), recall history and the last time a message named a secret (`secretAt`). The hash covers the queue owner and session ID. |
 | `owners/<owner>/secrets.json` | The service keeps privacy data (see **Privacy data** above), for whom and since when, and the files goose read its context from meanwhile |
-| `owners/<owner>/off.json` | The service keeps no privacy data, and this owner's files were cleaned of it |
+| `owners/<owner>/keep-<id>.json` and its `.ready` file | A pending permission update |
+| `owners/<owner>/context.lock` | A writer publishing private goose context |
+| `owners/<owner>/off-<id>.json` | Paths waiting for privacy cleanup |
+| `owners/<owner>/off.json` | Empty object after a completed cleanup |
 | `owners/<owner>/left-out.json`, `left-out-told.json` | `{at}`: privacy data was left out for a service on another computer; the user has still to be told, or was told |
-| `user-scope.json` | `{url, at}`: the agent asks this service for one user per sender (OpenClaw), so `quotemem doctor` names a service that keeps one user; written when it starts and at each message, and it counts for a week |
+| `gateways/<id>/user-scope.json` | Process, URL, time and unload support for a gateway |
 | `secrets.key` | This folder's salt for the digests of forgotten secret values (0600) |
 | `recall-breaker.json` | When recall may be tried again |
 | `moim-lost` | goose only, empty: the disk took neither a message nor its note; the next note tells it |
@@ -846,7 +908,7 @@ it finds with another.
   refuses it for good, or at `QUOTEMEM_CAPTURE_MAX_AGE_MS` (30 days). A
   batch the service could not save in `QUOTEMEM_CAPTURE_MAX_ATTEMPTS`
   attempts lets the jobs behind it go on (`passed` in the log). It stays
-  queued and is sent again, about every five minutes, until it is stored. A
+  queued and is sent again about every five minutes while it qualifies. A
   forget is given up after those attempts. Its age limit is the shorter
   of one day and `QUOTEMEM_CAPTURE_MAX_AGE_MS`.
 - A file that another process holds (`EPERM`, `EACCES`, `EBUSY`: on Windows
@@ -854,13 +916,26 @@ it finds with another.
   on, for at most an hour (`file-held` in the log). A batch that a hook
   cannot write to the queue folder stays in the chat's session file, and
   the next hook or idle sweep queues it.
-- When the session file cannot be written either (a full disk), the hook tells
+- With capture on, hooks set aside 256 KiB per state folder when there
+  is room. If a disk or quota fills while locking or writing a session
+  or the pending request list, the hook frees that space and retries the
+  file operation once. Another process may use the space first. A large
+  write may still fail.
+- When the session file cannot be written either, the hook tells
   the model that the message was not saved, or that a request to forget was
   not done. With saving off, it tells this only of a message that the service
   reads as a request to forget. The end of a turn that a plugin in the
   program's own process (OpenClaw, OpenCode) could not write waits there for
   the next write. What the user wrote into that turn is saved then, or told
-  as not saved with the next message.
+  as not saved with the next message. Closing the program first can
+  lose what is still in memory.
+- A host that writes context to a file can pass a synchronous `publish`
+  callback to `prompt`. Return true when the file is ready. If the write
+  fails, the request ID and batch counts stay available for a later note.
+  The host never needs to repeat the forget to get the result.
+  The sender records the batch ID with the counts. If it exits before
+  removing the batch, the next sender can remove it without reporting it
+  twice.
 - A batch the service has not saved, or a forget, may get
   `429 delivery_busy`: the service holds it back for now. The service gives
   this answer for several causes: a session's new batch held while an
@@ -1014,10 +1089,11 @@ it finds with another.
 ## Settings
 
 `resolveSettings(config, env, {defaultStateDir, configName, client, version})`
-reads these variables. The host config can override the behaviour settings
-only. The URL, user id, auth mode and token come from the environment only
-(the token from a file it names), so the automatic layer and the MCP tools
-act on the same memory.
+reads these variables. The host config can override behaviour settings.
+The environment takes precedence over `~/.quotemem/env`, or the file
+named by `QUOTEMEM_ENV_FILE`. If the environment sets a token or token
+file, the core ignores all token settings in that file. Claude Code
+applies its own connection options to the environment before this step.
 
 **The tool** each adapter names (`client`: `claude-code`, `codex`,
 `gemini-cli`, `cursor`, `cline`, `goose`, `devin`, `opencode`, `openclaw`,
@@ -1075,18 +1151,20 @@ thirds of what is left.
 
 ## API
 
-All functions are exported from `index.mjs`.
+Import the functions below from `index.mjs`, except for `saysMore`,
+`NAMES`, `messageHash` and `powershellEnv`. Import those directly from
+the modules listed here.
 
 | Module | Exports |
 |---|---|
 | `config.mjs` | `resolveSettings(config, env, {defaultStateDir, configName, client, version})`, `publicSettings(settings)`, `clientId(tool, version)`, `CLIENT_HEADER` |
 | `gate.mjs` | `isMemoryRelated(text, {statements})`, `sentences`, `isQuestion`, `isTrivial`, `isCommand`, `endsWithQuestion` |
 | `redact.mjs` | `redactText(text) → {text, secretOnly, kinds}` (secrets and contacts), `hide(text, groups)` (`secret`, `email`, `phone`; all when none is given), `MARKS`, `candidateTokens(text)`, `matchTokens(text)`, `normalizeValue(text)`, `saysMore(text)` (whether a hidden text says anything beside its marks), `headOf(text, max)` (the beginning of a text, never with half a value at its end) |
-| `secrets.mjs` | `redactFor(settings, text)`, `redactHead(settings, text, max) → {text, cut, …}` (`redactFor` of a text, cut with `headOf`), `leaving(body) → {body, kinds}` (a request to another computer), `NAMES` (its fields that are ids and digests), `LEFT_OUT_MESSAGE`, `keepsSecrets(settings)`, `noteSecrets(settings, value)`, `writeWords(settings, file, data)` (under the lock `wordsLock(file)` names), `declaredHeaders(settings)`, `maskForgotten(settings, digests)`, `valueDigest(salt, value)`, `SECRETS_HEADER`, `SALT_HEADER` |
+| `secrets.mjs` | `redactFor(settings, text)`, `redactHead(settings, text, max) → {text, cut, …}` (`redactFor` of a text, cut with `headOf`), `leaving(body) → {body, kinds}` (a request to another computer), `NAMES` (ID, digest and handle fields), `LEFT_OUT_MESSAGE`, `keepsSecrets(settings)`, `noteSecrets(settings, value)`, `writeWords(settings, file, data)` (under the lock `wordsLock(file)` names), `declaredHeaders(settings)`, `maskForgotten(settings, digests, windows)`, `valueDigest(salt, value)`, `SECRETS_HEADER`, `SALT_HEADER` |
 | `format.mjs` | `formatRecall(hits, {maxChars, maxHits, minScore, keepUnscored, skipIds, recent}) → {text, ids, recentKeys} \| null`, `hitMemory(content) → {statement, status, quotes} \| null`, `forgetNote(statement, result, {earlier})`, `forgetReadingNote()` (a message whose forget read the service is still answering), `forgetUnreadNote({earlier})` (a message nobody read for a request), `unavailableNote()`, `waitingNote()`, `fitContext(text, maxChars)` (cut to a size without cutting a block: the oldest notes go first), `RECALL_HEADER`, `FORGET_HEADER`, `UNAVAILABLE_HEADER`, `WAITING_HEADER` |
 | `http.mjs` | `healthOk(settings, timeoutMs)`, `postJson(settings, route, body, signal, headers)` (to a service on this computer only after `checkListener`, at the address it checked), `callJson(settings, route, body, {deadlineMs, signal, attempts})`, `authHeaders`, `clientHeaders`, `errKind`, `codeOf`, `retryable`, `retryAfterMs` |
 | `listener.mjs` | `checkListener(settings, {timeoutMs, signal, connection})` → `{ok, url}` or `{ok: false, kind, why}` (`older`, `foreign`, `no-token`, `no-answer`) or `{ok: false, refused}`: whether the program on the port of a service on this computer (`onThisComputer`: `localhost`, any `127.` address, `[::1]`, 0.0.0.0, `[::]`) proves it holds the token (`GET /agent/listener` and `listenerProof(token, address, port, challenge)`), and the one URL a request must use (`pinnedUrl`: `localhost` and 0.0.0.0 are 127.0.0.1, `[::]` is ::1); `refused`: nothing listens, send nothing. `describeRefusal(settings, verdict)` (doctor and status: reads the owner of the port), `listenerAddress`, `plainAddress` (IPv4-mapped IPv6 as IPv4), `thisComputerHost`, `sameService(url, other)` (whether two URLs name one service), `OWNER_LOOKUP_MS`. Every request that carries the token is checked; no verdict is kept. `listenerConnection(url)` → `{agent, close}`: one connection for a check and the requests it guards; `requestOn(connection, url, init)` → `{status, headers, body}` sends on it, and fails with `ELISTENER_CLOSED` (nothing sent) once that connection closed. `onThisComputer` also covers `localhost.` and names under `localhost` |
-| `capture.mjs` | `newCaptureState()`, `recordTurn(settings, state, {users, assistant, turn, completed}, {label}) → due`, `cutBatch(settings, state, sessionId, {untimed}) → jobs`, `buildJobs(settings, sessionId, first, last, messages, now, {untimed})` (`untimed`: a request id from the words only, for turns read again from a transcript), `wireMessage` (a timed message carries `utc_offset_minutes`, this machine's offset then, unless it is UTC), `localOffset(ms)`, `textOf`, `sha16`, `messageHash(settings, value)` (what tells a message again: `sha16`, or a hash under `state.key` when it holds privacy data) |
+| `capture.mjs` | `newCaptureState()`, `recordTurn(settings, state, {users, assistant, turn, completed}, {label}) → due`, `cutBatch(settings, state, sessionId, {untimed}) → jobs`, `buildJobs(settings, sessionId, first, last, messages, now, {untimed})` (`untimed`: a request id from the words only, for turns read again from a transcript), `wireMessage` (a timed message carries `utc_offset_minutes`, this machine's offset then, unless it is UTC), `localOffset(ms)`, `textOf`, `sha16`, `messageHash(settings, value, words = value)` (what tells a message again: `sha16`, or a hash under `state.key` when it holds privacy data) |
 | `recall.mjs` | `recallQuery(settings, text, {statements}) → query \| null`, `searchRecall(settings, query, {signal, skipIds, breaker, log, report, recent}) → block \| null` (`report.unavailable` when the service could not answer, `report.nothing` when its answer holds no hit and `recent` gives no message; `recent`: `readRecent`'s function, given the answer's `x-quotemem-forgets` header), `searchBody` (asks for `SEARCH_HITS` = 20), `recallBlock`, `RecallBreaker`, `newRecallMemo`, `recallTurn`, `recentIds`, `rememberIds`; and `recent.mjs`: `recentWords({settings, env, session, asked, forgets}) → [{text, at, key}]` (the user's recent messages the service cannot search yet, newest first; none unless `forgets`, the header of a search answer, is `none`), `readRecent({settings, env, session, asked}) → (forgets) → [{text, at, key}]` (the same, read before the search and given by its answer), `waitsElsewhere({settings, env, session})` (whether something the user said in another chat is not stored yet), `leansOnReplies(job)`, `listStateFolder(env, dir)`, `noteForgetTime(env, {url, userId})` (a forget's time, no words, for an MCP server that saves no chat), `mayAskToForget(text)`, `namesSecret(text)`, `RECENT_MAX`, `RECENT_CHARS`, `RECENT_MAX_AGE_MS`, `RECENT_READ_MS` |
 | `forget.mjs` | `forgetBody(settings, sessionId, turnKey, statement, {requestKey, choiceRef})`, `forgetRequestId`, `requestKey(words)` (a hash of a request's words that matches the service's in-chat outcome of it), `forgottenFile`, `FORGOTTEN_KEEP_MS` (recent chat withheld for a week), `carryOnDisk(carry)`, `runForget(settings, body, {signal, carry})` (outcome, choice reference, retry or failure), `statementsOf(hits)`, `forgetReadBody(settings, sessionId, turnKey, text, previous, choiceRef)`, `readForgetRequests(settings, body, {signal})` (requests, choices, no request, an unsure or refused reading, or a failed call), `readRequestId`, `FORGET_READ_ROUTE` |
 | `send.mjs` | `sendAdd(settings, job, signal) → stored \| pending \| deferred \| retry \| …`, `deferMs`, `pollDelayMs`, `ADD_HEADERS`, `rotateJob`, `backoffMs`, `validJob` |

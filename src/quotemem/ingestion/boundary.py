@@ -14,7 +14,14 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Annotated, Literal, Self, cast
 
-from pydantic import ConfigDict, Field, ValidationError, field_validator, model_validator
+from pydantic import (
+    ConfigDict,
+    Field,
+    ValidationError,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 
 from quotemem.core.admission import CanonicalRunAdmission, EmptyOptionsV1, admission_identity
 from quotemem.core.entities import EntityBindingV1, SourceRole
@@ -50,6 +57,8 @@ from quotemem.store.domain import SourceDescriptorV1
 from quotemem.store.metadata import StrictModel
 
 MAX_EVIDENCE_BYTES = MAX_EVIDENCE_PART_BYTES
+SAVED_ADD = object()
+"""Validation context for restoring an Add that the service has already accepted."""
 MAX_PRIOR_TAIL_BYTES = 512
 Profile = Literal["product", "bench"]
 
@@ -67,6 +76,14 @@ class AddMessageV1(InputMessageV1):
 
     model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
     content: Annotated[str, Field(min_length=1, repr=False)]
+
+    @field_validator("after_write_ms")
+    @classmethod
+    def verified_time(cls, value: int | None, info: ValidationInfo) -> int | None:
+        """Only the console can attach a new proof, after validating the message."""
+        if value is not None and info.context is not SAVED_ADD:
+            raise ValueError("A client cannot supply a service time")
+        return value
 
     @field_validator("content")
     @classmethod
@@ -132,9 +149,9 @@ class AddRequestV1(StrictModel):
         return self
 
 
-def _add_request(raw: object) -> AddRequestV1:
+def _add_request(raw: object, *, stored: bool = False) -> AddRequestV1:
     try:
-        return AddRequestV1.model_validate(raw)
+        return AddRequestV1.model_validate(raw, context=SAVED_ADD if stored else None)
     except ValidationError:
         raise QuoteMemError("invalid_request",
                             "Add request fields or byte limits are invalid") from None
@@ -166,7 +183,7 @@ def received_request(user_id: str, saved: SessionAdmissionRunInputV1) -> AddRequ
     return _add_request({
         "user_id": user_id, "privacy_data": saved.privacy_data,
         **saved.request_payload.model_dump(mode="json", exclude={"profile"}),
-    })
+    }, stored=True)
 
 
 @dataclass(frozen=True)
@@ -245,13 +262,16 @@ def source_descriptors(
         offset = message.utc_offset_minutes
         turn_binding = (None if key is None else
                         forget_turn_binding(bind, target, request.session_id, key, message.content))
-        if message.role == MESSAGE_ROLE_TOOL:
-            result.append(SourceDescriptorV1(tool_name="external", utc_offset_minutes=offset))
+        tool = "external" if message.role == MESSAGE_ROLE_TOOL else None
+        if (offset is None and turn_binding is None and message.after_write_ms is None
+                and tool is None and not message.attributed and not message.undated_import):
+            result.append(None)
             continue
-        result.append(None if offset is None and turn_binding is None else SourceDescriptorV1(
-            utc_offset_minutes=offset, forget_turn_binding=(
-                None if turn_binding is None else ContentBindingDigest(turn_binding)
-            ),
+        result.append(SourceDescriptorV1(
+            tool_name=tool, utc_offset_minutes=offset, after_write_ms=message.after_write_ms,
+            attributed=message.attributed, undated_import=message.undated_import,
+            forget_turn_binding=(None if turn_binding is None
+                                 else ContentBindingDigest(turn_binding)),
         ))
     return tuple(result)
 

@@ -124,7 +124,7 @@ from quotemem.core.query import ReturnedMemoryV1, ScopeV1
 from quotemem.core.readability import Readability, WorldIndex
 from quotemem.core.recall import ListedMemory
 from quotemem.core.recall_agent import Status
-from quotemem.core.recall_snapshot import RecallSnapshot
+from quotemem.core.recall_snapshot import EntityRowV1, RecallSnapshot
 from quotemem.core.request_json import parsed
 from quotemem.core.semantic import (
     PRODUCT_PIPELINE_V50,
@@ -134,6 +134,7 @@ from quotemem.core.semantic import (
 from quotemem.core.subject_order import shown_order
 from quotemem.core.technical_types import ExternalId
 from quotemem.core.time_zone import window_instant
+from quotemem.identity.records import undo_heads
 from quotemem.providers.auth import AuthProvider, AuthRequest
 from quotemem.store.erasure_gate import hold_epoch, hold_generation
 from quotemem.store.metadata import StrictModel
@@ -280,6 +281,7 @@ class GraphEntityV1(StrictModel):
     entity_id: str
     entity_type: EntityType
     names: list[GraphNameV1]
+    undo: Literal["merge", "part"] | None = Field(default=None, exclude_if=lambda v: v is None)
     species: Annotated[Species | None, Field(exclude_if=lambda value: value is None)] = None
     possible_matches: Annotated[list[str], Field(exclude_if=lambda value: not value)] = []
 
@@ -293,6 +295,7 @@ class MemoryGraphV1(StrictModel):
     forget_mark: str | None
     pending_forget: bool = False
     truncated: bool
+    scope_seq: int = 0
     counts: StatusCountsV1
     forgotten: Annotated[int, Field(ge=0)] = 0
     """How many of the user's memories completed forgets removed (`forgotten_memories`)."""
@@ -644,6 +647,7 @@ def graph_document(
     kept = told[start:end]
     envelope = MemoryGraphV1(
         now_ms=now, forget_mark=mark, pending_forget=pending_forget, truncated=truncated,
+        scope_seq=root.scope_fence(scope.scope_id).scope_seq,
         counts=StatusCountsV1(**counts), forgotten=forgotten, memories=[],
         entities=_entities(root, kept, scope),
     ).model_dump_json()
@@ -785,20 +789,33 @@ def _entities(root: RecallSnapshot, kept: Sequence[_Told], scope: ScopeV1,
         scope.scope_id, (anchor for entry in kept
                          if entry.memory.document.row.retired_at is None
                          for anchor in entry.memory.document.snapshot.anchors))
-    return [_entity(root, entity, scope, names.get(entity, []), about.get(entity, []),
+    return [_entity(root, entity, scope, names.get(entity, []), about,
                     possible.get(entity, [])) for entity in (USER, *ordered)]
 
 
+def _undo(root: RecallSnapshot, row: EntityRowV1,
+          about: Mapping[str, list[_Told]]) -> Literal["merge", "part"] | None:
+    """Offer undo only while both people and all surviving revisions still match."""
+    if not row.decision or not row.partner or not root.get_entity(row.partner):
+        return None
+    current = {entry.memory.document.memory_id: entry.memory.document.row.current_revision_id
+               for key in (row.object_id, row.partner) for entry in about.get(key, ())}
+    if undo_heads(row.decided_heads, current, lambda mid: root.get_memory(mid) is None):
+        return row.decision
+    return None
+
+
 def _entity(root: RecallSnapshot, entity_id: str, scope: ScopeV1, names: list[GraphNameV1],
-            entries: list[_Told], matches: list[str]) -> GraphEntityV1:
+            about: Mapping[str, list[_Told]], matches: list[str]) -> GraphEntityV1:
     """Read the type only from an active entity of the scope."""
     row = None if entity_id == USER else root.get_entity(entity_id)
     stored = row.entity_type if row and (row.scope_kind, row.scope_id) == (
         scope.scope_kind, scope.scope_id) else ""
     kind = "user" if entity_id == USER else graph_type(stored)
+    species = _species(stored, names, about.get(entity_id, [])) if kind == "pet" else None
+    undo = _undo(root, row, about) if row and kind == "person" else None
     return GraphEntityV1(entity_id=entity_id, entity_type=kind, names=names,
-                         possible_matches=matches,
-                         species=_species(stored, names, entries) if kind == "pet" else None)
+                         possible_matches=matches, species=species, undo=undo)
 
 
 @dataclass(frozen=True, slots=True)

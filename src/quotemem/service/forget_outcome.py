@@ -29,7 +29,7 @@ from quotemem.core.privacy import clause_pieces
 from quotemem.core.query import ScopeV1
 from quotemem.core.recall_agent import content_terms, request_sentences
 from quotemem.core.statement import token_contained, token_seq, token_spans
-from quotemem.forget.account import Account
+from quotemem.forget.account import Account, separate_ranges
 from quotemem.forget.request_record import (
     UNFINISHED,
     ForgetRequestV1,
@@ -430,21 +430,10 @@ def places(
         if place := _shown(writer, row):
             left.extend(LeftV1.model_validate({**place, **at, **why}) for at in [
                 {"byte_start": start, "byte_end": end}
-                for start, end in _apart(row.spans)] or [{}])
+                for start, end in separate_ranges(row.spans)] or [{}])
         else:
             stop = UNFINISHED
     return LeftOpen(tuple(left), stop)
-
-
-def _apart(spans: Iterable[tuple[int, int]]) -> list[tuple[int, int]]:
-    """Byte ranges with those that overlap made one."""
-    found: list[tuple[int, int]] = []
-    for start, end in sorted(spans):
-        if found and start < found[-1][1]:
-            found[-1] = found[-1][0], max(end, found[-1][1])
-        else:
-            found.append((start, end))
-    return found
 
 
 def _shown(writer: Writer, row: Finding | RemainRef) -> dict[str, str]:
@@ -490,12 +479,16 @@ def told_remains(
     for row in findings:
         known.setdefault((row.surface in _MEMORIES, row.row_ref), []).append(row)
     told: list[RemainRef] = []
-    for place in account.left:
-        surface = Surface.MEMORY_HEAD if place.memory_id else Surface.EVIDENCE
-        key = place.memory_id or place.evidence_id or ""
-        kind = PublicRemainKind.UNCHECKED.value if place.unread else place.kind
-        told.extend([row for row in known.get((place.memory_id is not None, key), ())
-                     if row.kind == kind] or [RemainRef(surface.value, key, kind)])
+    located = {place.evidence_id for place in account.left if place.byte_start is not None}
+    for place in account.public.left:
+        key = (place.surface in _MEMORIES, place.row_ref)
+        matches = [row for row in known.get(key, ()) if row.kind == place.kind]
+        if len(matches) == 1 and place.row_ref in located:
+            told.append(replace(matches[0], count=place.count))
+        elif matches:
+            told.extend(matches)
+        else:
+            told.append(RemainRef(place.surface, place.row_ref, place.kind, place.count))
     unchecked = PublicRemainKind.UNCHECKED.value
     if account.unread:
         told.append(RemainRef(EVIDENCE, EVIDENCE, unchecked, account.unread))

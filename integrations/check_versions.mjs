@@ -1,16 +1,16 @@
-// Version numbers written in the documentation: every install or start command
-// that names a QuoteMem release (`quotemem==X.Y.Z`, `quotemem@X.Y.Z`,
-// `quotemem-X.Y.Z.tgz`, `quotemem[bench]==X.Y.Z`) names this package's version.
-// check_package.mjs runs it, so a version change that leaves an example behind
-// fails `npm test` and CI.
+// The site metadata and documented install commands use this package's version.
+// check_package.mjs checks the examples for npm test and CI.
 import fs from 'node:fs';
 import path from 'node:path';
 
-const MENTION = /\bquotemem(?:\[[a-z,]+\])?(?:==|@|-)(\d+\.\d+\.\d+)(?![\d])/g;
+const INSTALL = /\bquotemem(?:\[[a-z,]+\])?(?:==|@|-)/;
+const MENTION = new RegExp(
+  String.raw`(?:${INSTALL.source}|"softwareVersion"\s*:\s*")(\d+\.\d+\.\d+)(?!\d)`, 'g',
+);
 // Release history names earlier versions on purpose.
 const HISTORY = new Set(['CHANGELOG.md']);
 
-/** The versions a text names in release commands: [{line, version}]. */
+/** The release numbers in a text, with line numbers. */
 export function versionMentions(text) {
   const out = [];
   for (const [index, line] of text.split('\n').entries()) {
@@ -19,22 +19,24 @@ export function versionMentions(text) {
   return out;
 }
 
-/** The Markdown files to check: README.md, docs/ and all of integrations/ and examples/. */
+/** User guides, integration examples, site pages and desktop instructions. */
 export function docFiles(root) {
   const files = [];
-  const walk = (dir) => {
+  const walk = (dir, pattern) => {
     let entries = [];
     try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
     for (const entry of entries) {
       if (entry.name === 'node_modules' || entry.name.startsWith('.')) continue;
       const file = path.join(dir, entry.name);
-      if (entry.isDirectory()) walk(file);
-      else if (entry.isFile() && /\.mdc?$/.test(entry.name) && !HISTORY.has(entry.name)) {
+      if (entry.isDirectory()) walk(file, pattern);
+      else if (entry.isFile() && pattern.test(entry.name) && !HISTORY.has(entry.name)) {
         files.push(file);
       }
     }
   };
-  for (const dir of ['integrations', 'examples']) walk(path.join(root, dir));
+  for (const dir of ['integrations', 'examples']) walk(path.join(root, dir), /\.mdc?$/);
+  walk(path.join(root, 'site'), /\.html$/);
+  walk(path.join(root, 'packaging'), /^README\.txt$/);
   for (const name of fs.readdirSync(path.join(root, 'docs')).filter((n) => n.endsWith('.md'))) {
     if (!HISTORY.has(name)) files.push(path.join(root, 'docs', name));
   }
@@ -42,7 +44,7 @@ export function docFiles(root) {
   return files.filter((file) => fs.existsSync(file)).sort();
 }
 
-/** Problems: one line per release command naming another version than `version`. */
+/** Report each mention of a different release. */
 export function docVersionProblems(root, version) {
   const problems = [];
   for (const file of docFiles(root)) {

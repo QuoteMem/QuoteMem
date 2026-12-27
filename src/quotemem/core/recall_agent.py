@@ -57,7 +57,7 @@ from __future__ import annotations
 import bisect
 import math
 import re
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from decimal import ROUND_HALF_EVEN, Decimal
 from itertools import pairwise
@@ -67,9 +67,10 @@ from typing import Final, Literal
 from quotemem.core import privacy_epoch
 from quotemem.core.calibration import calibration
 from quotemem.core.recall_corpora import sparse_terms
-from quotemem.core.statement import keeps_signs, own_token, token_seq, whole_numbers
+from quotemem.core.statement import keeps_signs, own_token, token_seq, token_spans, whole_numbers
 from quotemem.core.vector_score import UnitVector, cosine
 from quotemem.core.written_names import latin_words, name_words
+from quotemem.ingestion.temporal_lexicon import clock_value_spans
 
 SHADOW_PURPOSE: Final = "forget-shadow-term"
 """The keyed-digest purpose of a forget shadow term (``forget_shadow:{s}``)."""
@@ -161,9 +162,7 @@ no memory quotes that states a change may correct a state memory (`StandingReade
 SHADOW_COSINE: Final = 0.86
 """Cosine to a forgotten statement's vector from which a memory restates it."""
 NEAR_SAME_JACCARD: Final = 0.85
-"""Content-term Jaccard from which two memories of one anchor and kind are the same, unless the
-older one writes a value the newer one does not (`written_values`) or writes with another sign
-(`keeps_signs`); the older one of the same is not delivered."""
+"""Minimum term overlap for a possible repeat about the same subject."""
 COVERED_SHARE: Final = 0.7
 """Share of an Evidence part's bytes delivered memories quote from which it is not delivered."""
 ECHO_JACCARD: Final = 0.8
@@ -399,6 +398,20 @@ def asked_terms(query: str) -> frozenset[str]:
     asked = [piece for piece in pieces if _question(piece) or not _request(piece)] or pieces
     return frozenset(word_stem(term) for term in content_terms(" ".join(asked))
                      if term not in ASKING and term not in HAN_STOP and term not in GENERIC)
+
+
+def question_parts(query: str) -> list[frozenset[str]]:
+    """Keep the words of each question together, including within a compound question."""
+    parts: list[frozenset[str]] = []
+    for sentence in _pieces(query):
+        if not _question(sentence):
+            return []
+        cuts = [start for word, start, _ in token_spans(sentence, original=True)
+                if word in ASKING and _LATIN_ASKING.fullmatch(word)]
+        for start, end in pairwise([0, *cuts, len(sentence)]):
+            if start < end and (terms := asked_terms(sentence[start:end])):
+                parts.append(terms)
+    return parts
 
 
 def coverage(asked: Mapping[str, Decimal], held: Collection[str],
@@ -1511,16 +1524,58 @@ def _echoes(hit: AgentHit, kept: Sequence[AgentHit]) -> bool:
     return False
 
 
+@privacy_epoch.memo(maxsize=1 << 12)
+def _clock_spelling(text: str) -> str | None:
+    """Ignore a space inside a recognized clock time, leaving all other text intact."""
+    if not re.search(r"\d ?[^\W\d_]", text):
+        return None
+    spans = clock_value_spans(text)
+    if not spans:
+        return None
+    for start, end in reversed(spans):
+        text = text[:start] + text[start:end].replace(" ", "") + text[end:]
+    return text
+
+
+def _distinct(hit: AgentHit, other: AgentHit) -> bool:
+    """A review link or a change in place distinguishes two otherwise similar facts."""
+    if (hit.key in other.supersedes or hit.key in other.contradicts
+            or other.key in hit.supersedes or other.key in hit.contradicts):
+        return True
+    if hit.text == other.text:
+        return False
+    left = token_seq(whole_numbers(hit.text))
+    right = token_seq(whole_numbers(other.text))
+    if len(left) != len(right):
+        return False
+    # Keep function words in place. They bind values even when they carry no query weight.
+    changes = [(a, b) for a, b in zip(left, right, strict=True) if word_stem(a) != word_stem(b)]
+    if len(changes) == 1:
+        a, b = changes[0]
+        return (a.isdecimal() == b.isdecimal() and a not in GENERIC and b not in GENERIC
+                and not (a in STOP and b in STOP))
+    # A moved phrase also moves its words. Exchanging values leaves the words in place.
+    return bool(changes) and all(any(c.isdigit() for c in term)
+                                 for pair in changes for term in pair)
+
+
 def collapse(ranked: Sequence[AgentHit], count: int) -> list[AgentHit]:
+    """Fill spare places after the main hits with distinct versions of similar facts."""
+    kept, versions = separate_hits(ranked, count)
+    return kept + versions[:count - len(kept)]
+
+
+def separate_hits(
+    ranked: Sequence[AgentHit], count: int,
+) -> tuple[list[AgentHit], list[AgentHit]]:
     """Deliver at most ``count`` hits in rank order without near-duplicates.
 
     - A memory is passed over when a higher-ranked kept memory overlaps every one of
       its quote spans and states every content term it states (less `GENERIC`), with the
-      signs it is written with (`keeps_signs`).
+      same details.
     - Of memories with the same anchor and kind whose content terms reach
       `NEAR_SAME_JACCARD`, only the one with the newest support is delivered, and beside it
-      an older one that writes a value it does not hold (`written_values`) or writes with
-      another sign.
+      an older one with a distinct value. Review links distinguish changes and conflicts.
     - An Evidence part is passed over when the quotes of the memories delivered before
       it cover `COVERED_SHARE` of its bytes (a memory delivered after it, or not at all,
       hides nothing).
@@ -1535,7 +1590,7 @@ def collapse(ranked: Sequence[AgentHit], count: int) -> list[AgentHit]:
         count: The most hits delivered.
 
     Returns:
-        The delivered hits, in order.
+        The main hits and the distinct alternatives, each in rank order.
     """
     memories = [hit for hit in ranked if hit.kind == "memory"]
     words = {hit.key: _statement_terms(hit.text) - GENERIC for hit in memories}
@@ -1544,13 +1599,21 @@ def collapse(ranked: Sequence[AgentHit], count: int) -> list[AgentHit]:
     # terms, so one of any ``n - _least_shared + 1`` of its ``n`` terms (prefix filtering).
     # The same one also holds each of its `written_values`: the shorter list is read.
     postings: dict[tuple[str, bool], dict[str, list[AgentHit]]] = {}
+    spellings: dict[tuple[str, bool, str], list[AgentHit]] = {}
     for hit in memories:
         group = postings.setdefault((hit.anchor, hit.state), {})
         for term in words[hit.key]:
             group.setdefault(term, []).append(hit)
+        spelling = _clock_spelling(hit.text)
+        if spelling is not None:
+            spellings.setdefault((hit.anchor, hit.state, spelling), []).append(hit)
 
-    def newest(hit: AgentHit) -> bool:
-        """The near-same check: no newer memory of its anchor and kind is the same as it."""
+    def matches(hit: AgentHit) -> Iterator[AgentHit]:
+        """Newer statements with the same subject and values, or an overlapping quote."""
+        if spellings and (spelling := _clock_spelling(hit.text)) is not None:
+            for other in spellings.get((hit.anchor, hit.state, spelling), ()):
+                if other.support > hit.support and other.text != hit.text:
+                    yield other
         terms = words[hit.key]
         group = postings[(hit.anchor, hit.state)]
         rarest = sorted(terms, key=lambda term: (len(group.get(term, ())), term))
@@ -1558,36 +1621,38 @@ def collapse(ranked: Sequence[AgentHit], count: int) -> list[AgentHit]:
         holding = [rarest[:len(terms) - _least_shared(NEAR_SAME_JACCARD, len(terms)) + 1],
                    *(word_forms(value) for value in values)]
         fewest = min(holding, key=lambda held: sum(len(group.get(term, ())) for term in held))
-        return not any(other.key != hit.key and other.support > hit.support
-                       and _jaccard(words[other.key], terms) >= NEAR_SAME_JACCARD
-                       and values <= {word_stem(held) for held in words[other.key]}
-                       and keeps_signs(hit.text, other.text)
-                       for term in fewest for other in group.get(term, ()))
+        for term in fewest:
+            for other in group.get(term, ()):
+                if (other.key != hit.key and other.support > hit.support
+                        and _jaccard(words[other.key], terms) >= NEAR_SAME_JACCARD
+                        and values <= {word_stem(held) for held in words[other.key]}
+                        and keeps_signs(hit.text, other.text)):
+                    yield other
+        # A statement overlapping all quotes must overlap the first.
+        if hit.quotes:
+            for other in quoting.get(hit.quotes[0][0], ()):
+                if (all(overlaps(quote, other.quotes) for quote in hit.quotes)
+                        and words[hit.key] <= words[other.key]
+                        and keeps_signs(hit.text, other.text)):
+                    yield other
 
-    # The restatement check compares a memory only with the statements above it quoting the
-    # part of its first quote: one overlapping every quote of it overlaps that one. A memory
-    # is read when the delivery reaches it, after every memory ranked above it.
     quoting: dict[str, list[AgentHit]] = {}
-
-    def stated(hit: AgentHit) -> bool:
-        if not newest(hit) or hit.quotes and any(
-                all(overlaps(quote, other.quotes) for quote in hit.quotes)
-                and words[hit.key] <= words[other.key] and keeps_signs(hit.text, other.text)
-                for other in quoting.get(hit.quotes[0][0], ())):
-            return False
-        for evidence_id in dict.fromkeys(quote[0] for quote in hit.quotes):
-            quoting.setdefault(evidence_id, []).append(hit)
-        return True
-
+    versions: list[AgentHit] = []
     quoted: list[tuple[str, int, int]] = []
     kept: list[AgentHit] = []
     for hit in ranked:
         if len(kept) == count:
             break
         if hit.kind == "memory":
-            if stated(hit):
+            candidates = matches(hit)
+            first = next(candidates, None)
+            if first is None:
                 kept.append(hit)
                 quoted.extend(hit.quotes)
+                for evidence_id in dict.fromkeys(quote[0] for quote in hit.quotes):
+                    quoting.setdefault(evidence_id, []).append(hit)
+            elif _distinct(hit, first) and all(_distinct(hit, other) for other in candidates):
+                versions.append(hit)
             continue
         span = hit.span
         if span is not None and span[2] > span[1] and (
@@ -1596,7 +1661,7 @@ def collapse(ranked: Sequence[AgentHit], count: int) -> list[AgentHit]:
         if _echoes(hit, kept):
             continue
         kept.append(hit)
-    return kept
+    return kept, versions
 
 
 def non_increasing[T](items: Sequence[T], score: Callable[[T], Decimal],

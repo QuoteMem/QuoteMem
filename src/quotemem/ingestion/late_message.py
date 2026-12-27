@@ -10,6 +10,7 @@ other words tell the fact again takes a reader. The review asks one before the A
 from __future__ import annotations
 
 import re
+import secrets
 import time
 from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
@@ -25,8 +26,13 @@ from quotemem.core.early_check import letter_scripts
 from quotemem.core.entities import USER
 from quotemem.core.extraction_policy import learns_again
 from quotemem.core.forget_detail import _FIRST_PERSON  # pyright: ignore[reportPrivateUsage]
-from quotemem.core.forget_forms import form_digest
-from quotemem.core.forget_left import sum_ranges, user_verb
+from quotemem.core.forget_forms import FormIndexV1, form_digest
+from quotemem.core.forget_left import (
+    _PARTICIPLES,  # pyright: ignore[reportPrivateUsage]
+    sum_ranges,
+    user_verb,
+    verb_stem,
+)
 from quotemem.core.forget_match import (
     clauses,
     name_request,
@@ -38,6 +44,7 @@ from quotemem.core.forget_match import (
 )
 from quotemem.core.forget_reword import code_ranges, code_spans, is_code, prior_assignment, year_at
 from quotemem.core.forgotten_names import (
+    USER_TIE_PREFIX,
     bearer_of,
     naming_statement,
     occurrences,
@@ -45,15 +52,25 @@ from quotemem.core.forgotten_names import (
     tie_of,
     user_tie,
 )
-from quotemem.core.privacy import clause_words, fact_terms, leads, naming_value
+from quotemem.core.judge_structure import _CALENDAR  # pyright: ignore[reportPrivateUsage]
+from quotemem.core.privacy import clause_pieces, clause_words, fact_terms, leads, naming_value
 from quotemem.core.readability import WITHHELD_MARKER
 from quotemem.core.readmission import is_readmission
 from quotemem.core.recall_agent import request_sentences, sentences
-from quotemem.core.relearn import RESTATE_TERMS, by_user, later, other_person, pronoun
+from quotemem.core.relearn import (
+    RESTATE_TERMS,
+    another_actor,
+    by_user,
+    later,
+    other_owner,
+    other_person,
+    pronoun,
+)
 from quotemem.core.retained_policy import read_released_extraction_config
 from quotemem.core.run_inputs import MESSAGE_ROLE_USER
 from quotemem.core.statement import folded, own_token, statement_digest, token_seq, token_spans
 from quotemem.core.written_names import name_words
+from quotemem.forget.written_amount import written_amount, written_amount_spans
 from quotemem.forget_kernel.api import NeedleKind, Surface
 from quotemem.forget_kernel.matcher import Matcher
 from quotemem.forget_kernel.needles import NeedleBuilder, text_values
@@ -79,8 +96,7 @@ from quotemem.store.said_names import name_bearers, said_about
 from quotemem.store.withheld_bytes import opened_tombstone, original_text
 
 if TYPE_CHECKING:
-    from quotemem.core.forget_forms import FormIndexV1
-    from quotemem.ingestion.boundary import AddRequestV1
+    from quotemem.ingestion.boundary import AddMessageV1, AddRequestV1
     from quotemem.store.writer import Writer
 
 type Ranges = dict[int, list[tuple[int, int]]]
@@ -164,7 +180,7 @@ def translated_ranges(
             matches = list(index.match_tokens(tokens))
             if not matches and mapped != tokens:
                 matches = list(index.match_tokens(mapped))
-            if not matches and (index.values or index.bound_values):
+            if not matches and index.has_translations:
                 # Even without a grounded split a complete leading name
                 # can bind a short spelling to its own relation.
                 named = name_words(statement)
@@ -245,6 +261,18 @@ class _Cut:
 
 
 @dataclass(frozen=True, slots=True)
+class _Purchase:
+    phrase: str
+    amount: str
+    verb: str
+
+    @property
+    def item(self) -> Words:
+        """The words identifying the item before its price."""
+        return tuple(w for w in _words(self.phrase.removesuffix(self.amount)) if fact_terms(w))
+
+
+@dataclass(frozen=True, slots=True)
 class _Taken:
     """The words that show one forgotten fact by themselves."""
 
@@ -262,6 +290,7 @@ class _Taken:
     """Names a memory gave. They stay where the list goes on saying them (`still_said`)."""
     codes: tuple[str, ...]
     values: tuple[tuple[NeedleKind, str], ...]
+    priced: _Purchase | None
 
 
 def _tokens(text: str) -> list[tuple[str, int, int]]:
@@ -362,24 +391,29 @@ def _tells(text: str) -> bool:
         user_verb(text) is not None or asserts_personal_fact(text))
 
 
-def _cuts(writer: Writer, scope: str, stone: Mapping[str, Any]) -> list[_Cut]:
-    """What the forget of a tombstone withheld. A rebuild keeps none of these words."""
-    found: list[_Cut] = []
-    for row in writer.get_rows("evidence", stone["source_evidence_ids"]):
+def _source_cuts(
+    scope: str, run: str, rows: Iterable[Mapping[str, Any] | None],
+    original: Callable[[Mapping[str, Any]], str],
+) -> Iterator[_Cut]:
+    """The words withheld by this forget in its cited parts."""
+    for row in rows:
         if row is None or row["scope_id"] != scope:
             continue
-        spans = [span for span in row["withheld_spans"] if span["run_id"] == stone["forget_run_id"]]
+        spans = [span for span in row["withheld_spans"] if span["run_id"] == run]
         if not spans:
             continue
-        source = original_text(writer, row)
+        source = original(row)
         raw, base = source.encode(), row["byte_start"]
         for span in spans:
             start = len(raw[:span["byte_start"] - base].decode())
             words = raw[span["byte_start"] - base:span["byte_end"] - base].decode()
             if words != WITHHELD_MARKER:
-                found.append(_Cut(source, start, start + len(words),
-                                  row.get("role") == MESSAGE_ROLE_USER))
-    return found
+                yield _Cut(source, start, start + len(words), row.get("role") == MESSAGE_ROLE_USER)
+
+
+def _cuts(writer: Writer, scope: str, stone: Mapping[str, Any]) -> list[_Cut]:
+    rows = writer.get_rows("evidence", stone["source_evidence_ids"])
+    return list(_source_cuts(scope, stone["forget_run_id"], rows, partial(original_text, writer)))
 
 
 def withheld_words(writer: Writer, scope: str, stone: Mapping[str, Any], *, topic: bool,
@@ -441,8 +475,160 @@ def _names_a_thing(text: str, start: int, end: int) -> bool:
         low < end and start < high for low, high in sum_ranges(text))
 
 
+def _priced_item(text: str) -> _Purchase | None:
+    """One object and its whole price, with at most a calendar date after it."""
+    if not any(c.isdecimal() for c in text):
+        return None
+    amounts = list(written_amount_spans(text))
+    if len(amounts) != 1 or not (verb := user_verb(text)) or negated(text):
+        return None
+    start, end = amounts[0]
+    amount = text[start:end]
+    phrases = value_phrases(text)
+    if len(phrases) != 1 or written_amount(amount) is None:
+        return None
+    item, found, _ = phrases[0].partition(amount)
+    if not found or not fact_terms(item) or ties(item) or other_person(item, _words(item)):
+        return None
+    tail = _words(text[end:])
+    if tail and (tail[-1] not in _CALENDAR or any(
+            word not in _CALENDAR and fact_terms(word) for word in tail)):
+        return None
+    return _Purchase(item + amount, amount, verb)
+
+
+def _asserted_price(
+    statement: str, cuts: Iterable[_Cut], *, proven: bool = False,
+) -> _Purchase | None:
+    """Only a matching assertion in the user's words establishes a copied price."""
+    asked, _, answer = statement.partition(" — ")
+    priced = None if answer else _priced_item(asked)
+    if priced and (proven or any(
+            cut.user and cut.asserted and _priced_item(cut.words) == priced for cut in cuts)):
+        return priced
+    return None
+
+
+def carry_price(
+    statement: str, forms: FormIndexV1 | None, stone: Mapping[str, Any],
+    sources: Iterable[Mapping[str, Any]], original: Callable[[Mapping[str, Any]], str],
+) -> FormIndexV1 | None:
+    """Keep the result of the source check when the journal replaces its words with markers."""
+    if forms is not None and forms.price_asserted:
+        return forms
+    cuts = _source_cuts(stone["scope_id"], stone["forget_run_id"], sources, original)
+    if _asserted_price(statement, cuts) is None:
+        return forms
+    index = forms or FormIndexV1(key=secrets.token_hex(32), values={}, relations={})
+    return index.model_copy(update={"price_asserted": True})
+
+
+def _other_purchase(verb: str, item: Words, sentence: str, previous: bool) -> bool:
+    """Keep the last owner across sentences that assign no owner to this item."""
+    if not item:
+        return previous
+    tokens = _tokens(sentence)
+    words = tuple(word for word, _, _ in tokens)
+    for start in range(len(words) - len(item), -1, -1):
+        if words[start] != item[0] or words[start:start + len(item)] != item:
+            continue
+        if negated(sentence) or not asserts(sentence):
+            break
+        head = sentence[:tokens[start][1]]
+        tail = sentence[tokens[start + len(item) - 1][2]:]
+        other = other_owner(head, verb, tail)
+        return previous if other is None else other
+    return previous
+
+
+def _price(subject: _Purchase, sentence: str) -> tuple[int, int] | None:
+    """Where the same item and price open a new assertion as its definite subject."""
+    phrase, amount = subject.phrase, subject.amount
+    if not sentence.startswith("The " + phrase):
+        return None
+    spans = list(written_amount_spans(sentence))
+    if len(spans) != 1:
+        return None
+    start, end = spans[0]
+    if sentence[:end] != "The " + phrase or sentence[start:end] != amount:
+        return None
+    tail = sentence[end:]
+    if not tail[:1].isspace() or not (words := _words(tail)):
+        return None
+    # A modifier can qualify the price or distinguish another item.
+    first = words[0]
+    if (not tail.lstrip().startswith(first) or not fact_terms(first) or first.endswith("ing")
+            or len(words) > 1 and (verb_stem(first) == first or first.endswith("ed")
+                                   or first in _PARTICIPLES)):
+        return None
+    if (ties(tail) or name_words(tail) or other_person(tail, words)
+            or negated(sentence) or not asserts(sentence)):
+        return None
+    return start, end
+
+
+def _prices(
+    subject: _Purchase, sentences: Iterable[str],
+) -> Iterator[tuple[int, tuple[int, int], bool]]:
+    """Which sentence quotes the price, where, and whether it belongs to another buyer."""
+    item = subject.item
+    other = False
+    for index, said in enumerate(sentences):
+        if price := _price(subject, said):
+            yield index, price, other
+        other = _other_purchase(subject.verb, item, said, other)
+
+
+def user_action(statement: str) -> str | None:
+    """The action of a single assertion about the user alone."""
+    verb = user_verb(statement)
+    return verb if verb and not ties(statement) and len(clause_pieces(statement)) == 1 else None
+
+
+def _claims_price(statement: str, claim: str) -> bool:
+    """The extracted claim assigns the same priced item directly to the user."""
+    if not claim.casefold().startswith(USER_TIE_PREFIX) or not (priced := _priced_item(statement)):
+        return False
+    item = priced.item
+    return bool(item and _words(claim[len(USER_TIE_PREFIX):])[:len(item)] == item
+                and any(claim[a:b] == priced.amount for a, b in written_amount_spans(claim)))
+
+
+def other_prices(statement: str, sentences: Sequence[str]) -> set[int]:
+    """The sentences describing the priced item after a change of owner."""
+    priced = _priced_item(statement)
+    if not priced or not any(priced.phrase in text for text in sentences):
+        return set()
+    return {i for i, _, other in _prices(priced, sentences) if other}
+
+
+def assigned_to_user(
+    forgotten: Sequence[str], claim: str, source: str, start: int, end: int,
+) -> bool:
+    """Whether a claim assigns another person's action or price to the user."""
+    verb = user_action(claim)
+    if not verb and not claim.casefold().startswith(USER_TIE_PREFIX):
+        return False
+    bounds = request_sentences(source)
+    if verb:
+        return any(a <= start < end <= b and asserts(source[a:b]) and another_actor(
+            verb, source[a:b], copied="" if claim in forgotten else claim)
+            for a, b in bounds)
+    texts = [source[a:b] for a, b in bounds]
+    quoted = {i for i, (a, b) in enumerate(bounds) if a < end and start < b}
+    if not quoted or not all(asserts(texts[i]) for i in quoted):
+        return False
+    for statement in forgotten:
+        if _claims_price(statement, claim) and (action := user_action(statement)):
+            # The same quote can include both the purchase and the priced item.
+            prices = other_prices(statement, texts)
+            if quoted & prices and all(another_actor(action, texts[i]) for i in quoted - prices):
+                return True
+    return False
+
+
 def _taken(statement: str, cuts: Sequence[_Cut], *, topic: bool,
-           with_message: bool = False) -> _Taken:
+           with_message: bool = False, price_asserted: bool = False) -> _Taken:
     """What a forgotten statement, and what its forget withheld (``cuts``), show by themselves.
 
     A statement can only name what to forget (``topic``: "the old address"). A sentence with
@@ -499,27 +685,31 @@ def _taken(statement: str, cuts: Sequence[_Cut], *, topic: bool,
                       if part and part == " ".join(name_words(part)))
         if (who := after_tie(listed)) and whole_referent(who):
             things.add(who)
+    priced = None if topic else _asserted_price(statement, cuts, proven=price_asserted)
     return _Taken(
         frozenset(facts), frozenset(told), frozenset(things),
         frozenset(names.union(named) - things), given,
         tuple(dict.fromkeys(code for source in sources for code in _codes(source))),
         tuple(dict.fromkeys(
             (kind, value) for source in sources for kind, value in text_values(source)
-            if kind is NeedleKind.SECRET or "@" in value)))
+            if kind is NeedleKind.SECRET or "@" in value)),
+        priced)
 
 
 def _said_still(txn: TxnRows, stone: Mapping[str, Any], name: str) -> bool:
     """Whether a name that a forgotten statement gave is told all the same (`still_said`)."""
     bearer = bearer_of(stone["entity_id"], stone["about_entity_ids"], stone["statement"])
+    tied = tie_of(stone["statement"])
     return still_said(name, bearer, partial(name_bearers, txn, by=stone["created_at"]),
-                      partial(said_about, txn, name=name),
+                      partial(said_about, txn, name=name), tie=tied[1] if tied else None,
                       with_message=went_with_message(txn.writer, txn.scope_id, stone["object_id"]))
 
 
-def _said_again(taken: _Taken, text: str, *, user: bool, stands: Callable[[str], bool],
-                ) -> Iterator[tuple[int, int, bool]]:
+def _said_again(taken: _Taken, text: str, *, user: bool, infer: bool,
+                stands: Callable[[str], bool]) -> Iterator[tuple[int, int, bool]]:
     """Where a text of the ``user`` or of a reply shows a forgotten fact by itself, and whether
-    it tells the fact there. ``stands``: whether a name given in the fact is told all the same."""
+    it tells the fact there. ``infer`` allows a detail in a different assertion to identify it.
+    ``stands``: whether a name given in the fact is told all the same."""
     tokens = _tokens(text)
     words = [word for word, _, _ in tokens]
     sentence = request_sentences(text)
@@ -539,6 +729,12 @@ def _said_again(taken: _Taken, text: str, *, user: bool, stands: Callable[[str],
             # A clause that says nothing else goes with its closing mark.
             start, end = whole.get((at, last), (tokens[at][1], tokens[last][2]))
             yield start, end, _asserted(text, sentence, start, end)
+    if infer and taken.priced and taken.priced.phrase in text:
+        for index, (start, end), other in _prices(
+                taken.priced, (text[low:high] for low, high in sentence)):
+            if not other:
+                low = sentence[index][0]
+                yield low + start, low + end, False
     for name in taken.things | taken.names:
         places = occurrences(name, text)
         if places and name in taken.given and stands(name):
@@ -571,6 +767,19 @@ def _corrections(text: str) -> Iterator[tuple[str, int, int]]:
             tail = sentence[len(head):].lstrip(" ,\t\r\n")
             end = low + len(sentence.rstrip(" .!?。"))
             yield statement_digest(statement), high - len(tail), end
+
+
+def _old(message: AddMessageV1, received: int, ahead: int, queued: bool,
+         at: int, ran: int | None) -> bool:
+    """Only the user's own dated telling can precede the run but follow the request."""
+    if received <= at or message.undated_import or queued:
+        return True
+    if message.timestamp is None:
+        return False
+    dated = message.timestamp - ahead
+    if message.role != MESSAGE_ROLE_USER:
+        return dated <= max(at, ran or at)
+    return not later(received, dated, at, ran, after_write_ms=message.after_write_ms)
 
 
 def forgotten_ranges(writer: Writer, scope: str, request: AddRequestV1,
@@ -610,11 +819,7 @@ def forgotten_ranges(writer: Writer, scope: str, request: AddRequestV1,
         run = writer.get_row("run", stone["forget_run_id"])
         ran = None if run is None else run["created_at"]
         old = {i: msg.content for i, msg in enumerate(request.messages)
-               if received <= at or msg.undated_import or queued
-               or (msg.timestamp is not None and (
-                   not later(received, msg.timestamp - ahead, at, ran)
-                   if msg.role == MESSAGE_ROLE_USER
-                   else msg.timestamp - ahead <= max(at, ran or at)))}
+               if _old(msg, received, ahead, queued, at, ran)}
         # A new assertion can teach the value again. Its contrast only mentions it.
         for i in pending.keys() - old.keys():
             for claim, start, end in _corrections(pending.pop(i)):
@@ -667,6 +872,7 @@ def forgotten_ranges(writer: Writer, scope: str, request: AddRequestV1,
         taken = _taken(
             statement, cuts, topic=run is not None and only_names(
                 run, statement, partial(memory_said, writer, scope, stone["object_id"])),
+            price_asserted=forms is not None and forms.price_asserted,
             with_message=bool(tie_of(statement)) and went_with_message(
                 writer, scope, stone["object_id"]))
         for i, cut in copies:
@@ -674,11 +880,21 @@ def forgotten_ranges(writer: Writer, scope: str, request: AddRequestV1,
             if cut.asserted and _words(cut.words) in taken.facts or any(
                     _withheld_clauses(cut, statement)):
                 reviews[i, cut.start, cut.end] = statement_digest(statement)
+        # A copy still needs proof of a new telling. An incidental detail in another
+        # statement can belong to the old fact only if the statement predates the request.
+        asked = None if forms is None else forms.asked_at
         for i, text in old.items():
+            message = request.messages[i]
+            infer = not (message.entity_bindings or message.speaker
+                         or message.source_participant or message.attributed)
+            if (asked is not None and asked < at < received and message.timestamp is not None
+                    and message.role == MESSAGE_ROLE_USER):
+                infer = infer and _old(message, received, ahead, queued, asked, ran)
             again = list(_said_again(
-                taken, text, user=request.messages[i].role == MESSAGE_ROLE_USER,
+                taken, text, user=message.role == MESSAGE_ROLE_USER, infer=infer,
                 stands=partial(_said_still, txn, opened)))
-            if forms is not None and not different_action(forms, statement, text):
+            if (forms is not None and forms.has_translations
+                    and not different_action(forms, statement, text)):
                 again += ((start, end, False)
                           for start, end in translated_ranges([(forms, statement)], text))
             for start, end, tells in again:

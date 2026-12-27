@@ -2,6 +2,11 @@
   "UserPromptSubmit": [
     { "hooks": [{ "type": "command", "command": "quotemem-hook devin UserPromptSubmit", "timeout": 15 }] }
   ],
+  "PostCompaction": [
+    { "hooks": [
+      { "type": "command", "command": "quotemem-hook devin PostCompaction", "timeout": 5 }
+    ] }
+  ],
   "Stop": [
     { "hooks": [{ "type": "command", "command": "quotemem-hook devin Stop", "timeout": 5 }] }
   ],

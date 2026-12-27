@@ -851,8 +851,9 @@ export function largeFirst(geometry, scale = [1, 1, 1], least = 0.5) {
   return big;
 }
 
-/* heightOn(geometry, x, z) → the height of a ground's highest triangle over (x, z), in the geometry's own numbers, or null */
-export function heightOn(geometry, x, z) {
+const floorNormal = new THREE.Vector3(), floorMatrix = new THREE.Matrix3();
+// The highest triangle supplies its local height and its slope along both world axes.
+export function heightOn(geometry, x, z, slope, world) {
   const p = geometry.attributes.position; const idx = geometry.index.array; let best = null;
   for (let i = 0; i < idx.length; i += 3) {
     const ax = p.getX(idx[i]); const bx = p.getX(idx[i + 1]); const cx = p.getX(idx[i + 2]);
@@ -861,7 +862,21 @@ export function heightOn(geometry, x, z) {
     if (d === 0) { continue; }
     const u = ((bz - cz) * (x - cx) + (cx - bx) * (z - cz)) / d; const v = ((cz - az) * (x - cx) + (ax - cx) * (z - cz)) / d;
     if (u < -1e-6 || v < -1e-6 || u + v > 1 + 1e-6) { continue; }
-    const y = u * p.getY(idx[i]) + v * p.getY(idx[i + 1]) + (1 - u - v) * p.getY(idx[i + 2]); if (best === null || y > best) { best = y; }
+    const ay = p.getY(idx[i]), by = p.getY(idx[i + 1]), cy = p.getY(idx[i + 2]);
+    const y = u * ay + v * by + (1 - u - v) * cy;
+    if (best !== null && y <= best) { continue; }
+    best = y;
+    if (slope) {
+      floorNormal.set(((bz - cz) * (cy - ay) + (cz - az) * (cy - by)) / d, 1,
+        ((cx - bx) * (cy - ay) + (ax - cx) * (cy - by)) / d);
+    }
+  }
+  if (slope && best !== null) {
+    floorNormal.applyNormalMatrix(floorMatrix.getNormalMatrix(world));
+    // A wall gives no usable direction for a sole.
+    const scale = Math.abs(floorNormal.y) > Math.SQRT1_2 ? -1 / floorNormal.y : 0;
+    slope.x = floorNormal.x * scale;
+    slope.z = floorNormal.z * scale;
   }
   return best;
 }
@@ -1372,14 +1387,17 @@ ${maskChunk || "#include <lights_fragment_begin>"}`)
      no ground there): the photographed square rises and falls by a few hands, and people stand on it */
   const floors = []; let floored = false; // the ground's meshes; all in, and at their height
   const foot = new THREE.Vector3(); const toMesh = new THREE.Matrix4();
-  function under(point) {
+  function under(point, slope) {
+    if (slope) { slope.x = slope.z = 0; }
     if (!floored) { return undefined; }
     for (const o of floors) {
       if (!o.geometry.boundingBox) { o.geometry.computeBoundingBox(); }
       const b = o.geometry.boundingBox; foot.copy(point).applyMatrix4(toMesh.copy(o.matrixWorld).invert());
       if (foot.x < b.min.x || foot.x > b.max.x || foot.z < b.min.z || foot.z > b.max.z) { continue; }
-      const y = heightOn(o.geometry, foot.x, foot.z);
-      if (y !== null) { foot.y = y; return site.worldToLocal(o.localToWorld(foot)).y; }
+      const y = heightOn(o.geometry, foot.x, foot.z, slope, o.matrixWorld);
+      if (y === null) { continue; }
+      foot.y = y;
+      return site.worldToLocal(o.localToWorld(foot)).y;
     }
     return null;
   }
@@ -1537,6 +1555,15 @@ ${maskChunk || "#include <lights_fragment_begin>"}`)
   function grow(ctx) { return createTwinTrees({ ...ctx, air, light: { uniforms: { ...PHOTO, ...STILL, uQmFrame: FRAME }, sun: sunSite } }); }
   // the trees stand: they cast in the still maps too
   function planted(list) { plants = list; return castStill(plants); }
+  let shadePending = false;
+  function refreshTrees() {
+    if (!plants || shadePending) { return; }
+    shadePending = true;
+    queueMicrotask(() => {
+      shadePending = false;
+      if (plants) { castStill(plants); }
+    });
+  }
   function relight() {
     lit = exposureAt(sun.elevation, ex, toneExposure);
     if (local) {
@@ -1699,9 +1726,11 @@ ${maskChunk || "#include <lights_fragment_begin>"}`)
         }, 0);
       }
     }
-    for (const t of grown) { // the grown trees: a crown box each
+    // The eye sees crowns. Feet and wheels meet the individual trunks in the district.
+    const paving = grown.length && walk === g ? g.top.slice() : null;
+    for (const t of grown) {
       const r = t.radius; const x = t.e; const z = -t.n; const y = t.y + t.height;
-      for (const to of both) { gridAdd(to, "top", x - r, y, z - r, x + r, y, z + r, x - r, y, z + r); }
+      gridAdd(g, "top", x - r, y, z - r, x + r, y, z + r, x - r, y, z + r);
     }
     if (local) {
       // Kerbs are painted into the paving, with no height. Sample the paving
@@ -1716,7 +1745,7 @@ ${maskChunk || "#include <lights_fragment_begin>"}`)
       if (square) { await arrivals.work(() => markSquare(plan, cells, square.image, pack.detail.box), 0); }
       city = { x0: plan.x0, z0: plan.z0, cell: plan.cell, nx: plan.nx, nz: plan.nz, kinds: cells, limits: box };
     }
-    street = walk;
+    street = paving ? { ...walk, top: paving } : walk;
     guardStats.cells = g.top.reduce((k, v) => k + (v > -Infinity ? 1 : 0), 0);
     return g;
   }
@@ -1854,6 +1883,7 @@ ${maskChunk || "#include <lights_fragment_begin>"}`)
     get gridReady() { return Boolean(grid); },
     // what the area map draws: the cells and the grown trees, and where their frame lies in the site
     get ground() { return grid && { grid: city || grid, limits: city?.limits, grown, x: group.position.x, z: group.position.z, turn: group.rotation.y }; },
+    refreshTrees,
     group, streetFog, walkable, clear, get yaw() { return frame.yaw; }, sunSite, light, near, ready, trees, shadowCasters, setTime,
     step, baked, aloft, grow, planted, look, live, hides, under, credits, clock, guard, removeSun, equirectIrradiance, createDaySky, DAY_SKY, // the sky's measure and the day's own, for real-env.js
     get pack() { return pack; }, get failed() { return failed; },
@@ -1870,6 +1900,7 @@ ${maskChunk || "#include <lights_fragment_begin>"}`)
         still: still ? still.stats() : null, anchor: +meterAnchor(lit.card).toFixed(2), blend: blendNote, guard: { ...guardStats, ready: Boolean(grid) } };
     },
     dispose() {
+      plants = null;
       if (things) { things.dispose(); }
       site.remove(group); if (still) { still.dispose(); } if (packer) { packer.stop(); } if (meter) { meter.dispose(); }
       if (stopGuard) { stopGuard(); }

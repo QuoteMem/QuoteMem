@@ -257,6 +257,21 @@ class Proposal:
         """The listed memories that are candidates."""
         return {memory_id for memory_id in self.listed if memory_id in rows}
 
+    def unrelated_in(self, rows: Mapping[str, CandidateRow]) -> frozenset[str]:
+        """Current heads every classifier set apart, before the presence vote."""
+        if not self.all_of or self.naming:
+            return frozenset()
+        apart, other = set[str](), set[str]()
+        for slot in self.classifications:
+            row = rows.get(slot.memory_id)
+            if not slot.calls or row is None or slot.revision_id != row.revision_id:
+                continue
+            if slot.calls > 1 and not slot.nominated and slot.roles == ((UNRELATED, slot.calls),):
+                apart.add(slot.memory_id)
+            else:
+                other.add(slot.memory_id)
+        return frozenset(apart - other)
+
 
 @dataclass(frozen=True, slots=True)
 class OutcomeRow:

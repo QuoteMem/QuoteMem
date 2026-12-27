@@ -15,9 +15,15 @@ import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { writeFileAtomic } from '../core/lock.mjs';
-import { isLoopbackUrl, plainHttpUrl, serviceEnvProblem, uvFailure } from '../core/autostart.mjs';
+import {
+  isLoopbackUrl, plainHttpUrl, recordedAddress, serviceDataDir, serviceEnvProblem, uvFailure,
+} from '../core/autostart.mjs';
 import { homeDir } from '../core/proc.mjs';
-import { flag, hostEnv, resolveSettings } from '../core/config.mjs';
+import {
+  MAX_ID_CHARS as MAX_USER_CHARS, blockedPort, datasetName, flag, hostEnv, limitedUser,
+  resolveSettings,
+} from '../core/config.mjs';
+import { storePath } from '../core/token.mjs';
 import { queueReport, wakeQueues } from '../core/diskqueue.mjs';
 import { fileSink, makeLog, reportLines } from '../core/log.mjs';
 import { diskProblem, queuedLine, stateFolders } from '../core/folders.mjs';
@@ -124,7 +130,6 @@ const REVIEW = 'QUOTEMEM_REVIEW';
 // The memory name: the user every agent on this computer stores under, and the
 // service's default user. Saved in service.env and in the plugins' settings file.
 const USER = 'QUOTEMEM_USER_ID';
-const MAX_USER_CHARS = 1024;
 const REVIEW_NAMES = Object.keys(REVIEWS);
 /** A word of the settings as the service reads it: in any letter case, and '' for an empty line. */
 const word = (value) => String(value ?? '').trim().toLowerCase();
@@ -165,13 +170,17 @@ const VALUE_OPTIONS = [
 ];
 const MODEL_OPTIONS = ['chat-url', 'chat-model', 'embed-url', 'embed-model'];
 
+const CHECK_COST =
+  'Your provider may charge for checks. Embedding calibration may need extra calls.';
+
 export const SETUP_USAGE = `usage: quotemem setup [options]
 
 Asks which models the memory service calls, saves the settings to
-~/.quotemem/service.env (mode 600), and checks them with \`quotemem check\`
-(one call to each model). After that the service starts by itself, on this
-computer, whenever an agent needs it. On a terminal, a key shows one * per
-character as you type it; keys are never taken from the command line.
+~/.quotemem/service.env (mode 600), and checks them with \`quotemem check\`.
+${CHECK_COST}
+After that the service starts on this computer whenever an agent needs it.
+The terminal shows one * per character as you type a key. Setup never
+takes keys from the command line.
 
 presets (--preset NAME):
   default   recommended, the competition configuration: chat model
@@ -626,13 +635,33 @@ async function namesAnotherFolder(argv, env, serviceEnv) {
   if (!named?.trim()) return false;
   const { dataDirOf, serviceEnvironment, servicePaths } = await core('autostart.mjs');
   const real = (dir) => {
+    if (process.platform === 'win32') return storePath(dir);
     try {
       return fs.realpathSync.native(dir);
     } catch {
       return dir;
     }
   };
-  return real(dataDirOf({ ...env, QUOTEMEM_DATA_DIR: named })) !== real(dataDirOf(serviceEnvironment(env, serviceEnv), servicePaths(env).dir));
+  const requested = dataDirOf({ ...env, QUOTEMEM_DATA_DIR: named });
+  const configured = dataDirOf(serviceEnvironment(env, serviceEnv), servicePaths(env).dir);
+  return real(requested) !== real(configured);
+}
+
+/**
+ * A command using the store's credential can follow its own listener on a
+ * custom port. Credentials alone cannot distinguish two copies of a folder.
+ */
+function clientAddress(env, target) {
+  const local = target.localService;
+  if (target.urlSource !== 'default' || !local?.followsStore || !target.token
+      || target.tokenSource === 'env' || local.dataDir !== storePath(serviceDataDir(env))) {
+    return target.url;
+  }
+  const record = recordedAddress(env, local.dataDir, null, {
+    known: target.url, freshProof: true,
+  });
+  if (!record || blockedPort(Number(new URL(record.url).port))) return target.url;
+  return record.url;
 }
 
 /**
@@ -687,8 +716,10 @@ export async function clientEnvironment(env, serviceEnv, argv = []) {
     delete out.QUOTEMEM_TOKEN_FILE;
   } else {
     if (target.token) out.QUOTEMEM_TOKEN = target.token;
-    out.QUOTEMEM_URL = target.url;
-    for (const { index, prefix } of optionValues(argv, '--url')) if (index < args.length) args[index] = `${prefix}${target.url}`;
+    out.QUOTEMEM_URL = clientAddress(env, target);
+    for (const { index, prefix } of optionValues(argv, '--url')) {
+      if (index < args.length) args[index] = `${prefix}${out.QUOTEMEM_URL}`;
+    }
   }
   return { env: out, argv: args };
 }
@@ -745,7 +776,28 @@ export async function runServiceCommand(command, argv, { env = process.env, stdi
   if (target && !argv.some((arg) => arg === '--out' || arg.startsWith('--out='))) {
     argv = [...argv, '--out', target];
   }
-  const child = spawn(launcher.command, [...launcher.args, command, ...argv], { stdio, env: launchEnvironment(launcher, runEnv) });
+  const explain = stdio === 'inherit' && launcher.kind === 'uvx'
+    && (command === 'check' || command === 'report');
+  const child = spawn(launcher.command, [...launcher.args, command, ...argv], {
+    stdio: explain ? ['inherit', 'inherit', 'pipe'] : stdio,
+    env: launchEnvironment(launcher, runEnv),
+  });
+  if (explain) {
+    // Forward progress at once. Only the last lines can explain a failed launch.
+    const decoder = new StringDecoder('utf8');
+    let tail = '';
+    child.stderr.pipe(process.stderr, { end: false });
+    child.stderr.on('data', (chunk) => {
+      tail = (tail + decoder.write(chunk)).slice(-REPORT_CHARS);
+    });
+    child.once('close', (code) => {
+      if (!code || lastReport(tail) || !uvFailure(tail)) return;
+      const newline = tail.endsWith('\n') ? '' : '\n';
+      process.stderr.write(`${newline}quotemem ${command}: To get this release, uv needs the `
+        + 'network once and Python 3.12 or later. Run `uv python install 3.12` if needed, '
+        + 'then try again.\n');
+    });
+  }
   if (target) child.once('exit', (code) => {
     if (code !== 0) return;
     try { appendPluginReport(target, env); } catch { /* The service report is complete. */ }
@@ -904,17 +956,17 @@ async function askUser(ask, out, fallback) {
   return answer || fallback;
 }
 
-/** Whether `user` names a dataset (agent/users.py dataset_name), however it is written, which is no memory name: every agent would save into it. Says why. */
+/** Setup needs the name every agent saves under. */
 function refusedDataset(user) {
-  if (typeof user !== 'string' || !/^\s*dataset\s*:/i.test(user.normalize('NFKC').replace(/\p{Cf}/gu, ''))) return false;
+  if (datasetName(user) === null) return false;
   process.stderr.write('quotemem setup: a name that begins with dataset: is a dataset, not the name every agent saves under. Give your own name with --user\n');
   return true;
 }
 
 /** A memory name: one line without control characters, at most MAX_USER_CHARS. */
 export function validUser(value) {
-  return typeof value === 'string' && value !== '' && value.trim() === value && value.length <= MAX_USER_CHARS
-    && !/[\u0000-\u001f\u007f\ufffd]/.test(value);
+  return typeof value === 'string' && value !== '' && value.trim() === value
+    && limitedUser(value) === value && !/[\u0000-\u001f\u007f\u0085\u2028\u2029\ufffd]/.test(value);
 }
 
 export { writePluginUser } from '../core/config.mjs';
@@ -1117,7 +1169,8 @@ export async function cmdSetup(flags, { env = process.env, input = process.stdin
   const oneKey = local || values.QUOTEMEM_CHAT_API_KEY === values.QUOTEMEM_EMBED_API_KEY;
   const checked = values.QUOTEMEM_CHAT_API_KEY || values.QUOTEMEM_EMBED_API_KEY ? (oneKey ? 'key' : 'keys') : 'models';
   if (local) output.write('Preparing the local embedding model. QuoteMem tries again by itself when a download stops. If you interrupt it, `quotemem check` goes on from the bytes received.\n');
-  output.write(`Checking the ${checked} (one call to each model; the first check downloads the service)...\n`);
+  output.write(`Checking the ${checked}... The first check downloads the service.\n`);
+  output.write(`${CHECK_COST}\n`);
   // The check's report (one JSON line) and its errors are read, not shown: setup sums them up.
   const { child } = await runServiceCommand('check', [], { env, stdio: ['ignore', 'pipe', 'pipe'], release, exact: true });
   if (!child) {
@@ -1502,7 +1555,29 @@ export function startLines(serviceEnv, file) {
   return [`the service does not say what it uses. ${file} gives its next start ${names.join(', ')}; \`quotemem settings\` shows the values, and what you chose on the memory console, which counts first`];
 }
 
-/** Doctor lines about the setup and whether agents start the service: [good (true/false/null), text]. */
+function hasStore(local) {
+  return local?.dataDir && fs.existsSync(path.join(local.dataDir, 'workspace', 'memory.db'));
+}
+
+/** The current store's refusal, from its startup record or an offline check. */
+export function checkStore(env, local, auto) {
+  if (!hasStore(local)) return null;
+  const known = auto.storeRefusal(local, env);
+  if (known) return known;
+  const runEnv = auto.serviceEnvironment(env, {});
+  const launcher = auto.serviceLauncher(runEnv);
+  if (!launcher) return null;
+  const args = [...launcher.args, 'check', '--store-only', '--data-dir', local.dataDir];
+  if (launcher.kind === 'uvx') args.unshift('--offline');
+  const result = spawnSync(launcher.command, args, {
+    env: runEnv, timeout: 30_000, windowsHide: true, maxBuffer: REPORT_CHARS, encoding: 'utf8',
+  });
+  if (result.error || result.status === 0) return null;
+  const failure = auto.serviceFailure(`${result.stdout}\n${result.stderr}`, env);
+  return failure?.code === 'schema_mismatch' ? failure.reason : null;
+}
+
+/** Doctor lines about setup and automatic start, with a refusal code when applicable. */
 export async function doctorLines(env, settings) {
   const auto = await core('autostart.mjs');
   const { pauseEpoch, STOPPED_MESSAGE } = await core('lifecycle.mjs');
@@ -1520,28 +1595,34 @@ export async function doctorLines(env, settings) {
     out.push([null, `no service settings (${paths.envFile}); run \`quotemem setup\` once so the memory service starts by itself`]);
   }
   const local = settings.localService;
+  const state = auto.serviceState(env);
+  const failure = state.running ? null : auto.startFailure(env);
+  const down = !state.running && (failure || hasStore(local))
+    && !(settings.url && await answers(`${settings.url}/health`));
+  const refusal = down && checkStore(env, local, auto);
   if (!settings.url) {
     out.push([null, 'agents start the service: off (invalid QUOTEMEM_URL)']);
   } else if (!local) {
     out.push([null, 'agents start the service: off, QUOTEMEM_URL is not on this computer']);
   } else if (pauseEpoch(paths.dir, { env, release: auto.SERVICE_RELEASE })) {
     out.push([null, `agents start the service: ${STOPPED_MESSAGE}`]);
-  } else if (local.autostart) {
+  } else if (local.autostart && !refusal) {
     out.push([true, `agents start the service: on; `
       + `a plugin starts the service when nothing answers at ${settings.url}`]);
-  } else if (local.configured) {
+  } else if (local.configured && !local.enabled) {
     out.push([null, 'agents start the service: off (QUOTEMEM_AUTOSTART=0)']);
-  } else {
+  } else if (!local.configured) {
     out.push([null, `agents start the service: off until ${local.problem ? 'its settings can be read' : '`quotemem setup` is run'}`]);
   }
   for (const line of await addressLines(env, settings, auto)) out.push(line);
-  const state = auto.serviceState(env);
   const other = otherRelease(state, auto.SERVICE_RELEASE);
   if (other) out.push([null, other]);
   if (state.record && state.running) out.push([true, `started by QuoteMem: pid ${state.record.pid ?? 'unknown'}, log ${paths.log}`]);
   else if (state.record) out.push([null, `the last started service (pid ${state.record.pid ?? 'unknown'}) is not running; see ${paths.log}, or run \`quotemem report\` for a file to attach to an issue`]);
-  const failure = state.running ? null : auto.startFailure(env);
-  if (failure && !(settings.url && await answers(`${settings.url}/health`))) out.push([false, `the memory service did not start. It says why: ${failure}`]);
+  if (refusal) out.push([false, refusal, 'schema_mismatch']);
+  else if (down && failure) {
+    out.push([false, `the memory service did not start. It says why: ${failure}`]);
+  }
   out.push(...compactionLines(local));
   if (local?.dataDir) {
     const dir = path.join(local.dataDir, 'console');

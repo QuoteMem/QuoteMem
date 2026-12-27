@@ -447,3 +447,159 @@ body.has-assist .place { right: 0; bottom: calc(100% + 6px); }
   .stage:has(.roam-toggle) .view-caption { right: 132px; }
 }
 .view:has(.roam-toggle) .fps-readout { top: 54px; }
+
+/* The stick and the two holds flank the same action as E. */
+.roam-surface.is-touch {
+  --pad: clamp(104px, 28vw, 120px);
+  --edge: 14px;
+  --foot: 18px;
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+}
+.roam-stick, .roam-fast, .roam-brake, .roam-jump {
+  position: absolute;
+  bottom: var(--foot);
+  border-radius: 99px;
+  background: rgb(13 22 32 / 74%);
+  border: 1px solid #ffffff73;
+  box-shadow: 0 3px 12px #0003;
+  color: var(--paper);
+  font: 600 14px/1.3 var(--font);
+  touch-action: none;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+.roam-stick {
+  left: var(--edge);
+  width: var(--pad);
+  height: var(--pad);
+  display: grid;
+  place-items: center;
+  background: radial-gradient(closest-side, #0d162060 55%, #0d1620ad);
+}
+.roam-stick span {
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  background: #faf7efd9;
+  border: 1px solid #fff9;
+  box-shadow: 0 1px 6px #0005;
+  pointer-events: none;
+}
+.roam-fast, .roam-brake, .roam-jump {
+  right: var(--edge);
+  width: 90px;
+  min-height: 48px;
+}
+.roam-fast { bottom: calc(var(--foot) + 4px); }
+.roam-brake, .roam-jump { bottom: calc(var(--foot) + 60px); }
+.roam-stick.is-held span, :is(.roam-fast, .roam-brake, .roam-jump).is-held {
+  color: #142332;
+  background: var(--amber-text);
+}
+.is-touch > span, .roam-surface.is-touch .roam-box {
+  left: calc(var(--pad) + var(--edge) + 8px);
+  right: calc(var(--edge) + 98px);
+  transform: none;
+  width: auto;
+  text-align: center;
+}
+.roam-surface.is-touch > span {
+  bottom: calc(var(--foot) + 8px);
+  max-width: 118px;
+  margin-inline: auto;
+  padding: 6px;
+  pointer-events: none;
+}
+.roam-surface.is-touch .roam-box { bottom: calc(var(--foot) + 50px); }
+.is-touch .roam-action { padding: 6px 12px; max-width: 100%; overflow-wrap: anywhere; }
+.is-touch .roam-action strong {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+.roam-surface.is-touch .roam-box:has(.roam-card:not([hidden])) {
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(390px, 92%);
+  right: auto;
+  max-height: calc(100% - 206px);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+.is-touch .roam-card { overflow-y: auto; overscroll-behavior: contain; width: 100%; }
+.is-touch .roam-card p { overscroll-behavior: contain; }
+.is-touch .roam-card button { max-width: 100%; }
+.is-touch:has(.roam-card:not([hidden])) .roam-action { flex: none; }
+.is-touch :is(button, select) {
+  min-width: 44px;
+  min-height: 44px;
+  -webkit-tap-highlight-color: transparent;
+}
+.is-touch .roam-map-close::before, .is-touch .roam-map-close::after {
+  top: 21px;
+  left: 15px;
+}
+.roam-map-open { font-size: 0; }
+.is-touch .roam-map-open {
+  font: 600 12px/1.6 var(--font);
+  padding: 0 0 3px;
+  display: grid;
+  align-items: end;
+  background: linear-gradient(transparent 65%, #0d1620e6);
+}
+@media (any-pointer: coarse) {
+  .roam-toggle { min-height: 44px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .roam-surface[hidden], .roam-map, .roam-map :is(.roam-map-name, .roam-map-close) {
+    transition-delay: 0s;
+  }
+}
+body:has(.is-roaming > .is-touch) {
+  padding: env(safe-area-inset-top) env(safe-area-inset-right)
+    env(safe-area-inset-bottom) env(safe-area-inset-left);
+  overscroll-behavior: none;
+}
+.is-touch .roam-guide {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  max-width: min(300px, 100% - 154px);
+  padding-block: 0 6px;
+}
+.is-touch .roam-guide select { width: 100%; }
+.is-touch .roam-instruction {
+  grid-column: 1 / -1;
+  margin-top: -4px;
+  line-height: 1.3;
+}
+.is-touch .roam-status { top: 100px; max-width: calc(100% - 158px); }
+.is-touch .roam-map { --top: 64px; width: 120px; height: 120px; }
+@media (max-width: 600px) {
+  .is-touch .roam-map.is-large { --top: 140px; }
+  .roam-surface.is-touch .roam-box:has(.roam-card:not([hidden])) {
+    max-height: calc(100% - 260px);
+  }
+}
+/* On short screens the street borrows both rows until the walk ends. */
+@media (max-height: 700px) {
+  body:has(.is-roaming > .is-touch) { grid-template-rows: 1fr; }
+  body:has(.is-roaming > .is-touch) :is(.topbar, .timebar) { display: none; }
+}
+@media (max-height: 560px) {
+  .roam-surface.is-touch { --pad: 104px; --foot: 12px; }
+  .is-touch .roam-map { width: 96px; height: 96px; }
+  .is-touch .roam-card { padding: 10px 14px; }
+  .is-touch .roam-card p { max-height: 16vh; }
+  .roam-surface.is-touch .roam-box:has(.roam-card:not([hidden])) {
+    left: 14px;
+    transform: none;
+    width: min(390px, 100% - 148px);
+    bottom: 12px;
+    max-height: calc(100% - 148px);
+  }
+  .is-touch:has(.roam-card:not([hidden])) > span { display: none; }
+}

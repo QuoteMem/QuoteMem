@@ -54,15 +54,15 @@ from quotemem.core.platform_files import (
     validate_private_path,
 )
 from quotemem.core.settings_table import TABLE, given_value, read_start, start_value
-from quotemem.providers.config import DEFAULT_ADD_MODE, ProviderConfig
+from quotemem.providers.config import (
+    AGENT_JOB_ID,
+    CANONICAL_CHAT_BASE_URL,
+    CANONICAL_EMBEDDING_BASE_URL,
+    DEFAULT_ADD_MODE,
+    ProviderConfig,
+)
 from quotemem.store.metadata import StrictModel
 
-AGENT_JOB_ID: Final = "agent-local"
-"""The fixed job identity of an agent store; the bench runtime binds one job per store."""
-CANONICAL_CHAT_BASE_URL: Final = "https://chat.agent-route.invalid/v1"
-"""The chat endpoint written into an agent workspace; ``quotemem.agent.routing`` maps it."""
-CANONICAL_EMBEDDING_BASE_URL: Final = "https://embedding.agent-route.invalid/v1"
-"""The embedding endpoint written into an agent workspace; routing maps it too."""
 ROUTED_KEYS: Final[Mapping[str, str]] = {
     "DASHSCOPE_API_KEY": "agent-routed", "OPENAI_API_KEY": "agent-routed",
 }
@@ -672,9 +672,7 @@ def stored_provider_config(workspace: Path) -> ProviderConfig | None:
     if configuration is None:
         return None
     stored = configuration.providers
-    if (stored.openai_base_url, stored.model_studio_base_url) != (
-        CANONICAL_CHAT_BASE_URL, CANONICAL_EMBEDDING_BASE_URL,
-    ):
+    if not stored.agent_routed:
         raise QuoteMemError(
             "workspace_binding_mismatch", "This workspace was not created by the agent profile",
         )

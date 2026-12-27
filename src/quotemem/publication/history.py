@@ -146,6 +146,8 @@ def history_change(op: RevisionOp, reason: RevisionReason) -> HistoryChange:
         raise QuoteMemError("parity_mismatch", "A revision carries a reason its op does not allow")
     if op == "create":
         return _CREATE_CHANGES[reason]
+    if reason == "person":
+        return "correct"
     return _REVISE_CHANGES[reason] if op == "revise" else _OP_CHANGES[op]
 
 

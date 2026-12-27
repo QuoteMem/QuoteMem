@@ -61,6 +61,7 @@ from quotemem.core.judge_structure import (
     _REPLACEMENT_JOINS,  # pyright: ignore[reportPrivateUsage]
     _TIME_PHRASES,  # pyright: ignore[reportPrivateUsage]
 )
+from quotemem.core.privacy_epoch import text_pattern
 from quotemem.core.recall_agent import content_terms, name_question_rest
 from quotemem.core.statement import (
     canonical_statement,
@@ -430,8 +431,8 @@ def title_before(text: str, start: int) -> str | None:
 def _titles_before(run: str, text: str) -> set[str | None]:
     """The title each showing of a run in a text stands after (`title_before`); None for a
     showing after no title."""
-    return {title_before(text, match.start())
-            for match in re.finditer(rf"(?<![\w'’-]){re.escape(run)}(?![\w'’-])", text)}
+    pattern = text_pattern(rf"(?<![\w'’-]){re.escape(run)}(?![\w'’-])")
+    return {title_before(text, match.start()) for match in pattern.finditer(text)}
 
 
 def _titled_alike(run: str, statement: str, source: str) -> bool:
@@ -1544,7 +1545,7 @@ def value_pattern(value: str) -> re.Pattern[str]:
     whole = not all(own_token(token) for token in token_seq(value))
     if whole:
         escaped = rf"(?<![0-9A-Za-z_-]){escaped}(?![0-9A-Za-z_-])"
-    return re.compile(escaped, re.IGNORECASE if whole else 0)
+    return text_pattern(escaped, re.IGNORECASE if whole else 0)
 
 
 def _joined(words: Sequence[str]) -> bool:
@@ -1756,7 +1757,7 @@ def _without_name(text: str, name: str, description: str) -> tuple[str, set[str]
     one left (`_one_of_two`): "Alice is the user's friend." of "Alice and Ben are the user's
     friends.", where the tie would say "the user's friend" twice."""
     escaped = _escaped(name)
-    if re.search(rf"\b{re.escape(description)}s\b", text, re.IGNORECASE):
+    if text_pattern(rf"\b{re.escape(description)}s\b", re.IGNORECASE).search(text):
         found: str | None = None
         tied = _without_member(text, name)
         if tied is None:
@@ -2041,6 +2042,20 @@ def coordinated_remainder(statement: str, removed_name: str) -> CoordinatedRemai
     return CoordinatedRemainder(rendered[0], retained, tie.rpartition(" ")[2])
 
 
+def joint_subject(statement: str) -> str | None:
+    """Return the named person sharing the opening subject with the user, including their tie."""
+    lists = _member_lists(statement)
+    if len(lists) != 1 or len(lists[0]) != 2:
+        return None
+    first, second = lists[0]
+    if first.start or not statement[second.end:].strip():
+        return None
+    for owner, other in ((first, second), (second, first)):
+        if owner.name == "the user" and other.tie:
+            return statement[other.start:other.end]
+    return None
+
+
 def listed_names(statement: str) -> list[list[str]]:
     """The names of each list of people ``statement`` tells of, the user left out (小王 and 小李
     of "The user climbed 黄山 with the user's colleagues 小王 and 小李.")."""
@@ -2117,7 +2132,7 @@ statement says what it says besides."""
 
 def _value_form(form: str, escaped: str) -> re.Pattern[str]:
     """Use the same case-insensitive value pattern for a cut and its predicate check."""
-    return re.compile(form.format(value=escaped), re.IGNORECASE)
+    return text_pattern(form.format(value=escaped), re.IGNORECASE)
 
 
 def _as_kind(text: str, value: str, kind: str) -> str:
@@ -2125,8 +2140,8 @@ def _as_kind(text: str, value: str, kind: str) -> str:
     found = value_pattern(value).pattern + r"(?:\s*[(（][^)）]{1,64}[)）])?"
     # An appositive kind goes with it: "the company 青柠科技" is "a company".
     head = re.escape(kind.split()[-1])
-    return re.sub(rf"(?:\b(?:the|a|an)\s+)?(?:{head}\s+)?" + found, kind, text,
-                  flags=re.IGNORECASE)
+    pattern = text_pattern(rf"(?:\b(?:the|a|an)\s+)?(?:{head}\s+)?" + found, re.IGNORECASE)
+    return pattern.sub(kind, text)
 
 
 def _without_value(text: str, value: str, *, keep_kind: bool = False,

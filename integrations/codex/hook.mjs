@@ -191,7 +191,8 @@ export async function handle(event, input, { env = process.env } = {}) {
       const note = await memory.captureNotice(session, { direct: true });
       const relay = note ? null : await memory.captureNotice(session);
       const context = [relay, result.context].filter(Boolean).join('\n\n');
-      const systemMessage = [note, result.notice].filter(Boolean).join('\n\n');
+      const systemMessage = [note, result.notice, memory.recallNotice(result.kind)]
+        .filter(Boolean).join('\n\n');
       return context || systemMessage ? promptOutput(context, systemMessage) : '';
     }
     case 'Stop': {

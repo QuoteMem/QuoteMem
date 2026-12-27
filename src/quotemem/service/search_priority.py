@@ -8,7 +8,9 @@ Search the core for its short run:
 
 - **Write scopes yield.** A background Add worker that is about to enter an
   outermost Writer scope (``Writer.write_scope``) first waits until every
-  Search that was already running when it arrived has finished. Searches that
+  Search that was already running when it arrived has finished. A query
+  embedding opens a short turn for ordinary writes on a cache miss.
+  A removal waits for the whole read. Searches that
   start later do not extend the wait, and the wait is bounded by
   ``SEARCH_YIELD_SECONDS``. A write scope that has started always finishes: its
   fences, lease checks and writes are unchanged. Only threads marked as
@@ -36,11 +38,14 @@ never skips one, and ``bench`` serving never constructs this object.
 from __future__ import annotations
 
 import gc
+import math
 import re
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+
+from quotemem.core.service_turns import Turn
 
 SEARCH_YIELD_SECONDS = 0.5
 """Longest wait of one background write scope for the Searches already running."""
@@ -118,6 +123,7 @@ class SearchActivity:
             raise ValueError("Search priority bounds must be nonnegative")
         self._condition = threading.Condition(threading.Lock())
         self._running: set[int] = set()
+        self._working: set[int] = set()
         self._started = 0
         self._pause_collection = pause_collection
         self._yield_seconds = yield_seconds
@@ -128,12 +134,11 @@ class SearchActivity:
         """Since when Searches have followed one another without a pause or a turn of the Adds."""
         self._used = 0.0
         """What they used of the core since then."""
-        self._ended = 0.0
-        """When the last Search ended."""
+        self._idle: Turn | None = None
+        """A gap with all Searches either finished or waiting for an embedding."""
         self._asked = 0.0
         """When an Add last came to a write scope."""
-        self._turn_began: float | None = None
-        """When the turn of the Adds began; None while there is none."""
+        self._adds: Turn | None = None
         self.turns = 0
         """Turns the Adds got."""
         self.yields = 0
@@ -148,7 +153,7 @@ class SearchActivity:
             return len(self._running)
 
     @contextmanager
-    def searching(self) -> Iterator[None]:
+    def searching(self, deadline: float = math.inf) -> Iterator[None]:
         """Run one Search on the calling thread with priority over background writes.
 
         Yields:
@@ -163,43 +168,82 @@ class SearchActivity:
                 _local.searching = depth
             return
         with self._condition:
-            self._wait_for_adds()
+            self._wait_for_adds(deadline)
             self._started += 1
             number = self._started
             self._running.add(number)
+            self._working.add(number)
             self._pause(time.monotonic())
         _local.searching = 1
+        _local.ticket = (self, number)
         used = time.thread_time()
         try:
             yield
         finally:
             _local.searching = 0
+            del _local.ticket
             with self._condition:
                 self._used += time.thread_time() - used
                 self._running.discard(number)
-                self._ended = time.monotonic()
+                self._leave_core(number)
                 if not self._running:
                     self._resume()
                 self._condition.notify_all()
 
-    def _wait_for_adds(self) -> None:
+    def _leave_core(self, number: int) -> None:
+        self._working.remove(number)
+        if not self._working:
+            self._idle = Turn(PAUSE_SECONDS)
+            self._idle.defer(True, time.monotonic())
+
+    def _resume_core(self, now: float) -> None:
+        if self._idle is not None and self._idle.due(now):
+            self._went_on, self._used = now, 0.0
+        self._idle = None
+
+    @contextmanager
+    def preparing(self) -> Iterator[Callable[[], None]]:
+        """Give the embedding worker a way to announce a miss until the wait ends."""
+        owner, number = getattr(_local, "ticket", (None, 0))
+        open_wait = owner is self
+        suspended = False
+
+        def miss() -> None:
+            nonlocal suspended
+            with self._condition:
+                if open_wait and number in self._working:
+                    suspended = True
+                    self._leave_core(number)
+                    self._condition.notify_all()
+
+        try:
+            yield miss
+        finally:
+            with self._condition:
+                open_wait = False
+                if suspended:
+                    self._resume_core(time.monotonic())
+                    self._working.add(number)
+
+    def _wait_for_adds(self, deadline: float) -> None:
         """Hold back a Search that arrives while the Adds have, or now get, their turn."""
         now = time.monotonic()
-        if not self._running and now - self._ended >= PAUSE_SECONDS:
-            self._went_on, self._used = now, 0.0
-        if self._turn_began is None and self._asked > self._went_on and (
+        self._resume_core(now)
+        if self._adds is None and self._asked > self._went_on and (
                 self._used >= SEARCHES_TURN_SECONDS):
-            self._turn_began = now
+            self._adds = Turn(self._turn, quiet=self._turn / 2)
+            self._adds.defer(True, now)
             self.turns += 1
             self._condition.notify_all()
-        while self._turn_began is not None:
+        while self._adds is not None:
             now = time.monotonic()
-            left = min(self._turn_began + self._turn,
-                       max(self._turn_began, self._asked) + self._turn / 2) - now
+            left = self._adds.defer(False, now)
             if left > 0:
-                self._condition.wait(left)
+                if now >= deadline:
+                    return
+                self._condition.wait(min(left, deadline - now))
             else:
-                self._turn_began, self._went_on, self._used = None, now, 0.0
+                self._adds, self._went_on, self._used = None, now, 0.0
 
     def _pause(self, now: float) -> None:
         """Pause automatic collection for the running Searches, within its bound."""
@@ -236,16 +280,20 @@ class SearchActivity:
             began = time.monotonic()
             if _adding():
                 self._asked = began
+                if self._adds is not None:
+                    self._adds.defer(True, began)
             patience: float | None = getattr(_local, "patience", None)
-            if not self._running or patience is None and self._turn_began is not None:
+            # Do not start another long write as a reply approaches.
+            protected = patience is not None or self._idle is not None and self._idle.due(began)
+            earlier = self._running if protected else self._working
+            if not earlier or patience is None and self._adds is not None:
                 return
             horizon = self._started
-            deadline = began + (self._yield_seconds if patience is None else patience)
-            while self._running and min(self._running) <= horizon and (
-                    patience is not None or self._turn_began is None):
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
+            turn = Turn(self._yield_seconds if patience is None else patience)
+            remaining = turn.defer(True, began)
+            while remaining and earlier and min(earlier) <= horizon and (
+                    patience is not None or self._adds is None):
                 self._condition.wait(remaining)
+                remaining = turn.defer(True, time.monotonic())
             self.yields += 1
             self.yield_seconds_total += time.monotonic() - began

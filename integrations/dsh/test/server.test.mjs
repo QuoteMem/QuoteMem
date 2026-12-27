@@ -1025,6 +1025,27 @@ test('a plugin settings file that cannot be read: no tool sends, stderr says why
   }
 });
 
+test('dataset searches trim only the whitespace the service trims', async (t) => {
+  const server = await stubServer({ '/memory/search': () => ({ body: { data: [] } }) });
+  t.after(() => server.close());
+  const mcp = await initialized({ QUOTEMEM_URL: server.url, QUOTEMEM_TOKEN: TOKEN });
+  t.after(() => mcp.stop());
+  const names = [
+    ['dataset:Work\ufeff', 'Work\ufeff'], ['\ufeffWork', '\ufeffWork'],
+    ['\u0085dataset:\u0085Work\u0085', 'Work'], ['dataset\u001f:Work\u001c', 'Work'],
+    ['  Work  ', 'Work'], ['dataset:Work', 'Work'],
+    ['Work\u2060', 'Work\u2060'], ['\u2005Work\u2005', 'Work'],
+  ];
+  let id = 1;
+  for (const [dataset] of names) {
+    const params = { name: 'quotemem_search', arguments: { query: 'where', dataset } };
+    mcp.send({ jsonrpc: '2.0', id: ++id, method: 'tools/call', params });
+    assert.equal((await mcp.reply(id)).result.isError, false);
+  }
+  assert.deepEqual(server.of('/memory/search').map(({ body }) => body.user_id),
+    names.map(([, name]) => 'dataset:' + name));
+});
+
 test('only an explicit search selects a dataset, and only for that call', async (t) => {
   const server = await stubServer({ '/memory/search': () => ({ body: { data: [] } }) });
   t.after(() => server.close());
@@ -1056,11 +1077,14 @@ test('only an explicit search selects a dataset, and only for that call', async 
     ['ana', 'dataset:工作', 'dataset:Missing', 'ana']);
   // The full name as docs/service.md writes it, however the word is written.
   const names = ['dataset:Work', ' Dataset : Work ', '\uff24ataset\uff1aWork', 'Work',
-    'dataset:' + 'a'.repeat(1016)];
-  for (const dataset of names) assert.equal(await run({ dataset }), false, dataset);
-  assert.equal(await run({ dataset: 'Notes: Work' }), false);
+    'data\u3164set:Work', 'dataset\ufe0f\ufe13Work', 'data\u2800set\ufe55Work'];
+  const exact = ['a'.repeat(1016), 'Notes: Work', 'Work\ufe0f', 'da\u3164ta', 'a\u2800b'];
+  for (const dataset of [...names, ...exact.map((name) => 'dataset:' + name), 'Notes: Work']) {
+    assert.equal(await run({ dataset }), false, dataset);
+  }
   assert.deepEqual(server.of('/memory/search').slice(4).map(({ body }) => body.user_id),
-    [...Array(4).fill('dataset:Work'), names.at(-1), 'dataset:Notes: Work']);
+    [...names.map(() => 'dataset:Work'), ...exact.map((name) => 'dataset:' + name),
+      'dataset:Notes: Work']);
 });
 
 test('memories: listed read-only next to an adapter and alone; the DSH bundle names every tool', async () => {
@@ -1707,6 +1731,29 @@ test('a server copied without the adapter core sends no words to another compute
   assert.equal((await mcp.reply(2)).result.isError, true);
   await mcp.stop();
   assert.deepEqual(server.requests, []);
+});
+
+test('configured datasets keep private names on this computer', async () => {
+  const server = await stubServer({ '/memory/search': () => ({ body: { data: [] } }) });
+  const remote = onAnotherComputer(server, EMPTY_HOME);
+  const prefix = 'data\u2800set\uff1a';
+  const personal = prefix + 'call +49 30 1234 5678';
+  for (const [user, local, refused] of [
+    [personal, false, true], [personal, true, false], [prefix + 'Work', false, false],
+  ]) {
+    const mcp = await initialized({
+      ...remote.env, QUOTEMEM_URL: local ? server.url : remote.url,
+      QUOTEMEM_TOKEN: TOKEN, QUOTEMEM_USER_ID: user,
+    });
+    const from = server.of('/memory/search').length;
+    const params = { name: 'quotemem_search', arguments: { query: 'where' } };
+    mcp.send({ jsonrpc: '2.0', id: 2, method: 'tools/call', params });
+    const result = (await mcp.reply(2)).result;
+    await mcp.stop();
+    assert.equal(result.isError, refused);
+    const sent = server.of('/memory/search').slice(from);
+    assert.deepEqual(sent.map(({ body }) => body.user_id), refused ? [] : [user]);
+  }
 });
 
 test('no tool sends privacy data to another computer; the service on this computer gets it as typed', async () => {

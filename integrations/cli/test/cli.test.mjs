@@ -157,7 +157,10 @@ test('install: a dry run writes nothing; --write merges and keeps other entries;
   }
   const hooks = JSON.parse(fs.readFileSync(path.join(cursorDir, 'hooks.json'), 'utf8'));
   assert.deepEqual(hooks.hooks.stop.map((h) => h.command.includes('quotemem-hook') ? 'quotemem' : h.command), ['./my-own-hook.sh', 'quotemem']);
-  for (const event of ['sessionStart', 'beforeSubmitPrompt', 'afterAgentResponse', 'stop', 'sessionEnd']) {
+  const events = [
+    'sessionStart', 'beforeSubmitPrompt', 'preCompact', 'afterAgentResponse', 'stop', 'sessionEnd',
+  ];
+  for (const event of events) {
     assert.equal(hooks.hooks[event].filter((h) => h.command.includes('quotemem-hook')).length, 1, `one ${event} hook`);
     assert.match(hooks.hooks[event].at(-1).command, new RegExp(`cursor ${event}$`));
   }
@@ -168,8 +171,12 @@ test('install: a dry run writes nothing; --write merges and keeps other entries;
   for (const tool of ['devin', 'continue', 'cline', 'goose']) {
     const result = await quotemem(['install', tool, '--write'], { env, cwd: project });
     assert.equal(result.code, 0, `${tool}: ${result.err}`);
+    if (tool === 'continue') {
+      assert.ok(result.out.includes('cn --mcp ./.continue/mcpServers/quotemem.yaml'));
+    }
   }
-  assert.ok(fs.existsSync(path.join(project, '.devin', 'hooks.v1.json')));
+  const devin = path.join(project, '.devin', 'hooks.v1.json');
+  assert.ok(JSON.parse(fs.readFileSync(devin, 'utf8')).PostCompaction);
   assert.ok(fs.existsSync(path.join(project, '.continue', 'mcpServers', 'quotemem.yaml')));
   assert.ok(fs.existsSync(path.join(project, '.continue', 'rules', 'quotemem.md')));
   const clineHook = path.join(home, 'Documents', 'Cline', 'Hooks', 'UserPromptSubmit');
@@ -339,9 +346,14 @@ test('doctor: names a one-user service only where OpenClaw asks for more users',
   const { registerQuoteMem } = await import('../../openclaw/index.mjs');
   const home = freshHome();
   const env = { HOME: home, USERPROFILE: home, QUOTEMEM_URL: server.url, QUOTEMEM_TOKEN: TOKEN };
-  const hooks = {};
-  const on = (name, run) => { hooks[name] = run; };
-  const start = (userScope) => registerQuoteMem({ on, logger: {}, pluginConfig: { userScope } }, { env });
+  const start = async (userScope, tracked = true) => {
+    const hooks = {};
+    const on = (name, run) => { hooks[name] = run; };
+    const lifecycle = tracked ? { onDispose(fn) { hooks.dispose = fn; } } : {};
+    const api = { on, lifecycle, logger: {}, pluginConfig: { userScope } };
+    await registerQuoteMem(api, { env }).checked;
+    return hooks;
+  };
   const advised = async (url = server.url) => {
     const { out } = await quotemem(['doctor'], {
       env: { PATH: process.env.PATH, ...env, QUOTEMEM_URL: url }, cwd: path.join(home, 'project'),
@@ -349,20 +361,44 @@ test('doctor: names a one-user service only where OpenClaw asks for more users',
     assert.match(out, /the service accepts the token/);
     return /one user.*OpenClaw.*userScope sender.*QUOTEMEM_MULTI_USER=1/.test(out);
   };
-  start('owner');
+  await start('owner');
   assert.equal(await advised(), false);
-  // No sender has written yet; the doctor's address may be written in another way.
-  start('sender');
+  const first = await start('sender');
   assert.equal(await advised(), true);
   assert.equal(await advised(server.url.replace('127.0.0.1', 'localhost')), true);
-  // OpenClaw starts no more, or it runs on and is written to again.
-  const file = path.join(home, '.quotemem', 'openclaw', 'user-scope.json');
-  const noted = JSON.parse(fs.readFileSync(file, 'utf8'));
-  fs.writeFileSync(file, JSON.stringify({ ...noted, at: noted.at - 8 * 86_400_000 }));
+  first.gateway_stop();
   assert.equal(await advised(), false);
-  await hooks.before_prompt_build({ prompt: 'Hello.' }, { sessionId: 's1', channel: 'telegram', senderId: '7' });
+
+  // Two registrations can overlap during a reload.
+  const older = await start('sender');
+  const current = await start('sender');
+  older.gateway_stop();
   assert.equal(await advised(), true);
-  start('owner');
+  current.dispose();
+  assert.equal(await advised(), false);
+
+  const gateways = path.join(home, '.quotemem', 'openclaw', 'gateways');
+  const change = (edit) => {
+    const [id] = fs.readdirSync(gateways);
+    const file = path.join(gateways, id, 'user-scope.json');
+    const noted = JSON.parse(fs.readFileSync(file, 'utf8'));
+    fs.writeFileSync(file, JSON.stringify(edit(noted)));
+  };
+  const weekAgo = record => ({ ...record, at: record.at - 8 * 86_400_000 });
+  await start('sender');
+  change(weekAgo);
+  assert.equal(await advised(), true, 'a quiet gateway');
+  change(record => ({ ...record, boot: record.boot - 3_600_000 }));
+  assert.equal(await advised(), false, 'the same pid on an earlier boot');
+
+  const hooks = await start('sender', false);
+  change(weekAgo);
+  assert.equal(await advised(), false);
+  const ctx = { sessionId: 's1', channel: 'telegram', senderId: '7' };
+  await hooks.before_prompt_build({ prompt: 'Hello.' }, ctx);
+  assert.equal(await advised(), true);
+  hooks.gateway_stop();
+  await start('owner');
   assert.equal(await advised(), false);
 });
 
@@ -781,6 +817,71 @@ function fakeUvx(home) {
   fs.writeFileSync(path.join(bin, 'uvx'), script, { mode: 0o755 });
   return bin;
 }
+
+for (const command of ['check', 'report']) {
+  test(`${command} explains when uv cannot get the service`, {
+    skip: process.platform === 'win32' ? 'POSIX shell fake' : false,
+  }, async (t) => {
+    const home = freshHome();
+    fs.writeFileSync(path.join(home, 'uvx'), [
+      '#!/bin/sh',
+      'printf "%s" "$OUT"',
+      'printf "%s" "$ERR" >&2',
+      'exit "$CODE"',
+      '',
+    ].join('\n'), { mode: 0o755 });
+    const run = (code, err, out = '') => quotemem([command], {
+      cwd: path.join(home, 'project'),
+      env: { PATH: home, HOME: home, USERPROFILE: home, CODE: String(code), ERR: err, OUT: out },
+    });
+    for (const [why, code, err] of [
+      ['offline', 2, 'error: Request failed after 3 retries\n  Caused by: Network unreachable\n'],
+      ['old Python', 1, '  × Aucune solution\n  ╰─▶ Python 3.10 ne suffit pas, il faut 3.12'],
+    ]) {
+      await t.test(why, async () => {
+        const result = await run(code, err);
+        assert.equal(result.code, code);
+        assert.equal(result.out, '');
+        assert.ok(result.err.startsWith(err.trimEnd() + '\n'), result.err);
+        const hint = result.err.slice(err.length).trim();
+        assert.ok(hint.startsWith(`quotemem ${command}:`), hint);
+        assert.match(hint, /network.*Python 3\.12.*uv python install 3\.12/);
+      });
+    }
+    const failure = '{"status":"failed","message":"Impossible de lire le fichier."}\n';
+    for (const [code, err, out] of [
+      [1, 'error: local file\n' + failure, ''],
+      [2, `usage: quotemem ${command}\nquotemem ${command}: error: unknown flag\n`, ''],
+      [1, 'Warnung: Zeitlimit erreicht\n', '{"ok":false}\n'],
+      [0, 'error: first attempt failed\n', '{"ok":true}\n'],
+    ]) {
+      assert.deepEqual(await run(code, err, out), { code, err, out });
+    }
+  });
+}
+
+test('doctor counts unmatched person decisions and asks for their details', {
+  skip: process.platform === 'win32' ? 'POSIX shell fake' : false,
+}, async () => {
+  const home = freshHome();
+  const data = path.join(home, 'rebuilt');
+  const args = path.join(home, 'uvx-args');
+  const env = {
+    PATH: `${fakeUvx(home)}${path.delimiter}${process.env.PATH}`, HOME: home, USERPROFILE: home,
+    QM_FAKE_UVX_ARGS: args, QM_FAKE_UVX_STDIN: path.join(home, 'uvx-stdin'),
+    QUOTEMEM_USER_ID: 'alice', QUOTEMEM_URL: DOWN_URL, QUOTEMEM_DATA_DIR: data,
+  };
+  fs.mkdirSync(path.join(data, 'rebuild'), { recursive: true });
+  for (const [count, words] of [[1, '1 person decision'], [2, '2 person decisions']]) {
+    fs.writeFileSync(path.join(data, 'rebuild', 'state.json'),
+      JSON.stringify({ missed_people: Array(count).fill({ action: 'merge' }) }));
+    const result = await quotemem(['doctor'], { env, cwd: path.join(home, 'project') });
+    assert.ok(result.out.includes(`Rebuild could not apply ${words}.`));
+    assert.ok(result.out.includes('fake uvx out'));
+    assert.deepEqual(fs.readFileSync(args, 'utf8').trim().split('\n').slice(-6),
+      ['memories', '--data-dir', data, '--missed-people', '--user', 'alice']);
+  }
+});
 
 test('a blocked plugin port leaves the user known for an explicit service URL', {
   skip: process.platform === 'win32' ? 'POSIX shell fake' : false,

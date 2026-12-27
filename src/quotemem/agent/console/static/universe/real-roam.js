@@ -9,6 +9,7 @@ import "./prefs.js";
 import * as THREE from "./three.js";
 import { memoryDate } from "./i18n.js";
 import { createAreaMap } from "./real-map.js";
+import { walkInput } from "./real-input.js";
 
 const moves = new Set(["KeyW", "KeyA", "KeyS", "KeyD", "ArrowUp", "ArrowLeft", "ArrowDown", "ArrowRight"]);
 const MIN_PITCH = 0.04, MAX_PITCH = 1.12;
@@ -71,12 +72,19 @@ function streetHud(surface, hint, world, t, run, clear) {
   const compass = ["ahead", "aheadRight", "right", "backRight", "behind", "backLeft", "left", "aheadLeft"];
   const box = node("div", surface, "roam-box");
   const card = node("div", box, "roam-card");
+  for (const el of [bar, status, card]) { el.setAttribute("data-float-avoid", ""); }
   const heading = node("strong", card), content = node("p", card);
   const more = node("button", card);
   const action = node("button", box, "roam-action");
   const key = node("kbd", action);
   key.textContent = "E";
   const title = node("strong", action);
+  const stick = node("button", surface, "roam-stick");
+  const knob = node("span", stick);
+  const fast = node("button", surface, "roam-fast");
+  const brake = node("button", surface, "roam-brake");
+  const jump = node("button", surface, "roam-jump");
+  for (const button of [stick, fast, brake, jump]) { button.type = "button"; }
   const tr = k => t("real.city." + k);
   const goals = ["library", "clock", "car", "coffee", "seat", "person", "home"];
   let records = null, current = -1, view = null, friend = null;
@@ -127,9 +135,19 @@ function streetHud(surface, hint, world, t, run, clear) {
     const driving = view?.held && view.kind === "car";
     set(hint, touch ? t("real.roam.touch") : driving ? tr("drive") : t("real.roam.keys"));
     key.hidden = touch || action.disabled;
+    stick.hidden = fast.hidden = !touch || Boolean(view?.held && !driving);
+    brake.hidden = !touch || !driving;
+    jump.hidden = !touch || Boolean(view?.held);
+    set(jump, t("real.roam.jump"));
+    stick.setAttribute("aria-label", t(driving ? "real.roam.steer" : "real.roam.move"));
+    set(fast, t(driving ? "real.roam.faster" : "real.roam.run"));
+    set(brake, t("real.roam.brake"));
   }
-  function input(type) {
-    touch = type === "touch";
+  function pad(show) {
+    if (touch === show) { return; }
+    touch = show;
+    if (touch) { surface.classList.add("is-touch"); }
+    else { surface.classList.remove("is-touch"); }
     instructions();
   }
   function reset() {
@@ -139,6 +157,7 @@ function streetHud(surface, hint, world, t, run, clear) {
     instructions();
   }
   function update(yaw) {
+    const heldBefore = view?.held;
     view = world.options(goal.value);
     if (!view) { return; }
     const { held, kind, tokens, boost, speed, edge, bearing, metres: d } = view;
@@ -158,8 +177,11 @@ function streetHud(surface, hint, world, t, run, clear) {
     set(metres, Number.isFinite(d) && !view.arrived ? Math.round(d) + " m" : "");
     set(status, (edge ? tr("edge") + "  ·  " : "") + (driving ? speed + " km/h" : tr("coins") + " " + tokens) +
       (boost ? "  ·  " + tr("boost") + " " + boost + "s" : ""));
-    action.disabled = kind === "coffee" && (tokens < 3 || boost > 0);
-    instructions();
+    const disabled = kind === "coffee" && (tokens < 3 || boost > 0);
+    if (heldBefore !== held || action.disabled !== disabled) {
+      action.disabled = disabled;
+      instructions();
+    }
     card.hidden = !records;
     box.hidden = !kind;
     if (!kind) { return; }
@@ -187,7 +209,7 @@ function streetHud(surface, hint, world, t, run, clear) {
   goal.addEventListener("change", () => surface.parentElement.focus({ preventScroll: true }));
   reset();
   label();
-  return { update, use, label, reset, go, input, instructions,
+  return { update, use, label, reset, go, pad, instructions, stick, knob, fast, brake, jump,
     get goal() { return goal.value; }, get engaged() { return view?.held; } };
 }
 
@@ -209,14 +231,13 @@ export function createRoam(container, stage, world, t, enter, leave, mode, settl
   hint.setAttribute("role", "status");
   surface.append(hint);
   container.append(surface, toggle);
-  const keys = new Set();
   let active = false;
   let enabled = true;
   const feet = controls.target.clone();
   const offset = feet.clone();
   const up = feet.clone().set(0, 1, 0);
   const right = feet.clone();
-  let drag = null, orbitLength = 0;
+  let orbitLength = 0;
   let glide = null; // the way up behind the user: {t, target (from the feet), up, length: [from, to], pitch: [from, to]}
   let steep = null; // in a car: how steep the view was outside it
   let before = null; // where the camera was, from the feet: {eye, target, feet}
@@ -228,6 +249,7 @@ export function createRoam(container, stage, world, t, enter, leave, mode, settl
     hud.update(viewYaw());
     return result;
   }, clear);
+  const input = walkInput(surface, hud, look);
   const map = world.areaMap && createAreaMap(surface, world.areaMap, t, {
     choose: hud.go, focus: () => container.focus({ preventScroll: true }), still: () => stage.reducedMotion,
   });
@@ -238,7 +260,7 @@ export function createRoam(container, stage, world, t, enter, leave, mode, settl
     hud.instructions();
   }
   label();
-  function clear() { keys.clear(); drag = null; }
+  function clear() { input.clear(); map?.cancel(); }
   // A view on its way somewhere is kept as it will be: `to`, from the feet.
   function remember(to = glide && ahead()) {
     if (!active && (!world.anchored || stage.flying || settling() || !stage.running || !controls.enabled)) { return; }
@@ -359,7 +381,7 @@ export function createRoam(container, stage, world, t, enter, leave, mode, settl
     leave(shift, to && { eye: to.eye.clone().add(feet), target: to.target.clone().add(feet) });
     blink();
   }
-  function start() {
+  function start(touched) {
     const free = enter();
     if (!free) { return; }
     // Flush any leftover pan/zoom damping without changing the visible frame.
@@ -389,6 +411,7 @@ export function createRoam(container, stage, world, t, enter, leave, mode, settl
     if (glide && stage.reducedMotion) { approach(GLIDE_S); }
     blink();
     hud.label();
+    hud.pad(touched || Boolean(window.matchMedia?.("(pointer: coarse)").matches));
     map?.reset();
     surface.hidden = false;
     toggle.setAttribute("aria-checked", "true");
@@ -396,30 +419,32 @@ export function createRoam(container, stage, world, t, enter, leave, mode, settl
     container.focus({ preventScroll: true });
   }
   function down(ev) {
+    if (ev.key === "Tab") { pointed = null; }
     if (!active || ev.isComposing || ev.ctrlKey || ev.altKey || ev.metaKey ||
         ev.target.isContentEditable || ev.target.closest?.("input, textarea, select, [role=textbox], [role=dialog]")) { return; }
-    hud.input("keyboard");
-    if (map && ev.code === "KeyM") { if (!ev.repeat) { map.toggle(); } }
+    if (ev.code === "Space" || ev.key === " ") {
+      if (ev.target.closest?.("button") && ev.target !== pointed) { return; }
+      if (!ev.repeat && !hud.engaged) { input.leap(); }
+    }
+    else if (map && ev.code === "KeyM") { if (!ev.repeat) { map.toggle(); } }
     else if (ev.key === "Escape" || ev.code === "KeyE") {
       if (!ev.repeat) {
         if (ev.key === "Escape") { exit(true); }
         else { hud.use(); }
       }
     }
-    else if (moves.has(ev.code)) { keys.add(ev.code); }
-    else if (ev.key === "Shift") { keys.add(ev.code); return; }
+    else if (moves.has(ev.code)) { input.keys.add(ev.code); }
+    else if (ev.key === "Shift") { input.keys.add(ev.code); return; }
     else { return; }
     ev.preventDefault();
     ev.stopPropagation();
   }
-  const held = (a, b) => Number(keys.has(a) || keys.has(b));
   function frame(dt, elapsed) {
-    const across = held("KeyD", "ArrowRight") - held("KeyA", "ArrowLeft");
-    const forward = held("KeyW", "ArrowUp") - held("KeyS", "ArrowDown");
     const yaw = viewYaw();
     world.walkFeet(feet);
-    world.freeFrame(dt, elapsed, across, forward, yaw, held("ShiftLeft", "ShiftRight"));
-    follow();
+    const jump = input.takeJump();
+    world.freeFrame(dt, elapsed, input.across, input.forward, yaw, input.brisk, jump);
+    if (!jump || !stage.reducedMotion) { follow(); }
     const near = camera.position.distanceTo(controls.target);
     const gliding = Boolean(glide);
     lean();
@@ -427,7 +452,7 @@ export function createRoam(container, stage, world, t, enter, leave, mode, settl
     if (mode() === "3d" && world.env.city) {
       offset.copy(camera.position).sub(controls.target).setLength(orbitLength);
       const heading = world.drivingYaw;
-      if (heading != null && !drag && !stage.reducedMotion) {
+      if (heading != null && !input.looking && !stage.reducedMotion) {
         const diff = heading + Math.PI - yaw;
         const turn = Math.atan2(Math.sin(diff), Math.cos(diff)) * (1 - Math.exp(-dt * 4));
         offset.applyAxisAngle(up, turn);
@@ -458,28 +483,33 @@ export function createRoam(container, stage, world, t, enter, leave, mode, settl
   }
   const events = new AbortController();
   const opt = { signal: events.signal, capture: true };
+  // Pointer focus survives a click. A Tab or a new focus destination belongs to the keyboard.
+  let pointed = null;
+  window.addEventListener("pointerdown", ev => {
+    pointed = ev.target.closest?.("button");
+  }, opt);
+  window.addEventListener("focusin", ev => {
+    if (ev.target !== pointed) { pointed = null; }
+  }, opt);
   window.addEventListener("keydown", down, opt);
-  window.addEventListener("keyup", (ev) => keys.delete(ev.code), opt);
-  window.addEventListener("blur", clear, { signal: events.signal });
-  window.addEventListener("pagehide", () => remember(), opt);
+  window.addEventListener("keyup", (ev) => input.keys.delete(ev.code), opt);
+  for (const event of ["blur", "resize", "orientationchange"]) {
+    window.addEventListener(event, clear, { signal: events.signal });
+  }
+  window.screen?.orientation?.addEventListener("change", clear, { signal: events.signal });
+  window.addEventListener("pagehide", () => { clear(); remember(); }, opt);
   document.addEventListener("visibilitychange", () => {
     clear();
     if (document.hidden) { remember(); }
   }, opt);
   document.addEventListener("focusin", (ev) => { if (!container.contains(ev.target)) { clear(); } }, opt);
-  toggle.addEventListener("pointerdown", (ev) => hud.input(ev.pointerType));
   surface.addEventListener("pointerdown", (ev) => {
-    hud.input(ev.pointerType);
-    if (ev.button !== 0 || ev.target.closest("button,select,.roam-card")) { return; }
-    surface.setPointerCapture(ev.pointerId);
-    drag = { id: ev.pointerId, x: ev.clientX, y: ev.clientY };
-    container.focus({ preventScroll: true });
-  });
-  surface.addEventListener("pointermove", (ev) => {
-    if (drag?.id !== ev.pointerId) { return; }
+    if (ev.pointerType === "touch") { hud.pad(true); }
+  }, true);
+  function look(dx, dy) {
     if (glide) { glide.pitch = null; } // from here on the angle is the user's
-    const turn = -(ev.clientX - drag.x) * 0.006;
-    const tilt = (ev.clientY - drag.y) * 0.005;
+    const turn = -dx * 0.006;
+    const tilt = dy * 0.005;
     offset.copy(camera.position).sub(controls.target).applyAxisAngle(up, turn);
     camera.up.applyAxisAngle(up, turn);
     if (mode() === "3d") {
@@ -491,8 +521,7 @@ export function createRoam(container, stage, world, t, enter, leave, mode, settl
     }
     camera.position.copy(controls.target).add(offset);
     camera.lookAt(controls.target);
-    drag.x = ev.clientX; drag.y = ev.clientY;
-  });
+  }
   surface.addEventListener("wheel", (ev) => {
     if (!active || ev.target.closest(".roam-card,select") || ev.ctrlKey || mode() !== "3d") { return; }
     ev.preventDefault();
@@ -504,8 +533,10 @@ export function createRoam(container, stage, world, t, enter, leave, mode, settl
     offset.setLength(orbitLength);
     camera.position.copy(controls.target).add(offset);
   }, { passive: false });
-  surface.addEventListener("lostpointercapture", () => { drag = null; });
-  toggle.addEventListener("click", () => active ? exit(true) : start());
+  toggle.addEventListener("click", (ev) => {
+    if (active) { exit(true); }
+    else { start(ev?.pointerType === "touch"); }
+  });
   return {
     get active() { return active; },
     available(ready) { if (toggle.disabled !== !ready) { toggle.disabled = !ready; } },

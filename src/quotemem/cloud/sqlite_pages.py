@@ -1,10 +1,12 @@
-"""Clear unused bytes in a staged SQLite backup while keeping its page layout."""
+"""Identify unused SQLite bytes. Only a staged copy can be changed in place."""
 
 from __future__ import annotations
 
 import mmap
+import re
 import sqlite3
 import struct
+from collections.abc import Callable, Collection
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,6 +20,9 @@ _PAIR: Final = struct.Struct(">II")
 _BTREE: Final = struct.Struct(">BHHHB")
 _BLOCK: Final = struct.Struct(">HH")
 _ZERO: Final = bytes(65_536)
+_SQL_DATA: Final = re.compile(
+    rb"'(?:''|[^'])*'|--[^\n]*|/\*.*?\*/|(?<!\w)\d+(?:\.\d*)?(?:[eE][+-]?\d+)?(?!\w)",
+    re.DOTALL)
 
 
 @dataclass(frozen=True)
@@ -241,6 +246,81 @@ def _free_list(image: mmap.mmap, layout: _Layout, live: set[int],
     return trunks, leaves, damaged
 
 
+def _roots(db: sqlite3.Connection) -> list[int]:
+    return [1, *(row[0] for row in db.execute(
+        "SELECT rootpage FROM sqlite_schema WHERE rootpage > 1"))]
+
+
+def _schema_data(db: sqlite3.Connection) -> bytes:
+    """SQL literals, comments and objects other than table and index definitions can hold data."""
+    parts: list[bytes] = []
+    for kind, name, sql in db.execute(
+            "SELECT type, name, sql FROM sqlite_schema WHERE sql IS NOT NULL"):
+        if kind == "table":
+            # A declared column width is part of its type.
+            for column, declared, default in db.execute(
+                    "SELECT name, type, dflt_value FROM pragma_table_xinfo(?)", (name,)):
+                if default is not None:
+                    parts.append(default.encode())
+                if "(" in declared:
+                    for label in (column, f'"{column}"'):
+                        sql = sql.replace(f"{label} {declared}", label, 1)
+        if kind in ("table", "index"):
+            parts.extend(_SQL_DATA.findall(sql.encode()))
+        else:
+            parts.append(sql.encode())
+    return b"\0".join(parts)
+
+
+def outside_rows(path: Path, hits: set[bytes], *,
+                 declarations: Collection[str] | None = None,
+                 matches: Callable[[mmap.mmap, bytes, int], bool] | None = None) -> set[bytes]:
+    """Find matches not wholly inside a live page's used bytes.
+
+    With declarations, only the schema and those tables can explain a match.
+    The optional match test applies only to live data outside those declarations.
+    """
+    uri = sqlite_uri(path, "mode=ro" if declarations is None else "mode=ro&immutable=1")
+    with closing(sqlite3.connect(uri, uri=True)) as db:
+        db.execute("BEGIN")
+        roots = _roots(db)
+        with path.open("rb") as stream, mmap.mmap(stream.fileno(), 0,
+                                                 access=mmap.ACCESS_READ) as image:
+            layout = _Layout.read(image)
+            live, dirty, skipped = _live_pages(image, layout, roots)
+            trunks, leaves, damaged = _free_list(image, layout, live)
+            if skipped or damaged or layout.incomplete_pages or any(
+                    layout.data_page(page) and page not in live and page not in trunks
+                    and page not in leaves for page in range(1, layout.pages + 1)):
+                return hits
+            data = b""
+            structure = live
+            if declarations is not None:
+                data = _schema_data(db)
+                schema = [1, *(root for root, table in db.execute(
+                    "SELECT rootpage, tbl_name FROM sqlite_schema WHERE rootpage > 1")
+                    if table in declarations)]
+                structure, _, skipped = _live_pages(image, layout, schema)
+                if skipped or not structure <= live:
+                    return hits
+
+            def outside(text: bytes) -> bool:
+                start = image.find(text)
+                while start >= 0:
+                    number = start // layout.page_size + 1
+                    end = start + len(text)
+                    if number not in live or end > layout.offset(number) + layout.usable:
+                        return True
+                    if any(lo < end and start < hi for lo, hi in dirty.get(number, ())):
+                        return True
+                    if number not in structure and (matches is None or matches(image, text, start)):
+                        return True
+                    start = image.find(text, start + 1)
+                return False
+
+            return {hit for hit in hits if hit in data or outside(hit)}
+
+
 def scrub_database(path: Path) -> ScrubResult:
     """Clear staged free pages, b-tree slack and final overflow tails in place.
 
@@ -250,12 +330,10 @@ def scrub_database(path: Path) -> ScrubResult:
     """
     with path.open("r+b") as stream, mmap.mmap(stream.fileno(), 0) as image:
         layout = _Layout.read(image)
-        roots = [1]
         try:
             with closing(sqlite3.connect(sqlite_uri(path, "mode=ro&immutable=1"),
                                          uri=True)) as db:
-                roots.extend(row[0] for row in db.execute(
-                    "SELECT rootpage FROM sqlite_schema WHERE rootpage > 1"))
+                roots = _roots(db)
         except sqlite3.Error:
             return ScrubResult(0, False, layout.pages + layout.incomplete_pages)
         live, dirty, skipped = _live_pages(image, layout, roots)

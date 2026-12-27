@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import errno
 import os
+import re
 import shlex
 import stat
 import struct
@@ -71,17 +72,22 @@ def local_uri(path: Path) -> str:
     return local_path(path).as_uri()
 
 
-def sqlite_uri(path: Path, query: str = "") -> str:
+def sqlite_uri(path: Path, query: str = "", *, private_wal: bool = False) -> str:
     """Encode the native database name, leaving room for SQLite's adjacent journal.
 
     SQLite decodes the URI before calling Windows. A literal question mark would
     start the query and Path.as_uri would treat the prefix as a network host.
+    A private WAL reader keeps its index in memory without locking the database.
     """
     if path.drive.startswith(_EXTENDED):
         # The default Windows VFS still limits the UTF-8 file name to 1040
         # bytes, independently of Windows accepting the extended name.
         name = "file:" + quote(str(path), safe="")
-        return name + "?vfs=win32-longpath" + ("&" + query if query else "")
+        vfs = "win32-longpath-none" if private_wal else "win32-longpath"
+        return name + "?vfs=" + vfs + ("&" + query if query else "")
+    if private_wal:
+        vfs = "win32-none" if os.name == "nt" else "unix-none"
+        query = "vfs=" + vfs + ("&" + query if query else "")
     return path.absolute().as_uri() + ("?" + query if query else "")
 
 
@@ -141,11 +147,12 @@ def _refused(reason: UnsafeReason, path: Path | None = None, *,
             "--data-dir, you can name the folder behind the link instead" if directory
             else "Put a copy of the file itself in its place")
     elif reason == "shared":
-        said = f"{what} can be opened by other accounts of this computer" + (
-            " and holds files that are not QuoteMem's, so its rights were left as they are"
-            if directory else "")
-        if os.name != "nt":
-            said += f". Close it to them with {_chmod(name, directory)}"
+        said = f"{what} can be opened by other accounts of this computer"
+        if directory:
+            said += (". It is a protected folder or holds files that are not QuoteMem's, "
+                     "so its rights were left as they are")
+        elif path is not None and os.name != "nt":
+            said += f". If this file is for you alone, run `chmod go-rwx {name}`"
     elif reason == "other_owner":
         said = f"{what} belongs to another account. " + (
             _icacls(name, directory, owner=True) if os.name == "nt"
@@ -165,50 +172,105 @@ def _refused(reason: UnsafeReason, path: Path | None = None, *,
     if reason == "no_rights":
         said += ". Name a folder on a disk of this computer that keeps rights with --data-dir"
     elif reason not in ("link", "sandboxed"):
-        alone = reason == "shared" and os.name == "nt"  # No command comes before it.
+        alone = reason == "shared" and (directory or path is None or os.name == "nt")
         said += (". Name" if alone else ". Or name") + (
             " an empty folder for the memories with --data-dir")
     return WorkspaceUnsafe(reason, said if path is not None else said[0].upper() + said[1:], path)
 
 
-_BEFORE_THE_LOCK: Final = frozenset({"workspace", "log", "token", "rebuild"})
-"""What a data folder can hold before the store in it was locked for the first time."""
+_EARLY_FOLDERS: Final = frozenset({"workspace", "log", "rebuild"})
+"""The folders a start can make before taking the lock."""
 _BESIDE_A_REBUILD: Final = frozenset({"main-user", "settings.json", "kept-secrets.json"})
 """What the preparation of a rebuild takes along of the old folder, before it makes a store."""
+REBUILD_FILES: Final = frozenset({
+    "preparing", "journal.key", "journal.jsonl", "journal.jsonl.photos", "state.json",
+})
+"""Files a preparation writes in the rebuild folder."""
+_UNFINISHED: Final = re.compile(r"(.+)\.tmp|\.(.+)\.\d+\.partial")
 OF_THE_SYSTEM: Final = frozenset({".DS_Store", "desktop.ini", "Thumbs.db"})
 """The files that a file manager leaves in the folders it shows."""
 _STORE_FILES: Final = (OWNER_LOCK_NAME, "hb-system.db")
 
 
-def _is_ours(folder: Path) -> bool:
-    """Whether a folder is QuoteMem's to close: it holds nothing yet, or it or a folder above it
-    holds the store.
+def rebuild_file_name(name: str) -> str:
+    """The final name of a complete or unfinished file of a rebuild."""
+    cut = _UNFINISHED.fullmatch(name)
+    return name if cut is None else cut[1] or cut[2]
 
-    The user named every folder that is asked about as the place of the memories, and it was
-    found to be the user's own. A folder with other things in it stays as it is: somebody may
-    share it on purpose. The home folder, what is above it and the root of a disk hold other
-    things even with a store in them; on Windows the rights of all of these would change.
-    """
-    try:
-        names = set(os.listdir(folder)) - OF_THE_SYSTEM
-        if names <= _BEFORE_THE_LOCK | (_BESIDE_A_REBUILD if "rebuild" in names else set()):
-            return True
-    except OSError:
-        pass
-    folder = storage_path(local_path(folder).resolve())
+
+def _protected_places(path: Path) -> frozenset[Path]:
+    """The home folder, its ancestors and the disk root, even when they are empty."""
+    root = Path(local_path(path).absolute().anchor)
     home = Path(os.path.expanduser("~"))
-    if home.is_absolute():  # Without a home the name stays "~", which is no folder here.
-        home = home.resolve()
+    if not home.is_absolute():
+        return frozenset({root})
+    home = home.resolve()
+    return frozenset({root, home, *home.parents})
+
+
+def _ordinary(path: Path, *, directory: bool = False) -> bool:
+    """Only an ordinary folder or a file with a single name can identify a store."""
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    if os.name == "nt":
+        if info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            return False
+    if directory:
+        return stat.S_ISDIR(info.st_mode) and (os.name == "nt" or not os.path.ismount(path))
+    return stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+
+
+def _before_lock(folder: Path) -> bool:
+    """Before the first lock, every entry must belong to a start or a rebuild."""
+    names = set(os.listdir(folder))
+    files = OF_THE_SYSTEM | {"token"}
+    if "rebuild" in names:
+        files |= _BESIDE_A_REBUILD
+    if not names <= files | _EARLY_FOLDERS:
+        return False
+    if not all(_ordinary(folder / name) for name in names & files):
+        return False
+    for name in names & _EARLY_FOLDERS:
+        child = folder / name
+        if not _ordinary(child, directory=True):
+            return False
+        entries = set(os.listdir(child))
+        if not all(_ordinary(child / item) for item in entries):
+            return False
+        entries -= OF_THE_SYSTEM
+        if name == "workspace" and entries:
+            return False
+        if name == "log":
+            from quotemem.core.service_log import is_log_file
+
+            if not all(map(is_log_file, entries)):
+                return False
+        if name == "rebuild":
+            if not all(rebuild_file_name(item) in REBUILD_FILES for item in entries):
+                return False
+            if names & _BESIDE_A_REBUILD and not entries & {"preparing", "state.json"}:
+                return False
+    return True
+
+
+def _is_ours(folder: Path) -> bool:
+    """A new data folder, a store, or a folder inside one, below any protected location."""
+    folder = storage_path(local_path(folder).resolve())
+    protected = _protected_places(folder)
     for place in (folder, *folder.parents):
-        if place == place.parent or home.is_relative_to(local_path(place)):
+        if local_path(place) in protected or not _ordinary(place, directory=True):
             break
-        for name in _STORE_FILES:
-            for file in (place / name, place / "workspace" / name):
-                try:
-                    if stat.S_ISREG(file.lstat().st_mode):
-                        return True
-                except OSError:
-                    pass
+        for root in (place, place / "workspace"):
+            if root != place and not _ordinary(root, directory=True):
+                continue
+            if any(_ordinary(root / name) for name in _STORE_FILES):
+                return True
+        if place == folder:
+            with suppress(OSError):
+                if _before_lock(folder):
+                    return True
     return False
 
 
@@ -641,6 +703,7 @@ def _held(descriptor: int) -> Any:
 
 def _made_private(
     held: Any, path: Path, *, directory: bool, single_link: bool = True, partial: bool = False,
+    retained: int | None = None,
 ) -> bool:
     """`close_to_others` for what the native checks take."""
     global _closings
@@ -649,6 +712,14 @@ def _made_private(
         return False
     if reason not in _CLOSABLE:
         raise _refused(reason, path, directory=directory)
+    if directory and retained is not None:
+        current = os.fstat(retained)
+        if os.name != "nt" and os.stat("..", dir_fd=retained).st_dev != current.st_dev:
+            raise _refused("shared", path, directory=True)
+        for protected in _protected_places(path):
+            with suppress(FileNotFoundError):
+                if os.path.samestat(current, storage_path(protected).stat()):
+                    raise _refused("shared", path, directory=True)
     try:
         _close(held, directory=directory)
     except WorkspaceUnsafe as error:
@@ -670,6 +741,9 @@ def _admit(held: Any, path: Path, *, directory: bool) -> None:
         return
     if reason not in _CLOSABLE or not _is_ours(path if directory else path.parent):
         raise _refused(reason, path, directory=directory)
+    # Windows opens without delete sharing. A POSIX name can move during the inventory.
+    if os.name != "nt" and not os.path.samestat(os.fstat(held), path.lstat()):
+        raise _refused("link", path, directory=directory)
     _made_private(held, path, directory=directory)
 
 
@@ -964,7 +1038,7 @@ def close_to_others(
 
     Args:
         descriptor: Borrowed no-follow handle of an object that is known to be QuoteMem's.
-        path: Its place, for the words of a refusal; it is not opened.
+        path: Its place, for the disk root and the words of a refusal.
         directory: Require a directory rather than a regular file.
         single_link: Require one link for file admission.
         partial: Admit a file that lacks some of its owner's rights (POSIX).
@@ -977,7 +1051,7 @@ def close_to_others(
         OSError: Its rights could not be read or written.
     """
     return _made_private(_held(descriptor), path, directory=directory, single_link=single_link,
-                         partial=partial)
+                         partial=partial, retained=descriptor)
 
 
 def lacks_rights(path: Path | None = None, *, directory: bool = False) -> WorkspaceUnsafe:

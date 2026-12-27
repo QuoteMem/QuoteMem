@@ -199,7 +199,9 @@ from dataclasses import dataclass
 from typing import Final
 
 from quotemem.core.add_read_view import Sigma
+from quotemem.core.privacy_rule import SECRET_MARK
 from quotemem.core.readability import WITHHELD_MARKER
+from quotemem.core.recall_agent import request_sentences
 from quotemem.core.sensitivity_rules import classify
 
 _OTHER_SCRIPT: Final = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af\uf900-\ufaff]")
@@ -1353,6 +1355,15 @@ def _self_words(text: str, *, reporter: str | None, source: bool) -> list[str]:
     return out
 
 
+def restates_relative(statement: str, clause: str) -> bool:
+    """Whether a relative clause with its object restored gives the entire statement."""
+    join = _WORD.match(clause)
+    if not join or join.group().casefold() not in _SUBORDINATORS:
+        return False
+    said = _self_words(clause[join.end():], reporter=None, source=True)
+    return bool(said and said == _self_words(statement, reporter=None, source=False))
+
+
 def repeated_predicate(
     statement: str, quote: str, subject: str | None, *, supported: bool = False,
 ) -> bool:
@@ -1732,6 +1743,34 @@ def explicit_report(
                           context=quote.context)
         for quote in user_quotes
     )
+
+
+def quoted_assertion(message: str, quote: str) -> str | None:
+    """Return a unique, unlabelled sentence without its final punctuation.
+
+    A line break can split a condition from its assertion. A transcript
+    label covers the rest of its line, even after the first full stop.
+    """
+    stops = ".!\N{IDEOGRAPHIC FULL STOP}\N{FULLWIDTH EXCLAMATION MARK}"
+    questions = "?\N{FULLWIDTH QUESTION MARK}"
+    if message.count(quote) != 1 or any(mark in quote for mark in questions):
+        return None
+    start = message.index(quote)
+    before = message[:start].rstrip()
+    if before and before[-1] not in stops + questions:
+        return None
+    line = message[message.rfind("\n", 0, start) + 1:start]
+    label = _LABEL.match(unicodedata.normalize("NFKC", line))
+    if label and label["label"].casefold() not in _DISCOURSE_LABELS and not (
+            SECRET_MARK.match(label.string, label.end())):
+        return None
+    if _QUOTATION.search(line + quote):
+        return None
+    for left, right in request_sentences(message):
+        if left == start and (right == len(message.rstrip()) or message[right - 1] in stops):
+            said = message[left:right].rstrip(stops)
+            return said if said == quote.rstrip(stops) else None
+    return None
 
 
 def quote_sentence(message: str, quote: str, *, excerpt: bool) -> str | None:

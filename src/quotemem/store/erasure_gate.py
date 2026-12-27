@@ -459,7 +459,7 @@ class ErasureGate:
     @contextmanager
     def turn(
         self, scope_id: str, *, user: bool, deadline: float | None = None,
-        mutex_held: bool = False,
+        mutex_held: bool = False, stopping: Callable[[], bool] | None = None,
     ) -> Iterator[None]:
         """Hold the erasure turn of one scope for the body.
 
@@ -470,6 +470,7 @@ class ErasureGate:
             deadline: The absolute monotonic end of the wait; by default
                 `FORGET_WAIT_SECONDS` in the current request (`wait_deadline`).
             mutex_held: Whether the caller holds the Writer mutex; then it does not wait.
+            stopping: A nonblocking stop check while the ticket waits in the queue.
 
         Raises:
             QuoteMemError: ``erasure_in_progress`` when the turn is not given before the
@@ -496,7 +497,8 @@ class ErasureGate:
                                                     "Too many requests wait for this scope")
                             while not (state.holder is None and state.first() is ticket):
                                 left = end - self._clock()
-                                if self._closed or mutex_held or left <= 0 or _cancelled():
+                                if self._closed or mutex_held or left <= 0 or _cancelled() or (
+                                        stopping is not None and stopping()):
                                     raise QuoteMemError("erasure_in_progress",
                                                         "Another forget of this scope is running")
                                 self._cond.wait(min(left, POLL_SECONDS))

@@ -117,7 +117,7 @@ export function checkHistoryAhead(settings, load) {
       const { texts } = collect(messages, -1);
       if (!texts.length) return;
       const started = Date.now();
-      const response = await postJson({ ...settings, localService: null }, '/agent/history',
+      const response = await postJson(settings, '/agent/history',
         { user_id: settings.userId, texts }, AbortSignal.timeout(2000));
       const ranges = answered(response, texts);
       if (!ranges) return;

@@ -124,6 +124,7 @@ from quotemem.store.add_outcome import (
     words_left,
 )
 from quotemem.store.domain import DOMAIN_ADAPTERS
+from quotemem.store.extraction_budget import spent_window
 from quotemem.store.failures import is_runtime_failure
 from quotemem.store.finalize_privacy import held_ticket, privacy_rebase_scope
 from quotemem.store.finalize_ticket import FinalizeLeaseTicket
@@ -309,6 +310,8 @@ def reread_due(waiting: AddWaitingV1, now: int, changed_at: int) -> bool:
     version, a provider that is back) or a change of the models, later after ever longer
     waits. A clock that went back counts as time gone by."""
     wait = min(REREAD_FIRST_SECONDS * 2 ** min(waiting.tries - 1, 16), REREAD_MAX_SECONDS)
+    if waiting.status == 429 and waiting.tries == 1:
+        wait = min(wait, ACCESS_RESUME_MAX_SECONDS)
     return waiting.tried_at < changed_at or not (
         waiting.tried_at <= now < waiting.tried_at + wait * 1000)
 
@@ -1253,6 +1256,7 @@ class AddController:
             ).value
             if not isinstance(registered, ScopeRegistrationV1) or (
                 registered.scope_kind != "user"
+                or registered.raw_external_id is None
                 or scope_id("user", registered.raw_external_id) != scope.scope_id
             ):
                 raise QuoteMemError("binding_mismatch", "Owner recovery lost its user binding")
@@ -1271,7 +1275,8 @@ class AddController:
 
             try:
                 if yields or not outage and self._gets_no_further(
-                    owner_run_id, value, ended=ended,
+                    scope, selected.version, value, ended=ended,
+                    running=owner["status"] == "running" and not quarantined,
                 ):
                     if not self._set_aside(scope, owner_run_id):
                         return True
@@ -1324,20 +1329,32 @@ class AddController:
             self._recovery_lock.release()
 
     def _gets_no_further(
-        self, owner_run_id: str, value: FinalizeBudgetV2 | FinalizeBudgetRefusalV4, *,
-        ended: bool,
+        self, scope: ScopeV1, version: int, value: FinalizeBudgetV2 | FinalizeBudgetRefusalV4, *,
+        ended: bool, running: bool,
     ) -> bool:
         """Whether another resume of a stopped owner has nothing to hope for: its output was
         refused as a whole, its resumes are used up, or it stored nothing (``stored_since``)
-        since the last of ``STALLED_RESUMES`` resumes, or in a whole resumed allowance (the
-        first one can end while the computer sleeps)."""
+        since the last of ``STALLED_RESUMES`` resumes or in a whole resumed allowance.
+        A first allowance can expire during sleep. It yields only if a saved message waits
+        and an actual send exhausted its window on both clocks."""
         if isinstance(value, FinalizeBudgetRefusalV4) or (
             value.recovery_count >= MAX_AUTOMATIC_RESUMES
         ):
             return True
+        writer = self._ready.writer
         if value.recovery_count < (1 if ended else STALLED_RESUMES):
-            return False
-        return not stored_since(self._ready.writer, owner_run_id, value.admitted_at)
+            if not ended or not running or not writer.add_admission.has_successor(scope.scope_id):
+                return False
+            # Exhaustion writes one new version of the same allowance.
+            active = version - int(value.state == "exhausted")
+            with self._condition:
+                budget = self._owner_budgets.get((value.owner_run_id, active))
+            if budget is None or not spent_window(
+                writer, value.owner_run_id, elapsed_ms=int(budget.elapsed() * 1000),
+                now=self._clock(),
+            ):
+                return False
+        return not stored_since(writer, value.owner_run_id, value.admitted_at)
 
     def _set_aside(self, scope: ScopeV1, owner_run_id: str) -> bool:
         """Set a stopped owner's cycle aside; False while its worker has not joined."""
@@ -2254,7 +2271,8 @@ class AddController:
         said = writer.get_row("evidence", work.run_id)
         registration = writer.get_control(f"scope:{scope.scope_id}")
         try:
-            if said is None or registration is None:
+            if said is None or registration is None or (
+                    registration["value"]["raw_external_id"] is None):
                 end_awaited(writer, scope, waiting.request_key, now=self._clock())
             elif self.after_reread is not None and (
                     check.learned_by != waiting.owner_run_id
@@ -2265,6 +2283,8 @@ class AddController:
             if reread_checked(writer, scope, waiting, now=self._clock()):
                 return BenchWorkOutcome("ok")
         except QuoteMemError as error:
+            if waiting.reviewing:
+                reread_checked(writer, scope, waiting, now=self._clock(), retry=True)
             self._record_refusal("scope", error)
             with self._condition:
                 # Other models that began to answer meanwhile are asked at once.

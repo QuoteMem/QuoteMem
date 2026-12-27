@@ -175,6 +175,24 @@ class GatewayPort:
     def holds_add(self, user_id: str, session_id: str, request_id: str) -> bool:
         return self._store().arrived(user_id, session_id, request_id) is not None
 
+    async def add_result(self, user_id: str, session_id: str, request_id: str,
+                         ) -> tuple[dict[str, object] | None, dict[str, str]]:
+        """Read only visible items of the stored request, even when its words changed."""
+        from quotemem.agent.gateway import add_items, add_report
+
+        status, headers, raw = await self.post("/memory/add-results", {
+            "schema_version": 1, "user_id": user_id, "session_id": session_id,
+            "request_id": request_id}, {})
+        if status in (202, 429, 503):
+            return None, headers
+        if status != 200:
+            return {}, headers
+        try:
+            items = add_items(json.loads(raw))
+        except ValueError:
+            return {}, headers
+        return (None if items is None else add_report({}, items)), headers
+
     def prices(self) -> Prices:
         prices, chat = self.routes.prices, self.routes.chat
         asked, embedding = prices.chat or Price(0.0), prices.embedding or Price(0.0)

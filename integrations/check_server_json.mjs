@@ -15,8 +15,8 @@ export const SERVER_NAME = 'io.github.QuoteMem/quotemem';
 
 /** The sources of the MCP server that `npx quotemem mcp` runs: its environment is read here. */
 export function serverSources() {
-  const files = [path.join(here, 'dsh', 'server.mjs'), path.join(here, 'core', 'token.mjs')];
-  return files.map((file) => fs.readFileSync(file, 'utf8')).join('\n');
+  const files = ['dsh/server.mjs', 'core/config.mjs', 'core/token.mjs'];
+  return files.map((file) => fs.readFileSync(path.join(here, file), 'utf8')).join('\n');
 }
 
 /**

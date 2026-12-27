@@ -202,6 +202,9 @@ class State:
 
     def receipt(self, receipt: dict[str, Any]) -> None:
         """Add a receipt, newest first, keeping `MAX_RECEIPTS`."""
+        if self.rotation is not None and receipt.get("users"):
+            # A deletion may have removed a name while this copy was running.
+            receipt["users"] = list(self.rotation.users)
         self.receipts = [receipt, *self.receipts][:MAX_RECEIPTS]
 
 

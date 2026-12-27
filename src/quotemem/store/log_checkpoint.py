@@ -1,4 +1,4 @@
-"""Flush the registry's log at startup and the memory log before acknowledging writes.
+"""Flush the store's logs before publishing an opening or acknowledging writes.
 
 Every connection of the store zeroes the content it deletes (``secure_delete``), but SQLite
 writes each changed page to the write-ahead log as a new image and leaves the older images
@@ -89,14 +89,17 @@ class LogCheckpoint:
         self._truncations = 0
         self._pause = RETRY_FIRST_SECONDS
 
-    def flush_registry(self, database: Path) -> None:
-        """Called once at startup. No WAL means no registry frames to flush.
+    def flush_registry(self, database: Path, *, required: bool = False) -> None:
+        """Flush the initial registry or a newly registered route.
 
-        A failed flush can wait until the first write needs an acknowledgement.
+        The initial flush can retry with the first Writer flush. A new route must
+        be durable before the opening mark is published.
         """
         try:
-            _flush_wal(database, missing_ok=True)
+            _flush_wal(database, missing_ok=not required)
         except (OSError, QuoteMemError) as error:
+            if required:
+                raise
             self._unflushed_registry = database
             service_log.fault(service_log.Place.SERVICE, error, file=LogCheckpoint)
 

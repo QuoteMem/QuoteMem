@@ -97,6 +97,28 @@ def _read_unit_call(
     return control, value
 
 
+def spent_window(writer: Writer, owner_run_id: str, *, elapsed_ms: int, now: int) -> bool:
+    """Whether an extraction used a full call window while this process was working.
+
+    A moved wall clock or a restart just before expiry cannot prove an unanswered send.
+    The caller separately checks for stored replies and commits.
+    """
+    owner = _owner(writer, owner_run_id)
+    for _, context in writer.find_logical_candidates(owner_run_id, "decision_set"):
+        if not isinstance(context, ExtractContextV2):
+            continue
+        key = unit_call_key(owner["scope_id"], owner_run_id, context.unit.unit_no, 0)
+        found = _read_unit_call(writer, owner, key, None)
+        if found is None:
+            continue
+        _, call = found
+        if (call.source_attempt == owner["attempt"] and call.attempts_reserved
+                and call.ended is None and now >= call.deadline_at
+                and elapsed_ms >= call.deadline_at - call.started_at):
+            return True
+    return False
+
+
 def unit_calls_started(writer: Writer, owner_run_id: str, unit_no: int) -> int:
     """Count the unit's logical calls that hold a durable allowance (0 to 2).
 

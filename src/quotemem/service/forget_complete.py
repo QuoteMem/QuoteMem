@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 import time
+from bisect import bisect_right
 from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence, Set
 from dataclasses import dataclass, field, replace
@@ -20,7 +21,7 @@ from quotemem.core.errors import QuoteMemError
 from quotemem.core.forget import TopicSearchV1
 from quotemem.core.forget_consent import VOTE_ASKED, VOTE_NOT_ASKED, VOTE_PART, ItemRef
 from quotemem.core.forget_left import mail_domains, taken_codes, user_verb
-from quotemem.core.forget_match import only_joins
+from quotemem.core.forget_match import negated, only_joins
 from quotemem.core.forget_outcome import MEMORY_HEAD, Reading, Requested
 from quotemem.core.forget_reword import (
     LIST_JOINS,
@@ -33,14 +34,15 @@ from quotemem.core.forget_reword import (
 )
 from quotemem.core.forget_state import MAX_RESTATING_SPANS
 from quotemem.core.placement import Says, Words
-from quotemem.core.privacy import fact_terms
-from quotemem.core.recall_agent import GENERIC, STOP, asked_terms, request_sentences
+from quotemem.core.privacy import clause_pieces, fact_terms
+from quotemem.core.recall_agent import FACT_TERMS, GENERIC, STOP, asked_terms, request_sentences
+from quotemem.core.relearn import another_owner, other_person
 from quotemem.core.request_budget import current_budget
 from quotemem.core.run_inputs import MESSAGE_ROLE_USER
 from quotemem.core.statement import statement_digest, token_contained, token_seq, token_spans
-from quotemem.decide.policy import even, verdict
+from quotemem.decide.policy import even, one_mind, verdict
 from quotemem.forget.account import staying
-from quotemem.forget.coverage import Readings, decided_texts, planned_sources
+from quotemem.forget.coverage import Readings, decided_texts, planned_sources, shared_descriptions
 from quotemem.forget.effect import MAX_EFFECTS, Effect
 from quotemem.forget.footprint import read_words
 from quotemem.forget.guard import contrast_cut
@@ -52,13 +54,14 @@ from quotemem.forget.request_record import (
     NOTHING_MATCHED,
     REWORD,
     SENTENCE_ONLY,
+    UNCHECKED,
     UNFINISHED,
     WHOLE,
     LeftOpen,
     UnitV1,
     left_span,
 )
-from quotemem.forget.source_context import as_shown, in_place
+from quotemem.forget.source_context import as_shown, in_place, paired_loss, single_span
 from quotemem.forget.units import (
     effect_key,
     effects,
@@ -78,8 +81,9 @@ from quotemem.forget_kernel.views import (
     numeric_cover,
 )
 from quotemem.service.forget_after import Found, memory_left, message_left
-from quotemem.service.forget_evidence import scope_parts, told_order
+from quotemem.service.forget_evidence import direct_answers, scope_parts, told_order
 from quotemem.service.forget_parts import by_message_part, meets
+from quotemem.store.forget_admission import reply_assertion
 
 if TYPE_CHECKING:
     from quotemem.core.forget_consent import EffectAnswer
@@ -297,11 +301,18 @@ class ScopeReader:
     after: int | None = None
 
     def messages(self, scope: ScopeV1, record: ForgetRequestV1, *,
-                 asking: set[str] | None = None) -> tuple[Row, ...]:
-        """Read original turns and collect the request's evidence ids in ``asking``."""
+                 asking: set[str] | None = None,
+                 replies: dict[str, set[str]] | None = None) -> tuple[Row, ...]:
+        """Read original turns and identify direct answers before clipping the conversation."""
         now = self.clock()
         with self.writer.write_scope():
             parts = scope_parts(self.writer, scope.scope_kind, scope.scope_id)
+            if replies:
+                turns = list(parts)
+                for sources, answer in direct_answers(turns, set(replies)):
+                    for ref in sources:
+                        replies[ref].add(str(answer["object_id"]))
+                parts = iter(turns)
             eligible = _eligible(parts, record, self.reach, now, asking)
             return tuple(message_rows(sorted(
                 (part for part in eligible if self.after is None
@@ -413,7 +424,14 @@ class ScopeReader:
         messages = self.messages(scope, record)
         for message in messages:
             ruled_out: OutcomeRow | None = None
+            starts: list[int] = []
+            seen: set[int] = set()
             for hit in _message_hits(message, values, phrases, selected):
+                if not starts:
+                    starts = [low for low, _ in _contexts(message)]
+                sentence = bisect_right(starts, hit.start)
+                if sentence in seen:
+                    continue
                 if ((matches := hit.sources(message)) and not _covered(matches, declined)
                         and (hit.target in phrases or hit.target not in values
                              or not _covered(matches, other))):
@@ -425,21 +443,23 @@ class ScopeReader:
                         ruled_out = replace(witness, reason=VOTE_NOT_ASKED)
                         continue
                     left.append(witness)
-                    break
-            else:
-                if ruled_out:
-                    left.append(ruled_out)
-        # Beside a change that the votes agreed on, others have read what tells its value again
-        # (`complete`). A person's pick has none, so the reply names those sentences. A memory
-        # that was asked for in part tells more than was asked: its text leads nowhere.
+                    seen.add(sentence)
+            if ruled_out and not seen:
+                left.append(ruled_out)
+        # A pick has no independent reading of the sentences that share its words.
+        # A literal match already accounts for its own sentence.
         if lost := _lost([u for u in selected
                           if verdict(u.votes) not in (VOTE_ASKED, VOTE_PART)], before):
             unquoted = _unquoted(messages, _may_tell(lost), (
                 *(span for row in pool for span in row.quotes),
                 *(span for unit in record.units if unit.row not in changed
                   for span in unit.sources)))
-            left += (message_left(places[0].evidence_id, "", places[0])
-                     for places in dict.fromkeys(chain(*_echoes(lost, unquoted).values())))
+            hits = by_message_part(row.span for row in left if row.span)
+            for places in dict.fromkeys(chain(*_echoes(lost, unquoted).values())):
+                if not any(meets(s, hits.get(s.evidence_id, ())) for s in places):
+                    first = places[0]
+                    left.append(replace(message_left(first.evidence_id, "", first),
+                                        reason=UNCHECKED))
         return Found(left=tuple(left), stop=UNFINISHED if unfinished else None)
 
 
@@ -596,6 +616,63 @@ def _source_changes(
                                            after or None, hit.target, whole)
 
 
+def _affirmed_pair(text: str, name: Occurrence, description: Occurrence) -> bool:
+    """Both values belong to the same assertion, with no intervening change of owner."""
+    last = max((name, description), key=lambda hit: hit.start)
+    if (negated(text) or other_person(text, token_seq(text))
+            or another_owner(text, last.start, last.end, f"{name.target} {description.target}")):
+        return False
+    # A local denial must have its own object and end before the next
+    # phrase. A denial after both values says nothing about either.
+    words = Words(text)
+    denied = None
+    for at, (_, start, end) in enumerate(words.tokens):
+        if at in words.denials:
+            denied = at
+        if denied is None:
+            continue
+        if any(start < hit.end and hit.start < end for hit in (name, description)):
+            return False
+        if words.lead[at] < at and any(words.stems[denied + 1:words.lead[at]]):
+            denied = None
+    return True
+
+
+def _answer_copies(
+    messages: Sequence[Row], descriptions: Sequence[tuple[str, str, str]],
+    replies: Mapping[str, set[str]], settled: Sequence[UnitV1],
+) -> Iterator[SourceChange]:
+    """Offer a copied name and description together, less any settled name cut."""
+    for key, name, common in descriptions:
+        names = [s for u in settled if u.item is None and u.now and fold(u.now) == fold(name)
+                 for s in u.sources if s.evidence_id in replies[key]]
+        bounds = _content(common)
+        if not bounds or len(_words(common)) < 2:
+            continue
+        value = common[bounds[0]:bounds[1]]
+        for row in messages:
+            if not any(ref in replies[key] for _, ref in row.parts):
+                continue
+            for change in _source_changes((row,), (value,), (), (), ()):
+                text = change.now
+                if len(clause_pieces(text)) != 1 or not reply_assertion(text):
+                    continue
+                hits = list(occurrences(text, (name,)))
+                matches = list(occurrences(text, (value,)))
+                if (len(hits) != 1 or len(matches) != 1
+                        or not _affirmed_pair(text, hits[0], matches[0])):
+                    continue
+                if any(meets(s, names) for s in change.context):
+                    yield change
+                elif len(change.sources) == 1 and (span := single_span(change.context)) is not None:
+                    start = span.byte_start + len(text[:hits[0].start].encode())
+                    end = span.byte_start + len(text[:hits[0].end].encode())
+                    found = span.model_copy(update={"byte_start": start, "byte_end": end})
+                    cuts = tuple(sorted((*change.sources, found), key=lambda s: s.byte_start))
+                    if loss := paired_loss(text, span, cuts):
+                        yield SourceChange(cuts, loss[0], text, loss[1], context=change.context)
+
+
 def _content(text: str) -> tuple[int, int] | None:
     """From the first content word of a text to its last; None where nothing but words that
     join two clauses is left."""
@@ -708,11 +785,9 @@ def voted_citations(
     used = [s for u in (*units, *extra.reviewed) if u.item is None or u.n in going
             for s in u.sources]
     number = max((u.n for u in (*units, *extra.reviewed)), default=0)
-    room = MAX_UNITS - len(units) - len(extra.units) - len(extra.disputed)
     added: list[UnitV1] = []
     shown: list[Effect] = []
     answers = dict(extra.answers)
-    crowded: list[QuoteSpanV1] = []
     for unit in units:
         if (unit.n in going or unit.row in held or unit.protected or unit.choosable
                 or not unit.item or not readings.cited_part(unit)):
@@ -732,9 +807,6 @@ def voted_citations(
             votes = clauses.get(question.memory_id, ())
             if verdict(votes) != VOTE_ASKED:
                 continue
-            if number >= MAX_UNITS or len(added) >= room:
-                crowded.append(span)
-                continue
             number += 1
             source = SourceChange((span,), text, text, None).unit(number)
             key = effect_key(source)
@@ -746,8 +818,7 @@ def voted_citations(
             answers[key] = votes
             used.append(span)
     return replace(extra, units=(*extra.units, *added), reviewed=(*extra.reviewed, *added),
-                   shown=(*extra.shown, *shown), answers=answers,
-                   left_open=extra.left_open.joined(LeftOpen(tuple(map(left_span, crowded)))))
+                   shown=(*extra.shown, *shown), answers=answers)
 
 
 def preview_names(
@@ -959,6 +1030,25 @@ def _unquoted(
     return found
 
 
+def _filtered(
+    messages: Sequence[Row], cited: Sequence[QuoteSpanV1], considered: Iterable[QuoteSpanV1],
+) -> TopicSearchV1 | None:
+    """Count unquoted statements outside the review without nominating them for removal."""
+    quotes, shown = by_message_part(cited), by_message_part(considered)
+    checked = skipped = 0
+    for message in messages:
+        for low, high in _contexts(message):
+            spans = Occurrence("", low, high).sources(message)
+            if not spans or any(meets(s, quotes.get(s.evidence_id, ())) for s in spans):
+                continue
+            if any(meets(s, shown.get(s.evidence_id, ())) for s in spans):
+                checked += 1
+            elif len(asked_terms(message.text[low:high])) >= FACT_TERMS:
+                skipped += 1
+    return TopicSearchV1(checked=checked, remaining=skipped, near=False,
+                         stopped="filtered") if skipped else None
+
+
 def _lost(units: Sequence[UnitV1], rows: Mapping[str, CandidateRow]) -> tuple[str, ...]:
     """What the changes take, as the memories say it and, where one goes whole, as its quotes
     do: a message can be in another language than its memory."""
@@ -1077,6 +1167,7 @@ def complete(
     build: Callable[[Sequence[str], Sequence[str]], Sequence[UnitV1]],
     apart: Set[str] = frozenset(), judged: Sequence[QuoteSpanV1] = (),
     past: Sequence[QuoteSpanV1] = (), unread: Sequence[QuoteSpanV1] = (),
+    primary: Readings | None = None, withheld: Sequence[QuoteSpanV1] = (),
 ) -> Supplement:
     """Expand a settled proposal to a fixed point, without retrying a refused effect.
 
@@ -1096,11 +1187,17 @@ def complete(
         return nothing
     history = reader.history(scope)
     asking: set[str] = set()
-    messages = reader.messages(scope, record, asking=asking)
     pool = {key: row for key, row in pool.items() if reader.fresh(key, history)}
-    missing = _missing(phrases, pool, history, messages)
     settled = [u for u in units if u.n in going and not u.protected and
                verdict(answers.get(effect_key(u), ())) == VOTE_ASKED]
+    descriptions: list[tuple[str, str, str]] = []
+    if primary and primary.whole_subject(record):
+        wholes = (u for u in settled if u.change == WHOLE
+                  and one_mind(answers.get(effect_key(u), ()), VOTE_ASKED))
+        descriptions = list(shared_descriptions(wholes, primary, pool, withheld))
+    replies: dict[str, set[str]] = {key: set() for key, _, _ in descriptions}
+    messages = reader.messages(scope, record, asking=asking, replies=replies)
+    missing = _missing(phrases, pool, history, messages)
     seen = {u.row for u in units}
     # A smaller, different edit may cover a second value left by the first.
     seen -= {u.row for u in settled if u.after and any(occurrences(u.after, phrases))}
@@ -1162,7 +1259,9 @@ def complete(
     # A vote on a fragment cannot settle the sentence across a storage boundary.
     nominated = by_message_part((*judged, *unread, *close.places))
     waiting = set(unread).intersection(judged)
-    deferred: list[SourceChange] = []
+    copies = tuple(_answer_copies(messages, descriptions, replies, settled))
+    deferred = [change for change in copies
+                if not any(meets(s, cited) or meets(s, withheld) for s in change.sources)]
     for message in messages:
         if (len(message.parts) < 2 and not waiting
                 or not any(ref in nominated for _, ref in message.parts)):
@@ -1410,6 +1509,16 @@ def complete(
         batch.append((unit, Effect(effect_key(unit), change.now, change.after)))
     vote(batch)
 
+    if not search and changed:
+        search = _filtered(messages, (*cited, *unread, *unread_spans), chain(
+            judged, planned,
+            (s for unit in reviewed for s in unit.sources)))
+
+    # Refusing a cut leaves the copied value readable. The receipt checks
+    # the actual bytes again after all approved changes have been applied.
+    copied = tuple(left_span(span) for copy in copies for span in copy.sources
+                   if not _covered((span,), accepted))
+    found_open = found_open.joined(LeftOpen(copied, given=copied))
     # A thing the request names beside others and that is nowhere has no place to show.
     absent = LeftOpen(stop=NOTHING_MATCHED if (going or fresh) and missing else None)
     counted = [unit for unit in fresh if unit.protected]

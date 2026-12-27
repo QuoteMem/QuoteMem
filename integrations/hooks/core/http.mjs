@@ -5,11 +5,11 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 
 import { ensureService, refused, replaceOlder } from './autostart.mjs';
-import { CLIENT_HEADER } from './config.mjs';
+import { CLIENT_HEADER, datasetName } from './config.mjs';
 import { checkListener, listenerConnection, onThisComputer, requestOn } from './listener.mjs';
 import { GENERATION_HEADER, noteGeneration } from './history-kept.mjs';
 import { declaredHeaders, leaving, noteLeftOut, noteSecrets, SECRETS_HEADER } from './secrets.mjs';
-import { serviceToken } from './token.mjs';
+import { currentStore, serviceToken } from './token.mjs';
 
 export { checkListener, listenerConnection, listenerProof, onThisComputer, pinnedUrl, requestOn } from './listener.mjs';
 
@@ -94,20 +94,30 @@ function startOnRefusal(settings, error) {
   return error;
 }
 
+function forStore(settings, verdict) {
+  if (!verdict.ok || currentStore(settings)) return verdict;
+  return { ok: false, kind: 'foreign', why: 'the selected data folder has changed stores' };
+}
+
+/** Redacting a dataset name would select a different store. In that case nothing leaves. */
+export function remoteBody(body) {
+  const dataset = datasetName(body?.user_id);
+  return dataset !== null && leaving(dataset).kinds.length ? null : leaving(body);
+}
+
 /**
  * POST a JSON body to `settings.url + route`.
+ * A private dataset name on a remote request gives a local 400 (private_dataset).
+ * No network attempt is made. A queued save waits for its original user.
  * @param {object} [headers] - extra request headers (e.g. `prefer`).
- * @returns {Promise<{status: number, data: any, retryAfter: string|undefined,
- *   forgets: string|undefined, request: string|undefined}>} `forgets`: the answer's
+ * @returns {Promise<{status: number, data: any, retryAfter?: string,
+ *   forgets?: string, request?: string}>} `forgets`: the answer's
  *   x-quotemem-forgets header (a Search answer's: whether its user has a forget on record);
  *   `request`: the id of the request in the service's log. Rejects on a transport error or
  *   when `signal` aborts. The error's `sent`: the request may have reached the service, which
  *   may still be answering it (requestOn).
  */
 export async function postJson(settings, route, body, signal, headers = {}) {
-  // A service on this computer that was started on demand creates its
-  // token on its first start: read it once it exists.
-  if (!settings.token && settings.localService) settings.token = serviceToken(process.env, settings.localService);
   try {
     return await postOnce(settings, route, body, signal, headers);
   } catch (error) {
@@ -132,7 +142,7 @@ export async function checkedGet(settings, route, { timeoutMs = 3000, headersOnl
   const connection = onThisComputer(settings.url) ? listenerConnection(settings.url) : null;
   try {
     const signal = AbortSignal.timeout(timeoutMs);
-    const verdict = await checkListener(settings, { connection, signal });
+    const verdict = forStore(settings, await checkListener(settings, { connection, signal }));
     if (!verdict.ok) return { verdict };
     try {
       const answer = await requestOn(connection, verdict.url + route, {
@@ -206,7 +216,6 @@ export function prepareHistory(settings) {
 }
 
 export async function postHistory(settings, texts, signal) {
-  const local = { ...settings, localService: null };
   const body = { user_id: settings.userId, texts };
   const route = '/agent/history';
   const pending = upcoming.get(settings);
@@ -214,9 +223,12 @@ export async function postHistory(settings, texts, signal) {
     upcoming.delete(settings);
     clearTimeout(pending.expiry);
     const verdict = await pending.proof;
-    if (verdict?.ok && !signal.aborted && pending.url === local.url && pending.token === local.token) {
+    if (verdict?.ok && !signal.aborted && pending.url === settings.url
+        && pending.token === settings.token) {
       try {
-        return await postOnce(local, route, body, signal, {}, { connection: pending.connection, verdict });
+        return await postOnce(settings, route, body, signal, {}, {
+          connection: pending.connection, verdict,
+        });
       } catch (error) {
         if (error?.code !== 'ELISTENER_CLOSED') throw error;
       }
@@ -224,10 +236,15 @@ export async function postHistory(settings, texts, signal) {
       pending.connection.close();
     }
   }
-  return postJson(local, route, body, signal);
+  return postJson(settings, route, body, signal);
 }
 
-async function postOnce(settings, route, body, signal, headers, prepared = null) {
+async function postOnce(sender, route, body, signal, headers, prepared = null) {
+  // History checks never start the service or pick up a new token.
+  const settings = route === '/agent/history' ? { ...sender, localService: null } : sender;
+  if (!settings.token && settings.localService) {
+    settings.token = serviceToken(process.env, settings.localService);
+  }
   let base = settings.url;
   // A service on this computer gets a request only once the program on its
   // port proved it holds the token, at the address it checked (pinnedUrl:
@@ -237,7 +254,8 @@ async function postOnce(settings, route, body, signal, headers, prepared = null)
   const connection = prepared?.connection ?? (onThisComputer(settings.url) ? listenerConnection(settings.url) : null);
   try {
     if (connection) {
-      const verdict = prepared?.verdict ?? await checkListener(settings, { signal, connection });
+      const proof = prepared?.verdict ?? await checkListener(settings, { signal, connection });
+      const verdict = forStore(sender, proof);
       // Nothing listens: no request is sent; the refusal is this call's own.
       if (verdict.refused) throw startOnRefusal(settings, verdict.refused);
       if (!verdict.ok) throw listenerRefusal(settings, verdict);
@@ -249,9 +267,10 @@ async function postOnce(settings, route, body, signal, headers, prepared = null)
     let sent = body;
     if (!connection) {
       delete said[SECRETS_HEADER];
-      const words = leaving(body);
+      const words = remoteBody(body);
+      if (!words || words.kinds.length) noteLeftOut(settings);
+      if (!words) return { status: 400, data: { code: 'private_dataset' } };
       sent = words.body;
-      if (words.kinds.length > 0) noteLeftOut(settings);
     }
     let answer;
     try {

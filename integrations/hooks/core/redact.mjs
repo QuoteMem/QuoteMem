@@ -68,6 +68,7 @@ const readings = (step, classes) => TABLE.forms.filter((form) => form.step === s
 
 const STATED = readings('stated');
 const VALUES = [...STATED, ...readings('loose')];
+const UNLABELLED = STATED.filter(({ form }) => !form.labels.length);
 const NUMBERS = readings('number');
 const TOKENS = readings('token');
 
@@ -143,9 +144,19 @@ function bared(value) {
   return chars.slice(start, end).join('');
 }
 
-const VARIABLE = /^\$\{[A-Z_][A-Z0-9_]*\}$/;
-const PLAIN = /^[A-Za-z][a-z]{0,6}$/;
-const GOES_ON = /[ \t]+[A-Za-z]/y;
+const VARIABLE = compiled(`^(?:${TABLE.valueChecks.variable})$`);
+const BARE_VARIABLE = compiled('^' + TABLE.valueChecks.bareVariable);
+const variable = (value, bare) => (bare ? BARE_VARIABLE : VARIABLE).test(value);
+const EXPRESSION = compiled(TABLE.valueChecks.expression, 'y');
+const PROSE = compiled(TABLE.valueChecks.prose, 'y');
+const ANNOTATION = compiled(TABLE.valueChecks.type, 'y');
+const TYPED_LABEL = compiled(TABLE.valueChecks.typedLabel);
+const SHELL_OR_CALL = compiled(TABLE.valueChecks.shellOrCall, 'y');
+const BINDING = compiled(TABLE.valueChecks.binding);
+const ASSIGN = compiled(TABLE.valueChecks.assign);
+const EARLIER_FIELD = compiled(TABLE.valueChecks.field);
+const AFTER_OWNER = compiled(TABLE.valueChecks.owner);
+const AMOUNT = compiled(`^(?:${TABLE.valueChecks.amount})$`);
 
 function luhn(number) {
   let sum = 0;
@@ -182,9 +193,20 @@ function random(value) {
 const CHECKS = {
   // A value after a label is not the name of a variable (`${API_KEY}`), nor, without quotation
   // marks (`bare`), the first word of ordinary text: "password: what do I use".
-  value: (value, text, end, bare) => {
-    GOES_ON.lastIndex = end;
-    return !(VARIABLE.test(value) || (bare && PLAIN.test(value) && GOES_ON.test(text)));
+  value: (value, text, end, bare, label) => {
+    const start = end - value.length;
+    const before = text.slice(label, start);
+    if (variable(value, bare) || EARLIER_FIELD.test(before)) return false;
+    if (!bare) return true;
+    if (AMOUNT.test(value) && AFTER_OWNER.test(before)) return false;
+    if (matchAt(PROSE, text, start)) return false;
+    if (matchAt(ANNOTATION, text, start)
+        && TYPED_LABEL.test(text.slice(Math.max(0, label - 1), start))) return false;
+    if (matchAt(EXPRESSION, text, start)) {
+      return !BINDING.test(text.slice(Math.max(0, start - 32), start));
+    }
+    return !(matchAt(SHELL_OR_CALL, text, start)
+      && ASSIGN.test(text.slice(Math.max(0, start - 32), start)));
   },
   prc_id: prcId,
   random,
@@ -206,9 +228,9 @@ function cardEnd(text, start, end) {
 
 // Where the value ends that a pattern matched from `start` to `end`; `start` when it is none.
 // One without quotation marks (`bare`) does not hold the full stop of its sentence.
-function valueEnd(check, value, text, start, end, bare) {
+function valueEnd(check, value, text, start, end, bare, label) {
   if (check === 'luhn') return cardEnd(text, start, end);
-  if (check && !CHECKS[check](value, text, end, bare)) return start;
+  if (check && !CHECKS[check](value, text, end, bare, label)) return start;
   return check === 'value' && bare && end > start + 1 && '.。'.includes(text[end - 1])
     ? end - 1 : end;
 }
@@ -219,15 +241,71 @@ const matchAt = (pattern, text, at) => {
   return pattern.exec(text);
 };
 
+const whole = (pattern, flags = '') => compiled(`^(?:${pattern})$`, flags);
+const CELL = whole(TABLE.columns.cell, 'd');
+const LAST_CELL = whole(TABLE.columns.lastCell, 'd');
+const DIVIDER = whole(TABLE.columns.divider);
+const FIELD_VALUE = whole(TABLE.columns.value);
+const ROW_VALUE = whole(`[ \\t]*${TABLE.columns.value}[ \\t\\r]*`);
+
+// A header applies to rows of the same width. Without a ruler a value needs a shape.
+function columns(read, text, found) {
+  if (!text.includes('\n')) return;
+  for (const separator of TABLE.columns.separators) {
+    if (!text.includes(separator)) continue;
+    let offset = 0;
+    let width = 0;
+    const positions = new Set();
+    let ruled = false;
+    for (const line of text.split('\n')) {
+      let cursor = offset;
+      offset += line.length + 1;
+      const cells = line.split(separator);
+      if (cells.length !== width || cells.length < 2) positions.clear();
+      if (cells.length < 2) continue;
+      if (!positions.size) {
+        if (line.includes(SECRET) || cells.some((s) => ROW_VALUE.test(s))) continue;
+        cells.forEach((raw, index) => {
+          if (matchAt(read.search(), raw, 0)) positions.add(index);
+        });
+        width = cells.length;
+        ruled = false;
+        continue;
+      }
+      if (separator === '|' && line.includes('-')
+          && cells.every((s) => !/[^ \t\r]/.test(s) || DIVIDER.test(s))) {
+        ruled = true;
+        continue;
+      }
+      for (const [index, raw] of cells.entries()) {
+        const at = cursor;
+        cursor += raw.length + 1;
+        if (!positions.has(index)) continue;
+        const last = !ruled && index === width - 1;
+        const match = (last ? LAST_CELL : CELL).exec(raw);
+        if (!match) continue;
+        const group = match.findIndex((v, i) => i > 0 && v !== undefined);
+        const value = match[group];
+        const bare = group === 3;
+        if (!ruled && !(last && bare) && !FIELD_VALUE.test(value)) continue;
+        if (variable(value, bare) || (bare && matchAt(EXPRESSION, value, 0))) continue;
+        const start = at + match.indices[group][0];
+        found.push({ form: read.form, start, end: start + value.length });
+      }
+    }
+  }
+}
+
 // What the forms find in a text, form by form, as {form, start, end}. The value of a match is
 // its first group that matched, else the whole match; the second group is one without
 // quotation marks.
 function hits(reads, text) {
-  let [label, enough, small] = [];
+  let [enough, small] = [];
+  const active = (reads === VALUES || reads === STATED) && !holdsLabel(text)
+    ? UNLABELLED : reads;
   const told = new Map();
   const holds = ({ form: { needs }, labels, words }) => {
     if (needs === 'label') {
-      if (!(label ??= holdsLabel(text))) return false;
       if (!told.has(labels)) told.set(labels, inText(words, small ??= folded(text)));
       return told.get(labels);
     }
@@ -240,12 +318,16 @@ function hits(reads, text) {
   const value = (form, match) => {
     const group = Math.max(0, match.findIndex((part, index) => index > 0 && part !== undefined));
     const [start, stop] = match.indices[group];
-    const end = valueEnd(form.check, match[group], text, start, stop, group === 2);
+    const end = valueEnd(form.check, match[group], text, start, stop, group === 2, match.index);
     return { form, start, end };
   };
-  for (const read of reads) {
+  for (const read of active) {
     if (!holds(read)) continue;
     const { form, search, behind } = read;
+    if (form.check === 'column') {
+      columns(read, text, found);
+      continue;
+    }
     if (form.labels.length && behind()) labels.push(read);
     const next = (at) => ((form.labels.length ? null : behind()) && (matchAt(behind(), text, at)
       ?? (text[at] === ' ' ? matchAt(behind(), text, at + 1) : null)))
@@ -471,12 +553,13 @@ export const KEY_STARTS = [...new Set(STATED.filter(({ form }) => form.kind === 
   && Array.isArray(form.needs)).flatMap(({ form }) => form.needs))];
 
 /**
- * Whether a text states a key of a known form, or a value after a label that is no ordinary word
- * (quotemem.core.privacy_rule.stated).
+ * Whether a message can give away a credential in another message of this chat.
+ * A queue may already hold a marker in the field. A marker alone can be a card.
  * @param {string} text
  * @returns {boolean}
  */
-export const statesSecret = (text) => hits(STATED, readFrom(text)).length > 0;
+export const statesSecret = (text) => (text.includes(MARKS.secret) && holdsLabel(text))
+  || hits(VALUES, readFrom(text)).length > 0;
 
 /**
  * A text with the mark of its group in place of each value of the groups.

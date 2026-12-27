@@ -14,7 +14,9 @@ in the failed call's own form with fixed text, whose answer is thrown away.
 A refused key (401, 403) and a host that was not reached are judged the same way: a gateway
 may refuse one message for its words and answer all others. A rate limit (429) may let the
 small control question pass and refuse the large call, and it passes within minutes: it
-counts as an outage for the owner's first ``RATE_LIMIT_PAUSES`` pauses of that kind. No
+counts as an outage for the owner's first ``RATE_LIMIT_PAUSES`` pauses of that kind.
+An extraction with another saved input behind it gets its usual unit tries instead if the
+control succeeds. Its unread messages can then wait separately for their next turn. No
 control question is asked for a reply that was given but cut short, nor for a malformed
 label or review reply: each has an end of its own. A form that no owner waits for has no
 control question.
@@ -213,12 +215,15 @@ class ProviderWatch:
 
     Args:
         authorize: Rechecks the invocation and its lease before every control question.
-        pauses: The owner's pauses, the latest last; after an outage the first call asks first.
+        pauses: The owner's pauses, the latest last. After an outage the first call asks first.
+        queued: Whether another saved message waits behind this owner.
     """
 
     def __init__(self, authorize: Callable[[], None],
-                 pauses: Sequence[SessionProviderFailureResultIndexV1] = ()) -> None:
+                 pauses: Sequence[SessionProviderFailureResultIndexV1] = (), *,
+                 queued: Callable[[], bool] | None = None) -> None:
         self._authorize = authorize
+        self._queued = queued
         self._context = contextvars.copy_context()
         self._owner = current_budget()
         self._lock = threading.Lock()
@@ -232,6 +237,7 @@ class ProviderWatch:
         """The forms asked first: a provider that answered in one may be unable to in another."""
         self._out: ProviderError | None = None
         self._replied = self._answered = 0.0
+        self._answered_schema: str | None = None
 
     def over(self, provider: StructuredInferenceProvider) -> StructuredInferenceProvider:
         """The provider with every missing answer judged by this watch."""
@@ -264,7 +270,11 @@ class ProviderWatch:
         with self._lock:
             if self._out is None and (self._answered if malformed else self._replied) <= began:
                 self._ask(provider, control, malformed=malformed)
-            return self._out is not None or self.limited(error)
+            return self._out is not None or self.limited(error) and not (
+                self._answered_schema == request.schema_id == EXTRACT_V12_SCHEMA_ID
+                and self._answered > began
+                and self._queued is not None and self._queued()
+            )
 
     def limited(self, error: ProviderError) -> bool:
         """Whether a call failed for a rate limit that has not lasted ``RATE_LIMIT_PAUSES``
@@ -294,6 +304,7 @@ class ProviderWatch:
                 return
         else:
             self._answered = time.monotonic()
+            self._answered_schema = control.schema_id
         self._replied = time.monotonic()
 
     def _send(self, provider: StructuredInferenceProvider, control: InferenceRequest) -> None:

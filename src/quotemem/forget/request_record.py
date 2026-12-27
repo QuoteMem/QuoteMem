@@ -542,6 +542,8 @@ class TopicProgressV1(_Frozen):
                          Field(exclude_if=_absent)] = ()
     """The sentences they were shown and did not name, where a search left some."""
     search: TopicSearchV1 | None = None
+    unplaced: bool = Field(default=False, exclude_if=lambda value: not value)
+    """Some words of the request could not be linked to a decision."""
 
 
 def searched(topic: TopicProgressV1 | None,

@@ -35,6 +35,7 @@
   {
     "software": "claude",
     "title": "Claude",
+    "fallback_text": "content",
     "attached_text": "attachments[].extracted_content",
     "file_list": "manifest.json",
     "reading": {

@@ -606,7 +606,7 @@ export function createRealWorld(stage, { choice = initial, positions = [], peopl
     if (choice.site && !sub.body.homed) { return; }
     sub.inner.parent.getWorldPosition(spot);
     if (!asking && (!sub.stood || spot.distanceTo(sub.stood) > 0.2 * M)) {
-      const y = env.twin.under(spot); asking = true;
+      const y = env.twin.under(spot, sub.slope ??= { x: 0, z: 0 }); asking = true;
       if (choice.site && !sub.stood) {
         if (y == null) { noRoom(); return; }
         sub.inner.position.y = y * M;
@@ -616,7 +616,7 @@ export function createRealWorld(stage, { choice = initial, positions = [], peopl
       }
       if (y !== undefined) { sub.stood = spot.clone(); sub.floor = (y || 0) * M; }
     }
-    sub.inner.position.y += ((sub.floor || 0) - sub.inner.position.y) * 0.3;
+    if (sub.stood) { settleFloor(sub, sub.floor + riseAt(sub, sub.stood), 0.3); }
   }
   function act(sub, name, once) {
     const a = sub.actions && sub.actions[name];
@@ -717,8 +717,11 @@ export function createRealWorld(stage, { choice = initial, positions = [], peopl
     sub.object.position.copy(sub.ent.pos);
   }
   // where one is drawn, for its feet (real-feet.js); none is held where motion is reduced
-  function foothold({ object, inner }, reduced) {
-    return reduced ? null : { x: object.position.x / M, y: inner.position.y / M, z: object.position.z / M, yaw: inner.rotation.y };
+  function foothold({ object, inner, slope }, reduced) {
+    return reduced ? null : {
+      x: object.position.x / M, y: inner.position.y / M, z: object.position.z / M,
+      yaw: inner.rotation.y, slope,
+    };
   }
 
   /* a pet spoken to: it lifts its head toward its partner and wags its tail (lazily otherwise) */
@@ -772,9 +775,22 @@ export function createRealWorld(stage, { choice = initial, positions = [], peopl
     }
   }
   // the town's own floor under its feet, wherever it walks
+  function riseAt(sub, from) {
+    if (!from || !sub.slope) { return 0; }
+    const at = sub.object.position, x = at.x - from.x, z = at.z - from.z;
+    if (Math.hypot(x, z) > 0.5 * M) { return 0; }
+    return x * sub.slope.x + z * sub.slope.z;
+  }
+  // Follow the slope immediately. Ease only a change between two samples.
+  function settleFloor(sub, target, share) {
+    const y = sub.inner.position.y + riseAt(sub, sub.lastFloor);
+    sub.inner.position.y = y + share * (target - y);
+    if (sub.slope) { (sub.lastFloor ??= new THREE.Vector3()).copy(sub.object.position); }
+  }
   function onFloor(sub, share = 1) {
-    const at = sub.object.position; const y = city.floor(at.x / M, at.z / M) * M;
-    sub.floor = y; sub.inner.position.y += (y - sub.inner.position.y) * share;
+    const at = sub.object.position;
+    if (env.twin) { sub.slope ??= { x: 0, z: 0 }; }
+    settleFloor(sub, city.floor(at.x / M, at.z / M, sub.slope) * M, share);
   }
   // one subject's body for this frame, where it stands: its clips, a pet's head, tail and legs
   function live(sub, dt, reduced, speaker) {
@@ -837,8 +853,8 @@ export function createRealWorld(stage, { choice = initial, positions = [], peopl
     camera.updateMatrixWorld();
     frustum.setFromProjectionMatrix(sight.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse));
   }
-  function inPicture({ x, z }) { // a body there, with a little room round it
-    ball.center.set(x * M, (city.floor(x, z) + 0.9) * M, z * M); ball.radius = 1.2 * M;
+  function inPicture({ x, z }, radius = 1.2) {
+    ball.center.set(x * M, (city.floor(x, z) + 0.9) * M, z * M); ball.radius = radius * M;
     return frustum.intersectsSphere(ball);
   }
   const drawn = (s) => s.inner.visible && (s.person ? s.person.visible : Boolean(s.plain));
@@ -872,7 +888,17 @@ export function createRealWorld(stage, { choice = initial, positions = [], peopl
     if (face !== null) { if (reduced) { walk.yaw = face; } else { walk.look = face; } }
     solo = { me, walk, people: [], waiting: [], held: null, y: me.inner.position.y, ring: me.ring.visible, t: 0, retry: 0 };
     const guests = subjects.filter((s) => s !== me && living(s) && s.ent.present);
-    city.prepare(walk, guests.map((s) => { const at = street.spot(s.body); return city.local(at.x, at.z); }));
+    const things = subjects.filter(s => !living(s) && s.ent.present).map(s => {
+      const p = s.object.position;
+      return { ...city.local(p.x / M, p.z / M), yaw: 0, w: s.body.reach, d: s.body.reach };
+    });
+    if (city.bodies.changed && !reduced) {
+      stage.canvas.animate({ opacity: [0, 1] }, { duration: 240, easing: "ease-out" });
+    }
+    city.prepare(walk, guests.map(s => {
+      const at = street.spot(s.body);
+      return city.local(at.x, at.z);
+    }), things);
     street.walls(createWalls(city.open, directions), city);
     loadPeople();
     backToIdle(me);
@@ -930,15 +956,18 @@ export function createRealWorld(stage, { choice = initial, positions = [], peopl
   }
   function walkFeet(out) {
     const me = subOf.get("user");
-    return out.copy(me.object.position).setY(me.inner.position.y);
+    const w = solo?.walk;
+    const offset = w ? (w.follow || 0) - (w.lift || 0) : 0;
+    return out.copy(me.object.position).setY(me.inner.position.y + offset * M);
   }
   function saveWalk(view) {
     const pose = solo?.held?.kind === "car" ? { ...solo.walk, ...(city.landing(solo.held, solo.people) || solo.before) }
-      : solo?.held?.kind === "seat" ? solo.before : solo?.walk || stopped;
+      : solo?.held?.kind === "seat" ? solo.before
+      : solo ? city.beside(solo.walk, solo.people) : stopped;
     if (pose) { lastWalk.save(pose, view); }
   }
   const city = env.city;
-  const floor = env.twin ? null : city?.floor; // a mapped place's is no finer than the ground under each of them (stand)
+  const floor = env.twin ? null : city?.floor; // the town has kerbs, a mapped place has slopes
   let tokens = 12, boost = 0;
   // Reuse a bounded set of animated rigs for the closest passers-by. They
   // live under the site, outside the graph's subjects, layout and picking.
@@ -998,11 +1027,24 @@ export function createRealWorld(stage, { choice = initial, positions = [], peopl
       if (rig.gone && !rig.shown) { rig.body.visible = rig.who.shown = false; rig.who = null; }
     }
   }
+  let checkStreet = 0;
   function streetFrame(dt) {
     const { walk, held, people } = solo;
     const elapsed = stage.reducedMotion ? 0 : dt;
     const nearby = city.updateLife(walk, people, held, elapsed);
-    const wanted = new Set(nearby.slice(0, pedestrians.length));
+    if (city.bodies.changed && (checkStreet -= dt) <= 0) {
+      checkStreet = 1;
+      look();
+      city.restoreDistant(walk, inPicture);
+    }
+    const wanted = new Set();
+    if (city.bodies.count) {
+      for (const o of nearby) { if (o.motion) { wanted.add(o); } }
+    }
+    for (const o of nearby) {
+      if (wanted.size >= pedestrians.length) { break; }
+      wanted.add(o);
+    }
     if (held?.kind === "visitor") { wanted.add(held); }
     for (const rig of pedestrians) {
       if (rig.who) { rig.gone = !wanted.delete(rig.who); }
@@ -1020,12 +1062,21 @@ export function createRealWorld(stage, { choice = initial, positions = [], peopl
       }
       const { who, body, legs } = rig; const { position, rotation } = body;
       body.visible = who.shown = true;
-      position.set(who.x, city.ground(who.x, who.z), who.z);
-      const diff = Math.atan2(Math.sin(who.yaw - rotation.y), Math.cos(who.yaw - rotation.y)); const most = WHIRL * dt;
+      if (env.twin) { rig.slope ??= { x: 0, z: 0 }; }
+      position.set(who.x, city.ground(who.x, who.z, rig.slope), who.z);
+      const u = who.motion;
+      const heading = u ? u.heading : who.yaw;
+      const diff = Math.atan2(Math.sin(heading - rotation.y), Math.cos(heading - rotation.y));
+      const most = WHIRL * dt;
       rotation.y += stage.reducedMotion ? diff : Math.min(most, Math.max(-most, diff * (1 - Math.exp(-dt * 9))));
-      if (stage.reducedMotion) { legs.rest(); } else { legs.step(elapsed, rig.gait, who.distance - rig.went); }
+      if (stage.reducedMotion || u) { legs.rest(); }
+      else { legs.step(elapsed, rig.gait, who.distance - rig.went); }
       rig.went = who.distance;
-      rig.feet.step(elapsed, legs, stage.reducedMotion ? null : { x: position.x, y: position.y, z: position.z, yaw: rotation.y }, city.ground);
+      const at = { x: position.x, y: position.y, z: position.z, yaw: rotation.y, slope: rig.slope };
+      rig.person.position.y = u ? Math.max(0, u.y - position.y) : 0;
+      rig.shadow.scale.y = rig.shadow.scale.x * (u?.grounded ? 1.9 : 1);
+      rig.feet.step(elapsed, legs, u || stage.reducedMotion ? null : at,
+        rig.slope ? null : city.ground, u);
     }
     street.passing(pedestrians.filter((rig) => rig.who && !rig.gone).map((rig) => city.world(rig.who.x, rig.who.z)));
     fadeRigs(dt);
@@ -1083,6 +1134,7 @@ export function createRealWorld(stage, { choice = initial, positions = [], peopl
       solo.held = null;
       return;
     }
+    if (walk.air) { return; }
     const obj = city.nearby(walk, people).action;
     if (!obj) { return; }
     const { kind } = obj;
@@ -1092,7 +1144,8 @@ export function createRealWorld(stage, { choice = initial, positions = [], peopl
       boost = 60;
       return;
     }
-    solo.before = { x: walk.x, z: walk.z, yaw: walk.yaw };
+    const prior = city.beside(walk, people);
+    solo.before = { x: prior.x, z: prior.z, yaw: walk.yaw };
     solo.held = obj;
     if (kind === "car") {
       city.board(obj, rider);
@@ -1167,35 +1220,29 @@ export function createRealWorld(stage, { choice = initial, positions = [], peopl
     }
     if (solo && !any) { mem.setVisible(false); }
   }
-  function walkable(x, z) {
-    return city.walkable(x, z);
-  }
-  function freeFrame(dt, elapsed, across, forward, yaw, brisk) {
+  function freeFrame(dt, elapsed, across, forward, yaw, brisk, jump = false) {
     if (dt) { now = elapsed; }
     const { me, walk, held, people } = solo;
     me.sitter?.stand();
+    if (stage.reducedMotion && city.bodies.count) { city.bodies.settle(); }
     boost = Math.max(0, boost - dt);
     if (held?.kind === "car") {
-      city.drive(held, walk, dt, across, forward, brisk, people);
+      city.drive(held, walk, dt, across, forward, brisk, people, stage.reducedMotion);
     } else if (held?.kind !== "seat") {
       const push = held ? { across: 0, forward: 0 } : { across, forward, view: yaw, run: brisk, coffee: boost > 0 };
-      walk.step(dt, me.gait, push, (x, z) => walkable(x, z) && !people.some((o) => {
-        const a = o.sub.object.position.x / M, b = o.sub.object.position.z / M;
-        // One who is coming needs a step to stop in.
-        const room = o.kind ? o.sub.body.walk.v > 0.3 ? 0.95 : 0.62 : 0.45;
-        return Math.hypot(a - x, b - z) < Math.min(room, Math.hypot(a - walk.x, b - walk.z));
-      }));
+      city.stepWalk(walk, dt, me.gait, push, people, jump && !held, stage.reducedMotion);
     }
+    streetFrame(dt);
     me.object.position.x = walk.x * M;
     me.object.position.z = walk.z * M;
     me.inner.rotation.y = walk.yaw;
-    if (env.twin) { asking = false; stand(me); }
-    else { me.inner.position.y = city.floor(walk.x, walk.z) * M; }
+    if (!walk.lift) { onFloor(me); }
+    else { me.inner.position.y = (city.floor(walk.x, walk.z) + (walk.lift || 0)) * M; }
     neighbours(dt, elapsed);
-    streetFrame(dt);
     ties(dt);
     const sits = held?.kind === "car" || held?.kind === "seat";
-    me.feet.step(stage.reducedMotion ? 0 : dt, walk.legs, foothold(me, sits || stage.reducedMotion), floor);
+    me.feet.step(stage.reducedMotion ? 0 : dt, walk.legs,
+      foothold(me, sits || walk.air || walk.support || stage.reducedMotion), floor, walk.air);
     if (held?.kind === "seat") {
       me.inner.updateWorldMatrix(true, false);
       me.sitter?.sit(me.inner.matrixWorld, { top: (held.height ?? 0.44) - me.inner.position.y / M }, 0, stage.reducedMotion ? 0 : elapsed);
@@ -1204,7 +1251,7 @@ export function createRealWorld(stage, { choice = initial, positions = [], peopl
     // did not come would stand through the roof or the bench, so there it is not drawn
     me.aboard = held?.kind === "car";
     me.object.visible = Boolean(me.sitter) || !(me.aboard || held?.kind === "seat");
-    me.contact?.meshes.forEach((o) => { o.visible = !me.aboard; });
+    me.contact?.meshes.forEach((o) => { o.visible = !me.aboard && !walk.air; });
     me.contact?.update();
     if (me.phone) { me.phone.visible = false; }
     if (!stage.reducedMotion) { me.blink?.update(elapsed); }
@@ -1237,7 +1284,8 @@ export function createRealWorld(stage, { choice = initial, positions = [], peopl
     for (const s of subjects) {
       if (s.body.homed) {
         setHome(s, s.ent.pos.copy(s.layout).add(webOffset));
-        if (s !== me) { s.stood = null; }
+        s.stood = null;
+        s.lastFloor = null;
         if (walking.includes(s)) { place(s); s.homing = true; continue; }
         s.object.position.copy(s.home);
         if (s !== me) { onFloor(s); }
@@ -1267,13 +1315,18 @@ export function createRealWorld(stage, { choice = initial, positions = [], peopl
     else {
       const floor = env.twin.under(tmpA.set(pose.x * M, 0, pose.z * M));
       if (floor == null) { return null; }
-      me.inner.position.y = me.floor = floor * M;
+      me.inner.position.y = floor * M;
     }
     street.walls(createWalls(city.open, directions), city);
     return { pose, shift: moveWeb(me, pose).setY(me.inner.position.y - y) };
   }
   function endWalk() {
     const { me, walk, y, ring } = solo;
+    if (walk.air || walk.support) {
+      const safe = city.beside(walk, solo.people);
+      walk.put(safe.x, safe.z);
+      me.inner.position.y = city.floor(walk.x, walk.z) * M;
+    }
     clearStreet();
     look();
     // Everybody turns and goes from where it stands, the farthest first; one too far off to be seen is home at once.
@@ -1292,7 +1345,7 @@ export function createRealWorld(stage, { choice = initial, positions = [], peopl
 
   // the cars between walks: whoever waits for them asks in the same steps
   function traffic(dt) {
-    if (env.twin || !city.ready) { return; }
+    if (!city.ready || (env.twin && !city.bodies.count)) { return; }
     const p = stage.controls.target;
     city.updateLife({ x: p.x / M, z: p.z / M }, folk(), null, dt, false);
   }

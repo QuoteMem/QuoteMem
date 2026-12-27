@@ -25,6 +25,7 @@ tombstones say (`ForgetValuesV1.with_message`, `went_with_message`).
 
 from __future__ import annotations
 
+import secrets
 import struct
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -80,7 +81,8 @@ def _binding(scope: str, worker: str) -> bytes:
 
 def freeze_gates(seal: WithheldSeal, scope: str, worker: str,
                  stones: Mapping[tuple[str, str], str], created: set[str],
-                 forms: Mapping[str, FormIndexV1 | None]) -> SealedBytesV1 | None:
+                 forms: Mapping[str, FormIndexV1 | None], *,
+                 asked_at: int | None = None) -> SealedBytesV1 | None:
     """Freeze only the indexes that this transaction is about to install."""
     indexes: dict[str, FormIndexV1] = {}
     gates = _ACTIVE.get() or {}
@@ -91,7 +93,10 @@ def freeze_gates(seal: WithheldSeal, scope: str, worker: str,
         if (record := gates.get(pair)) is not None:
             index = index or FormIndexV1(key=record.key, values={}, relations={})
             index = index.model_copy(update={"gate": record})
-        if index is not None and index.gate is not None:
+        if asked_at is not None:
+            index = index or FormIndexV1(key=secrets.token_hex(32), values={}, relations={})
+            index = index.model_copy(update={"asked_at": asked_at})
+        if index is not None and index.local:
             indexes[stone] = index
     if not indexes:
         return None

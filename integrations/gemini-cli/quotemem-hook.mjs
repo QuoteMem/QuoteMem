@@ -36,7 +36,7 @@ import {
   turnReply, unkeptEarlierNote, withLock, wordsLock, writeContext, writeFileAtomic, writeWords,
 } from './core/index.mjs';
 import { hostEnv, markNative } from './env.mjs';
-import { HOSTS, fallback, hostOf, normalize, render } from './hosts.mjs';
+import { HOOK_TIMEOUT_S, HOSTS, fallback, hostOf, normalize, render } from './hosts.mjs';
 
 const MAX_STDIN_BYTES = 1024 * 1024;
 const STDIN_WAIT_MS = 3000;
@@ -367,6 +367,7 @@ function tellMoim(settings, env, log, { context, kind }) {
   } catch {
     log.warnOnce('moim');
   }
+  return written;
 }
 
 // ------------------------------------------- Cursor: the chat's transcript
@@ -516,10 +517,13 @@ export async function runHook({ host, event = '', input, env }) {
   const log = makeLog(settings, fileSink(path.join(settings.stateDir, 'quotemem.log')));
   if (notes.length || settings.warnings.length) log.warnOnce('settings');
   markNative(full, label);
-  if (host === 'goose') settings.contextFile = moimFile(settings, full);
+  if (host === 'goose') {
+    settings.contextFile = moimFile(settings, full);
+    // An earlier turn's recall expires even when this hook cannot reach its service.
+    if (action.action !== 'ignore') writeMoim(settings, full, log, null);
+  }
   if (settings.problem) {
     log.warnOnce('problem', { code: settings.problemCode });
-    if (host === 'goose' && action.action === 'prompt') writeMoim(settings, full, log, null);
     return render(host, action, null);
   }
   if (action.action === 'ignore') {
@@ -527,8 +531,6 @@ export async function runHook({ host, event = '', input, env }) {
     return render(host, action, null);
   }
   if (action.subagent && !settings.includeSubagents) {
-    // goose keeps the note of the turn that asked in that chat; a side agent reads the same file.
-    if (host === 'goose') writeMoim(settings, full, log, null);
     return render(host, action, null);
   }
 
@@ -568,10 +570,13 @@ export async function runHook({ host, event = '', input, env }) {
         if (context.digest) digestAdded(settings, action.session);
         return render(host, action, context.text);
       }
-      const result = await memory.prompt({ session: action.session, turn: action.turn, text: action.text, time: action.time });
-      if (host === 'goose') tellMoim(settings, full, log, result);
+      const result = await memory.prompt({
+        session: action.session, turn: action.turn, text: action.text, time: action.time,
+        publish: host === 'goose' ? (note) => tellMoim(settings, full, log, note) : undefined,
+      });
       if (result.kind) log.debug('prompt');
-      return render(host, action, result.context);
+      const warning = host === 'gemini' ? memory.recallNotice(result.kind) : null;
+      return render(host, action, result.context, warning);
     }
     case 'buffer':
       try {
@@ -607,7 +612,6 @@ export async function runHook({ host, event = '', input, env }) {
           time = kept.time ?? time;
         }
       }
-      if (host === 'goose') writeMoim(settings, full, log, null);
       await memory.reply({ session: action.session, turn, text, time, completed: action.completed });
       return render(host, action, null, await nativeNote());
     }
@@ -615,7 +619,6 @@ export async function runHook({ host, event = '', input, env }) {
       await memory.compacted({ session: action.session });
       return render(host, action, null);
     case 'end':
-      if (host === 'goose') writeMoim(settings, full, log, null);
       if (host === 'cursor') {
         // The turns no prompt hook saw (all of them in Cursor's CLI print mode), from
         // the chat's transcript; before end(), so an open turn that got no
@@ -680,10 +683,6 @@ function hostSettings(host, settings) {
 // AFTER_MARGIN_MS before it. For Cursor and Devin the timeout the hooks
 // file gives this hook is read (configuredTimeoutMs), so one the user
 // edited holds.
-const HOOK_TIMEOUT_S = {
-  cursor: { sessionStart: 5, beforeSubmitPrompt: 15, afterAgentResponse: 5, stop: 5, sessionEnd: 5 },
-  devin: { UserPromptSubmit: 15, Stop: 5, SessionEnd: 5 },
-};
 const AFTER_MARGIN_MS = 1000;
 const hookTimeoutMs = (host, event) => (HOOK_TIMEOUT_S[host]?.[event] ?? 5) * 1000;
 

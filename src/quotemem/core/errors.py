@@ -111,6 +111,23 @@ def in_words(error: Exception) -> str:
     return text.removeprefix(f"{error.code}: ") if isinstance(error, QuoteMemError) else text
 
 
+class OtherRelease(QuoteMemError):
+    """A stored schema belongs to another release."""
+
+    message = (
+        "Another release of QuoteMem made this folder. Nothing in it was changed. "
+        "Open it with the release that made it, or start this release with a new, empty "
+        "folder using `--data-dir <new data dir>`. Waiting plugin messages stay with the "
+        "old store. They will not go to the new folder. Before using `quotemem import`, "
+        "review your chats. If you asked QuoteMem to forget something, ask again after the "
+        "import. "
+        "https://github.com/QuoteMem/QuoteMem/blob/main/docs/service.md#start-fresh"
+    )
+
+    def __init__(self) -> None:
+        super().__init__("schema_mismatch", self.message)
+
+
 class RecoveryInProgress(QuoteMemError):
     """``delivery_busy`` while an owner's automatic resumption is starting.
 

@@ -18,7 +18,8 @@
   "use strict";
   var GROUPS = {
     "all": ["main.js", "early.js", "warm.js", "prefs.js", "skin.js", "i18n.js", "data.js", "common.js", "three.js",
-      "home.js", "globe.js", "hues.js", "card.js", "figures.js", "figure-words.js", "figure-choice.js",
+      "home.js", "globe.js", "hues.js", "card.js", "people.js", "figures.js",
+      "figure-words.js", "figure-choice.js",
       "sound.js", "sound-voices.js", "assist.js", "assist-float.js", "guide.js", "together.js"],
     "web": ["web.js", "web-kit.js", "gather.js", "web.css"],
     "universe": ["universe.js", "universe.css"],
@@ -32,7 +33,8 @@
     "real web": ["real.js", "real-places.js", "real-place-models.js", "photo-gps.js", "real-models.js",
       "place-frame.js", "real-env.js", "real-veg.js", "real-veg-grow.js", "real-people.js",
       "real-memory.js", "real-deck.js", "real-gait.js", "real-feet.js", "real-walk.js", "real-roam.js",
-      "real-map.js", "real-city.js", "real-life.js", "real-cars.js", "real-seat.js", "real-meet.js",
+      "real-input.js", "real-map.js", "real-city.js", "real-life.js",
+      "real-bodies.js", "real-trunk.js", "real-cars.js", "real-seat.js", "real-meet.js",
       "real-egg.js", "real-town.js",
       "real-town-tex.js", "real-town-glsl.js", "real-budget.js", "real-cull.js", "real-grow.js",
       "real-light.js", "real-post.js", "real-shadows.js", "three-fbx-loader.js", "three-fflate.js",

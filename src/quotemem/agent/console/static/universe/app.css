@@ -677,6 +677,10 @@ html:active-view-transition-type(look)::view-transition-new(root) { animation: n
      would stand on its words. */
   body.has-legend .u-fab, body[data-view="transit"]:has(.transit-legend-fold[open]) .u-fab { display: none; }
   body.has-card .u-fab, body.has-card .hud-label, body.has-card .hud-leader { display: none; }
+  /* Tab skips the controls behind the sheet. An open place picker sits above it. */
+  body.has-card .u-controls:not(:has(.place-panel:not([hidden]), dialog[open])) {
+    visibility: hidden;
+  }
 }
 
 /* The smoothness bench (#bench=1). */
@@ -921,3 +925,63 @@ body[data-transit-theme="dark"] .together.look-transit { --tg: #d3d1c7; --tg-und
 .card-together { margin: 6px 0 2px; }
 .card-together .together-link { font-size: 13px; color: var(--ink); text-decoration: underline dotted; text-underline-offset: 3px; min-height: 24px; }
 .card-together .together-link::before { content: "⋯ "; opacity: 0.7; }
+
+/* Person card and its selection and review steps. */
+.person-actions {
+  display: grid; justify-items: start; gap: 3px; margin-top: 14px;
+  border-block: 1px solid var(--panel-line); padding-block: 8px;
+}
+.person-actions .person-link {
+  padding: 6px 0; color: var(--ink); font-size: 13px; font-weight: 600; text-align: start;
+}
+.person-actions .person-link:hover { text-decoration: underline; text-underline-offset: 3px; }
+.person-dialog {
+  background: var(--panel-solid); color: var(--text); border: 1px solid var(--panel-line-strong);
+  width: min(490px, 100vw - 28px); padding: 22px; border-radius: 18px; margin: auto;
+  max-height: calc(100dvh - 32px); box-shadow: 0 14px 52px #0004; font: 14px/1.5 var(--font);
+  overflow-wrap: anywhere; text-align: start;
+}
+.person-dialog[open] { display: flex; flex-direction: column; gap: 14px; }
+.person-dialog::backdrop { background: rgba(2, 9, 14, .58); }
+.person-dialog h2 { margin: 0; color: var(--text); font-size: 19px; line-height: 1.35; }
+.person-dialog h3 { margin: 16px 0 4px; color: var(--ink); font-size: 14px; }
+.person-dialog p { margin: 0; line-height: 1.5; }
+.person-body { overflow-y: auto; overscroll-behavior: contain; }
+.person-list { display: grid; gap: 7px; margin-top: 14px; }
+.person-choice {
+  display: flex; align-items: start; gap: 12px; border-radius: 10px;
+  border: 1px solid var(--panel-line-strong); padding: 12px; cursor: pointer;
+}
+.person-choice input {
+  width: 17px; height: 17px; margin: 2px 0 0; flex: none; accent-color: var(--ink);
+}
+.person-choice:hover, .person-choice:has(:checked) { background: var(--hover); }
+.person-choice:has(:checked), .person-choice:focus-within { border-color: var(--ink); }
+.person-choice strong, .person-choice span { display: block; }
+.person-choice strong { margin-bottom: 3px; color: var(--ink); }
+.person-field { display: grid; gap: 5px; margin-top: 16px; font-weight: 600; }
+.person-name {
+  width: 100%; padding: 9px; background: var(--space); color: var(--text);
+  border: 1px solid var(--panel-line-strong); border-radius: 8px; font-size: 16px;
+}
+.person-name:focus-visible { outline: 2px solid var(--ink); outline-offset: -2px; }
+.person-field span, .person-dialog .person-hint {
+  color: var(--muted); font-weight: 400; font-size: 13px;
+}
+.person-facts { padding-left: 18px; margin: 5px 0 15px; }
+.person-facts li + li { margin-top: 6px; }
+.person-footer { display: flex; flex-wrap: wrap; justify-content: end; gap: 10px; }
+.person-footer .btn { min-height: 40px; }
+.person-footer .btn:disabled { opacity: .55; cursor: default; }
+.person-error { color: var(--amber-text); }
+.person-error:empty { display: none; }
+@media (max-width: 480px) {
+  .person-dialog { padding: 16px; }
+  .person-actions .person-link { min-height: 40px; }
+}
+body:is(.skin-isles, .skin-pixel, [data-transit-theme="light"]) :is(.person-actions,
+.person-dialog) {
+  --space: #fffdf6; --panel-solid: #fff7e2; --text: #1f1a30; --ink: #1d5c86;
+  --muted: #4a4458; --amber-text: #86512c; --hover: #f3e3b8; --panel-line: #d8c79c;
+  --panel-line-strong: #beac82;
+}

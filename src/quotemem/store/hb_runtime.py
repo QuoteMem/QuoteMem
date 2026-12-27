@@ -99,6 +99,40 @@ def zero_deleted(engine: Any) -> None:
     event.listen(engine, "checkout", checkout)
 
 
+DECLARATIONS = frozenset({"sys_metaschema", "hb_gram_meta"})
+"""The tables in which HeavenBase describes the workspace schema."""
+
+
+def shipped_module_files(workspace: Path, paths: set[Path]) -> set[Path]:
+    """Which files in captured modules still match the packaged source byte for byte."""
+    from heavenbase.modules.artifacts import ModuleArtifactStore, SourceUnavailable
+    from heavenbase.modules.discovery import discover_package_modules
+
+    folder = workspace / "artifacts" / "modules"
+    objects = folder / "objects" / "sha256"
+    candidates = [path for path in paths if path.is_relative_to(objects)]
+    if not candidates:
+        return set()
+    store = ModuleArtifactStore(folder)
+    packages = {module.root.joinpath("meta.yaml").read_bytes(): module.root
+                for module in discover_package_modules()}
+    confirmed: set[Path] = set()
+    for path in candidates:
+        parts = path.relative_to(objects).parts
+        if len(parts) < 4 or ".." in parts:
+            continue
+        try:
+            root = store.get(parts[1]).root
+            if root.joinpath(*parts[3:]).resolve() != path.resolve():
+                continue
+            source = packages.get((root / "meta.yaml").read_bytes())
+            if source is not None and source.joinpath(*parts[3:]).read_bytes() == path.read_bytes():
+                confirmed.add(path)
+        except (OSError, ValueError, SourceUnavailable):
+            continue
+    return confirmed
+
+
 def packaged_bootstrap() -> dict[str, Any]:
     """Return HeavenBase's packaged bootstrap with QuoteMem's SQLite provider pins applied.
 
@@ -286,6 +320,16 @@ class HBRuntime:
         """Attempt Context and every keeper; retain each failed resource for retry."""
         self._cleanup.close()
 
+    def register_move(self) -> None:
+        """Publish the checked local backend through this Context's registry."""
+        from heavenbase.workspace.registry import WorkspaceSpec
+
+        workspace: Any = self.workspace
+        WorkspaceSpec.register(workspace.id, context=self.context,
+                               construction=workspace._construction)
+        assert self.log is not None
+        self.log.flush_registry(self.root / "hb-system.db", required=True)
+
     def __enter__(self) -> HBRuntime:
         """Return the owned runtime for an explicit resource scope."""
         return self
@@ -298,6 +342,7 @@ class HBRuntime:
 def open_runtime(
     root: Path, workspace_id: str = "aml", *, owner: StorageOwner | None = None,
     retain_cleanup: Callable[[Callable[[], None]], None] | None = None,
+    moving: bool = False,
 ) -> HBRuntime:
     """Open isolated SQLite storage with explicit bootstrap and privacy gates.
 
@@ -310,6 +355,7 @@ def open_runtime(
         retain_cleanup: Optional bootstrap handoff of this same Context's close
             operation, before opening its backends. The caller retains it across
             failed initialization and must not release ownership until it succeeds.
+        moving: Use the local database but defer registration until recovery succeeds.
 
     Returns:
         The runtime whose lifetime the caller must close.
@@ -353,14 +399,18 @@ def open_runtime(
         if retain_cleanup is not None:
             retain_cleanup(cleanup.close)
         force_privacy(config, workspace_id)
-        workspace: Any = hb.HeavenBase(
-            workspace_id,
-            context=context,
-            backends={"main": {
-                "type": "sqlite", "database": local_uri(root / "memory.db"),
-                "pool": dict(MAIN_POOL),
-            }},
-        )
+        backends = {"main": {
+            "type": "sqlite", "database": local_uri(root / "memory.db"),
+            "pool": dict(MAIN_POOL),
+        }}
+        if moving:
+            # The ordinary constructor insists on the registered path before it opens.
+            workspace: Any = hb.HeavenBase._construct(  # pyright: ignore[reportPrivateUsage]
+                workspace_id, context=context, backends=backends, register_workspace=False,
+                extension_roots=(),
+            )
+        else:
+            workspace = hb.HeavenBase(workspace_id, context=context, backends=backends)
         with config.scoped(f"{config.base_scope}.{workspace_id}"):
             verify_privacy(config)
         zero_deleted(workspace.backends.get("main").db.engine)

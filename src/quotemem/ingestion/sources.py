@@ -237,6 +237,11 @@ def source_runs(parts: Sequence[EvidenceRecord], labels: LabelView) -> list[Sour
     return runs
 
 
+def speaker_label(speaker: str) -> str:
+    """The public name before a chat import mark. Keep the mark in the identity key."""
+    return speaker.partition(" (")[0] if speaker.endswith(")") else speaker
+
+
 @dataclass(frozen=True, slots=True)
 class Attribution:
     """Who speaks a source.

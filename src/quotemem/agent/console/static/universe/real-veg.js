@@ -278,7 +278,8 @@ function geometryOf(part, leaf) {
 const tris = (g) => (g.index ? g.index.count : g.attributes.position.count) / 3;
 
 /* The vegetation ---- */
-export function createVegetation({ renderer, camera, parent, scene, sun, quality = "high", keep = (x) => x, culler = createCuller(camera), grower, arrivals, seed = 7 }) {
+export function createVegetation({ renderer, camera, parent, scene, sun, quality = "high",
+  keep = x => x, culler = createCuller(camera), grower, arrivals, seed = 7, onTree }) {
   const Q = LOD_DIST[quality] ? quality : "high";
   const group = new THREE.Group();
   group.name = "vegetation";
@@ -381,6 +382,10 @@ export function createVegetation({ renderer, camera, parent, scene, sun, quality
       const yaw = t.yaw !== undefined ? t.yaw : (((h >>> 4) % 1000) / 1000) * TAU;
       const tr = { x: t.x, y: t.y || 0, z: t.z, yaw, s, tp, lod: -1, d: 0 };
       trees.push(tr); tp.instances.push(tr);
+      if (onTree) {
+        placeOf(tr);
+        onTree(t.source ?? t, tr, tp.height * s);
+      }
     }
     // per template: instanced meshes at the two geometric levels
     for (const tp of templates) {
@@ -627,7 +632,7 @@ export function createVegetation({ renderer, camera, parent, scene, sun, quality
     const aImp = impostors ? impostors.geometry.attributes.aImp : null;
     let ni = 0;
     for (const t of trees) {
-      const l = full.has(t) ? 0 : t.d < dMid || !imp ? 1 : 2;
+      const l = full.has(t) ? 0 : t.felled || t.d < dMid || !imp ? 1 : 2;
       t.lod = l; lodCount[l]++;
       if (l < 2) {
         t.tp.lists[l].push(placeOf(t));

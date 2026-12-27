@@ -143,6 +143,8 @@ class InputMessageV1(StrictModel):
 
     role: Literal["system", "user", "assistant", "tool"]
     timestamp: HistoricalTimestamp | None = None
+    after_write_ms: Timestamp | None = Field(default=None, exclude_if=lambda value: value is None)
+    """A durable write the sender saw before submitting this note."""
     attributed: bool = Field(default=False, exclude_if=lambda value: not value)
     """The gateway removed a speaker label. This is not a personal command."""
 
@@ -183,6 +185,8 @@ class InputMessageV1(StrictModel):
             raise ValueError("Source participant metadata requires the original named speaker")
         if self.utc_offset_minutes is not None and self.timestamp is None:
             raise ValueError("A UTC offset requires the message timestamp")
+        if self.after_write_ms is not None and (not self.may_ask or self.timestamp is None):
+            raise ValueError("Only a dated personal note can follow a witnessed write")
         if self.forget_turn_key is not None:
             if self.role != MESSAGE_ROLE_USER:
                 raise ValueError("A forget turn key requires a user message")
@@ -329,7 +333,12 @@ class SessionInventoryDurableRunInputV2(SessionDurableRunInputV1):
     receipt_version: Literal[2]
     source_inventory: SourceInventoryV1
     unattended: bool = Field(default=False, exclude_if=lambda value: not value)
-    """Whether the Add had nobody to answer at admission. Older receipts give no such grant."""
+    """Whether the Add had nobody to answer at admission."""
+    source_metadata_version: SourceMetadataVersion | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
+    replay_unattended: bool = Field(default=False, exclude_if=lambda value: not value)
+    """A declared batch or a tagged turn whose private key is absent from a journal."""
 
     @model_validator(mode="after")
     def validate_inventory_count(self) -> Self:
@@ -638,7 +647,44 @@ class EntitySetTypeV1(StrictModel):
     entity_type: EntityTypeText
 
 
-EntityUpdateRequestV1 = Annotated[EntityCreateV1 | EntitySetTypeV1, Field(discriminator="op")]
+class PersonNameV1(StrictModel):
+    """A spelling in the statement of a selected memory, in Unicode characters."""
+
+    memory_id: Annotated[ULID, OpaqueIdSpec("local")]
+    start: NonNegativeInt
+    end: PositiveInt
+
+
+class PersonChangeV1(StrictModel):
+    """A decision on a person card at its displayed scope version."""
+
+    op: Literal["merge", "part", "undo"]
+    request_id: ExternalId
+    entity_id: Annotated[ULID, OpaqueIdSpec("local")]
+    scope_seq: NonNegativeInt
+    other_id: Annotated[ULID, OpaqueIdSpec("local")] | None = None
+    memory_ids: list[Annotated[ULID, OpaqueIdSpec("local")]] = Field(default_factory=list[str])
+    name_span: PersonNameV1 | None = None
+
+    @model_validator(mode="after")
+    def check_selection(self) -> Self:
+        """Require exactly the selection the operation needs."""
+        if (self.op == "merge") != (self.other_id is not None) or self.other_id == self.entity_id:
+            raise ValueError("Merge needs another person")
+        if self.op == "part":
+            if self.name_span is None or self.name_span.memory_id not in self.memory_ids or (
+                self.name_span.start >= self.name_span.end
+                or len(self.memory_ids) != len(set(self.memory_ids))
+            ):
+                raise ValueError("Part needs a name in a selected memory")
+        elif self.memory_ids or self.name_span is not None:
+            raise ValueError("Only part takes a selection")
+        return self
+
+
+EntityUpdateRequestV1 = Annotated[
+    EntityCreateV1 | EntitySetTypeV1 | PersonChangeV1, Field(discriminator="op")
+]
 """One Entity SDK operation, as admitted (its request payload)."""
 
 
@@ -660,7 +706,9 @@ class EntityUpdateSdkRunInputV1(RunInputBaseV1):
         """Bind the request to its key and a retype to the entity it names."""
         if self.request.request_id != self.business_key.request_id:
             raise ValueError("An SDK request differs from its business key")
-        if isinstance(self.request, EntitySetTypeV1) and self.request.entity_id != self.entity_id:
+        if not isinstance(self.request, EntityCreateV1) and (
+            self.request.entity_id != self.entity_id
+        ):
             raise ValueError("An SDK retype writes the entity it names")
         return self
 

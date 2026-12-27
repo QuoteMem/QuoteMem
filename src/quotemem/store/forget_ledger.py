@@ -436,6 +436,22 @@ class PendingReadingV1(StrictModel):
     answers: list[PendingAnswerV1]
 
 
+class MarkedPlaceV1(StrictModel):
+    """A mark in a previous message and the keyed comparison for its value."""
+
+    byte_start: NonNegativeInt
+    binding: ContentDigest
+
+
+class PreviousWordsV1(StrictModel):
+    """Only words that survive from this read can supply the marked previous message."""
+
+    origin: ContentDigest
+    through_seq: NonNegativeInt
+    whole: ContentDigest
+    places: list[MarkedPlaceV1]
+
+
 class ForgetTurnRequestsV1(StrictModel):
     """How one message was read: its proven context and its requests, in sentence order, with
     the sentences left unsettled. Everything a later step needs of the reading is here, so no
@@ -465,6 +481,8 @@ class ForgetTurnRequestsV1(StrictModel):
     add_taken: Annotated[NonNegativeInt, Field(exclude_if=lambda value: not value)] = 0
     """An Add's separate settlement slot holds only its keyed context and how many
     of its own additions it took. No message length, ranges or reading time."""
+    previous: Annotated[PreviousWordsV1 | None, Field(exclude_if=lambda v: v is None)] = None
+    """The previous message this turn cited, or the latest one in the chat's own slot."""
 
     def owned(self, key: str) -> list[tuple[int, int]]:
         """The bytes with which the message makes one request, and asks for the same again: the

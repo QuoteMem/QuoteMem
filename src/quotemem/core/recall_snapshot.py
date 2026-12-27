@@ -438,6 +438,7 @@ class SourceRowV2:
     utc_offset_minutes: UtcOffsetMinutes | None = None
     clock_ahead_ms: _Nonnegative = 0
     forget_turn_binding: str | None = None
+    after_write_ms: SystemTimestamp | None = None
 
     def __post_init__(self) -> None:
         """Keep the vector dimension, the part range and its spans and bindings coherent."""
@@ -474,13 +475,14 @@ class SourceRowV2:
             for field in fields(cls)
             if field.name not in {
                 "source_participant", "withheld_spans", "entity_bindings", "utc_offset_minutes",
-                "clock_ahead_ms", "forget_turn_binding",
+                "clock_ahead_ms", "forget_turn_binding", "after_write_ms",
             }
         }
         descriptor = cast(Mapping[str, Any] | None, row.get("source_descriptor"))
         if descriptor is not None:
             values["utc_offset_minutes"] = descriptor.get("utc_offset_minutes")
             values["clock_ahead_ms"] = descriptor.get("clock_ahead_ms") or 0
+            values["after_write_ms"] = descriptor.get("after_write_ms")
             values["forget_turn_binding"] = descriptor.get("forget_turn_binding")
         participant = row.get("source_participant")
         if participant is not None:
@@ -829,6 +831,12 @@ class EntityRowV1:
     mint_key: HexDigest | None
     commit_seq: _Nonnegative
     possible_from: tuple[ULID, ...] = ()
+    merged_into: ULID | None = None
+    parted_from: ULID | None = None
+    parted_revisions: tuple[ULID, ...] = ()
+    partner: ULID | None = None
+    decision: Literal["merge", "part"] | None = None
+    decided_heads: tuple[tuple[ULID, ULID, bool, bool], ...] = ()
     written_spans: tuple[tuple[ULID, int, int], ...] = ()
 
     def __post_init__(self) -> None:
@@ -855,8 +863,19 @@ class EntityRowV1:
         record = row.get("identity")
         # Incomplete identity records carry no links (IdentityFieldsV1).
         possible = () if not record else tuple(record["held_apart_from"])
+        decisions = record.get("decisions") if record else None
+        last = decisions[-1] if decisions else None
         return cls(object_id=row["object_id"], scope_kind=row["scope_kind"],
                    scope_id=row["scope_id"], entity_type=row["entity_type"],
+                   merged_into=record.get("same_as") if record and record.get("manual_link")
+                   else None,
+                   parted_from=record.get("parted_from") if record else None,
+                   parted_revisions=tuple(h["before"] for h in last["heads"] if h["moved"])
+                   if last and last["action"] == "part" else (),
+                   partner=last["other"] if last else None,
+                   decision=last["action"] if last else None,
+                   decided_heads=tuple((h["memory_id"], h["revision_id"], h["kept"], h["moved"])
+                                       for h in last["heads"]) if last else (),
                    participant_key=row["participant_key"], mint_key=row["mint_key"],
                    commit_seq=row["commit_seq"], possible_from=possible,
                    written_spans=tuple((s["evidence_id"], s["byte_start"], s["byte_end"])
@@ -3202,4 +3221,5 @@ def evidence_record(row: SourceRowV2) -> EvidenceRecord:
         withheld_spans=row.withheld_spans, entity_bindings=row.entity_bindings,
         utc_offset_minutes=row.utc_offset_minutes, clock_ahead_ms=row.clock_ahead_ms,
         forget_turn_binding=row.forget_turn_binding,
+        after_write_ms=row.after_write_ms,
     )

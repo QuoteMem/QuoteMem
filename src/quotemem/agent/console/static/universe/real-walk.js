@@ -366,7 +366,12 @@ const KEEPS = 3;         // and to the other side only where that is so many of 
 export function createFreeWalk(x, z, yaw) {
   const walk = { x, z, yaw, v: 0, spin: 0, look: null, legs: createLegs(), get moving() { return walk.v > 0 || walk.legs.weight > 0; } };
   let hand = 0; // the side it goes round on: the other one has to be a good deal nearer
-  walk.put = (px, pz, to = walk.yaw) => { Object.assign(walk, { x: px, z: pz, yaw: to, v: 0, spin: 0, look: null }); walk.legs.rest(); };
+  walk.put = (px, pz, to = walk.yaw) => {
+    Object.assign(walk, { x: px, z: pz, yaw: to, v: 0, spin: 0, look: null });
+    walk.legs.rest();
+    walk.air = walk.support = walk.over = null;
+    walk.lift = walk.follow = 0;
+  };
   // the metres that are free that way, `far` at most
   const room = (heading, far, clear) => {
     const n = Math.ceil(far / STEP); const sx = Math.sin(heading); const sz = Math.cos(heading);

@@ -86,7 +86,14 @@ from quotemem.agent.console.assist import Assistant
 from quotemem.agent.console.auth import ConsoleAuth
 from quotemem.agent.console.clients import CLIENTS_FILE, ClientTracker
 from quotemem.agent.disk_state import DiskState
-from quotemem.agent.gateway import OPENING, AgentGateway, AgentState, is_loopback, plain_address
+from quotemem.agent.gateway import (
+    OPENING,
+    AgentGateway,
+    AgentState,
+    is_loopback,
+    plain_address,
+    provider_report,
+)
 from quotemem.agent.history_import import HistoryImports
 from quotemem.agent.import_routes import GatewayPort
 from quotemem.agent.local_embedding import LocalModel
@@ -135,7 +142,7 @@ from quotemem.api.interactive_search import InteractiveSearch, SearchProfile
 from quotemem.cloud.service import CloudService
 from quotemem.core import service_log
 from quotemem.core.bootstrap import ProviderAnswer
-from quotemem.core.errors import QuoteMemError
+from quotemem.core.errors import QuoteMemError, in_words
 from quotemem.core.extraction_policy import AddMode, ReviewMode
 from quotemem.core.failure_reason import failure_reason
 from quotemem.core.model_identity import DEFAULT_CHAT_PATTERN, LOOPBACK_HOSTS
@@ -211,6 +218,7 @@ class AgentServeOptions:
             profile: no model call besides the query embedding, compact hits, a deadline
             with a keyword-only fallback) or ``bench``.
         search_deadline_seconds: The interactive profile's Search deadline.
+        search_embedding_seconds: How long to wait for a query vector within that deadline.
         concurrency: ``interactive`` (the default: Search never waits for an Add, per-user
             delivery queues, recall rows written after the response) or ``bench``.
         privacy_data: ``--privacy-data``, ``keep`` or ``off``; None asks the variable, then
@@ -239,6 +247,7 @@ class AgentServeOptions:
     allow_remote: bool = False
     search_profile: SearchProfile = "interactive"
     search_deadline_seconds: float = float(TABLE["search_deadline_seconds"].default)
+    search_embedding_seconds: float = float(TABLE["search_embedding_seconds"].default)
     concurrency: Concurrency = "interactive"
     privacy_data: str | None = None
     lock_settings: str | None = None
@@ -270,6 +279,7 @@ def options_of(start: Start, environment: Mapping[str, str]) -> AgentServeOption
         allow_remote=start.on("allow_remote"),
         search_profile=cast(SearchProfile, start["search_profile"]),
         search_deadline_seconds=float(start["search_deadline_seconds"]),
+        search_embedding_seconds=float(start["search_embedding_seconds"]),
         concurrency=cast(Concurrency, start["concurrency"]),
         privacy_data=start.get(PRIVACY_DATA), lock_settings=start.get("lock_settings"),
         multi_user=start.on("multi_user"), user_configured=user is not None, start=start)
@@ -420,6 +430,7 @@ def compose(options: AgentServeOptions, environment: Mapping[str, str],
     # request, whatever the switch says.
     routes = ProviderRoutes(models.chat, embedding, config.embedding_dimensions, spend=spend,
                             scrub=True, secrets=privacy.provider, judge=models.judge,
+                            model_label=lambda text: settings.now().marked(text),
                             prices=models.prices,
                             calibration_dir=options.data_dir.expanduser(), cache_calibration=True)
     check = check_routes(routes)
@@ -540,11 +551,19 @@ def compose(options: AgentServeOptions, environment: Mapping[str, str],
 
 
 def _remembered(start: Start, environment: Mapping[str, str],
-                data_dir: Path) -> tuple[Settings, ServiceModels]:
+                data_dir: Path, *, probing: bool = False) -> tuple[Settings, ServiceModels]:
     """The settings of a start with what the folder remembers, which counts for the models as for
     the rest, and what they resolve to. Writes nothing; a folder that others may open is closed
     to them before anything in it is read (``validate_private_path``)."""
+    from quotemem.agent.export import check_store_release
+
     folder = storage_path(data_dir.expanduser())
+    try:
+        check_store_release(folder)
+    except QuoteMemError as error:
+        # Provider checks also run alongside the service.
+        if not probing or error.code != "workspace_locked":
+            raise
     if os.path.lexists(folder):
         validate_private_path(folder, directory=True)
     binding = read_binding(folder)
@@ -564,14 +583,16 @@ def _asked(models: Models) -> dict[str, object]:
 def _endpoints(models: Models) -> dict[str, dict[str, object]]:
     """The endpoints of the status, without keys."""
     chat, embedding, judge = models.chat, models.embedding, models.judge
+    shared: dict[str, object] = {
+        "structured_output": chat.structured_output, "reasoning": chat.reasoning,
+    }
+    if chat.reasoning == "high":
+        shared.update(reasoning_room=chat.reasoning_room, reasoning_wait=chat.reasoning_wait)
     return {
-        "chat": {"base_url": chat.base_url, "model": chat.model,
-                 "structured_output": chat.structured_output, "reasoning": chat.reasoning,
-                 **({"reasoning_room": chat.reasoning_room, "reasoning_wait": chat.reasoning_wait}
-                    if chat.reasoning == "high" else {})},
+        "chat": {"base_url": chat.base_url, "model": chat.model, **shared},
         "embedding": {"base_url": embedding.base_url, "model": embedding.model,
                       "send_dimensions": embedding.send_dimensions},
-        **({"judge": {"base_url": judge.base_url, "model": judge.model}}
+        **({"judge": {"base_url": judge.base_url, "model": judge.model, **shared}}
            if judge is not None else {}),
     }
 
@@ -589,6 +610,7 @@ def _flags(options: AgentServeOptions) -> dict[str, str | None]:
         "allow_remote": ON if options.allow_remote else OFF,
         "search_profile": options.search_profile,
         "search_deadline_seconds": str(options.search_deadline_seconds),
+        "search_embedding_seconds": str(options.search_embedding_seconds),
         "concurrency": options.concurrency, "privacy_data": options.privacy_data,
         "lock_settings": options.lock_settings, "multi_user": ON if options.multi_user else OFF}
     return {name: value for name, value in named.items() if value is not None and (
@@ -653,7 +675,7 @@ def check(
         The report: ``ok``, the failing role and hint, the store and providers.
     """
     start = started(options, environment)
-    settings, served = _remembered(start, environment, options.data_dir)
+    settings, served = _remembered(start, environment, options.data_dir, probing=True)
     models = served.of(settings.now())
     chat, embedding, judge = models.chat, models.embedding, models.judge
     settings.require(served.budget_lacks)
@@ -664,6 +686,7 @@ def check(
     )
     store["token_source"] = token_source(options.data_dir, environment)
     routes = ProviderRoutes(chat, embedding, dimensions, scrub=True, judge=judge,
+                            model_label=settings.now().marked,
                             calibration_dir=options.data_dir.expanduser())
     settings.made_with(_made_with(dimensions, str(store["add_mode"]), str(store["review"])))
     local = embedding.command if isinstance(embedding.command, LocalModel) else None
@@ -684,13 +707,15 @@ def check(
         hint = (f"The {refused[0]} provider answered as another model; see "
                 "/agent/status providers or set the model or its pattern")
     now = settings.now()
+    if isinstance(binding := store.get("binding"), dict):
+        store["binding"] = now.all_marked(cast(dict[str, object], binding))
     return {
         "status": "checked", "ok": ok, "role": role, "code": code,
         "part": result.part, "told": result.told, "pattern": result.pattern,
         "hint": hint, "provider_code": result.provider_code, "store": store,
         "settings": now.report(),
-        "providers": {asked: now.all_marked({**endpoint, **providers.get(asked, {})})
-                      for asked, endpoint in _endpoints(models).items()},
+        "providers": provider_report(_endpoints(models), providers, routes.thinking_unavailable,
+                                     now.all_marked),
         "endpoints": {asked: now.all_marked(found) for asked, found in describe_endpoints(
             served.variables(now)).items()},
     }
@@ -993,9 +1018,10 @@ def agent_runtime(
         measurement=None, inspection=None,
         start_settings=service.forget_settings,
         controller_factory=service.store.capturing(serving_controller_factory()),
-        interactive=InteractiveSearch.within(options.search_deadline_seconds,
-                                             early_parts=service.early_search)
-        if options.search_profile == "interactive" else None,
+        interactive=InteractiveSearch.within(
+            options.search_deadline_seconds, early_parts=service.early_search,
+            embedding_seconds=options.search_embedding_seconds,
+        ) if options.search_profile == "interactive" else None,
         concurrency=options.concurrency,
         recorded_query=service.gateway.privacy.recorded,
         forget_factory=ForgetService if service.gateway.sweeps is None
@@ -1005,6 +1031,19 @@ def agent_runtime(
         service.state.opening_step(step)
         service_log.phase("step", step=step)
 
+    def moved(foreign: bool, older: bool) -> None:
+        message = ("This store was last used on another computer. "
+                   "Use it on only one computer at a time. " if foreign else "")
+        if older:
+            message += ("This is an older copy of the store. What you saved or forgot after "
+                        "it was made is not in it, so forgotten things can be back. ")
+        message += ("Check model keys and file paths here. "
+                    "If your phone cannot connect, pair it again in Settings.")
+        kind = "computer" if foreign else "backup" if older else "folder"
+        service.state.store.update(moved=kind, older=older, move_notice=message)
+        notice({"status": "folder_moved", "message": message})
+
+    runtime.on_move = moved
     runtime.opening_progress = progress
     runtime.opening_rows = service.state.opening_rows
     service.state.followups_running = runtime.followups_running
@@ -1068,7 +1107,7 @@ def agent_front(
         housekeeping.remover = Remover(service.gateway.removal, housekeeping.stopped)
 
     def front(app: ASGIApp) -> ASGIApp:
-        service.store.attach(runtime.lifetime)
+        service.store.attach(runtime.lifetime, main_user=service.gateway.main_user)
         # Before any request or cloud copy.
         housekeeping.recover()
         housekeeping.start()
@@ -1310,8 +1349,8 @@ async def _serve_bound(
     try:
         return await serve_bench(
             runtime, host=service.options.host, port=port, wrap_app=opened,
-            listener=listener, on_failure=explain_failure, before_drain=halt,
-            before_close=leave,
+            listener=listener, on_failure=lambda error: explain_failure(error, service.state),
+            before_drain=halt, before_close=leave,
         )
     finally:
         if phone is not None:
@@ -1429,7 +1468,7 @@ def _store_locked(error: BaseException) -> bool:
     return False
 
 
-def explain_failure(error: BaseException) -> None:
+def explain_failure(error: BaseException, state: AgentState | None = None) -> None:
     """Say why a start or the service ended and what to do; `quotemem start` and `status` read
     the line back (core/autostart.mjs ``startFailure``)."""
     from quotemem.agent.failures import failure_line
@@ -1438,6 +1477,10 @@ def explain_failure(error: BaseException) -> None:
     if _store_locked(error):
         error = QuoteMemError("workspace_locked", STORE_IN_USE)
     if isinstance(error, QuoteMemError) and (hint := describe_upgrade(error.code)) is not None:
+        if error.code == "schema_mismatch" and state is not None:
+            state.opening_refusal = {"code": error.code, "message": hint["upgrade"]}
+        if error.code == "workspace_moved":
+            hint["message"] = in_words(error)
         notice({"status": "store_unopenable", "code": error.code, **hint}, error=True)
     else:
         notice(failure_line(error, "start the service again"), error=True)

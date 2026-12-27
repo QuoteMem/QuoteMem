@@ -19,17 +19,22 @@ from __future__ import annotations
 
 import codecs
 import hashlib
+import hmac
 import json
 import os
 import sys
 import unicodedata
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final
 
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.settings_table import FILE_VARIABLE, start_value
 from quotemem.core.tool_names import after_reserved, like_reserved, unseen
+
+if TYPE_CHECKING:
+    from quotemem.store.offline import ExistingStore
+    from quotemem.store.writer import Writer
 
 MAX_USER_ID_CHARS: Final = 1024
 """The longest user id: the plugins' ``MAX_ID_CHARS`` and the API's limit."""
@@ -155,7 +160,7 @@ def dataset_name(name: str) -> str | None:
     """What a user's name calls a dataset, without `DATASET`; None for a name of the person's.
     `DATASET` counts however it is written (`after_reserved`), so that a slip of the keyboard
     never puts a dataset's conversations among the person's."""
-    called = after_reserved(name, DATASET.removesuffix(":"))
+    called = after_reserved(name, DATASET.removesuffix(":"), limit=MAX_USER_ID_CHARS)
     return None if called is None else called.strip()
 
 
@@ -173,7 +178,7 @@ def check_name(name: str) -> None:
                                   or unicodedata.category(letter) == "Cc" for letter in called):
         raise QuoteMemError(
             "invalid_request", f"user_id names a dataset without its name. Type it after {DATASET}")
-    if like_reserved(name, DATASET.removesuffix(":")):
+    if like_reserved(name, DATASET.removesuffix(":"), limit=MAX_USER_ID_CHARS):
         raise QuoteMemError(
             "invalid_request",
             f"user_id looks like the name of a dataset, but the word before it has a letter of "
@@ -188,6 +193,64 @@ def user_of(name: str | None, main: str | None, default: str) -> str:
     if main and name and (dataset := dataset_name(name)) is not None:
         return DATASET + dataset
     return main or name or default
+
+
+_MAIN_SCOPE: Final = "main-scope"
+"""The last one-user service's scope, bound to its own Writer lease."""
+
+
+def _scope_record(scope: str, lease: object, bind: Callable[[str, object], str]) -> bytes:
+    proof = bind("main-scope", [scope, lease])
+    return f"{scope} {proof}".encode("ascii")
+
+
+def record_main_scope(writer: Writer, main: str | None) -> None:
+    """Record the one-user rule for a stopped listing while the service owns the store."""
+    from quotemem.core import service_log
+    from quotemem.core.identity import scope_id
+    from quotemem.core.platform_files import replace_private
+
+    path = writer.runtime.root / _MAIN_SCOPE
+    try:
+        if main is None:
+            path.unlink(missing_ok=True)
+        else:
+            lease = writer.get_control("lease:writer")
+            if lease is not None:
+                owner = lease["value"]["owner_instance_id"]
+                replace_private(path, _scope_record(scope_id("user", main), owner,
+                                                    writer.bind_content))
+    except (OSError, QuoteMemError) as error:
+        # A previous Writer's record cannot count even if it could not be removed.
+        service_log.fault(service_log.Place.DATA_FOLDER, error)
+
+
+def offline_user(store: ExistingStore, bind: Callable[[str, object], str], name: str) -> str:
+    """Keep exact registered names. Only the last Writer can establish aliases for the rest."""
+    from quotemem.cloud.snapshot import user_of as registered
+    from quotemem.core.identity import scope_id
+    from quotemem.core.platform_files import open_regular_file, validate_private_descriptor
+
+    if store.get_control(f"scope:{scope_id('user', name)}") is not None:
+        return name
+    try:
+        descriptor = open_regular_file(store.root / _MAIN_SCOPE, os.O_RDONLY)
+        with os.fdopen(descriptor, "rb") as file:
+            validate_private_descriptor(descriptor)
+            record = file.read(128)
+        scope = record.partition(b" ")[0].decode("ascii")
+    except (OSError, QuoteMemError, UnicodeError):
+        return name
+    lease = store.get_control("lease:writer")
+    if lease is None or not hmac.compare_digest(
+            record, _scope_record(scope, lease["value"]["owner_instance_id"], bind)):
+        return name
+    check_name(name)
+    main = registered(store, scope)
+    if main is not None and scope_id("user", main) != scope:
+        raise QuoteMemError("binding_mismatch", "The main user differs from its registered scope")
+    # A dataset may have been filled before the main user saved anything.
+    return user_of(name, main or name, name)
 
 
 def check_main_user(name: str, where: str = "QUOTEMEM_USER_ID (or --user-id)") -> None:

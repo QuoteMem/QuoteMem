@@ -58,7 +58,7 @@ export function isNetworkCode(code) {
 const codes = new Set([...networkCodes, ...words(`
   AbortError TimeoutError timeout error other
   invalid_request operation_conflict delivery_busy service_unhealthy internal busy
-  index_rebuilding repair_required multi_user_required unauthorized
+  index_rebuilding repair_required multi_user_required private_dataset unauthorized
   forbidden not_found unavailable invalid_token connection retry exhausted unreadable
   retention expired missing_source foreign older no-answer no-token other-url disabled
   starting started failed stopped waiting paused empty idle-busy idle-empty handed-over idle-limit
@@ -94,7 +94,10 @@ const equalTo = ({ event, status, code }) => [event, status, code].join(':');
 
 // The repeats a process has counted and not yet reported go out as it ends.
 const unreported = new Set();
-process.on('exit', () => { for (const flush of unreported) flush(); });
+process.on('exit', () => {
+  for (const flush of unreported) flush();
+  for (const file of pending.keys()) writeLines(file);
+});
 
 /** A process reports at most ten equal faults and a count per minute. */
 export function makeLog(settings, write = (line) => console.warn(line)) {
@@ -163,38 +166,60 @@ function counted(text, row) {
   return [...lines, JSON.stringify({ ...row, times }), ''].join('\n');
 }
 
-/**
- * Append to a log file. Every process of a host shares it, under one lock: a
- * hook lives for one event, so what repeats at each of them is counted here,
- * and a fault that comes back all day pushes no other one out of the file.
- */
+function appendLine(file, { row, text }) {
+  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (stat && (!stat.isFile() || stat.nlink !== 1)) return;
+  const whole = row.level === 'fault' && stat?.size <= MAX_LOG_BYTES
+    ? counted(fs.readFileSync(file, 'utf8'), row) : null;
+  if (whole && Buffer.byteLength(whole) <= MAX_LOG_BYTES) {
+    writeFileAtomic(file, whole, { flush: false });
+    return;
+  }
+  if (stat && stat.size + Buffer.byteLength(text) + 1 > MAX_LOG_BYTES) {
+    fs.renameSync(file, file + '.1');
+  }
+  fs.appendFileSync(file, text + '\n', { mode: 0o600, flag: 'a' });
+}
+
+// Writers in one process share a backlog. Only checked lines can wait for a turn.
+const MAX_PENDING = 16;
+const pending = new Map();
+let waiting = 0;
+
+function writeLines(file, entry) {
+  let lock;
+  try {
+    lock = waitLock(file + '.lock', { staleMs: 5000, timeoutMs: entry ? undefined : 0 });
+    const lines = pending.get(file) ?? [];
+    if (!lock) {
+      if (entry && waiting < MAX_PENDING) {
+        lines.push(entry);
+        pending.set(file, lines);
+        waiting++;
+      }
+      return;
+    }
+    pending.delete(file);
+    waiting -= lines.length;
+    if (entry) lines.push(entry);
+    for (const line of lines) {
+      try { appendLine(file, line); } catch { /* A failed rotation drops just this line. */ }
+    }
+  } catch {
+    // A lock error cannot fail a hook or its exit.
+  } finally {
+    releaseLock(lock);
+  }
+}
+
+/** Every hook uses the same lock for a file and counts repeated faults by day. */
 export function fileSink(faults) {
   return (line) => {
     const text = checked(line);
     if (!text) return;
     const row = JSON.parse(text);
     const file = row.level === 'fault' ? faults : debugFile(faults);
-    let lock;
-    try {
-      lock = waitLock(file + '.lock', { staleMs: 5000 });
-      if (!lock) return;
-      const stat = fs.lstatSync(file, { throwIfNoEntry: false });
-      if (stat && (!stat.isFile() || stat.nlink !== 1)) return;
-      const whole = row.level === 'fault' && stat?.size <= MAX_LOG_BYTES
-        ? counted(fs.readFileSync(file, 'utf8'), row) : null;
-      if (whole && Buffer.byteLength(whole) <= MAX_LOG_BYTES) {
-        writeFileAtomic(file, whole, { flush: false });
-        return;
-      }
-      if (stat && stat.size + Buffer.byteLength(text) + 1 > MAX_LOG_BYTES) {
-        fs.renameSync(file, file + '.1');
-      }
-      fs.appendFileSync(file, text + '\n', { mode: 0o600, flag: 'a' });
-    } catch {
-      // If rotation fails, drop this line.
-    } finally {
-      releaseLock(lock);
-    }
+    writeLines(path.resolve(file), { row, text });
   };
 }
 

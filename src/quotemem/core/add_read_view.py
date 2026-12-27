@@ -155,6 +155,7 @@ class EvidenceRecord:
     utc_offset_minutes: int | None = None
     clock_ahead_ms: int = 0
     forget_turn_binding: str | None = None
+    after_write_ms: int | None = None
 
 
 @dataclass(frozen=True, slots=True)

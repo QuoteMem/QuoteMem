@@ -17,7 +17,8 @@ from typing import Final
 
 from pydantic import ValidationError
 
-from quotemem.core.descriptor_repair import exact_name_spans
+from quotemem.core.descriptor_repair import exact_name_spans, person_position
+from quotemem.core.entity_kinds import graph_type
 from quotemem.core.extraction_output import (
     NEW_ENTITY_HANDLES,
     UNRESOLVED_HANDLES,
@@ -27,35 +28,60 @@ from quotemem.core.extraction_output import (
     NewEntityV12,
     UnresolvedReferentV12,
 )
+from quotemem.core.forget_match import (
+    asserted_user_tie,
+    bearer_tie,
+    chain_ties,
+    direct_user_tie,
+    negated,
+    tied_name,
+    told_tie,
+)
 from quotemem.core.forget_reword import kin_word
-from quotemem.core.forgotten_names import NEUTRAL, USER_TIE_PREFIX, kind_of
+from quotemem.core.forgotten_names import NEUTRAL, USER_TIE_PREFIX, kind_of, tie_of, user_tie
+from quotemem.core.judge_structure import repeated_predicate
 from quotemem.core.name_forms import name_located
 from quotemem.core.plain_names import MAX_PLAIN_NAMES, SOMEBODY, PlainAnswer
 from quotemem.core.privacy_rule import find as private_values
 from quotemem.core.statement import (
     MAX_ANCHORS,
     is_name,
+    name_norm,
     own_token,
     token_contained,
     token_seq,
     token_spans,
 )
 from quotemem.core.subject_order import OWNER, name_places, owners
-from quotemem.core.written_names import TITLES, checked_name, fold, name_words, written_name
+from quotemem.core.written_names import (
+    TITLES,
+    checked_name,
+    fold,
+    is_initials,
+    name_words,
+    written_name,
+)
 from quotemem.ingestion.alias_naming import addressed_aliases, has_qualification
 from quotemem.ingestion.context import ExtractionContext
-from quotemem.ingestion.extraction_admission import is_question, not_a_subject
+from quotemem.ingestion.extraction_admission import (
+    introduced_tie,
+    is_question,
+    not_a_subject,
+    separate_tie,
+    speaker_assertion,
+)
 from quotemem.ingestion.first_person import first_person
 from quotemem.ingestion.name_index import spelling_variant
 from quotemem.ingestion.nomination import letter_scripts
 from quotemem.ingestion.plain_names import (
+    Readings,
     beside,
-    is_initials,
     names_somebody,
     plain_names,
     sentence_at,
     written_words,
 )
+from quotemem.ingestion.sources import speaker_label
 
 _BY: Final = re.compile(r"(?<![a-z])by $", re.IGNORECASE)
 """Right before whoever made something, or did it."""
@@ -119,7 +145,7 @@ def _mentioned(names: Sequence[str], quotes: Sequence[str]) -> set[str]:
 
 def ground_people(
     reply: ExtractOutputV12, context: ExtractionContext,
-    answers: Mapping[str, PlainAnswer] | None = None,
+    answers: Mapping[str, PlainAnswer] | None = None, *, readings: Readings | None = None,
 ) -> ExtractOutputV12:
     """Check whom each fact names against its own supporting words, and link all of them.
 
@@ -127,6 +153,7 @@ def ground_people(
         reply: The decoded proposals, before admission or embedding.
         context: The sources, explicit bindings and readable catalogue at extraction.
         answers: What the names written in small letters name, by name.
+        readings: The answers for each sentence that was shown.
 
     Returns:
         Proposals with conflicting references corrected or refused in place, and with every
@@ -136,7 +163,12 @@ def ground_people(
     grounded = _grounded(reply, context)
     answers = answers or {}
     somebody = frozenset(name for name, answer in answers.items() if answer in SOMEBODY)
-    return _linked(_introduced(grounded, context, answers, somebody), context, somebody)
+    introduced = _introduced(grounded, context, answers, somebody, readings)
+    return _with_anchors(introduced, (
+        (found.fact, found.subject.handle)
+        for found in _unlisted(introduced, context, somebody, readings, reply.new_entities)
+        if found.told and _tells_of(
+            found.subject.name, introduced.facts[found.fact], found.longer, somebody)))
 
 
 def _may_spell(name: str, others: Iterable[str]) -> bool:
@@ -162,23 +194,24 @@ def _is_name_alone(mention: str, statement: str) -> bool:
         len(words) == 1 or all(name_words(word) == (word,) for word in words))
 
 
-def _label(speaker: str) -> str:
-    """The public name before a chat import mark. Keep the mark in the identity key."""
-    return speaker.partition(" (")[0] if speaker.endswith(")") else speaker
-
-
 def _primary(
     fact: FactV12, context: ExtractionContext, referents: Sequence[UnresolvedReferentV12],
-) -> tuple[str, str] | None:
-    """Identify a missing subject by a speaker label or a relationship quoted verbatim."""
+    *, declared: bool = False,
+) -> tuple[str, str, str] | None:
+    """Identify a subject and the assertion supported by its turn."""
     mention = None
+    absent = False
     if fact.anchors:
         handle = fact.anchors[0]
         refs = [r for r in referents if r.handle == handle]
         if handle in UNRESOLVED_HANDLES:
-            if len(refs) != 1 or refs[0].candidates or refs[0].reason != "insufficient_context":
+            if not refs:
+                absent = True
+            elif (len(refs) == 1 and not refs[0].candidates
+                  and refs[0].reason == "insufficient_context"):
+                mention = refs[0].mention.strip()
+            else:
                 return None
-            mention = refs[0].mention.strip()
         elif handle not in NEW_ENTITY_HANDLES or refs:
             return None
     if (fact.naming or fact.revises or fact.corrects_text or len(fact.support_groups) != 1
@@ -192,21 +225,39 @@ def _primary(
         return None
     speaker = source.attribution.speaker
     if speaker and speaker == source.attribution.metadata_speaker:
-        name = _label(speaker)
+        name = speaker_label(speaker)
         sentence = sentence_at(source.text, source.text.index(quote.quote))
         # A display name alone cannot join speakers across separate turns.
-        if any(s is not source and s.fresh and s.attribution.metadata_speaker == speaker
-               for s in context.sources):
+        if name == speaker and any(
+                s is not source and s.fresh and s.attribution.metadata_speaker == speaker
+                for s in context.sources):
             return None
+        statement = fact.statement
+        if declared:
+            # A first-person object or a different clause cannot divide a declared subject.
+            words = token_seq(quote.quote)
+            direct = sentence == quote.quote and (
+                words and own_token(words[0]) and first_person(words[0])
+                or repeated_predicate(statement, sentence, name))
+            if not direct and not speaker_assertion(statement, sentence, quote.quote, name, ""):
+                return None
+        if absent:
+            if len(fact.anchors) != 1 or has_qualification(sentence):
+                return None
+            mark = speaker[len(name):].strip(" ()")
+            assertion = speaker_assertion(statement, sentence, quote.quote, name, mark)
+            if not assertion:
+                return None
+            statement = assertion
         if (mention not in (None, name, speaker) or not is_name(name)
-                or not fact.statement.startswith(name) or OWNER.match(fact.statement, len(name))
-                or len(exact_name_spans(name, fact.statement)) != 1
+                or not statement.startswith(name) or OWNER.match(statement, len(name))
+                or len(exact_name_spans(name, statement)) != 1
                 or quote.quote not in sentence or token_contained(name, sentence)
                 or is_question(sentence)
                 or not any(first_person(word) for word in token_seq(sentence))):
             return None
-        return speaker, name
-    if not source.attribution.authenticated_self or fact.anchors[1:] != ["user"]:
+        return speaker, name, statement
+    if absent or not source.attribution.authenticated_self or fact.anchors[1:] != ["user"]:
         return None
     # The possessive and its owner change together. The rest must be the user's words.
     words = token_seq(quote.quote)
@@ -220,12 +271,215 @@ def _primary(
     if sum(len(exact_name_spans(tie, text.lower())) for s in context.sources if s.fresh
            for text in s.readable_texts()) != 1:
         return None
-    return quote.source_id, USER_TIE_PREFIX + words[1]
+    return quote.source_id, USER_TIE_PREFIX + words[1], fact.statement
+
+
+def _possible_people(reply: ExtractOutputV12, context: ExtractionContext) -> list[str] | None:
+    """Names that can compete with a missing subject. None leaves an unnamed person possible."""
+    names: list[str] = []
+    for item in reply.new_entities:
+        if graph_type(item.type) in ("person", "other"):
+            if not item.name:
+                return None
+            names.append(item.name)
+    for entity in context.stored_entities():
+        if graph_type(entity.entity_type) in ("person", "other"):
+            if entity.participant_key or not any(n.name_kind == "name" for n in entity.names):
+                return None
+            names.extend(n.name for n in (*entity.names, *entity.labels))
+    return names
+
+
+def _named_relative(fact: FactV12, context: ExtractionContext) -> str | None:
+    """A direct assertion naming a relative whose card the proposal omits."""
+    if (fact.anchors != ["user"] or fact.naming or fact.revises or fact.corrects_text
+            or len(fact.support_groups) != 1 or len(fact.support_groups[0].quotes) != 1):
+        return None
+    pair = tied_name(fact.statement) or told_tie(fact.statement)
+    if not pair:
+        return None
+    role, name = pair
+    if not kin_word(role, singular=True) or not kind_of(role).person:
+        return None
+    quote = fact.support_groups[0].quotes[0]
+    source = context.source(quote.source_id)
+    # A capitalized predicate can give an attribute of the relative.
+    if (quote.quote.startswith(name) and written_name(name) == name and name.istitle()
+            and source and source.fresh
+            and source.attribution.authenticated_self and not is_question(source.text)
+            and source.text.rstrip(".!。！") == quote.quote.rstrip(".!。！")
+            and (ties := asserted_user_tie(quote.quote, name, apposition=True))
+            and ties == chain_ties(role)
+            and any(quote.quote in text for text in source.readable_texts())):
+        return name
+    return None
+
+
+def _contrasted(
+    fact: FactV12, context: ExtractionContext, handle: str,
+) -> NewEntityV12 | None:
+    """The object and the expressly excluded relative bear the same name."""
+    if (len(fact.anchors) not in (1, 2) or fact.anchors[0] != "user" or fact.naming or fact.revises
+            or fact.corrects_text or len(fact.support_groups) != 1
+            or len(fact.support_groups[0].quotes) != 1):
+        return None
+    claim, _, excluded = fact.statement.removesuffix(".").partition(", not ")
+    if not excluded:
+        return None
+    if len(fact.anchors) == 2:
+        held = context.catalog.entry(fact.anchors[1])
+    else:
+        matches = [e for e in context.catalog.entries
+                   if any(excluded.endswith(" " + n.name) for n in e.names)]
+        if len(matches) != 1:
+            return None
+        held, = matches
+    if (not held or held.kind != "entity" or not held.entity_id or held.participant_key
+            or not kind_of("", held.entity_type).person):
+        return None
+    quote = fact.support_groups[0].quotes[0]
+    source = context.source(quote.source_id)
+    if (not source or not source.fresh or not source.attribution.authenticated_self
+            or source.text.rstrip(".") != quote.quote.rstrip(".")
+            or not any(quote.quote in text for text in source.readable_texts())
+            or is_question(source.text)):
+        return None
+    spoken, _, other = quote.quote.removesuffix(".").partition(", not ")
+    if (not other or has_qualification(spoken) or negated(spoken)
+            or not repeated_predicate(claim + ".", spoken + ".", None)):
+        return None
+    # A matching relationship to somebody else cannot identify the user's relative.
+    relative = other.partition(" ")[2]
+    if excluded not in (USER_TIE_PREFIX + relative, "their " + relative):
+        return None
+    for row in held.names:
+        name = row.name
+        if (row.name_kind != "name" or not is_name(name)
+                or not all(text.endswith(" " + name) and len(exact_name_spans(name, text)) == 1
+                           for text in (spoken, other, claim, excluded))
+                or not person_position(claim.removesuffix(name), ".")
+                or any(e != held and any(fold(n.name) == fold(name) for n in e.names)
+                       for e in context.catalog.entries)):
+            continue
+        role = direct_user_tie(other[:-len(name)])
+        if role and any(
+                memory.of_handle is None
+                and set(memory.version.anchors) - {"user"} == {held.entity_id}
+                and bearer_tie(memory.version.snapshot.statement, name) == role
+                for memory in context.memories):
+            return NewEntityV12(handle=handle, type="person", name=name, descriptor=name,
+                                name_type="proper", distinct_from=held.handle)
+    return None
+
+
+def _namesake(
+    fact: FactV12, context: ExtractionContext, handle: str,
+) -> NewEntityV12 | None:
+    """Recover a naming filed on the user when the quote introduces another bearer."""
+    if (fact.anchors != ["user"] or len(fact.naming) != 1 or fact.revises or fact.corrects_text
+            or len(fact.support_groups) != 1 or len(fact.support_groups[0].quotes) != 1):
+        return None
+    label = fact.naming[0]
+    name = label.name
+    called = tie_of(fact.statement)
+    role = user_tie(called)
+    if (not called or called[0] != name or not role or not kind_of(role).person
+            or label.entity != "user" or label.name_kind != "name" or not is_name(name)):
+        return None
+    quote = fact.support_groups[0].quotes[0]
+    source = context.source(quote.source_id)
+    if (not source or not source.fresh or not source.attribution.authenticated_self
+            or not source.text.startswith(quote.quote) or name not in quote.quote
+            or not any(quote.quote in text for text in source.readable_texts())
+            or sentence_at(source.text, 0) != source.text):
+        return None
+    own = introduced_tie(source.text, name, role)
+    if not own:
+        return None
+    bearers = [entry for entry in context.catalog.entries
+               if any(fold(row.name) == fold(name) for row in (*entry.names, *entry.labels))]
+    if len(bearers) != 1:
+        return None
+    other, = bearers
+    if (other.kind != "entity" or not other.entity_id or other.participant_key is not None
+            or not kind_of("", other.entity_type).person
+            or not any(row.name == name and row.name_kind == "name" for row in other.names)
+            or not separate_tie(context, other.entity_id, name, own)):
+        return None
+    return NewEntityV12(handle=handle, type="person", name=name, descriptor=called[1],
+                        name_type="proper", distinct_from=other.handle)
+
+
+def _used_handles(reply: ExtractOutputV12) -> set[str]:
+    """A dangling reference cannot name a declaration added during grounding."""
+    return ({h for fact in reply.facts for h in fact.anchors}
+            | {n.entity for fact in reply.facts for n in fact.naming}
+            | {h for e in reply.new_entities for h in (e.handle, e.owner, e.distinct_from) if h}
+            | {h for r in reply.unresolved_referents for h in (r.handle, *r.candidates)})
+
+
+def _declared_speakers(
+    reply: ExtractOutputV12, context: ExtractionContext, speakers: Mapping[str, set[str]],
+) -> ExtractOutputV12:
+    """A shared display label cannot make two marked speakers the same subject."""
+    if (context.bindings or not any(len(group) > 1 for group in speakers.values())
+            or any(s.attribution.speaker_conflict for s in context.sources)):
+        return reply
+    facts = list(reply.facts)
+    people = list(reply.new_entities)
+    refs = list(reply.unresolved_referents)
+    used = _used_handles(reply)
+    free = [h for h in NEW_ENTITY_HANDLES if h not in used]
+    for index, person in enumerate(reply.new_entities):
+        handle, label = person.handle, person.descriptor
+        if (len(speakers.get(fold(label), ())) < 2 or handle not in NEW_ENTITY_HANDLES
+                or sum(e.handle == handle for e in people) != 1
+                or person.type != "person" or person.name is not None
+                or person.called not in (None, label)
+                or person.owner or person.distinct_from
+                or any(handle in (e.owner, e.distinct_from) for e in people)
+                or any(handle in ref.candidates for ref in refs)
+                or any(n.entity == handle for fact in facts for n in fact.naming)):
+            continue
+        by_speaker: dict[str, list[int]] = {}
+        for i, fact in enumerate(facts):
+            if fact.anchors[:1] != [handle]:
+                continue
+            primary = _primary(fact, context, refs, declared=True)
+            if not primary or primary[1] != label or primary[0] == label:
+                by_speaker.clear()
+                break
+            by_speaker.setdefault(primary[0], []).append(i)
+        if not 2 <= len(by_speaker) <= len(free) + 1:
+            continue
+        handles = [handle, *free[:len(by_speaker) - 1]]
+        listeners = [i for i, fact in enumerate(facts) if handle in fact.anchors[1:]]
+        if listeners:
+            # A listener's use of the display name does not identify either speaker.
+            unresolved = next((h for h in UNRESOLVED_HANDLES if h not in used), None)
+            if not unresolved:
+                continue
+            used.add(unresolved)
+            refs.append(UnresolvedReferentV12(
+                handle=unresolved, mention=label, reason="ambiguous", candidates=handles))
+            for i in listeners:
+                anchors = [unresolved if h == handle else h for h in facts[i].anchors]
+                facts[i] = facts[i].model_copy(update={"anchors": anchors})
+        del free[:len(handles) - 1]
+        people[index] = person.model_copy(update={"called": None})
+        for h, group in zip(handles, by_speaker.values(), strict=True):
+            if h != handle:
+                people.append(people[index].model_copy(update={"handle": h}))
+            for i in group:
+                facts[i] = facts[i].model_copy(update={"anchors": [h, *facts[i].anchors[1:]]})
+    if len(people) == len(reply.new_entities):
+        return reply
+    return _checked(reply, {"facts": facts, "new_entities": people, "unresolved_referents": refs})
 
 
 def _introduced(
     reply: ExtractOutputV12, context: ExtractionContext, answers: Mapping[str, PlainAnswer],
-    somebody: frozenset[str],
+    somebody: frozenset[str], readings: Readings | None,
 ) -> ExtractOutputV12:
     """Declare whoever a fact names and the reply left without an entity, when it is new.
 
@@ -244,6 +498,11 @@ def _introduced(
     kind: what a person did with others stays theirs when the person is forgotten, and a
     thing's memories go with it.
     """
+    speakers: dict[str, set[str]] = {}
+    for source in context.sources:
+        if speaker := source.attribution.metadata_speaker:
+            speakers.setdefault(fold(speaker_label(speaker)), set()).add(speaker)
+    reply = _declared_speakers(reply, context, speakers)
     leads = {fact.anchors[0] for fact in reply.facts if fact.anchors}
     names = _names(context)
     known = [name for entry in names.values() for name in entry]
@@ -252,14 +511,9 @@ def _introduced(
     known += [naming.name for fact in reply.facts for naming in fact.naming
               if naming.entity not in unresolved]
     described = [token_seq(item.descriptor) for item in reply.new_entities]
-    free = [handle for handle in NEW_ENTITY_HANDLES
-            if handle not in {item.handle for item in reply.new_entities}
-            and not any(handle in fact.anchors for fact in reply.facts)]
+    used = _used_handles(reply)
+    free = [handle for handle in NEW_ENTITY_HANDLES if handle not in used]
     placed: dict[str, NewEntityV12] = {}
-    speakers: dict[str, set[str]] = {}
-    for source in context.sources:
-        if speaker := source.attribution.metadata_speaker:
-            speakers.setdefault(fold(_label(speaker)), set()).add(speaker)
 
     def new(name: str) -> bool:
         return bool(free) and is_name(name) and answers.get(name.lower()) != "nobody" and not any(
@@ -272,11 +526,21 @@ def _introduced(
         return NewEntityV12(handle=free.pop(0), type=kind if kind in SOMEBODY else "person",
                             name=name, descriptor=name, name_type="proper")
 
+    ruled_out: set[str] = set()
     for referent in reply.unresolved_referents:
         handle, name = referent.handle, referent.mention.strip()
         if len(speakers.get(fold(name), ())) > 1:
             # A listener's mention cannot pick one of two speakers of the same name.
             continue
+        word = name.lower()
+        if readings and word in somebody:
+            anchored = [fact for fact in reply.facts if handle in fact.anchors]
+            if anchored:
+                local = {_reading(word, fact, context, readings) for fact in anchored}
+                if local == {"nobody"} and not referent.candidates:
+                    ruled_out.add(handle)
+                if local != {answers[word]}:
+                    continue
         said = [fact for fact in reply.facts if (
             token_contained(name, fact.statement) if handle in fact.anchors[1:]
             else handle not in leads and _stands_alone(name, fact.statement, known, somebody))]
@@ -284,7 +548,7 @@ def _introduced(
                 and any(_is_name_alone(name, fact.statement) for fact in said) and new(name)):
             placed[handle] = declared(name)
     unplaced = [referent.mention for referent in reply.unresolved_referents
-                if referent.handle not in placed]
+                if referent.handle not in placed and referent.handle not in ruled_out]
     told: list[NewEntityV12] = []
     # The longest name of somebody first: "anna maria" before "anna".
     for name in sorted(answers, key=len, reverse=True):
@@ -295,33 +559,106 @@ def _introduced(
             continue
         spelt = next((fact.statement[start:end] for fact in reply.facts
                       if fact.anchors and _tells_of(name, fact, known, somebody)
+                      and (not readings or _reading(name, fact, context, readings) == "person")
                       for start, end in name_places([name], fact.statement)
                       if names_somebody(fact.statement[:start])), None)
         if spelt is not None:
             told.append(declared(spelt))
+    # Only the same introduction can supply a missing bearer on another fact.
+    proposed = list(reply.facts)
+    if readings and not context.bindings and not context.catalog.truncated:
+        for item in reply.new_entities:
+            name = item.name
+            if (not free or not name or answers.get(name) != "person" or not is_name(name)
+                    or graph_type(item.type) not in ("organization", "place")
+                    or item.distinct_from or item.owner or item.called not in (None, name)):
+                continue
+            others = [*unplaced, *(n for values in names.values() for n in values),
+                      *(n for e in reply.new_entities if e != item
+                        for n in (e.name, e.called) if n)]
+            if (_may_spell(name, others) or any(token_contained(name, other)
+                                                or token_contained(other, name)
+                                                for other in others)):
+                continue
+            uses = {i: _reading(name, fact, context, readings)
+                    for i, fact in enumerate(proposed) if item.handle in fact.anchors}
+            if set(uses.values()) != {"person", "nobody"}:
+                continue
+            # One declaration can cover both a place and an independently named person.
+            if any((fact := proposed[i]).naming or fact.revises or fact.corrects_text
+                   or not _tells_of(name, fact, others, somebody) for i in uses):
+                continue
+            person = declared(name)
+            told.append(person)
+            for i, answer in uses.items():
+                if answer == "person":
+                    proposed[i] = proposed[i].model_copy(update={"anchors": [
+                        person.handle if h == item.handle else h for h in proposed[i].anchors]})
+    if not context.catalog.truncated and not context.bindings:
+        for index, fact in enumerate(proposed):
+            if not free:
+                break
+            relative = _named_relative(fact, context)
+            if (relative and new(relative) and relative not in unplaced
+                    and _possible_people(reply, context) == []):
+                person = declared(relative)
+                told.append(person)
+                proposed[index] = fact.model_copy(update={"anchors": [person.handle, "user"]})
+                continue
+            if not context.memories:
+                continue
+            person = (_namesake if fact.naming else _contrasted)(fact, context, free[0])
+            if not person or any(item.name == person.name for item in (*reply.new_entities, *told)):
+                continue
+            told.append(person)
+            handle = free.pop(0)
+            if not fact.naming:
+                proposed[index] = fact.model_copy(update={
+                    "anchors": ["user", handle, person.distinct_from]})
+                continue
+            anchors = [handle, "user"]
+            label = fact.naming[0].model_copy(update={"entity": handle})
+            proposed[index] = fact.model_copy(update={"anchors": anchors, "naming": [label]})
+            for at, sibling in enumerate(proposed):
+                if (sibling.anchors == ["user"] and not sibling.naming and not sibling.revises
+                        and not sibling.corrects_text
+                        and sibling.support_groups == fact.support_groups
+                        and sibling.statement.lower().startswith(person.descriptor.lower() + " ")
+                        and sibling.statement[len(person.descriptor):].strip()[:1].islower()):
+                    proposed[at] = sibling.model_copy(update={"anchors": anchors})
     # Outside the catalog a stored person could still be the speaker or relative.
     primaries: dict[tuple[str, str], NewEntityV12] = {}
     replacements: dict[int, str] = {}
-    if (not reply.new_entities and not context.catalog.truncated
-            and all(e.kind == "user" for e in context.catalog.entries)):
-        for index, fact in enumerate(reply.facts):
-            if fact.anchors and fact.anchors[0] in placed:
+    assigned = placed.keys() | {item.handle for item in reply.new_entities}
+    people: list[str] | None = None
+    for index, fact in enumerate(proposed):
+        if fact.anchors and fact.anchors[0] in assigned:
+            continue
+        primary = _primary(fact, context, reply.unresolved_referents)
+        if primary is None or primary[1] in known:
+            continue
+        key = primary[:2]
+        if key not in primaries:
+            if not free:
                 continue
-            key = _primary(fact, context, reply.unresolved_referents)
-            if key is None or key[1] in known:
+            if people is None:
+                people = _possible_people(reply, context)
+                if people is None:
+                    break
+            label = key[1]
+            if people and (label.startswith(USER_TIE_PREFIX)
+                           or any(token_contained(label, n) or token_contained(n, label)
+                                  for n in people)
+                           or _may_spell(label, people)):
                 continue
-            if not primaries and context.has_entities():
-                break
-            if key not in primaries:
-                if not free:
-                    continue
-                primaries[key] = NewEntityV12(handle=free.pop(0), type="person",
-                                             name=None, descriptor=key[1])
-            replacements[index] = primaries[key].handle
+            primaries[key] = NewEntityV12(handle=free.pop(0), type="person",
+                                         name=None, descriptor=label)
+        proposed[index] = fact.model_copy(update={"statement": primary[2]})
+        replacements[index] = primaries[key].handle
     if not placed and not told and not primaries:
         return reply
     facts: list[FactV12] = []
-    for index, fact in enumerate(reply.facts):
+    for index, fact in enumerate(proposed):
         anchors = [placed[h].handle if h in placed else h for h in fact.anchors]
         if index in replacements:
             anchors[:1] = [replacements[index]]
@@ -436,6 +773,47 @@ def _mentions(
             for found in re.finditer(f"(?={re.escape(quote.quote)})", text)}
 
 
+def _sole_mention(
+    word: str, fact: FactV12, places: set[tuple[str, int, int]],
+    sources: Mapping[str, Sequence[str]],
+) -> bool:
+    """All evidence belongs to the only sentence that uses this name, in any case."""
+    if len(places) != 1 or sum(
+        len(exact_name_spans(word.casefold(), text.casefold()))
+        for texts in sources.values() for text in texts
+    ) != 1:
+        return False
+    (source, at, start), = places
+    sentence = sentence_at(sources[source][at], start)
+    return all(quote.source_id == source and quote.quote in sentence
+               for group in fact.support_groups for quote in group.quotes)
+
+
+def _quoted_words(
+    name: str, fact: FactV12, said: Mapping[str, Sequence[str]],
+) -> list[tuple[str, str]]:
+    """Prefer a complete assertion when a long quote repeats the name in other sentences."""
+    shown = [(said[source][at][start:start + len(name)], sentence_at(said[source][at], start))
+             for source, at, start in sorted(_mentions(name, fact, said))]
+    if len(shown) > 1:
+        exact = [pair for pair in shown if repeated_predicate(fact.statement, pair[1], None)]
+        if exact:
+            return exact
+    return shown
+
+
+def _reading(
+    word: str, fact: FactV12, context: ExtractionContext, readings: Readings,
+) -> PlainAnswer | None:
+    """Require agreement on all occurrences that could support this fact."""
+    fresh = {source.source_id: source.readable_texts() for source in context.sources
+             if source.fresh and source.attribution.authenticated_self}
+    answers: set[PlainAnswer | None] = {
+        readings.get((word, sentence)) if spelling == word and word in plain_names(sentence)
+        else None for spelling, sentence in _quoted_words(word, fact, fresh)}
+    return next(iter(answers)) if len(answers) == 1 else None
+
+
 @dataclass(frozen=True, slots=True)
 class _Subject:
     """Somebody listed or declared by one name that nobody else bears; ``new`` when declared."""
@@ -471,8 +849,24 @@ class _Unlisted:
     told: bool
 
 
+def _assigned_names(
+    reply: ExtractOutputV12, context: ExtractionContext, anchors: set[str],
+) -> set[str]:
+    """Names used by anchors, including those ineligible to become subjects."""
+    names = {name_norm(name) for item in reply.new_entities if item.handle in anchors
+             for name in (item.name or item.descriptor, item.called) if name}
+    names.update(label.name_norm for entry in context.catalog.entries if entry.handle in anchors
+                 for label in entry.labels)
+    names.update(name_norm(label.name) for fact in reply.facts for label in fact.naming
+                 if label.entity in anchors)
+    names.update(name_norm(ref.mention) for ref in reply.unresolved_referents
+                 if ref.handle in anchors)
+    return names
+
+
 def _unlisted(
     reply: ExtractOutputV12, context: ExtractionContext, somebody: frozenset[str],
+    readings: Readings | None = None, original: Sequence[NewEntityV12] = (),
 ) -> Iterator[_Unlisted]:
     """Each fact with each subject it does not list and may name, in the order of its statement.
 
@@ -491,14 +885,23 @@ def _unlisted(
     # A quote that writes the name twice does not say which of the two it lists.
     told = {one: [places for fact in reply.facts if one.handle in fact.anchors
                   if len(places := _mentions(one.name, fact, sources)) < 2] for one in subjects}
-    unknown = {one.handle for one in subjects if one.new and not any(
-        one.handle in fact.anchors for fact in reply.facts)}
+    anchors = {handle for fact in reply.facts for handle in fact.anchors}
+    assigned: set[str] = _assigned_names(reply, context, anchors) if readings else set()
 
     def meant(one: _Subject, fact: FactV12) -> bool:
-        if one.handle in unknown or one.name.lower() in somebody:
-            return True
         places = _mentions(one.name, fact, sources)
-        return bool(places) and places <= set[tuple[str, int, int]]().union(*told[one])
+        if places and places <= set[tuple[str, int, int]]().union(*told[one]):
+            return True
+        word = one.name.lower()
+        unused = one.new and one.handle not in anchors
+        if readings and any(key == word for key, _ in readings):
+            answer = _reading(word, fact, context, readings)
+            if answer in ("unsure", "unanswered"):
+                return (unused and declared[one.handle] in original
+                        and _is_kind("person", one.type) and name_norm(one.name) not in assigned
+                        and _sole_mention(word, fact, places, sources))
+            return _is_kind(answer or "", one.type)
+        return word in somebody or unused
 
     def apart(one: _Subject, fact: FactV12) -> bool:
         """Whether nobody the fact lists may be the same one under another spelling. A stored
@@ -509,6 +912,9 @@ def _unlisted(
 
     for at, fact in enumerate(reply.facts):
         listing = [declared[handle] for handle in fact.anchors if handle in declared]
+        listing.extend(declared[h] for ref in reply.unresolved_referents
+                       if ref.handle in fact.anchors and ref.reason == "ambiguous"
+                       for h in ref.candidates if h in declared)
         written = sorted(((places[0], one) for one in subjects
                           if (places := name_places([one.name], fact.statement))),
                          key=lambda found: found[0])
@@ -542,17 +948,6 @@ def _with_anchors(
         for at, fact in enumerate(reply.facts)]})
 
 
-def _linked(
-    reply: ExtractOutputV12, context: ExtractionContext, somebody: frozenset[str],
-) -> ExtractOutputV12:
-    """Add to each fact's anchors whomever the reply itself tells that it names (`_unlisted`),
-    where the fact tells of them (`_tells_of`)."""
-    return _with_anchors(reply, (
-        (found.fact, found.subject.handle) for found in _unlisted(reply, context, somebody)
-        if found.told and _tells_of(
-            found.subject.name, reply.facts[found.fact], found.longer, somebody)))
-
-
 @dataclass(frozen=True, slots=True)
 class LeftOut:
     """A subject whose name a fact writes and whom it does not list.
@@ -583,6 +978,7 @@ def _is_kind(answer: str, stored: str) -> bool:
 
 def left_out(
     reply: ExtractOutputV12, context: ExtractionContext, answered: Collection[str] = (),
+    *, remaining: int = MAX_PLAIN_NAMES,
 ) -> tuple[LeftOut, ...]:
     """Find the persons, animals and groups whom the facts of a grounded reply write and do not
     list.
@@ -601,6 +997,7 @@ def left_out(
         reply: The reply of `ground_people`.
         context: The context it was extracted from.
         answered: The names already asked about, as written.
+        remaining: The number of answers still available for this extraction.
 
     Returns:
         One entry for each fact and subject, in the order of the facts, with as many names as one
@@ -614,6 +1011,7 @@ def left_out(
     borne += [(naming.entity, naming.name) for fact in reply.facts for naming in fact.naming]
     found: list[LeftOut] = []
     asked = set(answered)
+    limit = min(MAX_PLAIN_NAMES, len(asked) + remaining)
     for one in _unlisted(reply, context, frozenset()):
         fact, name, handle = reply.facts[one.fact], one.subject.name, one.subject.handle
         lead = open_names.get(fact.anchors[0])
@@ -626,14 +1024,13 @@ def left_out(
                        if bearer != handle)
                 or not _tells_of(name, fact, one.longer, frozenset({name.lower()}))):
             continue
-        shown = [(said[source][at][start:start + len(name)], sentence_at(said[source][at], start))
-                 for source, at, start in sorted(_mentions(name, fact, said))]
+        shown = _quoted_words(name, fact, said)
         # The name as they are known, or in small letters where that is no common word ("will").
         shown = [(word, sentence) for word, sentence in shown
                  if word in sentence and word == word.lower()
                  and (word == name or word in plain_names(sentence))]
         if shown and shown[0][0] not in answered and (
-                shown[0][0] in asked or len(asked) < MAX_PLAIN_NAMES):
+                shown[0][0] in asked or len(asked) < limit):
             asked.add(shown[0][0])
             found.append(LeftOut(one.fact, handle, one.subject.type, shown[0][0], tuple(
                 dict.fromkeys(sentence for _, sentence in shown))))
@@ -641,12 +1038,14 @@ def left_out(
 
 
 def with_left_out(
-    reply: ExtractOutputV12, found: Iterable[LeftOut], answers: Mapping[str, PlainAnswer],
+    reply: ExtractOutputV12, found: Iterable[LeftOut], readings: Readings,
 ) -> ExtractOutputV12:
     """Link each fact to those `left_out` found in it whom the name's answer calls what they
     are."""
-    return _with_anchors(reply, ((one.fact, one.handle) for one in found
-                                 if _is_kind(answers.get(one.name, ""), one.type)))
+    return _with_anchors(reply, (
+        (one.fact, one.handle) for one in found
+        if all(_is_kind(readings.get((one.name, sentence), ""), one.type)
+               for sentence in one.sentences)))
 
 
 def _checked(reply: ExtractOutputV12, update: dict[str, object]) -> ExtractOutputV12:

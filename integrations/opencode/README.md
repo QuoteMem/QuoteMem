@@ -89,6 +89,7 @@ starts without any external plugin.
 | Slash commands | `command.execute.before`: the expanded prompt is not captured | not detected |
 | Subagent sessions (with a parent) | skipped (`session.created`, else `client.session.get`) | skipped (`session.created`, else `session.get`) |
 | Explicit forget tool | `tool.execute.before` stores the pending turns first (up to 20 s); prepare fails with "still being saved" if they are not stored by then | not hooked |
+| Allow recall again after compaction | `session.compacted` | `session.compaction.ended` |
 | Session deleted | `session.deleted`: the rest is queued | `session.deleted` |
 | Shutdown | `dispose` queues every session's rest | the cleanup that `setup` returns |
 
@@ -104,9 +105,13 @@ prefix. Gated recall keeps such turns rare.
 - Batches go to a disk queue. A detached `node` process sends them in order
   and retries failures.
 
-When the service is down, a circuit breaker skips recall for a while. The
-batches stay queued and are retried. Every hook catches its own errors, so
-OpenCode never sees one. The plugin writes nothing to the terminal.
+When the service is down, the plugin skips recall for a while. The sender
+retries saves within the [queue limits](../core/README.md#files-in-the-state-folder).
+Run `npx quotemem doctor` to check for waiting saves.
+
+Before a model call, the plugin can send earlier message text, including
+tool results, to the local service to [mask forgotten details](https://github.com/QuoteMem/QuoteMem/blob/main/docs/agents.md#resuming-a-chat-after-a-forget).
+It edits the outgoing copy. The saved transcript stays as it was.
 
 ## Settings
 
@@ -148,6 +153,14 @@ codes and request ids, never message text or the token.
 Ask the agent, for example "what do you remember about me?": it lists the
 memories with the `quotemem_memories` tool. In a terminal, run
 [`quotemem memories`](https://github.com/QuoteMem/QuoteMem/blob/main/docs/cli.md#see-what-is-remembered).
+
+On the computer running the service, `npx quotemem open` opens the console.
+In the **Memory web**, merge cards for the same person or split a card
+that mixes up two people.
+In **Parallel City**, walk or drive with touch controls, jump onto a car
+and see cars push each other in a collision.
+To [move the data folder](https://github.com/QuoteMem/QuoteMem/blob/main/docs/service.md#move-a-data-folder),
+quit your agents and stop the service first.
 
 ## Tests
 

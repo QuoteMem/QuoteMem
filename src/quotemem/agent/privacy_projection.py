@@ -713,6 +713,7 @@ EGRESS: Final[Mapping[str, Egress]] = {
     "/console/api/attachment/untag": _PHOTO_CHANGE,
     "/console/api/attachment/remove": _PHOTO_CHANGE,
     "/console/api/attachment/keep": _PHOTO_CHANGE,
+    "/console/api/people": Egress(Disclosure.METADATA, issued=(Issued("entity_id"),)),
     "/console/api/figures": _FIGURES,
     "/console/api/figures/index": _FIGURES,
     "/console/api/subject-photos": Egress(Disclosure.MEDIA, media=frozenset({"thumb"}),

@@ -190,7 +190,7 @@ CONSOLE_ROUTES: Final = (
     "cloud/sync", "cloud/web/approve", "cloud/web/pending", "delete-user", "faults", "figures",
     "figures/index", "forget/confirm", "forget/prepare", "graph", "graph_mark", "history",
     "import/control", "import/file", "import/preview", "import/start", "imports", "logout",
-    "memories", "messages", "neighbourhood", "overview", "pair", "phone",
+    "memories", "messages", "neighbourhood", "overview", "pair", "people", "phone",
     "place-model/cancel", "place-model/capture",
     "place-model/delete", "place-model/engine", "place-model/engine/cancel",
     "place-model/engine/file", "place-model/engine/install", "place-model/file/put",

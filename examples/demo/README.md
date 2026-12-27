@@ -1,8 +1,10 @@
 # QuoteMem demo
 
 `demo.mjs` tells one short story to a running QuoteMem service and prints what
-the service does with it. It uses a new user id each time, so your own
-memories are not touched.
+the service does with it. **Use a separate service with an empty data
+folder.** The demo saves messages and confirms a forget. By default the
+service treats personal user IDs as names for the same person, even the
+random ID the demo generates. See [Several users](../../docs/service.md#several-users).
 
 0. It prints the store's Add mode and review, from `GET /agent/status`.
 1. Chat 1: "I live in Beijing. My cat is called Bob. I work as a nurse."
@@ -49,24 +51,27 @@ It calls the HTTP routes `GET /health`, `GET /agent/status`, `/memory/add`,
 
 The demo runs from a clone of the repository. You need Node 20.3 or later and
 the `quotemem` command, set up once with `npm install -g quotemem` and
-`quotemem setup`:
+`quotemem setup`. It calls your models and may cost money. Pick a free
+port. In a terminal with the clone, start a separate service in the
+foreground and wait for it to open. Keep this terminal open.
 
 ```bash
 git clone https://github.com/QuoteMem/QuoteMem.git
 cd QuoteMem
-quotemem serve &
-node examples/demo/demo.mjs
+demo_dir=$(mktemp -d)
+printf '%s\n' "$demo_dir"
+quotemem serve --data-dir "$demo_dir" --multi-user --port 28766
 ```
 
-The script waits up to a minute for the service to answer `GET /health`, so
-it can start right after `quotemem serve &`.
-
-The script reads the service's token from its data folder
-(`~/.local/share/quotemem/token`, or `$QUOTEMEM_DATA_DIR/token`). For a
-service at another address, set `QUOTEMEM_URL` and `QUOTEMEM_TOKEN_FILE`:
+In a second terminal in the clone, replace `/path/to/demo-folder` with
+the printed path. The script waits up to a minute for `GET /health`
+and reads the token from this folder.
 
 ```bash
-QUOTEMEM_URL=http://127.0.0.1:9000 QUOTEMEM_TOKEN_FILE=/path/to/token node examples/demo/demo.mjs
+export QUOTEMEM_URL=http://127.0.0.1:28766
+export QUOTEMEM_DATA_DIR=/path/to/demo-folder
+export QUOTEMEM_TOKEN_FILE="$QUOTEMEM_DATA_DIR/token"
+node examples/demo/demo.mjs
 ```
 
 `node examples/demo/demo.mjs <user id>` uses the user id you give, and
@@ -74,7 +79,9 @@ QUOTEMEM_URL=http://127.0.0.1:9000 QUOTEMEM_TOKEN_FILE=/path/to/token node examp
 calls the chat and embedding models of your service a few times; saving
 takes a few seconds to a minute per chat.
 
-To remove the demo user afterwards: `quotemem delete-user --user-id <user id> --yes`.
+When you finish, press Ctrl-C in the first terminal. Close the second
+terminal to discard its settings. Keep the demo folder separate from your
+own store.
 
 ## One run
 
@@ -150,7 +157,7 @@ $ node examples/demo/demo.mjs
   and retractions together, and the reason code (`updated`) says which.
 - The receipt counts the tombstones written and the sentences of the saved
   messages that now read `[withheld]`.
-- `readable left 0` is the service's own check that no read shows the fact.
+- `readable left 0` means none of the matches the service checked remains readable.
 - The notice says that the forgotten statement is kept, unreadable, only to
   block relearning. `quotemem delete-user` removes it.
 - In chat 4 only the undated user message gives a fact, and it is refused.

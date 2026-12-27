@@ -30,18 +30,21 @@ one. Set `QUOTEMEM_REVIEW` (or pass `--review`) to choose it for a new store:
   with another review is refused with `workspace_binding_mismatch`, which
   names the store's review.
   Leave `QUOTEMEM_REVIEW` unset (or set it to the store's review) to keep it.
-- To switch, stop the service and rebuild the store into a new data directory:
+- To switch, stop the service and [rebuild](cli.md#export-and-rebuild)
+  into a new data directory with the review you want. For example, run
   `quotemem rebuild --from <old data dir> --to <new data dir> --review full`.
-  The rebuild takes `--review`, else `QUOTEMEM_REVIEW`, else the old store's
-  review. Everything else stays as the old folder has it. Then [name the new
-  folder to the service](architecture.md#export-rebuild-and-deleting-a-user)
-  and save its review for the next start: `npx quotemem setup --review full`.
+  When rebuilding a folder in the same Add mode, `--review` takes priority
+  over `QUOTEMEM_REVIEW`. Without either, the old review carries over.
+  The models read the messages again, so the memories can differ.
+  Point the service at the new folder and use the matching review.
+  For the plugins, set `QUOTEMEM_DATA_DIR` in `~/.quotemem/service.env`
+  and run `npx quotemem setup --review full` for this example.
 - `GET /agent/status` and `quotemem check` report the store's review as
   `store.review`.
 
-Secrets are read only from environment variables. Command-line flags, and the
-optional `--provider-config` JSON file of `quotemem bench serve`, hold
-non-secret settings only.
+Give provider keys through the environment or the private
+[settings](#settings) files. The service flags and the optional
+`--provider-config` file of `quotemem bench serve` take no keys.
 
 ## `quotemem serve`
 
@@ -68,12 +71,19 @@ Each role reads five variables, `QUOTEMEM_CHAT_*`, `QUOTEMEM_JUDGE_*` or
 
 Nothing is guessed for `custom`. A judge or embedding role that names no
 provider and no base URL uses the chat role's when chat names one. The store
-records which model wrote each reply. The embedding model is bound to the
-store: to move a store to another one, run `quotemem rebuild --from <data dir>
---to <new data dir>` with the new model set.
+records which model wrote each reply. To change the embedding model, set
+the new model and [rebuild the store](cli.md#export-and-rebuild). To keep
+the model and [move the data folder](service.md#move-a-data-folder),
+you can use the same store.
 
 These variables are what the service starts with. The memory console's Settings
 [changes the models of a running service](#models).
+
+The judge shares chat's output format and thinking settings even when it uses
+another model. Both `quotemem check` and `GET /agent/status` show those settings
+under `providers.chat` and, for a separate judge, `providers.judge`. Each reports
+`thinking_unavailable` if its calls found no way to turn thinking off. A check
+learns only from its own probes. A running service also learns from later calls.
 
 ### Launch from a desktop host
 
@@ -92,7 +102,8 @@ Keep it out of command lines, files and logs. QuoteMem sends it as a bearer
 token only to the chat gateway. Omit it for a gateway without authentication.
 The service's own listener token is separate.
 
-Any `QUOTEMEM_HOST_*` setting above selects this mode. Supply both the loopback
+Any of these `QUOTEMEM_HOST_*` settings selects this mode, even an empty
+variable. Unset them all to leave host mode. Supply both the loopback
 URL (`127.0.0.1`, `::1` or `localhost`) and the exact chat alias. The judge uses
 the same connection. QuoteMem ignores other chat and judge connection settings,
 provider credentials and proxy variables. Change providers by restarting from
@@ -123,10 +134,10 @@ computer. Chat and review can still send text to your chat provider.
 | An OpenAI-compatible server (llama.cpp, Ollama, LM Studio, vLLM) | `QUOTEMEM_EMBED_BASE_URL` (for example `http://127.0.0.1:11434/v1`) and `QUOTEMEM_EMBED_MODEL` |
 | A program that reads JSON and writes JSON | [`QUOTEMEM_EMBED_COMMAND`](#run-a-local-embedding-executable) |
 
-Whatever the model, it must tell related English and Chinese texts apart from
-unrelated ones. `quotemem check` and the first start of a store compare
-several hundred reference texts and refuse a model that cannot. `nomic-embed-text-v1.5`, for
-example, is refused for Chinese.
+The model must tell related English and Chinese texts apart from unrelated
+ones. When calibration is needed, `quotemem check` and the first start of
+a store each embed 370 sample texts. The service saves the result for later
+starts. A failed calibration can mean the model handles only one language.
 
 **With `local`**, choose **Local** in setup or run `quotemem setup --preset
 local` for DeepSeek chat on Model Studio. To choose your own chat endpoint, run
@@ -189,12 +200,14 @@ the service exits. Embedding requests stay local even when a download fails. A
 local model reads the first 2,048 tokens of a text, or fewer if it was made for
 fewer. Saved sentences are far shorter; only a very long search text is cut.
 
-**To change the model of a store**, stop the service, keep the source folder and
-choose a new folder. Set the new model in `service.env`, run `quotemem rebuild
---from <source> --to <new folder>`, then point `QUOTEMEM_DATA_DIR` at the new
-folder. Save a copy of the old settings before starting the rebuild. Settings in
-the memory console can select the local provider for a store that already uses
-that model.
+**To change the model of a store**, stop the service, keep the source folder
+and choose a new folder. Save a private copy of the old settings. For the
+plugins, set the new model in `~/.quotemem/service.env` and run
+`npx quotemem rebuild --from <source> --to <new folder>`. The Python
+command reads the model from your environment. Check the
+[rebuild](cli.md#export-and-rebuild) result before pointing
+`QUOTEMEM_DATA_DIR` at the new folder. The memory console can select the
+local provider for a store that already uses that model.
 
 #### Vectors of another size
 
@@ -243,22 +256,29 @@ out of the child environment.
 `QUOTEMEM_EMBED_TIMEOUT_SECONDS` sets the time allowed for a batch, including
 model loading (0.01 to 900 seconds, default 30). The service limits each
 runtime attempt to 300 seconds. Shorter request deadlines still apply.
-Interactive Search waits up to 1.5 seconds for the query vector. If it
+By default, interactive Search waits up to 1.5 seconds for the query vector. If it
 takes longer, Search uses keywords while the vector finishes in the
 background. Repeating the same query can then use the cached vector.
 
+For a command that needs 6 to 11 seconds to load the model, run
+`quotemem serve --search-deadline-seconds 20 --search-embedding-seconds 12`
+to wait for a vector even on the first Search. The wait uses at most 60% of
+the Search deadline so ranking and delivery have time left. Give the client
+time to wait too. Plugins wait 3 seconds by default and can wait up to 15
+seconds with `QUOTEMEM_RECALL_TIMEOUT_MS=15000` if the host allows it.
+
 If one text fits the deadline but a batch takes too long, set
-`QUOTEMEM_EMBED_WORKERS` (1 to 20, default 1). QuoteMem divides each batch
-of up to 20 texts among at most that many processes. All share one deadline.
+`QUOTEMEM_EMBED_WORKERS` (1 to 20, default 1). QuoteMem divides a batch
+among at most that many processes. A normal request has up to 20 texts,
+and a calibration request can have 32. All workers share one deadline.
 Each process loads the model, so allow enough RAM and limit threads per
 process. For example, on a large CPU server running Haidass BF16, use
 `--threads 1` in the command with 20 workers and a 300-second timeout.
 On a smaller computer, try INT8 or a local server that keeps the model loaded.
 
 Run `quotemem check` with the same data directory and dimension as `serve`.
-Look for `"ok": true`. The check embeds about 370 texts and the first start of
-a store about 400, up to 32 at a time, before `/agent/ready` returns HTTP 200.
-The store keeps the first start's result: a later start embeds 33.
+Look for `"ok": true`. With calibration, the check embeds about 370 texts
+and the first start about 400 before `/agent/ready` returns HTTP 200.
 Qwen3-Embedding-4B on 16 to 32 cores of a busy server took 4 to 13 minutes for
 the check, and a 32-text batch over a minute with BF16: raise the timeout
 first. If a probe fails, check the executable path, arguments, weights and
@@ -266,12 +286,17 @@ output.
 
 ### Settings
 
-A setting is named on the command line, in an environment variable or, for a service that
-the plugins or `npx quotemem` start, in `~/.quotemem/service.env`, one `NAME=value` a line. A
-flag counts before a variable, and a line of `service.env` before the same variable of your
-shell. A service that a plugin, `quotemem start` or the setup page starts gets none of the
-shell's settings but the user the plugin saves for. A flag that turns something on may stand
-alone (`--multi-user`), and `--multi-user off` turns off what a variable says.
+The Python service reads command-line flags first, then environment
+variables. A switch can stand alone (`--multi-user`). Use `--multi-user off`
+to turn off what a variable turns on.
+
+For the desktop app and plugins, use `~/.quotemem/service.env`, one
+`NAME=value` per line. For `npx quotemem serve` a value in that file
+takes priority over the same variable in your shell. Automatic starts,
+`npx quotemem start` and the setup page get model settings, the data
+folder and the access token from the file. They can inherit the user
+name, paths, proxy settings, locale and desktop session from the
+starting app.
 
 `on` and `off` can also be written `1`, `0`, `true`, `false`, `yes` and `no`, everywhere, and
 words are read in any letter case. A value a setting does not have, or one that is not UTF-8,
@@ -279,8 +304,9 @@ stops `quotemem serve` and `quotemem check` with `schema_invalid` before anythin
 also when nothing would use the setting. (Whether a file or a program is there is looked at when
 it is used.) The message names the setting, what it takes and where it stands (the command
 line, the environment, or the path of `service.env`), and never the value. A comment needs a
-line of its own: behind a value it is part of the value. An empty variable is not set; an empty
-flag (`--data-dir ""`) is a wrong value. A wrong word for the icon or its language stops
+line of its own. After a value it counts as part of the value. An empty variable usually
+counts as unset, with the [host mode](#launch-from-a-desktop-host) exception above.
+An empty flag (`--data-dir ""`) is a wrong value. A wrong word for the icon or its language stops
 nothing: a line says so, and the default counts.
 
 A name that begins with `QUOTEMEM_` and is no setting, a line of `service.env` that is no
@@ -291,6 +317,12 @@ show these lines, the switches, and every setting of the service that is not at 
 where its value comes from; a key or a token only as `set`. In a name, an address or a path, what
 reads as a key or is the value of one is `[redacted credential]`, for a key can stand in the wrong
 line. The line of the start, which the log keeps, names none of these texts: each is only `set`.
+
+In the console, **Settings → Service** shows nondefault settings for multiple
+users, searching messages still being saved, and model reasoning when making
+memories. It also shows unattended mode, forget votes and how much the model
+can think about what to forget. Each row names the variable or flag to change.
+Restart the service to apply a change.
 
 A service the plugins started in the background says why it stopped in
 `~/.quotemem/service.log`. The plugins tell you once in a chat, and `quotemem start`,
@@ -361,6 +393,7 @@ A service the plugins started in the background says why it stopped in
 | `--default-top-k` | How many results a Search gives that names no number; the interactive profile gives at most 20. | a whole number from 1 to 100 | `10` |
 | `--request-timeout-seconds` | The time one Add or Search may take. | a number above 0, at most 1740 | `600` |
 | `--search-deadline-seconds` | The time a Search of the interactive profile may take. | a number above 0, at most 1740 | `2.5` |
+| `--search-embedding-seconds` | Wait for a query vector. | a number above 0, at most 1740 | `1.5` |
 
 #### Experiments
 
@@ -445,6 +478,9 @@ A service the plugins started in the background says why it stopped in
 | `MALLOC_ARENA_MAX` | How glibc shares memory between threads; the service sets it. |
 <!-- settings: end -->
 
+- **Data folder.** To [move your data](service.md#move-a-data-folder),
+  stop the service, move the whole folder and set `QUOTEMEM_DATA_DIR`
+  to its new full path before restarting. Keep `~/.quotemem` in place.
 - **Main user.** It cannot be a [dataset](service.md#datasets) ([Which
   user](service.md#which-user)). OpenClaw's `userScope: sender` needs several users.
 - **Privacy data** and the lock: [Privacy data](#privacy-data), [Changing a
@@ -466,13 +502,12 @@ A service the plugins started in the background says why it stopped in
   into memory), and one of a user who has forgotten something only once it has itself been
   read into memory and checked against what was forgotten.
 
-One short message costs two chat requests and two embeddings, about 7,000 input
-tokens, with the review `fast` or `standard`. With `full` it costs three chat
-requests, about 11,000 tokens. A small further request, about 660 tokens, asks
-whom a name in small letters names; it is sent for nearly every message in
-German or Spanish and for English messages with uncommon words. With 200
-memories stored, a message costs about 500 to 1,700 input tokens more. A request
-to forget in the chat costs about ten chat requests and 14,000 tokens.
+As a rough guide, a short message with `fast` or `standard` review can take
+two chat requests, two embeddings and about 7,000 input tokens. With `full`
+it can take three chat requests and about 11,000 tokens. Checking names
+or deciding whether a memory has changed can add calls. With 200 memories
+stored, allow about 500 to 1,700 more input tokens per message. A request
+to forget in chat can take about ten chat requests and 14,000 tokens.
 
 The check that shows a recent message early for a user who has forgotten
 something counts toward `QUOTEMEM_DAILY_CHAT_CALLS` and
@@ -586,8 +621,15 @@ model, an address, a key, prices and options (what a reply may name as its model
 form of a reply). They are given, chosen and saved together: a choice in the console holds every
 part, and a start whose variables name other models than the last start replaces all of it.
 
-A change is tested first, with one call to each new model. If one does not answer, nothing
-changes. Then the next call uses the new models, also for messages that wait. A call that is on
+The console hides recognized credentials in model names, addresses and reply patterns.
+Leaving a hidden field alone keeps its original value. To change it, enter the full new
+value. A key in a model name can go only to an address you gave that key for.
+
+QuoteMem tests the proposed settings before saving. The check can take
+several calls, especially if the embedding model needs calibration.
+If the check fails, your settings stay as they were.
+The next call after a successful change uses the new models, including for
+messages that were waiting. A call that is on
 its way ends with the model it began with, and what is stored stays as it is. The embedding model
 itself is fixed by the data directory; its address, key and options can change.
 
@@ -617,15 +659,21 @@ next day, or until you raise or lift the cap: the plugins ask again about every 
 on such a day still checks its models with a few calls, so that Search can serve; they are
 counted. `none` lifts a cap that the start gives, until a start gives another one.
 
+If an extraction finishes while a request or name check is still running,
+QuoteMem saves the reply after a second of waiting. A restart can reuse
+that reply for the same input. A call with no saved reply can cost money
+again if QuoteMem has to repeat it.
+
 A price belongs to the model it is for, in US dollars per million tokens: two for chat, two for
 the review and one for embeddings. A review without prices of its own uses chat's. Embeddings on
 this computer cost nothing. A budget needs these prices, and is refused with the names of the
 missing ones. Tokens of a model whose price was not known are shown apart, and count as soon as
 its price is given.
 
-What you chose is in `settings.json` in the data directory, which only your account can read.
-The cloud copy does not hold it. If that file cannot be read, the start is refused, and says
-which file it is and what helps.
+The data folder's `settings.json` keeps model choices and caps. It can
+contain keys. Keep it private. The [privacy setting](#privacy-data) has
+its own file, `kept-secrets.json`. A cloud copy omits `settings.json`.
+If that file is unreadable, startup stops and names the file.
 
 ### Lock the settings
 
@@ -680,6 +728,30 @@ digits in the same English sentences, `secret` and `token` only what stands dire
 them. What another noun is about is no value: "the password manager is 1Password", "the
 password expiration date is …".
 
+A code can follow an English label and a Chinese verb. A number followed by a unit
+such as a year in that sentence is not a code or a password.
+
+A label such as `API key for my account:` can give a value with letters and digits
+that takes up the rest of its line. A password can also stand on its own line below the
+label, beside it on an otherwise empty line, in a two-cell row between bars or in a pair
+such as `["password", "hunter2210"]`.
+These forms need at least eight characters starting with an English letter. They
+need three digits in a row, or two if there is a capital letter. A numbered label
+such as `password2` stays readable.
+A password between tags can be a plain word. With a quoted name such as `"db_password"`,
+a plain word needs at least eight characters and must not repeat the label.
+A password column in a table applies to the rows of the same width below it. With a line
+of dashes below the headings, even a plain word in that column counts. Without it, a
+value needs the same mix of letters and digits as in a pair. An unquoted field name
+in brackets such as `[password]` stays readable. A separator inside a quoted cell
+or a cell that runs over two lines can prevent a match.
+
+In a setting, a reference such as `${DB_PASSWORD}` or a call such as
+`password = vault.read("db")` gives no password, even at the end of a sentence.
+A quoted literal does. In `password: str = "orchid"` the password is `orchid`.
+A full stop after a password on its own line stays visible. Inside a quoted value,
+a pair or a tag the stop belongs to the value. A password can end in `!` or `?`.
+
 A long file name made of words and numbers joined by hyphens or underscores alone does not
 count as a random token.
 
@@ -690,15 +762,17 @@ eight characters, or twelve for digits alone. A short PIN or a plain word is rep
 only where recognized. A label in one message does not tell the plugin what to hide in
 the next.
 
-Each email address and phone number is replaced too, by the service also in a speaker's name.
+Recognized email addresses and phone numbers are replaced too. The service
+also checks the speaker's name.
 A phone number is an international number (`+` and at least eight digits), a local number of
 at least eight digits in three groups (spaces, dots, hyphens or an area code in
 parentheses), a landline with a leading-zero area code (`010-12345678`), a North American
 number with its leading 1 (`1-800-555-0199`), or an 11-digit mainland China mobile number;
 a bare run of digits, or a group of a longer run of groups such as a card number, is not one.
 With only a space between, a number right behind another is recognized when it begins with
-`+` or an area code in parentheses.
-A Search query has its secrets, email addresses and phone numbers hidden before the service
+`+` or an area code in parentheses. Two numbers in the form `212-555-0123 415-555-0189`
+also count, with dots or hyphens between the groups of digits.
+A Search query has recognized secrets, email addresses and phone numbers hidden before the service
 runs it or stores it, and so has a request to forget. Only a value that your messages or
 memories saved earlier still hold stays in the request while the forget runs, so that it can
 be [forgotten by writing it](forgetting.md#forget-an-address-a-number-or-a-key).
@@ -732,8 +806,6 @@ it. These stay as the model wrote them:
 - What the rule does not recognize. In a sentence without its label, a password that is an
   ordinary word or a number of under eight digits is not recognized, and neither is a value
   that the model spells in an unusual format.
-- A memory that an earlier release stored with such a value. Every answer hides the value while
-  the setting is off, and shows it after a change to `keep`.
 
 Identifiers are kept as sent and are not covered by the setting: the user id, session id and
 request id of a request and a source's participant ids address memories, so a tool that names
@@ -749,26 +821,31 @@ shows as its marker, and a Search by it finds nothing. An answer that is being p
 the setting is turned off follows it too. It stays stored, is still replaced
 by placeholders toward the providers, and shows again when the setting is turned on. While
 secrets are hidden, a short kept value (a four-digit code) also hides the same word
-elsewhere in that user's answers. A rebuild without `--privacy-data` takes all of it along,
-still hidden.
+elsewhere in that user's answers. A rebuild directly from a folder without
+`--privacy-data` carries the hidden values over. A journal exported while
+the setting is off leaves them out.
 
 Turning the setting off hides kept values in the store. It does not change
-exports, older cloud copies or what your agents have received. A running
-import stops. Start a new preview. To remove stored values:
+earlier exports, older cloud copies or what your agents have received.
+Changing the setting in either direction stops a running import. Start a
+new preview. To remove stored values, choose one of these options.
 
 - [Remove all kept values](#remove-for-good-what-was-kept).
 - [Forget one value](forgetting.md#forget-an-address-a-number-or-a-key).
 - Or rebuild into a new folder: `quotemem rebuild --from <old> --to <new> --privacy-data off`
   hides each secret said with a recognized label in every message and forgotten statement it
-  replays, also where the value is said again without its label, and redacts every email address
-  and phone number (`--privacy-data keep` keeps them instead). Then delete the old folder: a
-  rebuild only reads it.
+  replays, also where the value is said again without its label, and redacts
+  recognized email addresses and phone numbers. `--privacy-data keep`
+  retains values the store still holds. A rebuild only reads the old folder.
+  Check the new folder before you decide whether to delete the old one.
 
 A plugin masks saved turns and recent messages. When it learns that the
 local service has switched to Off, it cleans the messages it still holds.
 A batch that may have reached the service stays as sent until it answers.
 A plugin checks each message alone. Only the service can recognize a label
-in one message and its value in the next.
+in one message and its value in the next. With Privacy data off, the plugin also
+withholds recent messages from a chat that stated a credential. A label beside a
+credential marker can still signal one after the plugin has masked a queued message.
 
 The local service can receive a recall query or an MCP tool call as typed.
 For a forget it can also read the current message as typed, so it can find
@@ -781,32 +858,41 @@ Plugins and MCP mask recognized privacy data before sending to another computer.
 With the setting off, open **Settings** in the console on the computer the service runs on, or
 run [`quotemem remove-kept`](cli.md#remove-hidden-privacy-data-for-good) there.
 
-1. **Look at what is still stored** counts the memories and messages that hold a value and
-   names what else goes. It changes nothing. **Show the list** shows how each memory will read.
-2. **Remove for good** asks once more. Then each password, key, address and phone number is
-   replaced by its mark, in every message, memory, earlier version and forgotten statement of
-   every user. The rest of every sentence stays, and no memory is deleted.
-3. QuoteMem reads every entry and every file of the data folder again and says how many. It
-   calls the removal done only when no value was found. It does not look in the raw files for what
-   can stand there by chance: a value of fewer than 8 characters, and a password without a digit
-   or of fewer than 12 digits alone. It checks such a value in every entry, and the end says how
-   many there are. When the store's file still holds the characters of another value, QuoteMem
-   writes that file anew with nothing but its entries. That needs free space of the file's size,
-   once in the data folder and once in the folder for temporary files, and messages wait
-   meanwhile. Without the space the removal may end with "An old part of the store's file still
-   holds a value": stop QuoteMem, run `quotemem compact` once there is room, and try again.
+1. **Look at what is still stored** counts the memories and messages that
+   hold a value. It lists pending work without running a forget request.
+   **Show the list** previews how the memories will read with values hidden.
+2. **Remove for good** asks once more. It replaces recognized passwords,
+   keys, addresses and phone numbers with marks in every user's messages,
+   memories, earlier versions and forgotten statements.
+   **Check for pending forget requests before confirming.** Confirmation
+   can resume an earlier request and delete the memories it names, even
+   if you saw them in the preview.
+3. QuoteMem checks every entry and file again, including the raw files
+   for short PINs and ordinary passwords. It removes logs that hold a
+   value. A name in the database schema or an unchanged program file can
+   stay. An unexplained match in a file or unused space blocks completion.
+   If the store needs a rewrite, leave room for a copy in both the data
+   folder and the temporary folder. Saves wait for the rewrite. They can
+   resume while SQLite copies the new pages back from the log. If you see
+   “An old part of the store's file still holds a value”, make room, stop
+   QuoteMem, run `quotemem compact` and try again.
 
-The service goes on answering, but more slowly. An Add waits for the step that is being written,
-and the removal waits for an Add, a forget or a question that is open for that user. A message
-that [waits to be read](service.md#messages-that-wait) does not hold it up: the values go from its
-words, and from the words of a forget that waits for it.
+The service goes on answering, but more slowly. A removal waits for that user's open
+saves, forgets and unanswered questions. If new requests keep arriving for a minute,
+the removal can take a place in line for one step. New saves may have to retry while
+earlier ones finish. A message that [waits to be read](service.md#messages-that-wait)
+does not hold up the removal. The values go from its words and from the words of
+a forget that waits for it.
 
 With 18,000 memories, 2,160 of them with a value, it took 17 minutes on a busy server beside
 constant Searches and Adds. A Search then took 2 seconds, 11 at most, and an Add 10 seconds instead of 3, 18 at most;
-some Searches were refused at their time limit and had to be sent again. **Stop** ends it after its
-step. **Go on** continues, and **End here** leaves the rest hidden. A removal that is not
-finished goes on after a restart. Until it is finished or ended, `keep` and a rebuild of the
-folder are refused. An import or a rebuild that lies unfinished must end before a removal.
+some Searches reached their time limit and had to be sent again.
+
+**Stop** pauses removal after the current step. It stays paused through
+a restart. **Go on** resumes it. **End here** leaves the rest hidden.
+If the service shuts down during an active removal, it resumes on restart.
+Until removal finishes or you end it, you cannot choose `keep` or rebuild
+the folder. Finish any import or rebuild before starting removal.
 
 These go with the values:
 
@@ -815,21 +901,26 @@ These go with the values:
 - What was typed into Search and the console's assistant.
 - A fact that waits for its review and holds a value. Its message stays.
 - The list of kept secrets, with the reports of old forgets, and log files that hold a value.
-- The cloud copy. A new one is made, and the old one is deleted. While copying is paused, the
-  old one is deleted and none is made until you resume.
+  QuoteMem reads each log line as plain text or JSON. In plain text a backslash
+  stands for itself.
+- The running service replaces the cloud copy and deletes the old one.
+  If you removed the values with the service stopped, start it again to
+  update the copy. While copying is paused, the old copy is deleted and
+  none is made until you resume.
 
 What you forgot earlier stays forgotten. A forget that QuoteMem remembers by a value now keeps
-a keyed fingerprint of it instead, which finds the value only as a whole word. A tool that
-sends an earlier message again gets the answer of before, and nothing is stored again.
+a keyed fingerprint of it instead, which finds the value only as a whole word.
+Resending the same request to the original folder returns the earlier
+answer. After a rebuild, resending a message whose values were removed
+can return `operation_conflict` (422). Neither case saves the values again.
 
 These stay:
 
-- The same characters where Off shows them: an address or a number inside a longer word, such as
-  an order number or a link, and what another user said as plain words. The end of the removal
-  says of how many values that is so; it does not count those that it checks in the entries
-  alone (step 3). A password that was kept goes wherever Off hides it for its user. A short one
-  (a PIN such as 2024) and a plain word go also where a sentence means something else, and the
-  list shows every memory where that is so before you confirm.
+- An address or a number inside a longer word, order number or link, and another
+  user's ordinary words. A PIN or a plain word goes where a label identifies it
+  and in memories that repeat it from that message. The same word in an unrelated
+  message stays. It can become visible again when QuoteMem clears the list of
+  kept passwords. Check the preview and forget any other copies separately.
 - Ids that a client sent: a user, a chat or a request named by a phone number. The look names
   the users and chats.
 - Pictures. QuoteMem cannot read what one shows.
@@ -858,7 +949,7 @@ back. What was kept earlier and is hidden shows again.
   Add answers 503 and is sent again. QuoteMem could not hide such a value later.
 - The plugins follow the service from their next search or save. From then on they save,
   search and forget with both kinds as written. What was saved before keeps its markers.
-  To a service on another computer they send no privacy data (see below).
+  They mask recognized privacy data for a service on another computer (see below).
 - The MCP server asks the agent, whatever the setting, to leave out passwords, keys and
   tokens unless the user asks to have them remembered.
 - QuoteMem masks recognized secrets, email addresses and phone numbers before it sends
@@ -882,14 +973,14 @@ back. What was kept earlier and is hidden shows again.
 
 ### A service on another computer
 
-When `QUOTEMEM_URL` is the address of another computer, the plugins and the MCP server never
-send privacy data there, whatever that service is set to: every secret, email address and
-phone number they recognize is replaced by its marker in what they save, search and forget,
-and in their own files on this computer. It is replaced as each request leaves, so also in
-what waited to be sent from before. So that service cannot store such a value, find a
-memory by it or forget by it, also when its own setting is `keep`; name the memory another
-way there ("my old address"). A plugin says so once per service and user, in the chat, and
-a tool call that had something taken out says so in its result (`left_out`). Ids go as given.
+When `QUOTEMEM_URL` names another computer, the plugins and MCP server
+mask recognized secrets, email addresses and phone numbers in saves,
+searches and forgets. This applies even if the service uses `keep`. They
+mask their local files and check outgoing requests again, including ones
+that were waiting. To find or forget a memory there, describe it another
+way, such as "my old address". The plugin explains this once per service
+and user in chat. A tool call reports omissions in `left_out`. Identifiers
+go through as given. Unrecognized values can still reach the other computer.
 
 The address decides. `localhost`, `127.0.0.1` and `[::1]` are this computer, also when they
 are the end of an SSH tunnel or of another port forward: a plugin cannot tell what stands
@@ -958,8 +1049,8 @@ language.
 | Variable | Needed for | Notes |
 |---|---|---|
 | `DASHSCOPE_API_KEY` | Embeddings | Model `qwen3.7-text-embedding` through the Model Studio OpenAI-compatible endpoint |
-| `OPENAI_API_KEY` | Extraction and review | Chat model `deepseek-v4.1-flash`, the gateway's alias for its current dated snapshot (now `deepseek-v4-1-flash-261017`, the model DashScope names `deepseek-v4.1-flash-1017`). A reply must name a dated `deepseek-v4-1-flash-YYMMDD` snapshot or `deepseek-v4.1-flash-1017`. |
-| `OPENAI_BASE_URL` | Extraction and review | HTTPS root of an OpenAI-compatible gateway that serves that model. `api.openai.com` is refused for it. |
+| `OPENAI_API_KEY` | Extraction and review | Key for the chat endpoint. Replies can name `deepseek-v4.1-flash`, `deepseek-v4.1-flash-1017` or `deepseek-v4-1-flash-YYMMDD`. |
+| `OPENAI_BASE_URL` | Extraction and review | HTTPS root of an OpenAI-compatible service that serves `deepseek-v4.1-flash`. Defaults to Model Studio. Set the address and matching key together. |
 | `QUOTEMEM_HTTP_AUTH_SECRET` | The service | Non-empty printable ASCII |
 | `QUOTEMEM_HTTP_AUTH_MODE` | The service | `bearer` (default), `token` or `x-api-key` |
 | `QUOTEMEM_JOB_ID` | The service | Non-empty identifier |
@@ -978,3 +1069,5 @@ Useful flags:
   `quotemem serve`). The mode is frozen when the workspace is created;
   reopening it with a different mode is refused.
 - `--embedding-dimensions {1024,2048}` sets the vector size of a new workspace.
+  The benchmark service defaults to 2048 when you omit both this flag
+  and `--provider-config`.

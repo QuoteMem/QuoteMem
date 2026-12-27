@@ -7,6 +7,7 @@ import { promisify } from 'node:util';
 
 import { runHook } from '../../hooks/quotemem-hook.mjs';
 import { appendPluginReport } from '../../cli/service.mjs';
+import { releaseLock, tryLock } from '../lock.mjs';
 import { fileSink, makeLog, reportLines } from '../log.mjs';
 import { tempDir } from './helpers.mjs';
 
@@ -149,6 +150,48 @@ test('a fault at every hook keeps ten lines a day and a count, and pushes none o
   rows = read().filter((row) => row.event === 'drop');
   assert.equal(rows.length, 11);
   assert.equal(rows.at(-1).times, 4990);
+});
+
+test('a busy log keeps a checked line for the next writer in order', (t) => {
+  const dir = tempDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'quotemem.log');
+  const lock = tryLock(file + '.lock');
+  assert.ok(lock);
+  try {
+    const log = makeLog({ debug: true }, fileSink(file));
+    log.warn('reply', { count: 1, message: '私人话语 private sentence' });
+    log.debug('begin');
+    assert.equal(fs.existsSync(file), false);
+    assert.deepEqual(reportLines([dir]).map((line) => JSON.parse(line).event), ['begin']);
+  } finally {
+    releaseLock(lock);
+  }
+  const next = makeLog({}, fileSink(file));
+  next.warn('reply', { count: 2 });
+  next.warn('reply', { count: 3 });
+  const text = fs.readFileSync(file, 'utf8');
+  assert.doesNotMatch(text, /私人|private|sentence/);
+  assert.deepEqual(text.trim().split('\n').map((line) => JSON.parse(line).count), [1, 2, 3]);
+});
+
+test('a busy log gets one last try when the process exits', async (t) => {
+  const dir = tempDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'quotemem.log');
+  const logModule = new URL('../log.mjs', import.meta.url).href;
+  const lockModule = new URL('../lock.mjs', import.meta.url).href;
+  const script = `
+    import { fileSink, makeLog } from ${JSON.stringify(logModule)};
+    import { tryLock, releaseLock } from ${JSON.stringify(lockModule)};
+    const file = process.argv[1];
+    const lock = tryLock(file + '.lock');
+    if (!lock) process.exit(1);
+    makeLog({}, fileSink(file)).warn('reply');
+    releaseLock(lock);
+  `;
+  await promisify(execFile)(process.execPath, ['--input-type=module', '-e', script, file]);
+  assert.deepEqual(reportLines([dir]).map((line) => JSON.parse(line).event), ['reply']);
 });
 
 test('no line is lost while several processes write to one log', async (t) => {

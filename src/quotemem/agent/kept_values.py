@@ -1,12 +1,10 @@
 """Which characters of one user's stored texts a removal of kept privacy data takes out.
 
-They are what privacy data at Off hides (``agent.privacy``): what the one rule finds
-(``core.privacy_rule``) and what the folder registered for the user
-(``agent.secret_registry``), a short one and a plain word wherever this user's texts say it, as
-Off hides it. A secret that only a text gives also goes wherever the same user's texts say it
-again as a word of its own, without its label too: the mark in one sentence would say little
-while the next one still tells the value. If it is short or a plain word, ordinary text says it
-by chance (``secrets.is_distinct``), and it goes beside its label alone.
+A short password may also be an ordinary word. A message loses it where a detector sees
+its label or the registry recorded the labelled occurrence. A memory may repeat it without
+a label when it quotes that message. Model records and old forgets have no such provenance
+and still need the full list. A distinctive value is found wherever the user's text repeats
+it as a whole word.
 
 An address or a number needs no label, so the rule itself finds it everywhere it stands alone.
 Where the same characters are part of a longer word, an order number or a link, they are not
@@ -23,25 +21,27 @@ from __future__ import annotations
 
 import unicodedata
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
-from typing import Final
+from copy import copy
+from dataclasses import dataclass, field, replace
+from typing import Any
 
 from quotemem.agent.exact_values import views
 from quotemem.agent.pii import name_has_pii
+from quotemem.agent.secret_registry import KeptSecrets
 from quotemem.agent.secrets import (
     SecretMatcher,
+    ValueKey,
     is_distinct,
     match_tokens,
     replaced,
     said_values,
     span_values,
 )
+from quotemem.agent.value_port import Message
 from quotemem.core import privacy_rule
 from quotemem.core.privacy_rule import HAN_FREE, VALUE_WORD, normalize_value, without_marks
 from quotemem.core.privacy_words import MARKS, Group
 from quotemem.store.value_rows import Found
-
-PROVABLE_CHARS: Final = 8
 
 
 def _grown(ends: Sequence[tuple[int, int]], position: int) -> int:
@@ -72,7 +72,7 @@ def read(text: str, matcher: SecretMatcher) -> list[tuple[Group, int, int]]:
     return sorted(found, key=lambda one: one[1:])
 
 
-def _runs_on(left: str, right: str) -> bool:
+def runs_on(left: str, right: str) -> bool:
     """Whether two neighbouring characters belong to one word. Han, Kana and Hangul write no
     space between words, so they never say so."""
     return bool(left and right) and all(
@@ -116,8 +116,8 @@ class _Words:
             start = text.find(value)
             while start >= 0:
                 end = start + len(value)
-                if not _runs_on(text[max(start - 1, 0):start], value[0]) and (
-                        not _runs_on(value[-1], text[end:end + 1])):
+                if not runs_on(text[max(start - 1, 0):start], value[0]) and (
+                        not runs_on(value[-1], text[end:end + 1])):
                     yield "", start, end
                 start = text.find(value, start + 1)
 
@@ -127,6 +127,21 @@ class _Words:
         spaces = any(" " in value for value in self.others)
         return [view.raw_span(start, end) for view in views(text, spaces=spaces)
                 for _, start, end in without_marks(view.text, list(self._in(view.text)))]
+
+
+@dataclass(frozen=True)
+class _Labelled:
+    """Registered positions include a value whose label ended the preceding message."""
+
+    key: ValueKey
+    places: Sequence[tuple[str, int, int]]
+    source: str = field(repr=False)
+
+    def spans(self, text: str) -> list[tuple[int, int]]:
+        if text != self.source:
+            return []
+        return [(start, end) for digest, start, end in self.places
+                if end <= len(text) and self.key.digest(normalize_value(text[start:end])) == digest]
 
 
 @dataclass
@@ -146,8 +161,120 @@ class ValueFinder:
     _again: _Words | None = field(default=None, repr=False)
     _listed: _Words | None = field(default=None, repr=False)
 
+    unlabelled: set[tuple[str, int, int]] = field(
+        default_factory=set[tuple[str, int, int]], repr=False)
+    """Positions ruled out by a nearer answer, even after that answer is gone."""
+
+    _places: dict[tuple[str, str, int], list[tuple[str, int, int]]] = field(
+        default_factory=dict[tuple[str, str, int], list[tuple[str, int, int]]], repr=False)
+    _sources: dict[str, set[tuple[str, int, int, bool]]] = field(
+        default_factory=dict[str, set[tuple[str, int, int, bool]]], repr=False)
+    _plain: SecretMatcher = field(init=False, repr=False)
+
+    @classmethod
+    def of(cls, kept: KeptSecrets, user: str,
+           forms: Mapping[str, Group] | None = None) -> ValueFinder:
+        """Read the user's values and the source positions of the ambiguous ones."""
+        matcher = kept.matcher(user, forgotten=True, pieces=True)
+        registry = kept.registry()
+        known: dict[str, Group] = dict(forms or {})
+        if registry is not None:
+            for value in registry.user_values(user).values:
+                known.setdefault(value, "secret")
+        result = cls(matcher, known)
+        if registry is not None:
+            short = (digest for digest, small in matcher.digests.items() if small)
+            for digest, session, request, ordinal, start, end in registry.occurrences(user, short):
+                result._places.setdefault((session, request, ordinal), []).append(
+                    (digest, start, end))
+        return result
+
+    def _sources_of(self, messages: Iterable[Sequence[dict[str, Any]]], key: ValueKey) -> None:
+        """One label can answer in the next message, but cannot take two answers."""
+        short = {digest for digest, small in self.registered.digests.items() if small}
+        requests = {(session, request) for session, request, _ in self._places}
+        groups: dict[tuple[str, str], dict[int, Message]] = {}
+        for rows in messages:
+            row = rows[0]
+            group = row["session_id"], row["request_id"]
+            part = Message(rows)
+            if group in requests:
+                groups.setdefault(group, {})[row["ordinal"]] = part
+            else:
+                self._source(part, key, short, ())
+        for group, parts in groups.items():
+            ordered = sorted(parts.items())
+            joined = "\n".join(part.text for _, part in ordered)
+            # Two grammars can read different answers from the same label.
+            first: dict[int, int] = {}
+            earlier: set[tuple[int, int]] = set()
+            later: set[tuple[int, int]] = set()
+            if len(ordered) > 1:
+                for hit in privacy_rule.stated(joined):
+                    end = first.setdefault(hit.form_start, hit.end)
+                    target = later if "\n" in joined[end:hit.start] else earlier
+                    target.add((hit.start, hit.end))
+            offset = 0
+            rejected = later - earlier
+            for ordinal, part in ordered:
+                message = (*group, ordinal)
+                places = self._places.get(message, [])
+                if places and part.parts:
+                    identity = part.parts[0]["object_id"]
+                    self.unlabelled.update(
+                        (identity, start, end) for _, start, end in places
+                        if (offset + start, offset + end) in rejected)
+                    places = self._places[message] = [
+                        place for place in places if (identity, *place[1:]) not in self.unlabelled]
+                self._source(part, key, short, places)
+                offset += len(part.text) + 1
+
+    def _source(self, source: Message, key: ValueKey, digests: set[str],
+                places: Sequence[tuple[str, int, int]]) -> None:
+        """Map each use to its original byte range. A quote may contain both senses."""
+        labelled = set(places)
+        uses = set(labelled)
+        for start, end in match_tokens(source.text):
+            digest = key.digest(normalize_value(source.text[start:end]))
+            if digest in digests:
+                uses.add((digest, start, end))
+        for digest, start, end in uses:
+            if end <= source.known:
+                marked = (digest, start, end) in labelled
+                for part, ranges in source.ranges([(start, end)]).items():
+                    self._sources.setdefault(part, set()).update(
+                        (digest, lo, hi, marked) for lo, hi in ranges)
+
+    def at(self, rows: Sequence[dict[str, Any]], *, body: str = "") -> ValueFinder:
+        """The matcher for one message or revision. Messages precede their revisions."""
+        matcher = self.registered
+        if not rows or matcher.key is None or self._plain is matcher:
+            return self
+        row = rows[0]
+        scoped = copy(self)
+        scoped._read = {}
+        scoped.registered = self._plain
+        if body:
+            places = self._places.get((row["session_id"], row["request_id"], row["ordinal"]))
+            if places:
+                labelled = _Labelled(matcher.key, places, body)
+                scoped.registered = replace(self._plain, pieces=(*matcher.pieces, labelled))
+        elif "snapshot" in row and "memory_id" in row:
+            cited = {(digest, marked) for span in row["snapshot"]["quote_spans"]
+                     for digest, lo, hi, marked in self._sources.get(span["evidence_id"], ())
+                     if lo < span["byte_end"] and span["byte_start"] < hi}
+            allowed = {value for value, marked in cited if marked and (value, False) not in cited}
+            if allowed:
+                scoped.registered = replace(self._plain, digests={
+                    **self._plain.digests, **dict.fromkeys(allowed, True)})
+        return scoped
+
     def __post_init__(self) -> None:
         """Know the given values at once."""
+        self._plain = self.registered
+        if any(self.registered.digests.values()):
+            self._plain = replace(self.registered, digests={
+                key: small for key, small in self.registered.digests.items() if not small})
         self.close()
 
     def learn(self, text: str) -> bool:
@@ -168,8 +295,10 @@ class ValueFinder:
                     self.forms.setdefault(text[start:end], group)
         return bool(found)
 
-    def close(self) -> None:
-        """The list is complete: what `find` looks for from here on."""
+    def close(self, messages: Iterable[Sequence[dict[str, Any]]] = ()) -> None:
+        """The list is complete. Keep source positions for the preview, writes and proof."""
+        if self._places and self.registered.key is not None:
+            self._sources_of(messages, self.registered.key)
         secrets = [form for form, group in self.forms.items() if group == "secret"]
         distinct = [form for form in secrets if is_distinct(form)]
         self._again = _Words.of(distinct) if distinct else None
@@ -209,8 +338,3 @@ class ValueFinder:
             bool(self.registered.registered(text))
             or self._listed is not None and bool(self._listed.spans(text))
             or any(privacy_rule.contacts(view.text) for view in views(text)))
-
-    def provable(self) -> frozenset[str]:
-        """The values long enough to look for byte by byte in a file, and no plain word."""
-        return frozenset(form for form in self.forms if len(form) >= PROVABLE_CHARS and (
-            self.forms[form] != "secret" or is_distinct(form)))

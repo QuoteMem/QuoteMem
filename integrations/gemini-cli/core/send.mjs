@@ -51,7 +51,7 @@ export function reconnected(lastContact, contact) {
  *   `deferred`: the service's daily spend cap is reached; send it again after `delay` ms. The
  *   cap ends by itself in `reset` ms.
  *   `error` is a transport failure (`sent`: the request may have reached the service);
- *   `held`: not sent, the listener on the service's port failed the check;
+ *   `held`: the request needs a safe route or the service needs repair;
  *   `retry` carries the Retry-After hint, if any; `rotate` means the first
  *   attempt ended without an answer and the service closed that request id.
  */
@@ -97,7 +97,8 @@ export async function sendAdd(settings, job, signal) {
     const reset = Number(data?.reset_after_seconds) * 1000;
     return { kind: 'deferred', delay, reset: reset > delay ? Math.min(DEFER_MAX_MS, reset) : delay };
   }
-  if (status === 409 && code === 'repair_required') return { kind: 'held', why: code };
+  if ((status === 409 && code === 'repair_required')
+      || (status === 400 && code === 'private_dataset')) return { kind: 'held', why: code };
   if (retryable(response)) return { kind: 'retry', why: code, delay: retryAfterMs(response) };
   // A one-user service does not keep a per-sender tool's users apart: the
   // batches are kept, never merged into its one user, until it keeps several.

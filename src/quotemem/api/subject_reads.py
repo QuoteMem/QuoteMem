@@ -25,7 +25,7 @@ from typing import Final
 
 from quotemem.api.bench_search import scope_hiding
 from quotemem.api.memory_graph import USER, EntityType, graph_type
-from quotemem.api.moment_reads import LiveMoments, Locator, Moment, MomentPlan, PlanEffect
+from quotemem.api.moment_reads import LiveMoments, LivePart, Locator, Moment, MomentPlan, PlanEffect
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.forget_reword import member_removed
 from quotemem.core.query import ScopeV1
@@ -268,4 +268,16 @@ class SubjectReads:
                 continue
             live[subject] = LiveSubject(graph_type(row.entity_type), frozenset(named),
                                         frozenset(keys[subject]))
-        return LiveMoments(live, moments, hidden | pending, frozenset(uncertain - live.keys()))
+        merged: dict[str, str] = {}
+        parted: dict[str, str] = {}
+        undo_part: dict[str, LivePart] = {}
+        for entity in root.entity_rows(scope.scope_id):
+            if entity.decision == "part" and entity.partner:
+                undo_part[entity.object_id] = LivePart(
+                    entity.partner, frozenset(entity.parted_revisions))
+            if entity.merged_into:
+                merged[entity.object_id] = entity.merged_into
+            if entity.parted_from:
+                parted[entity.object_id] = entity.parted_from
+        return LiveMoments(live, moments, hidden | pending, frozenset(uncertain - live.keys()),
+                           merged, parted, undo_part)

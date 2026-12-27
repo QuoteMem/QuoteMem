@@ -5,6 +5,7 @@
 //
 //   node --test integrations/core/test/*.test.mjs   (the shell expands the glob)
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -24,6 +25,43 @@ const opencodeEnv = await import(pathToFileURL(path.join(INTEGRATIONS, 'opencode
 // A temp HOME: a token of a service on this computer is never read from the real one.
 const CONFIG_HOME = tempDir('qm-config-home-');
 const ADDR = { QUOTEMEM_URL: DOWN_URL, HOME: CONFIG_HOME, USERPROFILE: CONFIG_HOME };
+
+test('Unicode memory names keep every code point up to the service limit', () => {
+  const owner = (value) => resolveUser({ ...ADDR, QUOTEMEM_USER_ID: value }).userId;
+  const shared = 'dataset:' + '\u{10400}'.repeat(508);
+  for (const name of [shared + 'A', shared + 'B', 'dataset:проба', 'work']) {
+    assert.equal(owner(name), name);
+  }
+  for (const last of ['\u{10400}', 'Я', 'a']) {
+    const limit = 'x'.repeat(MAX_ID_CHARS - 1) + last;
+    assert.equal(owner(limit), limit);
+    assert.equal(owner(limit + 'ab'), limit);
+  }
+});
+
+test('the test helpers isolate settings even without the suite runner', () => {
+  const home = tempDir('qm-parent-');
+  const folder = path.join(home, '.quotemem');
+  fs.mkdirSync(folder, { mode: 0o700 });
+  const file = path.join(folder, 'env');
+  const contents = 'QUOTEMEM_CAPTURE_EVERY=1\n';
+  fs.writeFileSync(file, contents, { mode: 0o600 });
+  const script = `
+    import { testSettings } from ${JSON.stringify(new URL('./helpers.mjs', import.meta.url))};
+    import os from 'node:os';
+    import path from 'node:path';
+    const home = os.homedir();
+    const settings = await testSettings('http://127.0.0.1:2', path.join(home, 'state'));
+    if (home === process.argv[1] || process.env.HOME !== home || process.env.USERPROFILE !== home
+        || settings.captureEvery === 1) process.exitCode = 1;
+  `;
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', script, home], {
+    env: { ...process.env, HOME: home, USERPROFILE: home }, encoding: 'utf8',
+  });
+  assert.equal(child.status, 0, child.stderr);
+  assert.deepEqual(fs.readdirSync(folder), ['env']);
+  assert.equal(fs.readFileSync(file, 'utf8'), contents);
+});
 
 test('token: QUOTEMEM_TOKEN first, then QUOTEMEM_HTTP_AUTH_SECRET; nothing else', () => {
   const both = resolveSettings({}, { ...ADDR, QUOTEMEM_TOKEN: 'from-token', QUOTEMEM_HTTP_AUTH_SECRET: 'from-secret' });

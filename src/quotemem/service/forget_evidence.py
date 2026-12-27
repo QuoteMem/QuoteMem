@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from itertools import batched, islice
+from itertools import batched, groupby, islice
 from typing import TYPE_CHECKING, Any, Final, cast
 
 from quotemem.core.forget_outcome import showing
@@ -37,6 +37,26 @@ def told_order(part: Mapping[str, Any]) -> tuple[int, str, int, int]:
     """Where a message part stands among all that was said. The ids of one Add are in no order."""
     return (part["ingested_commit_seq"], str(part["request_id"]), part["ordinal"],
             part["part_no"])
+
+
+def direct_answers(
+    parts: Iterable[Mapping[str, object]], sources: set[str],
+) -> Iterator[tuple[set[str], Mapping[str, object]]]:
+    """Pair a quoted user message with the next message in its session if it is an answer."""
+    ordered = sorted(parts, key=lambda part: (str(part["session_id"]), told_order(part)))
+    last: set[str] = set()
+    previous = None
+    for (session, _), group in groupby(
+            ordered, key=lambda part: (part["session_id"], told_order(part)[:3])):
+        cited: set[str] = set()
+        for part in group:
+            key = str(part["object_id"])
+            if part["role"] == "user" and key in sources:
+                cited.add(key)
+            elif (last and previous == session and part["role"] == "assistant"
+                  and part["state"] == "active"):
+                yield last, part
+        last, previous = cited, session
 
 
 def original_parts(

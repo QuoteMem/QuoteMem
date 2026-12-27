@@ -167,6 +167,7 @@
     var previous = state.section;
     state.section = name;
     markSection(name);
+    renderBanner();
     updateTitle();
     if (previous && QM.views[previous] && QM.views[previous].hide) { QM.views[previous].hide(); }
     var view = QM.views[name];
@@ -272,70 +273,102 @@
   }
   QM.setUser = setUser;
 
-  /* How many memories each dataset and each other user holds (one listing each, read again when
-     the users change, one is erased, or after five minutes; at most OTHER_COUNTED other
-     users). A dataset that held none is counted at every read of the users: an import of the
-     command may be filling it, and an empty listing costs little. */
+  /* A dataset's mark changes with its contents. Other users have no mark. */
   var OTHER_COUNTED = 50;
+  var OTHER_EVERY_MS = 300000;
+  var countedFor = new Map();
   function held(counts) {
     var c = counts || {};
     return (c.current || 0) + (c.past || 0) + (c.possibly_outdated || 0);
   }
-  /* Every listing tells what its user holds now, so the picker never shows an older number
-     beside the list itself. */
-  function listed(told) {
-    var counts = state.otherCounts || {}, count = held(told.counts);
-    if (!(told.user in counts) || counts[told.user] === count) { return; }
-    counts[told.user] = count;
-    renderUsers();
-    QM.emit("users");
+  /* A listing belongs to the picker row it started under. A newer reply takes priority. */
+  QM.watchListing = function (id) {
+    var row = countedFor.get(id);
+    if (!row) { return; }
+    var order = ++row.requested;
+    return function (counts) {
+      if (countedFor.get(id) !== row || order < row.received) { return; }
+      row.received = order;
+      if (!recordCount(row, held(counts))) { return; }
+      renderUsers();
+      QM.emit("users");
+    };
+  };
+  /* Each count is usable when it arrives. Draw all replies in one frame together. */
+  var countsQueued = false;
+  function countsChanged() {
+    if (countsQueued) { return; }
+    countsQueued = true;
+    requestAnimationFrame(function () {
+      countsQueued = false;
+      renderUsers();
+      QM.emit("users");
+    });
   }
-  var COUNTS_EVERY_MS = 300000;
-  var countedFor = null;
-  var countedAt = 0;
-  function countOthers() {
+  /* A dataset can hold original messages even when none made a memory. */
+  function checkChats(row) {
+    var id = row.id, check = {};
+    row.chatCheck = check;
+    function answer(visible, retry) {
+      if (countedFor.get(id) !== row || row.chatCheck !== check) { return; }
+      if (retry) { row.chatCheck = null; }
+      if (state.chatDatasets.has(id) === visible) { return; }
+      if (visible) { state.chatDatasets.add(id); } else { state.chatDatasets.delete(id); }
+      countsChanged();
+    }
+    QM.api.source("sessions", { schema_version: 1, user_id: id, limit: 1 }).then(function (page) {
+      answer(page.sessions.length > 0, false);
+    }).catch(function () { answer(false, true); });
+  }
+  function recordCount(row, count) {
+    var id = row.id, changed = state.otherCounts[id] !== count;
+    state.otherCounts[id] = count;
+    if (count) {
+      delete row.chatCheck;
+      state.chatDatasets.delete(id);
+    } else if (QM.datasetOf(id) !== null && !row.chatCheck) {
+      checkChats(row);
+    }
+    return changed;
+  }
+  function countOthers(force) {
     var def = state.multiUser ? null : state.defaultUser;
     var users = state.users || [];
     var counted = users.filter(isDataset).concat(!def ? [] : users.filter(function (u) {
       return u.user_id !== def && !isDataset(u);
     }).slice(0, OTHER_COUNTED));
-    var key = JSON.stringify(counted.map(function (u) { return [u.user_id, u.erased || 0]; }));
-    var all = key !== countedFor || performance.now() - countedAt >= COUNTS_EVERY_MS;
-    if (all) {
-      countedFor = key;
-      countedAt = performance.now();
-    } else {
-      var known = state.otherCounts; // null while the first count is under way
-      counted = !known ? [] : counted.filter(function (u) { return isDataset(u) && !known[u.user_id]; });
-      if (!counted.length) { return Promise.resolve(); }
-    }
-    return Promise.all(counted.map(function (u) {
-      var id = u.user_id;
-      return QM.api.memories({ user_id: id, status: "all", limit: 1 }).then(function (data) {
-        var count = held(data && data.counts);
-        if (count || !isDataset(u)) { return [id, count]; }
-        // A dataset can hold original messages even when none made a memory.
-        var request = { schema_version: 1, user_id: id, limit: 1 };
-        return QM.api.source("sessions", request).then(function (page) {
-          return [id, 0, page.sessions.length > 0];
-        }, function () { return [id, 0]; });
-      }, function () { return [id, null]; });
-    })).then(function (pairs) {
-      if (key !== countedFor) { return; }
-      if (all) {
-        state.otherCounts = {};
-        state.chatDatasets = new Set();
+    var before = countedFor, now = performance.now();
+    var counts = Object.create(null), chats = new Set();
+    countedFor = new Map();
+    counted.forEach(function (u) {
+      var id = u.user_id, old = before.get(id);
+      if (old && old.erased === u.erased) {
+        if (id in state.otherCounts) { counts[id] = state.otherCounts[id]; }
+        if (state.chatDatasets.has(id)) { chats.add(id); }
+        if (!force && !old.failed && (isDataset(u)
+          ? u.count_mark && old.mark === u.count_mark : now - old.at < OTHER_EVERY_MS)) {
+          countedFor.set(id, old);
+          if (old.chatCheck === null && counts[id] === 0) { checkChats(old); }
+          return;
+        }
       }
-      pairs.forEach(function (p) {
-        if (p[1] !== null) { state.otherCounts[p[0]] = p[1]; }
-        if (p[2]) { state.chatDatasets.add(p[0]); } else { state.chatDatasets.delete(p[0]); }
-      });
-      renderUsers();
-      QM.emit("users");
+      var row = { id: id, erased: u.erased, mark: u.count_mark, at: now,
+        requested: 0, received: 0 };
+      countedFor.set(id, row);
+      var page = QM.api.memories({ user_id: id, status: "all", limit: 1 }, null, true);
+      page.then(function (data) {
+        var count = held(data && data.counts);
+        if (countedFor.get(id) !== row || (row.received && state.otherCounts[id] !== count)) {
+          return;
+        }
+        if (recordCount(row, count)) { countsChanged(); }
+      }).catch(function () { row.failed = true; });
     });
+    state.otherCounts = counts;
+    state.chatDatasets = chats;
   }
 
-  var lastUsers = 0;
+  var lastUsers = 0, requestedUsers = 0, receivedUsers = 0;
   /* A save or another read can answer first. Revisions grow within one service run. */
   function overtaken(requested, revision) {
     return requested !== state.revision &&
@@ -354,10 +387,11 @@
 
   /* With `count`, what each dataset and each other user holds is counted again at once. */
   function loadUsers(count) {
-    var requested = state.revision;
+    var requested = state.revision, order = ++requestedUsers;
     lastUsers = performance.now();
-    if (count === true) { countedFor = null; }
     return QM.api.users().then(function (data) {
+      if (order < receivedUsers) { return state.users; }
+      receivedUsers = order;
       if (!overtaken(requested, data.revision)) { settingsAt(data.revision); }
       /* The store's users; the default user is listed too, first, before it has memories. */
       var stored = Array.isArray(data.users) ? data.users.filter(function (u) {
@@ -379,10 +413,10 @@
       if (!has(users, pick)) { pick = saved || def || (stored[0] && stored[0].user_id) || null; }
       var changed = pick !== state.user;
       showUser(pick);
+      countOthers(count === true);
       renderUsers();
       QM.emit("users");
       if (changed && pick) { QM.emit("user", pick); }
-      countOthers().then(null, function () { return null; });
       return users;
     });
   }
@@ -468,6 +502,7 @@
     badge.setAttribute("aria-label", QM.tn("agents.active_count", active || 0));
   }
 
+  var moveSeen = false;
   function renderBanner() {
     var slot = QM.clear(document.getElementById("banner-slot"));
     var s = QM.serviceState(state.overview, state.overviewError);
@@ -478,8 +513,27 @@
       slot.appendChild(el("div.banner.banner-danger", { role: "status" },
         el("div.banner-icon", icon("alert")),
         el("div.banner-body", el("div.banner-title", { text: t("state." + s.kind) }),
-          el("div.banner-line", { text: lostOpening ? t("state.opening_lost") : s.reasons[0] }))));
+          el("div.banner-line", { text: lostOpening ? t("state.opening_lost") : s.reasons[0] }),
+          state.overviewError.code === "schema_mismatch" ? el("a", {
+            href: "https://github.com/QuoteMem/QuoteMem/blob/main/docs/service.md#start-fresh",
+            target: "_blank", rel: "noopener noreferrer", text: t("state.start_fresh")
+          }) : null)));
       return;
+    }
+    var moved = state.overview && state.overview.store && state.overview.store.moved;
+    if (moved && !moveSeen && !state.starting && s.kind !== "starting") {
+      var foreign = moved === "computer";
+      var older = moved === "backup" || state.overview.store.older;
+      var title = foreign ? "move.computer" : older ? "move.backup" : "move.folder";
+      slot.appendChild(el("div.banner.banner-warn", { role: "status" },
+        el("div.banner-icon", icon("database")),
+        el("div.banner-body",
+          el("div.banner-title", { text: t(title) }),
+          el("div.banner-line", { text: [foreign && t("move.single_computer"),
+            foreign && older && t("move.backup"), older && t("move.forgotten"), t("move.paths"),
+            t("move.phone")].filter(Boolean).join(" ") })),
+        el("button.icon-btn", { type: "button", "aria-label": t("common.close"),
+          on: { click: function () { moveSeen = true; renderBanner(); } } }, icon("close"))));
     }
     if (state.section === "overview") { return; }
     if (s.kind === "starting" || state.starting) {
@@ -514,7 +568,11 @@
         if (kind !== "starting" && (!state.user || performance.now() - lastUsers >= 30000)) {
           loadUsers().then(null, function () { return null; });
         }
-      }, function (error) { state.overviewError = error; }),
+      }, function (error) {
+        if (error.status || state.overviewError?.code !== "schema_mismatch") {
+          state.overviewError = error;
+        }
+      }),
       QM.api.clients().then(function (data) { state.clients = data; lookForAdds(data); }, function () { /* kept */ }),
     ]).then(function () {
       inflight.overview = false;
@@ -678,7 +736,6 @@
       if (state.ended) { return; }
       showApp();
       renderRail();
-      renderBanner();
       document.getElementById("user-select").addEventListener("change", function (e) { setUser(e.target.value); });
       document.getElementById("theme-toggle").addEventListener("click", function () {
         QM.setTheme(THEMES[(THEMES.indexOf(QM.theme) + 1) % THEMES.length]);
@@ -699,7 +756,6 @@
     });
   }
 
-  QM.on("listed", listed);
   QM.on("lang", function () {
     updateTitle();
     renderUsers();

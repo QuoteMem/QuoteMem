@@ -42,6 +42,41 @@ export function dropped(x, y, size, view, inset) {
   return { side: x + size / 2 < middle ? "left" : "right", y: free > 0 ? clamp((y - inset.top) / free, 0, 1) : 1 };
 }
 
+// A floating button yields to controls and panels, including another float.
+const reserved = [
+  "a[href]", "button", "input", "textarea", "select", "summary", "label[for]",
+  "[role=button]", "[role=link]", "[role=slider]", "[contenteditable=true]",
+  "[data-float-avoid]", "[data-label-avoid]", "[data-hud-avoid]",
+].join(",");
+const GAP = 6;
+
+// Subtract occupied intervals from each edge. Keep the nearest free height on
+// the preferred edge, then try the other one. No gap leaves the page in charge.
+function vacant(preferred, size, view, inset, blocks) {
+  const top = inset.top, bottom = view.h - inset.bottom - size;
+  const left = inset.left, right = view.w - inset.right - size;
+  if (bottom < top || right < left) { return null; }
+  for (const x of [preferred.x, preferred.x === left ? right : left]) {
+    const ranges = blocks.filter((r) => x < r.right + GAP && x + size > r.left - GAP)
+      .sort((a, b) => a.top - b.top);
+    let start = top, best = null;
+    function gap(end) {
+      if (start > end) { return; }
+      const y = clamp(preferred.y, start, end);
+      if (best === null || Math.abs(y - preferred.y) < Math.abs(best - preferred.y)) {
+        best = y;
+      }
+    }
+    for (const r of ranges) {
+      gap(Math.min(bottom, Math.floor(r.top - GAP - size)));
+      start = Math.max(start, Math.ceil(r.bottom + GAP));
+    }
+    gap(bottom);
+    if (best !== null) { return { x, y: best }; }
+  }
+  return null;
+}
+
 /* The window opened from the button: on its side, its foot level with the button's, all of it
    inside the free room. */
 export function windowBox(place, size, view, inset, want) {
@@ -59,6 +94,7 @@ export function windowBox(place, size, view, inset, want) {
 export function floatButton({ button, inset, onOpen }) {
   let place = placeOf(read());
   let parked = null;
+  let borrowed = null;
   let drag = null;
   let skipClick = false;
   const view = () => ({ w: document.documentElement.clientWidth, h: window.innerHeight });
@@ -73,10 +109,31 @@ export function floatButton({ button, inset, onOpen }) {
     button.style.transition = glide ? "" : "none";
     button.style.transform = `translate(${x}px, ${y}px)`;
   }
+  function obstacles() {
+    const blocks = [];
+    for (const el of document.querySelectorAll(reserved)) {
+      if (el === button) { continue; }
+      const r = el.getBoundingClientRect();
+      if (r.width && r.height && r.bottom > 0 && r.top < window.innerHeight &&
+          el.checkVisibility({ visibilityProperty: true })) { blocks.push(r); }
+    }
+    return blocks;
+  }
+  function fit(glide = false) {
+    if (drag || button.hidden) { return; }
+    const v = view(), n = size(), room = inset(), blocks = obstacles();
+    const preferred = borrowed || spot(place, n, v, room);
+    const at = vacant(preferred, n, v, room, blocks);
+    button.style.visibility = at ? "" : "hidden";
+    if (!at) { parked = null; return; }
+    if (at.x === parked?.x && at.y === parked.y) { return; }
+    put(at.x, at.y, glide === true && !blocks.some((r) =>
+      Math.min(at.x, parked?.x) < r.right && Math.max(at.x, parked?.x) + n > r.left &&
+      Math.min(at.y, parked?.y) < r.bottom && Math.max(at.y, parked?.y) + n > r.top));
+  }
   function refresh(glide) {
-    if (drag && drag.moved) { return; }
-    const at = spot(place, size(), view(), inset());
-    put(at.x, at.y, glide === true);
+    borrowed = null;
+    fit(glide);
   }
   function down(event) {
     if (event.button !== undefined && event.button !== 0) { return; }
@@ -124,18 +181,46 @@ export function floatButton({ button, inset, onOpen }) {
   }
   const events = { pointerdown: down, pointermove: move, pointerup: up, pointercancel: up, click, keydown: key };
   Object.keys(events).forEach((name) => button.addEventListener(name, events[name]));
+  // The document and nested lists both scroll. Ignore the scene's per-frame
+  // transforms and text updates. A resize also follows a panel as it expands.
+  window.addEventListener("scroll", fit, true);
   window.addEventListener("resize", refresh);
+  const sizes = new ResizeObserver(fit);
+  function watch() {
+    sizes.disconnect();
+    sizes.observe(document.body);
+    for (const el of document.querySelectorAll(reserved)) {
+      if (el !== button) { sizes.observe(el); }
+    }
+  }
+  const changes = new MutationObserver((records) => {
+    if (records.some((r) => r.type === "childList" &&
+        [...r.addedNodes, ...r.removedNodes].some((n) => n.nodeType === 1))) {
+      watch();
+    } else if (records.some((r) => r.type === "attributes" &&
+        r.oldValue !== r.target.getAttribute(r.attributeName))) { fit(); }
+  });
+  changes.observe(document.body, {
+    subtree: true, childList: true, attributeFilter: ["hidden", "open"], attributeOldValue: true,
+  });
+  watch();
   refresh();
   return {
     refresh,
     // A scene may borrow another spot until the next refresh. Only a drag
     // or a key changes the remembered place, and the hand always wins.
     get parked() { return drag ? null : parked; },
-    stepAside(x, y, glide) { if (!drag) { put(x, y, glide); } },
+    obstacles,
+    stepAside(x, y, glide) {
+      if (!drag) { borrowed = { x, y }; fit(glide); }
+    },
     box: (want) => windowBox(place, size(), view(), inset(), want),
     dispose() {
       Object.keys(events).forEach((name) => button.removeEventListener(name, events[name]));
       window.removeEventListener("resize", refresh);
+      window.removeEventListener("scroll", fit, true);
+      changes.disconnect();
+      sizes.disconnect();
     },
   };
 }

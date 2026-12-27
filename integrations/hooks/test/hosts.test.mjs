@@ -170,9 +170,29 @@ function assertNoLeaks(home, words = []) {
       throw error;
     }
     assert.ok(!text.includes(TOKEN), `${path.relative(home, file)} holds the token`);
-    if (/quotemem\.log/.test(file)) for (const word of words) assert.ok(!text.includes(word), `${path.relative(home, file)} holds message text "${word}"`);
+    if (!/^quotemem(?:\.debug)?\.log(?:\.1)?$/.test(path.basename(file))) continue;
+    const fields = text.replace(/"(?:run|req)":"[a-z]{10}"/g, '');
+    for (const word of words) {
+      assert.ok(!fields.includes(word),
+        `${path.relative(home, file)} holds message text "${word}"`);
+    }
   }
 }
+
+test('the log check distinguishes random ids from message text', () => {
+  const home = tempDir();
+  const ids = { run: 'abdogcdefg', req: 'tabsabcdef' };
+  for (const name of ['quotemem.log', 'quotemem.debug.log.1']) {
+    const file = path.join(home, name);
+    fs.writeFileSync(file, JSON.stringify(ids));
+    assertNoLeaks(home, ['dog', 'tabs']);
+    for (const leak of [{ message: 'my dog' }, { req: 'dog' }]) {
+      fs.writeFileSync(file, JSON.stringify({ ...ids, ...leak }));
+      assert.throws(() => assertNoLeaks(home, ['dog']), /holds message text/);
+    }
+    fs.unlinkSync(file);
+  }
+});
 
 const config = (rel) => JSON.parse(fs.readFileSync(path.join(INTEGRATIONS, rel), 'utf8'));
 const commandOf = (hooks, event) => hooks[event][0].hooks?.[0]?.command ?? hooks[event][0].command;
@@ -304,6 +324,29 @@ async function storedReply(server, user) {
   await waitFor(() => batchOf(), 8000, `the batch of "${user}"`);
   return batchOf().find((m) => m.role === 'assistant')?.content ?? null;
 }
+
+test('Cursor preCompact releases recall only for the compacting chat', async () => {
+  const server = await memoryServer();
+  const run = cursorHooks(server, newHome(), {
+    version: '3.24.9', extraEnv: { QUOTEMEM_SESSION_DIGEST: 'off' },
+  });
+  let turn = 0;
+  const ask = async () => {
+    const generation_id = `g${++turn}`;
+    const answer = output(await run('beforeSubmitPrompt', {
+      generation_id, prompt: 'What do I prefer for indentation?',
+    }));
+    await run('afterAgentResponse', { generation_id, text: 'Tabs.' });
+    await run('stop', { generation_id, status: 'completed' });
+    return answer.additional_context ?? '';
+  };
+  assert.match(await ask(), /tabs over spaces/);
+  await run('preCompact', { conversation_id: 'another' });
+  await run('preCompact', { is_background_agent: true });
+  assert.doesNotMatch(await ask(), /tabs over spaces/);
+  assert.deepEqual(output(await run('preCompact', { trigger: 'auto' })), {});
+  assert.match(await ask(), /tabs over spaces/);
+});
 
 test('Cursor before 3.20.17: session digest, capture of the last reply per turn, silent forget, background agents skipped', async () => {
   const server = await memoryServer();
@@ -1770,7 +1813,7 @@ test('a run given its own QUOTEMEM_STATE_DIR and QUOTEMEM_ENV_FILE writes nothin
   const written = snapshot().filter((line) => !untouched.includes(line)).map((line) => line.split(' ')[0])
     .filter((file) => !(WINDOWS && file.startsWith(path.join('AppData', 'Local', 'Microsoft', 'Windows', 'PowerShell'))));
   assert.deepEqual(written, [
-    path.join('.quotemem', 'folders', `${sha16(path.resolve(state))}.json`),
+    path.join('.quotemem', 'folders', `${sha16(fs.realpathSync.native(state))}.json`),
     path.join('.quotemem', 'forgotten', `${ownerKey(server.url, 'quei')}.time.json`),
   ], 'nothing else under the home was written');
   assert.ok(!server.of('/memory/add').some((r) => JSON.stringify(r.body).includes('HERON')), 'another user\'s pending turn was left as it was');
@@ -1864,6 +1907,25 @@ test('Cline: hook files in ~/.cline/hooks inject recall as contextModification a
 
 // --------------------------------------------------------------------- goose
 
+test('goose clears the previous turn even with invalid service settings', async () => {
+  const { runHook } = await import('../quotemem-hook.mjs');
+  const home = newHome();
+  const folder = path.join(home, 'state');
+  const own = path.join(folder, 'moim.md');
+  const other = path.join(home, 'notes.md');
+  fs.mkdirSync(folder);
+  fs.writeFileSync(other, 'Le carnet');
+  const bad = env({ url: 'invalid' }, home, {
+    QUOTEMEM_STATE_DIR: folder, GOOSE_MOIM_MESSAGE_FILE: other,
+  });
+  for (const event of ['Stop', 'SessionEnd', 'UserPromptSubmit', 'unknown']) {
+    fs.writeFileSync(own, 'Una tazza');
+    await runHook({ host: 'goose', event, input: { session_id: 'g1' }, env: bad });
+    assert.equal(fs.readFileSync(own, 'utf8'), event === 'unknown' ? 'Una tazza' : '');
+    assert.equal(fs.readFileSync(other, 'utf8'), 'Le carnet');
+  }
+});
+
 test('goose: Off heard by another agent takes the privacy data out of the MOIM file at once', posixOnly('the goose hook is a /bin/sh script (quotemem-hook.sh)'), async () => {
   let keep = true;
   const headers = () => (keep ? { 'x-quotemem-secrets': 'kept' } : {});
@@ -1955,6 +2017,27 @@ test('goose: a message that a full disk does not take is told with the next prom
 });
 
 // --------------------------------------------------------------------- Devin
+
+test('Devin PostCompaction resets recall even without a summary', async () => {
+  const server = await memoryServer();
+  const home = newHome();
+  const hooks = config('devin/hooks.v1.json');
+  const run = (event, fields) => sh(commandOf(hooks, event), {
+    hook_event_name: event, session_id: 'd-1', ...fields,
+  }, env(server, home));
+  const ask = async prompt_id => {
+    const raw = await run('UserPromptSubmit', {
+      prompt_id, prompt: 'What do I prefer for indentation?',
+    });
+    const result = output(raw, { empty: !raw.stdout });
+    await run('Stop', { prompt_id, last_assistant_message: 'Tabs.' });
+    return result?.hookSpecificOutput?.additionalContext ?? '';
+  };
+  assert.match(await ask('p1'), /tabs over spaces/);
+  assert.doesNotMatch(await ask('p2'), /tabs over spaces/);
+  output(await run('PostCompaction', { summary: null }), { empty: true });
+  assert.match(await ask('p3'), /tabs over spaces/);
+});
 
 test('Devin before 3000.5.20 (no reply in Stop): a repeated hook records once; user turns are captured', async () => {
   const server = await memoryServer();
@@ -2078,6 +2161,20 @@ test('Devin: the reply from last_assistant_message, else a transcript, else none
 });
 
 // ------------------------------------------------------- graceful degradation
+
+test('Gemini shows a private outage warning only on an unavailable recall', async () => {
+  const { runHook } = await import('../quotemem-hook.mjs');
+  const home = newHome();
+  const options = env({ url: DOWN_URL }, home, { LC_ALL: 'es_ES.UTF-8' });
+  const ask = async prompt => JSON.parse(await runHook({
+    host: 'gemini', event: 'BeforeAgent', env: options, input: { session_id: 'g', prompt },
+  }));
+  assert.equal((await ask('Hello.')).systemMessage, undefined);
+  const warning = await ask('What is my address in Madrid?');
+  assert.equal(warning.systemMessage, 'QuoteMem no pudo consultar la memoria para este mensaje.');
+  assert.equal(warning.suppressOutput, true);
+  assert.match(warning.hookSpecificOutput.additionalContext, /memory unavailable/);
+});
 
 test('every host carries on at once when QuoteMem is down, slow, or not configured', async () => {
   // This service answers a search only once the hook that asked has ended.
@@ -2546,7 +2643,9 @@ test('shipped install files are well formed and point at real files and events',
   }
   assert.ok(config('gemini-cli/hooks/hooks.json').hooks.BeforeAgent[0].hooks[0].timeout > 11_500, 'longer than the hook budget');
   const cursor = config('cursor/hooks.json');
-  assert.deepEqual(Object.keys(cursor.hooks).sort(), ['afterAgentResponse', 'beforeSubmitPrompt', 'sessionEnd', 'sessionStart', 'stop']);
+  assert.deepEqual(Object.keys(cursor.hooks).sort(), [
+    'afterAgentResponse', 'beforeSubmitPrompt', 'preCompact', 'sessionEnd', 'sessionStart', 'stop',
+  ]);
   assert.equal(config('cursor/mcp.json').mcpServers.quotemem.args[0], 'mcp');
   assert.match(fs.readFileSync(path.join(INTEGRATIONS, 'cursor', 'rules', 'quotemem.mdc'), 'utf8'), /^---\n[\s\S]*alwaysApply: true/);
   for (const name of ['UserPromptSubmit', 'TaskComplete', 'TaskCancel']) {
@@ -2556,7 +2655,9 @@ test('shipped install files are well formed and point at real files and events',
   }
   if (!WINDOWS) assert.ok(fs.statSync(path.join(INTEGRATIONS, 'goose', 'quotemem', 'scripts', 'quotemem-hook.sh')).mode & 0o111);
   assert.equal(config('goose/quotemem/plugin.json').name, 'quotemem');
-  assert.deepEqual(Object.keys(config('devin/hooks.v1.json')).sort(), ['SessionEnd', 'Stop', 'UserPromptSubmit']);
+  assert.deepEqual(Object.keys(config('devin/hooks.v1.json')).sort(), [
+    'PostCompaction', 'SessionEnd', 'Stop', 'UserPromptSubmit',
+  ]);
   if (!WINDOWS) assert.ok(fs.statSync(path.join(HOOKS, 'quotemem-hook.mjs')).mode & 0o111, 'the bin is executable');
 });
 

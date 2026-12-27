@@ -15,20 +15,25 @@ benchmark Search contract.
 ```bash
 export DASHSCOPE_API_KEY=...          # embeddings (Alibaba Cloud Model Studio)
 export OPENAI_API_KEY=...             # chat model, through an OpenAI-compatible gateway
-export OPENAI_BASE_URL=https://<your-gateway>/v1   # an https address
 export QUOTEMEM_HTTP_AUTH_SECRET=...  # clients send "Authorization: Bearer <secret>"
-export QUOTEMEM_JOB_ID=local-1        # any non-empty identifier for this deployment
+export QUOTEMEM_JOB_ID=local-1        # a deployment ID of 1 to 1,024 characters
 
 quotemem bench serve --workspace ./qm-workspace --host 127.0.0.1 --port 8000
 ```
 
-Set these exports in the benchmark service shell. Never start an agent from
-that shell. For the curl examples, set only `QUOTEMEM_HTTP_AUTH_SECRET` in a
-separate client shell to the same bearer token.
+Set these exports in the benchmark service shell. By default, the chat
+model also runs through Model Studio. To use another gateway, set
+`OPENAI_BASE_URL` to its HTTPS root and `OPENAI_API_KEY` to its key
+before starting. See [model requirements](configuration.md#quotemem-bench-serve).
+Never start an agent from that shell. For the curl examples, set only
+`QUOTEMEM_HTTP_AUTH_SECRET` in a separate client shell to the same bearer token.
 
-`quotemem bench serve` creates and initializes the workspace on first start
-(`quotemem bench init --workspace DIR --profile bench` only initializes it). Stop it with
-Ctrl-C. An Add still in work goes on at the next start.
+`quotemem bench serve` creates the workspace on first start. To initialize it
+separately with the same vector size, use
+`quotemem bench init --workspace ./qm-workspace --profile bench --embedding-dimensions 2048`.
+Without that flag, `init` uses 1,024 dimensions. To serve such a workspace,
+pass `--embedding-dimensions 1024` to `bench serve`.
+Stop the service with Ctrl-C. An unfinished Add can resume at the next start.
 
 ```bash
 curl -s http://127.0.0.1:8000/add \
@@ -49,8 +54,9 @@ benchmark service keeps its own route names and bodies: `/memory/history`,
 `/memory/forget/statement/prepare` and `/memory/forget/statement`. They take
 the same request bodies as `/memory/history`, `/memory/provenance`,
 `/memory/add-results` and the forget pair of `quotemem serve`.
-`quotemem bench route --shard http://127.0.0.1:8001 --shard ...` spreads
-users over several `quotemem bench serve` processes by `user_id`. Run
+With a server on each port, run
+`quotemem bench route --shard http://127.0.0.1:8001 --shard http://127.0.0.1:8002`
+to route users between the two processes by `user_id`. Run
 `quotemem bench serve --help` for the remaining flags.
 
 ## Benchmark tools

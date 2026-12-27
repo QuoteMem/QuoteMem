@@ -17,7 +17,7 @@ QuoteMem.app/Contents/Resources, and the build adds the app's Info.plist, launch
       QuoteMem Settings.exe   the same, opening the setup page
       Uninstall QuoteMem.exe  the same, asking first, then running --remove
       launch.pyw     starts the service, the setup page or the console (packaging/windows)
-      README.txt     how to use it, in Chinese and English
+      README.txt     English instructions and a link to the Chinese guide
       bundle.json    the version, the SHA-256 of each input, every installed distribution
       LICENSES/      the licence files of Python, Node and every installed distribution
 

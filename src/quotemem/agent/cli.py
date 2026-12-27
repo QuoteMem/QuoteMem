@@ -102,6 +102,8 @@ def add_agent_commands(
         "serve", help="Serve one agent memory store (provider keys only from the environment)",
     )
     check = operations.add_parser("check", help="Check configuration and probe the providers")
+    check.add_argument("--store-only", action="store_true",
+                       help="Check the stored schema without contacting providers")
     for command in (serve, check):
         _add_start_flags(command)
     export = operations.add_parser(
@@ -200,6 +202,7 @@ def add_agent_commands(
         help="The store directory (default: $QUOTEMEM_DATA_DIR or ~/.local/share/quotemem)",
     )
     memories.add_argument("--url", default=None, help=url_help)
+    memories.add_argument("--missed-people", action="store_true", help=argparse.SUPPRESS)
     memories.add_argument(
         "--user", default=None,
         help="The user (default: $QUOTEMEM_USER_ID, else the name quotemem setup saved, else "
@@ -289,14 +292,28 @@ def _options(options: argparse.Namespace) -> object:
     return options_of(read_start(_flags(options), os.environ), os.environ)
 
 
+def _start_folder(options: argparse.Namespace) -> Path:
+    """Resolve the store location before reading model settings."""
+    from quotemem.agent.serve import data_dir_of
+
+    start = read_start(_flags(options), os.environ, only=("data_dir",))
+    return data_dir_of(start, os.environ)
+
+
 def _serve(options: argparse.Namespace) -> int:
     """Run the service. A start that a setting refuses is told in the log its folder has."""
-    from quotemem.agent.serve import AgentServeOptions, data_dir_of, run_agent
+    from quotemem.agent.serve import AgentServeOptions, run_agent
     from quotemem.core import service_log
 
-    folder = data_dir_of(read_start(_flags(options), os.environ, only=("data_dir",)), os.environ)
+    folder = _start_folder(options)
     with service_log.installed(data_dir=folder):
-        resolved = _options(options)
+        try:
+            resolved = _options(options)
+        except QuoteMemError:
+            from quotemem.agent.export import check_store_release
+
+            check_store_release(folder)
+            raise
     assert isinstance(resolved, AgentServeOptions)
     return run_agent(resolved, os.environ)
 
@@ -391,6 +408,11 @@ def _memories(options: argparse.Namespace) -> int:
 
     data_dir = (cast(Path | None, options.data_dir) or default_data_dir(os.environ)).expanduser()
     html = cast(Path | None, options.html)
+    if options.missed_people:
+        from quotemem.agent.rebuild import missed_people
+
+        missed_people(data_dir, service_url(options.url, os.environ, data_dir), os.environ)
+        return 0
     return run_memories(
         data_dir, url=service_url(cast(str | None, options.url), os.environ, data_dir),
         user_id=memories_user(cast(str | None, options.user), os.environ),
@@ -646,6 +668,11 @@ def run_agent_command(options: argparse.Namespace) -> int | None:
 
             return run_cloud(options)
         if options.agent_command == "check":
+            if options.store_only:
+                from quotemem.agent.export import check_store_release
+
+                check_store_release(_start_folder(options))
+                return 0
             resolved = _options(options)
             assert isinstance(resolved, AgentServeOptions)
             return check(resolved, os.environ)

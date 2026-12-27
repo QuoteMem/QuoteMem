@@ -102,12 +102,10 @@ class Retold:
     Attributes:
         answer: Whether it states the forgotten fact or a part of it.
         whole: The readings call it the whole fact, by the same rule.
-        unrelated: The readings call it about something else, by the same rule.
     """
 
     answer: Answer
     whole: bool = False
-    unrelated: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -166,8 +164,7 @@ def _come_to(record: DecisionRecordV1, text_id: str) -> Retold:
     decided = next(taken for taken in range(1, len(roles) + 1) if settle(
         kind, [None if role is None else counts[role] for role in roles[:taken]]).value)
     role = settle(kind, roles[:decided]).value
-    return Retold(cast(Answer, answer), whole=role in (_WHOLE_FACT, _TELLS),
-                  unrelated=role in (UNRELATED, _OTHER))
+    return Retold(cast(Answer, answer), whole=role in (_WHOLE_FACT, _TELLS))
 
 
 def answers(records: Sequence[DecisionRecordV1]) -> dict[str, Retold]:

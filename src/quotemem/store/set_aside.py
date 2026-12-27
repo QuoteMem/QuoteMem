@@ -273,20 +273,34 @@ def set_aside_cycle(
 def waiting_row(
     writer: Writer, scope: ScopeV1, value: AddWaitingV1, run_id: str, now: int,
 ) -> RowWrite:
-    """Prepare one waiting record as the next version of whatever its key holds."""
+    """New memories from unread parts wait for the first check of any saved request."""
+    from quotemem.store.forget_request import awaited
+    from quotemem.store.read_model import StoreReadModel
     from quotemem.store.writer import RowWrite
 
     key = f"add_waiting:{scope.scope_id}:{value.request_key}"
     previous = writer.get_control(key)
+    if value.unchecked and previous is not None and not previous["value"].get("unchecked"):
+        parts: set[str] = set(previous["value"]["evidence_ids"])
+        added = {memory for item in value.items
+                 if item.position_key[0] == run_id and item.category == "added"
+                 and any(span.evidence_id in parts for span in item.quote_spans)
+                 for memory in item.memory_ids}
+        if added and awaited(writer, scope, value.request_key, run_id):
+            publisher = StoreReadModel.get(writer)
+            if publisher is not None:
+                new = publisher.unpublished_memories(scope, run_id, added)
+                value = value.model_copy(update={"reviewing": new})
     return RowWrite("control", writer.materialize_control(
         key, value.model_dump(mode="json"),
         0 if previous is None else ControlRowV1.model_validate(previous).version + 1, now, run_id,
     ))
 
 
-def reread_checked(writer: Writer, scope: ScopeV1, waiting: AddWaitingV1, *, now: int) -> bool:
-    """Note that what the last owner of ``waiting`` learned was checked: the record keeps what
-    is still unread, or goes.
+def reread_checked(
+    writer: Writer, scope: ScopeV1, waiting: AddWaitingV1, *, now: int, retry: bool = False,
+) -> bool:
+    """End the first look even on a failed attempt. Keep the check owed across retries.
 
     Returns:
         Whether nothing is left to check: False while a request that waited for these messages
@@ -299,17 +313,21 @@ def reread_checked(writer: Writer, scope: ScopeV1, waiting: AddWaitingV1, *, now
     with writer.write_scope():
         if waiting_add(writer, scope, waiting.request_key) != waiting:
             return True
-        if in_progress(writer, scope, now) or awaited(
-                writer, scope, waiting.request_key, waiting.owner_run_id):
+        # Discovery can run before the service attaches the check at startup.
+        if not retry and awaited(writer, scope, waiting.request_key, waiting.owner_run_id):
             return False
-        if waiting.evidence_ids and waiting.owner_run_id is not None:
-            _, plan = writer.plan_rows([waiting_row(
-                writer, scope, waiting.model_copy(update={"unchecked": None}),
-                waiting.owner_run_id, now)], None)
+        retry = retry or in_progress(writer, scope, now)
+        if retry and not waiting.reviewing:
+            return False
+        if (retry or waiting.evidence_ids) and waiting.owner_run_id is not None:
+            left = waiting.model_copy(update={
+                "unchecked": waiting.unchecked if retry else None, "reviewing": []})
+            _, plan = writer.plan_rows(
+                [waiting_row(writer, scope, left, waiting.owner_run_id, now)], None)
             writer.write_plan(plan)
         else:
             writer.delete_controls([f"add_waiting:{scope.scope_id}:{waiting.request_key}"])
-    return True
+    return not retry
 
 
 def finished_parts(writer: Writer, owner_run_id: str) -> frozenset[str]:

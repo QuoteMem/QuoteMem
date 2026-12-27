@@ -47,7 +47,7 @@ from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
 from contextlib import AbstractContextManager, ExitStack, nullcontext
-from dataclasses import asdict, astuple, dataclass, field
+from dataclasses import asdict, astuple, dataclass, field, replace
 from types import MappingProxyType
 from typing import Any, Final, Literal, Protocol, cast
 
@@ -82,7 +82,7 @@ from quotemem.core.controls import (
 from quotemem.core.delivery import DeliveryProjection, MemoryMode, QuoteKey, delivery_projections
 from quotemem.core.entities import USER, QuoteSpanV1
 from quotemem.core.errors import QuoteMemError
-from quotemem.core.forget_remainder import after_reteach
+from quotemem.core.forget_remainder import after_reteach, pending_first_version
 from quotemem.core.identity import integrity_digest, new_ulid, scope_id
 from quotemem.core.knowledge import KnowledgeReadView
 from quotemem.core.query import (
@@ -125,6 +125,7 @@ from quotemem.service.delivery import (
     ScopedDeliveryQueues,
 )
 from quotemem.service.search_priority import SearchActivity
+from quotemem.store.add_outcome import awaiting_review
 from quotemem.store.domain import ReplayableRecallRowV1
 from quotemem.store.erasure_gate import Withheld, hold_generation, withheld_in
 from quotemem.store.knowledge import read_knowledge_view
@@ -474,7 +475,7 @@ def _unheld(
 
 @dataclass(frozen=True, slots=True)
 class _Unreviewed:
-    """The stored parts of a user who forgot something that wait for their review.
+    """Stored parts and newly learned memories that wait for their review.
 
     Attributes:
         parts: Their ids.
@@ -482,11 +483,13 @@ class _Unreviewed:
             absent).
         vouched: Whether a stored part that waits for its review is let through on the early
             check's word (it is not in ``parts``), which the review may still take back.
+        memories: First versions awaiting the first check of a saved request.
     """
 
     parts: frozenset[str] = frozenset()
     version: int = -1
     vouched: bool = False
+    memories: frozenset[str] = frozenset()
 
 
 def _unreviewed(
@@ -534,10 +537,11 @@ def _above_prefix(
 
 def _joined(
     hidden: Hidden | None, parts: frozenset[str],
-    *, exclude_untrusted: bool = False, exclude_quoting: bool = False,
+    *, memories: frozenset[str] = frozenset(), exclude_untrusted: bool = False,
+    exclude_quoting: bool = False,
 ) -> Hidden | None:
-    """Exclude Evidence that still awaits review."""
-    if not parts and not exclude_untrusted:
+    """Exclude parts and first versions that still await review."""
+    if not parts and not memories and not exclude_untrusted:
         return hidden
 
     def joined(document: MemoryDocument | EvidenceDocument) -> bool:
@@ -547,10 +551,12 @@ def _joined(
                 return True
         if isinstance(document, EvidenceDocument) and document.row.object_id in parts:
             return True
-        if exclude_quoting and isinstance(document, MemoryDocument) and any(
-            span.evidence_id in parts for span in document.snapshot.quote_spans
-        ):
-            return True
+        if isinstance(document, MemoryDocument):
+            if pending_first_version(document.row, memories):
+                return True
+            if exclude_quoting and any(
+                    span.evidence_id in parts for span in document.snapshot.quote_spans):
+                return True
         return hidden is not None and hidden(document)
 
     return joined
@@ -635,7 +641,7 @@ class Hiding:
         if (self.agent is None or self.held or self.unreviewed.parts
                 or self.unreviewed.vouched):
             return root, frozenset()
-        return after_reteach(root, scope.scope_id, now)
+        return after_reteach(root, scope.scope_id, now, reviewing=self.unreviewed.memories)
 
     def withheld_parts(
         self, root: RecallSnapshot, scope: ScopeV1, cache: SnapshotRecallCache,
@@ -679,9 +685,11 @@ def scope_hiding(
     else:
         unreviewed = _Unreviewed() if agent is None else (
             _unreviewed(writer, root, scope, known_early(writer), now))
-    return Hiding(agent, held, unreviewed,
-                  _joined(_hidden(held), unreviewed.parts, exclude_quoting=settled_only),
-                  withdrawn_memories(writer, scope.scope_id))
+    if agent is not None and (memories := awaiting_review(writer, scope)):
+        unreviewed = replace(unreviewed, memories=memories)
+    hidden = _joined(_hidden(held), unreviewed.parts, memories=unreviewed.memories,
+                     exclude_quoting=settled_only)
+    return Hiding(agent, held, unreviewed, hidden, withdrawn_memories(writer, scope.scope_id))
 
 
 def review_version(writer: Writer, scope: ScopeV1) -> int:
@@ -860,7 +868,8 @@ class SearchUseCase:
         with ExitStack() as stack:
             queue = self._queue
             if plugin_delivery is not None:
-                stack.enter_context(plugin_delivery.activity.searching())
+                stack.enter_context(plugin_delivery.activity.searching(delivery.deadline))
+                _check_delivery(delivery)
                 if mode != "knowledge":
                     queue = stack.enter_context(plugin_delivery.queues.queue(scope.scope_id))
             published = queue is not self._queue
@@ -1082,7 +1091,8 @@ class SearchUseCase:
         """
         frozen = context.allowed_scopes
 
-        def freeze(lexical_only: bool) -> PreparedBenchQuery:
+        def freeze(lexical_only: bool, on_miss: Callable[[], None] | None = None,
+                   ) -> PreparedBenchQuery:
             return prepare_bench_query(
                 request, policy=context.recall_policy, mode=mode,
                 embedding_space=context.embedding_space, embedding_epoch=context.embedding_token,
@@ -1093,16 +1103,23 @@ class SearchUseCase:
                     "requested_scope": frozen.requested_scope.model_dump(mode="json"),
                     "grants": [grant.model_dump(mode="json") for grant in frozen.grants],
                 }),
-                lexical_only=lexical_only,
+                lexical_only=lexical_only, on_miss=on_miss,
             )
 
         if self._interactive is None or self._embeddings is None:
             return freeze(False)
         if not state.lexical_only:
             wait = delivery.received_at + self._interactive.embedding_seconds - time.monotonic()
-            future = self._embeddings.submit(contextvars.copy_context().run, freeze, False)
+            plugin = self._plugin_delivery
+            # Only the first attempt can afford to lose its view to a write.
+            pending = (plugin.activity.preparing()
+                       if plugin is not None and not state.recomputes else nullcontext())
             try:
-                return future.result(timeout=max(0.0, wait))
+                with pending as miss:
+                    future = self._embeddings.submit(
+                        contextvars.copy_context().run, freeze, False, miss,
+                    )
+                    return future.result(timeout=max(0.0, wait))
             except (FutureTimeout, QuoteMemError) as error:
                 service_log.hidden(error, unnamed=False)
             state.lexical_only = True
@@ -1227,6 +1244,7 @@ class SearchUseCase:
             shown, scope=scope, returned=returned, mode=mode, at_time=context.query_time,
             speakers=speakers, as_of=as_of,
             remainders=agent is not None,
+            reviewing=hiding.unreviewed.memories,
             join_parts=self._interactive is not None,
         )
         result = render_projections(

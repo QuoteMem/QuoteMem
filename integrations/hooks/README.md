@@ -4,17 +4,16 @@ These adapters give more agents the same automatic memory as the DSH plugin:
 
 - **Silent capture.** The conversation is saved every few user turns, and
   the rest when the session ends.
-- **Silent recall.** When the user asks about the past or about themselves,
-  the relevant memories, with their quoted source lines, are added to the
-  model's context.
+- **Silent recall.** When you ask about the past or about yourself, the
+  plugin can add matching memories and available quotes to the model's context.
 - **[Silent forget](../core/README.md#silent-forget).** The service reads
   requests in chat. A note can report the result or ask you to choose.
 
-The QuoteMem MCP tools stay available for explicit requests. All behaviour
-comes from the shared [adapter core](../core/README.md). Every agent uses the
-same memory, the one named by `QUOTEMEM_USER_ID` (default: the name
-`npx quotemem setup` saved, else the OS user name),
-so something learned in one agent is recalled in the others.
+Agents with the QuoteMem MCP tools can also handle explicit requests.
+The adapters share a [core](../core/README.md). By default all agents
+using one service share a memory. In [multi-user mode](https://github.com/QuoteMem/QuoteMem/blob/main/docs/service.md#which-user),
+`QUOTEMEM_USER_ID` selects whose memory to use. It defaults to the
+name saved by `npx quotemem setup`, then your OS user name.
 
 | Agent | Mechanism | Capture | Recall | Forget |
 |---|---|---|---|---|
@@ -34,7 +33,8 @@ Claude Code, Codex and OpenCode have their own adapters in
 1. **Set up the QuoteMem service, once:** `npx quotemem setup`. It asks for
    the models, keys, thinking and review, and saves them to `~/.quotemem/service.env`. The
    hooks then start the service on your computer by themselves when it is
-   first needed (this needs [uv](https://docs.astral.sh/uv/)), and read its
+   first needed (with [uv](https://docs.astral.sh/uv/) or the desktop app
+   of the same release), and read its
    token from its data folder. A service you start yourself works too; see
    [Use with your agents](https://github.com/QuoteMem/QuoteMem/blob/main/docs/agents.md).
 2. **Install Node 20.3 or later** and make sure it is on `PATH`.
@@ -71,18 +71,17 @@ Claude Code, Codex and OpenCode have their own adapters in
    needed here. Some agents start hooks without your shell environment.
    Gemini CLI strips any variable whose name contains `TOKEN`.
 
-   ```bash
-   mkdir -p ~/.quotemem && chmod 700 ~/.quotemem
-   cat > ~/.quotemem/env <<'EOF'
+   Add or update these lines in `~/.quotemem/env`. Keep your other settings.
+
+   ```text
    QUOTEMEM_URL=https://memory.example.com
    QUOTEMEM_TOKEN_FILE=~/.quotemem/remote-token
-   EOF
-   chmod 600 ~/.quotemem/env
    ```
 
+   - Run `chmod 600 ~/.quotemem/env` on macOS or Linux.
    - Only `QUOTEMEM_*` lines are read.
    - A variable set in the environment always wins over the file.
-   - `QUOTEMEM_ENV_FILE` moves the file.
+   - `QUOTEMEM_ENV_FILE` selects a different file.
    - `QUOTEMEM_TOKEN_FILE` names a file holding only the token; here it is
      a copy of the token of the service elsewhere (chmod 600). For a service
      on this computer, leave both lines out: the plugins find it and read
@@ -96,12 +95,12 @@ Claude Code, Codex and OpenCode have their own adapters in
 
 ## Gemini CLI
 
-The [`gemini-cli`](../gemini-cli) folder is a self-contained extension. It
-holds:
-- hooks on `BeforeAgent` (recall and forget), `AfterAgent` (capture) and
-  `SessionEnd` (flush);
-- the MCP server;
-- a short `GEMINI.md` that explains the memory blocks to the model.
+The [`gemini-cli`](../gemini-cli) extension includes the MCP server, a
+short `GEMINI.md` explaining memory to the model and six hooks.
+`SessionStart` checks for pending turns. `BeforeAgent` handles recall and
+forget. `BeforeModel` can [mask forgotten details](https://github.com/QuoteMem/QuoteMem/blob/main/docs/agents.md#resuming-a-chat-after-a-forget)
+in the outgoing history. `AfterAgent` saves the turn. `PreCompress` lets
+the plugin show a memory again after compaction. `SessionEnd` queues the rest.
 
 ```bash
 gemini extensions install /path/to/QuoteMem/integrations/gemini-cli
@@ -113,6 +112,8 @@ use `~/.quotemem/env` and the service on this computer. Gemini then lists
 them as missing settings; none is missing. Gemini stores a token you give it
 in the system keychain. Without a terminal, add `--consent --skip-settings`.
 
+When a memory question cannot be checked, the hook sends Gemini a
+warning without the question or any memories.
 Gemini shows an indicator while a hook runs. To hide it, set
 `"hooksConfig": {"notifications": false}` in `~/.gemini/settings.json`; that
 change is yours to make.
@@ -163,14 +164,16 @@ on whether it is the desktop app or Cursor's CLI, and on the app's version:
   - in print mode, Cursor runs the MCP tools only with
     `--approve-mcps --force`; with `--approve-mcps` alone it rejects the
     tool call, and recall and forget through the tools do not happen.
+- When Cursor sends `preCompact`, the next question can recall a memory
+  that appeared before compaction. Chats without this event keep the usual
+  repeat limit.
 - **The desktop app, 3.20.17 and later.** The prompt hook
   (`beforeSubmitPrompt`) answers with `additional_context`, which Cursor
   adds to that turn. So a memory question gets the relevant memories, and a
   forget gets one note, as in the other agents. The app 3.31.15 was run on
   Windows: the recall the prompt hook added reached the model. If the
   first prompt went before the session digest was ready, the next prompt
-  carries it once. The prompt hook never searches for the digest itself,
-  so a prompt that is not about memory never waits for the service.
+  carries it once. The prompt hook does not wait for a new digest.
 - **The turn's reply.** Cursor runs `afterAgentResponse` (each assistant
   message) and `stop` (the end of the turn) as separate hooks, started at
   the same time, in either order, so the stop may run before the last
@@ -184,15 +187,17 @@ on whether it is the desktop app or Cursor's CLI, and on the app's version:
   transcript has by then, or with the user's words when it has none. A
   turn is saved once, and a message kept for another turn is never read
   for it: a reply is never saved with a later user message, nor twice. A
-  follow-up sent while the earlier turn still works leaves that turn open:
-  turns may overlap, and each stop and message completes its own turn only.
+  follow-up can leave the earlier turn open. If you ask to forget
+  something while that turn is running, the plugin can close it with
+  only your words, leaving out the assistant's reply.
   Cursor runs a chat's turns one at a time, so once a later turn has ended,
   an earlier one whose stop never came is saved a minute later (at the
   next hook), with the transcript's reply if it has one; one with no later
   turn, after 10 minutes. Such a turn reaches the service after the later
   turns; each batch carries its messages' times.
-- **Closing the console.** Turns queued when Cursor's CLI console is closed
-  stay on disk, and a later hook sends them.
+- **Closing the console.** A later hook can send turns already in the
+  queue. Killing a print-mode run can lose the last turn because
+  Cursor never reports its end.
 - **The app saves through its turn hooks.** It runs no `sessionEnd` when a
   chat tab is closed (and the CLI may run none when its console is closed
   without `/quit`), so its turns are saved by the turn hooks: every few
@@ -203,8 +208,8 @@ on whether it is the desktop app or Cursor's CLI, and on the app's version:
     has by then, else with the user's words. The new chat's first memory
     question waits up to 3 s for them to be stored. For a chat's first
     turn it waits only for 0.8 s after the service saved it when it has no
-    earlier batch of the user to complete first. So a fact said in a tab
-    closed just before is found from the service, or as one of the user's
+    earlier batch of the user to complete first. A fact said in a tab
+    closed just before may come from the service or from the user's
     recent messages, read from the plugin's own files, unless a forget, a
     word of forgetting or a credential holds the recent messages back;
   - a chat whose turn still runs keeps its batch; the new chat's prompts in
@@ -214,10 +219,8 @@ on whether it is the desktop app or Cursor's CLI, and on the app's version:
     turns, the background sender waits for that time, saves them, and
     exits.
 
-  So a new chat cuts the batch of every other chat between turns, in use or
-  not: one more Add for each, never a turn lost or sent twice. Every hook
-  prints its answer first, then sends and starts the background sender,
-  within Cursor's timeout for that hook.
+  Starting a new chat can therefore send a partial batch from each
+  other chat between turns.
 - **Older app versions.** The prompt hook cannot add context.
   The rule asks the model to call `quotemem_search` on memory questions and,
   since no forget note comes, to forget through the tools itself. The forget
@@ -297,7 +300,8 @@ Then, in Cline's settings, turn on **Enable Hooks**.
   its absolute path, or edit the hook files. A hook that cannot find it lets
   the turn go on.
 
-Cline runs these hooks on macOS and Linux.
+Use the VS Code extension on macOS or Linux. Cline CLI 3.0.77 did not
+give these hooks enough information to save the conversation.
 
 ## goose
 
@@ -305,9 +309,12 @@ goose hooks cannot add context. goose's built-in `tom` extension, though,
 adds the file named by `GOOSE_MOIM_MESSAGE_FILE` to every model call. So the
 hooks work like this:
 - The `UserPromptSubmit` hook writes the recall block or the forget note to
-  `~/.quotemem/goose/moim.md`.
-- `Stop` captures the turn and clears the file.
-- `SessionEnd` flushes the session.
+  `~/.quotemem/goose/moim.md`. If it cannot write the result of a finished
+  forget, the hook can report the counts at a later prompt. A simple
+  success waits for the chat that requested it.
+- `Stop` captures the turn. `SessionEnd` flushes the session. Both clear
+  the file even if the service settings are invalid. If goose is killed,
+  the next prompt clears the previous turn's file before checking memory.
 - What goose tells a side agent (`delegate`) is neither saved nor recalled for.
 
 ```bash
@@ -331,8 +338,10 @@ extensions:
     timeout: 300
 ```
 
-The hook only ever writes its own file. Set `QUOTEMEM_GOOSE_MOIM_FILE` to move
-it, and point `GOOSE_MOIM_MESSAGE_FILE` at the same path.
+If goose closes before `Stop` runs, the file can keep the last recall
+until your next prompt. Chats using the same file can replace each other's
+context. To use another file, set `QUOTEMEM_GOOSE_MOIM_FILE` and
+`GOOSE_MOIM_MESSAGE_FILE` to the same path.
 
 ## Devin CLI and Devin Desktop
 
@@ -350,6 +359,8 @@ To install for every project, put the same object under `"hooks"` in
 command `quotemem-hook` and argument `mcp`.
 
 **Where the reply comes from.**
+- When Devin sends `PostCompaction`, the next question can recall a memory
+  shown before compaction. The plugin ignores the summary.
 - Devin CLI 3000.5.20 and later send the final reply to `Stop` as
   `last_assistant_message` (Devin's changelog). Devin Desktop's local agent
   shares that harness.
@@ -417,15 +428,27 @@ and only the owner uses it.
   from anyone else get no recall, no forget and no capture, and one warning
   per sender is logged. Without this, anyone in a group or a DM could read
   and forget the owner's memories.
-- With `"userScope": "sender"`, each channel sender (`<channel>:<sender id>`)
-  gets their own memory.
+- To give each channel sender (`<channel>:<sender id>`) a separate memory,
+  set `QUOTEMEM_MULTI_USER=1` in `~/.quotemem/service.env` and restart
+  the service, or run `quotemem serve --multi-user` yourself. Then set
+  `"userScope": "sender"`. A one-user service refuses these requests.
+  Signed-in messages sent during a run use
+  `webchat:<profile id>`. A connection ID alone does not identify a person.
+- When a gateway stops or unloads the plugin, its advice about enabling
+  multiple users ends. Another gateway can still need it. Without an unload
+  callback, the advice can remain for a week.
 
 **A message sent while the agent works.** OpenClaw gives it to the turn that
 runs (queue mode `steer`). It is saved with that turn as soon as the turn ends,
 also when somebody else or a heartbeat began the turn, for the one who wrote
 it, and a request to forget in it is carried out then; until then the memory
 can still be shown. No memories are looked up for it: the agent has the search
-tool.
+tool. A signed-in profile takes precedence over a connection ID. Messages
+from different senders remain separate even when the words are identical.
+
+The plugin sets aside 256 KiB when it can. If the disk fills during
+the turn, it can use that space to finish saving. If the write still
+fails, keep OpenClaw running, free space and send another message.
 
 **What is skipped.** Heartbeat, cron and system turns are never remembered.
 Turns from another agent session are skipped unless `includeSubagents` is
@@ -436,6 +459,8 @@ on.
 Continue's hooks are not called from its chat loop, so the model does the
 memory work itself through the MCP tools, as the rule asks. The tool
 `quotemem_add` stays visible here (`QUOTEMEM_AUTO=0`).
+Use a client that loads MCP tools. Continue's CLI showed the rule but
+no tools in testing.
 
 ```bash
 mkdir -p .continue/mcpServers .continue/rules
@@ -443,11 +468,23 @@ cp /path/to/QuoteMem/integrations/continue/quotemem.yaml .continue/mcpServers/qu
 cp /path/to/QuoteMem/integrations/continue/quotemem-rule.md .continue/rules/quotemem.md
 ```
 
+Start the Continue CLI from the project folder with
+`cn --mcp ./.continue/mcpServers/quotemem.yaml` to load the tools alongside
+the rule.
+
 ## See what is remembered
 
 Ask the agent, for example "what do you remember about me?": it lists the
 memories with the `quotemem_memories` tool. In a terminal, run
 [`quotemem memories`](https://github.com/QuoteMem/QuoteMem/blob/main/docs/cli.md#see-what-is-remembered).
+
+On the computer running the service, `npx quotemem open` opens the console.
+In the **Memory web**, merge cards for the same person or split a card
+that mixes up two people.
+In **Parallel City**, walk or drive with touch controls, jump onto a car
+and see cars push each other in a collision.
+To [move the data folder](https://github.com/QuoteMem/QuoteMem/blob/main/docs/service.md#move-a-data-folder),
+quit your agents and stop the service first.
 
 ## How the hooks behave
 
@@ -459,7 +496,8 @@ memories with the `quotemem_memories` tool. In a terminal, run
   [the forget flow](../core/README.md#the-flow) for read and result waits.
 
 **Background sending.** A detached process sends batches from a disk queue.
-Queued turns can survive the agent quitting.
+Queued turns can survive the agent quitting within the
+[queue limits](../core/README.md#files-in-the-state-folder).
 
 **Logs and state.**
 - Warnings go to `~/.quotemem/<agent>/quotemem.log`, never to stdout.

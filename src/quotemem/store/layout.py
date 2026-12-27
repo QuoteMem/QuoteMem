@@ -6,7 +6,7 @@ import hashlib
 from enum import Enum
 
 from quotemem.core.controls import ControlRowV1, WorkspaceBindingV1
-from quotemem.core.errors import QuoteMemError
+from quotemem.core.errors import OtherRelease, QuoteMemError
 from quotemem.store.schemas import schema_fingerprint
 
 
@@ -45,4 +45,4 @@ def layout_for_binding(
         raise QuoteMemError("workspace_binding_mismatch", "Stored workspace identity differs")
     if value.schema_fingerprint == schema_fingerprint(dimension):
         return StorageLayout.NORMALIZED
-    raise QuoteMemError("schema_mismatch", "Workspace binding has an unknown physical fingerprint")
+    raise OtherRelease()

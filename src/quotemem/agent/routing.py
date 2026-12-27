@@ -340,6 +340,7 @@ class ProviderRoutes:
         secrets: The matcher of the secret values no request carries (``KeptSecrets.wire``),
             read for each request; None where no user's text is sent (a provider check).
         strict_thinking: Stop early checks when no control can turn off thinking.
+        model_label: Hide credentials in a model name or pattern before showing it.
     """
 
     chat: ChatEndpoint
@@ -355,6 +356,7 @@ class ProviderRoutes:
     prices: Prices = field(default_factory=Prices)
     calibration_dir: Path | None = None
     cache_calibration: bool = False
+    model_label: Callable[[str], str] = field(default=str, repr=False, compare=False)
     _controls: dict[_Destination, Thinking] = field(
         default_factory=dict[_Destination, Thinking], repr=False)
     _earlier: dict[tuple[bool, ChatModelProfile], ProviderRoutes] = field(

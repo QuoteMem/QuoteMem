@@ -31,7 +31,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence, Set
 from dataclasses import dataclass, field
 from typing import Final, get_args
 
-from quotemem.core.ended_parts import still_told
+from quotemem.core.ended_parts import over, still_told
 from quotemem.core.entities import USER, QuoteSpanV1
 from quotemem.core.forget_consent import (
     PART_VERSIONS,
@@ -50,15 +50,18 @@ from quotemem.core.forget_left import (
     request_values,
     restates_fact,
     states_fact,
+    user_verb,
     value_candidates,
     value_shown,
+    verb_stem,
 )
 from quotemem.core.forget_match import chain_ties
 from quotemem.core.forget_parts import BEARER, RELATION, VALUE, Parts
 from quotemem.core.forget_reword import assigns_only
-from quotemem.core.forgotten_names import tie_of, user_tie
-from quotemem.core.privacy import clause_words, naming_value
+from quotemem.core.forgotten_names import denial_start, tie_of, user_tie
+from quotemem.core.privacy import HAN_USER, clause_words, leads, naming_value
 from quotemem.core.recall_agent import GENERIC, content_terms, request_sentences, word_stem
+from quotemem.core.relearn import by_user, other_person
 from quotemem.core.statement import own_token, token_contained, token_seq, token_spans
 from quotemem.core.technical_types import ReadKind
 from quotemem.core.written_names import misspelt_in
@@ -149,6 +152,8 @@ class Facts:
     """The current memories only the core's own reach found: no pick read them."""
     theirs: frozenset[str] = frozenset()
     """In a request for all of somebody it names: the memories the store ties to nobody else."""
+    unrelated: frozenset[str] = frozenset()
+    """The current heads no classifier linked to the requested person."""
     kind: ReadKind | None = None
     """What the readers agreed the request asks for; None when they did not agree."""
     selects: bool = False
@@ -503,6 +508,38 @@ def _separate_calls(facts: Facts, mixed: Set[str]) -> set[str]:
     return set()
 
 
+def _separate_mentions(facts: Facts) -> Iterator[str]:
+    """A name supplied by Add can join a second use no classifier tied to this person."""
+    if (not facts.unrelated or len(facts.statements) != 1 or facts.selects or facts.limited
+            or facts.record.limits or facts.record.told):
+        return
+    taken = {unit.row for unit in facts.units if unit.n in facts.take and unit.change == WHOLE}
+    for person, group in _by_person(facts.rows[key] for key in taken if key in facts.rows).items():
+        direct = [row for row in group if row.entity_id == person]
+        if not direct:
+            continue
+        cited = {span.evidence_id for row in direct for span in row.quotes}
+        for row in group:
+            if (row.memory_id not in facts.unrelated or row.entity_id != USER
+                    or row.confirmed_person or len(row.people) != 1
+                    or any(span.evidence_id in cited for span in row.quotes)):
+                continue
+            # A reference to a known person need not introduce the name again.
+            names = row.names or {name for other in direct for name in other.names
+                                  if token_contained(name, row.statement)}
+            if len(names) != 1:
+                continue
+            name, = names
+            if (not token_contained(name, facts.statements[0])
+                    or not any(token_contained(name, text) for text in row.quote_texts)
+                    or any(name in text for text in row.quote_texts)):
+                continue
+            named = [other for other in direct if name in other.names]
+            uses = {person: named, USER: [row]}
+            if _told_apart(facts.statements, token_seq(name)[0], uses) == (person, {USER}):
+                yield row.memory_id
+
+
 def one_name_two_people(facts: Facts) -> Iterator[Verdict]:
     """Rule 1. One said name, two people, and the request does not tell them apart.
 
@@ -526,7 +563,9 @@ def one_name_two_people(facts: Facts) -> Iterator[Verdict]:
     if mixed and (quoted := _quoted_fact(facts, mixed)):
         others.update(mixed - {quoted})
         mixed.clear()
-    for row in sorted(_separate_calls(facts, mixed) - mixed - others):
+    separate = _separate_calls(facts, mixed)
+    separate.update(_separate_mentions(facts))
+    for row in sorted(separate - mixed - others):
         yield Verdict("one_name_two_people", row)
     if not mixed and not others:
         return
@@ -669,6 +708,39 @@ def _told_again(facts: Facts) -> Iterator[tuple[str, bool]]:
             yield key, bool(rest - names)
 
 
+def _ended_activity(row: CandidateRow, told: str) -> bool:
+    """A single quote gives the user's old activity, without the change itself."""
+    if len(row.quote_texts) != 1 or tie_of(row.statement) or over(row.statement):
+        return False
+    quote = row.quote_texts[0].strip()
+    if not token_contained(quote, told) or over(quote):
+        return False
+    before, _, after = told.partition(quote)
+    if clause_words(after):
+        return False
+    words = clause_words(quote)
+    denial = denial_start(before)
+    if denial is not None and (by_user(before, denial, row.statement) is not True
+                               or clause_words(before[:denial])):
+        return False
+    if verb := user_verb(row.statement):
+        # A purpose or a different person's activity can follow the same verb.
+        tokens = token_seq(quote)
+        if not tokens or other_person(quote, tokens):
+            return False
+        if denial is None:
+            lead, action = token_seq(before), user_verb(told)
+            if (not action or not lead or verb_stem(lead[-1]) != action
+                    or clause_words(" ".join(lead[:-1]))
+                    or not (leads(tokens[0]) or clause_words(tokens[0]))):
+                return False
+        elif user_verb(told) != verb:
+            return False
+        return verb in words and (len(words) == 1 or words == clause_words(row.statement))
+    return (denial is not None and bool(words) and words == clause_words(row.statement)
+            and any(row.statement.startswith(subject + quote) for subject in HAN_USER))
+
+
 def told_in_the_same_message(facts: Facts) -> Iterator[Verdict]:
     """Rule 3. Nothing the person tells as true in the message of a request is taken by it.
 
@@ -687,6 +759,12 @@ def told_in_the_same_message(facts: Facts) -> Iterator[Verdict]:
     told = told_words(facts.record)
     if not told.strip():
         return
+    current = still_told(told)
+    ended = set[str]()
+    if facts.kind == _FACT and current != told and not clause_words(current):
+        ended = {unit.row for unit in facts.units if unit.change == WHOLE
+                 and unit.n in facts.take and one_mind(unit.votes, VOTE_ASKED)
+                 and unit.row not in facts.part and unit.row not in facts.reached}
     for key in _unit_rows(facts.units):
         row = facts.rows.get(key)
         if row is None:
@@ -695,6 +773,9 @@ def told_in_the_same_message(facts: Facts) -> Iterator[Verdict]:
         if any(group and all(at < len(texts) and texts[at].strip()
                              and texts[at].strip() in told for at in group)
                for group in row.groups):
+            # The old activity can be quoted inside its ending. The change itself is news.
+            if key in ended and _ended_activity(row, told):
+                continue
             yield Verdict(TOLD_BESIDE, key, keep=True, current=True)
 
 

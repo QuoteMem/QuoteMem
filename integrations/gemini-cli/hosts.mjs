@@ -20,7 +20,7 @@
 //
 // The payload shapes come from each host's documentation and source:
 //   gemini  Gemini CLI hooks (BeforeAgent, AfterAgent, SessionEnd)
-//   cursor  Cursor hooks (sessionStart, beforeSubmitPrompt, afterAgentResponse, stop, sessionEnd);
+//   cursor  Cursor hooks for sessions, prompts, replies, stops and compaction;
 //           beforeSubmitPrompt's additional_context is not in Cursor's docs
 //           (see CURSOR_CONTEXT_VERSION in core/native.mjs). Cursor's CLI
 //           (date versions, 2026.11.19) was seen to run only sessionStart
@@ -46,6 +46,15 @@ export const HOSTS = {
   cline: { label: 'cline', name: 'Cline', reliableEnd: false },
   goose: { label: 'goose', name: 'goose' },
   devin: { label: 'devin', name: 'Devin' },
+};
+
+// Installed and observed by the hook runner, in seconds.
+export const HOOK_TIMEOUT_S = {
+  cursor: {
+    sessionStart: 5, beforeSubmitPrompt: 15, preCompact: 5, afterAgentResponse: 5,
+    stop: 5, sessionEnd: 5,
+  },
+  devin: { UserPromptSubmit: 15, PostCompaction: 5, Stop: 5, SessionEnd: 5 },
 };
 
 /** Aliases accepted on the command line. */
@@ -119,6 +128,8 @@ function cursor(input, eventArg) {
       const own = transcript && transcript.split(/[\\/]/).at(-1) === `${session}.jsonl`;
       return { action: 'start', event, session, subagent, version, ...(own ? { transcript } : {}) };
     }
+    case 'preCompact':
+      return { action: 'compact', event, session, subagent, version };
     case 'beforeSubmitPrompt': {
       // Its transcript, for an earlier turn whose stop came before its reply.
       const action = { action: 'prompt', event, session, turn, text: text(input.prompt) ?? '', subagent, version };
@@ -195,6 +206,8 @@ function devin(input, eventArg) {
   if (!session) return ignore('no session');
   const turn = turnId(input.prompt_id);
   switch (event) {
+    case 'PostCompaction':
+      return { action: 'compact', event, session };
     case 'UserPromptSubmit':
       return { action: 'prompt', event, session, turn, text: text(input.prompt) ?? '' };
     case 'Stop': {

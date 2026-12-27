@@ -63,7 +63,9 @@
   function faultRow(f) {
     return el("li.fault",
       el("div.fault-text",
-        el("div.fault-what", el("strong", { text: t("fault.work." + f.work) }), el("span", { text: QM.faultText(f.reasons) })),
+        el("div.fault-what", el("strong", { text: t("fault.work." + f.work) }),
+          el("span", { text: QM.faultText(f.reasons) }),
+          f.later ? el("span", { text: t("fault.later." + f.later) }) : null),
         el("div.fault-facts",
           el("span", { text: QM.absTime(f.at_ms) }), f.tool ? el("span", { text: QM.agentName(f.tool) }) : null,
           f.times > 1 ? el("span", { text: "× " + QM.number(f.times) }) : null,

@@ -467,6 +467,7 @@ class AddWaitingV1(StrictModel):
         items: What earlier owners decided of the request, as its next result keeps it.
         unchecked: A part of the request, from the commit of what its last owner learned until
             that is checked.
+        reviewing: New memories of those parts awaiting a saved request's first check.
     """
 
     request_key: ContentDigest
@@ -484,6 +485,8 @@ class AddWaitingV1(StrictModel):
     unchecked: Annotated[
         ULID, RefSpec("evidence", ref_mode="historical_locator", fulfillment="none"),
     ] | None = Field(default=None, exclude_if=lambda value: value is None)
+    reviewing: MemoryLocators = Field(
+        default_factory=list[ULID], exclude_if=lambda value: not value)
 
     @model_validator(mode="after")
     def canonical(self) -> Self:
@@ -494,6 +497,10 @@ class AddWaitingV1(StrictModel):
             raise ValueError("A waiting record waits to be read or to be checked")
         if self.unchecked is not None and self.owner_run_id is None:
             raise ValueError("Only what an owner read again is checked")
+        if self.reviewing != sorted(set(self.reviewing)):
+            raise ValueError("Memories awaiting a check are sorted, each once")
+        if self.reviewing and self.unchecked is None:
+            raise ValueError("A checked reread has no memories awaiting review")
         return self
 
     @property

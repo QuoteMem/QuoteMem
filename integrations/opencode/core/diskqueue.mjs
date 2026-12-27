@@ -78,7 +78,7 @@ import { fileBusy, removeDirectory, removeFile } from './files.mjs';
 import { ownerKey, sha16 } from './capture.mjs';
 import { CAPTURE_BUSY_MAX_WAIT_MS, FLUSHER_MAX_WAIT_MS, publicSettings } from './config.mjs';
 import {
-  bundledRuntime, recordedAddress, serviceDataDir, SERVICE_RELEASE,
+  bundledRuntime, recordedAddress, SERVICE_RELEASE, storeRefusal,
 } from './autostart.mjs';
 import { beginWorker, cancelWorkerLaunch, lifecycleDir, paused, workerProgram } from './lifecycle.mjs';
 import { noteForgetTime } from './recent.mjs';
@@ -90,7 +90,7 @@ import {
 } from './lock.mjs';
 import { DIRECT_START_FILE, spawnDetached, spawnDetachedAsync } from './proc.mjs';
 import { AUTH_PAUSE_MS, backoffMs, pollDelayMs, reconnected, rotateJob, sendAdd, validJob } from './send.mjs';
-import { serviceToken, tokenAgain } from './token.mjs';
+import { currentStore, serviceToken, tokenAgain } from './token.mjs';
 
 export const FLUSHER_PATH = fileURLToPath(new URL('./flusher.mjs', import.meta.url));
 /** A job file's name: its stamp (ms), pid, sequence, owner and key. */
@@ -117,9 +117,7 @@ const RESULT_QUOTE_GRACE_MS = 2000;
 const MAX_LIFETIME_MS = 3_600_000;
 // A job's file is locked only while it is written.
 const JOB_LOCK_STALE_MS = 15_000;
-// The most time held back by the listener check (holdForListener) that does
-// not count toward a job's age: a program that keeps the port for longer
-// does not keep the conversation on disk for ever.
+// A blocked route stops the job's age clock for at most a week.
 const MAX_HELD_MS = 7 * 86_400_000;
 // Reading an acknowledged batch again should answer at once (202 or 200);
 // an answer slower than this is taken as "still pending", so one slow read
@@ -323,8 +321,10 @@ export class DiskQueue {
     const queued = new Set(this.entries({ every: true }).map((entry) => `${entry.owner}-${entry.key}`));
     let written = 0;
     for (const job of jobs) {
-      const store = job.store ?? (!job.url || job.url === this.settings.url
-        ? this.settings.store : undefined);
+      const fresh = !job.maybeSent && !job.sending && !job.accepted;
+      const local = !job.url || job.url === this.settings.url;
+      const store = fresh && !job.version && local ? this.settings.store
+        : job.store ?? (local ? this.settings.store : undefined);
       const owner = ownerKey(job.url ?? this.settings.url, job.body?.user_id, store);
       const key = jobKey(owner, job.request_id);
       if (queued.has(`${owner}-${key}`)) continue;
@@ -341,7 +341,6 @@ export class DiskQueue {
         // What the service of the job's own user said last counts for it.
         const url = job.url ?? this.settings.url;
         const its = { ...this.settings, url, store, userId: job.body?.user_id };
-        const fresh = !job.maybeSent && !job.sending && !job.accepted;
         writeWords(its, file, {
           version: 1, ...job, ...retention, key, store, credential, userScope, maxAgeMs,
           ...(fresh && keepsSecrets(its) ? { secrets: 'kept' } : {}),
@@ -467,7 +466,7 @@ export class DiskQueue {
     const result = readJson(file);
     if (!result || result.read) return;
     try {
-      writeFileAtomic(file, JSON.stringify(countsOf(result)));
+      writeFileAtomic(file, JSON.stringify({ ...countsOf(result), read: true }));
     } catch (error) {
       this.log.warnOnce('result-write', { code: errKind(error) });
     }
@@ -476,7 +475,8 @@ export class DiskQueue {
   /** Keep a forget job's outcome. The error's code when it is not written, else null. */
   writeResult(requestId, result) {
     try {
-      writeFileAtomic(this.resultFile(requestId), JSON.stringify({ ...this.sealed({ ...countsOf(result), read: result.read }, result), at: Date.now() }));
+      const row = this.sealed(countsOf(result), result);
+      writeFileAtomic(this.resultFile(requestId), JSON.stringify({ ...row, at: Date.now() }));
       return null;
     } catch (error) {
       this.log.warnOnce('result-write', { code: errKind(error) });
@@ -515,9 +515,10 @@ export class DiskQueue {
     return state.refused && state.refused !== this.credential ? 0 : Number(state.pausedUntil) || 0;
   }
 
-  refused() {
+  // A route blocked on this computer stays paused across credential changes.
+  pause(refused) {
     this.setState({
-      ...this.state(), refused: this.credential, pausedUntil: Date.now() + AUTH_PAUSE_MS,
+      ...this.state(), refused, pausedUntil: Date.now() + AUTH_PAUSE_MS,
     });
   }
 
@@ -666,6 +667,15 @@ export class DiskQueue {
     }
   }
 
+  // The sender can die after it publishes counts and before it unlinks the batch.
+  // A reader can consume those counts while the batch is still on disk.
+  publishedBatches(file) {
+    if (!Array.isArray(file?.published)) return [];
+    return file.published.slice(-MAX_CHAT_FORGETS).filter((name) =>
+      typeof name === 'string' && JOB_FILE.exec(name)?.[4] === this.owner
+        && fs.existsSync(path.join(this.dir, name)));
+  }
+
   /**
    * Keep what the service's in-chat forget did while storing a batch, for
    * this owner's next prompt (chatForgetsOf: counts only). An outcome the
@@ -674,7 +684,7 @@ export class DiskQueue {
    * takeChatForgets then tells what that forget did not.
    * @returns {Promise<string|null>} the error's code when they are not written.
    */
-  async addChatForgets(items) {
+  async addChatForgets(items, batch = null) {
     const fresh = items.filter((item) => !item.earlier || (
       item.key && (item.status === 'incomplete' || removedBy(item) > 0)
     ))
@@ -684,9 +694,18 @@ export class DiskQueue {
     if (fresh.length === 0) return null;
     try {
       await withLock(`${this.chatForgetsFile}.lock`, () => {
-        const kept = readJson(this.chatForgetsFile);
-        const list = [...(Array.isArray(kept?.items) ? kept.items : []), ...fresh].slice(-MAX_CHAT_FORGETS);
-        writeFileAtomic(this.chatForgetsFile, JSON.stringify({ version: 1, items: list, told: Array.isArray(kept?.told) ? kept.told : [] }));
+        const kept = readJson(this.chatForgetsFile, { busyThrows: true });
+        const published = this.publishedBatches(kept);
+        if (batch) {
+          if (published.includes(batch)) return;
+          published.push(batch);
+        }
+        const items = [...(Array.isArray(kept?.items) ? kept.items : []), ...fresh];
+        writeFileAtomic(this.chatForgetsFile, JSON.stringify({
+          version: 1, items: items.slice(-MAX_CHAT_FORGETS),
+          told: Array.isArray(kept?.told) ? kept.told : [],
+          published: published.slice(-MAX_CHAT_FORGETS),
+        }));
       }, { timeoutMs: 3000, staleMs: 15_000 });
       return null;
     } catch (error) {
@@ -738,10 +757,11 @@ export class DiskQueue {
    * handled by another path that told the user (the forget tool), and is
    * not reported.
    */
-  async takeChatForgets() {
+  async takeChatForgets(publish) {
     if (!fs.existsSync(this.chatForgetsFile)) return [];
     return withLock(`${this.chatForgetsFile}.lock`, () => {
-      const file = readJson(this.chatForgetsFile);
+      const file = readJson(this.chatForgetsFile, { busyThrows: true });
+      if (!file) return [];
       const maxAge = forgetKeepMs(this.settings);
       const live = (list) => (Array.isArray(list) ? list : []).filter((item) => item && Date.now() - (Number(item.at) || 0) < maxAge);
       const told = live(file?.told);
@@ -785,10 +805,15 @@ export class DiskQueue {
           ...(still.length ? { still, ...(stillMore > 0 ? { stillMore } : {}) } : {}),
           ...(photos ? { photos } : {}), more: true, at: item.at });
       }
-      if (waiting.length === 0 && told.length === 0) {
+      // A file-backed host publishes under this lock before consuming any counts.
+      if (out.length && publish && !publish(out)) return [];
+      const published = this.publishedBatches(file);
+      if (!waiting.length && !told.length && !published.length) {
         try { removeFile(this.chatForgetsFile); } catch { /* gone */ }
       } else {
-        writeFileAtomic(this.chatForgetsFile, JSON.stringify({ version: 1, items: waiting, told: told.slice(-MAX_CHAT_FORGETS) }));
+        writeFileAtomic(this.chatForgetsFile, JSON.stringify({
+          version: 1, items: waiting, told: told.slice(-MAX_CHAT_FORGETS), published,
+        }));
       }
       return out;
     }, { timeoutMs: 3000, staleMs: 15_000 });
@@ -898,8 +923,11 @@ export class DiskQueue {
       try {
         const age = Date.now() - fs.statSync(file).mtimeMs;
         if (age > RESULT_KEEP_MS) removeFile(file);
-        // An outcome no hook read in time (it crashed, say): counts only.
-        else if (age > RESULT_QUOTE_GRACE_MS * 30 && readJson(file)?.read !== true) writeFileAtomic(file, JSON.stringify(countsOf(readJson(file) ?? {})));
+        // Expiring quoted words does not deliver the note.
+        else if (age > RESULT_QUOTE_GRACE_MS * 30) {
+          const row = readJson(file);
+          if (row?.sealed) writeFileAtomic(file, JSON.stringify(countsOf(row)));
+        }
       } catch {
         // gone
       }
@@ -943,7 +971,9 @@ function countsOf(result) {
     ...(result.photo_notice ? { photo_notice: result.photo_notice } : {}),
     ...(result.photos > 0 ? { photos: result.photos } : {}),
     ...(whole > 0 ? { whole } : {}), ...(dependents > 0 ? { dependents } : {}), ...(unreadable > 0 ? { unreadable } : {}),
-    ...(reworded > 0 ? { reworded } : {}), ...(Array.isArray(requests) ? { requests } : {}), read: true,
+    ...(reworded > 0 ? { reworded } : {}), ...(Array.isArray(requests) ? { requests } : {}),
+    ended: ['declined', 'expired'].includes(result.ended) ? result.ended : undefined,
+    read: result.read,
   };
 }
 
@@ -976,7 +1006,7 @@ const unreadOf = (job, read) => (job.alone === true || read?.status === 'refused
 // service forgot by itself (`forgets`). Else the same request is sent again later, and the
 // service answers it as before. Returns whether the job is gone.
 async function finish(queue, entry, job, { result = null, forgets = [] } = {}) {
-  const unwritten = await queue.addChatForgets(forgets)
+  const unwritten = await queue.addChatForgets(forgets, job.kind === 'forget' ? null : entry.name)
     ?? (result && queue.writeResult(job.request_id, result));
   if (unwritten) retryLater(queue, entry, job, unwritten, backoffMs(queue.settings, job));
   else removeFile(entry.file);
@@ -987,7 +1017,9 @@ async function finish(queue, entry, job, { result = null, forgets = [] } = {}) {
 // written. Returns whether the job is gone.
 function drop(queue, entry, job, why, status) {
   if (job?.kind === 'forget') {
-    const unwritten = queue.writeResult(job.request_id, job.read === true ? { status: unreadOf(job), requests: [] } : { status: 'failed', code: why.split(' ')[0], ...inChatTag(job) });
+    const unwritten = queue.writeResult(job.request_id, job.read === true
+      ? { status: unreadOf(job), requests: [], ended: job.ended }
+      : { status: 'failed', code: why.split(' ')[0], ...inChatTag(job) });
     if (unwritten && why !== 'unreadable') {
       retryLater(queue, entry, job, unwritten, backoffMs(queue.settings, job));
       return false;
@@ -1098,13 +1130,9 @@ function waitBusy(queue, entry, job, delay) {
   queue.log.debug('busy', { ...jobFields(entry), ms: wait });
 }
 
-// Not sent: the program on the service's port did not prove it holds the
-// token (an older service from before the check, or another program). That
-// uses no attempt, and the time held does not count toward the job's age
-// (heldOf, up to MAX_HELD_MS): the job keeps its place and is sent once the
-// service proves itself (a hook that reaches it makes the job due at once),
-// for example after the user restarts an older service by hand.
-function holdForListener(queue, entry, job, why) {
+// A blocked route costs no attempt. The job keeps its place, and time held
+// does not count toward its age (heldOf, up to MAX_HELD_MS).
+function hold(queue, entry, job, why) {
   const at = Date.now();
   if (Number.isFinite(job.heldAt)) job.heldMs = (Number(job.heldMs) || 0) + Math.max(0, at - job.heldAt);
   job.heldAt = at;
@@ -1127,7 +1155,7 @@ function endHeld(job) {
   delete job.heldAt;
 }
 
-/** The time a job was held back by the listener check, which does not count toward its age (at most MAX_HELD_MS). */
+/** Time held back from delivery, excluded from the job's age up to MAX_HELD_MS. */
 function heldOf(job, now = Date.now()) {
   const open = Number.isFinite(job?.heldAt) ? Math.max(0, now - job.heldAt) : 0;
   return Math.min(MAX_HELD_MS, (Number(job?.heldMs) || 0) + open);
@@ -1216,11 +1244,11 @@ export function queueReport(settings, env) {
       const chat = readJson(path.join(folder, 'chat-forgets.json'))?.items;
       const held = readJson(path.join(folder, 'forgets.json'))?.items;
       const waiting = Array.isArray(held) && held.some(item => {
-        if (item?.ended) return true;
+        if (item?.ended || item?.summary) return true;
         if (typeof item?.requestId !== 'string') return false;
         const file = path.join(folder, 'results', sha16(item.requestId) + '.json');
-        const result = readJson(file);
-        return result && !result.read;
+        // Reading erases private words. Publication removes the pending item.
+        return Boolean(readJson(file));
       });
       if (waiting || (Array.isArray(chat) && chat.length)) {
         count('folder with a reply waiting for its original chat');
@@ -1254,6 +1282,8 @@ export function queueReport(settings, env) {
           count(kind + ' waiting for the original credential');
         } else if (refused && refused === credential) {
           count(kind + ' paused because the service refused the credential');
+        } else if (job.lastFailure === 'private_dataset') {
+          count(kind + ' held here because of a private dataset name');
         } else if (job.unreachableAt) {
           count(kind + ' waiting for the service to answer');
         } else {
@@ -1321,13 +1351,9 @@ async function sleepUntilQueued(queue, entries, ms, signal) {
 
 // A sender can outlive the listener. Use only its own store's live address record.
 function followStore(settings) {
-  if (!settings.store || !settings.localService) return true;
-  const { dataDir, dir, configured } = settings.localService;
-  if (configured) {
-    const home = path.dirname(dir);
-    if (serviceDataDir({ HOME: home, USERPROFILE: home }) !== dataDir) return false;
-  }
-  if (!settings.localService.followsStore) return true;
+  if (!currentStore(settings)) return false;
+  if (!settings.store || !settings.localService?.followsStore) return true;
+  const { dataDir } = settings.localService;
   const token = tokenAgain(settings);
   if (token) settings.token = token;
   const record = recordedAddress(process.env, dataDir, null, { known: settings.url });
@@ -1405,6 +1431,9 @@ export async function runFlusher(settings, log, { signal, maxLifetimeMs = MAX_LI
         if (!handle) return 'busy';
         continue;
       }
+      // Leave every job in place until its service answers or the store changes.
+      if (storeRefusal(settings.localService)
+          && !await healthOk(settings, PROBE_TIMEOUT_MS)) return 'paused';
       if (!settings.redelivery && entries.length > settings.captureQueueMax) {
         capQueue(queue, entries);
         entries = queue.entries();
@@ -1444,10 +1473,17 @@ export async function runFlusher(settings, log, { signal, maxLifetimeMs = MAX_LI
           foreign = true;
           continue;
         }
+        if (data.sending && data.kind !== 'forget') {
+          const file = readJson(queue.chatForgetsFile, { busyThrows: true });
+          if (queue.publishedBatches(file).includes(candidate.name)) {
+            removeFile(candidate.file);
+            continue;
+          }
+        }
         // A saved batch's time held by the spend cap does not age it: the
         // service starts its completion only on a resend after the cap ended.
         const capped = data.accepted ? Number(data.cappedMs) || 0 : 0;
-        // Nor does its time held back by the listener check (heldOf).
+        // Nor does the time a blocked route held it back (heldOf).
         const age = settings.redelivery && Number.isFinite(data.maxAgeMs)
           ? data.maxAgeMs : settings.captureMaxAgeMs;
         const maxAge = data.kind === 'forget' ? forgetKeepMs({ captureMaxAgeMs: age })
@@ -1507,7 +1543,7 @@ export async function runFlusher(settings, log, { signal, maxLifetimeMs = MAX_LI
         }
         if (Number.isFinite(wake)) {
           const wait = wake - now;
-          // A refused token is the user's to correct: a later flusher is given the new one.
+          // A later flusher checks the settings again.
           if (paused > now) return 'paused';
           if (wait > maxWaitMs || now + wait - started > maxLifetimeMs) {
             // A service that could not be reached may answer again: one
@@ -1572,14 +1608,17 @@ export async function runFlusher(settings, log, { signal, maxLifetimeMs = MAX_LI
         if (!busy) endBusy(job);
         if (!read.held) endHeld(job);
         noteReach(queue, job, !(read.status === 'retry' && read.transport));
+        // The service can close a question before it can read the message itself.
+        if (read.ended) job.ended = read.ended;
+        if (read.over) delete job.body.choose_ref;
         if (read.status === 'retry') {
           if (busy) waitBusy(queue, entry, job, read.delay);
-          else if (read.held) holdForListener(queue, entry, job, read.code);
+          else if (read.held) hold(queue, entry, job, read.code);
           else retryOrDrop(queue, entry, job, read.code, read.delay ?? backoffMs(settings, job));
           continue;
         }
         if (read.status === 'auth') {
-          queue.refused();
+          queue.pause(queue.credential);
           log.warnOnce('capture-auth', jobFields(entry));
           retryOrDrop(queue, entry, job, read.code, 0);
           continue;
@@ -1604,7 +1643,7 @@ export async function runFlusher(settings, log, { signal, maxLifetimeMs = MAX_LI
         const status = !answered ? unreadOf(job, read) : read.status === 'requests' ? 'read' : read.status;
         if (!answered) log.warn('unread', { ...jobFields(entry), code: read.code });
         const gone = await finish(queue, entry, job, {
-          result: { status, requests: ids, ...(read.ended ? { ended: read.ended } : {}) },
+          result: { status, requests: ids, ended: job.ended },
           forgets: read.status === 'choose' ? [{ status: 'choose', reference: read.reference, session: job.body.client_session_id }] : [],
         });
         if (gone) log.debug('read', { ...jobFields(entry), count: ids.length });
@@ -1645,7 +1684,7 @@ export async function runFlusher(settings, log, { signal, maxLifetimeMs = MAX_LI
           const stays = stillKeysOf(keyed);
           // What still mentions it is kept (sealed) for a later note too, until that is given.
           const gone = await finish(queue, entry, job, { result: {
-            ...(!waited ? countsOf(keyed) : keyed),
+            ...(!waited ? { ...countsOf(keyed), read: true } : keyed),
             ...(stays.length ? { still: keyed.still, stillKeys: stays, ...(keyed.stillMore ? { stillMore: keyed.stillMore } : {}), read: false } : {}),
           } });
           if (gone) log.debug('forget', {
@@ -1663,10 +1702,10 @@ export async function runFlusher(settings, log, { signal, maxLifetimeMs = MAX_LI
             continue;
           }
           if (busy) waitBusy(queue, entry, job, result.delay);
-          else if (result.held) holdForListener(queue, entry, job, result.code);
+          else if (result.held) hold(queue, entry, job, result.code);
           else retryOrDrop(queue, entry, job, result.code, result.delay ?? backoffMs(settings, job));
         } else if (result.status === 'auth') {
-          queue.refused();
+          queue.pause(queue.credential);
           log.warnOnce('capture-auth', jobFields(entry));
           retryOrDrop(queue, entry, job, result.code, 0);
         } else {
@@ -1681,6 +1720,17 @@ export async function runFlusher(settings, log, { signal, maxLifetimeMs = MAX_LI
       const busy = result.kind === 'retry' && result.why === 'delivery_busy' && !reading;
       if (!busy) endBusy(job);
       if (result.kind !== 'held') endHeld(job);
+      // A local refusal says nothing about connectivity. A probe cannot clear it.
+      if (result.kind === 'held' && result.why === 'private_dataset') {
+        delete job.unreachableAt;
+        delete job.lastContact;
+        if (job.lastFailure !== result.why) {
+          log.warnOnce('held', { ...jobFields(entry), code: result.why });
+        }
+        queue.pause();
+        hold(queue, entry, job, result.why);
+        continue;
+      }
       // Not reached (refused, reset, a network error, a listener that failed
       // its check): the next call that reaches the service makes it due at
       // once (dueAt). Any answer clears it.
@@ -1773,11 +1823,11 @@ export async function runFlusher(settings, log, { signal, maxLifetimeMs = MAX_LI
         if (result.why === 'multi_user_required') {
           log.warnOnce('multi-user', jobFields(entry));
         }
-        holdForListener(queue, entry, job, result.why);
+        hold(queue, entry, job, result.why);
       } else if (result.kind === 'retry') {
         retryOrDrop(queue, entry, job, result.why, result.delay ?? backoffMs(settings, job));
       } else if (result.kind === 'auth') {
-        queue.refused();
+        queue.pause(queue.credential);
         log.warnOnce('capture-auth', { ...jobFields(entry), status: result.status });
         retryLater(queue, entry, job, result.why, 0);
       } else if (result.kind === 'rotate') {

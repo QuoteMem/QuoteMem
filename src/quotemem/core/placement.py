@@ -12,13 +12,16 @@ from __future__ import annotations
 
 from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
-from itertools import groupby
+from itertools import groupby, pairwise
 
+from quotemem.core.forget_left import opens_user_predicate, user_verb, verb_stem
 from quotemem.core.forget_match import about_user, denials, negated
+from quotemem.core.forget_reword import LIST_JOINS
+from quotemem.core.judge_structure import restates_relative
 from quotemem.core.privacy import clause_pieces, clause_words, fact_terms, leads, word_start
 from quotemem.core.recall_agent import request_sentences
 from quotemem.core.relearn import by_user
-from quotemem.core.statement import number_spans, own_token, token_spans, whole_numbers
+from quotemem.core.statement import number_spans, own_token, token_seq, token_spans, whole_numbers
 
 type ByteRanges = tuple[tuple[int, int], ...]
 type Claims = Sequence[tuple[str, Sequence[tuple[int, int]]]]
@@ -67,9 +70,6 @@ class Words:
         self.pieces = [piece for start, end in request_sentences(text)
                        for piece in clause_pieces(text, start, end)]
         self.clauses = [self.within([piece]) for piece in self.pieces]
-        self.begins = [len(text[:word_start(text, start)].encode("utf-8"))
-                       for _, start, _ in self.tokens]
-        """The byte where the word of each token begins, a light first character with it."""
         first = {inside[0] for inside in self.clauses if inside}
         self.lead = list(range(len(self.tokens)))
         """For each token the first of the pronouns and articles that lead up to it."""
@@ -114,11 +114,18 @@ class Words:
         return [(run[0], run[-1]) for picked, group in groupby(inside, key=told) if picked
                 for run in [list(group)]]
 
-    def bytes(self, runs: Sequence[tuple[int, int]], *, lead: bool = False) -> ByteRanges:
-        """The bytes of ``runs`` in text order, with what ``lead``s up to them."""
-        return tuple(sorted((
-            self.places[self.lead[first]][0] if lead else self.begins[first],
-            self.places[last][1]) for first, last in runs))
+    def bytes(
+        self, runs: Sequence[tuple[int, int]], *, lead: bool = False, claim: str = "",
+    ) -> ByteRanges:
+        """The byte ranges of the runs, with their leading words or an attested initial."""
+        def start(first: int, last: int) -> int:
+            if lead:
+                return self.places[self.lead[first]][0]
+            at = self.tokens[first][1]
+            begin = word_start(self.text, at, end=self.tokens[last][2], claim=claim)
+            return self.places[first][0] - len(self.text[begin:at].encode())
+
+        return tuple(sorted((start(first, last), self.places[last][1]) for first, last in runs))
 
 
 @dataclass(frozen=True, slots=True)
@@ -167,6 +174,32 @@ def _window(
                 first := min(latest.values())][0] < best[-1][1] - best[0][0]:
             best = runs[first:at + 1]
     return best
+
+
+def _repeated_verb(words: Words) -> tuple[int, int] | None:
+    """The speaker's opening verb and its single repetition."""
+    if words.denials or not (verb := user_verb(words.text)):
+        return None
+    verbs = [i for i, (word, _, _) in enumerate(words.tokens) if verb_stem(word) == verb]
+    return (verbs[0], verbs[1]) if len(verbs) == 2 else None
+
+
+def _shared_object(words: Words, claim: str) -> int | None:
+    """Find an embedded assertion that repeats the speaker's verb and shares its object."""
+    if about_user(claim) or not (verbs := _repeated_verb(words)):
+        return None
+    tokens, text = words.tokens, words.text
+    first, second = verbs
+    _, low, high = tokens[second]
+    for join in range(first + 2, second - 1):
+        if words.stems[join]:
+            continue
+        _, start, end = tokens[join]
+        obj = text[tokens[first][2]:start]
+        if (clause_words(obj) and clause_words(text[end:low])
+                and restates_relative(claim, text[start:high] + obj + text[high:])):
+            return join
+    return None
 
 
 def place(text: str, claim: str, others: Claims = ()) -> Placement:
@@ -231,12 +264,17 @@ def place(text: str, claim: str, others: Claims = ()) -> Placement:
             words.runs(clause, (told - theirs - kept).__contains__))
         held.extend(words.runs(clause, told.__contains__))
     unknown = [run for _, inside, _ in every for run in words.runs(inside, kept.__contains__)]
+    if len(words.pieces) == 1 and alone and (join := _shared_object(words, claim)) is not None:
+        # Only the second assertion was stated. The first needs its own decision.
+        alone[0] = words.places[join][0], alone[0][1]
+        unknown.append((0, join - 1))
     # "Mia" tells "sister" where another claim says both; a claim without a word here does not.
     elsewhere = frozenset[str]().union(*(other.terms for other, _ in beside if any(
         at not in mine and words.says(other, at) for at in range(len(words.tokens)))))
     return Placement(
-        own=tuple(sorted((*alone, *words.bytes(own)))), shared=words.bytes(shared),
-        apart=words.bytes(apart), unknown=words.bytes(unknown),
+        own=tuple(sorted((*alone, *words.bytes(own, claim=claim)))),
+        shared=words.bytes(shared, claim=claim),
+        apart=words.bytes(apart, claim=claim), unknown=words.bytes(unknown),
         held=words.bytes(held, lead=True),
         missing=says.terms if against else says.terms - found - elsewhere)
 
@@ -263,10 +301,13 @@ def _foreign(
         return set()
     raw = words.text.encode("utf-8")
     texts: list[str] = []
-    for (start, end), _ in telling:
+    for (start, end), told in telling:
         before, clause = raw[:start].decode("utf-8").rstrip(" "), raw[start:end].decode("utf-8")
         within = before and (before[-1].isalnum() or before[-1] in ",;")
-        texts.append(clause if within else clause[:1].lower() + clause[1:])
+        # A repeated predicate can identify a subject even at the start of a sentence.
+        head = token_seq(raw[start:words.places[told[0]][0]].decode())
+        named = len(head) == 2 and opens_user_predicate(claim, head[1], words.tokens[told[0]][0])
+        texts.append(clause if within or named else clause[:1].lower() + clause[1:])
     about = about_user(claim)
     first = next((stems for word, _, _ in token_spans(claim, original=True)
                   if (stems := clause_words(word))), frozenset[str]())
@@ -279,9 +320,19 @@ def _foreign(
     best = max(range(len(telling)), key=lambda at: (
         not about or users[at] is not False, len(words.shown(telling[at][1])),
         users[at] is None, users[at] is False))
-    return {at for i, (_, told) in enumerate(telling) if i != best and (
+    foreign = {at for i, (_, told) in enumerate(telling) if i != best and (
         users[i] is False or users[i] and not about
         and not words.shown(told).isdisjoint(words.shown(telling[best][1]))) for at in told}
+    # The second speaker lists the first speaker's object after their own.
+    if about and foreign and (verbs := _repeated_verb(words)):
+        action, echo = verbs
+        if action in telling[best][1] and echo in foreign:
+            obj = token_seq(raw[words.places[action][1]:telling[best][0][1]].decode())
+            for ((_, end), said), ((start, stop), tail) in pairwise(telling):
+                if (echo in said and raw[end:start].decode().strip().casefold() in LIST_JOINS
+                        and obj == token_seq(raw[start:stop].decode())):
+                    foreign.update(tail)
+    return foreign
 
 
 def denying_more(text: str, runs: Sequence[tuple[int, int]]) -> list[tuple[int, int]]:
@@ -296,7 +347,8 @@ def denying_more(text: str, runs: Sequence[tuple[int, int]]) -> list[tuple[int, 
 def said(text: str, claim: str) -> ByteRanges:
     """The words of ``text`` that ``claim`` says, and nothing between two of them."""
     words, says = Words(text), Says(claim)
-    return words.bytes(words.runs(range(len(words.tokens)), lambda at: words.says(says, at)))
+    runs = words.runs(range(len(words.tokens)), lambda at: words.says(says, at))
+    return words.bytes(runs, claim=claim)
 
 
 def _polarities(text: str, pieces: Sequence[tuple[int, int]]) -> list[bool]:

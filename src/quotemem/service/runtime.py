@@ -64,6 +64,7 @@ from quotemem.api.memory_forget import (
     StatementForgetService,
 )
 from quotemem.api.memory_list import MemoryListing
+from quotemem.core import service_log
 from quotemem.core.add_outcome import AddOutcomeV1
 from quotemem.core.bootstrap import (
     InitializedWorkspace,
@@ -73,7 +74,7 @@ from quotemem.core.bootstrap import (
 )
 from quotemem.core.clock import now_ms
 from quotemem.core.controls import HOOK_CONTROL_FAMILIES, JobValueV1
-from quotemem.core.errors import QuoteMemError
+from quotemem.core.errors import ProviderAway, QuoteMemError
 from quotemem.core.extraction_policy import ExtractionPolicyConfigV2, extraction_pipeline
 from quotemem.core.failure_reason import FailureReason, failure_reason
 from quotemem.core.identity import ContentBindingDigest, scope_id
@@ -122,6 +123,7 @@ from quotemem.service.add_followup import (
     ReadingDispatch,
 )
 from quotemem.service.auth import BenchExactUserAuth
+from quotemem.service.bench_workers import WorkCancellation
 from quotemem.service.chat_forget import ChatForget, ChatForgetOperations, carry_awaited
 from quotemem.service.delivery import DeliveryQueue, ScopedDeliveryQueues
 from quotemem.service.forget_hooks import CONTROL_FAMILIES, HOOKS, HookStore
@@ -143,7 +145,7 @@ from quotemem.service.traffic import JobTraffic
 from quotemem.service.traffic_worker import JobTrafficWorker, TrafficDrainResult
 from quotemem.store.consent_withdrawal import withdrawn_since
 from quotemem.store.erasure_gate import known_gate
-from quotemem.store.owed_adds import settle_owed
+from quotemem.store.owed_adds import owed_key, settle_owed
 from quotemem.store.read_model import StoreReadModel
 from quotemem.store.records_scrub import RecordsScrubRunner
 from quotemem.store.row_cache import (
@@ -281,7 +283,8 @@ class _CallResult:
 def _call(operation: Callable[[], bool | TrafficDrainResult | None]) -> _CallResult:
     try:
         return _CallResult(operation())
-    except BaseException:
+    except BaseException as error:
+        service_log.hidden(error)
         # No raw exception or traceback is stored in the completed Future.
         return _CallResult(failed=True)
 
@@ -335,10 +338,6 @@ class _Reception(AddService):
     """Builds what the user's next Search reads from its changed scope, once an Add is
     stored (``api/bench_search.SearchUseCase.warm``)."""
 
-    @property
-    def owes_forgets(self) -> bool:
-        return self.chat_forget is not None and self.followups is not None
-
     @contextmanager
     def add_reception(self, request: AddRequestV1) -> Iterator[AddDispatch]:
         """The reception's dispatch; an accepting one answers only once its follow-up ran.
@@ -381,10 +380,20 @@ class _Reception(AddService):
         if self.chat_forget is not None:
             # What a deleted user asked before the deletion is never carried out after it.
             received = self.writer.get_row("run", receipt.run_id)
-            forgets = None if received is not None and withdrawn_since(
-                self.writer, received) else self.chat_forget.carry_out(request, budget)
             scope = ScopeV1(scope_kind="user", scope_id=scope_id("user", request.user_id))
-            if self.owes_forgets:
+            try:
+                forgets = None if received is not None and withdrawn_since(
+                    self.writer, received) else self.chat_forget.carry_out(request, budget)
+            except ProviderAway:
+                # A synchronous caller can leave while the saved Add still owes a forget.
+                if (received is not None and self.writer.owes_forgets
+                        and self.followups is not None and not self.followups.working()):
+                    key = owed_key(self.writer, scope, request.session_id, request.request_id)
+                    owed = self.writer.get_control(key)
+                    if owed is not None and owed["value"]["run_id"] == receipt.run_id:
+                        self.followups.start(request, life=received["admitted_consent_epoch"])
+                raise
+            if self.writer.owes_forgets:
                 settle_owed(self.writer, scope, request.session_id, request.request_id)
             if self.early is not None:
                 # Its requests were carried out: they block the user's early parts no more.
@@ -509,6 +518,7 @@ class BenchRuntime:
         self._bootstrap_resources = WorkspaceBootstrapResources()
         self.opening_progress: Callable[[str], None] | None = None
         self.opening_rows: Callable[[int], None] | None = None
+        self.on_move: Callable[[bool, bool], None] | None = None
         self.opening_answer: ProviderAnswer | None = None
         """Makes the opening's provider call (``open_initialized_workspace``'s ``answered``);
         ``agent serve`` asks again while the provider is away."""
@@ -529,6 +539,7 @@ class BenchRuntime:
         self._started = self._withdrawn = self._drained = self._closed = False
         self._abandoned = False
         self._stop_work = threading.Event()
+        self._provider_stop = WorkCancellation()
         self._stage: DrainStage = "listener"
         self._lock = asyncio.Lock()
         self._executor = ThreadPoolExecutor(max_workers=1,
@@ -680,10 +691,12 @@ class BenchRuntime:
                     self._root, self._config, self._environment, client=self._client,
                     owner=self._owner, resources=self._bootstrap_resources,
                     progress=self.opening_progress, row_progress=self.opening_rows,
-                    answered=self.opening_answer,
+                    answered=self.opening_answer, on_move=self.on_move,
                     async_client_factory=self._async_client_factory,
                 ))
             self._workspace = ready
+            if self._config.agent_routed:
+                ready.providers.interrupt_on(self._provider_stop)
             extraction_pointer = ready.writer.get_control("policy:extraction")
             recall_pointer = ready.writer.get_control("policy:recall")
             if extraction_pointer is None or recall_pointer is None:
@@ -704,6 +717,7 @@ class BenchRuntime:
                 recall, RecallPolicyConfigV4,
             ):
                 raise QuoteMemError("service_unhealthy", "Bench retained policy kinds differ")
+            ready.writer.owes_forgets = published and extraction.parameters.chat_forget is not None
             job = ready.writer.bind_bench_job(
                 self._job_id, job_provider_bindings(self._config, extraction), clock=self._clock_ms,
             )
@@ -833,8 +847,7 @@ class BenchRuntime:
                     application.complete, self._search_timeout)
                 self._followups.hold = self._followup_held
                 self._followups.store = self.followup_store
-                # Read before anybody can forget: a forget deletes the words of the Adds
-                # that it overtakes.
+                # Recover the queue in reception order before accepting more work.
                 self._saved_adds = reception.saved_requests()
             # forget (the ForgetService) through the adapter,
             # admitted by the same lifetime as every other request; forget by
@@ -911,7 +924,7 @@ class BenchRuntime:
                         scope.scope_id, now=self._clock_ms()),
                 ),
             )
-            return create_app(
+            app = create_app(
                 application, self._credentials,
                 max_top_k=recall.parameters.max_top_k if interactive is None
                 else min(recall.parameters.max_top_k, interactive.max_top_k),
@@ -940,6 +953,9 @@ class BenchRuntime:
                     add_items=True,
                 ),
             )
+            if ready.accept_location is not None:
+                ready.accept_location()
+            return app
         except BaseException:
             self._lifetime.stop_accepting()
             raise
@@ -1017,7 +1033,7 @@ class BenchRuntime:
             self._series.resume_left()
 
     def stop_work(self) -> None:
-        """Make every later drain a process stop's: it cancels the Add owners' work.
+        """Cancel Add owners and serving provider waits on every later drain.
 
         Call before the first drain. Each owner is durable from its admission and the
         next start resumes it, so the stop waits only for the cancelled invocations to
@@ -1053,15 +1069,11 @@ class BenchRuntime:
         failed = False
         for owner in (self._listener, self._controller):
             if owner is not None:
-                try:
-                    owner.withdraw()
-                except BaseException:
-                    failed = True
-        if self._stop_work.is_set() and self._controller is not None:
-            try:
-                self._controller.interrupt()
-            except BaseException:
-                failed = True
+                failed |= _call(owner.withdraw).failed
+        if self._stop_work.is_set():
+            if self._controller is not None:
+                failed |= _call(self._controller.interrupt).failed
+            failed |= _call(self._provider_stop.cancel).failed
         if failed:
             raise RuntimeError("A serving owner could not acknowledge withdrawal") from None
 

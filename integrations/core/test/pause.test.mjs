@@ -15,11 +15,13 @@ import { checkHistoryAhead, requestHistory } from '../history.mjs';
 import { HookMemory } from '../hooks.mjs';
 import { beginWorker, lifecycleDir, pauseEpoch, shutdownLifecycle } from '../lifecycle.mjs';
 import { writeFileAtomic } from '../lock.mjs';
-import { memoryLog, stubServer, tempDir, testSettings, TOKEN, waitFor } from './helpers.mjs';
+import {
+  HANG_MS, TOKEN, heldStarts, memoryLog, stubServer, tempDir, testSettings, waitFor,
+} from './helpers.mjs';
 
 const command = process.platform === 'win32' ? 'quotemem.exe' : 'quotemem';
 
-async function workspace({ captureQueueMax = 200, lang = 'en_US', url = 'http://127.0.0.1:29939' } = {}) {
+async function workspace({ lang = 'en_US', url = 'http://127.0.0.1:29939', ...overrides } = {}) {
   const home = tempDir('qm-pause-');
   const bin = path.join(home, 'bin');
   fs.mkdirSync(bin);
@@ -29,7 +31,7 @@ async function workspace({ captureQueueMax = 200, lang = 'en_US', url = 'http://
     QUOTEMEM_STATE_DIR: path.join(home, 'plugin'), QUOTEMEM_DATA_DIR: path.join(home, 'store') };
   const dir = lifecycleDir(env);
   const log = memoryLog();
-  const settings = await testSettings(url, env.QUOTEMEM_STATE_DIR, { captureQueueMax, captureMaxAgeMs: 1000 }, env);
+  const settings = await testSettings(url, env.QUOTEMEM_STATE_DIR, overrides, env);
   return {
     home, bin, dir, env, log, settings,
     memory: new HookMemory({ settings, log, host: 'test', env }),
@@ -211,8 +213,22 @@ test('a same-version replacement of the wheel or npm launcher resumes on the nex
   w.env.UV_TOOL_BIN_DIR = path.join(w.home, 'other-bin');
   fs.writeFileSync(path.join(w.bin, command), 'replacement launcher');
   assert.equal(w.epoch(), null);
+  // Simulate a slow start without waiting for the system clock.
+  const starts = heldStarts(t, w.home);
+  Object.assign(w.env, starts.env);
+  starts.hold();
   await save('after', 'The turn after the upgrade.');
-  await waitFor(() => service.of('/memory/add').length === 2, 6000, 'both captured turns sent');
+  const { queue } = w.memory;
+  const jobs = queue.entries();
+  assert.equal(jobs.length, 2);
+  for (const { file } of jobs) {
+    const turn = JSON.parse(fs.readFileSync(file, 'utf8'));
+    turn.created -= 10_000;
+    writeFileAtomic(file, JSON.stringify(turn));
+  }
+  starts.release();
+  await waitFor(() => !queue.flusherStarting(0) && !queue.flusherRunning()
+    && queue.entries().length === 0, HANG_MS, 'the sender to drain the queue and leave');
   assert.deepEqual(service.of('/memory/add').map(({ body }) => body.messages[0].content),
     ['A turn saved during stop.', 'The turn after the upgrade.']);
   assert.equal(JSON.parse(fs.readFileSync(path.join(w.dir, 'lifecycle.json'))).paused, false);
@@ -221,7 +237,7 @@ test('a same-version replacement of the wheel or npm launcher resumes on the nex
 test('only unacknowledged capture counts toward the paused cap, and loss is reported after resume', async (t) => {
   const service = await stubServer({ '/memory/add': () => ({ body: { success: true } }) });
   t.after(() => service.close());
-  const w = await workspace({ url: service.url, captureQueueMax: 1 });
+  const w = await workspace({ url: service.url, captureQueueMax: 1, captureMaxAgeMs: 60_000 });
   await w.stop();
   const add = (turn, created = Date.now()) => buildJobs(w.settings, 'test:quota', turn, turn,
     [{ role: 'user', content: `turn ${turn}`, timestamp: 1_763_500_000_000 }], created)[0];

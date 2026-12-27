@@ -21,6 +21,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
+from quotemem.core.controls import UserDeletionV1
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.query import ScopeV1
 from quotemem.store.cycle_cancel import (
@@ -43,7 +44,9 @@ def is_held(writer: Writer, scope: ScopeV1) -> bool:
                 or reader.pending_privacy(scope.scope_id, limit=1))
 
 
-def withdraw_consent(writer: Writer, scope: ScopeV1, *, now: int) -> int:
+def withdraw_consent(
+    writer: Writer, scope: ScopeV1, *, now: int, deleting: bool = False,
+) -> int:
     """Advance the scope's consent epoch, end its live Add cycle and publish both (the
     module's transaction).
 
@@ -51,6 +54,7 @@ def withdraw_consent(writer: Writer, scope: ScopeV1, *, now: int) -> int:
         writer: The sole Writer; its mutex must not be held by the caller.
         scope: The registered scope whose consent is withdrawn.
         now: Trusted time in epoch milliseconds for the written rows.
+        deleting: Also record the user deletion so a retry keeps the same epoch.
 
     Returns:
         The advanced consent epoch.
@@ -73,6 +77,14 @@ def withdraw_consent(writer: Writer, scope: ScopeV1, *, now: int) -> int:
         if is_held(writer, scope):
             raise QuoteMemError("operation_conflict", "A forget or an erase holds the scope")
         rows: list[RowWrite] = []
+        if deleting and registration["value"]["raw_external_id"] is not None:
+            # A name is needed to resume the remaining steps. A previously erased
+            # user's registration only needs to fence Adds sent since that erasure.
+            marker = f"user_deletion:{scope.scope_id}"
+            if writer.get_control(marker) is not None:
+                return writer.get_counter(key)
+            rows.append(RowWrite("control", writer.materialize_control(
+                marker, UserDeletionV1(begun_ms=now).model_dump(mode="json"), 0, now)))
         for name in ("commit_seq", key):
             previous = writer.get_control(name)
             if previous is None:

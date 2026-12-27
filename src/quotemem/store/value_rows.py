@@ -65,6 +65,14 @@ class Finder(Protocol):
         ...
 
 
+class RowFinder(Finder, Protocol):
+    """A finder that knows which messages labelled a value."""
+
+    def at(self, rows: Sequence[Row], *, body: str = "") -> Finder:
+        """Restrict ambiguous matches to a message or the sources of one revision."""
+        ...
+
+
 # What stands for a value -----------------------------------------------------------------
 def stand(value: str, mark: str, *, padded: bool) -> str:
     """What stands for ``value``: its mark, or a masked run where the mark is longer.
@@ -144,21 +152,24 @@ def runs_of(parts: Sequence[Row]) -> list[list[Row]]:
     return runs
 
 
-def message_after(seal: WithheldSeal, parts: Sequence[Row], finder: Finder) -> list[Row]:
+def message_after(seal: WithheldSeal, parts: Sequence[Row], values: RowFinder) -> list[Row]:
     """The parts of one message that hold a value, without it: their text, the words a hidden
     range keeps sealed, the reviews they carry, the speaker's name and the tool's."""
     changed: list[Row] = []
+    beside = values.at(parts)
     for run in runs_of(parts):
         texts = [restore(seal, part) for part in run]
         first = run[0]["byte_start"]
         cuts = sorted({part["byte_start"] - first for part in run[1:]} | {
             edge - first for part in run for span in part["withheld_spans"]
             for edge in (span["byte_start"], span["byte_end"])})
-        whole = cleared_in_place("".join(texts), finder.find, cuts).encode("utf-8")
+        body = "".join(texts)
+        finder = values.at(parts, body=body) if first == 0 else beside
+        whole = cleared_in_place(body, finder.find, cuts).encode("utf-8")
         for part, text in zip(run, texts, strict=True):
             after = whole[part["byte_start"] - first:part["byte_end"] - first].decode("utf-8")
             row = _with_text(seal, part, text, after)
-            row = _with_words(seal, row, finder)
+            row = _with_words(seal, row, beside)
             if row != part:
                 changed.append(row)
     return changed
@@ -303,14 +314,18 @@ def stone_after(seal: WithheldSeal, row: Row, finder: Finder, tombstone_seq: int
 
 
 # Fingerprints ----------------------------------------------------------------------------
-def digests_gone(kind: str, rows: Sequence[Row], changed: Iterable[Row]) -> set[str]:
-    """The plain digests that leave with the values when ``changed`` takes the place of its
-    rows among ``rows``. A row can hold a value in a name or a keyword alone, and a memory in
-    one of its versions: the digests of the other words stay."""
-    after = {row["object_id"]: row for row in changed}
-    kept = [after.get(row["object_id"], row) for row in rows]
-    return {digest for row in rows for digest in _fingerprints(kind, row)}.difference(
-        digest for row in kept for digest in _fingerprints(kind, row))
+def digests_gone(units: Iterable[tuple[str, Sequence[Row], Iterable[Row]]]) -> set[str]:
+    """The plain digests lost by the whole scope. An ordinary message or a different
+    revision can still have exactly the words that change elsewhere."""
+    before, kept = set[str](), set[str]()
+    for kind, rows, changed in units:
+        after = {row["object_id"]: row for row in changed}
+        for row in rows:
+            replacement = after.get(row["object_id"])
+            if replacement is not None:
+                before.update(_fingerprints(kind, row))
+            kept.update(_fingerprints(kind, replacement or row))
+    return before - kept
 
 
 def _fingerprints(kind: str, row: Mapping[str, Any]) -> tuple[str, ...]:

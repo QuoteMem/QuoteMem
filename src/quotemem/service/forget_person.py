@@ -131,15 +131,20 @@ class StatementPerson(StatementForgetBase):
             for proposal in self._open_proposals(txn, scope):
                 for entry in proposal.naming:
                     bearer = proposal.anchors[entry.anchor_index]
-                    if isinstance(bearer, ExistingChoiceV1) and bearer.entity_id in found:
-                        found[bearer.entity_id].names.add(entry.name)
-                        found[bearer.entity_id].quotes.update(map(_key, proposal.quote_spans))
+                    if isinstance(bearer, ExistingChoiceV1) and (
+                        target := txn.person(bearer.entity_id)
+                    ) in found:
+                        found[target].names.add(entry.name)
+                        found[target].quotes.update(map(_key, proposal.quote_spans))
                 for choice in proposal.anchors:
                     if not isinstance(choice, UnresolvedChoiceV1) or len(choice.candidates) != 1:
                         continue
-                    (entity,) = choice.candidates
+                    (candidate,) = choice.candidates
+                    if not isinstance(candidate, str):
+                        continue
+                    entity = txn.person(candidate)
                     written = written_name(choice.mention)
-                    if (not isinstance(entity, str) or entity not in found or written is None
+                    if (entity not in found or written is None
                             or not writes_near(written, sorted(found[entity].names))):
                         continue
                     record, spelled = found[entity], name_norm(written)
@@ -167,7 +172,11 @@ class StatementPerson(StatementForgetBase):
                 continue
             versions = [head] if heads or head["previous_revision_id"] is None else list(
                 txn.pages(RevisionRows(memory_id=item["object_id"])))
+            # A person decision carries the same words and support with corrected owners.
+            rebound = {v["previous_revision_id"] for v in versions if v["reason_code"] == "person"}
             for version in versions:
+                if version["object_id"] in rebound:
+                    continue
                 snapshot = MemorySnapshotV2.model_validate(version["snapshot"])
                 if not snapshot.erased:
                     yield item["object_id"], snapshot

@@ -2,7 +2,7 @@
 
 A store is bound to the absolute path of its ``memory.db``: HeavenBase's workspace registry
 (``hb-system.db``, table ``sys_registry_state``, row ``system-workspaces``) records the
-database route, and the store refuses to open at any other path. A restore into another
+database route, and offline commands require that path. A restore into another
 folder rewrites exactly that route: the row is decoded and verified with HeavenBase's own
 registry codec, the one workspace's ``sqlite`` route that ends in
 ``/workspace/memory.db`` is replaced, and the row is written back with the next revision

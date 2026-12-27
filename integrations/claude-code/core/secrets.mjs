@@ -14,8 +14,8 @@
 // owners/<owner>/secrets.json (whose it is, since when, and the files of
 // contextFiles) in its state folder and leaves what it sends, keeps and gives
 // back for that owner as written (redactFor). An answer without the header
-// removes the file in every state folder of this computer, and without the
-// file both kinds are replaced. Only a service on this computer that passed the
+// moves the file to a private cleanup receipt until the owner's files are clean.
+// Without secrets.json both kinds are replaced. Only a service on this computer that passed the
 // listener check counts. Every request whose content was not redacted says so
 // with the same header, and carries `x-quotemem-value-salt`: the key of the
 // digests the service returns of the values a forget removed
@@ -39,10 +39,13 @@ import { createHmac, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { removeFile } from './files.mjs';
+import { checkParents, removeFile } from './files.mjs';
 import { ownerKey } from './capture.mjs';
 import { namesIn, stateFolders } from './folders.mjs';
-import { readJson, releaseLock, tryLock, writeFileAtomic } from './lock.mjs';
+import {
+  createWhole, flushFolder, lockHeld, readJson, releaseLock, renameOver, tryLock, waitLock,
+  tempTarget, writeFileAtomic,
+} from './lock.mjs';
 import { onThisComputer, sameService } from './listener.mjs';
 import { MARKS, REDACT_MARGIN, headOf, matchTokens, normalizeValue, redactText } from './redact.mjs';
 
@@ -58,19 +61,24 @@ export const secretsFile = (settings) => ownerFile(settings, 'secrets.json');
 
 // The files that agents of this owner read their context from: this agent's, and the ones
 // written while the service keeps privacy data, by any agent and under any earlier setting.
-function contextFiles(settings) {
-  const known = readJson(secretsFile(settings))?.contextFiles ?? [];
+function contextFiles(settings, records = [readJson(secretsFile(settings))]) {
+  const known = records.flatMap((record) => record?.contextFiles ?? []);
   return [...new Set([...known, settings.contextFile])].filter(Boolean);
+}
+
+function permission(settings) {
+  if (!settings?.stateDir || !onThisComputer(settings.url)) return null;
+  try {
+    const record = JSON.parse(fs.readFileSync(secretsFile(settings), 'utf8'));
+    return record?.kept === true ? record : null;
+  } catch {
+    return null;
+  }
 }
 
 /** Whether the service of this owner keeps privacy data, as its last answer said. */
 export function keepsSecrets(settings) {
-  if (!settings?.stateDir || !onThisComputer(settings.url)) return false;
-  try {
-    return JSON.parse(fs.readFileSync(secretsFile(settings), 'utf8'))?.kept === true;
-  } catch {
-    return false;
-  }
+  return Boolean(permission(settings));
 }
 
 const asWritten = (text) => ({ text: String(text ?? ''), secretOnly: false, kinds: [] });
@@ -106,7 +114,8 @@ export function redactHead(settings, text, max, margin = REDACT_MARGIN) {
 // The fields of a request that name something and say nothing: ids, digests and
 // handles, which must arrive as they are. Every other string is words.
 export const NAMES = new Set([
-  'user_id', 'session_id', 'client_session_id', 'request_id', 'turn_key', 'forget_turn_key', 'request_key',
+  'user_id', 'session_id', 'client_session_id', 'request_id', 'turn_key', 'previous_turn_key',
+  'forget_turn_key', 'request_key',
   'choose_ref', 'progress', 'conversation', 'cursor', 'memory_id', 'revision_id', 'expected_revision_id',
   'expected_content_hash', 'evidence_id', 'selection', 'reword', 'bundled', 'plan_binding', 'admission',
   'span_intent', 'intent_key', 'match_key', 'replay_session_id', 'replay_add_id',
@@ -130,7 +139,10 @@ export function leaving(body) {
     if (!value || typeof value !== 'object') return value;
     return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, without(item, key)]));
   };
-  return { body: without(body, ''), kinds: [...kinds] };
+  const sent = without(body, '');
+  // A queued read can outlive the local connection that supplied its predecessor.
+  if (sent && typeof sent === 'object') delete sent.previous_turn_key;
+  return { body: sent, kinds: [...kinds] };
 }
 
 // The person is told once, for a service at the address of another computer,
@@ -169,9 +181,70 @@ export function takeLeftOut(settings) {
   }
 }
 
-// When this process last looked for files of other plugins that Off has to clean, by service.
-const lookedAt = new Map();
-const LOOK_AGAIN_MS = 60_000;
+// Each update has its own name. A cleaner can retire only the records it read.
+const pendingFile = (dir, kind) =>
+  path.join(dir, `${kind}-${randomBytes(16).toString('hex')}.json`);
+
+// A failed scan must leave pending cleanup in place.
+function entries(dir) {
+  try {
+    return fs.readdirSync(dir);
+  } catch (error) {
+    if (error.code === 'ENOENT') return [];
+    throw error;
+  }
+}
+
+function pending(dir, kind, files = entries(dir)) {
+  return files.filter(name => name.startsWith(kind + '-')
+    && /^[a-f0-9]{32}\.json$/.test(name.slice(kind.length + 1)))
+    .map(name => path.join(dir, name));
+}
+
+// Off removes the ticket first. A writer past its last check loses the rename source.
+function cancelKeep(ticket) {
+  try { removeFile(ticket); } finally { removeFile(ticket + '.ready'); }
+}
+
+// Only a new permission or a new path needs to publish a record.
+function hearKeep(settings) {
+  const { url, userId, store, contextFile } = settings;
+  const file = secretsFile(settings);
+  const seen = readJson(file, { busyThrows: true });
+  if (seen?.kept && seen.url === url
+      && (!contextFile || seen.contextFiles?.includes(contextFile))) return;
+  checkParents(file);
+  const dir = path.dirname(file);
+  const ticket = pendingFile(dir, 'keep');
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  createWhole(ticket, JSON.stringify({ url, userId, store }), { flush: false });
+  let lock;
+  let revoked = false;
+  try {
+    lock = waitLock(`${file}.lock`);
+    if (!lock || !fs.existsSync(ticket)) return;
+    const known = readJson(file, { busyThrows: true });
+    // Off came after this process read the permission it wants to extend.
+    if (seen && !known) return;
+    const records = known ? [known] : pending(dir, 'off')
+      .map((receipt) => readJson(receipt, { busyThrows: true }));
+    const ready = ticket + '.ready';
+    createWhole(ready, JSON.stringify({
+      kept: true, at: known?.at ?? Date.now(), url, userId, store,
+      contextFiles: contextFiles(settings, records),
+    }));
+    if (fs.existsSync(ticket)) {
+      renameOver(ready, file);
+      flushFolder(dir);
+      revoked = !fs.existsSync(ticket);
+    }
+  } finally {
+    releaseLock(lock);
+    cancelKeep(ticket);
+  }
+  // Off took the ticket but not the prepared file, which Windows can hold for a moment.
+  if (revoked && keepsSecrets(settings)) heardOff(settings);
+}
 
 /**
  * Note one successful answer of a checked service: its header says whether it
@@ -181,42 +254,94 @@ const LOOK_AGAIN_MS = 60_000;
  */
 export function noteSecrets(settings, value) {
   if (!settings?.stateDir || !onThisComputer(settings.url)) return;
-  const { url, userId, store } = settings;
   try {
-    if (String(value ?? '').toLowerCase() === 'kept') {
-      removeFile(ownerFile(settings, 'off.json'));
-      const known = readJson(secretsFile(settings));
-      const contexts = contextFiles(settings);
-      if (known?.url !== url || contexts.length > (known.contextFiles?.length ?? 0)) {
-        writeFileAtomic(secretsFile(settings), `${JSON.stringify({
-          kept: true, at: known?.at ?? Date.now(), url, userId, store, contextFiles: contexts,
-        })}\n`);
-      }
-    } else if (heardOff(settings)
-      || Date.now() - (lookedAt.get(store ?? url) ?? 0) > LOOK_AGAIN_MS) {
-      lookedAt.set(store ?? url, Date.now());
-      for (const other of keptOwners(settings)) heardOff(other);
+    if (String(value ?? '').toLowerCase() === 'kept') return hearKeep(settings);
+    heardOff(settings);
+    // Another process can register a new owner between consecutive answers.
+    for (const other of keptOwners(settings)) {
+      if (secretsFile(other) !== secretsFile(settings)) heardOff(other);
     }
   } catch {
-    // The plugin keeps redacting: the safe side.
+    // A later answer retries outstanding cleanup.
   }
 }
 
-// Off for one owner of one state folder. Whether its files could hold privacy data until now.
-function heardOff(settings) {
-  const cleaned = ownerFile(settings, 'off.json');
-  const wasKept = keepsSecrets(settings);
-  const contexts = contextFiles(settings);
-  removeFile(secretsFile(settings));
-  if ((wasKept || !fs.existsSync(cleaned)) && rewriteOwner(settings, null, contexts).complete) writeFileAtomic(cleaned, '{}\n');
-  return wasKept;
+// A failed rename still revokes Keep. Save the paths before unlinking if the disk allows.
+function revoke(file, receipt) {
+  try {
+    renameOver(file, receipt);
+    return null;
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+  }
+  let lock;
+  try { lock = tryLock(`${file}.lock`); } catch { /* a full disk still permits removal */ }
+  try {
+    const record = readJson(file);
+    let fallback;
+    if (record) {
+      try { createWhole(receipt, JSON.stringify(record)); } catch { fallback = record; }
+    }
+    removeFile(file);
+    return fallback;
+  } finally {
+    releaseLock(lock);
+  }
 }
 
-// The owners, in every state folder of this computer, whose files keep privacy data for this service.
-function keptOwners({ stateDir, url, store }) {
-  return stateFolders(stateDir, process.env).flatMap((dir) => namesIn(path.join(dir, 'owners'))
-    .map((name) => ({ ...readJson(path.join(dir, 'owners', name, 'secrets.json')), stateDir: dir }))
-    .filter((owner) => store && owner.store ? owner.store === store : sameService(owner.url, url)));
+// Cancel earlier publishers before revoking permission. Keep paths until all are clean.
+function heardOff(settings) {
+  const file = secretsFile(settings);
+  const dir = path.dirname(file);
+  const off = path.join(dir, 'off.json');
+  try {
+    checkParents(file);
+    let fallback;
+    try {
+      for (const ticket of pending(dir, 'keep')) cancelKeep(ticket);
+    } finally {
+      fallback = revoke(file, pendingFile(dir, 'off'));
+    }
+    const receipts = pending(dir, 'off');
+    const records = receipts.map((receipt) => readJson(receipt, { busyThrows: true }));
+    if (fallback) records.push(fallback);
+    if (!records.length && readJson(off)) return;
+    const contexts = contextFiles(settings, records);
+    const { complete } = rewriteOwner(settings, null, contexts);
+    if (records.includes(null)) return;
+    if (!complete) {
+      if (!fallback && receipts.length <= 1) return;
+      // Repeated switches during a busy write need only one copy of the paths.
+      const merged = { ...records[0], contextFiles: contexts };
+      createWhole(pendingFile(dir, 'off'), JSON.stringify(merged));
+    }
+    for (const receipt of receipts) removeFile(receipt);
+    if (complete) writeFileAtomic(off, '{}\n');
+  } catch {
+    // Keep cleaning the other owners.
+  }
+}
+
+// A ticket can disappear when its writer publishes. Read the permission after it.
+function* keptOwners({ stateDir, url, store }) {
+  for (const dir of stateFolders(stateDir, process.env)) {
+    const owners = path.join(dir, 'owners');
+    for (const name of namesIn(owners)) {
+      const owner = path.join(owners, name);
+      const files = namesIn(owner);
+      const writers = pending(owner, 'keep', files);
+      const receipts = pending(owner, 'off', files);
+      if (files.length && !writers.length && !receipts.length && !files.includes('secrets.json')) {
+        continue;
+      }
+      const record = writers.map(file => readJson(file)).find(Boolean)
+        ?? readJson(path.join(owner, 'secrets.json'))
+        ?? receipts.map(file => readJson(file)).find(Boolean);
+      if (!record) continue;
+      const same = store && record.store ? record.store === store : sameService(record.url, url);
+      if (same) yield { ...record, stateDir: dir };
+    }
+  }
 }
 
 /** This state folder's salt for forgotten value digests (64 hex), made once. */
@@ -355,8 +480,6 @@ export function hideUnsent(job) {
 // chats, the replies and digests kept for Cursor, and what is still to send.
 export const WORD_FOLDERS = ['sessions', 'replies', 'digests', 'queue'];
 const WORDS_LOCK_STALE_MS = 15_000;
-// A file of words, or the copy writeFileAtomic writes beside it first.
-const WORDS_FILE = /^(.+\.json)(\.[0-9a-f]{8}\.tmp)?$/;
 
 /** The lock of a file of words. The replies of one chat share one. */
 export function wordsLock(file) {
@@ -373,7 +496,10 @@ function hideFile(file, data) {
   }
   maskLeaves(data, hideWords);
   // The last message is sealed: it stays only when it held none (HookMemory.keepLast).
-  if (data.lastSafe !== true) delete data.lastUser;
+  if (data.lastSafe !== true) {
+    delete data.lastUser;
+    delete data.lastReadKey;
+  }
 }
 
 /**
@@ -392,8 +518,13 @@ export function writeWords(settings, file, data) {
 
 // Rewrite a file of plain text. Whether it changed.
 function rewriteText(file, mask) {
-  if (!fs.existsSync(file)) return false;
-  const text = fs.readFileSync(file, 'utf8');
+  let text;
+  try {
+    text = fs.readFileSync(file, 'utf8');
+  } catch (error) {
+    if (error.code === 'ENOENT') return false;
+    throw error;
+  }
   const clean = mask(text);
   if (clean === text) return false;
   writeFileAtomic(file, clean);
@@ -402,10 +533,23 @@ function rewriteText(file, mask) {
 
 const hideText = (text) => redactText(text).text;
 
+// A path must be visible to cleanup before it can hold private context.
+function keepsContext(settings) {
+  const files = permission(settings)?.contextFiles;
+  return Array.isArray(files) && files.includes(settings.contextFile);
+}
+
 /** Write the file an agent reads its context from (goose), under the rule of writeWords. */
 export function writeContext(settings, text) {
-  writeFileAtomic(settings.contextFile, text);
-  if (!keepsSecrets(settings)) rewriteText(settings.contextFile, hideText);
+  const file = settings.contextFile;
+  const lock = keepsContext(settings) && waitLock(ownerFile(settings, 'context.lock'));
+  try {
+    if (!lock || !keepsContext(settings)) return writeFileAtomic(file, hideText(text));
+    writeFileAtomic(file, text);
+    if (!keepsContext(settings)) rewriteText(file, hideText);
+  } finally {
+    releaseLock(lock);
+  }
 }
 
 // The names of the files of words in `dir` by the lock that guards them. A lock
@@ -414,18 +558,19 @@ export function writeContext(settings, text) {
 function guarded(dir, names) {
   const guards = new Map();
   for (const name of names) {
-    const file = WORDS_FILE.exec(name)?.[1];
-    if (!file && !name.endsWith('.lock')) continue;
-    const guard = file ? wordsLock(path.join(dir, file)) : path.join(dir, name);
+    const file = tempTarget(name) ?? name;
+    const words = file.endsWith('.json');
+    if (!words && !name.endsWith('.lock')) continue;
+    const guard = words ? wordsLock(path.join(dir, file)) : path.join(dir, name);
     if (!guards.has(guard)) guards.set(guard, []);
-    if (file) guards.get(guard).push(name);
+    if (words) guards.get(guard).push(name);
   }
   return guards;
 }
 
 // Rewrite one file of words of `owner`, whose lock is held. Whether it changed.
 function rewriteFile(file, owner, forgotten) {
-  const data = file.endsWith('.done.json') ? null : readJson(file);
+  const data = file.endsWith('.done.json') ? null : readJson(file, { busyThrows: true });
   if (!data) return false;
   if (path.basename(path.dirname(file)) === 'queue') {
     if (data.sending || data.maybeSent || data.accepted) return false;
@@ -435,6 +580,7 @@ function rewriteFile(file, owner, forgotten) {
   const original = JSON.stringify(data);
   if (forgotten) {
     delete data.lastUser;
+    delete data.lastReadKey;
     maskLeaves(data, forgotten);
   } else {
     hideFile(file, data);
@@ -447,8 +593,16 @@ function rewriteFile(file, owner, forgotten) {
 
 function rewriteOwner(settings, forgotten, contexts = contextFiles(settings)) {
   const owner = ownerKey(settings.url, settings.userId, settings.store);
-  let changed = contexts.filter((file) => rewriteText(file, forgotten ?? hideText)).length;
-  let complete = true;
+  let changed = 0;
+  // A writer may still publish a file after this pass has read it.
+  let complete = !contexts.length || !lockHeld(ownerFile(settings, 'context.lock'));
+  for (const file of contexts) {
+    try {
+      if (rewriteText(file, forgotten ?? hideText)) changed += 1;
+    } catch {
+      complete = false;
+    }
+  }
   for (const folder of WORD_FOLDERS) {
     const dir = path.join(settings.stateDir, folder);
     let names;

@@ -370,15 +370,11 @@
   function trustText(m) {
     return quotedFrom(m) || (m && m.trust ? labelOf("trust.", m.trust) : "");
   }
-  function sensitiveClasses(m) { return listOf(m && m.sensitivity).filter(function (x) { return typeof x === "string"; }); }
-  function isSensitive(m) {
-    return sensitiveClasses(m).length > 0 || (!!m && typeof m.security_level === "string" && m.security_level !== "internal");
-  }
   function basisText(m) {
     return listOf(m && m.sensitivity_basis).map(function (b) { return labelOf("basis.", b); }).join(" · ");
   }
   function sensitivityText(m) {
-    var parts = sensitiveClasses(m).map(function (c) { return labelOf("sens.", c); });
+    var parts = QM.sensitiveClasses(m).map(function (c) { return labelOf("sens.", c); });
     if (m && typeof m.security_level === "string" && m.security_level !== "internal") { parts.unshift(labelOf("security.", m.security_level)); }
     return parts.join(" · ");
   }
@@ -1391,7 +1387,7 @@
       }
       case "links": text = linksText(m); return text ? el("span.cell-text.cell-links", { text: text, title: text }) : null;
       case "sensitivity":
-        if (!isSensitive(m)) { return null; }
+        if (!QM.isSensitive(m)) { return null; }
         text = sensitivityText(m);
         return el("span.cell-lock", { title: text }, icon("lock", "icon-sm"), el("span", { text: text }));
       case "importance": {
@@ -2374,7 +2370,9 @@
     ]);
     if (trustGrid) { trust.appendChild(trustGrid); out.push(trust); }
     var sens = fieldSection("lock", "drawer.sensitivity");
-    var classes = sensitiveClasses(m).map(function (c) { return labelOf("sens.", c); }).join(" · ");
+    var classes = QM.sensitiveClasses(m).map(function (c) {
+      return labelOf("sens.", c);
+    }).join(" · ");
     sens.appendChild(fieldGrid([
       ["fields.security", labelOf("security.", m.security_level) || t("security.internal")],
       ["fields.classes", classes || t("fields.not_sensitive")],
@@ -3055,26 +3053,77 @@
     dialog.body.appendChild(list);
   }
 
-  /* Memories that can still be read and mention what was forgotten: named by the service,
-     kept because nobody asked for them. Each opens, and can be forgotten by its own plan; its
-     result lists the others again (`still`). */
-  function stillMentioned(answer, close) {
-    var rows = listOf(answer && answer.still_mentions).filter(function (m) {
-      return m && typeof m.memory_id === "string" && typeof m.statement === "string" && m.statement.trim();
+  /* An unavailable listing leaves IDs to retry, without words or actions. */
+  function mentionIds(ids) {
+    return ids.map(function (id) { return { memory_id: id }; });
+  }
+
+  async function listedMentions(user, ids) {
+    var gen = QM.state.memoryGen;
+    try {
+      var page = await QM.api.memories({
+        user_id: user, status: "all", memory_ids: ids, limit: ids.length
+      });
+      if (user !== QM.state.user || QM.state.ended || gen !== QM.state.memoryGen ||
+          !Array.isArray(page.memories)) { return mentionIds(ids); }
+      var found = new Map();
+      page.memories.forEach(function (m) { if (m) { found.set(m.memory_id, m); } });
+      return ids.map(function (id) { return found.get(id); }).filter(Boolean);
+    } catch (_) { return mentionIds(ids); }
+  }
+
+  /* A second forget can also account for others from the first result, even by count. */
+  function unreportedMentions(ids, asked, confirmation, res) {
+    var account = res.account || {};
+    var told = new Set(asked.concat(listOf(confirmation && confirmation.reword),
+      listOf(account.gone), listOf(account.reworded)));
+    listOf(res.affected).concat(listOf(res.outcomes), listOf(res.still_mentions))
+      .forEach(function (m) { if (m) { told.add(m.memory_id); } });
+    var heads = listOf(account.left).concat(listOf(account.kept)).filter(function (r) {
+      return r && r.surface === "memory_head" && r.row_ref;
     });
-    if (!rows.length) { return null; }
-    var more = answer.still_mentions_more;
-    return el("div.forget-still", el("div.group-title", { text: t("forget.still") }), el("p.small.muted", { text: t("forget.still_line") }),
+    if (res.still_mentions_more && !heads.length) { return []; }
+    heads.forEach(function (r) { told.add(r.row_ref); });
+    return ids.filter(function (id) { return !told.has(id); });
+  }
+
+  /* Each mention opens by ID and can be forgotten with its own plan. */
+  function stillMentioned(answer, close) {
+    var user = QM.state.user, gen = QM.state.memoryGen;
+    var mentions = QM.forgetMentions(answer);
+    var rows = mentions.rows.filter(function (m) {
+      return typeof m.statement === "string" && m.statement.trim();
+    });
+    var more = mentions.note ? el("p.small.muted", { text: mentions.note }) : null;
+    if (!rows.length) { return more; }
+    var picking = false;
+    async function forgetToo(m) {
+      if (picking || user !== QM.state.user || QM.state.ended) { return; }
+      picking = true;
+      if (gen !== QM.state.memoryGen) {
+        var now = await listedMentions(user, [m.memory_id]);
+        if (!box.isConnected || user !== QM.state.user || QM.state.ended) { return; }
+        m = QM.forgetMentions({ still_mentions: now }).rows[0];
+      }
+      close();
+      if (!m || !m.statement) { QM.toast("info", t("memories.changed_selection")); return; }
+      QM.openForget({ memory_id: m.memory_id, statement: m.statement,
+        still: mentions.rows.map(function (row) { return row.memory_id; }) });
+    }
+    var box = el("div.forget-still", el("div.group-title", { text: t("forget.still") }),
+      el("p.small.muted", { text: t("forget.still_line") }),
       el("div.items", rows.map(function (m) {
         return el("div.item", el("span.item-icon.ink", icon("info")),
-          el("button.item-mem.forget-still-open", { type: "button", on: { click: function () { close(); QM.openMemory(m.memory_id, { memory_id: m.memory_id, statement: m.statement }); } } },
-            el("span.item-mem-text", { text: m.statement }), icon("chevron", "icon-sm")),
-          el("button.btn.btn-ghost.btn-sm", { type: "button", "aria-label": t("forget.too_named", { statement: m.statement }), on: { click: function () {
+          el("button.item-mem.forget-still-open", { type: "button", on: { click: function () {
             close();
-            QM.openForget({ memory_id: m.memory_id, statement: m.statement, still: rows.filter(function (other) { return other !== m; }) });
-          } } }, el("span", { text: t("forget.too") })));
-      })),
-      typeof more === "number" && more > 0 ? el("p.small.muted", { text: t("forget.still_more", { n: more }) }) : null);
+            if (user === QM.state.user && !QM.state.ended) { QM.openMemory(m.memory_id); }
+          } } },
+            el("span.item-mem-text", { text: m.statement }), icon("chevron", "icon-sm")),
+          el("button.btn.btn-ghost.btn-sm", { type: "button",
+            "aria-label": t("forget.too_named", { statement: m.statement }),
+            on: { click: function () { forgetToo(m); } } }, el("span", { text: t("forget.too") })));
+      })), more);
+    return box;
   }
 
   /* How a forget ended: "done", "whole", "whole_check" or "partly" (forgetResult), or
@@ -3087,9 +3136,11 @@
     var title = whole ? "forget.whole_title" : ok ? "forget.done" : state === "unfinished" ? "forget.unfinished" : "forget.incomplete";
     var line = answer && answer.line ? answer.line : state === "whole_check" ? "forget.whole_check_line" : ok ? "forget.done_line"
       : QM.forgetReason(answer) ? QM.forgetReason(answer) : state === "unfinished" ? "forget.unfinished_line" : rest ? "forget.rest_" + rest : "forget.incomplete_line";
-    var said = { state: state, line: line, search: answer && answer.account && answer.account.search,
-      still: listOf(answer && answer.still_mentions).map(function (m) { return m && m.memory_id; }).filter(Boolean),
-      more: answer && answer.still_mentions_more };
+    var account = answer && answer.account, mentions = QM.forgetMentions(answer);
+    var said = { state: state, line: line, search: account && account.search,
+      unplaced: account && account.unplaced, outcome: account && account.state,
+      still: mentions.rows.map(function (m) { return m.memory_id; }).filter(Boolean),
+      more: mentions.more };
     return el("div.result-head", { role: state === "unfinished" ? "status" : null, "data-forgot": JSON.stringify(said) },
       el("div.result-badge" + (ok ? "" : ".warn"), icon(ok ? "check" : "alert")),
       el("div", el("div.result-title", { text: t(title) }),
@@ -3110,23 +3161,29 @@
     var gone = targets.length ? targets.every(function (o) {
       return o && (o.outcome === "verified" || o.outcome === "taken_whole");
     }) : res.receipt && res.receipt.status === "verified";
-    return gone && (rest === "messages" || rest && listOf(res.still_mentions).length) ? rest : null;
+    if (!gone || !rest) { return null; }
+    return rest === "messages" || QM.forgetMentions(res).rows.length ? rest : null;
   }
   QM.showForgotten = function (kept) {
     var said = JSON.parse(kept), user = QM.state.user;
-    var answer = { still_mentions: said.still.map(function (id) { return { memory_id: id }; }), still_mentions_more: said.more,
-      line: said.line, account: { search: said.search } };
+    var answer = { still_mentions_more: said.more,
+      line: said.line,
+      account: { search: said.search, unplaced: said.unplaced, state: said.outcome } };
     var d = QM.dialog({ title: t("forget.title"), icon: "eraser", tone: "danger", wide: true });
-    d.body.appendChild(forgotHead(said.state, answer));
-    if (said.state !== "unfinished") { d.body.appendChild(el("p.tiny.muted", { text: t("forget.not_covered") })); }
-    d.footer.appendChild(el("button.btn.btn-primary", { type: "button", autofocus: true, on: { click: function () { d.close(); } } }, el("span", { text: t("common.done") })));
-    if (!said.still.length) { return; }
-    QM.api.memories({ user_id: user, status: "all", memory_ids: said.still, limit: said.still.length }).then(function (data) {
-      if (!d.body.isConnected || user !== QM.state.user) { return; }
-      answer.still_mentions = data.memories;
+    d.footer.appendChild(el("button.btn.btn-primary", { type: "button", autofocus: true,
+      on: { click: function () { d.close(); } } }, el("span", { text: t("common.done") })));
+    function show(rows) {
+      if (!d.body.isConnected || user !== QM.state.user || QM.state.ended) { return; }
+      answer.still_mentions = rows;
+      QM.clear(d.body).appendChild(forgotHead(said.state, answer));
       var still = stillMentioned(answer, function () { d.close(); });
-      if (still) { d.body.insertBefore(still, d.body.lastChild); }
-    }, function () { /* the result itself is shown */ });
+      if (still) { d.body.appendChild(still); }
+      if (said.state !== "unfinished") {
+        d.body.appendChild(el("p.tiny.muted", { text: t("forget.not_covered") }));
+      }
+    }
+    show(mentionIds(said.still));
+    if (said.still.length) { listedMentions(user, said.still).then(show); }
   };
 
   QM.openDelete = function (target) {
@@ -3229,6 +3286,22 @@
        `button`, with the dialog's text still at its top. */
     function goOnFrom(button) { button.focus({ preventScroll: true }); }
 
+    /* Only the open statement dialog still has the user's original request. */
+    function offerContinuation(answer) {
+      var search = answer && answer.account && answer.account.search;
+      if (target || deleting || !search || !search.near || !area.value.trim()) { return; }
+      var button = el("button.btn.btn-secondary.continue-search", {
+        type: "button", text: t("forget.continue_search"), on: { click: function () {
+          if (button.disabled || !current()) { return; }
+          button.disabled = true;
+          revised = confirming = settled = false;
+          shownPlan = null;
+          prepare();
+        } }
+      });
+      d.footer.appendChild(button);
+    }
+
     function failed(error, line) {
       QM.clear(d.body); QM.clear(d.footer);
       if (rows && error.code === "revision_changed") {
@@ -3252,6 +3325,7 @@
 
     function notOffered(plan) {
       return el("div", QM.notOffered(plan).map(function (left) {
+        if (left.countOnly) { return el("p.small.muted", { text: left.statements[0] }); }
         return group(left.key, "info", "ink", left.statements.map(function (text) { return { text: text }; }));
       }));
     }
@@ -3394,6 +3468,8 @@
         d.body.appendChild(el("p.note", { text: t("forget.series", { total: plan.continuing }) }));
       }
       if (plan && QM.memoryPhotos) { QM.memoryPhotos.report(d.body, plan); }
+      var mentions = QM.forgetMentions(plan);
+      if (mentions.note) { d.body.appendChild(el("p.small.muted", { text: mentions.note })); }
       if (!plan || plan.status === "nothing_matched" || !plan.confirmation) {
         var notice = plan && QM.forgetNotice(plan);
         var which = plan && plan.status === "which_one";
@@ -3413,12 +3489,13 @@
           d.body.appendChild(el("div.note.note-hl", icon("info"), el("span", { text: t("forget.earlier_in_chat") })));
         }
         var closeOnly = byId || prepared;
+        if (plan && plan.status === "nothing_matched") { offerContinuation(plan); }
         d.footer.appendChild(el("button.btn.btn-ghost", { type: "button", on: { click: function () { if (closeOnly) { d.close(); } else { ask(); } } } }, el("span", { text: t(closeOnly ? "common.close" : "forget.try_other") })));
         goOnFrom(d.footer.lastChild);
         return;
       }
       var goes = [], extra = [], sentences = [], affected = [], stays = [];
-      listOf(plan.still_mentions).forEach(function (m) {
+      mentions.rows.forEach(function (m) {
         stays.push({ text: m.statement, sub: t("forget.mentions_detail") });
       });
       if (byId) {
@@ -3571,8 +3648,7 @@
           }
           return;
         }
-        d.setBusy(false);
-        finished(receipt(res, confirmation).ok);
+        receipt(res, confirmation);
       }, function (error) {
         d.setBusy(false);
         /* It waits, or no answer came, or the service says so: part of it may be done. */
@@ -3632,13 +3708,33 @@
       QM.refreshOverview();
     }
 
-    /* The result of a confirmed forget, read with forgetResult against what it was asked to
-       forget; returns that reading. */
-    function receipt(res, confirmation) {
+    /* A replay has no confirmation. Only a new write triggers a page refresh. */
+    async function receipt(res, confirmation) {
+      var asked = listOf(confirmation && confirmation.targets)
+        .concat(listOf(confirmation && confirmation.memory_ids), listOf(rows))
+        .map(function (x) { return x && x.memory_id; });
+      if (byId) { asked.push(target.memory_id); }
+      if (target && target.still && current()) {
+        var ids = unreportedMentions(target.still, asked, confirmation, res);
+        if (ids.length) {
+          var gen = QM.state.memoryGen;
+          var named = listOf(res.still_mentions);
+          var mentions = named.concat(await listedMentions(user, ids));
+          if (current() && gen !== QM.state.memoryGen) {
+            var visible = named.filter(Boolean).map(function (m) { return m.memory_id; });
+            mentions = await listedMentions(user, visible.concat(ids));
+          }
+          res = Object.assign({}, res, { still_mentions: mentions });
+        }
+      }
+      if (confirmation) { d.setBusy(false); }
+      if (target && target.still && !current()) { return; }
+      var result = renderReceipt(res, confirmation, asked);
+      if (confirmation) { finished(result.ok); }
+    }
+
+    function renderReceipt(res, confirmation, asked) {
       QM.clear(d.body); QM.clear(d.footer);
-      var asked = listOf(confirmation && confirmation.targets).concat(listOf(confirmation && confirmation.memory_ids))
-        .map(function (x) { return x && x.memory_id; })
-        .concat(listOf(rows).map(function (r) { return r && r.memory_id; }), byId ? [target.memory_id] : []);
       var result = forgetResult(res, asked, confirmation && confirmation.bundled, shownPlan);
       if (deleting) {
         var counts = shownPlan.conversation;
@@ -3684,14 +3780,7 @@
           tombstones = (tombstones || 0) + o.receipt.counts.tombstones_written;
         }
       });
-      /* Never a plain "Forgotten" while the answer says something may still be readable. */
-      /* A forget begun from such a list lists its other rows again, after what this answer names. */
-      var told = asked.concat(listOf(confirmation && confirmation.reword),
-        result.affected.map(function (a) { return a.effect === "forgotten" ? a.memory_id : null; }),
-        listOf(res.still_mentions).map(function (m) { return m && m.memory_id; }));
-      var others = listOf(target && target.still).filter(function (m) { return told.indexOf(m.memory_id) < 0; });
-      var answer = others.length ? Object.assign({}, res, { still_mentions: listOf(res.still_mentions).concat(others) }) : res;
-      d.body.appendChild(forgotHead(result.state, answer));
+      d.body.appendChild(forgotHead(result.state, res));
       var list = el("div.items");
       if (rows) { selectionReceipt(d, rows, res, shownPlan); }
       else if (QM.forgetWords(res)) {
@@ -3707,7 +3796,7 @@
           el("div.item-body", el("div", { text: String(named(a, stays)) }), el("div.item-sub", { text: t("effect." + (a.effect || "unreadable")) }))));
       });
       if (list.childNodes.length) { d.body.appendChild(list); }
-      var still = stillMentioned(answer, function () { d.close(); });
+      var still = stillMentioned(res, function () { d.close(); });
       if (still) { d.body.appendChild(still); }
       if (QM.memoryPhotos) { QM.memoryPhotos.report(d.body, res); }
       if (res.account && res.account.review_pending) {
@@ -3715,6 +3804,7 @@
       }
       if (res.scope_state === "maintenance_pending") { d.body.appendChild(el("div.note", icon("info"), el("span", { text: t("forget.maintenance") }))); }
       d.body.appendChild(el("p.tiny.muted", { text: t("forget.not_covered") }));
+      if (res.status === "incomplete") { offerContinuation(res); }
       d.footer.appendChild(el("button.btn.btn-primary", { type: "button", on: { click: function () { d.close(); } } }, el("span", { text: t("common.done") })));
       setTimeout(function () { d.footer.lastChild.focus(); }, 30);
       return result;

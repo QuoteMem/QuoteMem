@@ -29,7 +29,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Protocol
 
-from quotemem.core.entities import PositionKey, QuoteSpanV1
+from quotemem.core.entities import USER, PositionKey, QuoteSpanV1
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.query import ScopeV1
 from quotemem.ingestion.extract import RequestRanges
@@ -89,6 +89,7 @@ class NewFactV1:
         restates: The tombstones the judge read it as stating, which the vote is asked about.
         written: The round writes it. One it does not write is asked about for its words, when
             the judge named it.
+        other_only: Every resolved anchor is someone or something other than the user.
     """
 
     position_key: PositionKey
@@ -101,6 +102,7 @@ class NewFactV1:
     asked: tuple[str, ...] = ()
     restates: frozenset[str] = frozenset()
     written: bool = True
+    other_only: bool = False
 
 
 class RepeatCheck(Protocol):
@@ -147,12 +149,14 @@ def new_facts(
         asked = {words: None for evidence, start, end in index if evidence in read
                  for (low, high), words in read[evidence].asked.items()
                  if low < end and start < high}
+        anchors = member.resolution.anchors if member is not None else ()
         found.append(NewFactV1(
             key, source.statement, source.vector, source.embedding_space,
             tuple(spans[place] for place in index),
             tuple(tuple(index[_place(span)] for span in group) for group in groups),
             frozenset() if member is None else member.fence.told_again, tuple(asked),
-            frozenset() if named is None else named.tombstones, member is not None))
+            frozenset() if named is None else named.tombstones, member is not None,
+            other_only=bool(anchors) and None not in anchors and USER not in anchors))
     return found
 
 

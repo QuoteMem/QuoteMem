@@ -15,9 +15,11 @@ import { fileURLToPath } from 'node:url';
 import { DEFAULT_URL, EARLIER_DEFAULT_PORT } from '../../core/autostart.mjs';
 import { resolveSettings } from '../../core/config.mjs';
 import { listStateFolder } from '../../core/folders.mjs';
-import { TOKEN, WINDOWS_ENV, stubServer, tempDir, waitFor } from '../../core/test/helpers.mjs';
+import {
+  TOKEN, WINDOWS_ENV, shortHome, stubServer, tempDir, waitFor,
+} from '../../core/test/helpers.mjs';
 import { nodePath } from '../../codex/install.mjs';
-import { DESKTOP_DESCRIPTION, appFile, inspectInstalls } from '../install.mjs';
+import { DESKTOP_DESCRIPTION, appFile, inspectInstalls, removeConnected } from '../install.mjs';
 
 const INTEGRATIONS = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const CLI = path.join(INTEGRATIONS, 'cli', 'quotemem.mjs');
@@ -828,6 +830,66 @@ test('doctor resolves a relative MCP data folder from home', async (t) => {
   const other = await check('another');
   assert.equal(other.code, 1);
   assert.match(other.out, /FAIL .*mcp\.json.*QUOTEMEM_DATA_DIR/);
+});
+
+test('doctor compares MCP stores by their Windows disk names', async (t) => {
+  const home = freshHome();
+  const data = path.join(home, 'store');
+  const env = { ...envFor(home), QUOTEMEM_URL: DEFAULT_URL, QUOTEMEM_DATA_DIR: data };
+  fs.mkdirSync(data);
+  fs.symlinkSync(data, path.join(home, 'otra'), 'junction');
+  assert.equal((await quotemem(['install', 'cursor', '--write'], env)).code, 0);
+  const file = path.join(appDir(home, 'cursor'), 'mcp.json');
+  const doc = readJson(file);
+  const saved = process.env;
+  t.after(() => { process.env = saved; });
+  process.env = env;
+  shortHome(t, home);
+  const settings = resolveSettings({}, env);
+  const disagrees = (folder) => {
+    doc.mcpServers.quotemem.env = { QUOTEMEM_DATA_DIR: folder };
+    fs.writeFileSync(file, JSON.stringify(doc));
+    return inspectInstalls(settings).lines.some(([, text]) => text.includes('QUOTEMEM_DATA_DIR'));
+  };
+  assert.equal(disagrees('otra'), true);
+  assert.equal(disagrees('otro'), true);
+  assert.equal(disagrees('store'), false);
+  if (!fs.existsSync(path.join(home, 'STORE'))) {
+    fs.mkdirSync(path.join(home, 'STORE'));
+    assert.equal(disagrees('STORE'), true);
+  }
+});
+
+test('doctor recognizes a state folder through its pinned parent', async () => {
+  const home = freshHome();
+  const env = envFor(home);
+  const dir = path.join(home, '.quotemem');
+  const alias = path.join(home, 'alias');
+  fs.mkdirSync(dir);
+  fs.symlinkSync(dir, alias, 'junction');
+  fs.writeFileSync(path.join(dir, 'env'), 'QUOTEMEM_STATE_DIR=' + path.join(dir, 'etat') + '\n');
+  const file = path.join(appDir(home, 'cursor'), 'mcp.json');
+  fs.mkdirSync(path.dirname(file));
+  const state = { QUOTEMEM_STATE_DIR: path.join(alias, 'etat') };
+  fs.writeFileSync(file, JSON.stringify({ mcpServers: { quotemem: { env: state } } }));
+  const result = await quotemem(['doctor'], { ...env, QUOTEMEM_URL: 'http://127.0.0.1:2' });
+  assert.doesNotMatch(result.out, /keeps its state in/);
+  assert.match(result.out, /state folder .*etat/);
+});
+
+test('a short profile keeps pinned plugin state inside the home', (t) => {
+  const home = freshHome();
+  const env = envFor(home);
+  const saved = process.env;
+  t.after(() => { process.env = saved; });
+  process.env = env;
+  const inside = path.join(home, '.quotemem', '..local');
+  fs.mkdirSync(path.join(inside, 'queue'), { recursive: true });
+  shortHome(t, home);
+  const pinned = fs.realpathSync.native(inside);
+  assert.equal(listStateFolder(env, pinned), true);
+  assert.equal(fs.existsSync(path.join(home, '.quotemem', 'folders')), false);
+  assert.equal(removeConnected().lines.some(line => line.includes('..local')), false);
 });
 
 test('doctor follows the running service and its configured data folder', async () => {

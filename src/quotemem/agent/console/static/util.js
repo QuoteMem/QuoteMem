@@ -633,17 +633,44 @@
     }
   };
 
+  QM.sensitiveClasses = function (m) {
+    return (m && Array.isArray(m.sensitivity) ? m.sensitivity : [])
+      .filter(function (x) { return typeof x === "string"; });
+  };
+  QM.isSensitive = function (m) {
+    return QM.sensitiveClasses(m).length > 0 ||
+      (!!m && typeof m.security_level === "string" && m.security_level !== "internal");
+  };
+
+  /* A fresh listing can mark a formerly visible mention sensitive. The service's
+     count also includes public memories beyond the display limit. */
+  QM.forgetMentions = function (answer) {
+    var given = answer && answer.still_mentions, more = answer && answer.still_mentions_more;
+    var count = Number.isSafeInteger(more) && more > 0 ? more : 0;
+    var rows = (Array.isArray(given) ? given : []).filter(function (m) {
+      if (!m || typeof m.memory_id !== "string") { return false; }
+      if (QM.sensitiveClasses(m).length) { count++; return false; }
+      return true;
+    });
+    return { rows: rows, more: count || undefined,
+      note: count ? QM.t("forget.still_more", { n: QM.number(count) }) : "" };
+  };
+
   /* What may be meant too and no line of a question takes (`account.left`): the memories by
      why, each with the words the answer gives for it (`still_mentions`). */
   QM.notOffered = function (question) {
     var account = question.account && question.account.state === "asks" ? question.account : {};
-    var said = {};
-    (question.still_mentions || []).forEach(function (m) { said[m.memory_id] = m.statement; });
-    return [["forget.no_line", false], ["forget.no_line_held", true]].map(function (why) {
+    var said = {}, mentions = QM.forgetMentions(question);
+    mentions.rows.forEach(function (m) { said[m.memory_id] = m.statement; });
+    var groups = [["forget.no_line", false], ["forget.no_line_held", true]].map(function (why) {
       return { key: why[0], statements: (account.left || []).filter(function (r) {
         return r.surface === "memory_head" && (r.kind === "protected") === why[1] && said[r.row_ref];
       }).map(function (r) { return said[r.row_ref]; }) };
     }).filter(function (group) { return group.statements.length; });
+    if (mentions.note) {
+      groups.push({ key: "forget.not_shown", statements: [mentions.note], countOnly: true });
+    }
+    return groups;
   };
 
   /* A choice can follow a write. "Keep this" is an answer, not a receipt. */
@@ -672,6 +699,11 @@
   QM.forgetReason = function (f) {
     var account = f && f.account, search = account && account.search, nothing = account && account.state === "nothing";
     if (search && nothing && account.reason === "nothing_matched") { return "forget.r_none_yet"; }
+    if (account && account.state === "partly" && !account.reason &&
+        (account.unread || (account.left || []).length) &&
+        (account.left || []).every(function (row) { return row.kind === "unchecked"; })) {
+      return "forget.r_unchecked";
+    }
     if (search && search.near && account.state === "partly" && !account.reason && !account.unread &&
         !(account.left || []).length) { return "forget.r_so_far"; }
     var reasons = nothing ? REASONS : REST;
@@ -681,9 +713,21 @@
   /* How far a search got that did not reach every memory (`account.search`), or "". Only one that
      may still find something asks to go on. */
   QM.forgetSearch = function (f) {
-    var search = f && f.account && f.account.search;
-    return search ? QM.t(search.near ? "forget.search_near" : "forget.search_far",
-      { checked: QM.number(search.checked), remaining: QM.number(search.remaining) }) : "";
+    var account = f && f.account, search = account && account.search, notes = [];
+    if (search) {
+      var key = search.near ? "forget.search_near" : "forget.search_far";
+      if (search.stopped === "filtered") {
+        key = search.remaining === 1 ? "forget.search_filtered_one" : "forget.search_filtered";
+      }
+      notes.push(QM.t(key, {
+        checked: QM.number(search.checked), remaining: QM.number(search.remaining)
+      }));
+    }
+    if (account && account.unplaced && account.state !== "asks") {
+      notes.push(QM.t(account.state === "nothing" ?
+        "forget.request_visible" : "forget.request_unplaced"));
+    }
+    return notes.join(" · ");
   };
 
   /* Beside a request that changed nothing: that a message may still tell it, or null. */

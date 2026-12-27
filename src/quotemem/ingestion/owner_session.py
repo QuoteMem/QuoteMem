@@ -398,8 +398,11 @@ class _WriterSession:
     """Whether a model call that got no answer failed for its provider or its message."""
 
     def __post_init__(self) -> None:
-        self.watch = ProviderWatch(self.check, [
-            index for _, index in pauses(self.sessions.writer, self.owner_run_id)])
+        writer = self.sessions.writer
+        self.watch = ProviderWatch(
+            self.check, [index for _, index in pauses(writer, self.owner_run_id)],
+            queued=partial(writer.add_admission.has_successor, self.scope_id),
+        )
 
     def watched(self, provider: StructuredInferenceProvider) -> StructuredInferenceProvider:
         return self.watch.over(provider)

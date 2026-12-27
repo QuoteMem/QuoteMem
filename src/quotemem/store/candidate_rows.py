@@ -181,7 +181,8 @@ class _Reader:
                         corrects.append((revision["memory_id"], target))
         texts = [self._text(span) for span in snapshot.quote_spans]
         bearers = {snapshot.entity_id, *snapshot.about_entity_ids} - {USER}
-        apart, written = self._identity(*bearers) if len(bearers) == 1 else ((), ())
+        apart, written, confirmed = (self._identity(*bearers) if len(bearers) == 1
+                                     else ((), (), False))
         return CandidateRow(
             memory_id=item["object_id"], revision_id=head["object_id"],
             statement=snapshot.statement, statement_digest=snapshot.statement_digest,
@@ -199,7 +200,7 @@ class _Reader:
             around=tuple(found for span in snapshot.quote_spans
                          if (found := self._around(span)) is not None),
             received_seq=max((seq for _, seq in texts if seq is not None), default=None),
-            maybe=apart, why=why,
+            maybe=apart, confirmed_person=confirmed, why=why,
             called=tie_of(snapshot.statement) if len(bearers) == 1 and self._txn.names_apart
             else None,
             sensitive=bool(snapshot.sensitivity_classes),
@@ -214,18 +215,19 @@ class _Reader:
         return entity is not None and (
             entity.get("entity_type") or "").strip().casefold() == _PERSON
 
-    def _identity(self, bearer: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    def _identity(self, bearer: str) -> tuple[tuple[str, ...], tuple[str, ...], bool]:
         """Whom an Add held a bearer apart from, unsettled (``possible_links``), and the
         spelling it stored the bearer under, as the messages write it (``as_written``)."""
         entity = self._txn.get("entity", bearer)
         if entity is None or not entity.get("identity"):
-            return (), ()
+            return (), (), False
         identity = IdentityFieldsV1.model_validate(entity["identity"])
         written = [self._text(QuoteSpanV1(
             evidence_id=span.evidence_id, byte_start=span.byte_start, byte_end=span.byte_end))[0]
             for span in identity.as_written]
-        return tuple(sorted(identity.possible_links())), tuple(
-            dict.fromkeys(text for text in written if text))
+        return (tuple(sorted(identity.possible_links())),
+                tuple(dict.fromkeys(text for text in written if text)),
+                any(d.action == "merge" for d in identity.decisions))
 
 
 def corrected_words(

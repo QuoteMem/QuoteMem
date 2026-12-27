@@ -204,15 +204,16 @@
     emit("add", add);
     goOn();
   }
-  /* The user's words this browser keeps that the service does not hold yet, in the order they
-     were written, also those of another tab: that tab may be closed. */
-  function unsaved(userId) {
+  /* Adopt earlier clicks from other tabs before appending a new one. The queue keeps
+     their order even when the clock repeats a time or goes back. */
+  function firstUnsaved(userId) {
     keptAdds().forEach(function (kept) {
-      if (kept.body.user_id === userId && !kept.saved && !adds.some(function (a) { return a.body.request_id === kept.body.request_id; })) {
+      if (kept.body.user_id === userId && !kept.saved &&
+          !adds.some(function (a) { return a.body.request_id === kept.body.request_id; })) {
         emit("add", track(kept));
       }
     });
-    return adds.filter(function (a) { return a.user === userId && !a.saved; }).sort(function (a, b) { return a.at - b.at; });
+    return adds.find(function (a) { return a.user === userId && !a.saved; });
   }
   function failing(add, error) {
     var news = (add.error && add.error.code) !== (error && error.code);
@@ -227,7 +228,7 @@
     if (add.kept && !add.saved && !isKept(add)) { settle(add, null, null); return Promise.resolve(); }
     clearTimeout(add.timer);
     add.timer = null;
-    var first = add.saved ? add : unsaved(add.user)[0];
+    var first = add.saved ? add : firstUnsaved(add.user);
     if (first !== add) { failing(add, first.error); return first.timer ? Promise.resolve() : sendAdd(first); }
     add.sending = request("POST", "add", add.body).then(function (data) {
       add.sending = null;
@@ -267,7 +268,7 @@
   }
   /* Resolves once the service holds everything the user wrote here; rejects when a try fails. */
   function allSaved(userId) {
-    var first = unsaved(userId)[0];
+    var first = firstUnsaved(userId);
     if (!first) { return Promise.resolve(); }
     return sendAdd(first).then(function () {
       if (!first.saved && !first.done) { throw new ApiError(0, "words_unsaved", ""); }
@@ -285,6 +286,7 @@
     var row = ((QM.state && QM.state.users) || []).find(function (user) { return user.user_id === userId; });
     return (row && row.erased) || 0;
   }
+  var afterWrite = null;
   QM.adds = {
     send: function (userId, text, diaryDate) {
       var now = Date.now();
@@ -292,12 +294,15 @@
       var at = diaryDate ? new Date(diaryDate + "T12:00") : new Date(now + (QM.dateSkew || 0));
       var body = { user_id: userId, text: text, request_id: newId(), utc_offset_minutes: -at.getTimezoneOffset(), erased: erased(userId) };
       if (diaryDate) { body.diary_date = diaryDate; } else { body.session_id = sittingId(); body.timestamp = at.toISOString(); }
+      if (!diaryDate && afterWrite && afterWrite[0] > at.getTime()) {
+        body.after_write = afterWrite;
+      }
+      var first = firstUnsaved(userId);
       var add = track({ at: now, body: body });
       store(add, true);
       /* A click tries at once, also what waits before it. */
-      var first = unsaved(userId)[0];
-      add.error = first.error;
-      sendAdd(first);
+      if (first) { add.error = first.error; }
+      sendAdd(first || add);
       return add;
     },
     /* Go on with what this browser keeps and with what an ended session stopped. */
@@ -317,6 +322,7 @@
      never runs backwards and with which its times are compared (QM.now), and the computer's own,
      which says what day it is (QM.dateNow). */
   function clocks(doc) {
+    afterWrite = doc.after_write || null;
     var here = Date.now();
     if (typeof doc.now_ms === "number") { QM.clockSkew = doc.now_ms - here; }
     if (typeof doc.computer_ms === "number") { QM.dateSkew = doc.computer_ms - here; }
@@ -338,6 +344,7 @@
     /* What this browser keeps goes with the session, answered or not: whoever opens the console
        next neither reads nor sends it. */
     logout: function () {
+      afterWrite = null;
       try { window.localStorage.removeItem(ADDS_STORE); } catch (e) { /* storage may be unavailable */ }
       drop(adds.slice());
       return request("POST", "logout", {}).then(function (data) { setKey(null); return data; });
@@ -359,10 +366,11 @@
     report: function () { return read("report"); },
     /* {faults: [...]}: the last faults, from the same log. */
     faults: function () { return read("faults"); },
-    /* "listed": what the user holds now, for the picker (app.js). */
-    memories: function (body, told) {
+    /* Bind the picker row before the read, including any retries. */
+    memories: function (body, told, counting) {
+      var report = !counting && QM.watchListing?.(body.user_id);
       return read("memories", body, told).then(QM.diarySources).then(function (data) {
-        if (data && data.counts) { QM.emit("listed", { user: body.user_id, counts: data.counts }); }
+        if (report && data && data.counts) { report(data.counts); }
         return data;
       });
     },

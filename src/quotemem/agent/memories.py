@@ -44,6 +44,7 @@ import httpx
 from pydantic import ValidationError
 
 from quotemem.agent.console.clients import UNKNOWN_CLIENT
+from quotemem.agent.users import offline_user
 from quotemem.api.memory_list import (
     MAX_LIST_LIMIT,
     ListedMemoryV1,
@@ -63,6 +64,7 @@ from quotemem.core.tool_names import OTHER_TOOL, NameCheck, shown_tool
 
 if TYPE_CHECKING:
     from quotemem.agent.privacy import Rules
+    from quotemem.store.offline import ExistingStore
 
 QUOTES_SHOWN: Final = 3
 STATUS_LABELS: Final[Mapping[str, str]] = {
@@ -153,8 +155,25 @@ def fetch_online(
     return page
 
 
+class _OfflinePages:
+    """Read exact scopes for a rebuild or resolve a command's user once before paging."""
+
+    def __init__(self, store: ExistingStore, bind: Callable[[str, object], str],
+                 data_dir: Path) -> None:
+        self.store, self.bind, self.data_dir = store, bind, data_dir
+        self.roots: dict[str, Any] = {}
+
+    def user_of(self, name: str) -> str:
+        return offline_user(self.store, self.bind, MemoryListRequestV1(user_id=name).user_id)
+
+    def __call__(self, request: MemoryListRequestV1) -> MemoryListV1:
+        return with_sources(_offline_page(self.store, self.bind, request, self.roots),
+                            self.data_dir, request.user_id,
+                            _offline_mark(self.store, request.scope.scope_id))
+
+
 @contextmanager
-def read_offline(data_dir: Path) -> Iterator[Callable[[MemoryListRequestV1], MemoryListV1]]:
+def read_offline(data_dir: Path) -> Iterator[_OfflinePages]:
     """Read a stopped store's listing, read-only, under the store's process lock.
 
     Yields a page function over one cold read root per user, built from the store's
@@ -188,14 +207,7 @@ def read_offline(data_dir: Path) -> Iterator[Callable[[MemoryListRequestV1], Mem
                                     "QUOTEMEM_URL") from None
             raise
         keyring = LocalKeyring.load(workspace / "tenant.key")
-        roots: dict[str, Any] = {}
-
-        def page(request: MemoryListRequestV1) -> MemoryListV1:
-            return with_sources(_offline_page(resources.store, keyring.digest, request, roots),
-                                data_dir, request.user_id,
-                                _offline_mark(resources.store, request.scope.scope_id))
-
-        yield page
+        yield _OfflinePages(resources.store, keyring.digest, data_dir)
 
 
 def _offline_mark(store: Any, scope_id: str) -> tuple[int, int, int] | None:
@@ -628,6 +640,7 @@ def list_memories(
             if refused is not None and error.code in {"workspace_locked", "reference_missing"}:
                 raise refused from None
             raise
+        user_id = page.user_of(user_id)
         listed = collect(page, user_id=user_id, status=status, limit=limit)
         return (as_served(listed, Privacy.of_folder(data_dir, environment), user_id),
                 "store" if refused is None else "store_not_served")

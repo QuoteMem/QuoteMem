@@ -67,14 +67,18 @@ def chat_turn(request_id: str, ordinal: int) -> str:
 
 def _live(message: AddMessageV1, received: int | None) -> bool:
     """A message the person says in this chat now."""
-    return (message.role == MESSAGE_ROLE_USER and not message.undated_import
-            and message.forget_turn_key is None and message.speaker is None
-            and message.source_participant is None
+    return (message.may_ask and message.forget_turn_key is None
             and (message.timestamp is None or received is not None
                  and not dated_away(message, received)))
 
 
-def _unattended(
+def has_forget_turn(request: AddRequestV1) -> bool:
+    """A tagged request has its own reader and cannot answer a chat question."""
+    return any(message.may_ask and message.forget_turn_key is not None
+               for message in request.messages)
+
+
+def declared_unattended(
     request: AddRequestV1 | MemoryForgetStatementPrepareRequestV1,
 ) -> bool:
     """Whether the request, or the whole server, says that nobody reads its answer."""
@@ -107,19 +111,25 @@ def somebody_there(
         received: When the store received the request, in milliseconds.
     """
     if not isinstance(request, AddRequestV1):
-        return not _unattended(request)
+        return not declared_unattended(request)
     return next_turn(request, received) is not None
+
+
+def _turn(
+    request: AddRequestV1, received: int | None,
+) -> tuple[bool, tuple[int, AddMessageV1] | None]:
+    """Only a live chat can close a question. Only a single user turn can answer it."""
+    if request.source_metadata_version is not None or declared_unattended(request):
+        return False, None
+    said = [(ordinal, message) for ordinal, message in enumerate(request.messages)
+            if message.role == MESSAGE_ROLE_USER]
+    live = any(_live(message, received) for _, message in said)
+    return live, said[0] if live and len(said) == 1 else None
 
 
 def next_turn(request: AddRequestV1, received: int | None) -> tuple[int, AddMessageV1] | None:
     """The one message of an Add that can answer: the person's only one, said here and now."""
-    if request.source_metadata_version is not None or _unattended(request):
-        return None
-    said = [(ordinal, message) for ordinal, message in enumerate(request.messages)
-            if message.role == MESSAGE_ROLE_USER]
-    if len(said) != 1 or not _live(said[0][1], received):
-        return None
-    return said[0]
+    return _turn(request, received)[1]
 
 
 def answer_turn(
@@ -140,11 +150,9 @@ def answer_turn(
         QuoteMemError: what the carry-out raises. The answer is recorded before it runs, so
             the same Add sent again goes on from it and asks nobody twice.
     """
-    live = (request.source_metadata_version is None and not _unattended(request)
-            and any(_live(message, received) for message in request.messages))
+    live, said = _turn(request, received)
     if not live:
         return None
-    said = next_turn(request, received)
     turn = None if said is None else chat_turn(request.request_id, said[0])
     record = records.open_question(scope, request.session_id, chat=True, turn=turn)
     if record is None or record.question is None:

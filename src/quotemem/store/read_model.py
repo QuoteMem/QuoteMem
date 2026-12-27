@@ -94,6 +94,7 @@ from quotemem.store.erasure_gate import (
 from quotemem.store.failures import is_runtime_failure
 from quotemem.store.finalize_ticket import FinalizeLeaseTicket
 from quotemem.store.indexed import IndexedReader
+from quotemem.store.opening import counted
 from quotemem.store.scope_evidence import EvidenceBinding
 from quotemem.store.settlement import Attempted
 from quotemem.store.snapshot_rows import ColdRows, cold_projections, commit_delta
@@ -3253,6 +3254,20 @@ class StoreReadModel:
             barrier_active=maintenance,
         )
 
+    def unpublished_memories(
+        self, scope: ScopeV1, owner: str, memories: set[str],
+    ) -> list[str]:
+        """Memories absent from the held owner's Search view.
+
+        After a restart that view can include the owner's earlier commits. Without a
+        retained baseline any committed memory may already have been seen.
+        """
+        with self._readers.condition:
+            baseline = self._readers.finalize_baselines.get(scope.scope_id)
+            if baseline is None or baseline.phase != "held" or baseline.barrier.run_id != owner:
+                return []
+            return sorted(key for key in memories if baseline.root.get_memory(key) is None)
+
     def retains_memory(self, scope: ScopeV1, memory_id: str) -> bool:
         """Whether the published root still holds a memory of ``scope``.
 
@@ -3307,15 +3322,19 @@ class StoreReadModel:
             return None
         return publisher.current.get_source(evidence_id)
 
-    def active_statements(self, scope: ScopeV1, may: Callable[[str], bool]) -> Iterator[str]:
+    def active_statements(
+        self, scope: ScopeV1, may: Callable[[str], bool], *, through_seq: int | None = None,
+    ) -> Iterator[str]:
         """The statement of each active memory of a registered ``scope`` in the published root
-        whose stored JSON ``may`` holds of, also while a fence bars readers; none when no root
-        is published."""
+        whose stored JSON ``may`` holds of, also while a fence bars readers. A commit limit
+        excludes newer heads. An unpublished root yields no statements."""
         publisher = self._publisher
         if publisher is None or self._closed or self._withdrawn:
             return
         for row in publisher.current.memory_rows(scope.scope_id):
-            if row.lifecycle_state == "active" and may(row.snapshot_json):
+            if (row.lifecycle_state == "active"
+                    and (through_seq is None or row.head_commit_seq <= through_seq)
+                    and may(row.snapshot_json)):
                 yield decoded_snapshot(row.snapshot_json).statement
 
     def publish_erasure(
@@ -4038,7 +4057,9 @@ class StoreReadModel:
         # Admit compact proofs after the scan so later pages of images cannot evict them.
         memo = writer.binding_memo()
         bindings: deque[EvidenceBinding] = deque(maxlen=memo.capacity)
-        for raw in writer.indexed_reader().cold_rows("evidence"):
+        cold = self._audited
+        progress = cold.progress if cold is not None else None
+        for raw in counted(writer.indexed_reader().cold_rows("evidence"), progress):
             # The reader restored the row's strict image, which its model has just validated.
             if raw["tenant_id"] != writer.tenant_id or len(raw["embedding"]) != writer.dimension:
                 raise QuoteMemError(
@@ -4058,9 +4079,8 @@ class StoreReadModel:
             for binding in bindings:
                 binding.store(memo, evidence_token)
             bindings.clear()
-        cold = self._audited
         if cold is None or not cold.current(writer):
-            cold = ColdRows(writer)
+            cold = ColdRows(writer, progress=progress)
             cold.revisions()
         projected = cold_projections(cold.read, cold)
         with carried_rows(leaves) if evidence_token is not None else nullcontext():
@@ -4117,14 +4137,13 @@ class StoreReadModel:
         """
         if not self.writer.mutex._is_owned():  # pyright: ignore[reportPrivateUsage]
             raise QuoteMemError("reader_busy", "A committed fence read requires the Writer mutex")
+        return self.published_scope_fence(scope_id)
+
+    def published_scope_fence(self, scope_id: str) -> ScopeFence | None:
+        """Content-free metadata for change detection. Only the Writer can attest a commit."""
         with self._readers.condition:
             root = self._live_publisher().current
-        try:
-            return root.scope_fence(scope_id)
-        except QuoteMemError as error:
-            if error.code != "scope_denied":
-                raise
-            return None
+        return root.scope_fence(scope_id) if root.holds_scope(scope_id) else None
 
     def publish_reception(
         self,

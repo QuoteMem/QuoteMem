@@ -52,6 +52,7 @@ from quotemem.core.forget_match import (
     clauses,
     given_request,
     name_forms,
+    negated,
     nickname_request,
     quote_tie_conflict,
     tied_name,
@@ -92,7 +93,7 @@ from quotemem.core.forget_state import (
 from quotemem.core.forgotten_names import occurrences
 from quotemem.core.identity import ContentBindingDigest, IntegrityDigest, integrity_digest
 from quotemem.core.judge_structure import distinctive_words
-from quotemem.core.privacy import naming_value
+from quotemem.core.privacy import clause_words, naming_value
 from quotemem.core.query import ScopeV1
 from quotemem.core.recall_agent import (
     ParsedRange,
@@ -145,6 +146,7 @@ from quotemem.service.forget_base import StatementForgetBase
 from quotemem.service.forget_complete import MOST_READ, reading_ends
 from quotemem.service.forget_core import asked_words, places_of
 from quotemem.service.forget_evidence import (
+    direct_answers,
     grouped_quotes,
     original_evidence,
     readable_pieces,
@@ -191,6 +193,7 @@ from quotemem.store.forget_admission import (
     carries_forgotten,
     masked_forgotten,
     possession_entailed,
+    reply_assertion,
     value_phrases,
     value_terms,
 )
@@ -613,8 +616,27 @@ class StatementConfirm(StatementForgetBase):
                 and (intent.kept_projection or any(plan.spans for plan in plans))):
             projected = self._kept_projections(intent_key, intent, plans, heads, stones[0], matches)
             kept.update(_key(span) for span in projected.values())
-        sentences = self._mention_sentences(scope, self._scope_evidence(scope, matches),
-                                            matches, kept)
+        # A decision to keep a different assertion does not settle how much of the
+        # original exchange can still be read. Report that context without retrying it.
+        contexts = {stone.object_id: stone.statement for stone in stones
+                    if stone.object_id in citations and _fact_view(stone.statement).held}
+        cited = {key for ref in contexts for key in citations[ref]}
+        sessions: set[str] = set()
+        if cited:
+            with writer.write_scope():
+                sources = writer.scope_messages().rows(writer, sorted(cited))
+                sessions = {part["session_id"] for part in sources if part is not None}
+        parts = self._scope_evidence(scope, matches, sessions=sessions)
+        if sessions:
+            turns = (part for part in parts if part["session_id"] in sessions)
+            for quoted, reply in direct_answers(turns, cited):
+                for ref, fact in contexts.items():
+                    if quoted & citations[ref]:
+                        applied([readable_at(span) for span in shown_spans(
+                            reply, partial(_answer_context, fact))])
+            parts = [part for part in parts if part["state"] == "active"
+                     and (part["session_id"] not in sessions or matches(str(part["text"])))]
+        sentences = self._mention_sentences(scope, parts, matches, kept)
         # One question per batch, with identical evidence asked only once per
         # fact. A second tombstone competes for the same four slots as the first.
         checked = {key for plan in plans for key in plan.memories}
@@ -2763,15 +2785,17 @@ class StatementConfirm(StatementForgetBase):
             scope, grant, session_id, found, frozenset(found.answer.numbers)))
         return [place for row in read.left if row.message for place in places_of(row)]
 
-    def _scope_evidence(self, scope: ScopeV1,
-                        wanted: Callable[[str], bool]) -> list[Mapping[str, object]]:
-        """Read active originals through the same inventory as the other checks."""
+    def _scope_evidence(
+        self, scope: ScopeV1, wanted: Callable[[str], bool], *, sessions: Set[str] = frozenset(),
+    ) -> list[Mapping[str, object]]:
+        """Read active matches and retain message order even across erased turns in sessions."""
         writer = self._writer
         with writer.write_scope():
             txn = TxnRows(writer, scope.scope_kind, scope.scope_id, 0, self._clock(), "")
             query = EvidenceRows(scope_kind=scope.scope_kind, scope_id=scope.scope_id)
             return [row for row in _evidence_pages(txn, query)
-                    if row["state"] == "active" and wanted(row["text"])]
+                    if row["session_id"] in sessions
+                    or row["state"] == "active" and wanted(row["text"])]
 
     def _missing_reword_support(
         self, scope: ScopeV1, rewordings: Sequence[ForgetRewordPlanV1],
@@ -3214,6 +3238,25 @@ def _attributed_quote(statement: str, rendered: str, quote: str) -> bool:
     return bool(subject and subject[0] == "the" and _fact_view(rendered).tie
                 and not possession_entailed(statement, rendered)
                 and not carries_forgotten(statement, [rendered], rendered, close=False))
+
+
+def _answer_context(statement: str, text: str) -> bool:
+    """An answer can mention both the activity and its setting without naming its bearer."""
+    fact = _fact_view(statement)
+    # Prefer the object over the verb when the predicate names both.
+    action = next((word for token in reversed(token_seq(statement))
+                   for word in clause_words(token) if word in fact.predicate), None)
+    if not action:
+        return False
+    for clause in clauses(text, min_terms=1):
+        if (not reply_assertion(clause) or negated(clause) != negated(statement)
+                or not any(occurrences(name, clause) for name in fact.held)
+                or _fact_view(clause).subject):
+            continue
+        if any(word == action or (action.startswith(word) or word.startswith(action))
+               and near_spelling(word, action) for word in clause_words(clause)):
+            return True
+    return False
 
 
 def _receipt_value(statement: str, known: Set[str]) -> Callable[[str], bool]:

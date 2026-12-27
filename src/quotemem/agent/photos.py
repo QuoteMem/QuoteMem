@@ -74,6 +74,7 @@ import threading
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import StrEnum, auto
+from itertools import pairwise
 from typing import TYPE_CHECKING, Final, Literal, Protocol, Self, cast
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -85,11 +86,14 @@ from quotemem.agent.attachments import (
     AttachmentRecord,
     Attachments,
     Fate,
+    MediaMove,
     PassageIndex,
     PhotoChange,
     TagKey,
     attachment_links,
+    binding_prefix,
     changes,
+    move_prefix,
     passage_index,
     refresh,
 )
@@ -126,7 +130,7 @@ if TYPE_CHECKING:
     from quotemem.api.subject_reads import LiveSubject
 
 __all__ = [
-    "AttachmentRecord", "FigureRecord", "VaultRecord",
+    "AttachmentRecord", "FigureRecord", "MergeRequests", "VaultRecord",
     "MAX_MODEL_BYTES", "MAX_MODELS_BYTES", "MAX_PHOTOS", "MAX_PHOTO_BYTES", "MAX_PHOTO_SIDE",
     "MAX_THUMB_BYTES", "MAX_THUMB_SIDE", "MIN_PHOTO_SIDE", "NOTICE_VERSION", "PHOTOS_FILE",
     "PHOTO_TYPES", "RIG_KINDS", "SEAL_LABEL", "USER_SUBJECT", "ModelRecord", "PhotoError",
@@ -182,6 +186,7 @@ class FigureRecord(BaseModel):
     subject_keys: frozenset[str]
     look: FigureLook
     figure: int = Field(strict=True)
+    moves: tuple[MediaMove, ...] = ()
 
     @model_validator(mode="after")
     def check_figure(self) -> Self:
@@ -192,6 +197,10 @@ class FigureRecord(BaseModel):
 
 
 type VaultRecord = PhotoRecord | AttachmentRecord | FigureRecord
+type MergeRequests = dict[tuple[str, str, str, str], str]
+"""Journal request by user, action, source and target in decision order."""
+type ReplayedMerges = Mapping[tuple[str, str], tuple[str, str]]
+"""Rebuilt source and target by user and journal request."""
 
 
 class PhotoStore(Protocol):
@@ -241,6 +250,7 @@ class PhotoRecord:
     picture: bytes = field(repr=False)
     thumb: bytes = field(repr=False)
     model: ModelRecord | None = None
+    moves: tuple[MediaMove, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -373,6 +383,27 @@ class SubjectPhotos(Attachments):
             return self._settle(user_id, store, force=False,
                                 resolved=prior_hidden if verified else None).shredded
 
+    def change_person(self, user: str, store: PhotoStore, body: Mapping[str, object],
+                      apply: Callable[[], str]) -> str:
+        """Serialize portrait uniqueness, the Writer turn and projection onto the vault."""
+        with self.debts.lock:
+            served = self._served(user, store)
+            if not served.complete:
+                raise PhotoError("photos_settling", "A forget is pending")
+            key, other = body.get("entity_id"), body.get("other_id")
+            if body.get("op") == "undo" and isinstance(key, str) and served.view:
+                part = served.view.undo_part.get(key)
+                other = part.other if part else None
+            if isinstance(key, str) and isinstance(other, str) and self._read(
+                lambda db: db.execute(
+                    "SELECT COUNT(*) FROM portrait WHERE user_id=? AND subject_id IN (?,?)",
+                    (user, key, other)).fetchone()[0] > 1, False
+            ):
+                raise PhotoError("photo_changed", "Choose one portrait to keep first")
+            result = apply()
+            self._settle(user, store, force=True)
+            return result
+
     def _settle(self, user_id: str, store: PhotoStore, *, force: bool,
                 resolved: frozenset[str] | None = None) -> _Settled:
         """`settle`; with ``force`` the live subjects are read (and settled at) even when
@@ -420,6 +451,7 @@ class SubjectPhotos(Attachments):
                                      (user_id,)).fetchone()
             if (0 if now is None else now[0]) != generation:
                 return -1  # A photo changed while the subjects were read: settle again.
+            _move_media(connection, user_id, view)
             _refresh_figures(connection, user_id, live, forgot=mark != settled)
             stale = self._refresh(connection, user_id, view, ask=mark != settled)
             stale.extend(refresh(connection, user_id, view, forgot=mark != settled,
@@ -603,9 +635,7 @@ class SubjectPhotos(Attachments):
                               (user, subject, look)).rowcount:
                     count_shred(db)
                 if number is not None:
-                    db.execute("INSERT INTO figure (user_id, subject_id, look, figure, "
-                               "subject_keys) VALUES (?, ?, ?, ?, ?)",
-                               (user, subject, look, number, keys))
+                    _pick(db, user, subject, look, number, keys)
                 bump(db, user)
                 db.execute("UPDATE user_state SET settled=?, live_seq=? WHERE user_id=?",
                            (served.mark, served.seq, user))
@@ -886,16 +916,36 @@ class SubjectPhotos(Attachments):
 
         return self._write(write) or {"confirmed": False}
 
+    def _check_model(self, user_id: str, model: ModelRecord) -> None:
+        """Check the user's pending work and the model before taking the vault lock."""
+        self.debts.require_clear(user_id)
+        check_glb(model.glb)
+        if model.rig not in RIG_KINDS:
+            raise PhotoError("model_refused", "Unknown rig")
+
+    def _store_model(self, db: sqlite3.Connection, user: str, photo: str, key: bytes,
+                     seal: PhotoKey, model: ModelRecord) -> int:
+        """Store a model and its revision in the transaction that owns its portrait."""
+        total = db.execute("SELECT COALESCE(SUM(bytes), 0) FROM model WHERE photo_id != ?",
+                           (photo,)).fetchone()[0]
+        if total + len(model.glb) > MAX_MODELS_BYTES:
+            raise PhotoError("model_limit_reached", "The models' space is full")
+        old = db.execute("SELECT rev FROM model WHERE photo_id = ?", (photo,)).fetchone()
+        rev = 1 if old is None else old[0] + 1
+        db.execute("INSERT OR REPLACE INTO part VALUES (?, ?, ?)", (
+            photo, _MODEL, seal.seal_part(key, model.glb, user, photo, _MODEL)))
+        db.execute("INSERT OR REPLACE INTO model VALUES (?, ?, ?, ?, ?, ?, ?)", (
+            photo, model.provider, model.provider_model, model.rig, len(model.glb), rev,
+            self._clock_ms()))
+        return rev
+
     def attach_model(self, user_id: str, subject_id: str, model: ModelRecord) -> int:
         """Store a validated model for a subject's photo; its revision.
 
         Raises:
             PhotoError: ``model_refused``; ``photo_not_found``; ``model_limit_reached``.
         """
-        self.debts.require_clear(user_id)
-        check_glb(model.glb)
-        if model.rig not in RIG_KINDS:
-            raise PhotoError("model_refused", "Unknown rig")
+        self._check_model(user_id, model)
         seal = self._seal()
 
         def write(connection: sqlite3.Connection) -> int:
@@ -904,21 +954,8 @@ class SubjectPhotos(Attachments):
                 (user_id, subject_id)).fetchone()
             if held is None:
                 raise PhotoError("photo_not_found", "This subject has no photo")
-            total = connection.execute("SELECT COALESCE(SUM(bytes), 0) FROM model "
-                                       "WHERE photo_id != ?", (held[0],)).fetchone()[0]
-            if total + len(model.glb) > MAX_MODELS_BYTES:
-                raise PhotoError("model_limit_reached", "The models' space is full")
-            old = connection.execute("SELECT rev FROM model WHERE photo_id = ?",
-                                     (held[0],)).fetchone()
-            rev = 1 if old is None else old[0] + 1
             key = seal.unwrap(held[1], user_id, held[0])
-            connection.execute("INSERT OR REPLACE INTO part VALUES (?, ?, ?)", (
-                held[0], _MODEL,
-                seal.seal_part(key, model.glb, user_id, held[0], _MODEL)))
-            connection.execute("INSERT OR REPLACE INTO model VALUES (?, ?, ?, ?, ?, ?, ?)", (
-                held[0], model.provider, model.provider_model, model.rig, len(model.glb), rev,
-                self._clock_ms()))
-            return rev
+            return self._store_model(connection, user_id, held[0], key, seal, model)
 
         result = self._write(write)
         if result is None:
@@ -939,6 +976,8 @@ class SubjectPhotos(Attachments):
             connection.execute("DELETE FROM user_state WHERE user_id = ?", (user_id,))
             connection.execute("DELETE FROM meta WHERE name GLOB ?",
                                (self._receipt_prefix(user_id) + "*",))
+            connection.execute("DELETE FROM meta WHERE name GLOB ?",
+                               (binding_prefix(user_id) + "*",))
             return {"photos_removed": len(photos), "models_removed": models}
 
         return self._write(write) or {"photos_removed": 0, "models_removed": 0}
@@ -974,32 +1013,38 @@ class SubjectPhotos(Attachments):
         service serves)."""
         return self._carried(settled, seq).count(None)
 
-    def records(self, settled: Mapping[str, str | None], seq: int | None,
+    def records(self, settled: Mapping[str, str | None], seq: int | None, *,
+                merges: MergeRequests | None = None,
                 ) -> Iterator[VaultRecord]:
         """Only the user's own figure can travel without a matching memory scope."""
+        moves = self._read(lambda db: _carried_moves(db, merges or {}), {})
         picks = self._read(lambda db: db.execute(
-            "SELECT user_id, subject_id, subject_keys, look, figure, settled FROM figure "
+            "SELECT user_id, subject_id, subject_keys, look, figure, settled, picked FROM figure "
             "JOIN user_state USING (user_id) WHERE subject_id=? OR "
             "(live_seq=? AND settled IS NOT NULL) ORDER BY user_id, picked",
             (USER_SUBJECT, seq)).fetchall(), [])
-        for user, subject, keys, look, number, mark in picks:
+        for user, subject, keys, look, number, mark, picked in picks:
             own = subject == USER_SUBJECT
             if (own or mark == settled.get(user)) and not self.debts.pending(user):
                 yield FigureRecord(
                     user_id=user, subject_type=USER_SUBJECT if own else _figure_type(number),
                     subject_keys=frozenset(cast(list[str], json.loads(keys))),
-                    look=FigureLook(look), figure=number)
+                    look=FigureLook(look), figure=number,
+                    moves=tuple(moves.get((user, "figure", str(picked)), ())))
         seal = self._seal()
         for row in self._carried(settled, seq):
             if row is None:
                 continue
             try:
-                yield from self._record(row, seal)
+                kind = "tag" if row["kind"] == ATTACHMENT_KIND else "portrait"
+                key = row["user_id"], kind, row["photo_id"]
+                yield from self._record(row, seal, tuple(moves.get(key, ())))
             except (PhotoError, KeyError, ValueError, TypeError):
                 # Isolate a damaged key, part or set of links to this one row.
                 continue
 
-    def _record(self, row: sqlite3.Row, seal: PhotoKey) -> Iterator[PhotoRecord | AttachmentRecord]:
+    def _record(self, row: sqlite3.Row, seal: PhotoKey, moves: tuple[MediaMove, ...],
+                ) -> Iterator[PhotoRecord | AttachmentRecord]:
         photo_id, user_id = row["photo_id"], row["user_id"]
         parts, model = self._read(_parts_reader(photo_id), ({}, None))
         key = seal.unwrap(row["wrapped_key"], user_id, photo_id)
@@ -1014,7 +1059,7 @@ class SubjectPhotos(Attachments):
             if links is not None:
                 yield AttachmentRecord(
                     user_id, links, row["media_type"], row["thumb_type"], row["width"],
-                    row["height"], row["added_ms"], opened(_PICTURE), opened(_THUMB))
+                    row["height"], row["added_ms"], opened(_PICTURE), opened(_THUMB), moves)
             return
         yield PhotoRecord(
             user_id=user_id, subject_type=row["subject_type"],
@@ -1022,11 +1067,12 @@ class SubjectPhotos(Attachments):
             is_user=row["subject_id"] == USER_SUBJECT, media_type=row["media_type"],
             thumb_type=row["thumb_type"], width=row["width"], height=row["height"],
             added_ms=row["added_ms"], picture=opened(_PICTURE), thumb=opened(_THUMB),
+            moves=moves,
             model=None if model is None or _MODEL not in parts else ModelRecord(
                 model[0], model[1], model[2], opened(_MODEL)))
 
-    def adopt(self, records: Iterable[VaultRecord],
-              store: PhotoStore) -> dict[str, int]:
+    def adopt(self, records: Iterable[VaultRecord], store: PhotoStore, *,
+              merges: ReplayedMerges | None = None) -> dict[str, int]:
         """Restore exact memory selections and mutually matched portrait owners.
 
         Stream attachments into one transaction so a damaged later line rolls back earlier
@@ -1054,16 +1100,17 @@ class SubjectPhotos(Attachments):
                     owner = USER_SUBJECT if record.subject_type == USER_SUBJECT else (
                         _figure_owner(record.subject_keys, view.subjects, record.figure))
                     if owner is not None:
-                        db.execute("INSERT OR REPLACE INTO figure (user_id, subject_id, look, "
-                                   "figure, subject_keys) VALUES (?, ?, ?, ?, ?)",
-                                   (record.user_id, owner, record.look, record.figure,
-                                    "[]" if owner == USER_SUBJECT else
-                                    json.dumps(sorted(view.subjects[owner].keys))))
+                        keys = "[]" if owner == USER_SUBJECT else json.dumps(
+                            sorted(view.subjects[owner].keys))
+                        picked = _pick(db, record.user_id, owner, record.look, record.figure, keys)
+                        _restore_moves(db, record, "figure", picked, (owner,), view, merges)
                         bump(db, record.user_id)
                         figures.add(record.user_id)
                     continue
                 matched = _assign(record.links.tags, view.subjects)
                 if self._adopt_attachment(db, record, view, index, matched, seal):
+                    _restore_moves(db, record, "tag", record.links.item_id, matched.values(),
+                                   view, merges)
                     kept += 1
                 else:
                     lost += 1
@@ -1073,7 +1120,8 @@ class SubjectPhotos(Attachments):
         assert attachments is not None
         attached = unmatched = 0
         for user_id, mine in by_user.items():
-            subjects = store.live_subjects(user_id)
+            view = store.live_moments(user_id)
+            subjects = view.subjects
             chosen = _assign(mine, subjects)
             for index, record in enumerate(mine):
                 subject = chosen.get(index)
@@ -1082,11 +1130,14 @@ class SubjectPhotos(Attachments):
                         or found.type not in PHOTO_TYPES:
                     unmatched += 1
                     continue
+                if record.model is not None:
+                    self._check_model(record.user_id, record.model)
                 photo_id = secrets.token_hex(16)
                 data_key = AESGCM.generate_key(bit_length=256)
 
                 def write(connection: sqlite3.Connection, *, record: PhotoRecord = record,
                           subject: str = subject, found: LiveSubject = found,
+                          view: LiveMoments = view,
                           photo_id: str = photo_id, data_key: bytes = data_key) -> bool:
                     if connection.execute("SELECT 1 FROM photo WHERE user_id = ? AND "
                                           "subject_id = ?", (record.user_id, subject)
@@ -1100,12 +1151,15 @@ class SubjectPhotos(Attachments):
                                           record.picture),
                                  thumb=(record.thumb_type, record.thumb), rev=1,
                                  permission=False, added_ms=record.added_ms)
+                    _restore_moves(connection, record, "portrait", photo_id, (subject,),
+                                   view, merges)
+                    if record.model is not None:
+                        self._store_model(connection, record.user_id, photo_id, data_key, seal,
+                                          record.model)
                     return True
 
                 if self._write(write, create=True):
                     attached += 1
-                    if record.model is not None:
-                        self.attach_model(record.user_id, subject, record.model)
                 else:
                     unmatched += 1
         for user in figures:
@@ -1152,6 +1206,141 @@ def _figure_owner(keys: frozenset[str], live: Mapping[str, LiveSubject], number:
                if subject != USER_SUBJECT and found.type == _figure_type(number)
                and keys and keys <= found.keys]
     return matches[0] if len(matches) == 1 else None
+
+
+def _carried_moves(
+    db: sqlite3.Connection, merges: MergeRequests,
+) -> dict[tuple[str, str, str], list[MediaMove]]:
+    """Only receipts of surviving decisions travel, in the order they were made."""
+    carried: dict[tuple[str, str, str], list[MediaMove]] = {}
+    for (user, action, source, target), request in merges.items():
+        if action != "merge":
+            continue
+        prefix = move_prefix(user, source, target)
+        rows = db.execute("SELECT name, value FROM meta WHERE name GLOB ?", (prefix + "*",))
+        for name, shared in rows:
+            route, item = str(name)[len(prefix):].split(":", 1)
+            kind, *parts = route.split(".")
+            path = tuple((user, "part", a, b) for a, b in pairwise([target, *parts]))
+            if all(edge in merges for edge in path):
+                move = MediaMove(request, bool(shared), tuple(merges[edge] for edge in path))
+                carried.setdefault((user, kind, item), []).append(move)
+    return carried
+
+
+def _remember_move(
+    db: sqlite3.Connection, prefix: str, kind: str, item: str, shared: bool = False,
+) -> None:
+    db.execute("INSERT OR IGNORE INTO meta VALUES (?, ?)", (f"{prefix}{kind}:{item}", int(shared)))
+
+
+def _restore_moves(
+    db: sqlite3.Connection, record: VaultRecord, kind: str, item: str, owners: Iterable[str],
+    view: LiveMoments, merges: ReplayedMerges | None,
+) -> None:
+    """Trace only replayed merges back from the matched owners on this pin."""
+    if not record.moves or not merges:
+        return
+    user = record.user_id
+    linked = set(owners)
+    for move in reversed(record.moves):
+        pair = merges.get((user, move.request))
+        if pair is None or (move.parts and kind != "tag"):
+            continue
+        source, target = pair
+        if view.merged.get(source) != target:
+            continue
+        parts: list[str] = []
+        owner = target
+        for request in move.parts:
+            part = merges.get((user, request))
+            if part is None or part[0] != owner or view.parted.get(part[1]) != owner:
+                break
+            owner = part[1]
+            parts.append(owner)
+        if len(parts) != len(move.parts) or owner not in linked:
+            continue
+        route = ".".join([kind, *parts])
+        _remember_move(db, move_prefix(user, source, target), route, item, move.shared)
+        linked.add(source)
+        if not move.shared:
+            linked.remove(owner)
+
+
+def _pick(
+    db: sqlite3.Connection, user: str, subject: str, look: str, number: int, keys: str,
+) -> str:
+    """A new choice owns no merge receipts, even if SQLite reused a deleted pick's id."""
+    picked = db.execute(
+        "INSERT OR REPLACE INTO figure (user_id, subject_id, look, figure, subject_keys) "
+        "VALUES (?, ?, ?, ?, ?)", (user, subject, look, number, keys)).lastrowid
+    receipt = binding_prefix(user) + f"*:figure:{picked}"
+    db.execute("DELETE FROM meta WHERE name GLOB ?", (receipt,))
+    return str(picked)
+
+
+def _return_tag(db: sqlite3.Connection, view: LiveMoments, name: str, kind: str,
+                target: str, item: str, shared: bool) -> None:
+    """Reunite a parted tag with its earlier card before the two tags coalesce."""
+    prior, _, person = kind.rpartition(".")
+    parent = target if prior == "tag" else prior.rpartition(".")[2]
+    if person in view.parted or view.merged.get(person) != parent:
+        return
+    both = db.execute(
+        "SELECT COUNT(*) FROM tag WHERE photo_id=? AND subject_id IN (?, ?)",
+        (item, person, parent)).fetchone()[0] == 2
+    prefix = name.removesuffix(f".{person}:{item}")
+    db.execute("UPDATE meta SET name=?, value=? WHERE name=?",
+               (f"{prefix}:{item}", int(shared or both), name))
+
+
+def _move_media(db: sqlite3.Connection, user: str, view: LiveMoments) -> None:
+    """Reassign live media. A vault receipt reverses only a binding still in place."""
+    prefix = binding_prefix(user)
+    rows = db.execute("SELECT name, value FROM meta WHERE name GLOB ?", (prefix + "*",))
+    for name, shared in rows.fetchall():
+        source, target, kind, item = name[len(prefix):].split(":", 3)
+        if view.merged.get(source) == target and (
+            target in view.subjects or target in view.merged
+        ):
+            if kind.startswith("tag."):
+                _return_tag(db, view, name, kind, target, item, shared)
+            continue
+        if source in view.subjects and target in view.subjects:
+            if kind == "tag" and shared:
+                db.execute("INSERT OR IGNORE INTO tag SELECT photo_id, ?, subject_type, "
+                           "subject_keys FROM tag WHERE photo_id=? AND subject_id=?",
+                           (source, item, target))
+            elif kind == "tag":
+                db.execute("UPDATE OR IGNORE tag SET subject_id=? WHERE photo_id=? "
+                           "AND subject_id=?", (source, item, target))
+            elif kind == "portrait":
+                db.execute("UPDATE OR IGNORE portrait SET subject_id=? WHERE photo_id=? "
+                           "AND user_id=? AND subject_id=?", (source, item, user, target))
+            elif kind == "figure":
+                db.execute("UPDATE OR IGNORE figure SET subject_id=? WHERE picked=? "
+                           "AND user_id=? AND subject_id=?", (source, item, user, target))
+        db.execute("DELETE FROM meta WHERE name=?", (name,))
+
+    for source, target in view.merged.items():
+        if target not in view.subjects:
+            continue
+        receipt = move_prefix(user, source, target)
+        for item, in db.execute("SELECT photo_id FROM portrait WHERE user_id=? AND subject_id=?",
+                                (user, source)).fetchall():
+            db.execute("UPDATE portrait SET subject_id=? WHERE photo_id=?", (target, item))
+            _remember_move(db, receipt, "portrait", item)
+        for picked, in db.execute("SELECT picked FROM figure WHERE user_id=? AND subject_id=?",
+                                  (user, source)).fetchall():
+            db.execute("UPDATE OR IGNORE figure SET subject_id=? WHERE picked=?", (target, picked))
+            _remember_move(db, receipt, "figure", str(picked))
+        for item, in db.execute("SELECT photo_id FROM tag JOIN item USING (photo_id) "
+                                "WHERE user_id=? AND subject_id=?", (user, source)).fetchall():
+            shared = not db.execute("UPDATE OR IGNORE tag SET subject_id=? WHERE subject_id=? "
+                                    "AND photo_id=?", (target, source, item)).rowcount
+            if shared:
+                db.execute("DELETE FROM tag WHERE subject_id=? AND photo_id=?", (source, item))
+            _remember_move(db, receipt, "tag", item, shared)
 
 
 def _refresh_figures(db: sqlite3.Connection, user: str, live: Mapping[str, LiveSubject], *,

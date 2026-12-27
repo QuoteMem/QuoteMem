@@ -104,7 +104,6 @@ from __future__ import annotations
 
 import asyncio
 import os
-import re
 import shutil
 import time
 from collections import deque
@@ -123,6 +122,7 @@ from quotemem.agent.export import (
     export_store,
     hidden_forgets,
     listed_texts,
+    rebuilt_users,
     require_exportable,
     store_change_seq,
 )
@@ -140,6 +140,7 @@ from quotemem.agent.journal import (
     running_release,
 )
 from quotemem.agent.journal_key import JournalKey, KeySource, key_for, write_key_file
+from quotemem.agent.person_replay import MissedPersonV1
 from quotemem.agent.photo_transfer import read_sidecar, sidecar_path
 from quotemem.agent.photos import PHOTOS_FILE, SubjectPhotos
 from quotemem.agent.privacy import refuse_unfinished
@@ -158,22 +159,24 @@ from quotemem.agent.secrets import (
 )
 from quotemem.agent.serve import AgentServeOptions, AgentService, compose
 from quotemem.agent.settings import (
-    AGENT_JOB_ID,
     agent_provider_config,
     stored_identity,
     stored_provider_config,
 )
 from quotemem.agent.users import MAIN_USER_FILE, kept_main_user, saved_main_user
+from quotemem.api.memory_list import MemoryListV1
 from quotemem.api.memory_retire import QuotedRange
 from quotemem.core.clock import now_ms as _now_ms
 from quotemem.core.entities import EndedV1
-from quotemem.core.errors import QuoteMemError
+from quotemem.core.errors import OtherRelease, QuoteMemError
 from quotemem.core.extraction_policy import AddMode, ReviewMode
 from quotemem.core.platform_files import (
     OF_THE_SYSTEM,
     OWNER_LOCK_NAME,
+    REBUILD_FILES,
     ensure_private_directory,
     open_private_file,
+    rebuild_file_name,
 )
 from quotemem.core.readability import WITHHELD_MARKER
 from quotemem.core.request_budget import DEFAULT_REQUEST_CONTRACT_VERSION
@@ -192,7 +195,7 @@ from quotemem.core.settings import (
 )
 from quotemem.core.terminal import notice
 from quotemem.core.time_zone import in_calendar
-from quotemem.providers.config import DEFAULT_ADD_MODE, ProviderConfig
+from quotemem.providers.config import AGENT_JOB_ID, DEFAULT_ADD_MODE, ProviderConfig
 from quotemem.service.listener import UvicornListener
 from quotemem.store.metadata import StrictModel
 
@@ -258,7 +261,10 @@ class RebuildStateV1(StrictModel):
     journal_sha256: str
     total: int = Field(ge=0)
     next: int = Field(ge=0)
+    next_person: int = Field(default=0, ge=0, exclude_if=lambda value: not value)
     complete: bool = False
+    missed_people: list[MissedPersonV1] = Field(default_factory=list[MissedPersonV1],
+                                                exclude_if=lambda value: not value)
     started_at_ms: int
     updated_at_ms: int
     made: RebuildMadeV1
@@ -283,8 +289,8 @@ class RebuildPlan:
 
     def estimate(self) -> dict[str, object]:
         """The plan as a JSON document: counts, call estimates, what the new folder is made
-        with, what goes along of the old one and what does not, and the memories that cannot
-        be rebuilt, with their text where the old store is at hand. A journal holds none."""
+        with, what goes along of the old one and what does not, and the memories at risk,
+        with their text where the old store is at hand. A journal holds none."""
         remaining = self.total - self.resume_at
         lost: dict[str, object] = {} if not self.source_removed else {
             "source_removed_note": NO_TEXTS} if self.texts is None else {
@@ -302,8 +308,9 @@ class RebuildPlan:
             "not_carried_over": self.made.not_carried_over,
             "source_removed_count": len(self.source_removed),
             "source_removed_memory_ids": list(self.source_removed),
-            **({"warning": "These memories cannot be rebuilt because their original words "
-                           "were removed at your request."} if self.source_removed else {}),
+            **({"warning": "A forget removed some or all of these memories' original words. "
+                           "Only the words left can support a new reading."}
+               if self.source_removed else {}),
             **lost,
             "estimated_chat_calls": self.adds * CHAT_CALLS_PER_ADD
             + self.forget_statements * CALLS_PER_FORGET_STATEMENT,
@@ -362,11 +369,8 @@ def _preparing(target: Path) -> Path:
 _WRITTEN: Final = frozenset({
     Path(MAIN_USER_FILE), *(Path(setting.kept_in) for setting in TABLE.values()
                             if setting.kept_in is not None),
-    *(Path("rebuild", name) for name in (
-        "preparing", "journal.key", "journal.jsonl", "journal.jsonl.photos", "state.json"))})
+    *(Path("rebuild", name) for name in REBUILD_FILES)})
 """What a preparation writes into the new folder."""
-_UNFINISHED: Final = re.compile(r"(.+)\.tmp|\.(.+)\.\d+\.partial")
-"""The name of a file that is not whole yet, with the name it gets then."""
 
 
 def _found_in(target: Path) -> tuple[list[Path], Path | None]:
@@ -379,8 +383,7 @@ def _found_in(target: Path) -> tuple[list[Path], Path | None]:
         if path.name in OF_THE_SYSTEM or path.is_dir() and not path.is_symlink():
             continue
         named = path.relative_to(target)
-        cut = _UNFINISHED.fullmatch(named.name)
-        if prepared and (named if cut is None else named.with_name(cut[1] or cut[2])) in _WRITTEN:
+        if prepared and named.with_name(rebuild_file_name(named.name)) in _WRITTEN:
             left.append(path)
         elif not (prepared and (named.parts[0] == LOG_FOLDER
                                 or named == Path("workspace", OWNER_LOCK_NAME))):
@@ -428,6 +431,20 @@ def drop_copy(target: Path) -> bool:
     return bool(left)
 
 
+def _unfinished(folder: Path, *, resumable: bool) -> QuoteMemError:
+    advice = (": run the same `quotemem rebuild` command again, then start the service"
+              if resumable else " and cannot go on there: run it with a new --to")
+    return QuoteMemError(
+        "operation_conflict", f"The rebuild into {folder} is not finished{advice}. "
+        f"To use what is there as it is, delete {_rebuild_dir(folder)} first")
+
+
+def require_prepared(folder: Path) -> None:
+    """A database found before the rebuild commits its state belongs to another store."""
+    if _preparing(folder).exists() and _read_state(folder) is None:
+        raise _unfinished(folder, resumable=False)
+
+
 def settle(folder: Path) -> None:
     """What a start of the service owes the rebuild that made ``folder``, if one did.
 
@@ -441,11 +458,7 @@ def settle(folder: Path) -> None:
     except QuoteMemError:
         state = None
     if state is None or not state.complete:
-        goes_on = state is not None or _found_in(folder)[1] is None
-        raise QuoteMemError("operation_conflict", f"The rebuild into {folder} is not finished" + (
-            ": run the same `quotemem rebuild` command again, then start the service" if goes_on
-            else " and cannot go on there: run it with a new --to")
-            + f". To use what is there as it is, delete {_rebuild_dir(folder)} first")
+        raise _unfinished(folder, resumable=state is not None or _found_in(folder)[1] is None)
     drop_copy(folder)
 
 
@@ -570,17 +583,16 @@ def held_ranges(
             for span in entry.held:
                 found.setdefault(entry.user_id, set()).add((QuotedRange(
                     entry.session_id, entry.request_id, span.message, span.byte_start,
-                    span.byte_end), span.statement))
+                    span.byte_end, fragment=span.fragment), span.statement))
     return {user: frozenset(ranges) for user, ranges in found.items()}
 
 
 def held_quotes(
     held: dict[str, frozenset[tuple[QuotedRange, str]]],
 ) -> dict[str, frozenset[tuple[str, str, int, int, int]]]:
-    """Per user, the ranges of ``held`` alone (session id, request id, message ordinal, byte
-    start, byte end): the words a memory the old store held quoted, whatever its statement."""
+    """Only intact quotes can count for a different statement in the safety pass."""
     return {user: frozenset((item.session_id, item.request_id, item.ordinal, item.byte_start,
-                             item.byte_end) for item, _ in ranges)
+                             item.byte_end) for item, _ in ranges if not item.fragment)
             for user, ranges in held.items()}
 
 
@@ -642,7 +654,7 @@ def _journal_key(journal: Journal, keys: KeySource, target: Path | None) -> Jour
     return key_for(journal.header.encryption, keys)
 
 
-def photo_adopter(journal: Journal, keys: KeySource, target: Path,
+def photo_adopter(journal: Journal, keys: KeySource, target: Path, entries: tuple[ReplayEntry, ...],
                   ) -> Callable[[AgentStore], dict[str, int]] | None:
     """Attaches the journal's photos (``agent.photo_transfer``) to matching subjects
     and memories in the rebuilt store (``SubjectPhotos.adopt``); None without a photos file. A
@@ -659,9 +671,11 @@ def photo_adopter(journal: Journal, keys: KeySource, target: Path,
         return None
 
     def adopt(store: AgentStore) -> dict[str, int]:
+        merges = store.replayed_merges(
+            entry for entry in entries if isinstance(entry, JournalAddV1))
         photos = SubjectPhotos(target / PHOTOS_FILE, lambda: store_key(target / "workspace"))
         try:
-            return photos.adopt(read_sidecar(sidecar, key, journal.sha256), store)
+            return photos.adopt(read_sidecar(sidecar, key, journal.sha256), store, merges=merges)
         except QuoteMemError as error:
             notice({"status": "photos_skipped", "code": error.code,
                     "message": "The photos file does not belong to this journal"})
@@ -911,7 +925,7 @@ def plan(journal: Journal, state: RebuildStateV1,
          texts: Callable[[Sequence[str]], Mapping[str, str] | None] = lambda _: None, *,
          settings: Sequence[str] = ()) -> RebuildPlan:
     """The rebuild plan of ``journal`` from ``state``. ``texts`` reads what the old store shows
-    of the memories that cannot be rebuilt; ``settings`` says those of the new folder."""
+    of the memories at risk; ``settings`` says those of the new folder."""
     counts = journal.end.counts
     removed = tuple(sorted({
         memory.memory_id for entry in journal.entries if isinstance(entry, JournalAddV1)
@@ -965,7 +979,7 @@ def add_body(entry: JournalAddV1, *, hide: SecretMatcher | None = None) -> dict[
     """The ``/memory/add`` body that replays one journal Add; with ``hide`` (`kept_values`)
     every secret it finds, across the messages, is ``[redacted credential]``."""
     messages: list[dict[str, object]] = []
-    versioned = False
+    versioned = entry.source_metadata_version is not None
     contents = _replay_contents(entry, hide)
     for message, content in zip(entry.messages, contents, strict=True):
         fields: dict[str, object] = {"role": message.role, "content": content}
@@ -992,6 +1006,8 @@ def add_body(entry: JournalAddV1, *, hide: SecretMatcher | None = None) -> dict[
         body["include_tool_output"] = True
     if versioned:
         body["source_metadata_version"] = 1
+    if entry.unattended:
+        body["unattended"] = True
     return body
 
 
@@ -1229,8 +1245,16 @@ async def replay(
                 if isinstance(entry, JournalAddV1):
                     service.gateway.privacy = privacy.replaying(entry.privacy_data)
                     with service.store.replaying(entry):
-                        await _post(http, "/memory/add", add_body(entry, hide=hide),
-                                    record=state.next)
+                        seen = (entry.messages[0].after_write_ms
+                                if len(entry.messages) == 1 else None)
+                        if seen is not None and 0 < seen <= entry.ingested_at_ms:
+                            key = (entry.user_id, entry.session_id, entry.request_id)
+                            service.gateway.replayed_note = key, seen
+                        try:
+                            await _post(http, "/memory/add", add_body(entry, hide=hide),
+                                        record=state.next)
+                        finally:
+                            service.gateway.replayed_note = None
                     alone = frozenset(span.ordinal for span in entry.withheld
                                       if span.reason == FORGOTTEN_MESSAGE)
                     whole = any(span.reason == FORGOTTEN_CONVERSATION for span in entry.withheld)
@@ -1241,6 +1265,15 @@ async def replay(
                     if state.next in ending:
                         retired += await asyncio.to_thread(
                             _retire, service, ending[state.next])
+                    for index in range(state.next_person, len(entry.people)):
+                        missed = await asyncio.to_thread(
+                            service.store.replay_decision, entry, index)
+                        if missed is not None:
+                            # A later decision can make an earlier mismatch look applicable.
+                            state = state.model_copy(update={
+                                "next_person": index + 1, "updated_at_ms": _now_ms(),
+                                "missed_people": [*state.missed_people, missed]})
+                            _write_state(target, state)
                     if state.next in rewithholding:
                         late = rewithholding[state.next]
                         await asyncio.to_thread(partial(
@@ -1258,7 +1291,7 @@ async def replay(
                     forgotten += done_by.memories
                     tombstoned += done_by.tombstoned
                 state = state.model_copy(update={
-                    "next": state.next + 1, "updated_at_ms": _now_ms(),
+                    "next": state.next + 1, "next_person": 0, "updated_at_ms": _now_ms(),
                 })
                 _write_state(target, state)
                 if progress is not None:
@@ -1382,15 +1415,48 @@ def run_rebuild(
         final = asyncio.run(replay(
             service, client, entries, state, async_transport=async_transport,
             progress=progress,
-            photos=photo_adopter(journal, keys or KeySource(), target),
+            photos=photo_adopter(journal, keys or KeySource(), target, entries),
             hide=kept_values(entries) if journal.header.kept_secrets
             and not now[PRIVACY_DATA].held else None))
     drop_copy(target)
     return _rebuilt(options, final)
 
 
+def _unmatched(folder: Path, state: RebuildStateV1,
+               listing: Callable[[str], MemoryListV1]) -> list[dict[str, str]]:
+    users = rebuilt_users(folder)
+    decisions: list[dict[str, str]] = []
+    for scope in dict.fromkeys(m.scope_id for m in state.missed_people):
+        user = users.get(scope)
+        shown = listing(user) if user else None
+        decisions.extend(m.describe(shown) for m in state.missed_people if m.scope_id == scope)
+    return decisions
+
+
+def missed_people(folder: Path, url: str, environment: Mapping[str, str]) -> None:
+    """Report the last rebuild's unmatched decisions with current names in every dataset."""
+    from quotemem.agent.memories import list_memories
+
+    state = _read_state(folder)
+    if state and state.missed_people:
+        decisions = _unmatched(folder, state, lambda user: list_memories(
+            folder, url=url, user_id=user, status="all", limit=None, environment=environment)[0])
+        notice({"people_unmatched": len(decisions), "decisions": decisions})
+
+
 def _rebuilt(options: RebuildOptions, state: RebuildStateV1) -> int:
+    from quotemem.agent.memories import as_served, collect, read_offline
+    from quotemem.agent.privacy import Privacy
+
+    target = options.target.expanduser()
+    mistakes: list[dict[str, str]] = []
+    if state.missed_people:
+        rules = Privacy.of_folder(target)
+        with read_offline(target) as page:
+            mistakes = _unmatched(target, state, lambda user: as_served(
+                collect(page, user_id=user, status="all", limit=None), rules, user))
     notice({"status": "rebuilt", "records": state.total,
+            **({"people_unmatched": len(mistakes), "decisions": mistakes} if mistakes else {}),
             "data_dir": str(options.target.expanduser()),
             **({"not_carried_over": [TOLD_SINCE]}
                if _used_since(options.source.expanduser(), state.made) else {}),
@@ -1414,18 +1480,11 @@ def _with_this_release() -> str:
 def describe_upgrade(code: str) -> dict[str, object] | None:
     """The fix-it hint for a store this release cannot open, else None."""
     if code == "schema_mismatch":
-        return {
-            "upgrade": "This store was made by another QuoteMem release, so this one does "
-                       "not open it. Leave the folder as it is. Start with a new, empty one: "
-                       "move the old folder aside, or pass `--data-dir <new data dir>`. "
-                       "Then bring your chats in again with `quotemem import`. What you asked "
-                       "QuoteMem to forget is not carried over: ask again after the import.",
-        }
+        return {"upgrade": OtherRelease.message}
     if code == "workspace_moved":
         return {
-            "upgrade": "This store was made in another folder and opens only there. Nothing in "
-                       "it is lost: move the folder back to its old place and start again. To "
-                       f"use it in another place, rebuild it there {_with_this_release()}",
+            "upgrade": "To make a separate store, rebuild into an empty folder "
+                       f"{_with_this_release()} This uses your models.",
         }
     if code == "workspace_binding_mismatch":
         return {

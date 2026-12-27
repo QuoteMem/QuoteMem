@@ -1,6 +1,6 @@
 """Explicit composition of the small supported provider set; no provider registry."""
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
@@ -16,6 +16,7 @@ from quotemem.providers.adapters import (
 from quotemem.providers.config import ProviderConfig, ProviderCredentials
 from quotemem.providers.contracts import EmbeddingProvider, StructuredInferenceProvider
 from quotemem.providers.deadline_transport import AsyncClientFactory
+from quotemem.store.writer_mutex import ProgressCancellation
 
 
 @runtime_checkable
@@ -32,6 +33,7 @@ class Providers:
 
     embedding: EmbeddingProvider
     inference: StructuredInferenceProvider
+    interrupt_on: Callable[[ProgressCancellation], None]
 
 
 def create_providers(
@@ -59,7 +61,14 @@ def create_providers(
         client, config.openai_base_url, credentials.openai or "",
         async_client_factory=async_client_factory,
     )
+
+    def interrupt_on(stop: ProgressCancellation) -> None:
+        """Attach this service's stop after its synchronous opening probes."""
+        if async_client_factory is not None:
+            studio.stop = gateway.stop = stop
+
     return Providers(
+        interrupt_on=interrupt_on,
         embedding=ModelStudioEmbedding(
             studio, timeout_ms=client.embedding_timeout_ms if isinstance(
                 client, _EmbeddingTimeout) else None,

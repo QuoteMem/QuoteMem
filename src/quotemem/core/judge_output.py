@@ -53,7 +53,7 @@ from quotemem.core.extraction_output import (
     WireDate,
     WireText,
 )
-from quotemem.core.forget_match import other_script, tied_name
+from quotemem.core.forget_match import negated, other_script, tied_name
 from quotemem.core.forget_reword import number_replacement
 from quotemem.core.identity import canonical_json
 from quotemem.core.judge_structure import (
@@ -68,6 +68,7 @@ from quotemem.core.judge_structure import (
     member_constraints,
     quote_context,
     quote_sentence,
+    quoted_assertion,
     repeated_predicate,
     self_report,
     settle_attribution,
@@ -90,7 +91,7 @@ from quotemem.store.metadata import OpaqueIdSpec, OpaquePayloadSpec, StrictModel
 
 JUDGE_BATCH_V8_SCHEMA_ID = "judge-batch-v8"
 JUDGE_V8_SCHEMA_ID = "judge-v8"
-JUDGE_BATCH_V8_SCHEMA_REVISION = 14
+JUDGE_BATCH_V8_SCHEMA_REVISION = 15
 """Revision of judge-batch-v8's per-member result schema and acceptance.
 
 The wire keeps the schema name ``judge_batch_v8``, so a judge binding pins this
@@ -127,6 +128,8 @@ came after, and only such a member's schema offers the tombstone verdict ``told_
 given for any other tombstone is stored as ``restates``.
 A named subject's descriptor can identify the person performing one
 quoted activity (``_quoted_activity``).
+One confirmed name in its own sentence can be the predicate or identify the
+object of a single relation (``_quoted_name``).
 """
 MAX_BATCH_MEMBERS = 4
 """The full mode's members a request."""
@@ -1185,34 +1188,61 @@ def renames_itself(naming: Sequence[JudgeNamingV8]) -> bool:
         slot == entry.slot and name != entry.name for slot, name in named) for entry in naming)
 
 
+def _named_object(member: JudgeMemberV8, said: str, name: str) -> bool:
+    """A relative clause and its direct form assert one relation to the same person."""
+    if (member.kind != "state" or len(member.anchors) != 2
+            or member.anchors[0].binding != _SELF_BINDING or not name.isalpha()
+            or member.time.text or member.time.valid_from or member.time.valid_to):
+        return False
+    subject, _, verb = said.rpartition(" ")
+    claim = member.statement.removesuffix(".")
+    if not (subject == f"{name} is a person I" and verb.isalpha() and claim.endswith(f" {name}")):
+        return False
+    predicate = claim.removesuffix(f" {name}").removesuffix(" a person named")
+    return repeated_predicate(f"{predicate} {name}.", f"I {verb} {name}", None)
+
+
 def _quoted_name(
     member: JudgeMemberV8, catalog: Mapping[str, CatalogEntryV8], verdict: JudgeV8,
 ) -> bool:
-    """One confirmed name for a described subject, repeated in the user's own words."""
-    primary = member.anchors[0].entity
-    if (primary is None or len(member.naming) != 1 or len(member.quotes) != 1
+    """One assertion with a confirmed name in the user's own words."""
+    if (len(member.naming) != 1 or len(member.quotes) != 1
             or member.sensitivity_classes or member.correction_requested or member.revises
             or member.history or member.tombstones or verdict.support != _SUPPORTED
-            or verdict.fidelity != _COMPLETE or verdict.group_support != [_SUPPORTED]
-            or not any(e.slot == 0 and e.verdict == _CONFIRM for e in verdict.entities)):
+            or verdict.fidelity != _COMPLETE or verdict.group_support != [_SUPPORTED]):
         return False
     name = member.naming[0]
-    entity = catalog[primary]
-    tie = tied_name(member.statement)
-    if (name.slot != 0 or name.name_kind != NAME or tie is None or tie[1] != name.name
-            or not isinstance(entity, JudgeNewEntityEntryV8) or entity.proposed_name != name.name
-            or not folded(member.statement).startswith(folded(entity.descriptor) + " ")
-            or not folded(entity.descriptor).endswith(" " + folded(tie[0]))):
+    named = next(anchor for anchor in member.anchors if anchor.slot == name.slot)
+    if (named.binding != "nominated" or named.entity is None or name.name_kind != NAME
+            or any(a.slot != name.slot and a.binding != _SELF_BINDING for a in member.anchors)
+            or _entities_fault(member, verdict.entities)
+            or verdict.entities[0].verdict != _CONFIRM):
+        return False
+    entity = catalog[named.entity]
+    if not isinstance(entity, JudgeNewEntityEntryV8) or entity.proposed_name != name.name:
         return False
     quote = member.quotes[0]
     source = catalog[quote.source]
-    return (isinstance(source, JudgeMessageEntryV8) and source.role == _USER_ROLE
-            and not source.excerpt and quote.text in source.text
-            and token_seq(source.text) == token_seq(quote.text)
-            and (repeated_predicate(member.statement, quote.text, None)
-                 or other_script(tie[0], quote.text.partition(name.name)[0])
-                 and quote.text.rstrip("\N{IDEOGRAPHIC FULL STOP}").endswith(name.name)
-                 and quote.text.count(name.name) == 1))
+    if (not isinstance(source, JudgeMessageEntryV8) or source.role != _USER_ROLE
+            or source.speaker is not None or source.excerpt):
+        return False
+    said = quoted_assertion(source.text, quote.text)
+    if not said:
+        return False
+    if entity.entity_type == "person" and _named_object(member, said, name.name):
+        return True
+    tie = tied_name(member.statement)
+    if (tie is None or tie[1] != name.name
+            or not folded(member.statement).startswith(folded(entity.descriptor) + " ")
+            or not folded(entity.descriptor).endswith(" " + folded(tie[0]))):
+        return False
+    if repeated_predicate(member.statement, quote.text, None):
+        return True
+    if not said.endswith(name.name) or said.count(name.name) != 1 or negated(said):
+        return False
+    return (other_script(tie[0], said.removesuffix(name.name))
+            or said.endswith(f" is {name.name}") and repeated_predicate(
+                f"{entity.descriptor} is {name.name}.", said, None))
 
 
 def _quoted_activity(
@@ -1304,7 +1334,7 @@ def _settled(
     quotes = _user_quotes(member, catalog)
     if verdict.atomicity == _COMPOUND and (
         identified_attribute(member.statement) or renames_itself(member.naming)
-        or _quoted_name(member, catalog, verdict) or _quoted_activity(member, catalog, quotes)
+        or _quoted_activity(member, catalog, quotes)
     ):
         changes["atomicity"] = "atomic"
     if any(new is not old for new, old in zip(relations, verdict.relations, strict=True)):
@@ -1498,8 +1528,12 @@ def accept_judge_batch(
             outcomes.append(_refused(item.member_id, "result_schema"))
             continue
         verdict = _revised_subject(item.member, request.catalog, verdict)
+        verdict = _unjudged_dropped(item.member, verdict)
+        # A name needs the judge's own confirmation and fidelity verdict.
+        if verdict.atomicity == _COMPOUND and _quoted_name(item.member, request.catalog, verdict):
+            verdict = verdict.model_copy(update={"atomicity": _ATOMIC})
         verdict = _nulls_answered(item.member, _whole_kept(
-            item.member, request.catalog, _unjudged_dropped(item.member, verdict)))
+            item.member, request.catalog, verdict))
         fault = _member_fault(item.member, verdict)
         if (fallen := _FALLBACKS.get(fault)) is not None:
             fallback = fallen(item.member, verdict)

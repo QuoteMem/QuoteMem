@@ -63,7 +63,7 @@ import { lockOwned, readJson, releaseLock, tryLock, writeFileAtomic } from './lo
 import { DIRECT_START_FILE, alive, bootTime, homeDir, hostName, ownerGone, powershellEnv, powershellPath, processIdentity, recordOutlived, spawnDetached, timeLeft, windowsStartLimit } from './proc.mjs';
 
 /** The service release these plugins start; check_package.mjs keeps it equal to package.json. */
-export const SERVICE_RELEASE = '0.6.8';
+export const SERVICE_RELEASE = '0.6.9';
 /** Where `quotemem serve` listens unless told otherwise (the service's DEFAULT_PORT). */
 export const DEFAULT_PORT = 28765;
 /** The service URL when nothing else names one. */
@@ -398,14 +398,14 @@ export function serviceDataDir(env = process.env) {
  * null. Taken only from a regular file (not a link) of at most 4 KiB that,
  * on POSIX, this user owns and no other user can read or write, naming an
  * http URL on 127.0.0.1 or [::1] with a port. On POSIX the process that
- * wrote it still runs (proc.mjs recordOutlived). On Windows the listener
- * proves it holds the record's nonce, within `limits` (recordProof); no proof
- * is asked for `known`, an address the caller uses without its record: null.
+ * wrote it still runs (proc.mjs recordOutlived). Windows and callers asking
+ * for `freshProof` check the listener's nonce within `limits` (recordProof).
+ * They skip `known`, the address the caller already uses.
  * @returns {{url: string, pid: number, release: string|null, file: string}|null}
  */
 export function recordedAddress(
   env = process.env, dataDir = serviceDataDir(env), ports = null,
-  { known = null, ...limits } = {},
+  { known = null, freshProof = false, ...limits } = {},
 ) {
   const file = path.join(dataDir, RECORD_FILE);
   let record;
@@ -424,12 +424,13 @@ export function recordedAddress(
   if (!Number.isInteger(record.pid) || record.pid <= 0) return null;
   const windows = process.platform === 'win32';
   if ((!windows && !ownProcess(record.pid)) || recordOutlived(record, record.pid)) return null;
-  if (windows && (url === known || !recordProof(url, record.nonce, limits))) return null;
+  if ((windows || freshProof)
+      && (url === known || !recordProof(url, record.nonce, { ...limits, freshProof }))) return null;
   return { url, pid: record.pid, release: typeof record.release === 'string' ? record.release : null, file };
 }
 
 /**
- * Whether the listener at `url` holds the record's nonce (Windows). A worker
+ * Whether the listener at `url` holds the record's nonce. A worker
  * asks it (record-proof.mjs) while this synchronous lookup waits: at most
  * `startMs` for the worker to run, then at most `proofMs` for its answer, and
  * at most RECORD_SHARE of the time this process has left: the rest is for its
@@ -437,13 +438,14 @@ export function recordedAddress(
  * several times.
  * @param {string} url
  * @param {unknown} nonce - the record's; another shape than 32 hex digits proves nothing.
- * @param {{worker?: URL, startMs?: number, proofMs?: number}} [options] - tests: another
- *   worker, other limits.
+ * @param {{freshProof?: boolean, worker?: URL, startMs?: number, proofMs?: number}} [options]
+ *   `freshProof` bypasses the memo. Tests can supply a worker and limits.
  */
 export function recordProof(url, nonce, {
-  worker = RECORD_WORKER, startMs = RECORD_START_MS, proofMs = RECORD_PROOF_MS,
+  freshProof = false, worker = RECORD_WORKER, startMs = RECORD_START_MS, proofMs = RECORD_PROOF_MS,
 } = {}) {
   if (typeof nonce !== 'string' || nonce.length !== 32 || !RECORD_NONCE.test(nonce)) return false;
+  if (freshProof) return askListener(url, nonce, { worker, startMs, proofMs });
   const key = `${url}|${nonce}`;
   if (proof?.key !== key || Date.now() - proof.at >= MEMO_MS) {
     const proved = askListener(url, nonce, { worker, startMs, proofMs });
@@ -793,12 +795,17 @@ export function serviceState(env = process.env, { checkCommand = true } = {}) {
 
 // The host name is not compared: it changes with the network on macOS, and
 // the service only ever listens on this computer. The boot time and pid decide.
-function stateOf({ lock }, { checkCommand }) {
-  const record = readJson(lock);
+function stateOf(paths, { checkCommand }) {
+  const record = readJson(paths.lock);
   if (!record) return { record, running: false, ours: null };
   // Started, but PowerShell stopped before it told the pid (Windows): it
   // counts as starting for STARTUP_GRACE_MS, so no second one is started.
-  if (!Number.isInteger(record.pid)) return { record, running: record.pid === null && Number.isFinite(record.startedAt) && Date.now() - record.startedAt < STARTUP_GRACE_MS, ours: null };
+  if (!Number.isInteger(record.pid)) {
+    const starting = record.pid === null && Number.isFinite(record.startedAt)
+      && Date.now() - record.startedAt < STARTUP_GRACE_MS;
+    const running = starting && logFailure(paths, process.env)?.code !== 'schema_mismatch';
+    return { record, running, ours: null };
+  }
   if (ownerGone(record, record.pid, 0, { ignoreHost: true })) return { record, running: false, ours: null };
   const ours = checkCommand ? (() => { const line = commandLineOf(record.pid); return line === null ? null : isServiceCommand(line); })() : null;
   return { record, running: ours !== false, ours };
@@ -838,6 +845,39 @@ export function uvFailure(text) {
  */
 export function startFailure(env = process.env) {
   const paths = servicePaths(env);
+  return lastFailure(paths, env, readJson(paths.lock))?.reason ?? null;
+}
+
+// A new database at the same address gets its own start.
+function storeStamp(dataDir) {
+  try {
+    const file = path.join(dataDir, 'workspace', 'memory.db');
+    const stat = fs.statSync(file, { bigint: true });
+    return [stat.dev, stat.ino, stat.ctimeNs, stat.size].join(':');
+  } catch {
+    return undefined;
+  }
+}
+
+function lastFailure(paths, env, record, dataDir) {
+  const failure = logFailure(paths, env);
+  if (failure?.code === 'schema_mismatch' && record?.storeStamp
+      && (record.release !== SERVICE_RELEASE
+        || record.storeStamp !== storeStamp(dataDir ?? serviceDataDir(env)))) return null;
+  return failure;
+}
+
+/** The last start refused this database, until the store or settings change. */
+export function storeRefusal(local, env = process.env) {
+  if (!local?.dataDir || !local.dir) return null;
+  const paths = pathsIn(local.dir);
+  const { record, running } = stateOf(paths, { checkCommand: false });
+  if (running || !record?.storeStamp) return null;
+  const failure = lastFailure(paths, env, record, local.dataDir);
+  return failure?.code === 'schema_mismatch' ? failure.reason : null;
+}
+
+function logFailure(paths, env) {
   let text;
   try {
     const { size, mtimeMs } = fs.statSync(paths.log);
@@ -849,6 +889,11 @@ export function startFailure(env = process.env) {
   } catch {
     return null;
   }
+  return serviceFailure(text, env);
+}
+
+/** The service's last failure, from its log or a command's output. */
+export function serviceFailure(text, env = process.env) {
   // A shell reads `~` only outside the quotes of a path it is given.
   const inOneLine = (words) => words.replace(/[\s\p{C}\p{Zl}\p{Zp}]+/gu, ' ').replaceAll(`'${homeOf(env)}/`, "~/'").replaceAll(homeOf(env), '~');
   let ran = false;
@@ -858,13 +903,14 @@ export function startFailure(env = process.env) {
     let said;
     try { said = JSON.parse(line); } catch { continue; }
     if (said?.status !== 'failed' && said?.status !== 'store_unopenable') continue;
-    const words = [said.message, said.upgrade].filter((part) => typeof part === 'string' && part.trim())
-      .map((part) => part.trim())
-      .map((part) => (/[.!?]$/.test(part) ? part : `${part}.`)).join(' ');
-    if (words) return inOneLine(words).slice(0, FAILURE_CHARS);
+    const parts = [said.message, said.upgrade]
+      .filter((part) => typeof part === 'string' && part.trim()).map((part) => part.trim());
+    const words = said.code === 'schema_mismatch' ? [...new Set(parts)].join(' ')
+      : parts.map((part) => (/[.!?]$/.test(part) ? part : `${part}.`)).join(' ');
+    if (words) return { code: said.code, reason: inOneLine(words).slice(0, FAILURE_CHARS) };
   }
   const uv = ran ? null : uvFailure(text);
-  return uv && inOneLine(uv);
+  return uv ? { reason: inOneLine(uv) } : null;
 }
 
 /** Keep service.log under LOG_MAX_BYTES: its tail goes to service.log.1, then it is cut. */
@@ -1043,6 +1089,7 @@ const MODEL_NOTES = {
  * startFailure) names the setting that must be corrected.
  */
 export function setupNote(state, reason = null) {
+  if (state === 'schema_mismatch') return reason;
   if (reason && state === 'started') return `The QuoteMem memory service on this computer is being started again, because its last start failed. It said why: ${reason}`;
   if (reason) return `The QuoteMem memory service on this computer does not start, so memory is off. It says why: ${reason} Once that is corrected, it starts again by itself.`;
   return MODEL_NOTES[state] ?? null;
@@ -1063,10 +1110,13 @@ let proof = null;
  *   `spawnFn(command, args, options)`: as spawnDetached (tests);
  *   `bundleFrom`: where serviceLauncher looks for the desktop app (tests);
  *   `retryAfterCrash`: an explicit user start may retry a recently stopped service once.
- * @returns {{state: 'remote'|'disabled'|'no-setup'|'no-uvx'|'starting'|'backoff'|'started'|'failed'|'other-url'|'paused', pid?: number, note?: string, url?: string, reason?: string}}
+ * @returns {{state: 'remote'|'disabled'|'no-setup'|'no-uvx'|'starting'|'backoff'|'started'|
+ *   'failed'|'other-url'|'paused'|'schema_mismatch', pid?: number, note?: string,
+ *   url?: string, reason?: string}}
  *   `remote`: not a loopback URL; `starting`: an instance is already
  *   recorded (it may still be downloading); `started`: this call started it;
  *   `other-url`: the recorded instance serves another address (`url`);
+ *   `schema_mismatch`: this release cannot open the selected database;
  *   `reason`: why the last one did not start (startFailure), when it said so.
  */
 export function ensureService(settings, {
@@ -1092,7 +1142,9 @@ export function ensureService(settings, {
   }
   if (result.note) log?.warnOnce?.('autostart', { code: result.state });
   if (result.reason) log?.warnOnce?.('autostart-reason');
-  if (result.state !== 'paused') memo = { key: `${local.dir}|${settings.url}`, at: Date.now(), result };
+  if (result.state !== 'paused' && result.state !== 'schema_mismatch') {
+    memo = { key: `${local.dir}|${settings.url}`, at: Date.now(), result };
+  }
   return result;
 }
 
@@ -1115,7 +1167,8 @@ function startService(settings, local, { env, log, spawnFn, platform, bundleFrom
   // An instance is recorded: still starting (uvx may be downloading), or gone.
   let failure = null;
   const current = stateOf(paths, { checkCommand: false });
-  if (current.record && (Number.isInteger(current.record.pid) || current.running)) {
+  if (current.record && (Number.isInteger(current.record.pid) || current.running
+      || current.record.pid === null && current.record.storeStamp)) {
     // A record without startedAt is a starter's, written while it starts
     // the service (its pid is the starter's own, briefly).
     const service = Number.isFinite(current.record.startedAt);
@@ -1147,7 +1200,13 @@ function startService(settings, local, { env, log, spawnFn, platform, bundleFrom
     }
     // The next start rotates the log that says it. A person who starts the service is
     // told what that start says.
-    if (!retryAfterCrash) failure = startFailure(env);
+    if (!retryAfterCrash) {
+      const last = lastFailure(paths, env, current.record, dataDirOf(runEnv, paths.dir));
+      if (last?.code === 'schema_mismatch' && current.record.storeStamp) {
+        return { state: 'schema_mismatch', reason: last.reason };
+      }
+      failure = last?.reason;
+    }
     if (!retryAfterCrash && age >= 0 && age < RESTART_BACKOFF_MS) return { state: 'backoff', pid: current.record.pid, ...(failure ? { reason: failure } : {}) };
   }
 
@@ -1194,6 +1253,7 @@ function startService(settings, local, { env, log, spawnFn, platform, bundleFrom
     writeFileAtomic(paths.lock, JSON.stringify({
       host: hostName(), boot: bootTime(), pid, nonce: handle.nonce,
       startedAt: Date.now(), url: startUrl, release: SERVICE_RELEASE, runtime: launcher.kind, log: paths.log,
+      storeStamp: storeStamp(dataDirOf(runEnv, paths.dir)),
       ...(uvx ? {} : { runtimeCommand: launcher.command }),
       ...(pid === null ? {} : processIdentity(pid)),
       starter: process.pid, ...(child.via ? { via: child.via } : {}),

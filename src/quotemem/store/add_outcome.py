@@ -46,7 +46,8 @@ from quotemem.core.run_inputs import PrivacyPosition, SessionDurableRunInputV1
 from quotemem.ingestion.authorization import check_add_grant
 from quotemem.store.extraction_erasure import erased_extraction_records
 from quotemem.store.metadata import StrictModel
-from quotemem.store.row_cache import MEMBERSHIP_ANY, MISSING
+from quotemem.store.offline import ExistingStore
+from quotemem.store.row_cache import MEMBERSHIP_ANY, MISSING, membership_family, membership_key
 
 if TYPE_CHECKING:
     from quotemem.ingestion.finalize_receipts import FinalizeReceipt
@@ -147,6 +148,29 @@ def _waiting_rows(writer: Writer, scope: ScopeV1) -> Iterator[dict[str, Any]]:
 def waiting_of(writer: Writer, scope: ScopeV1) -> list[AddWaitingV1]:
     """The user's requests with messages that wait to be read again or to be checked."""
     return [waiting_value(raw) for raw in _waiting_rows(writer, scope)]
+
+
+def awaiting_review(writer: Writer | ExistingStore, scope: ScopeV1) -> frozenset[str]:
+    """New memories a saved request has yet to check. A change to the queue ends the scan."""
+    family = f"add_waiting:{scope.scope_id}"
+    if isinstance(writer, ExistingStore):
+        return frozenset(memory for raw in writer.controls(f"{family}:")
+                         for memory in waiting_value(raw).reviewing)
+    memo = writer.scan_memo()
+    key = ("awaiting-review", family)
+    kept = memo.lookup(key)
+    if kept is not MISSING:
+        return kept
+    token = writer.storage_epoch
+    proof = [MEMBERSHIP_ANY, membership_family("control"), membership_key("control", family)]
+    found: set[str] = set()
+    for raw in _waiting_rows(writer, scope):
+        proof.append(("control", raw["object_id"]))
+        if raw["value"].get("reviewing"):
+            found.update(waiting_value(raw).reviewing)
+    frozen = frozenset(found)
+    memo.store(key, token, proof, frozen)
+    return frozen
 
 
 def left_unread(writer: Writer, scope: ScopeV1, owner_run_id: str) -> bool:

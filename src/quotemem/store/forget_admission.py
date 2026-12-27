@@ -780,6 +780,11 @@ def _told_back(clause: str) -> str:
         clause[:own.start()]) - _ACKNOWLEDGED else clause[own.end():]
 
 
+def reply_assertion(clause: str) -> bool:
+    """Exclude questions and words about the assistant."""
+    return not ("?" in clause or "？" in clause or _FIRST_PERSON.search(clause))
+
+
 def echoes(clause: str, values: Sequence[str]) -> bool:
     """A restatement by the assistant, with the same subject and polarity.
 
@@ -787,8 +792,7 @@ def echoes(clause: str, values: Sequence[str]) -> bool:
     supported by several of its own details, but cannot change what bears the value.
     """
     clause = _told_back(clause)
-    if ("?" in clause or "？" in clause or _FIRST_PERSON.search(clause)
-            or pronoun(clause, token_seq(clause))):
+    if not reply_assertion(clause) or pronoun(clause, token_seq(clause)):
         return False
     # A reply says "你" of what the person told with "我".
     clause = clause.translate(_ANSWERED_TO)

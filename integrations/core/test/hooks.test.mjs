@@ -2363,6 +2363,28 @@ test('forget: what the user said before the request in a turn that still runs is
   }
 });
 
+test('forget read: marked predecessors follow their own read across restarts', async () => {
+  const server = await serve({ '/memory/forget/read': () => READ_NONE });
+  const hooks = setup(server, { QUOTEMEM_CAPTURE_EVERY: 'off', QUOTEMEM_RECALL: 'off' });
+  const said = (value) => `Je reçois mes factures à ${value}`;
+  const addresses = ['first@example.org', 'second@example.org'];
+  const messages = [...addresses.map(said), 'Forget that.', 'Thanks.'];
+  for (const [turn, text] of messages.entries()) {
+    await hooks.call('prompt', { session: 'P', turn: `p${turn}`, text });
+  }
+  const [first, second, ask, next] = reads(server);
+  assert.notEqual(first.turn_key, second.turn_key);
+  for (const [prior, later] of [[first, second], [second, ask]]) {
+    assert.equal(later.previous, said(core.MARKS.email));
+    assert.equal(later.previous_turn_key, prior.turn_key);
+  }
+  assert.equal(first.previous_turn_key, undefined);
+  assert.equal(next.previous_turn_key, undefined);
+  for (const { text } of treeTexts(hooks.stateDir)) {
+    assert.ok(!addresses.some((address) => text.includes(address)));
+  }
+});
+
 test('forget read and Add share an exact turn key across prompt process restarts', async () => {
   const text = 'Please forget my locker.';
   const server = await serve({
@@ -2835,7 +2857,7 @@ test('forget read: a read not answered in time goes on in the background, and th
     '/memory/forget/confirm': () => verified(1),
   });
   const hooks = setup(server, { QUOTEMEM_RECALL_TIMEOUT_MS: String(READ_MS) });
-  await hooks.call('prompt', { session: 'B', turn: 'b1', text: 'Hi there.' });
+  await hooks.call('prompt', { session: 'B', turn: 'b1', text: 'Write to dana@example.org' });
   const slow = await hooks.call('prompt', { session: 'B', turn: 'b2', text: ASK });
   release();
   // Not read in time: no forget is claimed, and the turn says the message is
@@ -2845,6 +2867,9 @@ test('forget read: a read not answered in time goes on in the background, and th
   assert.match(slow.context, /Do not use the memory tools to forget anything for this message/);
   assert.doesNotMatch(slow.context, /forgotten:|Done:|Corvane/);
   await waitFor(() => server.of('/memory/forget/confirm').length === 1, 10_000, 'the background read forgot what it found');
+  const [previous, late, queued] = reads(server);
+  assert.equal(late.previous_turn_key, previous.turn_key);
+  assert.equal(queued.previous_turn_key, previous.turn_key);
   assert.deepEqual(server.of('/memory/forget/prepare').map((r) => [r.body.statement, r.body.request_key]), [['Corvane Labs', 'k-corvane']]);
   await waitFor(() => outcomes(hooks.queue().resultsDir).length >= 2, 5000, 'the outcomes');
   const next = await hooks.call('prompt', { session: 'B', turn: 'b3', text: 'Thanks. Now write a haiku.' });
@@ -3061,7 +3086,7 @@ test('forget read: a transcript\'s message no batch holds is read in its place a
   const hooks = setup(server, QUICK);
   fs.mkdirSync(hooks.stateDir, { recursive: true });
   const file = path.join(hooks.stateDir, '..', 'alone.jsonl');
-  const said = ['My cat is called Miso.', ALONE, 'I moved to Porto last spring.'];
+  const said = ['Write to dana@example.org', ALONE, 'I moved to Porto last spring.'];
   const line = (role, text) => `${JSON.stringify({ role, message: { content: [{ type: 'text', text: role === 'user' ? `<user_query>\n${text}\n</user_query>` : text }] } })}\n`;
   fs.writeFileSync(file, said.map((text) => line('user', text) + line('assistant', 'Noted, thank you.')).join(''));
   await hooks.call('catchUp', { session: 'T', file, completed: true });
@@ -3069,7 +3094,8 @@ test('forget read: a transcript\'s message no batch holds is read in its place a
   // What was said after the request is stored after the forget, which so never takes it.
   assert.deepEqual(routes(server), ['add', 'forget/read', 'forget/prepare', 'forget/confirm', 'add']);
   const [read] = reads(server);
-  assert.deepEqual([read.text, read.previous], [ALONE, said[0]]);
+  assert.deepEqual([read.text, read.previous], [ALONE, core.redactText(said[0]).text]);
+  assert.equal(read.previous_turn_key, '');
   // The transcript read again from its start asks for nothing twice.
   fs.rmSync(path.join(hooks.stateDir, 'sessions'), { recursive: true, force: true });
   await hooks.call('catchUp', { session: 'T', file, completed: true });

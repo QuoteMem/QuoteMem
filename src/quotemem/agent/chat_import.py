@@ -30,7 +30,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from collections import Counter, deque
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime
@@ -161,8 +161,10 @@ def asked(question: Question, shown: Mapping[str, str] | None = None) -> dict[st
     ``date_order``, ``newest_first`` or ``who``; null for a note), and the values that the file
     itself suggests (``choices``, null for no such field)."""
     answer = ANSWERED[question.about]
-    names = [shown[name] if shown and answer == "who" else masked(name)
-             for name in question.names]
+    # A choice can join several fields. Check each step and the entire path before display.
+    names = [shown[name] if shown and answer == "who" else
+             _shown_path(path_of(name)) if answer == "text" and masked(name, _LOOKED_AT) == name
+             else masked(name) for name in question.names]
     # Two speakers may look the same when they are masked.
     distinct = list(dict.fromkeys(names))
     listed = ", ".join(distinct[:20]) + (", ..." if len(distinct) > 20 else "")
@@ -266,19 +268,23 @@ _VALUES: Final[Mapping[Answer | None, tuple[object, ...]]] = {
 class Answers:
     """The person's answers in a request: ``{"fields"?: {name: path or null}, "date_order"?:
     "day"|"month"|"year", "newest_first"?: bool, "who"?: {speaker: "me"|"ai"|"person"|
-    "leave_out"}, "encoding"?, "day"?: "YYYY-MM-DD"}``. Name speakers as in the file or
-    the preview."""
+    "leave_out"}, "encoding"?, "no_header"?: bool, "day"?: "YYYY-MM-DD"}``.
+    Name speakers as in the file or the preview."""
 
     choices: Choices
     who: Mapping[str, Who]
     encoding: str | None
     day: date | None = None
+    no_header: bool = False
 
     @classmethod
-    def of(cls, request: Mapping[str, object]) -> Answers:
+    def of(cls, request: Mapping[str, object], *, interactive: bool = False) -> Answers:
         fields, who = (_object(request, name) for name in ("fields", "who"))
         order, newest = request.get("date_order"), request.get("newest_first")
         encoding = request.get("encoding")
+        no_header = request.get("no_header", False)
+        if not isinstance(no_header, bool):
+            raise QuoteMemError("invalid_request", "no_header is true or false")
         if order not in (None, *_VALUES["date_order"]) or newest not in (None, True, False):
             raise QuoteMemError("invalid_request", "date_order is day, month or year, and "
                                                    "newest_first is true or false")
@@ -301,8 +307,8 @@ class Answers:
                 raise QuoteMemError("invalid_request", "fields names " + ", ".join(
                     get_args(Chosen.__value__)) + ", each a field of the file or null")
             chosen[cast(Chosen, name)] = None if path is None else path_of(path)
-        return cls(Choices(chosen, cast(Any, order), cast(Any, newest)),
-                   cast(Mapping[str, Who], who), encoding, day)
+        return cls(Choices(chosen, cast(Any, order), cast(Any, newest), interactive),
+                   cast(Mapping[str, Who], who), encoding, day, no_header)
 
 
 def _object(request: Mapping[str, object], name: str) -> dict[str, object]:
@@ -399,6 +405,7 @@ class Skipped:
     outside_chats: int = 0
     out_of_range: int = 0
     duplicate: int = 0
+    word_matches: int = 0
 
 
 @dataclass(slots=True)
@@ -427,16 +434,8 @@ class Look:
         """Whether the messages were read from other fields the last time, so that the ones
         that were imported have other keys now."""
         then = self.found.replaced
-        return then is not None and self._differs(then, _IN_A_KEY)
-
-    def _differs(self, then: Reading, names: Iterable[str]) -> bool:
-        return any(getattr(self.found.reading, name) != getattr(then, name) for name in names)
-
-    def new_form(self, before: Sequence[Reading]) -> bool:
-        """Whether no file that was read ``before`` had the messages in these fields: then it
-        is of another program."""
-        return bool(before) and self.found.replaced is None and all(
-            self._differs(then, (*_IN_A_KEY, "messages", "speaker")) for then in before)
+        return then is not None and any(
+            getattr(self.found.reading, name) != getattr(then, name) for name in _IN_A_KEY)
 
     @property
     def people(self) -> bool:
@@ -456,13 +455,16 @@ class Look:
     def document(self) -> dict[str, Any]:
         """What the preview shows of the files."""
         return {**chat_document(self.found, self.parts.others), "changed": self.changed,
+                **({"csv_headers": self.found.passed.headers} if self.parts.csv else {}),
                 "people": self.people, "day": None if self.day_ms is None else
                 datetime.fromtimestamp(self.day_ms / 1000).date().isoformat()}
 
     def sessions(self, since_ms: int | None, until_ms: int, *, include_undated: bool = True,
-                 ) -> Iterator[Session]:
+                 leaves_out: Callable[[str], bool] = lambda _name: False,
+                 session_ids: Mapping[int, str] | None = None) -> Iterator[Session]:
         """The conversations with the turns that were said in a time, in the order of the
-        files. A turn's place counts all of the person's messages before it."""
+        files. A turn's place counts all of the person's messages before it.
+        Chats left out of the selection still appear in the list but add no word matches."""
         reading = self.found.reading
         keys = _Keys()
         rows = ((message, part) for part, messages in enumerate(again(
@@ -473,8 +475,8 @@ class Look:
             else self._streamed(rows)
         names = shown_names(self.found)
         for talk in talks:
-            reader = _Talk(self.found, keys, self.skipped, since_ms, until_ms, names)
-            yield from reader.pieces(talk, include_undated)
+            reader = _Talk(self.found, keys, self.skipped, since_ms, until_ms, names, leaves_out)
+            yield from reader.pieces(talk, include_undated, session_ids, self.day_ms)
 
     def _streamed(self, rows: Iterator[_Read]) -> Iterator[Iterator[_Row]]:
         for number, talk in groupby(rows, lambda row: row[0].conversation.number):
@@ -505,21 +507,21 @@ class Look:
             timed.sort(key=lambda row: cast(int, row[2]))
         return iter(timed)
 
-    def _timed(self, rows: Iterable[_Read], first_ms: int | None) -> Iterator[_Row]:
+    @staticmethod
+    def _timed(rows: Iterable[_Read], first_ms: int | None) -> Iterator[_Row]:
         """Each message with its time: its own, else that of the one before it, at the beginning
         the first one that is known, else the conversation's own."""
         at = first_ms
         for message, part in rows:
             if message.time_ms is not None:
                 at = message.time_ms
-            known = message.conversation.time_ms if at is None else at
-            yield message, part, self.day_ms if known is None else known
+            yield message, part, message.conversation.time_ms if at is None else at
 
 
 type _Read = tuple[Message, int]
 """A message and the number of its file."""
 type _Row = tuple[Message, int, int | None]
-"""The same with the time that counts for it."""
+"""The same with the time known from the file."""
 
 
 def _own(value: str | int | None) -> str | None:
@@ -545,40 +547,63 @@ class _Keys:
         return None if own is None or conversation is None and own.isdecimal() else own
 
     def of(self, conversation: str | None, message: Message, part: int, before: Iterable[str],
-           kind: str = "") -> str:
-        """The key of a message. ``before``: the two messages before it. ``kind``: what else
-        than a turn is named after it."""
+           kind: str = "") -> tuple[str, bool]:
+        """The key and whether only words and their count identify the turn."""
         words = _words(message.text)
         if (own := self.own(conversation, message)) is not None:
-            return sha16([kind, "id", conversation, own, words])
+            return sha16([kind, "id", conversation, own, words]), False
         like = sha16([kind, "time", conversation, str(message.time), words]
                      if message.time is not None else
                      [kind, "after", conversation, words, *map(_words, before)])
         self._equal[part, like] += 1
-        return sha16([like, self._equal[part, like]])
+        key = sha16([like, self._equal[part, like]])
+        return key, conversation is None and message.time is None
 
 
 PEOPLE_PREFIX: Final = "qm-chat:"
 PEOPLE_PER_ADD: Final = 30
 PEOPLE_CHARS: Final = 12_000
+DIGEST_CHARS: Final = 16
+
+
+@dataclass(slots=True, kw_only=True)
+class FileTurn(Turn):
+    """The source file, conversation number and whether only words identify the turn."""
+
+    part: int
+    talk: int
+    words_only: bool = False
+    opening: str = ""
+
+
+def opening_of(turns: Sequence[Turn]) -> str:
+    """The longest source prefix through a turn in this group."""
+    return max((turn.opening for turn in turns[:PEOPLE_PER_ADD] if isinstance(turn, FileTurn)),
+               key=len, default="")
 
 
 @dataclass(slots=True)
-class PersonTurn(Turn):
+class PersonTurn(FileTurn):
     """One human message with its participant and its batch in the whole conversation."""
 
     participant: str = ""
     speaker: str | None = None
     batch: int = 0
 
+    def words_key(self) -> str:
+        """Fingerprint just the words counted in this message's import key."""
+        return sha16([_words(self.users[0].text)])
+
 
 class _Talk:
     """The turns of one conversation, in pieces."""
 
     def __init__(self, found: Understood, keys: _Keys, skipped: Skipped, since_ms: int | None,
-                 until_ms: int, names: Mapping[str, str]) -> None:
+                 until_ms: int, names: Mapping[str, str], leaves_out: Callable[[str], bool],
+                 ) -> None:
         self.found = found
         self.names = names
+        self.leaves_out = leaves_out
         self.who = found.reading.who
         self.participants: dict[str, str] = {}
         self.people = False
@@ -593,25 +618,36 @@ class _Talk:
         self.said_last = ""
         self.known: set[str] = set()
 
-    def pieces(self, rows: Iterable[_Row], include_undated: bool) -> Iterator[Session]:
+    def pieces(self, rows: Iterable[_Row], include_undated: bool,
+               session_ids: Mapping[int, str] | None, day_ms: int | None) -> Iterator[Session]:
         before: deque[str] = deque(maxlen=2)
-        conversation = name = None
+        conversation = name = beginning = None
+        opening: str | None = None
         places = -1
         inside = False
         turn: Turn | None = None
-        for index, (message, part, at) in enumerate(rows):
+        for index, (message, part, known) in enumerate(rows):
+            # An assigned day dates the import. Only source times identify the chat.
+            at = day_ms if known is None else known
             if index == 0:
                 talk = self.found.talks[message.conversation.number]
                 self.people = self.found.between_people(talk)
             who = self.who.get(message.speaker, "person")
+            if opening is not None and who in ("me", "person", "ai"):
+                opening += sha16(["opening", beginning, opening, _words(message.text)])
+                # Even a first turn sent alone needs two messages to establish the order.
+                if isinstance(turn, FileTurn) and not turn.opening:
+                    turn.opening = opening
             if who in ("me", "person"):
                 places += 1
                 inside |= self._in_range(at) and (at is not None or include_undated)
                 if name is None:
                     conversation = _own(message.conversation.id)
                     self.title = message.conversation.title
-                    name = sha16(["chat", conversation]) if conversation is not None else \
-                        self._name(message, part, at)
+                    beginning = sha16(["chat", conversation]) if conversation is not None else \
+                        self._name(message, part, known)
+                    name = (session_ids.get(message.conversation.number, beginning)
+                            if session_ids else beginning)
                 if self.people:
                     if self.count >= PEOPLE_PER_ADD or (
                             self.count and self.length + len(message.text) > PEOPLE_CHARS):
@@ -624,6 +660,8 @@ class _Talk:
                                         or self.chars > _PIECE_CHARS):
                     yield self._piece(name)
                 turn = self._turn(name, conversation, message, part, at, before, places)
+                if isinstance(turn, FileTurn) and not places and turn.words_only:
+                    opening = ""
             elif who != "ai":
                 self.skipped.left_out += 1
             elif self.people:
@@ -632,6 +670,12 @@ class _Talk:
                 self.skipped.before_me += 1
             elif turn is not None:
                 self._answered(turn, message, at)
+            if opening:
+                # Any turn may be the only new one in this part of the chat.
+                if isinstance(turn, FileTurn):
+                    turn.opening = opening
+                if len(opening) >= (PEOPLE_PER_ADD - 1) * DIGEST_CHARS:
+                    opening = None
             before.append(message.text[:KEPT_CHARS])
             self.said_last = message.text[-TELLS:]
         if places >= 0 and not inside:
@@ -644,7 +688,7 @@ class _Talk:
         begin with the same words, but at another time."""
         times = (first.time, first.conversation.time, at)
         time = next((time for time in times if time is not None), None)
-        return self.keys.of(None, replace(first, time=time), part, (), "first")
+        return self.keys.of(None, replace(first, time=time), part, (), "first")[0]
 
     def _piece(self, name: str) -> Session:
         first = self.turns[0]
@@ -673,23 +717,29 @@ class _Talk:
         if not self.people and not wanted and (
                 message.time is not None or self.keys.own(conversation, message) is not None):
             return None  # the key of no other turn depends on it
-        key = self.keys.of(conversation, message, part, before)
+        key, words_only = self.keys.of(conversation, message, part, before)
         if self.people and message.speaker not in self.participants:
             self.participants[message.speaker] = self._person(name, message, key)
         if not wanted:
             return None
         if key in self.known:
             self.skipped.duplicate += 1
+            if words_only and not self.leaves_out(name):
+                self.skipped.word_matches += 1
             return None
         self.known.add(key)
         self.chars += min(len(message.text), KEPT_CHARS)
         words = [Said(message.text[:KEPT_CHARS], at)]
-        turn = Turn(key, place, words, ended=True, before=self.said_last)
         if self.people:
             label = None if self.who.get(message.speaker) == "me" else self.names.get(
                 message.speaker, "Person")
-            turn = PersonTurn(key, place, words, ended=True, batch=self.batch, speaker=label,
-                              participant=self.participants[message.speaker], before=self.said_last)
+            turn = PersonTurn(key, place, words, ended=True, before=self.said_last, part=part,
+                              talk=message.conversation.number, words_only=words_only,
+                              batch=self.batch, speaker=label,
+                              participant=self.participants[message.speaker])
+        else:
+            turn = FileTurn(key, place, words, ended=True, before=self.said_last, part=part,
+                            talk=message.conversation.number, words_only=words_only)
         self.turns.append(turn)
         return turn
 

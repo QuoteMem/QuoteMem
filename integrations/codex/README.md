@@ -5,11 +5,11 @@ Codex's lifecycle hooks.
 
 - **Silent capture.** Every 3 user turns (`QUOTEMEM_CAPTURE_EVERY`), the
   user's messages and Codex's final replies are saved to QuoteMem in the
-  background. Whatever is left is saved when the session ends.
-- **Silent recall.** When a message asks about the past or about the user
-  ("where do I live?", "上次我们说的…"), the relevant memories, with their
-  quoted source lines, are added to the model's context. They are not shown
-  in the terminal.
+  background. The session end hook queues any remaining turns.
+- **Silent recall.** Ask "Where do I live?" and the plugin can add matching
+  memories and available quotes to the model's context. They are not shown
+  in the terminal. If a memory question cannot be checked, the hook sends a
+  warning to the terminal without including any part of the question.
 - **[Silent forget](../core/README.md#silent-forget).** The service reads
   requests in chat. A note can report the result or ask you to choose.
 - **Explicit tools.** The QuoteMem MCP tools (search, forget with
@@ -36,14 +36,15 @@ read, and set these in the shell that starts `codex` (for example in
 ```console
 export QUOTEMEM_URL=https://memory.example.org  # the service
 export QUOTEMEM_TOKEN_FILE=~/.quotemem/token    # the file's path, not the token
-export QUOTEMEM_USER_ID=quei                    # optional; default: the setup name, else the OS user
+export QUOTEMEM_USER_ID=alice                   # optional; default: the setup name, else the OS user
 ```
 
 Do not export the token itself (`QUOTEMEM_TOKEN`): Codex's shell tool
 inherits that environment, so the model could print it with `env`.
 
-Use the same `QUOTEMEM_USER_ID` in every tool (DSH, Claude Code, Codex, …),
-so they share one memory.
+All tools using one service share a memory by default. In
+[multi-user mode](https://github.com/QuoteMem/QuoteMem/blob/main/docs/service.md#which-user),
+set the same `QUOTEMEM_USER_ID` in each tool to share that person's memory.
 
 ### As a Codex plugin (recommended)
 
@@ -132,7 +133,7 @@ back.
   notice that Codex shows to you, for example that the memory is stopped. It
   never sets `decision` or `statusMessage`.
 - **Sending.** Batches go to a disk queue under `$CODEX_HOME/quotemem`
-  (`QUOTEMEM_STATE_DIR` moves it). A detached background sender posts them
+  (`QUOTEMEM_STATE_DIR` selects another folder). A background sender posts them
   to `/memory/add`. Codex kills a hook's process group when the hook exits; the
   sender runs in its own session, so it survives. The plugin hooks, a direct
   install and the notify program all share this folder.
@@ -157,6 +158,14 @@ Ask Codex, for example "what do you remember about me?": it lists the
 memories with the `quotemem_memories` tool. In a terminal, run
 [`quotemem memories`](https://github.com/QuoteMem/QuoteMem/blob/main/docs/cli.md#see-what-is-remembered).
 
+On the computer running the service, `npx quotemem open` opens the console.
+In the **Memory web**, merge cards for the same person or split a card
+that mixes up two people.
+In **Parallel City**, walk or drive with touch controls, jump onto a car
+and see cars push each other in a collision.
+To [move the data folder](https://github.com/QuoteMem/QuoteMem/blob/main/docs/service.md#move-a-data-folder),
+quit your agents and stop the service first.
+
 ## Notes
 
 - **Trust.** Hooks need one manual trust in `/hooks`, and again after every
@@ -167,8 +176,9 @@ memories with the `quotemem_memories` tool. In a terminal, run
   service, and a forget that waits for the service, can show it once.
 - **Text.** The plugin saves the text of each message, which is what Codex
   passes to its hooks.
-- **Queued batches.** Batches stay queued on disk until they are stored.
-  Each hook starts a background sender when none runs.
+- **Queued batches.** Closing the window can leave the last turn or two
+  waiting for your next chat or message. Check `npx quotemem doctor` for
+  pending saves and see the [queue limits](../core/README.md#files-in-the-state-folder).
 - **Without hooks** (hooks off or untrusted), only the explicit MCP tools
   work, plus capture through `--notify`. `AGENTS.snippet.md` holds an
   instruction for that case.

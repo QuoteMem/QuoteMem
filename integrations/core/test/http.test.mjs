@@ -3,16 +3,65 @@
 //
 //   node --test integrations/core/test/*.test.mjs   (the shell expands the glob)
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import http from 'node:http';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import { pathToFileURL } from 'node:url';
 import { after, test } from 'node:test';
 
 import { CORE, HIT, TOKEN, stubServer, tempDir, testSettings } from './helpers.mjs';
+import { resolveUser } from '../config.mjs';
+import { callJson, listenerProof, postHistory, postJson, retryable } from '../http.mjs';
+import { sendAdd } from '../send.mjs';
 
-const { callJson, postJson, retryable } = await import(pathToFileURL(path.join(CORE, 'http.mjs')).href);
 const { RecallBreaker, searchRecall } = await import(pathToFileURL(path.join(CORE, 'recall.mjs')).href);
 const servers = [];
 after(async () => { await Promise.all(servers.map((s) => s.close())); });
+
+for (const width of [0, 508]) {
+  test('private dataset names stay local even after ' + width + ' astral letters', async (t) => {
+    const sent = [];
+    t.mock.method(http, 'request', (url, options, reply) => {
+      const request = new EventEmitter();
+      request.end = (bytes) => {
+        const challenge = options.headers['x-quotemem-challenge'];
+        const data = challenge
+          ? { proof: listenerProof(TOKEN, url.hostname, Number(url.port), challenge) } : {};
+        if (bytes) sent.push(JSON.parse(bytes.toString()));
+        const answer = Readable.from([Buffer.from(JSON.stringify(data))]);
+        reply(Object.assign(answer, { statusCode: 200, headers: {} }));
+      };
+      return request;
+    });
+    const home = tempDir();
+    const name = 'dataset:' + '\u{10400}'.repeat(width);
+    const email = 'reader@example.org';
+    const privateName = name + ' call ' + email;
+    const env = { HOME: home, USERPROFILE: home, QUOTEMEM_USER_ID: privateName };
+    const { userId } = resolveUser(env);
+    const remote = { url: 'http://memory.example:28765', userId };
+    const body = { user_id: userId, query: email };
+    const search = await postJson(remote, '/memory/search', body);
+    const history = await postHistory(remote, [email], AbortSignal.timeout(5000));
+    const job = { body: { user_id: userId }, request_id: 'one', secrets: 'kept' };
+    const add = await sendAdd(remote, job);
+    assert.equal(sent.length, 0);
+    for (const result of [search, history]) {
+      assert.equal(result.status, 400);
+      assert.equal(result.data.code, 'private_dataset');
+      assert.equal(retryable(result), false);
+    }
+    assert.deepEqual(add, { kind: 'held', why: 'private_dataset' });
+    const local = { url: 'http://127.0.0.1:28765', token: TOKEN, userId };
+    await postJson(local, '/memory/search', body);
+    assert.deepEqual(sent.pop(), { user_id: privateName, query: email });
+    const clean = name + ' letters';
+    await postJson(remote, '/memory/search', { ...body, user_id: clean });
+    assert.equal(sent[0].user_id, clean);
+    assert.ok(!sent[0].query.includes(email));
+  });
+}
 
 test('callJson: retries busy answers with Retry-After, returns other answers at once', async () => {
   let calls = 0;

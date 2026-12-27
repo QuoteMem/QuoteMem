@@ -39,7 +39,7 @@ from dataclasses import dataclass
 from typing import Final
 
 from quotemem.core.entities import USER, QuoteSpanV1
-from quotemem.core.forget_match import name_forms, tied_name
+from quotemem.core.forget_match import name_forms, subject_description, tied_name
 from quotemem.core.forget_match import ties as tie_words
 from quotemem.core.name_forms import name_located
 from quotemem.core.privacy import naming_value
@@ -408,6 +408,7 @@ def _reads_as_name(words: str) -> bool:
 def still_said[Bearer: (str, str | None)](
     name: str, bearer: Bearer, bearers: Callable[[str], Iterable[str]],
     statements: Callable[[Bearer], Iterable[tuple[str, str]]], *, with_message: bool,
+    tie: str | None,
 ) -> bool:
     """A bearer can still be named by their own memories. Only a message deletion lets
     another subject's memory speak for them. A rebuild may leave the bearer unknown."""
@@ -415,11 +416,19 @@ def still_said[Bearer: (str, str | None)](
         return True
     if bearer is None and not with_message:
         return False
-    return any(
-        _reads_as_name(statement[start:end])
-        for subject, statement in statements(bearer)
-        if subject == bearer or with_message
-        for start, end in occurrences(name, statement))
+    role = None
+    if with_message and bearer and tie and name.istitle() and kind_of(tie).person:
+        role = user_tie((name, tie))
+    for subject, statement in statements(bearer):
+        if subject != bearer and not with_message:
+            continue
+        if any(_reads_as_name(statement[a:b]) for a, b in occurrences(name, statement)):
+            return True
+        # A common word can name the same subject between its role and its predicate.
+        if (role and subject == bearer and subject_description(statement, name) == role
+                and statement.partition(f" {name} ")[2][:1].islower()):
+            return True
+    return False
 
 
 def forgotten_names(
@@ -468,7 +477,7 @@ def forgotten_names(
         entries[0] for key, entries in sorted((found | asked).items())
         if len({entry.entity_id for entry in entries}) == 1
         and not still_said(entries[0].name, entries[0].entity_id, bearers, statements,
-                           with_message=key not in asked))
+                           with_message=key not in asked, tie=entries[0].tie))
 
 
 def occurrences(name: str, text: str) -> list[tuple[int, int]]:

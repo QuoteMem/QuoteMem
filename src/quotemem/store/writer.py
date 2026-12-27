@@ -101,6 +101,7 @@ from quotemem.store.catalog_ledger import (
 from quotemem.store.catalog_proof import CatalogProofV1
 from quotemem.store.domain import (
     DOMAIN_ADAPTERS,
+    EntityRowV1,
     EvidenceRowV1,
     Nonnegative,
     ReplayableRecallRowV1,
@@ -239,7 +240,7 @@ if TYPE_CHECKING:
     from quotemem.store.scope_runs import ScopeRunIndex
     from quotemem.store.source_labels import LabelOwner, SourceLabelsPreparation
     from quotemem.store.value_removal import RemovalUnit
-    from quotemem.store.value_rows import Finder
+    from quotemem.store.value_rows import RowFinder
 
 MAX_BODY_CHARS = 262144
 MAX_TX_ROWS = 2000
@@ -316,12 +317,14 @@ and the readings of a check under way (``decide.book``)."""
 
 @dataclass(frozen=True)
 class _ResidualScan:
-    """All ordinary rows were clean at the scan's start or are named for another look."""
+    """Unchanged rows outside ``revisit`` were clean and have no fragment obligations."""
 
     cache: RowCache
     token: int
     detector: Callable[[bytes], bool]
     revisit: frozenset[tuple[str, str]]
+    direct_bound: int
+    """An upper bound on the clean direct Artifact rows outside ``revisit``."""
 
 
 @dataclass(frozen=True)
@@ -792,6 +795,8 @@ class Writer:
         self.tenant_id = tenant_id
         self.replayed: ReplayedReceipt | None = None
         """Set by a rebuild on its private store alone, never by a client's request."""
+        self.owes_forgets = False
+        """The service completes each saved Add's forget work, whoever orders it."""
         self.dimension = dimension
         self.canary_version = CANARY_TEXT_VERSION
         if calibration.fingerprint:
@@ -2001,25 +2006,23 @@ class Writer:
                 return None if allowed is None else allowed["requested_scope"]["scope_id"]
             return None
 
-        scanner = PrivacyResidualScanner(
-            recognizes=contains_recognized_credential,
-            report=None if scope is None else report, known=self.artifact_scans(),
-        )
         cache, previous = self._rows_cache(), self._residual_scan
         token = cache.token
         changed = None
+        skipped = 0
         if previous is not None and previous.cache is cache and (
                 previous.detector is contains_recognized_credential):
             changed = cache.retirements_since(previous.token)
             if changed is not None:
                 changed.update(previous.revisit)
+                skipped = previous.direct_bound
 
         def rows(kind: str) -> Iterator[dict[str, Any]]:
-            # Every fragment needs its manifest. A recall can depend on another recall.
-            if changed is None or kind == "artifact":
+            if changed is None:
                 yield from self.iter_rows(kind)
                 return
             ids = sorted(identity for named, identity in changed if named == kind)
+            # A recall can depend on another recall.
             if ids and kind == "recall":
                 yield from self.iter_rows(kind)
                 return
@@ -2028,20 +2031,38 @@ class Writer:
                     if image is not None:
                         yield image
 
-        revisit: set[tuple[str, str]] = set()
-        for table in self.entities:
-            for row in rows(table):
-                if table == "artifact":
-                    scanner.inspect_artifact(row, load_logical=self.read_logical)
-                    continue
-                reports = scanner.reports
-                scanner.inspect_value(self.parse_row(table, row), kind=table)
-                if scanner.reports != reports:
-                    revisit.add((table, row["object_id"]))
-        scanner.finish()
+        while True:
+            scanner = PrivacyResidualScanner(
+                recognizes=contains_recognized_credential,
+                report=None if scope is None else report, known=self.artifact_scans(),
+            )
+            revisit: set[tuple[str, str]] = set()
+            direct_bound = skipped
+            for table in self.entities:
+                for row in rows(table):
+                    reports = scanner.reports
+                    if table == "artifact":
+                        scanner.inspect_artifact(row, load_logical=self.read_logical)
+                        # Fragments and the rows proving their coverage must be seen together.
+                        if row["artifact_kind"] in {"part", "manifest", "erasure_plan"}:
+                            revisit.add((table, row["object_id"]))
+                            continue
+                        if reports == scanner.reports:
+                            direct_bound += 1
+                    else:
+                        scanner.inspect_value(self.parse_row(table, row), kind=table)
+                    if scanner.reports != reports:
+                        revisit.add((table, row["object_id"]))
+            scanner.finish()
+            if skipped <= scanner.remaining_identities:
+                break
+            # Retired identities can be counted twice. Resolve a tight budget by exact count.
+            changed, skipped = None, 0
+            found.clear()
+            owners.clear()
         # A concurrent write retires its rows after token, even if it overtook this scan.
         self._residual_scan = _ResidualScan(
-            cache, token, contains_recognized_credential, frozenset(revisit)
+            cache, token, contains_recognized_credential, frozenset(revisit), direct_bound,
         ) if len(revisit) <= cache.capacity else None
         return dict(sorted(found.items()))
 
@@ -2304,7 +2325,7 @@ class Writer:
 
     def receive_add_input(
         self, ticket: WriteTicket, binding: AddAdmissionBinding, grant: PrincipalGrant, *,
-        clock: Callable[[], int], privacy_data: PrivacyPosition | None = None,
+        user_id: str, clock: Callable[[], int], privacy_data: PrivacyPosition | None = None,
     ) -> SessionAdmissionRunInputV1:
         """Save exact source bytes before indexing, without changing the semantic prefix.
 
@@ -2357,6 +2378,19 @@ class Writer:
             self.add_admission.require_reception_capacity(
                 run["scope_id"], run["object_id"], now_at=clock(),
             )
+            if ticket.consent_epoch:
+                # A saved Add needs its user for recovery. Replays never reopen the directory.
+                registration = self.get_control(f"scope:{scope.scope_id}")
+                if registration is None or not self.matches_registration(
+                    registration["value"], scope, user_id,
+                ):
+                    raise QuoteMemError("binding_mismatch", "Reception lost its registered user")
+                if registration["value"]["raw_external_id"] is None:
+                    current = self.materialize_control(
+                        registration["key"], {"scope_kind": "user", "raw_external_id": user_id},
+                        registration["version"] + 1, clock())
+                    _, plan = self.plan_rows([RowWrite("control", current)], None)
+                    self.write_plan(plan)
             with self._reception_bookkeeping(run["object_id"]):
                 self.put_logical_artifact(
                     ticket, "run_input", expected, security_level="restricted",
@@ -2425,25 +2459,8 @@ class Writer:
                 raise QuoteMemError("binding_mismatch", "Reception cleanup selected another input")
             self._delete_received_inputs(run, receipt)
 
-    def discard_rejected_add_input(self, run_id: str) -> None:
-        """Delete the source bytes that a rejected, never-ordered reception saved.
-
-        Authority, scope-epoch and secret rejections end the request before it is
-        ordered, so its saved source has no further use and must not outlive the
-        rejection. A deferral (vector failure, held fence, changed embedding
-        state) keeps it for the same request's resend until the original
-        deadline, when ``abandon_add_run`` voids the request and deletes it. The
-        request deletes only its own raw transport, so no admission is required;
-        an ordered reception keeps its receipt-bound cleanup instead, and a Run
-        that a scope removal already deleted leaves nothing to delete.
-
-        Args:
-            run_id: The rejected ordinary Add root.
-
-        Raises:
-            QuoteMemError: ``binding_mismatch`` if the Run is not an ordinary Add root or a
-                saved input binds another admission.
-        """
+    def discard_rejected_add_input(self, run_id: str, *, readmit: bool = False) -> None:
+        """Retire a rejected input. Only a forget can leave a retry for the service."""
         with self.write_scope():
             run = self.get_row("run", run_id)
             if run is None:
@@ -2451,11 +2468,12 @@ class Writer:
             if (run["run_kind"], run["commit_mode"]) != ("session_ingestion", "orchestrator"):
                 raise QuoteMemError("binding_mismatch", "Rejected reception has another Run kind")
             if run["input_ref"] is None:
-                self._delete_received_inputs(run, None)
+                self._delete_received_inputs(run, None, readmit=readmit and self.owes_forgets)
 
     def _delete_received_inputs(
         self, run: dict[str, Any], receipt: SessionDurableRunInputV1 | None,
-        following: dict[str, Any] | None = None,
+        following: dict[str, Any] | None = None, *, readmit: bool = False,
+        retire: str | None = None,
     ) -> None:
         """Delete every saved admission input of ``run`` inside the caller's write scope.
 
@@ -2469,6 +2487,7 @@ class Writer:
         from quotemem.core.run_inputs import SessionAdmissionRunInputV1
 
         refs: list[str] = []
+        rows = [RowWrite("run", self.parse_row("run", run if following is None else following))]
         for reference, body in self.find_logical_candidates(run["object_id"], "run_input"):
             if not isinstance(body, SessionAdmissionRunInputV1):
                 continue
@@ -2476,17 +2495,26 @@ class Writer:
                 body.admission_digest, body.payload_digest, body.business_key,
             ) != (receipt.admission_digest, receipt.payload_digest, receipt.business_key):
                 raise QuoteMemError("binding_mismatch", "Reception cleanup changed saved input")
+            if readmit:
+                from quotemem.store.owed_adds import overtaken
+
+                kept, retire = overtaken(self, run, body)
+                if kept is not None:
+                    rows.append(RowWrite("control", kept))
             raw = self.get_row("artifact", reference)
             assert raw is not None
             if raw["artifact_kind"] == "manifest":
                 refs.extend(ManifestV1.model_validate_json(raw["body"]).parts)
             refs.append(reference)
-        if not refs and following is None:
+        if not refs and readmit:
+            from quotemem.store.owed_adds import empty_retry
+
+            _, retire = empty_retry(self, run)
+        if not refs and following is None and retire is None:
             return
-        _, plan = self.plan_rows(
-            [RowWrite("run", self.parse_row("run", run if following is None else following))],
-            None,
-        )
+        _, plan = self.plan_rows(rows, None)
+        if retire is not None:
+            self.plan_control_deletes(plan, [retire])
         if refs:
             deletion = self._ws._writer.prepare_delete_rows([
                 self._ws._row_inputs.delete_target((self.entities["artifact"], reference))
@@ -2532,7 +2560,6 @@ class Writer:
         publish: Callable[[SessionDurableRunInputV1, Sequence[EvidenceRowV1]], None],
         checkpoint: Callable[[str], None] | None = None,
         completion_required: bool = False,
-        owed: bool = False,
     ) -> str:
         """Commit one ordinary Add with its ledger and historical no-content witness.
 
@@ -2561,8 +2588,6 @@ class Writer:
             completion_required: Freeze the original completion deadline for a
                 completed-prefix serving Add; receipt-only SDK inputs retain
                 their independent later owner allowance.
-            owed: Keep the sealed request until its forget work is done
-                (``store.owed_adds``).
 
         Returns:
             The attached durable run_input Artifact identity.
@@ -2580,9 +2605,13 @@ class Writer:
         from quotemem.core.timing import measure
         from quotemem.ingestion.authorization import check_add_grant
         from quotemem.ingestion.inventory import freeze_source_coordinates, source_coordinate
-        from quotemem.service.forget_answers import somebody_there
+        from quotemem.service.forget_answers import (
+            declared_unattended,
+            has_forget_turn,
+            somebody_there,
+        )
         from quotemem.store.input_fence import require_input_mutation_allowed
-        from quotemem.store.owed_adds import owed_control
+        from quotemem.store.owed_adds import owed_control, retry_of
 
         masks: dict[str, tuple[tuple[int, int], ...]] = {}
         if ticket.scope_id is not None and any(row.withheld_spans for row in evidence):
@@ -2612,12 +2641,8 @@ class Writer:
         )
         with self.write_scope(), measure("locked_segment"):
             now = clock()
-            check_add_grant(
-                grant,
-                ScopeV1(scope_kind="user", scope_id=canonical_scope_id("user", request.user_id)),
-                now,
-                binding.admission.principal_id,
-            )
+            scope = ScopeV1(scope_kind="user", scope_id=canonical_scope_id("user", request.user_id))
+            check_add_grant(grant, scope, now, binding.admission.principal_id)
             self.check_ticket(ticket)
             run = self.get_row("run", ticket.run_id or "")
             if (
@@ -2758,6 +2783,8 @@ class Writer:
             durable = SessionInventoryDurableRunInputV2.model_validate(
                 {
                     "receipt_version": 2,
+                    "source_metadata_version": request.source_metadata_version,
+                    "replay_unattended": declared_unattended(request) or has_forget_turn(request),
                     "unattended": not somebody_there(
                         request, reception.received_at if reception.received_at is not None
                         else run["created_at"]),
@@ -2808,10 +2835,10 @@ class Writer:
                 RowWrite("control", post_ledger),
                 RowWrite("run", self.parse_row("run", run)),
             ]
-            if owed:
+            if self.owes_forgets:
                 bookkeeping.append(RowWrite("control", owed_control(
                     self, run["scope_id"], binding.request_key, request, reception,
-                    run["object_id"], now)))
+                    run["object_id"], now, ordered=True)))
             bookkeeping += self._visibility_counters(ticket, scope_changed=True, updated_at=now)
             plan = self._materialize_plan(
                 [
@@ -2819,6 +2846,8 @@ class Writer:
                     *self._parse_rows(bookkeeping, ticket),
                 ]
             )
+            if self.owes_forgets and (original := retry_of(self, scope, request)) is not None:
+                self.plan_control_deletes(plan, [original.key])
             self.write_plan(plan)
             if self.runtime.log is not None and any(row.withheld_spans for row in source_rows):
                 # The log's older pages may hold the received bytes a part now withholds.
@@ -4194,9 +4223,41 @@ class Writer:
         return sum(self._delete_controls(keys[start:start + MAX_PAGE_SIZE])
                    for start in range(0, len(keys), MAX_PAGE_SIZE))
 
-    def end_user_deletion(self, scope_id: str) -> None:
-        """Remove what says that the user is being deleted (``UserDeletionV1``)."""
-        self._delete_controls([f"user_deletion:{scope_id}"])
+    def _erased_user(self, scope_id: str, user: str) -> dict[str, object]:
+        return {
+            "scope_kind": "user", "raw_external_id": None,
+            "erased_binding": self.bind_content(
+                "row-state", {"scope_id": scope_id, "raw_external_id": user}),
+        }
+
+    def matches_registration(
+        self, value: Mapping[str, object], scope: ScopeV1, raw_external_id: str,
+    ) -> bool:
+        """Check the original identity even for a receipt of an erased user."""
+        if value.get("raw_external_id") is None:
+            return scope.scope_kind == "user" and value == self._erased_user(
+                scope.scope_id, raw_external_id)
+        return value == {"scope_kind": scope.scope_kind, "raw_external_id": raw_external_id}
+
+    def end_user_deletion(self, scope_id: str, *, erased_user: str | None = None) -> None:
+        """Drop the restart marker and, only on completion, the name needed to resume."""
+        key = f"user_deletion:{scope_id}"
+        if erased_user is None:
+            self._delete_controls([key])
+            return
+        with self.write_scope():
+            removed = self._stored_controls([key])
+            row = self.get_control(f"scope:{scope_id}")
+            if (not removed or row is None or row["value"] != {
+                    "scope_kind": "user", "raw_external_id": erased_user}
+                    or canonical_scope_id("user", erased_user) != scope_id
+                    or not self.get_counter(f"consent_epoch:{scope_id}")):
+                raise QuoteMemError("binding_mismatch", "Deletion lost its registered user")
+            hidden = self.materialize_control(
+                row["key"], self._erased_user(scope_id, erased_user), row["version"] + 1, now_ms())
+            _, plan = self.plan_rows([RowWrite("control", hidden)], None)
+            self.plan_deletes(plan, removed)
+            self.write_plan(plan)
 
     def _delete_controls(self, keys: Sequence[str]) -> int:
         with self.write_scope():
@@ -4593,7 +4654,11 @@ class Writer:
                     checked.key != f"scope:{scope_id}"
                     or checked.object_id != control_id(checked.key)
                     or checked.value.model_dump(mode="json") != expected
-                    or checked.version != 0 or checked.updated_by_run_id is not None
+                    or checked.version != 0 and (
+                        scope_kind != "user" or checked.version % 2 != 0
+                        or checked.version > 2 * self.get_counter(f"consent_epoch:{scope_id}")
+                    )
+                    or checked.updated_by_run_id is not None
                     or checked.control_refs
                 ):
                     raise QuoteMemError(
@@ -5411,7 +5476,9 @@ class Writer:
                 raise QuoteMemError("run_terminal", "Terminal Add requires a new request identity")
             return self.issue_ticket(run_id)
 
-    def rebind_unsaved_add(self, run_id: str, admission_digest: str, now: int) -> dict[str, Any]:
+    def rebind_unsaved_add(
+        self, run_id: str, request_key: str, admission_digest: str, now: int,
+    ) -> dict[str, Any]:
         """Give an Add root without saved words to the request that comes under its id now.
 
         The attempt that admitted it ended before it saved a word or answered anybody, so the
@@ -5420,6 +5487,7 @@ class Writer:
 
         Args:
             run_id: The queued root of the request's family, selected under its session mutex.
+            request_key: The same family's sealed reception key.
             admission_digest: The binding of the request that comes now.
             now: Trusted current time.
 
@@ -5437,6 +5505,8 @@ class Writer:
         with proved(self, self.write_scope, lambda: self._inputless_add_proof(run_id)) as (
                 run, _), self._reception_bookkeeping(run_id):
             self._recheck_inputless_add(run)
+            if self.get_control(f"add_owed:{run['scope_id']}:{request_key}") is not None:
+                raise QuoteMemError("operation_conflict", "Request family binds a saved retry")
             run.update(admission_digest=admission_digest, updated_at=now)
             _, plan = self.plan_rows([RowWrite("run", self.parse_row("run", run))], None)
             self.write_plan(plan)
@@ -6079,17 +6149,25 @@ class Writer:
             if self.is_scope_quarantined(current["scope_id"]):
                 raise QuoteMemError("scope_quarantined",
                                     "The scope requires explicit recovery repair")
-            with proved(self, self.write_scope,
-                        lambda: self._saved_add_proof(run_id)) as (run, saved):
+
+            def retained() -> tuple[dict[str, Any], bool, str | None]:
+                from quotemem.store.owed_adds import empty_retry
+
+                run, saved = self._saved_add_proof(run_id)
+                if saved is not None:
+                    return run, True, None
+                return run, *empty_retry(self, run)
+
+            with proved(self, self.write_scope, retained) as (run, keep, retire):
                 self._recheck_inputless_add(run)
                 if run["status"] != "queued":
                     raise QuoteMemError("run_terminal", "Only queued inputless Add can expire")
-                if saved is not None:
+                if keep:
                     return False
                 self._delete_received_inputs(run, None, {
                     **run, "status": "failed", "failure_code": "input_abandoned",
                     "updated_at": now, "finished_at": now,
-                })
+                }, retire=retire)
                 return True
 
     def issue_ticket(self, run_id: str) -> WriteTicket:
@@ -7670,6 +7748,54 @@ class Writer:
             _, plan = self.plan_rows(rows, ticket)
             self.write_plan(plan)
 
+    def resume_entity_update(self, run_id: str, digest: ContentBindingDigest) -> dict[str, Any]:
+        """Adopt this SDK retry under its original scope and privacy fences."""
+        with self.write_scope():
+            run = self.get_row("run", run_id)
+            lease = self.get_control("lease:writer")
+            if run is None or lease is None:
+                raise QuoteMemError("lease_lost", "The entity update lost its Writer or run")
+            epoch = lease["value"]["writer_epoch"]
+            if (run["run_kind"] != "entity_update" or run["admission_digest"] != digest
+                    or run["target_id"] != run["scope_id"] or run["parent_run_id"] is not None
+                    or run["commit_marker"] is not None or run["writer_epoch"] > epoch
+                    or (run["status"], run["stage"], run["input_ref"] is None) not in {
+                        ("queued", "await_input", True), ("running", "commit", False)}):
+                raise QuoteMemError("lease_lost", "The entity update cannot be resumed")
+            if run["writer_epoch"] != epoch:
+                if run["input_ref"] and self.read_bound_input(run).get("source") != "sdk":
+                    raise QuoteMemError("binding_mismatch", "Expected an SDK entity update")
+                ticket = WriteTicket(epoch, None, run["scope_kind"], run["scope_id"],
+                                     run["admitted_erase_epoch"], run["admitted_consent_epoch"])
+                run["writer_epoch"] = epoch
+                self._execution_fences(run)
+                _, plan = self.plan_rows([RowWrite("run", self.parse_row("run", run))], ticket)
+                self.write_plan(plan)
+            return run
+
+    def commit_sdk_entity(
+        self, ticket: WriteTicket, entity: EntityRowV1, *, updated_at: int,
+        publish: Callable[[CommittedRows], None],
+    ) -> None:
+        """Commit an SDK update and its successful completion in one transaction."""
+        with self.write_scope():
+            run = self.get_row("run", ticket.run_id) if ticket.run_id else None
+            if (run is None or run["run_kind"] != "entity_update" or run["status"] != "running"
+                    or run["stage"] != "commit"):
+                raise QuoteMemError("invalid_write_mode", "Expected a running SDK entity update")
+            body = self.read_bound_input(run)
+            if (body.get("source") != "sdk" or body["entity_id"] != entity.object_id
+                    or body["request"]["op"] not in {"create", "set_type"}):
+                raise QuoteMemError("binding_mismatch", "The SDK update changed its entity")
+            run.update(status="succeeded", updated_at=updated_at, finished_at=updated_at)
+            prepared = self._prepare_commit(
+                ticket, [RowWrite("entity", entity)], deletes=(), bumps=frozenset(),
+                journal=None, mark_run=False,
+                updated_at=updated_at, owner_rows=[RowWrite("run", self.parse_row("run", run))],
+            )
+            assert prepared is not None
+            publish(self._commit_prepared(ticket, *prepared, updated_at=updated_at))
+
     def commit_rows(
         self,
         ticket: WriteTicket,
@@ -7819,7 +7945,7 @@ class Writer:
             return committed
 
     def commit_removal(
-        self, ticket: WriteTicket, units: Sequence[RemovalUnit], finder: Finder, *,
+        self, ticket: WriteTicket, units: Sequence[RemovalUnit], finder: RowFinder, *,
         first: bool, updated_at: int, publish: Callable[[CommittedRows], None],
     ) -> CommittedRows | None:
         """Take the privacy data out of stored rows for good, in one transaction.

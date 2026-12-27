@@ -243,7 +243,9 @@ class ModelJobs:
             run.cancel.set()
 
     def _progress(self, run: _Run, stage: Stage, percent: float, eta: float | None) -> None:
-        if stage == run.body.get("stage") and time.monotonic() - run.saved < SAVE_EVERY_S:
+        withdrawn = eta is None and run.body.get("eta_s") is not None
+        if (not withdrawn and stage == run.body.get("stage")
+                and time.monotonic() - run.saved < SAVE_EVERY_S):
             return
         self._save(run, stage=str(stage), eta_s=eta,
                    percent=round(max(percent, cast(float, run.body.get("percent") or 0)), 1))

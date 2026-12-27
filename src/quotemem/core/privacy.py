@@ -247,7 +247,8 @@ def choose_compensation(
     # before it) bars every earlier version: each may tell what the forget took out.
     earlier_of = {value.version: value for value in ordered}
     barrier = max(
-        (value.version for value in ordered if value.reason_code in _DISQUALIFYING_REASONS
+        (value.version for value in ordered if value.reason_code == "person"
+         or value.reason_code in _DISQUALIFYING_REASONS
          or (value.reason_code == "privacy_requote"
              and (previous := earlier_of.get(value.version - 1)) is not None
              and previous.snapshot.statement_digest != value.snapshot.statement_digest)),
@@ -486,17 +487,18 @@ _LEANING: Final = frozenset("地得着过")
 a word as well ("地窖", "过道")."""
 
 
-def word_start(text: str, at: int) -> int:
+def word_start(text: str, at: int, *, end: int = 0, claim: str = "") -> int:
     """Where the word begins that the character at ``at`` belongs to.
 
     A light character that leans on a word before it is a particle. With no word there it begins
-    the next one: "我的地窖" tells "地窖", and "慢慢地走" tells "走". Where a word does stand
-    before it the text does not show which of the two it is ("去地窖"), and it is read as a
-    particle.
+    the next one. After another word, only a separate spelling in the claim shows a word
+    starts there. In "去地窖" the claim can name "地窖". In "慢慢地走" it names only "走".
 
     Args:
         text: A quote or a clause.
         at: The offset of a character that carries a fact.
+        end: The end of the matched run, if known.
+        claim: The statement that names the run.
 
     Returns:
         ``at``, or the offset of the character before it.
@@ -506,6 +508,9 @@ def word_start(text: str, at: int) -> int:
         first -= 1
     if first == at or not own_token(text[at]):
         return at
+    if (claim and end > at and not text[end:end + 1].isalnum()
+            and text[at - 1:end] in re.findall(r"\w+", claim)):
+        return at - 1
     before = text[:first].replace("用户", " ")[-1:]
     leans = before.isalnum() and before not in _HAN_LIGHT
     # One that leans leaves the next one nothing to lean on: "去过地窖" is "去过" and "地窖".

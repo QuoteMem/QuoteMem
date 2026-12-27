@@ -26,8 +26,11 @@ in [Run the memory service](service.md) and the settings in
   the cutoff and its `timestamp` is later too. The cutoff is the time of
   the request in a plugin chat, otherwise the time the forget ran. An
   equal timestamp counts only if the service knows when the forget ran
-  and first received the message after that. A message without a timestamp,
-  including one from the MCP add tool, cannot qualify.
+  and first received the message after that. When the clock goes back, a
+  note typed in the console can also show that the page saw a write after
+  the forget ran. The service verifies that write and keeps the note's
+  original date. A message without a timestamp cannot qualify. The MCP
+  tool `quotemem_add` dates its messages with the time of the call.
 - **Add mode**: how a store reads the messages of an Add. It is fixed when the
   store is created. `quotemem serve` creates a new store in the `agent` mode
   unless `--add-mode` names another, and the plugins start it that way. In
@@ -38,15 +41,16 @@ in [Run the memory service](service.md) and the settings in
   older benchmarks.
   [The last section](#what-the-add-mode-and-the-review-change) compares them.
 
-One store serves every `user_id`. Each row belongs to one user's part of the
-store, and each route reads and writes only the part of the user it names.
+By default, requests use the main user unless they name a
+[dataset](service.md#datasets). In multi-user mode, `user_id` chooses
+the user. Memories, people and forgets stay separate for each.
 
 ## A message in nine steps
 
-1. An Add saves the chat's messages in parts of at most 1,000 bytes, each
-   with its byte offsets, time and a vector. Recognised credentials are
-   redacted first, and so are email addresses and phone numbers, unless
-   `QUOTEMEM_PRIVACY_DATA` is `keep`, and tool output is not saved ([Saving](#saving)).
+1. An Add saves the messages before processing them in parts of at most
+   1,000 bytes, each with byte offsets, a time and a vector. By default
+   QuoteMem redacts recognized credentials, email addresses and phone
+   numbers and drops tool output ([The standard form](#the-standard-form)).
 2. A model reads the new messages, writes short statements and copies the
    words each one rests on. The program, not the model, finds those words in
    the message and records their byte range ([Extraction](#extraction)).
@@ -66,17 +70,17 @@ store, and each route reads and writes only the part of the user it names.
    ([Review](#review)). In the `agent` mode review only names a forgotten
    fact, and a vote of its own decides whether it is told again.
 6. An update writes a new memory with a link to the old one. Reads show the
-   old memory as `past`, and one history shows the whole chain. Versions
-   never change once written ([Writing](#writing)).
+   old memory as `past`, and one history shows the whole chain
+   ([Writing](#writing)).
 7. Every verdict is stored with the record of the neighbours it saw, and each
    version that a review admitted points to its verdict. So provenance can show why
-   a memory was written or ended, and an interrupted Add goes on without
-   repeating a model call ([Records and recovery](#records-and-recovery)).
+   a memory was written or ended, and an interrupted Add can reuse saved
+   replies ([Records and recovery](#records-and-recovery)).
 8. A forget deletes or rewords each memory that states the fact, withholds
    the words that state it in the saved messages, and writes a tombstone
    ([Forgetting](#forgetting)).
 9. Search and the list read the read copy in RAM, which holds no tombstone.
-   Search's only model call is the embedding of the query. History and
+   Interactive Search can call a model to embed the query. History and
    provenance read the stored rows ([Reading](#reading)).
 
 ## The parts
@@ -85,8 +89,9 @@ QuoteMem is one process with one data folder:
 
 - The gateway serves the public routes. It checks the token and puts each Add
   body into one standard form.
-- Adds of one user are handled one at a time, in the order they were
-  received. A pool of workers runs the Adds of different users.
+- Workers handle one Add at a time per user, usually in arrival order.
+  They can [set aside a message](service.md#messages-that-wait) that a
+  model cannot read and continue with later ones.
 - One writer makes every durable change. Adds, forgets and deletions all
   commit through it.
 - Search and the list use a read copy, held in the service's RAM, of each
@@ -158,6 +163,7 @@ flowchart TB
     memory.db              QuoteMem's tables (SQLite)
     hb-system.db           HeavenBase's registry (SQLite)
     workspace.json         the store's identity and its fixed settings
+    service-place          the last opening's private account mark and Writer epoch
     tenant.key             the key of the store's keyed digests and encrypted forgotten words
     memory.db.lock         held by the process that has the store open
     .config-write.lock     held while HeavenBase writes its settings
@@ -169,21 +175,46 @@ flowchart TB
     compacted.json         when `quotemem compact` last ran
 ```
 
-The folder and `workspace/` are private to your user (mode 0700); QuoteMem [closes
-them](service.md#who-can-open-the-data-folder) to every other account. The files
-directly in them are mode 0600, and HeavenBase's module files are read-only.
+QuoteMem checks [access to the folder](service.md#who-can-open-the-data-folder).
+On macOS and Linux it uses mode 0700 for the data folder and `workspace/`
+and 0600 for their files. HeavenBase's module files are read-only.
 While the service runs, SQLite also keeps `-wal` and `-shm` files beside both
 databases.
 
 `memory.db` holds every user's data. `hb-system.db` holds HeavenBase's
 registry: its settings, its modules, and the record of the store, which names
 `memory.db` as its database. It holds no user data. Each start of a store
-checks that the record names the `memory.db` beside it, so the two files go
-together. To back up a store, stop the service and copy the whole data
-folder. Put the copy back at the path it came from: the record names
-`memory.db` with its full path, so a store in another place is refused with
-`workspace_moved`. `quotemem rebuild --from <copy> --to <new folder>` brings
-its messages to another path.
+checks that the files belong together. Only the service can register a
+[moved folder](service.md#move-a-data-folder). It opens the local database without
+registering it, ignores the clean shutdown and catalog records, runs recovery,
+then registers the new path. Open it once this way before listing memories
+offline. [Export and rebuild](#export-rebuild-and-deleting-a-user) can read
+a stopped copy directly.
+
+Under `~/.local/state/quotemem` this account locks a record per store id.
+It holds the last local folder, a random mark, an opening count, the Writer
+epoch and the plugin queue identity. Restoring a backup can repeat a Writer
+epoch, so the opening count advances even then. The service checks both
+that folder and the registered path.
+A plugin can queue messages before the first opening. The `queues` directory
+records a hash of the database ID for each queue. A new store at the same
+path gets a separate queue.
+It refuses a second local copy with `workspace_moved`. The service flushes the
+Writer and registry logs to disk before it publishes the mark. A reader can
+delay emptying the logs without holding up the opening. An interrupted opening
+gets the full check again. A notice stays pending until the service issues
+it. A crash just after delivery can repeat the notice on the next start.
+An update at the same path keeps the usual
+clean start checks even when the store has no mark yet.
+
+To back up a store, stop the service and copy the whole data folder. With the
+service stopped, put the copy back at the path it came from. What you saved
+or forgot after it was made is not in it, so forgotten things can be back.
+If the service recognizes an older copy or a store returning from another
+computer, it checks the store in full and warns you. Independent copies on two
+computers can drift apart. An explicit cloud restore gets its own record, so
+testing a restore leaves the original usable. Export omits the mark. A
+rebuild gets a new identity. Forget changes neither.
 
 Some settings are fixed when the store is created. `workspace.json` holds the
 Add mode, the review and the vector dimension. A start with other values is
@@ -192,7 +223,7 @@ model. A start with another embedding model is refused too, because the
 vectors of two models cannot be compared. `quotemem rebuild` moves a store to
 other settings ([Rebuild](#export-rebuild-and-deleting-a-user)).
 
-`memory.db` holds twelve tables. In SQLite each table's name is
+`memory.db` holds twelve QuoteMem tables. In SQLite each table's name is
 `agent_memory_` followed by the name below.
 
 - `evidence`, one row per message part: the text, role, speaker, session and
@@ -211,8 +242,8 @@ other settings ([Rebuild](#export-rebuild-and-deleting-a-user)).
   entities a memory is about.
 - `candidate`, one row per extracted fact of an Add: its outcome and reason
   code, the memories it touched, and its verdict.
-- `entity`, one row per person or thing in a user's memories: its type and
-  state, and no name.
+- `entity`, one row per person or thing in a user's memories, with its type,
+  state and any decisions to merge or split people.
 - `entity_name`, one row per name of an entity: made from the memories that
   give the name.
 - `tombstone`, one row per forgotten fact: the forgotten statement,
@@ -257,15 +288,12 @@ erDiagram
   recall }o--o{ evidence : "returned"
 ```
 
-The source is the saved messages and the forgets. The messages are in
-`evidence`. A forget lives in the store as its tombstones and the forget
-state in `control`. Add makes the memories, versions, links, names and review
+Saved messages are in `evidence`. A forget leaves tombstones and a record
+in `control`. Add makes the memories, versions, links, names and review
 records from the messages, and Search writes `recall`. The read copy, with
 its search indexes, and the tombstone index are made from the tables each
-time the service starts. The journal of `quotemem export` holds each Add's
-messages, in order, and the forgets. `quotemem rebuild` replays them: the
-Adds make every memory and record again, and each forget, replayed at its
-place, writes its tombstones again.
+time the service starts. [Export and rebuild](#export-rebuild-and-deleting-a-user)
+use the messages, forgets and your decisions about people.
 
 **HeavenBase.** HeavenBase is included in the package. QuoteMem declares its
 tables to it, and HeavenBase creates and opens the two SQLite files, runs the
@@ -326,10 +354,10 @@ and a forget never has to change it.
   and the words that are in a list, each under the name it has in the source.
 - The tray icon runs in a program of its own. How that program ended and what
   it could not do is in the log. Its own words are only at the terminal.
-- The files are kept for 30 days and together stay under 20 MB. The 30 days count
+- The files are kept for 30 days and together stay under 20 MiB. The 30 days count
   from the last day before today that has a file, so a clock that runs ahead for
   one start deletes nothing. The answered requests to a model, most of the lines,
-  have files of their own and 4 MB of that, so they push out no failure and no
+  have files of their own and 4 MiB of that, so they push out no failure and no
   request. A failure that comes more than ten times in a minute is counted, not
   repeated.
 - When a service opens the store, it writes how the run before it ended:
@@ -352,12 +380,13 @@ and a forget never has to change it.
   of each record of the program's own. A terminal that takes no lines, or a
   pipe nobody reads, holds up no request: what it cannot take is only in the
   files.
-- `quotemem report` and the console's Settings page make a text file of the
-  last lines, and of each start with its settings, each stop and each failure of
+- The Python command `quotemem report` and the console's Settings page make
+  a text file of the latest lines and each start, stop and failure over
   30 days, 1 MiB at most. When that is too little, ten failures of one kind and
   day stand as they came, and one line counts the earlier ones and has the time
   of the first. A refused start that is counted has no other line there. The
   command reads only the log folder, so it also works when no service starts.
+  The npm command `npx quotemem report` includes the plugins' logs too.
   Each line is checked against the table again. Nothing sends the file.
 
 What a person should read, such as why a start was refused, goes to the
@@ -392,8 +421,11 @@ flowchart LR
   stays missing, and such a message is never dated after a forget. The nonzero
   offset of an ISO 8601 timestamp becomes the message's `utc_offset_minutes`,
   unless the message gives one.
-- In the `agent` Add mode, a `user` message is the user's own words. Its
-  `speaker` and `source_participant` are dropped.
+- In the `agent` Add mode, a user turn keeps its speaker and participant
+  labels only with a named speaker and `source_metadata_version` set to 1.
+  The store records attribution even when it drops the labels. The journal
+  carries attribution and undated import status so a replayed message cannot
+  gain permission to ask for a forget.
 
 ### Saving
 
@@ -402,7 +434,8 @@ boundaries. Offsets always count bytes in the whole message. Each part is
 saved with its role, speaker, the message's time and UTC offset, the time it
 was received, and a vector.
 
-With `Prefer: respond-async`, the Add answers `202` once the parts are saved.
+With `Prefer: respond-async`, the Add answers `202` once the messages are
+saved. Their parts and memories may still be waiting for processing.
 Sending the same request again returns the stored answer (`202` while the Add
 is still running). A request that reuses a `request_id` with a different body
 is refused with `operation_conflict`.
@@ -410,7 +443,7 @@ is refused with `operation_conflict`.
 ### Extraction
 
 The new parts are grouped into units: a unit is a run of new parts that fits
-one extraction request. Each unit gets one extraction call. The model is
+one extraction request. Each unit begins with one extraction call. The model is
 shown the earlier messages of the same session, the new messages, the people
 and things the user's memories already name, and related memories with their
 latest earlier versions.
@@ -422,11 +455,18 @@ Unicode normalisation, else with runs of spaces collapsed, else with the first
 letter in the other case. It records the byte range it found. A quote it
 cannot find is dropped, and a fact with no quote left is not stored.
 
+If a statement has no Latin prose outside its names, QuoteMem asks once
+for English. A quoted speaker's display name stays in its original script
+even when it serves only as a description. Import marks still distinguish
+speakers. If the wording changes a protected name or any other admission
+decision, QuoteMem keeps the original statement.
+
 Each fact is then checked on its own:
 
 - A fact about the user needs the user's own words.
-- In the `agent` Add mode, a quote that is only a question does not support a
-  fact, and neither does a quote of the assistant alone.
+- In the `agent` Add mode, a question alone does not support a fact.
+  [Chats between people](service.md#import-past-conversations) can use
+  the `assistant` role for another speaker's own words.
 - A fact that breaks a rule costs only that fact. The rest of the Add goes on.
 
 In the `agent` Add mode, names are read as the user writes them:
@@ -436,6 +476,31 @@ In the `agent` Add mode, names are read as the user writes them:
   nobody stored bears the name or a near spelling of it. A name that only says
   whose or by whom something is ("Robin's parents", "a friend of Robin", "a
   novel by Marcus") adds nobody.
+- When the user's words give someone a name another person bears, the
+  relationship can tell them apart. For example, the user has a cousin Luca
+  and writes "My classmate is also named Luca, he skates." Even if extraction
+  gives the name to the user, the new naming belongs to the classmate. A fact
+  about that classmate with the same quote goes on the same card. If the
+  activity borrows the cousin's role, the introduction also supplies the
+  role in the statement. A correction or an uncertain relationship cannot
+  make this distinction.
+  An assertion like "Anna is my sister" can give Anna her own card even
+  if extraction listed only the user and no other person is known.
+  The name must come first. A word after “my sister is” could describe her.
+  When the user says "I invited Anna, not my sister Anna", the invitation
+  names two people. If a memory identifies the sister, the guest gets a
+  separate card. The statement keeps the exclusion.
+- When extraction omits a speaker's identity, their own first-person words
+  and a distinct speaker label can give them a card. An anonymous subject
+  can take that label when the action matches the speaker's own words.
+  A chat mark tells speakers apart but stays out of the statement.
+  If extraction uses one display label for two marked speakers, each
+  speaker can keep their own statements. The label alone cannot tell
+  which person a listener meant.
+  A stored person with no name, a similar name or a chat
+  identity may be that speaker, even outside the list shown to extraction.
+  An unnamed relative such as "my aunt" could be any known person. A pet
+  or a place alone no longer prevents saving the relative's fact.
 - A city, a month or a brand can bear the same name. Where the extraction
   leaves somebody stored out of a fact, or somebody new whom another fact
   lists, that fact is about them only when it quotes the same mention as one
@@ -450,16 +515,27 @@ In the `agent` Add mode, names are read as the user writes them:
   message of the user holds a word in Latin letters without a capital that no
   stored name writes, that is no common word of English, French, Spanish or
   German and that does not say what somebody is ("my landlord", "a gecko"),
-  one small question (`plain-names-v1`) asks what such words name, at most 24
-  of an extraction and short ones without a vowel ("zdl") first, at the same
+  a small question (`plain-names-v1`) asks what such words name, at most 24
+  answers per extraction and short words without a vowel ("zdl") first, at the same
   time as the extraction and without reasoning. A name that is also a common
   word ("rose", "will") is not asked about; in a language other than these
-  four most words look like names, so nearly every message asks. There is one
-  answer for a name in all of an extraction: "zc" the friend and "zc" the
-  company in one message are not told apart. A fact that names one the answer
-  calls a person is about them too; for one the extraction left unresolved,
-  the answer also tells an animal or a group from a person. Any other answer,
-  or none, leaves the fact as the extraction made it. An extraction that lists
+  four most words look like names, so nearly every message asks.
+  The answer applies to the user's quoted words. A capital elsewhere or
+  another speaker's turn does not inherit it. When a question has two
+  sentences that share a candidate name, QuoteMem can ask once per sentence.
+  This lets "I met zc" name a friend and "I got a job at zc" name a company.
+  If the extraction lists the same new company on both, the different
+  answers can still give the friend a separate card.
+  If the extraction declares a companion but leaves them off every fact,
+  their only mention can still link them to a fact supported entirely by
+  that sentence when the reader is unsure or unavailable. A conflicting
+  reading blocks that link. So does an explicit use of that name for
+  another subject or a place, even on a second fact quoting the same words.
+  This split costs one extra call at most per extraction and must fit the
+  24 answers. In one sentence or a larger batch, the two uses can still
+  share an answer. A fact naming a person includes them as a subject. For
+  someone the extraction left unresolved, the answer can also identify an
+  animal or group. Other answers leave the fact as extracted. An extraction that lists
   no fact at all, although the answer found a person of whom the user tells,
   is asked once more. The answers are recorded with the extraction, without
   the names.
@@ -476,8 +552,7 @@ In the `agent` Add mode, names are read as the user writes them:
   answer calls a person as well. Nothing is asked about an owner ("zc's
   sister"), a part of a path or of a longer name, a common word in small letters
   where the name has a capital ("will" and Will), or a name that two known ones
-  bear, in full or in part: nobody is guessed. Both questions together ask about
-  at most 24 names of an extraction.
+  bear, in full or in part. The same 24 answers cover new and known names.
 - A statement keeps the names the extraction wrote. Where the rules below read
   a written name as another spelling of a stored one, it starts with the same
   letter, is not a common given name itself ("Sara" is no spelling of
@@ -581,6 +656,42 @@ In the `agent` Add mode, names are read as the user writes them:
   of its own ("Jonh got a new job."), so a forget that writes one spelling
   takes the entry of that spelling, not the entries of another spelling.
 
+### People on the same card
+
+The Writer records a [merge or split](cli.md#correct-who-a-memory-is-about)
+in the identity field of the person whose card you opened. A merge points
+the other id at this one. A split (`part`) gives the
+chosen memories a new person id. Both make new versions with the same words,
+quotes and vectors. Names come from the resulting versions. A later Add
+follows a confirmed link and cannot join the two parts by a spelling check.
+
+The graph supplies the dataset's sequence number. The Writer checks it before
+accepting the decision. A repeat of the same request gets the same answer.
+After a restart the Writer checks the original request and privacy settings.
+A version written by that request proves the decision already took effect.
+The graph offers undo only when memories survive on both sides. The Writer
+checks those versions again and uses their predecessors to put the people
+back. A forget can remove a version permanently. An entity made by splitting
+a card stays a person. Only the SDK can change the type of an entity it
+created, and only when the type it observed still matches.
+
+An exported Add carries the decisions made after it, in order, if both
+sides still have memories. Each side
+identifies its memories by the original messages they quote. A statement
+digest distinguishes several memories of the same messages. A spelling is
+identified by length and digest. Rebuild checks it against the fresh statement
+and quote. A decision that cannot be matched goes in the rebuild result
+before the next decision changes the cards. On restart the rebuild keeps
+those results and finishes each admitted correction under its original id.
+The report keeps ids so `npx quotemem doctor` can read the names still visible today.
+
+The encrypted photo file records which merge moved a portrait, figure or
+tag. A tag that follows a memory to a separate card keeps that history.
+Undo can return the item to its previous owner when the same decisions
+succeed on replay, even though the rebuilt cards have new ids. Removing
+a tag ends its moves. Tags added separately keep their own owners.
+Rebuild saves a portrait and its 3D model in one transaction.
+
 ### Checks before review
 
 A fact that states the same thing as a tombstone is refused: the same entity
@@ -626,6 +737,17 @@ It returns:
   `supplement`, `update`, `correct`, `retract` or `unclear`;
 - for each nearby tombstone, whether the fact restates the forgotten fact;
 - a short reason.
+
+One sentence can name something the user owns, even in a longer message.
+When the reviewer confirms the named subject and finds the whole statement
+supported and complete, the possessive description identifies the subject.
+The name counts as one fact. A separate claim of ownership still needs
+its own support.
+
+A name can also identify the other person in a relation. For example,
+"Lee is a person I trust" says whom the user trusts. A review that confirms
+the person and the complete statement need not count the name twice.
+A separate naming memory stays independent.
 
 Who reviews depends on the review mode:
 
@@ -696,6 +818,14 @@ vet."), is left unresolved, as in the other modes.
 retraction writes a new memory, with a `supersedes` link, when the subject
 changes.
 
+In the `agent` Add mode, two events about the speaker alone can each
+quote a separate part of one user message. If the earlier event has a
+stated time and the proposed supplement has none, QuoteMem keeps both
+when the English claims each have a topic word and share none. It sets
+aside the user's pronouns or the speaker name confirmed by the chat.
+For example, coming by train does not replace a move to Bern in May.
+This check excludes disputed speakers, naming, revisions and corrections.
+
 A memory that gives someone a name keeps their names when a fact changes it.
 In the `agent` Add mode, when review reads a fact as an `update` or a
 `correct` of a memory that gives someone a name or a nickname, and the fact
@@ -723,7 +853,7 @@ the cat.
 An ended memory stays in the store, with its versions, and reads show it as
 `past`. A message older than the memory it would end does not end it. A
 statement that repeats a replaced version does not bring that version back.
-Versions are never changed once written.
+An update keeps the earlier versions. Forgetting can hide or change them.
 
 ### The answer
 
@@ -741,7 +871,8 @@ Versions are never changed once written.
 The `agent` object of the answer adds:
 
 - `status`: `stored`, `partial` when a fact was rejected or left
-  unresolved, or `deleted` for a resend of an Add whose user was deleted after
+  unresolved or a [message waits](service.md#messages-that-wait), or
+  `deleted` for a resend of an Add whose user was deleted after
   it: nothing is stored again, every count is 0 and `items` is empty;
 - `reasons`: the codes of those facts, with counts;
 - `items`: each fact's category and code, in order;
@@ -763,14 +894,14 @@ these records and does not repeat a model call whose answer is stored.
 
 This section and the next two describe `quotemem serve`.
 
-Search and the list read the read copy in RAM, which holds only committed
-data and no tombstone. History and provenance read the stored rows. While an
-Add of the user runs, all four answer as before that Add, never with part of
-it. No read route returns a tombstone.
+Search and the list use a copy of committed data in RAM. Interactive Search
+can also show a saved message while the Add is still running. History and
+provenance read the stored rows. No read route returns a tombstone.
 
-**Search** (`POST /memory/search`):
+**Interactive Search** (`POST /memory/search`):
 
-- makes one model call: the embedding of the query;
+- uses a model only to embed the query. If the embedding fails or is late,
+  it can match words alone (`keyword_only`);
 - searches the memories and the message parts of the user, including the
   parts of messages it has saved but not yet read for memories (marked
   `Status: not_reviewed`, below);
@@ -780,6 +911,16 @@ it. No read route returns a tombstone.
 - ranks by meaning and by shared words, and drops hits below a fixed
   relevance floor and hits far below the best one, so a question the store
   knows nothing about usually gets no hit;
+- can use spare places for answers from different speakers in one imported
+  exchange. Each statement must match a whole part of the question, and
+  the statements together must cover all its parts.
+- checks for a missing detail when every match answers the same part of
+  the question. A second statement about the same subject can fill a
+  spare place if it shares the leading clue and answers a different part.
+- groups repeated statements when it recognizes them. A link marking a
+  change or conflict keeps the two accounts distinct. Search also checks
+  for a changed word or numbers that trade places in the same sentence. These additional
+  versions fill places left after the other hits.
 - returns each hit as one `<memory untrusted="true">` block. A memory hit has
   the statement, the day it was said, a `Status:` line and up to two quotes.
 
@@ -851,13 +992,16 @@ reading.
 same status and their quotes, newest change first.
 
 **Graph** (`POST /memory/graph`, body `{"schema_version": 1, "user_id"}`) gives
-the console's Memory universe and Memory web all of a user's memories at once,
+the console's Memory universe, Memory web and Transit map a user's memories,
 read at one pin with the same forget rules as the list: each memory's status,
 when it was told (the earliest said time of its delivered quotes), when its
 status began, its anchors and links, and the entities it is anchored to with
 their types and the names its memories give them, and how many of the user's
 memories forgets removed (the number only). It keeps the newest 5,000 memories
-within 8 MiB, masked as the list is. `POST /memory/graph/mark` gives a short
+within 8 MiB, masked as the list is. The flag `truncated` says whether any
+were left out. To [merge or split people](cli.md#correct-who-a-memory-is-about),
+the console sends the graph's `scope_seq`. The Writer refuses a stale
+decision. `POST /memory/graph/mark` gives a short
 digest that every forget of the user, and the switch that hides kept secrets,
 changes, so an open view knows to reload, and says whether an accepted forget
 is still running, so a view it holds up knows to wait.
@@ -904,6 +1048,14 @@ For example, a request can cover one detail in a memory, the entire
 memory or an earlier version. A shared name helps find candidates.
 It gives no permission to change them.
 
+When a request identifies a person by a relationship, a separate
+message can use the name in a different way. If the name was added
+with a different spelling and every classifier read that message as
+unrelated, the service can ask about it separately. A memory that
+reuses an existing person can show the name in its statement and
+quote without introducing the name again. A confirmed identity
+or a shared source still counts.
+
 The service records the decisions for each proposal. It can proceed
 with agreed changes and ask about the others. The question, its
 numbered options, expiry and the user's answer belong to that request.
@@ -930,6 +1082,11 @@ after the proposed write. It uses the same visibility rules as reads.
 If the write exceeds that list, the Writer refuses it. Review any new
 choices before confirming. A question left open, declined or expired
 grants no permission to change the memories it describes.
+
+On a privacy change the service drops cached chat text and session labels.
+It also clears Python’s regular expression cache across the process because
+the patterns used to find forgotten words can contain the words themselves.
+Code that already holds a compiled pattern can still use it.
 
 ### When a source is removed
 
@@ -972,7 +1129,7 @@ are one sentence. A receipt's
 own scan found nothing readable. Its `internal_retention` says what is kept:
 `purpose` `block_relearning`, `readable` `false`, `content`
 `statement_text_vector_anchors`. It is kept until the user is deleted or
-every source message of the fact is erased; `quotemem delete-user` does both.
+every source message of the fact is erased. `quotemem delete-user --user-id ID` does both.
 
 **The tombstone** holds the forgotten statement, its vector, its kind and
 time, the entities it is about and the ids of its source messages. It names
@@ -1002,16 +1159,18 @@ took still readable, its confirm answers `incomplete` (above).
 
 ## Export, rebuild and deleting a user
 
-**Export.** `quotemem export` writes a journal: one JSON object per line. It
+**Export.** `quotemem export --out FILE` writes a journal, one JSON object per line. It
 holds each Add's messages, in the order the store took them in, and the
 forgets. Withheld bytes are replaced with the `[withheld]` marker, and
 forgotten statements are encrypted with AES-256-GCM under `journal.key` or a
 passphrase. When a memory ended and its replacement was later forgotten, the
 journal also gives the byte range of the ended memory's words, so a rebuild
-ends it again. It holds nothing made from the messages: no memory, vector or
-verdict. Export reads the store directly and makes no model call. It refuses
-while the service has the store open, so stop the service first
-(`quotemem stop`). It also refuses, with `erasure_in_progress`, a folder in
+ends it again. The journal also carries
+[decisions about people](#people-on-the-same-card). It omits memory
+versions, vectors and verdicts. Export reads the store directly and makes
+no model call. It refuses while the service has the store open. Stop it first
+(`npx quotemem stop` for plugins or Ctrl-C for `quotemem serve`).
+It also refuses, with `erasure_in_progress`, a folder in
 which a forget or a user's deletion was broken off, for example by a power
 cut: what it takes still stands there, and only a start of the service ends
 it. Start the service on the folder, leave it running for a minute, or longer
@@ -1026,8 +1185,14 @@ sealed it (`--key-file` or `--passphrase-env`). The rebuild replays the Adds
 in their original order with their original ids and times, and each forget at
 its place in time. Every memory, vector, verdict and index is made again by
 the current code, so rebuild calls the configured chat and embedding models.
-It also completes memories of an earlier release, for example with the people
-that their own messages name.
+It reapplies decisions about people when it can match the new memories.
+The result lists unmatched decisions and the reasons. Run `npx quotemem doctor`
+to see them again.
+
+The plan lists memories at risk under `source_removed_memory_ids`. For
+example, a forget can cut a shared quote in two. If a fresh reading finds
+the same statement in the words left, rebuild keeps it. If all its evidence
+was removed, rebuild cannot recover it.
 
 What you do not name stays as the old folder has it: the privacy setting and
 the data it kept, the caps and models chosen while the service ran, the
@@ -1037,8 +1202,10 @@ and stays hidden; only `--privacy-data off` leaves it out. A journal file does
 not hold the review, the privacy setting or the main user. Before the first
 model call the plan lists what goes along (`carried_over`) and what does not
 (`not_carried_over`), such as the access token, the spend count, the cloud
-copy and requests the old service had not read yet. Read it before you delete
-the old folder; `--dry-run` prints it and stops. A rebuild that was stopped
+copy and requests the old service had not read yet. A saved request awaiting
+a retry counts once, even if the old service stopped halfway through that
+retry. Read the plan before you delete the old folder. `--dry-run` prints
+it and stops. A rebuild that was stopped
 goes on with what it began with, and refuses a flag or a `--from` that says
 something else. It takes away only what it wrote itself: with any other file in
 the new folder it refuses and names that file.
@@ -1049,21 +1216,20 @@ the plan is made is not in the new one. A rebuild that goes on names that in
 its plan, and one that has sent nothing yet asks for a new `--to`.
 
 Rebuild leaves the original store unchanged. Use it to change the Add mode,
-review, vector dimension or embedding model. Export and rebuild
-work on a store this release can open: one from 0.6.1 or later. A journal
+review, vector dimension or embedding model. Use the [release that made
+the store](service.md#start-fresh) to export and rebuild it. A journal
 records the release that wrote it (`aml_version`), and one that another release
-wrote is refused before anything is written. If you have such a journal, start
-this release on the folder it came from. If that folder is gone, rebuild the
-journal with the release that wrote it, then start this release on the new
-folder. Add `--privacy-data keep` to that rebuild if the old folder kept privacy
-data: a rebuild by 0.6.5 or earlier leaves it out otherwise, without a warning.
+wrote is refused before anything is written. Use the release that wrote the
+journal to rebuild it and open the result. Add `--privacy-data keep` to that
+rebuild if the old folder kept privacy data. Otherwise a rebuild by 0.6.5
+or earlier leaves it out without a warning.
 
 Start the service on the new folder with
 `quotemem serve --data-dir <new data dir>`, or put
 `QUOTEMEM_DATA_DIR=<new data dir>` in `~/.quotemem/service.env`, the settings
 file of the service the plugins start ([Configuration](configuration.md)).
 
-**Deleting a user.** `quotemem delete-user` calls the running service. It:
+**Deleting a user.** `quotemem delete-user --user-id ID` calls the running service. It:
 
 1. stops taking the user's Adds, so an Add of that user that is still
    waiting is not stored;
@@ -1073,23 +1239,29 @@ file of the service the plugins start ([Configuration](configuration.md)).
 4. removes the tombstones whose sources are all erased;
 5. removes what the user's forgets kept to hide or withhold their words, so the
    user starts fresh: what they tell again is stored and shown like anything new;
-6. empties the write-ahead log with a checkpoint;
-7. takes the user out of the service's other files: kept privacy data, photos, place
-   models, imports, the tools' records, delivered messages and memory sources.
+6. removes the user from kept privacy data, photos, place models, imports,
+   tool records, delivered messages and memory sources;
+7. replaces the registered user id with a keyed fingerprint and checkpoints
+   the write-ahead log.
 
-Some ids stay in `workspace/memory.db`: the user id, and the session id, request id
-and time of each erased message, without a word of it. The store keeps them to
-refuse a message from before the deletion that arrives again. They are ids as the
-tool sent them, so a user or a chat named by a phone number keeps that number
-there. `quotemem rebuild` makes a data folder without them.
+The scope id and the session id, request id and time of each erased message
+stay in `workspace/memory.db`. The store uses them to refuse a message from
+before the deletion that arrives again. A session or request id can itself
+contain a phone number. Someone who knows a possible user id can compare
+its scope id. A new Add registers the name again. Another deletion stops
+pending messages even if the user has yet to return. `quotemem rebuild` makes
+a folder without the erased messages or their ids.
 
 The store keeps a note of the deletion from before step 1 to the answer. If a
 crash, a stop or a failing disk breaks the deletion off, the service goes on
 with it: within 30 seconds, or right after its next start. Until it has ended,
 the user's Adds are refused (`user_deleting`), and no export or cloud copy is
-made. A stop breaks it off between two steps, of at most 64 memories or 512
-messages. It waits for the step under way, which for 512 messages takes
-minutes; a service that is ended by force there goes on after its next start.
+made. A stop waits for the step under way, which can cover up to 64 memories
+or 512 messages. A large step can still take minutes. The service releases
+the Writer between transactions within a message step. It aims for 64 row
+changes at a time and keeps a source together with its dependents. The same
+fence protects the user's data until the service verifies the whole step.
+If the process ends early, the next start resumes the deletion.
 
 The store zeroes deleted space (SQLite `secure_delete`), and every forget
 ends with a checkpoint that empties the write-ahead log. An entry that SQLite
@@ -1107,16 +1279,13 @@ moved can leave a copy in the old page until the page fills up or
 | `lean-local` | `fast`, fixed | kept | local rules | supplement, summary |
 | `full` | `full`, fixed | kept | the model for every fact | supplement, summary |
 
-- Extra calls are the calls of an Add besides extraction and review: the
-  benchmark modes add a supplement call and a session summary; the `agent`
-  mode asks what names in small letters name (`plain-names-v1`), one call for
-  an extraction whose messages write one, and one more after an extraction that
-  leaves somebody it knows out of a fact with their name; it adds the name check
-  (`name-check-v3`, both under [Extraction](#extraction)), two calls for every
-  24 names checked, at most 64 checks and six calls for each extraction unit,
-  only to an Add whose extraction gives a stored one a name
-  close to one of theirs, or writes one of their names another way, as
-  [Extraction](#extraction) reads them.
+- The benchmark modes add a supplement call and a session summary. The
+  `agent` mode can ask about names in small letters (`plain-names-v1`), including
+  separate questions for different uses of the same word, and about names
+  an extraction left out. The name check (`name-check-v3`) compares a
+  spelling with a similar name in the store. It makes two calls per group
+  of up to 24 checks, at most 64 checks and six calls per extraction unit.
+  See [Extraction](#extraction) for the cases that trigger it.
 - In the `agent` mode, a forgotten fact that the user states again in a
   message dated after the forget, and that shows no name a forget took, is
   not refused by its tombstone; review judges it as a new fact. The benchmark

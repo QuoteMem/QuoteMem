@@ -35,8 +35,8 @@ answered requests to a model are by far the most lines, and have files of their 
 file: every line has the id of its run, no file is renamed, and only the process that holds the
 store deletes old files (30 days, and `KEEP_BYTES`) and says how the run before it ended.
 Lines that cannot be written wait in memory until they can, those of each kind of file by
-themselves, and one line says why. Past `MAX_HELD` they are counted, and the next line says how
-many were lost: the log never fails what it reports.
+themselves, and one line says why. After the first `MAX_HELD` lines, only faults can wait.
+The live report and the next line kept say how many were lost.
 
 `report` makes a text of the log for whoever repairs the program. It reads the folder, so it
 needs no running service and no store that opens, and it checks each line again (`read_line`).
@@ -60,7 +60,7 @@ import threading
 import time
 import warnings
 from collections import OrderedDict
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -68,7 +68,7 @@ from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
 from types import CodeType, FrameType, TracebackType
-from typing import Final, Literal, Protocol, TextIO, TypedDict, cast, get_args
+from typing import Final, Literal, NotRequired, Protocol, TextIO, TypedDict, cast, get_args
 from weakref import WeakValueDictionary
 
 import quotemem
@@ -144,8 +144,7 @@ MAX_CAUSES: Final = 4
 MAX_FRAMES: Final = 12
 MAX_SAID: Final = 8
 MAX_HELD: Final = 200
-"""How many lines of each kind wait for the data folder of a start, or for a file that takes none
-now."""
+"""How many lines of each kind can wait in memory before only faults have room."""
 REPORT_LINES: Final[dict[Kind, int]] = {"calls": 500, "lines": 2000}
 """How many of the last lines of each kind a report has."""
 REPORT_BYTES: Final = 1024 * 1024
@@ -468,6 +467,7 @@ FIELDS: Final[Mapping[str, _Kind]] = {
     "event": _Word(*get_args(Event.__value__)),
     "level": _Word(*get_args(Level.__value__)),
     "reason": _REASON,
+    "order": _COUNT,
     "lost": _COUNT,
     "times": _COUNT,
     # The failure behind a line, from an exception only.
@@ -604,6 +604,11 @@ def _now() -> datetime:
 
 def _stamp(moment: datetime) -> str:
     return moment.isoformat(timespec="milliseconds").removesuffix("+00:00") + "Z"
+
+
+def is_log_file(name: str) -> bool:
+    """Whether the log writes a file of this name."""
+    return _DAY_FILE.fullmatch(name) is not None or _CRASH_FILE.fullmatch(name) is not None
 
 
 def _day_files(folder: Path, kind: Kind = "lines") -> list[tuple[str, int, Path]]:
@@ -883,6 +888,7 @@ class _Log:
         self._refused: set[Kind] = set()
         """The kinds of file that take no line now, which one line says (`_refuse`)."""
         self._lost = 0
+        self._order = 0
         self._crash: _CrashFile | None = None
         self._repeated: dict[tuple[object, ...], _Repeated] = {}
         self._minute_ends = 0.0
@@ -920,6 +926,12 @@ class _Log:
                         terminal.say(json.dumps(line, separators=(",", ":")), error=True)
                 return
             with self._lock:
+                # Answers and faults go to separate files. A clock change cannot order them.
+                if (event == "model_call" and served is not None
+                        or line.get("phase") in ("providers_unavailable", "providers_ready")):
+                    self._order += 1
+                    if self._order <= _COUNT.most:
+                        line["order"] = self._order
                 if not self._searched and event == "request" and "top_k" in line:
                     line["first_search"] = self._searched = True
                 self._unfold(time.monotonic())
@@ -932,7 +944,7 @@ class _Log:
         answered = line["event"] == "model_call" and line["level"] == "info"
         kind: Kind = "calls" if answered else "lines"
         waited, held = self._write_held(kind), self._held[kind]
-        kept = len(held) < MAX_HELD
+        kept = len(held) < MAX_HELD + (FAULTS if line["level"] == "fault" else 0)
         if kept and self._lost:
             line["lost"], self._lost = min(self._lost, _COUNT.most), 0
         if echo and self.echo is not None:
@@ -981,6 +993,11 @@ class _Log:
         """The lines that no file of ``kind`` has taken yet."""
         with self._lock:
             return [line for _, line in self._held[kind]]
+
+    def unreported(self) -> int:
+        """How many lines were lost since the last one kept."""
+        with self._lock:
+            return self._lost
 
     # Repeats
     def _fold(self, line: dict[str, object], echo: bool) -> bool:
@@ -1231,7 +1248,7 @@ def installed(ignored: Callable[[str, object, object], bool] | None = None,
         ignored: Whether a ``logging`` call (its logger, message and arguments) needs no line.
             It is asked before the text is dropped.
         data_dir: The data folder of a start. A start that is refused before `open_folder`
-            leaves its lines in the log that this folder already has; none is made for it.
+            uses the existing log only if the folder is neither incompatible nor in use.
 
     An exception that leaves the block leaves a line and passes on.
     """
@@ -1251,7 +1268,10 @@ def installed(ignored: Callable[[str, object, object], bool] | None = None,
                 yield
                 exit_code = 0
             except BaseException as error:
-                if data_dir is not None and _has_log(data_dir):
+                refused = isinstance(error, QuoteMemError) and error.code in {
+                    "schema_mismatch", "workspace_locked",
+                }
+                if data_dir is not None and not refused and _has_log(data_dir):
                     log.open_folder(data_dir)
                 if log.files is not None:
                     # Whoever catches it tells the person why.
@@ -1750,11 +1770,13 @@ def report(data_dir: Path) -> str:
         lines, all_fit = _report_lines(folder, unread, counted=True)
     if unread and not lines:
         raise next(iter(unread.values()))
+    lost = _log.unreported()
     return "".join((
         _REPORT_HEAD.format(
             written=_now().strftime("%Y-%m-%d %H:%M"), version=quotemem.__version__,
             **REPORT_LINES, days=KEEP_DAYS, issues=ISSUES_URL),
         _UNREAD.format(files=", ".join(sorted(unread))) if unread else "",
+        f"Log entries lost since the last entry kept: {lost}\n\n" if lost else "",
         _COUNTED if counted else "", "" if all_fit else _CUT,
         "\n".join(lines) if lines else "The log is empty.", "\n"))
 
@@ -1765,12 +1787,20 @@ def _report_lines(folder: Path, unread: _Unread, *, counted: bool,
     ``counted``: past `REPEAT_LINES`, one line stands for the failures of one kind on one day, and
     a refused start that it stands for has no other line."""
     chosen: list[tuple[str, str]] = []
+    failed: set[_RequestKey] = set()
+    requests: set[_RequestKey] = set()
     alike: dict[tuple[object, ...], _Alike] = {}
     of_start: dict[object, list[int]] = {}  # Where the lines of each start and its stop are.
     counted_starts: set[object] = set()
     room = REPORT_BYTES
     for line in _told(folder, unread, opening=opening):
         time_, at, run = cast(str, line["t"]), len(chosen), line["run"]
+        if not counted and "req" in line:
+            request_key = (run, cast(str, line["req"]))
+            if line["event"] == "request":
+                requests.add(request_key)
+            elif line["level"] == "fault":
+                failed.add(request_key)
         if line["level"] == "fault" and "reason" not in line:
             reasons = _reasons(line)
             if reasons and _REASON.admits(reasons[0]):
@@ -1800,6 +1830,17 @@ def _report_lines(folder: Path, unread: _Unread, *, counted: bool,
             return _in_time(chosen), False
         else:
             chosen.append((time_, text))
+    # An old background failure can outlive its request in the recent lines.
+    # Fill only spare space, so no request displaces a failure.
+    missing = failed - requests
+    for key, line in _related(_texts(folder, unread=unread), missing, "request"):
+        missing.remove(key)
+        source = json.dumps(line, separators=(",", ":"))
+        if len(source) + 1 <= room:
+            chosen.append((cast(str, line["t"]), source))
+            room -= len(source) + 1
+        if not missing:
+            break
     return _in_time(chosen), True
 
 
@@ -1816,7 +1857,11 @@ class _Alike:
 def _told(folder: Path, unread: _Unread, *, opening: bool) -> Iterator[dict[str, object]]:
     """What a report tells: the crashes no line tells yet, then of each kind the last lines and
     the notable ones before them, the newest first."""
-    yield from _left_crashes(folder, unread) if folder.is_dir() else ()
+    try:
+        if folder.is_dir():
+            yield from _left_crashes(folder, unread)
+    except OSError as error:
+        unread.setdefault(LOG_FOLDER, error)
     marks = _NOTABLE + _OPENING if opening else _NOTABLE
     sampled: set[object] = set()
     for kind, most in REPORT_LINES.items():
@@ -1841,9 +1886,38 @@ def _texts(folder: Path, kind: Kind = "lines", unread: _Unread | None = None) ->
     none has taken yet (`_Log.held`)."""
     yield b"\n".join(json.dumps(line, separators=(",", ":")).encode() for line in _log.held(kind))
     oldest = _days_before(_now().date().isoformat(), KEEP_DAYS)
-    for day, _, path in reversed(_day_files(folder, kind) if folder.is_dir() else []):
+    try:
+        files = _day_files(folder, kind) if folder.is_dir() else []
+    except OSError as error:
+        if unread is None:
+            raise
+        unread.setdefault(LOG_FOLDER, error)
+        return
+    for day, _, path in reversed(files):
         if day >= oldest:
             yield _read(path, unread)
+
+
+type _RequestKey = tuple[object, str]
+"""The start and the request id within it."""
+
+
+def _related(
+    texts: Iterable[bytes], keys: Collection[_RequestKey], event: Literal["request", "model_call"],
+) -> Iterator[tuple[_RequestKey, dict[str, object]]]:
+    """Checked lines for retained faults, newest files first."""
+    if not keys:
+        return
+    ids = {req.encode() for _, req in keys}
+    mark = f'"event":"{event}"'.encode()
+    for text in texts:
+        for raw in text.splitlines():
+            if mark not in raw or (match := _REQUEST_ID.search(raw)) is None or match[1] not in ids:
+                continue
+            if (line := read_line(raw)) is not None and line["event"] == event:
+                key = line["run"], cast(str, line.get("req", ""))
+                if key in keys:
+                    yield key, line
 
 
 def _in_time(newest_first: list[tuple[str, str]]) -> list[str]:
@@ -1896,7 +1970,7 @@ PLACE_WORK: Final[Mapping[Place, Work]] = {
 }
 """What each `Place` belongs to for a person; any other is ``other``."""
 _FAULT: Final = b'"level":"fault"'
-_ASKED: Final = b'"event":"request"'
+_READY: Final = b'"phase":"providers_ready"'
 _REQUEST_ID: Final = re.compile(rb'"req":"(\w+)"')
 _UNUSABLE: Final = frozenset({"schema_invalid", *get_args(ProviderSchemaReason.__value__)})
 _START_REASONS: Final = frozenset({"port_in_use", "settings_not_saved", "workspace_locked"})
@@ -1922,6 +1996,8 @@ class Fault(TypedDict):
     """The tool that asked, when a request of one began the work."""
     reasons: list[str]
     """The program's words of why, the likeliest cause first; none when it has no word for it."""
+    later: NotRequired[Literal["providers_ready", "model_answered"]]
+    """What later worked in this start or request. The fault stays in the list."""
 
 
 def faults(data_dir: Path) -> list[Fault] | None:
@@ -1938,19 +2014,22 @@ def faults(data_dir: Path) -> list[Fault] | None:
     if not folder.is_dir() and not _log.held():
         return None
     found: list[Fault] = []
-    of_request: dict[str, Fault] = {}
+    of_request: dict[_RequestKey, Fault] = {}
     alike: dict[tuple[object, ...], list[Fault]] = {}
     remote: dict[int, set[str]] = {}
-    for line in _failures_in(_texts(folder)):
+    calls: dict[_RequestKey, tuple[Fault, dict[str, object]]] = {}
+    for line, passed in _failures_in(_texts(folder)):
         asked, work = cast(str, line.get("req", "")), _work(line)
         reasons = _reasons(line)
-        fault_ = of_request.get(asked)
+        key = line["run"], asked
+        fault_ = of_request.get(key)
         if fault_ is None:
             times = cast(int, line.get("times", 1))
             same = alike.setdefault((work, line.get("tool"), *reasons), [])
             if len(same) > REPEAT_LINES:
                 fault_ = same[-1]
                 fault_["times"] += times
+                fault_.pop("later", None)
             elif len(found) == FAULTS:
                 break
             else:
@@ -1961,8 +2040,15 @@ def faults(data_dir: Path) -> list[Fault] | None:
                     work=work, tool=None, reasons=[])
                 found.append(fault_)
                 same.append(fault_)
+                if passed and times == 1:
+                    fault_["later"] = "providers_ready"
+                elif (asked and times == 1 and line["event"] == "model_call" and "order" in line
+                      and line.get("provider") not in (None, OTHER)
+                      and line.get("call") not in (None, OTHER)
+                      and (line.get("model") not in (None, OTHER) or "model_no" in line)):
+                    calls[key] = fault_, line
             if asked:
-                of_request[asked] = fault_
+                of_request[key] = fault_
         elif fault_["work"] == "other" or fault_["work"] == "model" and work != "other":
             fault_["work"] = work
         if line.get("provider") not in (None, "local"):
@@ -1977,22 +2063,42 @@ def faults(data_dir: Path) -> list[Fault] | None:
                 fault_["reasons"] = list(dict.fromkeys(
                     program if reason == why else reason for reason in fault_["reasons"]))
     # What began a fault is said by the line of the request, which may be none itself.
-    for text in _texts(folder) if of_request else ():
-        for raw in text.splitlines():
-            if _ASKED in raw and (asked := _REQUEST_ID.search(raw)) is not None and (
-                    fault_ := of_request.get(asked[1].decode())) is not None and (
-                    fault_["id"] == asked[1].decode()) and (line := read_line(raw)) is not None:
-                fault_["work"], fault_["tool"] = _work(line), cast(str | None, line.get("tool"))
+    for key, line in _related(_texts(folder), of_request, "request"):
+        fault_ = of_request[key]
+        if fault_["id"] == key[1]:
+            fault_["work"], fault_["tool"] = _work(line), cast(str | None, line.get("tool"))
+    # Cancellation is also an info line. Only a later answer to this kind of call counts.
+    for key, line in _related(_texts(folder, "calls", unread={}), calls, "model_call"):
+        fault_, failed = calls[key]
+        if (line["level"] == "info" and "code" not in line
+                and cast(int, line.get("order", 0)) > cast(int, failed["order"])
+                and all(line.get(name) == failed.get(name)
+                        for name in ("provider", "model", "model_no", "call"))):
+            if fault_["times"] == 1:
+                fault_["later"] = "model_answered"
+            del calls[key]
+            if not calls:
+                break
     # The line for many alike is written after their minute.
     return sorted(found, key=lambda one: one["at_ms"], reverse=True)
 
 
-def _failures_in(texts: Iterable[bytes]) -> Iterator[dict[str, object]]:
-    """Every fault line of ``texts``, from the last line of the first one."""
+def _failures_in(texts: Iterable[bytes]) -> Iterator[tuple[dict[str, object], bool]]:
+    """Each fault, newest first, and whether this start's provider checks later passed."""
+    ready: dict[object, int] = {}
     for text in texts:
-        for raw in reversed(text.splitlines() if _FAULT in text else []):
-            if _FAULT in raw and (line := read_line(raw)) is not None:
-                yield line
+        if _FAULT not in text and _READY not in text:
+            continue
+        for raw in reversed(text.splitlines()):
+            if _FAULT not in raw and _READY not in raw:
+                continue
+            if (line := read_line(raw)) is None:
+                continue
+            if line["level"] == "fault":
+                yield line, (line.get("phase") == "providers_unavailable" and "order" in line
+                             and ready.get(line["run"], 0) > cast(int, line["order"]))
+            elif line["event"] == "phase" and line.get("phase") == "providers_ready":
+                ready[line["run"]] = max(ready.get(line["run"], 0), cast(int, line.get("order", 0)))
 
 
 def _work(line: Mapping[str, object]) -> Work:
@@ -2054,7 +2160,7 @@ __all__ = [
     "FIELDS", "ISSUES_URL", "LOG_FOLDER", "STAGES", "STEPS", "UNDECLARED", "Asked", "Askers",
     "Fault", "LogId", "Place", "Request", "add_done", "add_paused", "add_set_aside", "asking",
     "changed_beyond", "configured", "fault", "faults", "hidden", "hold_store", "installed",
-    "judge_member_unavailable", "model_call", "not_done", "open_folder", "phase",
+    "is_log_file", "judge_member_unavailable", "model_call", "not_done", "open_folder", "phase",
     "providers_unavailable", "read_line", "report", "report_name", "request", "served", "serving",
     "setting_changed", "still_opening", "stop_blocked", "stopped", "work", "work_waited",
     "working",

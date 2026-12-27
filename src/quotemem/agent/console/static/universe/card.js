@@ -12,6 +12,7 @@
 
 import { t, tn, formatDate, formatDateTime, memoryDate, number } from "./i18n.js";
 import { strength, statusAt, typeColor, entityHues, ownAt } from "./common.js";
+import { personActions } from "./people.js";
 import { openAssistant } from "./assist.js";
 import { ISLES, REAL } from "./skin.js";
 import { choose, chosen, lastChosen, PET_FIRST } from "./figure-choice.js";
@@ -430,13 +431,16 @@ function entityFacts(state, e, at) {
   mine.forEach((m) => { counts[statusAt(m, at)] += 1; });
   const strongest = mine.map((m) => ({ m, s: strength(m, at).value })).sort((a, b) => b.s - a.s).slice(0, 5);
   const partners = Array.from(data.partners(e.id, at).entries()).sort((a, b) => b[1] - a[1]).slice(0, 12);
-  return { mine, counts, strongest, partners };
+  const decisions = e.type === "person" && e.id !== "user" && state.figures?.user
+    && mine.length > 0 && at >= data.now && Number.isSafeInteger(data.raw.scope_seq);
+  return { mine, counts, strongest, partners, decisions };
 }
 
 function entityKey(state, e, at) {
   const f = entityFacts(state, e, at);
   return `e|${e.id}|${f.mine.length}|${f.counts.current}|${f.counts.past}|${f.counts.possibly_outdated}|` +
-    `${f.strongest.map((x) => x.m.id).join(",")}|${f.partners.map(([id, n]) => id + n).join(",")}|${figuresOf(state, e) ? 1 : 0}`;
+    `${f.strongest.map((x) => x.m.id).join(",")}|${f.partners.map(([id, n]) => id + n).join(",")}|` +
+    `${figuresOf(state, e) ? 1 : 0}|${f.decisions ? 1 : 0}`;
 }
 
 /* The figures the look has for the person on the card (figures.js), where the view shown draws people:
@@ -574,6 +578,9 @@ function entityCard(panel, state, e, onClose) {
     "btn card-ask subject-ask", "ask"));
   panel.appendChild(actions);
 
+  if (f.decisions) {
+    personActions(panel, data, e, state.figures.user, el, linkButton);
+  }
   const figure = (e.id === "user" || f.mine.length) && figuresOf(state, e) ? figureRow(panel, state, e) : null;
   if (!f.mine.length) { panel.appendChild(el("p", "card-note", t("card.none"))); return figure; }
 

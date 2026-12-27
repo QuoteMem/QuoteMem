@@ -324,6 +324,25 @@ test('recent: nothing of a chat in which the assistant asked for a password, a k
   assert.deepEqual(texts(given(u)), ['I like tea.', 'I adopted a gecko.']);
 });
 
+test('recent: a password field protects a bare repeat in a queued message', async () => {
+  const now = Date.now();
+  for (const text of [
+    '["password", "hunter2210"]', '| password | hunter2210 |',
+    'User,Password\nanna,hunter2210', 'API key for work: hunter2210',
+    '| User | Password |\n| --- | --- |\n| Jo | hunter2210 |',
+  ]) {
+    const w = await world();
+    queued(w, 'A', [
+      user('I am setting up a laptop.', now - 3000), answer(text, now - 2000),
+      user('I also use hunter2210 for staging.', now - 1000),
+    ]);
+    assert.deepEqual(given(w), [], text);
+    assert.ok(namesSecret(text), text);
+  }
+  assert.ok(!namesSecret('["password", "password2"]'));
+  assert.ok(!namesSecret('My card is [redacted credential].'));
+});
+
 test('recent: kept as stored here, secrets removed, cut to their size', async () => {
   const now = Date.now();
   const w = await world();

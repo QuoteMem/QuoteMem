@@ -86,6 +86,7 @@ from quotemem.store.catalog_ledger import take_catalog_ledger
 from quotemem.store.catalog_proof import leave_catalog_proof, take_catalog_proof
 from quotemem.store.domain import DOMAIN_ADAPTERS, UntargetedRunRowV1
 from quotemem.store.hb_runtime import HBRuntime, StorageOwner, open_runtime
+from quotemem.store.location import StoreLocation
 from quotemem.store.metadata import StrictModel
 from quotemem.store.opening import RowProgress
 from quotemem.store.writer import RowWrite, Writer, WriteTicket
@@ -131,6 +132,7 @@ class InitializedWorkspace:
     projection: BootstrapProjection
     drift_state: Literal["stable", "drift_warning", "space_mismatch"]
     mean_cosine_deviation: float
+    accept_location: Callable[[], None] | None = None
 
 
 class WorkspaceCleanupPending(QuoteMemError):
@@ -986,6 +988,7 @@ def open_initialized_workspace(
     progress: Callable[[str], None] | None = None,
     row_progress: RowProgress | None = None,
     answered: ProviderAnswer | None = None,
+    on_move: Callable[[bool, bool], None] | None = None,
 ) -> Iterator[InitializedWorkspace]:
     """Initialize a workspace and complete proven privacy recovery before yielding.
 
@@ -1007,6 +1010,7 @@ def open_initialized_workspace(
         row_progress: Observe completed row counts within the current step.
         answered: Makes the one provider call of the opening and returns its answer. A service
             asks again while the provider is away; None asks once and fails with it.
+        on_move: Report a change of account or an older copy at the checked location.
         resources: Optional caller-retained bootstrap resources for explicit
             shutdown retry, including initialization failures before the yield.
 
@@ -1060,7 +1064,10 @@ def open_initialized_workspace(
         report("workspace_keyring")
         # 3. Load workspace.json and the keyring.
         stored, keyring = _configuration(root, config)
-        remove_unfinished_start(root)
+        location = None if on_move is None else stack.enter_context(
+            StoreLocation.claim(root, stored.db_uuid))
+        if location is None or (location.mark is None and location.saved is None):
+            remove_unfinished_start(root)
         report("owner_storage_probe")
         # 4. Probe owner storage.
         if owner is not None:
@@ -1073,6 +1080,7 @@ def open_initialized_workspace(
             tenant_id=stored.tenant_id, dimension=config.embedding_dimensions,
             validate_owner=(owner.validate if owner is not None
                             else lambda: validate_private_path(root, directory=True)),
+            check_location=None if location is None else location.verify,
         )
         report("providers")
         # 6. Create the providers.
@@ -1094,6 +1102,7 @@ def open_initialized_workspace(
         ledger = take_catalog_ledger(root, stored.workspace_id)
         runtime = open_runtime(
             root, workspace_id=stored.workspace_id, owner=owner,
+            moving=location is not None and location.previous is not None,
             retain_cleanup=acquired._retain_storage,  # pyright: ignore[reportPrivateUsage]
         )
         report("writer_epoch")
@@ -1110,7 +1119,12 @@ def open_initialized_workspace(
         )
         not_before(writer.indexed_reader().newest_time())
         now = now_ms()
-        writer.initialize_base(
+        if location is not None and location.mark is not None:
+            lease = writer.get_control("lease:writer")
+            location.check_epoch(0 if lease is None else lease["value"]["writer_epoch"])
+        if location is not None and location.full_check:
+            proof = ledger = None
+        epoch = writer.initialize_base(
             stored.workspace_id,
             stored.db_uuid,
             schema_fingerprint(
@@ -1199,8 +1213,19 @@ def open_initialized_workspace(
         )
         if owner is not None:
             owner.validate()
+
+        def accept_location() -> None:
+            """Finish only after the service has checked its saved requests too."""
+            assert location is not None and on_move is not None
+            if owner is not None:
+                owner.validate()
+            assert runtime.log is not None
+            runtime.log.flush()
+            location.commit(runtime.register_move, epoch, on_move)
+
         yield InitializedWorkspace(
-            runtime, writer, keyring, providers, projection, drift, deviation
+            runtime, writer, keyring, providers, projection, drift, deviation,
+            accept_location if location is not None else None,
         )
     finally:
         acquired.close()

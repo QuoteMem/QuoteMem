@@ -75,7 +75,13 @@ from quotemem.cloud.relocate import registry_route, relocate
 from quotemem.cloud.remote import RemoteTarget, Removed, Server
 from quotemem.cloud.runner import EPOCH_SLACK
 from quotemem.cloud.state import CloudFiles, Keys, Settings, State
-from quotemem.cloud.target import BlobMissing, StorageTarget, TargetDenied, TargetUnavailable
+from quotemem.cloud.target import (
+    BlobMissing,
+    StorageTarget,
+    TargetDenied,
+    TargetFull,
+    TargetUnavailable,
+)
 from quotemem.core.platform_files import (
     OWNER_LOCK_NAME,
     ensure_private_directory,
@@ -86,6 +92,7 @@ from quotemem.core.platform_files import (
     sqlite_uri,
     sync_directory,
 )
+from quotemem.store.location import mark_restore
 
 SPACE_MARGIN: Final = 16 * 1_048_576
 PROMPT: Final = "Type your 24 recovery words, then press Enter:"
@@ -348,6 +355,7 @@ def restore(options: RestoreOptions, *, release: str, read_words: Callable[[], s
             raise damaged("the restored store does not name its new path")
         for item in manifest.files:
             _integrity(new / item.path)
+        mark_restore(workspace)
         if options.continue_copy:
             _continuation(new, chosen, head.counter, raw, manifest, recovery, clock_ms(),
                           target)
@@ -573,13 +581,15 @@ def _continuation(new: Path, chosen: Path | str, counter: int, raw: bytes, manif
     except TargetUnavailable as error:
         raise _unread(error, target) from None
     seed = os.urandom(32)
-    files.write_keys(Keys(
+    device = DeviceKey(seed).public
+    expected = hashlib.sha256(raw).hexdigest()
+    keys = Keys(
         store_id=manifest.store_id, device_seed=seed, recovery_public=recovery.public,
         recovery_key_id=recovery.key_id, recovery_set_at_ms=now, epochs={},
-        takeover={"head_sha256": hashlib.sha256(raw).hexdigest(), "counter": counter},
+        takeover={"head_sha256": expected, "counter": counter},
         recovery_signing_public=recovery.signing_public,
-        certificates=[certificate(recovery, store_id=manifest.store_id,
-                                  device=DeviceKey(seed).public)]))
+        certificates=[certificate(recovery, store_id=manifest.store_id, device=device)])
+    files.write_keys(keys)
     files.write_settings(Settings(folder=str(chosen), mode="hourly", paused=False,
                                   enabled_at_ms=now, mount_point=os.path.ismount(chosen)))
     files.write_state(State(
@@ -589,9 +599,18 @@ def _continuation(new: Path, chosen: Path | str, counter: int, raw: bytes, manif
         marks={scope: list(mark) for scope, mark in manifest.marks.items()}))
     if isinstance(target, RemoteTarget):
         try:
-            target.call("claim", expected=hashlib.sha256(raw).hexdigest(),
-                        device=b64u(DeviceKey(seed).public))
+            target.call("claim", expected=expected, device=b64u(device))
         except TargetDenied:
             raise CloudError("cloud_takeover_conflict") from None
-        except TargetUnavailable as error:
-            raise _unread(error, target) from None
+        except TargetUnavailable:
+            # The recovery key can read the copy even if the claim failed.
+            try:
+                current = RemoteTarget(target.server, keys).read_head()
+            except (TargetUnavailable, BlobMissing, TargetFull):
+                raise CloudError("cloud_folder_unavailable", (
+                    "Could not confirm the takeover. The previous computer may have lost "
+                    "access. Check the connection and run the restore again.")) from None
+            if current != raw:
+                raise CloudError("cloud_takeover_conflict", (
+                    "The copy changed during the restore. Check which computer should keep "
+                    "the copy before restoring again.")) from None

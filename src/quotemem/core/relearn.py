@@ -50,17 +50,40 @@ The part's date is the client's: requiring it keeps a late batch of messages tol
 forget out, and a client clock running behind the server's only delays relearning by the skew
 (it never learns too early). The messages of an imported day share one date with the request
 among them: of that date, what the server received after the forget ran came after it.
+A note can also prove it followed a write strictly after the forget ran. Its calendar
+date stays the one the person gave.
 """
 
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Final, Protocol
+from itertools import pairwise
+from typing import Any, Final, Protocol, cast
 
 from quotemem.core.calibration import calibration
-from quotemem.core.forget_match import TIES, exclusion, named_ties, negated, ties
+from quotemem.core.entities import USER
+from quotemem.core.forget_detail import (
+    _FIRST_PERSON as _OWN_WORD,  # pyright: ignore[reportPrivateUsage]
+)
+from quotemem.core.forget_left import (
+    action_modifier,
+    completed_subject,
+    predicate_verb,
+    user_verb,
+    verb_stem,
+)
+from quotemem.core.forget_match import (
+    COPULA,
+    TIES,
+    direct_user_tie,
+    exclusion,
+    named_ties,
+    negated,
+    ties,
+)
+from quotemem.core.forget_reword import _OWNER_BEFORE  # pyright: ignore[reportPrivateUsage]
 from quotemem.core.readmission import is_readmission
 from quotemem.core.recall_agent import (
     CALENDAR,
@@ -73,6 +96,7 @@ from quotemem.core.recall_agent import (
 )
 from quotemem.core.session_rollup import RESTATED_SHARE
 from quotemem.core.vector_score import cosine, unit_vector
+from quotemem.core.written_names import name_words
 
 RESTATE_TERMS: Final = 2
 """Content terms of the forgotten statement the user's words must hold (all of a shorter
@@ -88,9 +112,9 @@ end (`_clauses`)."""
 _SENTENCE_BREAK: Final = frozenset("!?！？。")
 _ABBREVIATIONS: Final = frozenset("mr mrs ms dr st jr sr prof vs etc mt no".split())
 _FIRST_PERSON: Final = frozenset({"i", "me", "my", "mine", "myself"})
-_OTHER_PERSON: Final = frozenset(
-    "he she they him her hers his their theirs them himself herself themselves we us our "
-    "ours ourselves".split())
+_PLURAL_SELF: Final = frozenset("we us our ours ourselves".split())
+_OTHER_PERSON: Final = _PLURAL_SELF | frozenset(
+    "he she they him her hers his their theirs them himself herself themselves".split())
 _PRONOUN: Final = frozenset("he she it they him her its them".split())
 _TIME: Final = frozenset(
     "recently yesterday today finally sadly luckily lately now then last this morning evening "
@@ -208,8 +232,6 @@ _NAME_LINK: Final = re.compile(
 _NAMING_MEMORY: Final = re.compile(
     r"\b(?:called|named)\s+(?-i:[A-Z])|\bname\s+is\b", re.IGNORECASE)
 """A memory naming someone or something ("…is called Pixel", "…is named Pixel")."""
-_COPULA: Final = re.compile(r"\s+is\s+|\s*是\s*", re.IGNORECASE)
-"""An "is" between a noun and its name ("My cat is Pixel.", 我的猫是Pixel)."""
 _MINE: Final = re.compile(r"\s+is\s+my\s+|\s*是我的", re.IGNORECASE)
 """An "is my" from a name to the user's noun ("Pixel is my cat.", Pixel是我的猫)."""
 _NAME_FIRST: Final = re.compile(r"\b((?-i:[A-Z])[A-Za-z0-9]*)(?:\s+is\s+(?=my\s)|\s*是(?=我的))",
@@ -257,15 +279,15 @@ _NOT_NAMES: Final = (STOP | _DISCOURSE | _LABELS | _OTHER_PERSON | _PRONOUN | _F
 """Capitalized words that name no person (`_names`)."""
 _HAN_HAVING: Final = r"(?:家)?(?:有|养了|养着|养的|领养了|领养的|收养了|收养的|买了)?"
 _HAN_COUNT: Final = r"(?:[一二两三四五六七八九十几\d]*[只个条位])?"
-_OWNER: Final = re.compile(rf"(?:我(?:的|家的|家养的|{_HAN_HAVING}{_HAN_COUNT})|\bmy\s*)$",
-                           re.IGNORECASE)
+_HAN_OWNED: Final = rf"(?:的|家的|家养的|{_HAN_HAVING}{_HAN_COUNT})"
+_OWNER: Final = re.compile(rf"(?:我{_HAN_OWNED}|\bmy\s*)$", re.IGNORECASE)
 """What may come right before a Han person or animal word of the user's (`_owned`): 我的,
 我家, 我有, 我养了, 我养着, 我领养了, 我家有 and the like, with a count, or "my"."""
 _OWNED_BY: Final = re.compile(
     r"(?:\bmy|\b(?:have|has|own|owns|got|adopted|rescued|raise|raises|raised|keep|keeps|"
     r"bought|(?:have|has|['’]ve)\s+had|live\s+with|lives\s+with)\s+"
     r"(?:(?:a|an|one|two|three|four|five|six|\d+|some|another)\s+)?)\s*(?:[a-z]+\s+){0,2}$|"
-    rf"我(?:的|家的|家养的|{_HAN_HAVING}{_HAN_COUNT})\s*$",
+    rf"我{_HAN_OWNED}\s*$",
     re.IGNORECASE)
 """What must come before the first mention of a person or animal the memory says is the
 user's, in the user's words: "my", or a verb of having ("have", "own", "got", "adopted",
@@ -315,6 +337,9 @@ class ToldPart(Protocol):
     @property
     def clock_ahead_ms(self) -> int: ...
 
+    @property
+    def after_write_ms(self) -> int | None: ...
+
 
 type Asserts = Callable[[str], bool]
 """Whether one sentence of the user's states something (``ingestion/relearn.asserts``)."""
@@ -341,6 +366,7 @@ class Told:
     dated: int
     vectors: tuple[tuple[tuple[float, ...], str], ...] = ()
     readmitted: bool = False
+    after_write_ms: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -380,7 +406,7 @@ def told(part: ToldPart, byte_start: int, byte_end: int, asserts: Asserts) -> To
         return None
     vectors = ((tuple(part.embedding), part.embedding_space),) if any(part.embedding) else ()
     return Told(" ".join(met), part.ingested_at, part.source_observed_at - part.clock_ahead_ms,
-                vectors, is_readmission(part.request_id))
+                vectors, is_readmission(part.request_id), part.after_write_ms)
 
 
 def group_told(quotes: Iterable[tuple[ToldPart | None, int, int]],
@@ -398,21 +424,38 @@ def group_told(quotes: Iterable[tuple[ToldPart | None, int, int]],
     return Told(" ".join(quote.text for quote in found),
                 min(quote.received for quote in found), min(quote.dated for quote in found),
                 tuple(dict.fromkeys(vector for quote in found for vector in quote.vectors)),
-                any(quote.readmitted for quote in found))
+                any(quote.readmitted for quote in found),
+                min(quote.after_write_ms or 0 for quote in found) or None)
 
 
-def later(received: int, dated: int, at: int, ran: int | None) -> bool:
+def witnessed(row: Mapping[str, Any]) -> int | None:
+    """The latest write this user had seen before sending a dated note."""
+    descriptor = cast(Mapping[str, object] | None, row.get("source_descriptor"))
+    if descriptor is None:
+        return None
+    bound = descriptor.get("after_write_ms")
+    if (type(bound) is int and bound <= row["ingested_at"] and row["role"] == "user"
+            and row["source_observed_at"] is not None and not is_readmission(row["request_id"])):
+        return bound
+    return None
+
+
+def later(received: int, dated: int, at: int, ran: int | None, *,
+          after_write_ms: int | None = None) -> bool:
     """Whether what the user told came after a fact was forgotten from ``at``: received after
     it (the server's clock) and dated after it, or dated ``at`` too and received after the
     forget ``ran``. With ``ran`` unknown (None), nothing of that same date came after it."""
-    return received > at and (dated > at or dated == at and ran is not None and received > ran)
+    return received > at and (
+        dated > at or ran is not None and (
+            dated == at and received > ran
+            or after_write_ms is not None and max(at, ran) < after_write_ms <= received))
 
 
 def after(statement: Told, at: int, ran: int | None) -> bool:
     """Whether a statement came `later` than a fact was forgotten. The receipt of a readmitted
     one orders nothing within a date."""
     return later(statement.received, statement.dated, at,
-                 None if statement.readmitted else ran)
+                 None if statement.readmitted else ran, after_write_ms=statement.after_write_ms)
 
 
 def discourse_word(word: str) -> bool:
@@ -698,6 +741,108 @@ def other_person(head: str, words: Iterable[str]) -> bool:
     return pronoun(head, words) or _SOMEONES.search(head) is not None
 
 
+_OTHER_OWNER: Final = re.compile(
+    rf"(?:({_SOMEONES.pattern})|(?:{_HAN_PRONOUN.pattern}|{_HAN_TIE.pattern})"
+    rf"(?:{_HAN_OPENING.pattern})?(?=\S){_HAN_OWNED})\s*$", re.IGNORECASE)
+
+
+def other_owner(head: str, verb: str, tail: str) -> bool | None:
+    """Whether a possessive or completed purchase names another owner of this whole item."""
+    # A participant, time or place can follow the object. Another noun extends it.
+    part = _CONJUNCTION.split(_BREAK.split(tail, maxsplit=1)[0], maxsplit=1)[0].lstrip()
+    participants = list(_FOR_SOMEONE.finditer(part))
+    participants.extend(m for m in re.finditer(r"\bwith\s+(\w+)\b", part, re.IGNORECASE)
+                        if m[1].casefold() in _PRONOUN | _FIRST_PERSON | _PLURAL_SELF
+                        and not _OWN_WORD.match(m[1]))
+    if not any(m.start() == 0 for m in participants) and (suffix := _LATIN_WORD.search(tail)):
+        if suffix[0].casefold() not in _TIME | CALENDAR | _PLACE:
+            return None
+    if _NOT_NOW.search(head) or _NOT_NOW.search(
+            _LATIN_WORD.sub(lambda word: verb_stem(word[0].casefold()), head)):
+        return None
+    if owner := _OTHER_OWNER.search(head):
+        if owner[1] is not None:
+            return owner[1][:-2].casefold() != USER
+        return _OWN_WORD.match(owner[0]) is None
+    if _OWNER.search(head.rstrip()):
+        return False
+    if word := _OWNER_BEFORE.search(head):
+        if _OWN_WORD.match(word[0]):
+            return False
+        if word[0].strip().casefold() in _OTHER_PERSON:
+            return True
+        head = head[:word.start()]
+    words = _LATIN_WORD.findall(head)
+    if person := completed_subject(words, verb):
+        joint = any(a.casefold() in _SELF_SUBJECT and b.casefold() == "and"
+                    for a, b in pairwise(words))
+        if (joint or person.casefold() in _SELF_SUBJECT or person.casefold() == USER
+                or any(m[1].casefold() in _FIRST_PERSON | _PLURAL_SELF for m in participants)):
+            return False
+        if person.casefold() in _OTHER_PERSON or _beings(person) or name_words(person):
+            return True
+    if (owner := _OWNED_BY.search(head)) and _OWN_WORD.search(owner[0]) and user_verb(head) == verb:
+        return False
+    return None
+
+
+def another_actor(
+    verb: str, text: str, claims: Iterable[str] = (), *,
+    confirmed: Iterable[str] = (), copied: str = "",
+) -> bool:
+    """A single assertion attributes the action to someone other than the user."""
+    if (_REPORT_VERB.search(text) or _CONJUNCTION.search(text) or negated(text)
+            or sum(map(len, _sentence_clauses(text))) != 1):
+        return False
+    first = _LATIN_WORD.match(text)
+    name = ""
+    if first and first[0].casefold() in _OTHER_PERSON & _PRONOUN:
+        tail = text[first.end():]
+        if copied and copied != "The user" + tail:
+            return False
+    elif copied:
+        return False
+    elif (first and first[0].casefold() not in _NOT_NAMES and name_words(first[0])
+          and not action_modifier(first[0].casefold())):
+        # Capitalization alone cannot distinguish a subject from a leading modifier.
+        name = first[0] + " "
+        tail = text[first.end():]
+    else:
+        beings = _beings(text)
+        if not beings:
+            return False
+        start, end, named = beings[0]
+        if not named:
+            return False
+        tail = text[end:]
+        if _HAN.match(text, start):
+            # A relative may have witnessed the act. Require the same subject and verb
+            # in a claim supported by this sentence before setting a translation aside.
+            role = direct_user_tie(text[:end])
+            return bool(role and not _OWN_WORD.search(tail) and not tail.startswith("的")
+                        and any(role & ties(claim) and another_actor(verb, claim)
+                                for claim in claims))
+        if not (_OWNER_BEFORE.fullmatch(text[:start])
+                or _SOMEONES.search(text[:start]) and by_user(text, end, "") is False):
+            return False
+    words = set(_LATIN_WORD.findall(tail.casefold()))
+    return (not words & (_FIRST_PERSON | _PLURAL_SELF | {USER})
+            and not _OWN_WORD.search(tail) and predicate_verb(tail, active=True) == verb
+            and (not name or any(c.startswith(name) for c in confirmed)))
+
+
+def another_owner(clause: str, start: int, end: int, claim: str) -> bool:
+    """An answer can name a different owner before a value or give it to someone after."""
+    if by_user(clause, start, claim) is False:
+        return True
+    match = _FOR_SOMEONE.search(clause, end)
+    if match is None:
+        return False
+    recipient = clause[match.start(1):]
+    return (other_person(recipient, _LATIN_WORD.findall(recipient.casefold()))
+            or by_user(recipient, len(recipient), claim) is False)
+
+
 def pronoun(head: str, words: Iterable[str]) -> bool:
     """Check a phrase and its folded words for another person's pronoun."""
     return bool(_OTHER_PERSON.intersection(words) or _HAN_PRONOUN.search(head))
@@ -837,7 +982,7 @@ def _names_it(own: str, clause: str, span: str, context: str) -> bool:
     word in the words carrying the claim (``span`` of ``clause``), or in the rest of the
     clause before a join (`_NAME_LINK`: "called", "named", "name", 叫, 名字; "My cat is
     called... Pixel."); the name right after the noun ("my cat Pixel", 我的猫Pixel); an
-    "is" between them (`_COPULA`: "My cat is Pixel.", 我的猫是Pixel), the name not turned
+    "is" between them (`COPULA`: "My cat is Pixel.", 我的猫是Pixel), the name not turned
     to something else (`_OF`: "My cat is Pixel's friend."); or the name first, then "is my"
     and the noun, itself not turned to something else (`_MINE`: "Pixel is my cat.", Pixel是
     我的猫; not "Pixel is my cat's vet."). "My cat likes Pixel." and "My cat and Pixel are
@@ -855,7 +1000,7 @@ def _names_it(own: str, clause: str, span: str, context: str) -> bool:
     for _, end in beings:
         if name_at(end + 1 if clause[end:end + 1] == " " else end) is not None:
             return True
-        link = _COPULA.match(clause, end)
+        link = COPULA.match(clause, end)
         name = name_at(link.end()) if link is not None else None
         if name is not None and _OF.match(clause, name.end()) is None:
             return True

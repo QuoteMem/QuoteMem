@@ -94,10 +94,40 @@ export function flag(value, fallback) {
   return fallback;
 }
 
+/** User IDs count Unicode code points, each at most two UTF-16 code units. */
+export function limitedUser(value) {
+  if (value.length <= MAX_ID_CHARS) return value;
+  return [...value.slice(0, 2 * MAX_ID_CHARS)].slice(0, MAX_ID_CHARS).join('');
+}
+
+// Python str.strip() preserves U+FEFF and also strips the ASCII information separators.
+const NAME_SPACE = /[\p{White_Space}\u001c-\u001f]/u;
+
+function trimName(value) {
+  let first = 0;
+  let end = value.length;
+  while (first < end && NAME_SPACE.test(value[first])) first += 1;
+  while (end > first && NAME_SPACE.test(value[end - 1])) end -= 1;
+  return value.slice(first, end);
+}
+
+/** The service normalizes only the reserved prefix (agent/users.py dataset_name). */
+export function datasetName(value, { allowBare = false } = {}) {
+  if (typeof value !== 'string') return null;
+  let name = allowBare ? value : null;
+  const colon = limitedUser(value).search(/[:\ufe13\ufe55\uff1a]/u);
+  if (colon >= 0) {
+    const word = value.slice(0, colon).normalize('NFKC')
+      .replace(/[\p{Cf}\p{Default_Ignorable_Code_Point}\u2800]/gu, '');
+    if (trimName(word).toLowerCase() === 'dataset') name = value.slice(colon + 1);
+  }
+  return name === null ? null : trimName(name);
+}
+
 export function osUser() {
   try {
     const user = os.userInfo().username;
-    return typeof user === 'string' && user.length > 0 && user.length <= MAX_ID_CHARS ? user : null;
+    return typeof user === 'string' && user && limitedUser(user) === user ? user : null;
   } catch {
     return null;
   }
@@ -223,7 +253,7 @@ export function resolveUser(base = process.env) {
   let source = savedUser ? 'setup' : 'env';
   if (!userId) { userId = osUser(); source = 'os'; }
   if (!userId) { userId = 'default'; source = 'default'; }
-  return { userId: String(userId).slice(0, MAX_ID_CHARS), source };
+  return { userId: limitedUser(String(userId)), source };
 }
 
 /**
@@ -310,6 +340,7 @@ export function resolveSettings(config = {}, env = process.env, host = {}) {
   out.token = token.token;
   out.tokenSource = token.source;
   out.store = token.store;
+  if (token.storeLocation) out.storeLocation = token.storeLocation;
   if (!out.problem && token.problem) {
     out.problem = token.problem;
   } else if (!out.problem && !out.token && !out.localService?.autostart) {

@@ -208,6 +208,11 @@
       turns: tn("import.turns", doc.turns || 0), adds: tn("import.adds", doc.adds || 0) }));
     var skipped = counts(doc.skipped, "import.reason.");
     if (skipped) { found.push(t("import.preview.skipped", { list: skipped })); }
+    if (doc.word_matches) { found.push(tn("import.preview.words", doc.word_matches)); }
+    if (doc.combined_chats) { found.push(tn("import.preview.combined", doc.combined_chats)); }
+    if (doc.word_matches || doc.combined_chats) {
+      found.push(t("import.preview.separate"));
+    }
     var passed = counts(doc.messages_skipped, "import.passed.");
     if (passed) { found.push(t("import.preview.passed", { list: passed })); }
     if (doc.redaction && doc.redacted_messages) {
@@ -394,7 +399,7 @@
   // The row of the chat files ----------------------------------------------------------------
   /* What the service asks only until it is answered; it stays on the page, so that the answer can
      be changed. */
-  var ORDERS = ["date_order", "newest_first"], ONCE = ORDERS.concat("messages");
+  var ORDERS = ["date_order", "newest_first"], ONCE = ORDERS.concat("messages", "text");
   /* The files a person chose, from the choice to the confirmation. `doc` is what the service last
      said of them, `asked` the request that it answers: with any answer changed since, the
      numbers are old, and the import waits for a new preview. `readAs`: the fields that `doc` was
@@ -406,22 +411,34 @@
     return { phase: "choose", day: "", bytes: 0, count: 0, sent: 0, upload: null,
       stop: null, doc: null, preview: null, read: 0, asked: null, readAs: null,
       fields: {}, who: Object.create(null), order: null, newest: null, once: {},
-      encoding: null, to: "dataset", name: "", range: "30d", dates: {},
+      encoding: null, noHeader: false, to: "dataset", name: "", range: "30d", dates: {},
       replies: true, pick: { all: true, but: {} }, query: "", page: 0, open: {}, error: null, note: null };
   }
   var file = noFile();
   function has(map, key) { return Object.prototype.hasOwnProperty.call(map, key); }
 
+  function datasetName() {
+    // Match the service's str.strip(), which preserves U+FEFF.
+    var value = file.name, first = 0, end = value.length;
+    var space = /[\p{White_Space}\u001c-\u001f]/u;
+    while (first < end && space.test(value[first])) { first += 1; }
+    while (first < end && space.test(value[end - 1])) { end -= 1; }
+    return value.slice(first, end);
+  }
+
   /* The preview request that says all the person has chosen. */
   function fileRequest() {
     var f = file, body = { host: FILE, upload_id: f.upload, capture_assistant: f.replies ? "final" : "none" };
-    if (f.to === "mine") { body.user_id = user(); } else if (f.name.trim()) { body.user_id = "dataset:" + f.name.trim(); }
+    var name = datasetName();
+    if (f.to === "mine") { body.user_id = user(); }
+    else if (name) { body.user_id = "dataset:" + name; }
     if (Object.keys(f.fields).length) { body.fields = f.fields; }
     if (!unread() && Object.keys(f.who).length) { body.who = f.who; }
     if (f.day) { body.day = f.day; }
     if (f.order !== null) { body.date_order = f.order; }
     if (f.newest !== null) { body.newest_first = f.newest; }
     if (f.encoding !== null) { body.encoding = f.encoding; }
+    if (f.noHeader) { body.no_header = true; }
     if (f.range !== "dates") { body.range = f.range; } else {
       if (f.dates.since) { body.since = f.dates.since; }
       if (f.dates.until) { body.until = f.dates.until; }
@@ -432,7 +449,7 @@
   }
   function taken(id) { return file.pick.all !== has(file.pick.but, id); }
   function take(id, on) { if (on === file.pick.all) { delete file.pick.but[id]; } else { file.pick.but[id] = true; } }
-  function fieldsNow() { return JSON.stringify(file.fields); }
+  function fieldsNow() { return JSON.stringify([file.fields, file.noHeader]); }
   /* Whether the fields are others than those the files were read with. Then nobody knows yet who
      speaks in them, or which chats they hold. */
   function unread() { return !!file.doc && fieldsNow() !== file.readAs; }
@@ -592,7 +609,8 @@
     var body = error.body || {};
     var key = ["import.refused." + error.code + "." + body.reason, "import.refused." + error.code, "code." + error.code]
       .filter(function (one) { return QM.i18n.has(one); })[0];
-    return { text: key ? t(key) : QM.describeError(error), shown: body.shown || null };
+    return { text: key ? t(key) : QM.describeError(error), shown: body.shown || null,
+      csv: body.csv && (body.reason === "no_chat" || body.reason === "csv") };
   }
 
   /* The questions that the files leave open; `unsaid`: only those without an answer yet. */
@@ -638,10 +656,21 @@
         done: QM.cloud.bytes(file.sent), total: QM.cloud.bytes(file.bytes) }) : t("import.file.reading") }),
       file.phase === "sending" ? el("progress", { max: "100", value: String(Math.round(100 * share)) }) : el("progress"));
   }
-  /* A refusal; for letters that are in no known encoding, a line in each possible one to choose from. */
+  function firstRow() {
+    return check("no-header", t("import.file.no_header"), file.noHeader, function (on) {
+      file.noHeader = on;
+      file.fields = {};
+      file.who = Object.create(null);
+      file.once = {};
+      file.order = file.newest = null;
+      draw();
+      look();
+    });
+  }
   function errorPart() {
     var shown = file.error.shown;
     return el("div.note.note-danger", { role: "alert" }, QM.icon("alert"), el("div", el("div", { text: file.error.text }),
+      file.error.csv && !chatOf(file) ? firstRow() : null,
       shown ? el("div.import-encodings", el("p.small", { text: t("import.file.which_line") }),
         Object.keys(shown).map(function (encoding) {
           return el("button.import-encoding", { type: "button", "data-k": "encoding:" + encoding, on: { click: function () { file.encoding = encoding; look(); } } },
@@ -661,6 +690,11 @@
       messages: tn("source.messages", chat.messages) };
     if (chat.since_ms !== null) { vars.from = QM.absTime(chat.since_ms, false); vars.to = QM.absTime(chat.until_ms, false); }
     if (file.note) { notes.push(file.note); }
+    if (chat.messages_of_further_speakers) {
+      notes.push(t("import.who.limit", { n: QM.number(chat.speakers.length) }) + " " +
+        t("import.who.further", { n: tn("source.messages", chat.messages_of_further_speakers) }) +
+        " " + t("import.who.split"));
+    }
     if (chat.conversations_with_me && chat.conversations > 1 && !chat.people) {
       notes.push(t("import.who.mine", { chats: tn("import.chats", chat.conversations_with_me), names: chat.speakers.filter(function (one) {
         return one.who === "me"; }).slice(0, 5).map(function (one) { return one.name; }).join(", ") }));
@@ -696,13 +730,14 @@
       el("p.import-found", { role: "status", text: t("import.file.found" + (chat.since_ms === null ? "" : vars.from === vars.to ? "_day" : "_dates"), vars) }),
       el("div.import-first", { role: "group", "aria-label": t("import.file.first") }, chat.first.map(function (one) {
         return el("p.small", el("strong", { text: one.speaker + ": " }), el("span", { text: one.text })); })),
+      chat.csv_headers || file.noHeader ? firstRow() : null,
       notes.map(function (note) { return el("p.small.muted", { text: note }); }), omitted]);
   }
 
   /* Another field is read at once: only then the page can show who speaks, and ask about them. */
   function setField(name, value) {
     /* Another list of messages has fields of its own. */
-    if (name === "messages") { file.fields = {}; }
+    if (name === "messages") { file.fields = {}; delete file.once.text; }
     file.fields[name] = value;
     if (name === "messages" || name === "time") {
       file.order = file.newest = null;
@@ -716,16 +751,26 @@
     var q = questions().filter(function (one) { return one.answer === name; })[0];
     var given = has(f.fields, name);
     var value = given ? f.fields[name] : has(chat.fields, name) ? chat.fields[name] : null;
-    if (!q && !given && value === null && ["text", "speaker", "time"].indexOf(name) < 0) { return null; }
+    var optional = ["text", "speaker", "time", "conversation"];
+    if (!q && !given && value === null && optional.indexOf(name) < 0) { return null; }
     var paths = ((q || f.once[name] || {}).choices || []).filter(function (path) { return path !== null; });
     function add(path) { if (paths.indexOf(path) < 0) { paths.push(path); } }
     if (value !== null) { add(value); }
-    var examples = {};
+    var examples = Object.create(null);
     chat.fields_seen.forEach(function (one) {
       examples[one.field] = one.example;
       if (name !== "messages" && name !== "answer" ? name !== "text" || one.text : false) { add(one.field); }
     });
     var options = paths.map(function (path) {
+      if (name === "text" && path.indexOf('"') < 0) {
+        var fields = path.split("{or}");
+        if (fields.length > 2) {
+          return [path, t("import.fields.first", { names: fields.join(", ") })];
+        }
+        if (fields.length === 2) {
+          return [path, t("import.fields.both", { a: fields[0], b: fields[1] })];
+        }
+      }
       return [path, (path || t("import.field.each")) + (examples[path] ? " · " + examples[path] : "")]; });
     if (QM.i18n.has("import.field.none." + name)) { options.push([null, t("import.field.none." + name)]); }
     var unsaid = q && !given;
@@ -792,7 +837,7 @@
   }
 
   /* Where the chats go. The name is the dataset the service proposed, until the person types one. */
-  function ownName() { return file.name.trim() || QM.datasetOf(file.doc.user_id) || proposed; }
+  function ownName() { return datasetName() || QM.datasetOf(file.doc.user_id) || proposed; }
   var proposed = "";
   function mirror(input) {
     Object.keys(slots).forEach(function (name) {
@@ -805,13 +850,17 @@
   function toPart() {
     /* The panel can stand on the page more than once, and one group has one choice. */
     var group = "import-to-" + (groups += 1), names = group + "-names";
-    var mine = user(), name = el("input.input", { type: "text", maxlength: "80", autocomplete: "off", spellcheck: "false",
+    var mine = user(), name = el("input.input", {
+      type: "text", autocomplete: "off", spellcheck: "false",
       "data-k": "name", "aria-label": t("import.to.name"), disabled: file.to !== "dataset", list: names });
     name.value = ownName();
     name.addEventListener("input", function () { file.name = name.value; mirror(name); draw(); });
     function choice(to, label) {
       var radio = el("input", { type: "radio", name: group, checked: file.to === to, "data-k": "to:" + to });
       radio.checked = file.to === to;
+      if (to === "mine" && chatOf(file).messages_of_further_speakers) {
+        radio.setAttribute("disabled", "");
+      }
       radio.addEventListener("change", function () { file.to = to; draw(); });
       return el("label.check", radio, el("span", { text: label }));
     }
@@ -825,8 +874,9 @@
     var there = (QM.state.users || []).some(function (u) { return u.user_id === id; });
     var hint = el("p.small.muted", { text: file.to === "mine" ? t("import.to.warn")
       : there ? t("import.to.adds", { user: ownName() }) : t("import.to.apart") });
-    return file.to === "dataset" && file.doc.strangers && file.doc.user_id === id
-      ? el("div", hint, el("p.small.import-ask", { text: tn("import.to.strangers", file.doc.strangers) })) : hint;
+    if (!file.doc.joined_by_id || stale()) { return hint; }
+    var joined = tn("import.to.joined", file.doc.joined_by_id);
+    return el("div", hint, el("p.small", { text: joined + " " + t("import.to.separate") }));
   }
 
   function rangePart() {
@@ -935,7 +985,9 @@
 
   function fillFile(form) {
     var f = file, chat = chatOf(f);
-    if (f.doc && !f.name.trim() && f.to === "dataset") { proposed = QM.datasetOf(f.doc.user_id) || proposed; }
+    if (f.doc && !datasetName() && f.to === "dataset") {
+      proposed = QM.datasetOf(f.doc.user_id) || proposed;
+    }
     var error = f.error ? ["error", f.error, errorPart] : null, busy = error && f.error.place;
     var reading = ["progress", [f.phase, f.phase === "sending" ? f.sent : 0], progressPart];
     if (!chat) {
@@ -943,17 +995,19 @@
       return;
     }
     keep(form, [
-      ["found", [f.read], foundPart],
+      ["found", [f.read, f.noHeader], foundPart],
       ["fields", [f.read, f.fields, f.order, f.newest], fieldsPart],
       !unread() ? ["who", [f.read, f.who], whoPart] : f.phase === "reading" ? reading : null,
-      ["to", [f.to, f.read ? proposed : "", (QM.state.users || []).length], toPart],
-      ["hint", [f.to, ownName(), (QM.state.users || []).length, f.doc.user_id, f.doc.strangers], toHint],
+      ["to", [f.to, f.read ? proposed : "", (QM.state.users || []).length,
+        chat.messages_of_further_speakers], toPart],
+      ["hint", [f.to, ownName(), (QM.state.users || []).length, stale(), f.doc.joined_by_id],
+        toHint],
       busy ? error : null,
       ["range", [f.read, f.range, f.replies, f.who, f.phase], rangePart],
       !unread() && (listed().length > 1 || listed().some(function (one) { return !taken(one.session_id); })) ? ["list", 0, listPart, fillList] : null,
       stale() || !f.doc.preview_id ? null : ["counts", f.read, function () {
         return part("counts", lines(previewLines(f.doc)).concat(estimateDetails(f.doc),
-          el("p.tiny.muted", { text: t("import.preview.nothing_sent") }))); }],
+          el("p.tiny.muted", { text: t("import.file.received") }))); }],
       busy ? null : error,
       ["actions", [f.read, f.phase, stale(), unread(), questions(true).map(function (q) { return q.answer; })], actionsPart],
     ]);

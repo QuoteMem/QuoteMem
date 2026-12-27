@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import logging
 import math
 import ssl
@@ -177,6 +178,8 @@ meets a server-side close; it is a server resource setting, not a request or
 measurement timeout. A client that begins a request has the same time to send its
 headers (`_TimedH11`).
 """
+HEADER_PRESSURE_SECONDS = 10.0
+"""Time left to finish pending headers when the listener runs out of file descriptors."""
 
 
 class _TimedH11(H11Protocol):
@@ -241,6 +244,13 @@ class _TimedH11(H11Protocol):
 
     def _arm(self) -> None:
         self._deadline = self.loop.call_later(self.request_seconds, self.end)
+
+    def limit_wait(self) -> None:
+        """Shorten only a pending header wait. A request body has a separate timer."""
+        limit = self.loop.time() + HEADER_PRESSURE_SECONDS
+        if self._deadline is not None and self._deadline.when() > limit:
+            self._deadline.cancel()
+            self._deadline = self.loop.call_at(limit, self.end)
 
     def _disarm(self) -> None:
         if self._deadline is not None:
@@ -400,6 +410,52 @@ PEER_SCOPE: Final = "quotemem.peer"
 where ``client`` is what a forwarding header of a proxy on this computer says instead."""
 
 
+class _AcceptPressure:
+    """Asyncio reports a failed accept to the loop before a protocol exists for it."""
+
+    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+        self.previous = loop.get_exception_handler()
+        self.servers: set[_Server] = set()
+        self.pending: set[_Server] = set()
+
+    @classmethod
+    @contextmanager
+    def watching(cls, server: _Server) -> Iterator[None]:
+        loop = asyncio.get_running_loop()
+        handler = loop.get_exception_handler()
+        if not isinstance(handler, cls):
+            handler = cls(loop)
+            loop.set_exception_handler(handler)
+        handler.servers.add(server)
+        try:
+            yield
+        finally:
+            handler.servers.discard(server)
+            if not handler.servers and loop.get_exception_handler() is handler:
+                loop.set_exception_handler(handler.previous)
+
+    def __call__(self, loop: asyncio.AbstractEventLoop, context: dict[str, Any]) -> None:
+        error, sock = context.get("exception"), context.get("socket")
+        if isinstance(error, OSError) and error.errno == errno.EMFILE and sock is not None:
+            for server in self.servers - self.pending:
+                if any(s.fileno() == sock.fileno() for bound in server.servers
+                       for s in bound.sockets or ()):
+                    # Many accepts can fail together. Visit existing connections once.
+                    self.pending.add(server)
+                    loop.call_soon(self._limit_waits, server)
+        if self.previous is None:
+            loop.default_exception_handler(context)
+        else:
+            self.previous(loop, context)
+
+    def _limit_waits(self, server: _Server) -> None:
+        self.pending.discard(server)
+        if server in self.servers:
+            for connection in server.server_state.connections:
+                if isinstance(connection, _TimedH11):
+                    connection.limit_wait()
+
+
 class _Config(uvicorn.Config):
     """Uvicorn's configuration, whose application is also told `PEER_SCOPE`."""
 
@@ -455,7 +511,8 @@ class UvicornListener:
 
     async def _serve(self) -> None:
         try:
-            await self._server.serve()
+            with contextlib.nullcontext() if self._tls else _AcceptPressure.watching(self._server):
+                await self._server.serve()
         except BaseException as error:
             # Retain a closed failure fact, not an exception with application or
             # server frames. Actual sockets/tasks must still positively drain.

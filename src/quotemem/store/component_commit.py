@@ -85,7 +85,6 @@ from quotemem.core.entities import (
     ExistingChoiceV1,
     MemorySnapshotV2,
     NameKind,
-    NamingAnnotationV1,
     NewEntityChoiceV1,
     PositionKey,
     QuoteSpanV1,
@@ -136,6 +135,7 @@ from quotemem.core.statement import (
 )
 from quotemem.core.written_names import fold, name_words, spelled_apart, written_name
 from quotemem.identity.ownership import resolve_ownership
+from quotemem.identity.rebind import rebound as rebind_person
 from quotemem.identity.records import AMBIGUOUS, IdentityFieldsV1
 from quotemem.ingestion.reentry import ReentryTouchV1
 from quotemem.store.commit_fence import (
@@ -188,12 +188,10 @@ from quotemem.store.memory_commit import (
 )
 from quotemem.store.said_names import memories_about, name_bearers, said_about
 from quotemem.store.withheld_bytes import opened_tombstones, original_row
-from quotemem.structure.read import binding_of, resolve_hits, structure_of
+from quotemem.structure.read import resolve_hits, structure_of
 from quotemem.structure.records import (
     ADMISSION_SOURCE,
     MemoryStructureV1,
-    StructureMentionV1,
-    StructureTieV1,
     TieKind,
 )
 
@@ -526,11 +524,15 @@ class _Build:
 
     def entity(self, key: str | None, *, mint: bool = True) -> str | None:
         """Resolve an ``EntityKey``: an entity id, or the get-or-create of its key."""
-        if key is None or key not in self.mints:
+        if key is None or key == USER:
             return key
+        if key not in self.mints:
+            return self.txn.person(key)
         if key in self.entities:
             return self.entities[key]
         existing = self.existing.get(key)
+        if existing is not None:
+            existing = self.txn.person(existing)
         if not mint:
             return existing
         spec = self.mints[key]
@@ -1670,6 +1672,10 @@ def _move_current(build: _Build, source: str, target: str, name: str,
                   confirming_memory: str) -> None:
     """Move the supported heads together and keep a source-grounded alias."""
     txn = build.txn
+    if any((row := txn.get("entity", key)) and (info := row.get("identity"))
+           and (info.get("decisions") or info.get("parted_from") or info.get("manual_link"))
+           for key in (source, target)):
+        return
     read = readability(txn)
     heads: list[tuple[Row, Row, MemorySnapshotV2]] = []
     for item, head in txn.current_about(source):
@@ -1722,7 +1728,8 @@ def _move_current(build: _Build, source: str, target: str, name: str,
     build.confirmed[source] = target
     for item, head, snapshot in heads:
         memory_id = str(item["object_id"])
-        rebound = _rebound(snapshot, source, target, name if memory_id == alias_head else None)
+        rebound = rebind_person(snapshot, source, target,
+                                name if memory_id == alias_head else None)
         if rebound == snapshot:
             continue
         build.touch_memory(memory_id)
@@ -1731,58 +1738,6 @@ def _move_current(build: _Build, source: str, target: str, name: str,
             for key, disposition in build.final.items():
                 if disposition.revision_id == head["object_id"]:
                     build.final[key] = replace(disposition, entity_id=rebound.entity_id)
-
-
-def _rebound(snapshot: MemorySnapshotV2, source: str, target: str,
-             alias: str | None) -> MemorySnapshotV2:
-    """Replace every occurrence of the anchor, maintaining the derived name keys."""
-    primary = target if snapshot.entity_id == source else snapshot.entity_id
-    about = {target if entity == source else entity for entity in snapshot.about_entity_ids}
-    names: dict[tuple[str, str, StoredNameKind], NamingAnnotationV1] = {}
-    alias_norm = name_norm(alias) if alias is not None else None
-    for entry in snapshot.naming:
-        entity = target if entry.entity_id == source else entry.entity_id
-        norm = name_norm(entry.name)
-        kind = entry.name_kind
-        if (entry.entity_id == source and kind == NAME) or (
-            entity == target and norm == alias_norm and kind == DESCRIPTIVE
-        ):
-            kind = "alias"
-        names[(entity, norm, kind)] = NamingAnnotationV1(
-            entity_id=entity, name=entry.name, name_kind=kind)
-    if alias is not None and alias_norm is not None:
-        names[(target, alias_norm, "alias")] = NamingAnnotationV1(
-            entity_id=target, name=alias, name_kind="alias")
-    rebound = MemorySnapshotV2.model_validate({
-        **snapshot.model_dump(mode="python"), "entity_id": primary,
-        "about_entity_ids": sorted(about - {primary}), "naming": list(names.values()),
-    })
-    structure = structure_of(snapshot)
-    if not isinstance(structure, MemoryStructureV1) or rebound == snapshot:
-        return rebound
-
-    # The source bytes and their offsets did not change. Rebind ownership to the new
-    # anchors, and flag competing records that collapse onto the same key.
-    mentions: dict[tuple[str, tuple[int, ...], tuple[int, ...]], StructureMentionV1 | None] = {}
-    for mention in structure.mentions:
-        if mention.entity_id == source:
-            mention = mention.model_copy(update={"entity_id": target})
-        if mentions.setdefault(mention.order_key, mention) != mention:
-            mentions[mention.order_key] = None
-    ties: dict[str, StructureTieV1 | None] = {}
-    for tie in structure.ties:
-        if tie.entity_id == source:
-            tie = tie.model_copy(update={"entity_id": target})
-        if ties.setdefault(tie.entity_id, tie) != tie:
-            ties[tie.entity_id] = None
-    kept_mentions = [mention for _, mention in sorted(mentions.items()) if mention is not None]
-    kept_ties = [tie for _, tie in sorted(ties.items()) if tie is not None]
-    dropped = len(mentions) - len(kept_mentions) + len(ties) - len(kept_ties)
-    rebound_structure = structure.model_copy(update={
-        "binding": binding_of(rebound), "mentions": kept_mentions, "ties": kept_ties,
-        "dropped": structure.dropped + dropped,
-    })
-    return rebound.model_copy(update={"structure": rebound_structure})
 
 
 def _build(build: _Build, round_no: RoundNo) -> None:
@@ -2041,6 +1996,12 @@ def identity_fields(writer: Writer, build: _Build) -> None:
         _log.warning("identity records could not be built; rows commit as partial")
         built_entities = dict.fromkeys(entities, PARTIAL_ENTITY.model_dump(mode="json"))
         built_names = dict.fromkeys(names, PARTIAL_NAME.model_dump(mode="json"))
+        for key in entities:
+            prior = writer.get_row("entity", key)
+            info = prior["identity"] if prior and prior.get("identity") else None
+            if info and (info.get("decisions") or info.get("parted_from")
+                         or info.get("manual_link")):
+                built_entities[key] = info
     for identity, record in built_entities.items():
         entities[identity]["identity"] = record
     for identity, record in built_names.items():

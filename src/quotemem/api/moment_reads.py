@@ -7,7 +7,7 @@ Only the stable digest, ids and byte offsets leave the pin.
 from __future__ import annotations
 
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum, auto
 from typing import TYPE_CHECKING
 
@@ -55,6 +55,14 @@ class Moment:
 
 
 @dataclass(frozen=True, slots=True)
+class LivePart:
+    """The new card and the exact revisions it took from the original."""
+
+    other: str
+    before: frozenset[str]
+
+
+@dataclass(frozen=True, slots=True)
 class LiveMoments:
     """The memories with a readable passage and the live subjects at one pin."""
 
@@ -64,6 +72,9 @@ class LiveMoments:
     hidden: frozenset[str] = frozenset()
     # Subjects whose only remaining support has an uncertain outcome at prepare.
     uncertain: frozenset[str] = frozenset()
+    merged: dict[str, str] = field(default_factory=dict[str, str])
+    parted: dict[str, str] = field(default_factory=dict[str, str])
+    undo_part: dict[str, LivePart] = field(default_factory=dict[str, LivePart])
 
 
 class _Target(BaseModel):

@@ -19,7 +19,7 @@ from typing import Any, Final
 
 from quotemem.core.entities import ForgetRemainderV1
 from quotemem.core.readability import Readability
-from quotemem.core.recall_snapshot import RecallSnapshot, SourceRowV2
+from quotemem.core.recall_snapshot import MemoryRowV2, RecallSnapshot, SourceRowV2
 from quotemem.core.snapshot_memo import decoded_snapshot
 
 FORGET_REASONS: Final = frozenset({"forgotten", "restated_forgotten", "forgotten_value"})
@@ -95,14 +95,21 @@ def masked(row: SourceRowV2) -> SourceRowV2:
     return replace(row, text=text, embedding=tuple(remainder.embedding))
 
 
+def pending_first_version(row: MemoryRowV2, reviewing: frozenset[str]) -> bool:
+    """Only the first version learned in a reread waits for its saved request."""
+    return row.version == 1 and row.object_id in reviewing
+
+
 def after_reteach(
-    root: RecallSnapshot, scope_id: str, now: int,
+    root: RecallSnapshot, scope_id: str, now: int, *,
+    reviewing: frozenset[str],
 ) -> tuple[RecallSnapshot, frozenset[str]]:
     """Project replies the user has since taught again, without altering stored withholdings.
 
     Only a current reviewed memory with a readable group of later user quotes can lift a
     sentence. Admission blanks stay in force even after the review is lifted.
     A separate forget, a merged range or a withdrawn teaching keeps the part closed.
+    The same pending first versions are excluded at ranking and delivery.
     """
     from quotemem.core.run_inputs import (
         MESSAGE_ROLE_ASSISTANT,
@@ -117,6 +124,8 @@ def after_reteach(
     read = Readability(replies[0].scope_kind, scope_id, now, root.get_source)
     taught: dict[str, int] = {}
     for memory in root.memory_rows(scope_id):
+        if pending_first_version(memory, reviewing):
+            continue
         head = decoded_snapshot(memory.snapshot_json)
         if not head.told_again or not read.p_mem(memory.lifecycle_state, head):
             continue

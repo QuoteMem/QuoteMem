@@ -354,10 +354,16 @@ def _spoken_pieces(
     # A boundary inside a clause can leave a connective on the
     # unaligned side. Keep it outside the new vote.
     edges = {span.byte_start + edge for pair in aligned for edge in pair}
+
+    # An intact phrase placed inside a clause carries its own leading words into the vote.
+    def intact(part: QuoteSpanV1) -> bool:
+        return (part in partial and any(a < part.byte_start < b for a, b in ranges)
+                and (part.byte_start - span.byte_start, part.byte_end - span.byte_start) in aligned)
+
     # An unspaced name may start with a token carrying no independent fact.
     # A separate connective outside a shared name can still be trimmed.
     bearing = [
-        _bearing(part, body) if part not in spoken
+        _bearing(part, body) if part not in spoken and not intact(part)
         and (part not in disputed or len(body.split()) > 1)
         and (part.byte_start in edges or part.byte_end in edges) else (part, body)
         for part, body in pieces]

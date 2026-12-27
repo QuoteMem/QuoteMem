@@ -11,7 +11,8 @@ digest of each original message its memories quote, ``api.subject_reads``), neve
 store's subject id, which a rebuild changes, never by a name, and never with the consent
 recorded with it (a rebuilt folder asks again). Memory photos keep the exact set of
 passages per selected memory and stable keys for all confirmed tags. A missing or
-ambiguous match drops the whole attachment.
+ambiguous match drops the whole attachment. Moves carry the opaque request id of
+the corresponding journal merge. Only a replayed merge can restore its receipt.
 
 Only shown photos settled at the store's current forget mark and change count travel
 (`photo_marks`, `change_seq`, `SubjectPhotos.records`). Rebuild matches the links to the
@@ -28,7 +29,9 @@ from collections.abc import Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import Final, cast
 
-from quotemem.agent.attachments import AttachmentLinks, AttachmentRecord
+from pydantic import TypeAdapter
+
+from quotemem.agent.attachments import AttachmentLinks, AttachmentRecord, MediaMove
 from quotemem.agent.journal_key import JournalKey, JournalSealedV1
 from quotemem.agent.media_vault import ATTACHMENT_KIND, PORTRAIT_KIND, images
 from quotemem.agent.photos import (
@@ -43,6 +46,7 @@ from quotemem.core.errors import QuoteMemError
 from quotemem.core.platform_files import open_private_file
 
 _FIGURE_KIND: Final = "figure"
+_MOVES: Final = TypeAdapter(tuple[MediaMove, ...])
 SIDECAR_FORMAT: Final = "quotemem-export-photos/2"
 SIDECAR_LABEL: Final = b"quotemem export photos v2"
 _COUNTERS: Final = ("erase_epoch", "tombstone_seq", "consent_epoch")
@@ -107,6 +111,7 @@ def _encoded(record: VaultRecord) -> bytes:
         return record.model_dump_json().encode("utf-8")
     fields: dict[str, object] = {
         "user_id": record.user_id, "added_ms": record.added_ms,
+        "moves": record.moves,
         "picture": base64.b64encode(record.picture).decode("ascii"),
         "thumb": base64.b64encode(record.thumb).decode("ascii"),
     }
@@ -217,12 +222,13 @@ def _record(fields: dict[str, object]) -> VaultRecord:
         user, added = fields["user_id"], fields["added_ms"]
         if not isinstance(user, str) or not user or type(added) is not int:
             raise ValueError
+        moves = _MOVES.validate_json(json.dumps(fields["moves"]), strict=True)
         if fields["kind"] == ATTACHMENT_KIND:
             links = AttachmentLinks.model_validate_json(json.dumps(fields["links"]), strict=True)
             if any(tag.is_user != (tag.subject_type == USER_SUBJECT) for tag in links.tags):
                 raise ValueError
             return AttachmentRecord(user, links, media_type, thumb_type, width, height,
-                                    added, picture, thumb)
+                                    added, picture, thumb, moves)
         if fields["kind"] != PORTRAIT_KIND:
             raise ValueError
         model = fields.get("model")
@@ -241,7 +247,7 @@ def _record(fields: dict[str, object]) -> VaultRecord:
             subject_keys=frozenset(cast(list[str], fields["keys"])),
             is_user=fields["is_user"] is True, media_type=media_type, thumb_type=thumb_type,
             width=width, height=height, added_ms=added, picture=picture, thumb=thumb,
-            model=carried)
+            model=carried, moves=moves)
     except (KeyError, TypeError, ValueError) as error:
         if isinstance(error, QuoteMemError):
             raise

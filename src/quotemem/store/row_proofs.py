@@ -328,6 +328,11 @@ def _check_revision(
         ):
             raise QuoteMemError("binding_mismatch",
                                 "A revision follows its Item's previous version")
+        if row["reason_code"] == "person":
+            changed = {"entity_id", "about_entity_ids", "naming", "structure"}
+            if any(value != prior["snapshot"][key] for key, value in row["snapshot"].items()
+                   if key not in changed):
+                raise QuoteMemError("parity_mismatch", "A person decision changes only identity")
     snapshot = row["snapshot"]
     if not snapshot["statement"]:
         return

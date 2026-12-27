@@ -1019,7 +1019,7 @@ test('settings: no token turns automatic memory off with one warning', () => {
   assert.equal(s.captureEvery, 0);
   assert.equal(s.recall, 'off');
   assert.equal(s.topK, 20, 'capped at the agent service maximum');
-  assert.equal(s.stateDir, path.join('/p', 'quotemem'));
+  assert.equal(s.stateDir, path.resolve('/p', 'quotemem'));
   assert.equal(automem.resolveSettings({}, { QUOTEMEM_TOKEN: 'x', QUOTEMEM_URL: 'http://u:p@host' }).problem, 'QUOTEMEM_URL must not contain credentials; put the token in the file QUOTEMEM_TOKEN_FILE names instead');
 
   // The URL, user id and auth mode come from the environment only, like the MCP server.

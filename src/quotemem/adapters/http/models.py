@@ -141,7 +141,12 @@ of the privacy switch the request arrived. No client can say it: a body that nam
 refused."""
 
 
-def parse_add_body(body: bytes, arrived: PrivacyPosition | None = None) -> AddRequestV1:
+AFTER_WRITE_SCOPE: Final = "quotemem.after_write_ms"
+"""A write the service has verified a note follows. Never taken from a message field."""
+
+
+def parse_add_body(body: bytes, arrived: PrivacyPosition | None = None,
+                   after_write: int | None = None) -> AddRequestV1:
     """Normalize one HTTP Add payload before any application side effect.
 
     Messages retain only role, content, timestamp and ``utc_offset_minutes`` (the
@@ -169,6 +174,7 @@ def parse_add_body(body: bytes, arrived: PrivacyPosition | None = None) -> AddRe
             caller's speaker and source participant metadata for user/assistant
             messages. This selector is independent of the HTTP request budget.
         arrived: The position of the privacy switch (``ARRIVED_SCOPE``).
+        after_write: A verified lower bound on the time of a single note.
 
     Returns:
         The immutable Add request, retaining normalized content and message order.
@@ -229,6 +235,7 @@ def parse_add_body(body: bytes, arrived: PrivacyPosition | None = None) -> AddRe
             if stated is not None:
                 fields["timestamp"] = stated
                 fields.pop("utc_offset_minutes", None)
+                after_write = None
         normalized.append(fields)
     raw["messages"] = normalized
     if "privacy_data" in raw:
@@ -239,7 +246,13 @@ def parse_add_body(body: bytes, arrived: PrivacyPosition | None = None) -> AddRe
             return _EmptyAddRequestV1.model_validate(raw)
         except ValidationError:
             raise QuoteMemError("invalid_request", "Add request fields are invalid") from None
-    return parse_add_request(raw)
+    request = parse_add_request(raw)
+    if after_write is not None and len(cast(list[object], messages)) == 1:
+        note = request.messages[0]
+        if note.may_ask and note.timestamp is not None:
+            note = note.model_copy(update={"after_write_ms": after_write})
+            return request.model_copy(update={"messages": (note,)})
+    return request
 
 
 class _WireModel(StrictModel):

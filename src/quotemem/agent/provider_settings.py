@@ -58,12 +58,15 @@ from quotemem.core.model_identity import (
     PRESETS,
     PROVIDERS,
     ROLES,
+    ResolvedRole,
+    Role,
     endpoint_url,
     on_this_computer,
     variable,
 )
 from quotemem.core.model_identity import MODELS as CATALOG
-from quotemem.core.settings import CHOSEN, DEFAULT_SOURCE, Changed, Settings, Snapshot
+from quotemem.core.privacy_words import MARKS
+from quotemem.core.settings import CHOSEN, DEFAULT_SOURCE, Changed, Settings, Snapshot, without_keys
 from quotemem.core.settings_table import MODELS, PARTS, TABLE, joined, parts_of
 
 MAX_VALUE: Final = 2_048
@@ -188,6 +191,10 @@ class ProviderSettings:
         roles = {role: found.describe() for role, found in resolve_roles(variables).items()}
         roles["chat"]["resolved_model"] = self._routes.health.snapshot()["chat"].get(
             "resolved_model")
+        for details in roles.values():
+            for name in ("model", "model_pattern", "base_url", "resolved_model"):
+                if isinstance(text := details.get(name), str):
+                    details[name] = now.marked(text)
         return {
             "revision": now.revision, "roles": roles,
             "judge_follows_chat": not judge_apart(variables),
@@ -195,7 +202,8 @@ class ProviderSettings:
             "options": {part: {"value": now[part].value, "choices": choices} for part in PARTS
                         if not part.endswith("_provider")
                         and (choices := TABLE[part].takes.get("choices"))},
-            "embedding_bound": self._embedding_model, "catalog": catalog(variables),
+            "embedding_bound": now.marked(self._embedding_model),
+            "catalog": now.all_marked(catalog(variables)),
         }
 
     def change(self, value: object, since: object) -> Changed:
@@ -224,15 +232,19 @@ class ProviderSettings:
         at = since if type(since) is int else self._settings.now().revision
         with self._testing:
             self._settings.refuse_changed(MODELS, at)
-            chosen = None if value is None else joined(self._after(_named(value)))
+            chosen = None if value is None else joined(self._after(value))
             try:
-                self._test(self._then(self._settings.would_be(MODELS, chosen, since=at)))
+                self._test(self._settings.would_be(MODELS, chosen, since=at))
                 return self._settings.change(MODELS, chosen, since=at)
             finally:
                 self._models.stop_unused(self._routes.embedding)
 
-    def _after(self, changes: dict[str, str | None]) -> dict[str, str]:
-        """Every part after ``changes``, each key with the address it was given for."""
+    def _after(self, value: object) -> dict[str, str]:
+        """Every part after the edit, each key with the address it was given for."""
+        snapshot = self._settings.now()
+        before = _in_force(snapshot)
+        now = resolve_roles(self._models.with_parts(before))
+        changes = _named(value, snapshot, now)
         if isinstance(self._routes.embedding.command, EmbeddingCommand) and any(
                 part.startswith(EMBED_ROLE_NAME) for part in changes):
             raise QuoteMemError("invalid_request", "A program that the service starts makes the "
@@ -242,8 +254,7 @@ class ProviderSettings:
             changes |= dict.fromkeys(("embed_base_url", "embed_api_key", "embed_model_pattern"))
         if all(changes.get(f"judge_{name}", "") is None for name in _IDENTITY):
             changes["judge_api_key"] = None  # a key of its own would keep it apart from chat
-        before = _in_force(self._settings.now())
-        now, after = resolve_roles(self._models.with_parts(before)), _merged(before, changes)
+        after = _merged(before, changes)
         then = resolve_roles(self._models.with_parts(after))
         dropped: set[str] = set()
         for role in ROLES:
@@ -275,27 +286,30 @@ class ProviderSettings:
                 f"({' and '.join(own)}), or null to count the judge at the price of chat",
                 role="judge")
 
-    def _then(self, settings: Snapshot) -> Models:
-        """The models under these settings, which must keep the folder's embedding model."""
+    def _test(self, settings: Snapshot) -> None:
+        """Check the folder's binding and ask each part once if the models change."""
+        current = self._settings.now()
+
+        def label(text: str) -> str:
+            return current.marked(settings.marked(text))
+
         models = self._models.of(settings)
         if models.embedding.model != self._embedding_model:
             raise QuoteMemError(
                 "workspace_binding_mismatch",
-                f"This folder holds vectors of {self._embedding_model}; another embedding "
-                "model needs a new one: run `quotemem rebuild --from <this data dir> "
+                f"This folder holds vectors of {label(self._embedding_model)}. "
+                "Another embedding model needs a new folder. "
+                "Run `quotemem rebuild --from <this data dir> "
                 "--to <new data dir>` with the new model set, then use the new data dir",
             )
-        return models
-
-    def _test(self, models: Models) -> None:
-        """Ask each part once, unless every part is asked as before."""
         now = self._routes.models
         if (models.chat, models.embedding, models.judge) == (now.chat, now.embedding, now.judge):
             return
         if isinstance(models.embedding.command, LocalModel):
             models.embedding.command.prepare()
         routes = ProviderRoutes(models.chat, models.embedding, self._routes.dimensions,
-                                judge=models.judge, calibration_dir=self._routes.calibration_dir)
+                                judge=models.judge, calibration_dir=self._routes.calibration_dir,
+                                model_label=label)
         with RoutedClient(routes, transport=self.transport) as client:
             result = probe_providers(client, routes)
         if not result.ok:
@@ -332,6 +346,9 @@ class ProviderSettings:
         """
         earlier, later = self._models.with_parts(before), self._models.with_parts(after)
         now, then = resolve_roles(earlier), resolve_roles(later)
+        current = self._settings.now()
+        keys = {held.value for name, held in current.values.items() if TABLE[name].secret}
+        keys.update(value for name, value in after.items() if TABLE[name].secret)
         given = {(role.api_key, role.base_url) for role in now.values()} | _to_providers(earlier)
         given |= {(key, address) for key, address in _to_providers(later)
                   if key in changes.values()}
@@ -342,6 +359,13 @@ class ProviderSettings:
                 if address == now[role].base_url:
                     given |= {(typed, other.base_url) for other in now.values()
                               if other.sources.get("api_key") == variable(role, "API_KEY")}
+        # A model name goes on the wire too, even if the form only showed a mark.
+        for role, target in then.items():
+            if target.base_url != now[role].base_url:
+                hidden = (key for key in keys if (key, target.base_url) not in given)
+                if without_keys(target.model, *hidden) != target.model:
+                    raise ModelsRefused("invalid_value", "Enter the model for the new address",
+                                        role=role, part="model")
         refused = next((role for role in then.values() if (
             (role.api_key, role.base_url) not in given if role.api_key else
             not role.keyless and not (role.role == EMBED_ROLE_NAME and embeds_here(later)))), None)
@@ -353,9 +377,10 @@ class ProviderSettings:
             asked = f"Type the key for it in the same change ({variable(role, 'API_KEY')})" + (
                 "; any text will do if it needs none" if on_this_computer(address) else "")
         lacks = "with a key given for another address" if refused.api_key else "without a key"
+        host = urlsplit(address).hostname or ""
+        shown = current.marked(without_keys(host, *keys))
         raise ModelsRefused(
-            "key_required", f"{role} would call {urlsplit(address).hostname} {lacks}. {asked}",
-            role=role)
+            "key_required", f"{role} would call {shown} {lacks}. {asked}", role=role)
 
 
 def _in_force(now: Snapshot) -> dict[str, str]:
@@ -383,7 +408,8 @@ def _failure(result: ProbeResult) -> ModelsRefused:
                          role="embed" if part == "embedding" else part, why=str(result.code))
 
 
-def _named(value: object) -> dict[str, str | None]:
+def _named(value: object, snapshot: Snapshot,
+           roles: Mapping[Role, ResolvedRole]) -> dict[str, str | None]:
     """The parts a change names, each in its one spelling, or None for none.
 
     Raises:
@@ -402,9 +428,16 @@ def _named(value: object) -> dict[str, str | None]:
                                 else "The models have no part of this name")
         if text is not None and not isinstance(text, str):
             raise QuoteMemError("invalid_request", f"{part} is a text or null")
+        role, _, name = part.partition("_")
+        if text and MARKS["secret"] in text and TABLE[part].free:
+            # A judge leaving chat sends its whole form, including unchanged hidden fields.
+            original = roles[cast(Role, role)].describe().get(name) if role in roles else None
+            if not isinstance(original, str) or snapshot.marked(original) != text:
+                raise ModelsRefused("invalid_value", f"Enter the full {TABLE[part].label}",
+                                    role=role, part=name)
+            text = original
         read = None if text is None else TABLE[part].read(text)
         if text is not None and (read is None or len(read) > MAX_VALUE):
-            role, _, name = part.partition("_")
             raise ModelsRefused("invalid_value", f"{TABLE[part].label} is {TABLE[part].words}",
                                 role=role, part=name)
         changes[part] = read

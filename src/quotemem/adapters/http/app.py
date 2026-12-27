@@ -45,6 +45,7 @@ from quotemem.adapters.http.errors import (
 from quotemem.adapters.http.forget import MemoryForgetHTTP
 from quotemem.adapters.http.memory import MemoryReadHTTP
 from quotemem.adapters.http.models import (
+    AFTER_WRITE_SCOPE,
     ARRIVED_SCOPE,
     AddPendingResponseV1,
     AddResponseV1,
@@ -149,7 +150,7 @@ def _respond(mapped: HTTPErrorResponse, *, observe_response: bool = True) -> Res
 
 
 def _add_failure(error: Exception) -> Response:
-    """Answer Add's temporary fences as retryable429 ``delivery_busy``.
+    """Answer Add's temporary fences as retryable 429 ``delivery_busy``.
 
     A whole-output extraction refusal resumes its owner automatically, so the
     Add waits the recovery delay. Maintenance and erasure keep their own delay
@@ -552,6 +553,7 @@ def create_app(
 
     async def add(request: Request) -> Response:
         admitted: AddRequestV1 | None = None
+        accepted_messages = 0
         raw: bytes | None = None
         try:
             credentials.verify(request.headers.raw)
@@ -565,7 +567,8 @@ def create_app(
             )
             if observer is not None:
                 observe(request.scope, observer)
-            admitted = parse_add_body(raw, request.scope.get(ARRIVED_SCOPE))
+            admitted = parse_add_body(raw, request.scope.get(ARRIVED_SCOPE),
+                                      request.scope.get(AFTER_WRITE_SCOPE))
             respond_async = prefers_async(request.headers.raw)
             check_request_budget()
             if observer is not None:
@@ -588,6 +591,7 @@ def create_app(
             disconnected = False
             pending = False
             finished = False
+            received = False
             failure: HTTPErrorResponse | None = None
             with texts_of(scope_id("user", admitted.user_id)), (
                 nullcontext() if add_reception is None or not admitted.messages
@@ -595,7 +599,7 @@ def create_app(
             ) as dispatch:
                 async with anyio.create_task_group() as group:
                     async def run_add() -> None:
-                        nonlocal failure, finished, pending
+                        nonlocal failure, finished, pending, received
 
                         async def joined_phase(operation: Callable[[], bool | None]) -> bool | None:
                             await anyio.lowlevel.checkpoint()
@@ -619,8 +623,11 @@ def create_app(
                                 while not (
                                     isinstance(dispatch, BackgroundAddDispatch)
                                     and dispatch.in_background()
-                                ) and not await joined_phase(dispatch.step):
-                                    if accepting is not None and accepting.accepted:
+                                ):
+                                    ordered = await joined_phase(dispatch.step)
+                                    if ordered or accepting is not None and accepting.accepted:
+                                        # A failed re-admission can still name an earlier source.
+                                        received = True
                                         break
                                     await dispatch.wait_for_change()
                                 if accepting is not None and not await joined_phase(
@@ -661,6 +668,9 @@ def create_app(
 
                     group.start_soon(watch_add_disconnect)
                     group.start_soon(run_add)
+                if failure is not None and received and isinstance(dispatch, AcceptingAddDispatch):
+                    if dispatch.accepted:
+                        accepted_messages = len(admitted.messages)
             if disconnected:
                 raise ClientDisconnect
             if failure is not None:
@@ -688,7 +698,10 @@ def create_app(
             discard_exception(error)
             return _DisconnectedResponse()
         except Exception as error:
-            return _add_failure(error)
+            refusal = _add_failure(error)
+            if refusal.status_code == 429 and accepted_messages:
+                refusal.headers["X-QuoteMem-Accepted-Messages"] = str(accepted_messages)
+            return refusal
         finally:
             raw = admitted = None
             _clear_request(request)

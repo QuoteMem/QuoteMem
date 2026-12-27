@@ -66,6 +66,7 @@ from quotemem.core.privacy_persistence import (
 )
 from quotemem.core.query import ScopeV1
 from quotemem.core.semantic import ScopeKind
+from quotemem.core.service_turns import ERASE_TURN_ROWS
 from quotemem.store.domain import DOMAIN_ADAPTERS, EvidenceRowV1
 from quotemem.store.indexed import MAX_PAGE_SIZE, CandidateRows, IndexedQuery, TombstoneRows
 from quotemem.store.writer import MAX_TX_ROWS, RowDelete, RowWrite, Writer
@@ -566,38 +567,27 @@ def _pack_batches(
     sequence = writer.get_counter("commit_seq") + 1
     batches: list[PrivacyBatch] = []
     pending: list[list[_Effect]] = []
-    total = 0
-    shared: int | None = None
+    pending_rows = 0
 
-    def measure(batch_no: int, groups: Sequence[Sequence[_Effect]]) -> int:
+    def pack(groups: Sequence[Sequence[_Effect]]) -> None:
+        # Measure the whole turn with its exact owner and counter overhead.
         effects = [effect for group in groups for effect in group]
-        return rowops(
+        entries = sorted((entry for entry, _, _ in effects), key=_order)
+        if rowops(
             [row for _, row, _ in effects if row is not None],
             [delete for _, _, delete in effects if delete is not None],
-            batch_bumps(batch_no, [entry for entry, _, _ in effects]),
-        )
+            batch_bumps(len(batches), entries),
+        ) <= max_rowops:
+            batches.append(PrivacyBatch(len(batches), tuple(canonical_json(e) for e in entries)))
+            return
+        if len(groups) == 1:
+            raise QuoteMemError(
+                "invalid_request", "An indivisible privacy group exceeds the physical row budget"
+            )
+        middle = len(groups) // 2
+        pack(groups[:middle])
+        pack(groups[middle:])
 
-    def flush(groups: Sequence[Sequence[_Effect]]) -> None:
-        entries = sorted((entry for group in groups for entry, _, _ in group), key=_order)
-        batches.append(PrivacyBatch(len(batches), tuple(canonical_json(e) for e in entries)))
-
-    def close() -> None:
-        # The batch is measured whole once; while it is over the budget (its groups shared
-        # fewer rows than the estimate allowed), its last groups go to a batch of their own.
-        groups = list(pending)
-        pending.clear()
-        while groups:
-            back: list[list[_Effect]] = []
-            while len(groups) > 1 and measure(len(batches), groups) > max_rowops:
-                back.insert(0, groups.pop())
-            flush(groups)
-            groups = back
-
-    # Each group is measured once, alone: a batch is estimated as the sum of its groups,
-    # less what each group alone counts again (the owner rows and counter bumps every
-    # measurement includes, ``shared``, read once from the first pair measured together).
-    # Measuring the whole batch again for every group added made packing a large erase
-    # quadratic in its groups.
     for identity in sorted(targets):
         row = targets[identity]
         action = tombstone_evidence(row, lambda value: _digest(writer, value))
@@ -610,25 +600,14 @@ def _pack_batches(
             _dependent_effect(writer, dependent, sequence=sequence, effect_time=effect_time)
             for dependent in sorted(attached[identity], key=lambda value: value.row["object_id"])
         ]
-        size = measure(len(batches), [group])
-        if size > max_rowops:
-            raise QuoteMemError(
-                "invalid_request", "An indivisible privacy group exceeds the physical row budget"
-            )
-        if pending:
-            if shared is None:
-                joint = measure(len(batches), [*pending, group])
-                shared = max(0, min(total + size - joint, total, size))
-            estimate = total + size - shared
-            if estimate <= max_rowops:
-                pending.append(group)
-                total = estimate
-                continue
-            close()
-            size = measure(len(batches), [group])
+        if pending and pending_rows + len(group) > ERASE_TURN_ROWS:
+            pack(pending)
+            pending.clear()
+            pending_rows = 0
         pending.append(group)
-        total = size
-    close()
+        pending_rows += len(group)
+    if pending:
+        pack(pending)
     return batches
 
 

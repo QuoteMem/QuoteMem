@@ -103,6 +103,13 @@ def _registration(writer: Writer, owner: dict[str, Any]) -> None:
     if row is None:
         raise QuoteMemError("service_unhealthy", "Privacy owner has no registered scope")
     value = ScopeRegistrationV1.model_validate(row["value"])
+    if value.raw_external_id is None:
+        if (value.scope_kind == owner["scope_kind"] and owner["status"] == "failed"
+                and owner["failure_code"] == "policy_reject"
+                and owner["admitted_consent_epoch"] < writer.get_counter(
+                    f"consent_epoch:{owner['scope_id']}")):
+            return
+        raise QuoteMemError("service_unhealthy", "Privacy owner lost its registered user")
     if (
         value.scope_kind != owner["scope_kind"]
         or canonical_scope_id(value.scope_kind, value.raw_external_id) != owner["scope_id"]

@@ -17,7 +17,7 @@ from collections import Counter, defaultdict
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum, auto
-from typing import ClassVar, Final, cast
+from typing import ClassVar, Final, NamedTuple, cast
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from pydantic import BaseModel, ConfigDict, Field
@@ -102,6 +102,14 @@ class AttachmentLinks(BaseModel):
     tags: tuple[TagKey, ...]
 
 
+class MediaMove(NamedTuple):
+    """A merge and the later parts that moved its tag to another card."""
+
+    request: str
+    shared: bool
+    parts: tuple[str, ...]
+
+
 @dataclass(frozen=True, slots=True)
 class AttachmentRecord:
     """A memory photo in clear, with no subject owner, model or consent."""
@@ -116,6 +124,7 @@ class AttachmentRecord:
     added_ms: int
     picture: bytes = field(repr=False)
     thumb: bytes = field(repr=False)
+    moves: tuple[MediaMove, ...] = ()
 
 
 type PassageIndex = dict[tuple[Locator, ...], str | None]
@@ -188,6 +197,42 @@ def tag(db: sqlite3.Connection, item: str, subject: str, live: LiveSubject) -> N
                (item, subject, live.type, json.dumps(sorted(live.keys))))
 
 
+def binding_prefix(user: str) -> str:
+    """The user's reversible media bindings in the vault."""
+    return "binding:" + hashlib.sha256(user.encode()).hexdigest() + ":"
+
+
+def move_prefix(user: str, source: str, target: str) -> str:
+    """The bindings moved by one merge."""
+    return f"{binding_prefix(user)}{source}:{target}:"
+
+
+def _tag_receipts(db: sqlite3.Connection, user: str) -> Iterator[tuple[str, str, str, str]]:
+    """The item, merge source, current receiving card and key of each tag receipt."""
+    prefix = binding_prefix(user)
+    rows = db.execute("SELECT name FROM meta WHERE name GLOB ?", (prefix + "*:*:tag*:*",))
+    for name, in rows.fetchall():
+        source, target, kind, item = name[len(prefix):].split(":", 3)
+        yield item, source, kind.rpartition(".")[2] if "." in kind else target, name
+
+
+def _untag(db: sqlite3.Connection, user: str, item: str, subject: str) -> None:
+    """Remove the chosen tag and the receipts that brought it to this card."""
+    if not db.execute("DELETE FROM tag WHERE photo_id=? AND subject_id=?",
+                      (item, subject)).rowcount:
+        return
+    children: dict[str, list[tuple[str, str]]] = defaultdict(list)
+    for photo, source, owner, name in _tag_receipts(db, user):
+        if photo == item:
+            children[owner].append((source, name))
+    pending = [subject]
+    while pending:
+        target = pending.pop()
+        for source, name in children.pop(target, ()):
+            db.execute("DELETE FROM meta WHERE name=?", (name,))
+            pending.append(source)
+
+
 def _successor(memory: str, updates: Mapping[str, list[str]]) -> str:
     seen: set[str] = set()
     while memory not in seen and len(updates.get(memory, ())) == 1:
@@ -214,6 +259,7 @@ class PhotoChange:
     hold: bool = False
     documents: dict[str, Moment] = field(default_factory=dict[str, Moment])
     tags: dict[str, LiveSubject] = field(default_factory=dict[str, LiveSubject])
+    moved: dict[str, str] = field(default_factory=dict[str, str])
 
     def public(self) -> dict[str, object]:
         """The console already addresses a portrait by subject and an attachment by id."""
@@ -240,9 +286,22 @@ def changes(db: sqlite3.Connection, user: str, view: LiveMoments, index: Passage
         ask = changed = held
         missing: dict[str, TagKey] = {}
         current: dict[str, LiveSubject] = {}
+        moved: dict[str, str] = {}
         for subject, kind, keys in db.execute(
                 "SELECT subject_id, subject_type, subject_keys FROM tag WHERE photo_id=?",
                 (item,)):
+            # Move a tag with the selected memories. Keep both on a shared attachment.
+            part = view.undo_part.get(subject)
+            if not forgot and part and part.other in view.subjects and any(
+                rev in part.before and (doc := view.memories.get(mid))
+                and part.other in doc.subjects for mid, rev, _ in documents
+            ):
+                current[part.other] = view.subjects[part.other]
+                changed = True
+                if not any((doc := view.memories.get(mid)) and subject in doc.subjects
+                           for mid, _, _ in documents):
+                    moved[subject] = part.other
+                    continue
             live = view.subjects.get(subject)
             if live is None or live.type != kind:
                 missing[subject] = TagKey(kind, frozenset(cast(list[str], json.loads(keys))),
@@ -297,13 +356,14 @@ def changes(db: sqlite3.Connection, user: str, view: LiveMoments, index: Passage
         elif changed:
             fate = Fate.REVIEW if ask else Fate.UNTAGGED if missing else None
             lost = tuple(sorted(missing)) if fate == Fate.UNTAGGED else ()
-            yield PhotoChange(item, fate, lost, documents=surviving, tags=current)
+            yield PhotoChange(item, fate, lost, documents=surviving, tags=current, moved=moved)
 
 
 def refresh(db: sqlite3.Connection, user: str, view: LiveMoments, *, forgot: bool,
             assign: MatchTags) -> list[str]:
     """Apply the decisions made on the published pin. Return items to shred."""
     stale: list[str] = []
+    moved: dict[tuple[str, str], str] = {}
     index = passage_index(view)
     for change in changes(db, user, view, index, forgot=forgot, assign=assign):
         item = change.item
@@ -320,9 +380,18 @@ def refresh(db: sqlite3.Connection, user: str, view: LiveMoments, *, forgot: boo
             document(db, item, memory, moment, index)
         for subject, live in change.tags.items():
             tag(db, item, subject, live)
+        for prior, owner in change.moved.items():
+            moved[item, prior] = owner
         db.execute("UPDATE item SET state=CASE WHEN ? THEN 'asking' ELSE state END, "
                    "rev=rev+1 WHERE photo_id=?", (change.fate == Fate.REVIEW, item))
         bump(db, user)
+    if moved:
+        # Only a tag that left its card takes the incoming receipts with it.
+        for item, _, owner, name in _tag_receipts(db, user):
+            if person := moved.get((item, owner)):
+                prefix = name.removesuffix(":" + item)
+                db.execute("UPDATE meta SET name=? WHERE name=?", (f"{prefix}.{person}:{item}",
+                                                                   name))
     return stale
 
 
@@ -570,7 +639,7 @@ class Attachments(MediaVault):
                     raise PhotoError("invalid_request", "This subject is already tagged")
                 tag(db, item, subject, view.subjects[subject])
             else:
-                db.execute("DELETE FROM tag WHERE photo_id=? AND subject_id=?", (item, subject))
+                _untag(db, user, item, subject)
         else:
             raise PhotoError("invalid_request", "Unknown action for this photo")
         db.execute("UPDATE item SET rev=rev+1 WHERE photo_id=?", (item,))

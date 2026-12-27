@@ -18,7 +18,7 @@ import { checkHistoryAhead, requestHistory } from './core/history.mjs';
 import path from 'node:path';
 
 import { FORGET_WAIT_MS, HookMemory, SERVICE_RELEASE, fileSink, homeDir, makeLog, resolveSettings, sha16 } from './core/index.mjs';
-import { noteUserScope } from './core/folders.mjs';
+import { registerUserScope } from './core/folders.mjs';
 import { checkedGet } from './core/http.mjs';
 import { hostEnv } from './env.mjs';
 
@@ -27,7 +27,8 @@ const HOST = 'openclaw';
 // connection (`tui --local` makes a new id at each start), and a person only
 // where OpenClaw names a signed-in one (operatorProfileId).
 const OWN_CHANNEL = 'webchat';
-const channelOf = (ctx) => ctx?.channel ?? ctx?.messageProvider ?? 'channel';
+const channelOf = (ctx) => ctx?.channel ?? ctx?.messageProvider
+  ?? (ctx?.operatorProfileId ? OWN_CHANNEL : 'channel');
 const isOwn = (ctx) => channelOf(ctx) === OWN_CHANNEL;
 const MAX_USER_ID_CHARS = 256;
 /** The text parts of a message's content (string or content parts); reasoning is skipped. */
@@ -50,8 +51,9 @@ const timesOf = (messages, hash) => new Set((Array.isArray(messages) ? messages 
  * did not hold before (`before`: when the same words were said there), or, where
  * a compaction took the request away, those written since the run began.
  */
-function runMessages(messages, { prompts, at, before }) {
-  const asks = (m) => m?.role === 'user' && hashOf(m) === prompts[0];
+function runMessages(messages, { prompts, at, before, runId }) {
+  const asks = (m) => m?.role === 'user' && m.__openclaw?.steerTargetRunId !== runId
+    && hashOf(m) === prompts[0];
   let asked = messages.findIndex((m) => asks(m) && !before.has(m.timestamp));
   if (asked < 0) asked = messages.findLastIndex(asks);
   return asked < 0 ? messages.filter((m) => !(m?.timestamp < at)) : messages.slice(asked + 1);
@@ -97,7 +99,10 @@ export function registerQuoteMem(api, { env = process.env } = {}) {
   }
   const log = makeLog(settings, fileSink(path.join(settings.stateDir, 'quotemem.log')));
   const perSender = config.userScope === 'sender';
-  noteUserScope(full, settings, perSender);
+  const scope = perSender
+    ? registerUserScope(full, settings, typeof api.lifecycle?.onDispose === 'function')
+    : null;
+  if (scope) api.lifecycle?.onDispose?.(scope.stop);
   const owners = new Set((Array.isArray(config.ownerSenders) ? config.ownerSenders : []).map((id) => String(id)));
   const memories = new Map();
   const skipped = new Set();
@@ -109,14 +114,17 @@ export function registerQuoteMem(api, { env = process.env } = {}) {
   // otherwise read and forget the owner's memories, and add to them.
   const memoryFor = (ctx) => {
     let userId = settings.userId;
-    const sender = ctx?.senderId ?? ctx?.channelContext?.sender?.id;
     const channel = channelOf(ctx);
+    const profile = isOwn(ctx) && typeof ctx.operatorProfileId === 'string'
+      ? ctx.operatorProfileId.trim() : '';
+    const sender = profile || (ctx?.senderId ?? ctx?.channelContext?.sender?.id);
     const named = sender !== undefined && sender !== null && sender !== '';
     const channelSender = `${channel}:${sender}`;
     if (perSender) {
-      if (!named || isOwn(ctx)) return null;
+      if (!named || (isOwn(ctx) && !profile)) return null;
       userId = channelSender.slice(0, MAX_USER_ID_CHARS);
-    } else if (named && (!isOwn(ctx) || ctx.operatorProfileId) && !(ctx?.senderIsOwner === true || owners.has(String(sender)) || owners.has(channelSender))) {
+    } else if (named && (!isOwn(ctx) || profile) && ctx?.senderIsOwner !== true
+        && !owners.has(String(sender)) && !owners.has(channelSender)) {
       if (!skipped.has(channelSender) && skipped.size < 100) {
         skipped.add(channelSender);
         hostLog.warn('sender');
@@ -177,11 +185,14 @@ export function registerQuoteMem(api, { env = process.env } = {}) {
           known.prompts.push(asked);
           return undefined;
         }
-        runs.set(ctx.runId, { session, memory, turn, at: Date.now(), prompts: [asked], before: timesOf(event?.messages, asked), taken: new Set() });
+        runs.set(ctx.runId, {
+          session, memory, turn, runId: ctx.runId, at: Date.now(), prompts: [asked],
+          before: timesOf(event?.messages, asked), taken: new Set(),
+        });
         if (runs.size > 1000) runs.delete(runs.keys().next().value);
       }
       if (!memory) return undefined;
-      if (perSender) noteUserScope(full, settings, perSender);
+      scope?.refresh();
       const result = await memory.prompt({ session, turn, text });
       memory.armIdle();
       // After recall: the same check the model request would wait for.
@@ -197,17 +208,25 @@ export function registerQuoteMem(api, { env = process.env } = {}) {
   // with its sender, or with none where the terminal runs OpenClaw itself. It belongs to the
   // memory of who wrote it, whoever began the run. Each is taken once: a run built again
   // holds it again.
-  const steered = (messages, { memory, prompts, taken }, ctx) => {
+  const steered = (messages, { memory, prompts, taken, runId }, ctx) => {
     const wrote = new Map();
     for (const message of messages) {
-      if (message?.role !== 'user' || prompts.includes(hashOf(message))) continue;
-      const key = `${message.timestamp}:${hashOf(message)}`;
+      if (message?.role !== 'user' || !fromUser({ inputProvenance: message.provenance })) continue;
+      const meta = message.__openclaw;
+      const origin = meta?.requesterOrigin;
+      const from = origin ? {
+        ...origin, senderId: origin.senderId ?? meta.senderId, senderIsOwner: meta.senderIsOwner,
+      } : (memory && isOwn(ctx) ? ctx : null);
+      const writer = from && memoryFor(from);
+      if (!writer) continue;
+      const hash = hashOf(message);
+      // Another sender's words or a marked steer are never a rebuild of the run's prompt.
+      if (writer === memory && meta?.steerTargetRunId !== runId && prompts.includes(hash)) continue;
+      const key = `${writer.user}:${message.timestamp}:${hash}`;
       if (taken.has(key)) continue;
       taken.add(key);
-      const meta = message.__openclaw;
-      const from = meta?.requesterOrigin ? { senderId: meta.senderId, ...meta.requesterOrigin, senderIsOwner: meta.senderIsOwner } : (memory && isOwn(ctx) ? ctx : null);
-      const writer = from && fromUser({ inputProvenance: message.provenance }) ? memoryFor(from) : null;
-      if (writer) wrote.set(writer, [...(wrote.get(writer) ?? []), { text: textOf(message.content), time: message.timestamp }]);
+      if (!wrote.has(writer)) wrote.set(writer, []);
+      wrote.get(writer).push({ text: textOf(message.content), time: message.timestamp });
     }
     return wrote;
   };
@@ -270,6 +289,7 @@ export function registerQuoteMem(api, { env = process.env } = {}) {
   }, { timeoutMs: 2000 });
 
   api.on('gateway_stop', () => {
+    scope?.stop();
     for (const memory of memories.values()) {
       try {
         memory.flush({ sync: true });

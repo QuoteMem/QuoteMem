@@ -114,6 +114,8 @@ def add_import_command(operations: Any, url_help: str) -> argparse.ArgumentParse
                       help="The message the file begins with")
     chat.add_argument("--day", metavar="YYYY-MM-DD",
                       help="Assign this day to conversations without dates (datasets only)")
+    chat.add_argument("--no-header", action="store_true",
+                      help="Read the first row of each CSV table as a message")
     chat.add_argument("--encoding", default=None,
                       help="The encoding of a chat file that is not UTF-8")
     command.add_argument("--limit", type=int, default=50, help="Held items per page (1 to 100)")
@@ -233,18 +235,23 @@ def describe_preview(document: Mapping[str, Any]) -> list[str]:
                  "before_me": "of an AI before your first"}
         lines.append("  messages in no turn: " + ", ".join(
             f"{count} {words.get(reason, reason)}" for reason, count in passed.items()))
-    if strangers := document.get("strangers"):
-        lines.append(f"  {_of(strangers, 'conversation')} with the id of another one that is there "
-                     "already, and none of its messages. If this is the file of another program, "
-                     "choose another --dataset NAME: here the two are shown as one.")
+    if matches := document.get("word_matches"):
+        lines.append(f"  {_of(matches, 'skipped turn')} matched by words alone.")
+    if combined := document.get("combined_chats"):
+        lines.append(f"  {_of(combined, 'chat')} would combine turns from multiple files.")
+    if matches or combined:
+        lines.append("  For separate chats, import each file into its own dataset.")
+    if joined := document.get("joined_by_id"):
+        lines.append(f"  {_of(joined, 'conversation')} would join existing chats by ID alone. "
+                     "For a different program, use a separate --dataset NAME.")
     unreadable = cast(dict[str, int], document.get("unreadable_files") or {})
     if unreadable:
         lines.append("  files not read: " + ", ".join(
             f"{count} {reason.replace('_', ' ')}" for reason, count in unreadable.items()))
     if document.get("redaction"):
         redacted = document.get("redacted_messages", 0)
-        lines.append(f"  secrets are redacted before anything is sent ({redacted} of the "
-                     "messages had some)")
+        when = "before import" if chat else "before anything is sent"
+        lines.append(f"  secrets are redacted {when} ({redacted} of the messages had some)")
     if document.get("truncated_messages"):
         lines.append(f"  {document['truncated_messages']} long messages are cut to 12,000 "
                      "characters")
@@ -473,10 +480,14 @@ def _confirm(service: _Service, options: argparse.Namespace, preview: Mapping[st
             print("quotemem import: run again with --yes to import without a question",
                   file=sys.stderr)
             return 1
-        if not _ask(f"Import {preview.get('turns')} turns now? Nothing is sent until you "
-                    "answer y. [y/N] "):
-            print("Nothing was sent.", file=sys.stderr)
-            if preview.get("host") == CHAT_FILE.key:  # The files need not wait any longer.
+        files = preview.get("host") == CHAT_FILE.key
+        turns = preview["turns"]
+        question = ("The local service received your files for preview. "
+                    f"Start importing {_of(turns, 'turn')} now? [y/N] " if files else
+                    f"Import {turns} turns now? Nothing is sent until you answer y. [y/N] ")
+        if not _ask(question):
+            print("Nothing was imported." if files else "Nothing was sent.", file=sys.stderr)
+            if files:
                 service.call("POST", "/agent/import/control", {
                     "job_id": preview.get("preview_id"), "action": "cancel"})
             return 0
@@ -528,16 +539,21 @@ def describe_chat(name: str, chat: Mapping[str, Any]) -> list[str]:
     lines.append("  read from: " + "; ".join(
         f"{field.replace('_', ' ')} = {path or 'each value of the file'}"
         for field, path in cast(dict[str, str], chat["fields"]).items()))
+    if chat.get("csv_headers"):
+        lines.append("  The first row supplies column names. Use --no-header to read it too.")
     lines.append("  who speaks:")
     known = {"me": "you", "person": "another person", "ai": "an AI",
              "leave_out": "left out", None: "not known"}
     speakers = cast(list[dict[str, Any]], chat["speakers"])
     lines.extend(f"    {row['name']}  {_of(row['messages'], 'message')}  ({known[row['who']]})"
                  + (f"  \"{row['example']}\"" if row["example"] else "") for row in speakers[:20])
-    further = (sum(row["messages"] for row in speakers[20:])
-               + chat["messages_of_further_speakers"])
-    if further:
+    if further := sum(row["messages"] for row in speakers[20:]):
         lines.append(f"    further speakers  {_of(further, 'message')}")
+    if others := chat["messages_of_further_speakers"]:
+        lines.append(f"  You can choose roles for {len(speakers)} speakers. "
+                     f"The import treats {_of(others, 'message')} from other speakers as "
+                     "messages from people. These chats can go only into a dataset. "
+                     "Split the file to choose roles for those speakers.")
     lines.append("  first messages:")
     lines.extend(
         "    " + (f"{_day(row['time_ms'])}  " if row["time_ms"] is not None else "")
@@ -600,7 +616,7 @@ def _of(count: int, noun: str) -> str:
 def _file_options(options: argparse.Namespace) -> list[str]:
     """The options that were given and mean only a chat file."""
     named = ("dataset", "into_my_memory", *_SPEAKERS, *(f"field_{name}" for name in _FIELDS),
-             "date_order", "order", "encoding", "day")
+             "date_order", "order", "encoding", "day", "no_header")
     return ["--" + name.removeprefix("field_").replace("_", "-") for name in named
             if getattr(options, name)]
 
@@ -617,6 +633,8 @@ def _answers(options: argparse.Namespace) -> dict[str, Any]:
         found["date_order"] = options.date_order
     if options.order:
         found["newest_first"] = options.order == "newest"
+    if options.no_header:
+        found["no_header"] = True
     if options.encoding:
         found["encoding"] = options.encoding
     return found
@@ -674,9 +692,9 @@ def _look_at_files(options: argparse.Namespace, name: str, paths: list[Path]) ->
     from quotemem.agent.chat_import import Answers, look, refused
 
     try:
-        with refused(), ChatParts(paths) as parts:
-            files = look(parts, Answers.of(_answers(options)), (),
-                         now_ms=time.time_ns() // 1_000_000)
+        answers = Answers.of(_answers(options))
+        with refused(), ChatParts(paths, no_header=answers.no_header) as parts:
+            files = look(parts, answers, (), now_ms=time.time_ns() // 1_000_000)
             if options.into_my_memory:
                 files.check_destination(dataset=False)
             document = files.document()

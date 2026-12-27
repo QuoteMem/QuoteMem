@@ -436,8 +436,12 @@ export function createPlaceModels(ctx) {
     writeNote();
     if (cardFor) { if (entries.has(cardFor)) { renderCard(cardFor); } else { close(false); } }
   }
+  let timer;
   async function refresh() {
     if (disposed || !ready) { return; }
+    // Allow a full interval even when the scene or a menu change took time.
+    clearTimeout(timer);
+    timer = setTimeout(onVisible, LIMITS.poll);
     const mine = ++gen;
     if (asking) { asking.abort(); }
     const abort = new AbortController(); asking = abort;
@@ -469,7 +473,6 @@ export function createPlaceModels(ctx) {
   window.addEventListener(CHANGED_EVENT, onChanged);
   window.addEventListener("storage", onStorage);
   document.addEventListener("visibilitychange", onVisible);
-  const timer = setInterval(() => { if (document.visibilityState === "visible") { refresh(); } }, LIMITS.poll);
 
   // lazily: once the place itself is in (its frame and ground), never before the look is shown
   Promise.resolve(ctx.whenReady).then(() => {
@@ -540,7 +543,7 @@ export function createPlaceModels(ctx) {
       disposed = true; gen += 1;
       if (frame && sharedFrame(ctx.place) === frame) { shareFrame(ctx.place, null); }
       if (asking) { asking.abort(); }
-      clearInterval(timer);
+      clearTimeout(timer);
       window.removeEventListener(CHANGED_EVENT, onChanged);
       window.removeEventListener("storage", onStorage);
       document.removeEventListener("visibilitychange", onVisible);

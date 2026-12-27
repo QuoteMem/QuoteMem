@@ -17,7 +17,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import {
-  DOWN_URL, ended, memoryLog, stopChild, tempDir, testSettings, waitFor,
+  DOWN_URL, HANG_MS, ended, memoryLog, stopChild, tempDir, testSettings, waitFor,
 } from '../../core/test/helpers.mjs';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
@@ -161,12 +161,17 @@ test('the shipped Codex flusher exits on uninstall with an unsent turn still sav
     env: { ...process.env, QUOTEMEM_FLUSHER_SETTINGS: JSON.stringify(settings), QUOTEMEM_TOKEN: settings.token }, stdio: 'ignore',
   });
   try {
-    await waitFor(() => queue.flusherRunning(), 5000, 'the Codex flusher holding its queue');
+    await waitFor(() => queue.flusherRunning() || ended(child), HANG_MS, 'the Codex flusher');
+    assert.ok(queue.flusherRunning(), 'the shipped worker acquired its queue before uninstall');
     const s = stubs();
-    const report = await desktop.uninstallDesktop(mac.target, { env: mac.env, ...s, waitMs: 3000, stop: async () => {
-      assert.equal(ended(child), true, 'the worker has exited before service stop');
-      return s.stop();
-    } });
+    // Worker shutdown and both Windows process scans share the normal uninstall deadline.
+    const report = await desktop.uninstallDesktop(mac.target, {
+      env: mac.env, ...s,
+      stop: async () => {
+        assert.equal(ended(child), true, 'the worker has exited before service stop');
+        return s.stop();
+      },
+    });
     assert.equal(report.code, 0, desktop.uninstallLines(report).join('\n'));
     assert.deepEqual(queue.entries().map((entry) => fs.readFileSync(entry.file, 'utf8')), initial);
     assert.equal(queue.captureLoss(), epoch);

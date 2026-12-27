@@ -655,7 +655,8 @@ class MemoryForgetReadRequestV1(StrictModel):
 
     ``turn_key`` is the client's id of the turn, which names each request's key
     (``service/request_key.mint``); ``previous`` is the user's message before it, which a
-    request may refer back to. An empty ``text`` asks nothing and is read without any call.
+    request may refer back to. ``previous_turn_key`` identifies its read. An empty key
+    prevents recovery from an earlier read. An empty ``text`` asks nothing.
     """
 
     model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
@@ -668,6 +669,8 @@ class MemoryForgetReadRequestV1(StrictModel):
     progress: Annotated[ContentDigest | None, Field(exclude_if=lambda v: v is None)] = None
     text: Annotated[str, Field(max_length=MAX_READ_TEXT_CHARS, repr=False)]
     previous: Annotated[str, Field(max_length=MAX_READ_TEXT_CHARS, repr=False)] = ""
+    previous_turn_key: ExternalId | Literal[""] | None = Field(
+        default=None, repr=False, exclude_if=lambda v: v is None)
 
 
 class ForgetReadSentenceV1(StrictModel):

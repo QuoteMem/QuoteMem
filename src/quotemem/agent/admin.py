@@ -64,6 +64,7 @@ pages from before the erase. ``details`` reports whether a checkpoint is pending
 
 from __future__ import annotations
 
+import hmac
 import json
 import math
 import re
@@ -79,10 +80,16 @@ from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast
 
 from quotemem.agent.exact_values import ExactValues
 from quotemem.agent.journal import ForgottenVectors, JournalAddV1, held_digest
+from quotemem.agent.person_replay import (
+    MissedPersonV1,
+    person_request,
+    replay_person,
+    replayed_decision,
+)
 from quotemem.agent.pii import contacts_said, may_say
 from quotemem.agent.privacy import KnownAdd
 from quotemem.agent.secrets import ValueKey
-from quotemem.agent.users import dataset_name
+from quotemem.agent.users import dataset_name, record_main_scope
 from quotemem.agent.value_port import (
     FactCheck,
     KeptValues,
@@ -103,11 +110,13 @@ from quotemem.api.completion_recovery import (
     CompletionRecoveryResponseV3,
     CompletionResumeRequestV3,
 )
+from quotemem.api.entities import EntityService
 from quotemem.api.memory_graph import (
     GraphCache,
     MemoryGraph,
     MemoryGraphRequestV1,
     ViewMark,
+    mark_digest,
     view_mark,
 )
 from quotemem.api.memory_list import MemoryListing, MemoryListRequestV1
@@ -132,14 +141,11 @@ from quotemem.api.memory_system import (
 from quotemem.api.moment_reads import LiveMoments, MomentPlan
 from quotemem.api.remove_kept import KeptRemoval
 from quotemem.api.subject_reads import LiveSubject, SubjectReads
+from quotemem.core import privacy_epoch
 from quotemem.core.admission import session_request_family
 from quotemem.core.bootstrap import InitializedWorkspace
 from quotemem.core.clock import now_ms
-from quotemem.core.controls import (
-    ActiveEmbeddingSpaceV1,
-    ForgottenBaseV1,
-    UserDeletionV1,
-)
+from quotemem.core.controls import ActiveEmbeddingSpaceV1, ForgottenBaseV1
 from quotemem.core.entities import EndedV1, QuoteSpanV1, SupersedeRelation, taken_whole
 from quotemem.core.errors import QuoteMemError, StoreClosed
 from quotemem.core.forget_consent import ConsentV1
@@ -167,7 +173,14 @@ from quotemem.service.runtime import BenchController, ControllerFactory, ForgetF
 from quotemem.store.add_outcome import read_waiting_add, stored_adds
 from quotemem.store.consent_withdrawal import is_held, withdraw_consent, withdrawn_since
 from quotemem.store.cycle_cancel import live_cycle
-from quotemem.store.erasure_gate import gate_for, known_gate, unplaced_vector, withheld_in
+from quotemem.store.entity_ops import TxnRows
+from quotemem.store.erasure_gate import (
+    gate_for,
+    hold_epoch,
+    known_gate,
+    unplaced_vector,
+    withheld_in,
+)
 from quotemem.store.forget_ledger import counter, ledger_of
 from quotemem.store.forget_request import (
     administering,
@@ -202,8 +215,8 @@ if TYPE_CHECKING:
     from quotemem.store.writer import Writer
 
 type RepairAction = Literal["inspect", "resume"]
-type AddPeople = dict[int, tuple[str, str | None]]
-"""The participant of each message of an Add that names one, and his name, by its place."""
+type AddPeople = dict[int, tuple[str, str, str | None]]
+"""The participant, source conversation and speaker name of a message, by its place."""
 
 
 @dataclass(frozen=True)
@@ -284,12 +297,6 @@ class _Read:
         default_factory=dict[tuple[str, str], list[dict[str, Any]]])
 
 
-def _engine(ready: InitializedWorkspace) -> Any:
-    """The SQLAlchemy engine of the store's ``memory.db``."""
-    workspace: Any = ready.writer.runtime.workspace
-    return workspace.backends.get("main").db.engine
-
-
 def _carried(writer: Writer, statement: str, vectors: ForgottenVectors | None) -> tuple[
         tuple[tuple[float, ...], str], tuple[str, tuple[tuple[float, ...], ...]] | None]:
     """The vector, in this store's space, and the value vectors a rebuild's tombstone of
@@ -329,6 +336,10 @@ class _Captured:
     publisher: StoreReadModel
     auth: BenchExactUserAuth
     controller: BenchController
+
+
+def _conversation_cut(row: Mapping[str, Any]) -> bool:
+    return any(span.get("whole_conversation") for span in row["withheld_spans"])
 
 
 def _active_evidence(rows: Iterable[dict[str, Any] | None]) -> list[dict[str, Any]]:
@@ -532,10 +543,13 @@ class AgentStore:
         self._history_checks: dict[str, _HistoryCheck] = {}
         self._labels: dict[str, _ScopeLabels] = {}
         self._lock = threading.Lock()
+        privacy_epoch.owned(self._clear_projections)
         self._deleting: set[str] = set()
         """The users whose deletion has not ended, run by somebody now or broken off."""
         self._running: set[str] = set()
         """Those of `_deleting` whose deletion somebody runs now."""
+        self._checkpoints: dict[str, dict[str, object]] = {}
+        """Completed deletions awaiting only a WAL checkpoint. Opening retries it after a crash."""
         self.taking_out: Callable[[], bool] = lambda: False
         """Whether a removal of kept privacy data changes rows now (``agent.privacy_removal``):
         no cloud copy is begun meanwhile."""
@@ -577,7 +591,7 @@ class AgentStore:
         if self._captured is not None:
             self._captured.controller.read_waiting_again()
 
-    def attach(self, lifetime: ServiceLifetime) -> None:
+    def attach(self, lifetime: ServiceLifetime, *, main_user: str | None = None) -> None:
         """Discard expired requests and learn of the deletions an earlier run left before the
         first read, then bind the runtime lifetime."""
         from quotemem.cloud.snapshot import user_of
@@ -589,6 +603,7 @@ class AgentStore:
                     for row in self._controls(captured, "user_deletion")]
             with self._lock:
                 self._deleting.update(user for user in left if user is not None)
+            record_main_scope(writer, main_user)
         self._lifetime = lifetime
 
     @property
@@ -675,7 +690,7 @@ class AgentStore:
         for row in self._controls(captured, "scope"):
             scopes += 1
             value = cast(dict[str, Any], row["value"])
-            if value.get("scope_kind") == "user":
+            if value.get("scope_kind") == "user" and isinstance(value.get("raw_external_id"), str):
                 users[cast(str, row["key"]).split(":", 1)[1]] = cast(str, value["raw_external_id"])
         quarantined: list[dict[str, object]] = []
         for row in self._controls(captured, "scope_quarantine"):
@@ -734,6 +749,23 @@ class AgentStore:
             writer = captured.ready.writer
             return {user: writer.get_counter(f"consent_epoch:{found[user]}")
                     for user in sorted(found)}
+
+        return self._admitted(read)
+
+    def count_mark(self, user_id: str) -> str | None:
+        """The published view behind a count, including a held Add and temporary forgets."""
+        def read(captured: _Captured) -> str | None:
+            scope = self._scope(captured, user_id)
+            fence = captured.publisher.published_scope_fence(scope.scope_id)
+            if fence is None:
+                return None
+            # Listings during finalization see the retained baseline until release.
+            held = fence.finalize_barrier
+            return mark_digest((
+                held.baseline_root_identity if held else fence.scope_seq,
+                fence.erase_epoch, fence.consent_epoch, int(fence.quarantined),
+                hold_epoch(captured.ready.writer, scope.scope_id),
+            ), hidden=False)
 
         return self._admitted(read)
 
@@ -958,6 +990,56 @@ class AgentStore:
 
         return self._admitted(review)
 
+    def replay_decision(self, entry: JournalAddV1, index: int) -> MissedPersonV1 | None:
+        """Restore one decision after the last Add that preceded it."""
+        def run(captured: _Captured) -> MissedPersonV1 | None:
+            writer = captured.ready.writer
+            scope = self._scope(captured, entry.user_id)
+            reads = MemoryReads(writer, captured.auth, captured.publisher, clock=self._clock_ms)
+            entities = EntityService(reads)
+            principal = self._grant(captured, scope).principal_id
+            txn = TxnRows(writer, scope.scope_kind, scope.scope_id, 0, self._clock_ms(), "")
+            return replay_person(txn, entry, index, principal,
+                                 lambda body: entities.decide(scope, body))
+
+        return self._admitted(run)
+
+    def replayed_merges(
+        self, entries: Iterable[JournalAddV1],
+    ) -> dict[tuple[str, str], tuple[str, str]]:
+        """Resolve media receipts to the cards of successful merges and parts."""
+        def read(captured: _Captured) -> dict[tuple[str, str], tuple[str, str]]:
+            merges: dict[tuple[str, str], tuple[str, str]] = {}
+            for entry in entries:
+                for index, decision in enumerate(entry.people):
+                    scope = self._scope(captured, entry.user_id)
+                    principal = self._grant(captured, scope).principal_id
+                    request = person_request(entry, index)
+                    result = replayed_decision(
+                        captured.ready.writer, scope, principal, request, decision)
+                    if not result or not result.succeeded:
+                        continue
+                    owner = result.request["entity_id"]
+                    if decision.action == "merge":
+                        merges[entry.user_id, request] = result.request["other_id"], owner
+                    else:
+                        other = captured.ready.writer.indexed_reader().created_entity(
+                            scope, result.run_id)
+                        if other is not None:
+                            merges[entry.user_id, request] = owner, other
+            return merges
+
+        return self._admitted(read)
+
+    def change_person(self, user_id: str, body: dict[str, Any]) -> str:
+        """Apply one decision to the selected dataset's person card."""
+        def run(captured: _Captured) -> str:
+            reads = MemoryReads(captured.ready.writer, captured.auth, captured.publisher,
+                                clock=self._clock_ms)
+            return EntityService(reads).decide(self._scope(captured, user_id), body)
+
+        return self._admitted(run, user_id)
+
     def memory_graph(self, request: MemoryGraphRequestV1, mark: str | None) -> bytes:
         """A user's memory graph as ``/memory/graph`` answers it (``api.memory_graph``).
 
@@ -1045,6 +1127,31 @@ class AgentStore:
 
         return self._admitted(read)
 
+    def note_order(self, computer_ms: int) -> tuple[int, int, str] | None:
+        """A write this page has seen before typing its next note."""
+        def read(captured: _Captured) -> tuple[int, int, str] | None:
+            writer = captured.ready.writer
+            row = writer.get_control("commit_seq")
+            if row is None:
+                return None
+            at = int(row["updated_at"])
+            return at, computer_ms, writer.bind_content("console-write", [at, computer_ms])
+
+        return self._admitted(read)
+
+    def witnessed_write(self, proof: object, said_at: int) -> int | None:
+        """Verify that this store signed the write and the page's date by submission."""
+        if not isinstance(proof, list) or len(cast(list[object], proof)) != 3:
+            return None
+        at, shown, digest = cast(list[object], proof)
+        if (type(at) is not int or type(shown) is not int
+                or not shown <= said_at < at <= self._clock_ms()
+                or not isinstance(digest, str) or not digest.isascii()):
+            return None
+        expected = self._admitted(
+            lambda captured: captured.ready.writer.bind_content("console-write", [at, shown]))
+        return at if hmac.compare_digest(expected, digest) else None
+
     def change_seq(self) -> int:
         """The store's ``commit_seq``: every commit advances it, so the subject photos read
         the live subjects again after any change that may have taken one
@@ -1092,7 +1199,12 @@ class AgentStore:
         self._graphs.clear()
         self._system.clear()
         self._conversations.clear()
+        self._clear_projections()
+
+    def _clear_projections(self) -> None:
+        """Detach both caches so a pending read can only fill its old copy."""
         with self._lock:
+            self._history_checks = {}
             self._labels = {}
 
     # Repair ----------------------------------------------------------------------
@@ -1224,11 +1336,8 @@ class AgentStore:
         re-admission's id (``core/readmission.py``): the position of the privacy switch kept
         with it, None for one that says none, its original words and the names they are said
         under (``privacy.Rules.again``). None for an Add the store does not hold."""
-        from quotemem.core.run_inputs import (
-            MessagesRequestPayloadV1,
-            SessionAdmissionRunInputV1,
-            SessionDurableRunInputV1,
-        )
+        from quotemem.core.run_inputs import SessionDurableRunInputV1
+        from quotemem.store.owed_adds import prepared_add
 
         if self._captured is None:
             # A gateway around a standalone bench has no agent store attached.
@@ -1248,16 +1357,12 @@ class AgentStore:
                     if run is None:
                         continue
                     if run["input_ref"] is None:
-                        for _, saved in writer.find_logical_candidates(
-                                run["object_id"], "run_input"):
-                            if isinstance(saved, SessionAdmissionRunInputV1):
-                                payload = saved.request_payload
-                                sent = (payload.messages
-                                        if isinstance(payload, MessagesRequestPayloadV1) else ())
-                                return KnownAdd(
-                                    saved.privacy_data, [one.content for one in sent],
-                                    [one.speaker for one in sent if one.speaker])
-                        continue
+                        saved = prepared_add(writer, scope, session_id, stored_id, run["object_id"])
+                        if saved is None:
+                            continue
+                        position, sent = saved
+                        return KnownAdd(position, [one.content for one in sent],
+                                        [one.speaker for one in sent if one.speaker])
                     stored = writer.read_logical(run["input_ref"], "run_input")
                     if not isinstance(stored, SessionDurableRunInputV1):
                         raise QuoteMemError("binding_mismatch", "A stored Add has another input")
@@ -1270,10 +1375,12 @@ class AgentStore:
 
         return self._admitted(read)
 
-    def holds(self, request: AddRequestV1) -> bool:
+    def holds(self, request: AddRequestV1, *, prepared: bool = False) -> bool:
         """Whether the store took exactly this Add, word for word, under its id or under a
-        re-admission's. The digest it keeps of an Add tells, whatever became of its words."""
+        re-admission's. The digest it keeps of an Add tells, whatever became of its words.
+        With ``prepared``, count a saved reception still waiting to be ordered too."""
         from quotemem.ingestion.boundary import build_add_admission
+        from quotemem.store.owed_adds import prepared_add
 
         if self._captured is None:
             # A gateway around a standalone bench has no agent store attached.
@@ -1295,9 +1402,12 @@ class AgentStore:
                     check_add_grant(grant, scope, self._clock_ms())
                     run = writer.indexed_reader().latest_run(
                         "session_ingestion", binding.idempotency_key)
-                if run is not None and run["input_ref"] is not None and (
-                        run["admission_digest"] == binding.admission_digest):
-                    return True
+                    if run is None or run["admission_digest"] != binding.admission_digest:
+                        continue
+                    if run["input_ref"] is not None or prepared and prepared_add(
+                        writer, scope, request.session_id, stored_id, run["object_id"],
+                    ) is not None:
+                        return True
             return False
 
         return self._admitted(read)
@@ -1396,11 +1506,11 @@ class AgentStore:
         return self._admitted(run)
 
     def user_of(self, scope_id: str) -> str | None:
-        """The user id of a user scope (the cloud copy's receipts name users by it); None for
-        an unknown scope."""
+        """The name for a cloud receipt. A deletion hides it from the start."""
         from quotemem.cloud.snapshot import user_of
 
-        return self._admitted(lambda captured: user_of(captured.ready.writer, scope_id))
+        user = self._admitted(lambda captured: user_of(captured.ready.writer, scope_id))
+        return None if user is not None and self.deleting(user) else user
 
     def existing_memories(self, user_id: str, memory_ids: Sequence[str]) -> frozenset[str]:
         """Which of ``memory_ids`` are memories of the user that no forget took: the memory
@@ -1462,13 +1572,15 @@ class AgentStore:
             if not mark[1]:
                 continue
             with self._lock:
-                label = self._labels.get(scope)
+                labels = self._labels
+                label = labels.get(scope)
             if label is None or label.mark != mark or label.until <= now:
                 label = _ScopeLabels(mark, now + _LABELS_SECONDS, stored_labels(
                     writer, ScopeV1(scope_kind="user", scope_id=scope), pending=False))
                 with self._lock:
-                    self._labels = {name: kept for name, kept in self._labels.items()
-                                    if kept.until > now} | {scope: label}
+                    for name in [name for name, kept in labels.items() if kept.until <= now]:
+                        del labels[name]
+                    labels[scope] = label
             shown.append(label.shown)
         return lambda label: None if any(read(label) is None for read in shown) else label
 
@@ -1503,7 +1615,7 @@ class AgentStore:
                     continue
                 forms = opened_forms(writer.withheld_seal(), scope.scope_id,
                                      stone["object_id"], control["value"])
-                if forms is not None:
+                if forms is not None and (forms.gate is not None or forms.has_translations):
                     translations.append((forms, stone["statement"]))
             return _HistoryCheck(commit, time.monotonic() + _HISTORY_CHECK_SECONDS, read.stored,
                                  history_forms(stones, read.wordings), translations), complete
@@ -1521,10 +1633,11 @@ class AgentStore:
             # Any commit retires what was opened: a forget, an erase or an Add.
             commit = writer.get_counter("commit_seq")
             with self._lock:
-                for key in [key for key, kept in self._history_checks.items()
+                checks = self._history_checks
+                for key in [key for key, kept in checks.items()
                             if kept.expires <= started or kept.commit != commit]:
-                    del self._history_checks[key]
-                check = self._history_checks.get(scope.scope_id)
+                    del checks[key]
+                check = checks.get(scope.scope_id)
             # Only a check opened whole is kept, so one kept was opened whole.
             complete = True
             if check is None:
@@ -1532,9 +1645,9 @@ class AgentStore:
                                          deadline if texts else math.inf)
                 if complete:
                     with self._lock:
-                        while len(self._history_checks) >= _HISTORY_CHECK_USERS:
-                            del self._history_checks[next(iter(self._history_checks))]
-                        self._history_checks[scope.scope_id] = check
+                        while len(checks) >= _HISTORY_CHECK_USERS:
+                            del checks[next(iter(checks))]
+                        checks[scope.scope_id] = check
             generation = _history_generation(writer, scope.scope_id, check.stored)
             ranges = locate_history_values(scope.scope_id, texts, (), (), check.translations,
                                            deadline=deadline, forms=check.forms)
@@ -1668,13 +1781,18 @@ class AgentStore:
         return self._admitted(self._truncate_log)
 
     def rewritten(self) -> bool:
-        """Write the store's file anew with nothing but its rows (``compact.rewrite_open``),
-        while no other write runs; False without the free space for it."""
+        """Rewrite the live rows, then copy pages alongside new writes. False without room."""
         from quotemem.agent.compact import rewrite_open
 
         def rewrite(captured: _Captured) -> bool:
             with captured.ready.writer.write_scope():
-                return rewrite_open(captured.ready.writer.runtime.root / "memory.db")
+                if not rewrite_open(captured.ready.writer.runtime.root / "memory.db"):
+                    return False
+            # Readers may pin old pages. The caller still has to empty the log and check bytes.
+            workspace: Any = captured.ready.writer.runtime.workspace
+            with workspace.backends.get("main").db.engine.connect() as connection:
+                connection.exec_driver_sql("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+            return True
 
         return self._admitted(rewrite)
 
@@ -2182,6 +2300,20 @@ class AgentStore:
                         found += 1
         return found, scrubbing
 
+    def forgotten_session(self, user_id: str, evidence_id: str) -> str | None:
+        """Resolve a confirmed source only when the store records a whole conversation cut."""
+        def read(captured: _Captured) -> str | None:
+            scope = self._scope(captured, user_id)
+            row = captured.ready.writer.get_row("evidence", evidence_id)
+            if row is None or (row["scope_kind"], row["scope_id"]) != (
+                    scope.scope_kind, scope.scope_id):
+                return None
+            if _conversation_cut(row):
+                return str(row["session_id"])
+            return None
+
+        return self._admitted(read)
+
     def session_start(self, user_id: str, session_id: str,
                       skip: Callable[[str], bool],
                       ) -> int | Literal["forgotten_conversation"] | None:
@@ -2196,7 +2328,7 @@ class AgentStore:
             for row in self._pages(captured, EvidenceRows(
                     scope_kind=scope.scope_kind, scope_id=scope.scope_id,
                     session_id=session_id)):
-                if any(span.get("whole_conversation") for span in row["withheld_spans"]):
+                if _conversation_cut(row):
                     return "forgotten_conversation"
                 if row["state"] == "erased" or skip(str(row.get("request_id") or "")):
                     continue
@@ -2230,7 +2362,8 @@ class AgentStore:
                     times.add(int(observed))
                 if (participant := row.get("source_participant")) is not None:
                     people[int(row["ordinal"])] = (
-                        str(participant["participant_id"]), row["speaker_entity"])
+                        str(participant["participant_id"]), str(participant["conversation_id"]),
+                        row["speaker_entity"])
                 held[add] = (times, withheld or bool(row["withheld_spans"]),
                              min(first, received), people)
             return held
@@ -2622,18 +2755,28 @@ class AgentStore:
                 raise QuoteMemError("operation_conflict", "The user is already being deleted")
             self._running.add(user_id)
             self._deleting.add(user_id)
+            pending = self._checkpoints.get(user_id)
         ended = False
         try:
-            try:
-                result = self._admitted(lambda captured: self._delete(captured, user_id), user_id)
-                if then is not None:
-                    then()
-            except QuoteMemError as error:
-                if not goes_on and not is_passing(error):
-                    self._admitted(lambda captured: self._end_deletion(captured, user_id))
-                    ended = True
-                raise
-            self._admitted(lambda captured: self._end_deletion(captured, user_id))
+            if pending is None:
+                try:
+                    result = self._admitted(lambda c: self._delete(c, user_id), user_id)
+                    if then is not None:
+                        then()
+                except QuoteMemError as error:
+                    if not goes_on and not is_passing(error):
+                        self._admitted(lambda c: self._end_deletion(c, user_id))
+                        ended = True
+                    raise
+                self._admitted(lambda c: self._end_deletion(c, user_id, result))
+            else:
+                result = pending
+            if result["found"]:
+                with self._lock:
+                    self._checkpoints[user_id] = result
+                if not self.emptied_log():
+                    raise QuoteMemError("service_unhealthy", "The store's log is still busy")
+                result["log_truncated"] = True
             ended = True
             return result
         finally:
@@ -2641,6 +2784,7 @@ class AgentStore:
                 self._running.discard(user_id)
                 if ended:
                     self._deleting.discard(user_id)
+                    self._checkpoints.pop(user_id, None)
                 self._details = None
 
     def left_deletions(self) -> list[str]:
@@ -2648,22 +2792,13 @@ class AgentStore:
         with self._lock:
             return sorted(self._deleting - self._running)
 
-    def _begin_deletion(self, captured: _Captured, scope: ScopeV1) -> None:
-        """Write down that the user is being deleted, unless an earlier run did."""
-        from quotemem.store.writer import RowWrite
-
-        writer = captured.ready.writer
-        key = f"user_deletion:{scope.scope_id}"
-        with writer.write_scope():
-            if writer.get_control(key) is not None:
-                return
-            now = self._clock_ms()
-            _, plan = writer.plan_rows([RowWrite("control", writer.materialize_control(
-                key, UserDeletionV1(begun_ms=now).model_dump(mode="json"), 0, now))], None)
-            writer.write_plan(plan)
-
-    def _end_deletion(self, captured: _Captured, user_id: str) -> None:
-        captured.ready.writer.end_user_deletion(self._scope(captured, user_id).scope_id)
+    def _end_deletion(
+        self, captured: _Captured, user_id: str, report: dict[str, object] | None = None,
+    ) -> None:
+        complete = (report is not None and report.get("forget_refusals") == 0
+                    and not any(cast(dict[str, int], report["remaining"]).values()))
+        captured.ready.writer.end_user_deletion(
+            self._scope(captured, user_id).scope_id, erased_user=user_id if complete else None)
 
     def _go_on(self) -> None:
         """Break a deletion off between two of its steps once the service stops."""
@@ -2702,10 +2837,15 @@ class AgentStore:
     def _delete(self, captured: _Captured, user_id: str) -> dict[str, object]:
         writer = captured.ready.writer
         scope = self._scope(captured, user_id)
-        report: dict[str, object] = {"user_id": user_id, "scope_id": scope.scope_id}
-        if writer.get_control(f"scope:{scope.scope_id}") is None:
-            report.update(found=False, forgotten_memories=0, erased_sources=0, remaining={})
+        report: dict[str, object] = {
+            "user_id": user_id, "scope_id": scope.scope_id, "found": False,
+            "forgotten_memories": 0, "erased_sources": 0, "remaining": {},
+        }
+        registration = writer.get_control(f"scope:{scope.scope_id}")
+        if registration is None:
             return report
+        if not writer.matches_registration(registration["value"], scope, user_id):
+            raise QuoteMemError("binding_mismatch", "Deletion has another registered user")
         if writer.is_scope_quarantined(scope.scope_id):
             raise QuoteMemError("operation_conflict",
                            "The user is quarantined; run quotemem repair first")
@@ -2718,12 +2858,13 @@ class AgentStore:
             PrivacyCleanup(writer, captured.publisher,
                            clock=self._clock_ms).finish_left(scope.scope_id)
             self._wait_unfenced(captured, scope)
-            self._begin_deletion(captured, scope)
             # Consent goes first, before any forget advances the erase epoch: an Add received
             # before the deletion is then refused ``consent_fenced`` for good, never re-admitted
             # as one a forget overtook (``service/add_followup.py``), even when the user has no
             # source left to erase. It ends the cycle that runs or waits for its provider.
-            withdraw_consent(writer, scope, now=self._clock_ms())
+            withdraw_consent(writer, scope, now=self._clock_ms(), deleting=True)
+            if writer.get_control(f"user_deletion:{scope.scope_id}") is None:
+                return report
             # The user's open forget plans close first: a confirmation sent during the
             # deletion finds no plan, and no plan keeps what it read of the user.
             ledger_of(writer, self._clock_ms).drop_scope(scope.scope_id)
@@ -2733,8 +2874,7 @@ class AgentStore:
             self._drop_forget_state(captured, scope)
             self._restart_forgotten(captured, scope)
             report.update(found=True, forgotten_memories=forgotten, forget_refusals=refused,
-                          erased_sources=erased, remaining=self._remaining(captured, scope),
-                          log_truncated=self._truncate_log(captured))
+                          erased_sources=erased, remaining=self._remaining(captured, scope))
         return report
 
     def _drop_forget_state(self, captured: _Captured, scope: ScopeV1) -> None:
@@ -2781,16 +2921,18 @@ class AgentStore:
 
     def _truncate_log(self, captured: _Captured) -> bool:
         """Checkpoint and truncate the write-ahead log; False when readers kept it busy."""
-        engine = _engine(captured.ready)
+        log = captured.ready.writer.runtime.log
+        if log is None:
+            raise StoreClosed("The store is not open")
+        before = log.state().truncations
         deadline = time.monotonic() + CHECKPOINT_TIMEOUT_SECONDS
-        while True:
-            with engine.connect() as connection:
-                row = connection.exec_driver_sql("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
-            if row is not None and row[0] == 0:
-                return True
-            if time.monotonic() >= deadline:
+        if log.request():
+            return True
+        while (state := log.state()).truncations == before:
+            if not state.pending or time.monotonic() >= deadline:
                 return False
             self._sleep(0.2)
+        return True
 
     def _forget_all(self, captured: _Captured, user_id: str, scope: ScopeV1) -> tuple[int, int]:
         from quotemem.service.forget import ForgetService

@@ -39,9 +39,9 @@ history can come in again.
 The job lives in ``<data-dir>/console/imports.sqlite3`` (`IMPORTS_FILE`): mode 600, one
 transaction per change, the job, its Adds (files, turn ids, request ids and times, never a
 word of content), the turn ledger and each host's last import. One job runs per host and user
-at a time. `HistoryImports.run`, a task of the service, sends one Add at a time and only while no
-live Add is in flight or arrived in the last `LIVE_QUIET_MS`, the next as soon as the one before
-has ended; it stops for the day at `IMPORT_SHARE` of a capped day's chat calls or budget and
+at a time. `HistoryImports.run` sends one Add at a time. Gaps between live saves count
+toward `LIVE_QUIET_MS` until the waiting limit. The job stops for the day at
+`IMPORT_SHARE` of a capped day's chat calls or budget and
 waits out a ``spend_cap_reached``. After a restart it resumes a running job, sending an Add it
 had sent again under the same request id and body. Pause, resume and cancel take effect after
 the Add in flight.
@@ -64,13 +64,14 @@ from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Se
 from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Any, Final, Literal, NamedTuple, Protocol, cast
 
 from quotemem.agent import chat_import
 from quotemem.agent.chat_files import ChatParts
 from quotemem.agent.chat_folder import CHATS_DIR, GONE, ChatFolder, Seal
-from quotemem.agent.chat_shape import Reading, fields_of, reading_of
+from quotemem.agent.chat_shape import MAX_BRANCHED, Reading, fields_of, reading_of
 from quotemem.agent.cut_values import TELLS, clip
 from quotemem.agent.secrets import redact_text
 from quotemem.agent.transcripts import (
@@ -93,6 +94,8 @@ from quotemem.core import service_log
 from quotemem.core.clock import now_ms as clock_now
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.platform_files import ensure_private_directory, open_private_file, sqlite_uri
+from quotemem.core.service_turns import BACKGROUND_SECONDS
+from quotemem.core.service_turns import Turn as ServiceTurn
 from quotemem.core.sqlite_transaction import transaction
 from quotemem.core.storage_faults import storage_fault
 
@@ -102,6 +105,8 @@ FORMAT_VERSION: Final = 1
 DEFAULT_DAYS: Final = 30
 TURNS_PER_ADD: Final = 3
 """Turns per Add: the plugins' default ``QUOTEMEM_CAPTURE_EVERY``."""
+SKIP_PAGE: Final = 128
+"""Bound one transaction that retires pending batches of a forgotten conversation."""
 MAX_MESSAGE_CHARS: Final = 12_000
 """An import cuts a longer message here, whatever the plugins are set to."""
 REDACT_MARGIN: Final = 512
@@ -113,6 +118,7 @@ IN_PROGRESS_MS: Final = 120_000
 """A session's last turn without an end marker, in a file changed this recently, may still
 be going on: it is left for the plugin."""
 LIVE_QUIET_MS: Final = 5_000
+LIVE_POLL_MS: Final = 500
 ENDED_POLL_SECONDS: Final = 0.25
 """How often the job looks whether the Add it sent has ended (`HistoryImports._ended`)."""
 SWEEP_SECONDS: Final = 5
@@ -182,8 +188,9 @@ _ROTATED: Final = r":r\d+"
 _PLACES: Final = re.compile(rf":h(\d+)-(\d+):[0-9a-f]{{16}}(?:{_ROTATED})?$")
 """The first and last turn's place in an import's request id (`request_id`), also a rotated
 one's."""
-_NAMES: Final = re.compile(rf":h\d+:([0-9a-f]{{16}}(?:-[0-9a-f]{{16}})*)(?:{_ROTATED})?$")
-"""The turns' own ids in the request id of an Add whose source names them."""
+_NAMES: Final = re.compile(
+    rf":h\d+:([0-9a-f]{{16}}(?:-[0-9a-f]{{16}})*)(?::o((?:[0-9a-f]{{16}})+))?(?:{_ROTATED})?$")
+"""The turns' own ids and any opening fingerprint held by their request."""
 _HOST_MARKUP: Final = ("<command-name>", "<command-message>", "<command-args>",
                        "<local-command-", "<bash-input>", "<bash-stdout>", "<bash-stderr>",
                        "<task-notification>", "<user-prompt-submit-hook>",
@@ -327,16 +334,12 @@ def _planned_id(source: Source, session_id: str, turns: Sequence[Turn], life: in
     from themselves, those (`Held.of` reads them)."""
     if not source.named_turns:
         return request_id(session_id, turns, life)
-    return f"{session_id}:h{life}:{'-'.join(turn.key for turn in turns)}"
+    opening = chat_import.opening_of(turns)
+    suffix = f":o{opening}" if opening else ""
+    return f"{session_id}:h{life}:{'-'.join(turn.key for turn in turns)}{suffix}"
 
 
 CHAT_PREFIXES: Final = (CHAT_FILE.session_prefix, chat_import.PEOPLE_PREFIX)
-
-
-def chat_add(session_id: str, request: str) -> bool:
-    """A file Add can be recognized without the import ledger."""
-    return (session_id.startswith(CHAT_PREFIXES) and imports_own(session_id, request)
-            and _NAMES.search(request) is not None)
 
 
 def imports_own(session_id: str, request: str) -> bool:
@@ -377,10 +380,10 @@ def said_key(host: str, session_id: str, place: int, at: int) -> SaidKey:
 
 
 type HeldAdds = Mapping[tuple[str, str], tuple[
-    Set[int], bool, int, Mapping[int, tuple[str, str | None]]]]
+    Set[int], bool, int, Mapping[int, tuple[str, str, str | None]]]]
 """The Adds a store holds, by session and request id: when each one's messages were said,
-whether words of it are withheld, when the store received it, and the participants its
-messages name, by their places, each with his name there."""
+whether words of it are withheld, when the store received it, and each speaker's participant
+id, conversation id and name by message number."""
 
 
 type HeldBy = Mapping[SaidKey, Set[str]]
@@ -388,11 +391,40 @@ type HeldBy = Mapping[SaidKey, Set[str]]
 
 
 class Person(NamedTuple):
-    """Who said a message that the store holds: the participant, and his name there."""
+    """Who said a held message. One source conversation can span several imports."""
 
     participant: str
     session_id: str
+    conversation_id: str
     name: str | None
+
+
+class _Opening(NamedTuple):
+    """The saved fingerprints of successive prefixes, starting with two messages."""
+
+    session_id: str
+    proof: str
+
+    def match(self, proof: str) -> int:
+        """Compare all available messages, even if the speakers were reclassified."""
+        width = min(len(proof), len(self.proof))
+        return width if self.proof[:width] == proof[:width] else 0
+
+
+type Openings = Mapping[str, Sequence[_Opening]]
+
+
+def _by_first_exchange(saved: set[_Opening]) -> Openings:
+    """Keep each continuation. A longer one also matches a shorter copy."""
+    by_exchange: dict[str, list[_Opening]] = defaultdict(list)
+    previous: _Opening | None = None
+    # Extensions sort immediately before their prefix within each session.
+    for item in sorted(saved, reverse=True):
+        if (previous is None or previous.session_id != item.session_id
+                or not previous.proof.startswith(item.proof)):
+            by_exchange[item.proof[:chat_import.DIGEST_CHARS]].append(item)
+        previous = item
+    return by_exchange
 
 
 @dataclass(frozen=True, slots=True)
@@ -404,8 +436,9 @@ class Held:
     read or that failed. Such an Add may go again exactly as it was planned, as the store
     answers its id with its result; its turns never go in another Add. ``live_since``: when the
     store received the first Add the host's plugin sent for the user, None without one.
-    ``people``: who said a turn, by the turn's own id. ``ends``: the last time in each session,
-    0 in one without times, for a source whose request ids name the turns.
+    ``people``: who said a turn, by the turn's own id. ``sessions``: chats held by session ID
+    for a source whose request ids name the turns. ``openings``: saved sequences keyed by the
+    first two messages of anonymous undated chats.
     """
 
     withheld: HeldBy = field(default_factory=dict[SaidKey, Set[str]])
@@ -413,7 +446,8 @@ class Held:
     unread: frozenset[str] = frozenset()
     live_since: int | None = None
     people: Mapping[str, Person] = field(default_factory=dict[str, Person])
-    ends: Mapping[str, int] = field(default_factory=dict[str, int])
+    sessions: frozenset[str] = frozenset()
+    openings: Openings = field(default_factory=dict[str, Sequence[_Opening]])
 
     @classmethod
     def of(cls, host: str, adds: HeldAdds, unread: frozenset[str] = frozenset()) -> Held:
@@ -422,17 +456,20 @@ class Held:
         turns' own ids."""
         keys: dict[bool, dict[SaidKey, set[str]]] = {True: {}, False: {}}
         people: dict[str, Person] = {}
-        ends: dict[str, int] = {}
+        sessions: set[str] = set()
+        openings: set[_Opening] = set()
         for (session_id, request), (times, withheld, _, who) in adds.items():
             if SOURCES[host].named_turns:
-                ends[session_id] = max(ends.get(session_id, 0), *times, 0)
+                sessions.add(session_id)
                 named = _NAMES.search(request)
                 names = named[1].split("-") if named else []
+                if named and named[2]:
+                    openings.add(_Opening(session_id.rpartition(":")[2], named[2]))
                 for name in names:
                     keys[withheld].setdefault((name, 0, 0), set()).add(planned_id(request))
                 # Each message of an Add with participants is a turn.
-                people |= {names[place]: Person(one, session_id, name)
-                           for place, (one, name) in who.items() if place < len(names)}
+                people |= {names[place]: Person(one, session_id, chat, name)
+                           for place, (one, chat, name) in who.items() if place < len(names)}
                 continue
             places = range(1)
             if not SOURCES[host].own_ids:
@@ -446,7 +483,8 @@ class Held:
                                               set()).add(planned_id(request))
         live = (received for (session_id, request), (_, _, received, _) in adds.items()
                 if SOURCES[host].live and not imports_own(session_id, request))
-        return cls(keys[True], keys[False], unread, min(live, default=None), people, ends)
+        return cls(keys[True], keys[False], unread, min(live, default=None), people,
+                   frozenset(sessions), _by_first_exchange(openings))
 
 
 def holds(adds: HeldBy, said: Set[SaidKey], without: str) -> bool:
@@ -508,13 +546,16 @@ class Plan:
     truncated: int = 0
     chars: int = 0
     skipped: dict[str, int] = field(default_factory=dict[str, int])
+    word_matches: int = 0
     unreadable: dict[str, int] = field(default_factory=dict[str, int])
     projects: dict[str, list[int]] = field(default_factory=dict[str, list[int]])
     listed: list[dict[str, object]] = field(default_factory=list[dict[str, object]])
     found: bool = False
 
-    def skip(self, reason: str, count: int = 1) -> None:
+    def skip(self, reason: str, count: int = 1, *, turn: Turn | None = None) -> None:
         self.skipped[reason] = self.skipped.get(reason, 0) + count
+        if reason in ("duplicate", "already_imported") and isinstance(turn, chat_import.FileTurn):
+            self.word_matches += turn.words_only
 
 
 def _matches(project: str | None, filters: Sequence[str]) -> bool:
@@ -535,6 +576,7 @@ def session_adds(session: Session, request: PlanRequest, *, keep: bool, done: se
                  only: frozenset[str] | None = None, assistant: bool = True,
                  seen: set[str] | None = None, forgotten: bool = False,
                  keys: list[list[str]] | None = None, held: Held = HOLDS_NOTHING, life: int = 0,
+                 conversation_id: str | None = None,
                  ) -> list[tuple[list[Turn], list[dict[str, object]]]]:
     """The batches of one session to send, each with its messages, counting into ``plan``.
 
@@ -542,6 +584,7 @@ def session_adds(session: Session, request: PlanRequest, *, keep: bool, done: se
     the ledger and the live cutoff, which the plan already applied. ``keys`` receives, for
     each batch, the host's turn id of each message (``x-quotemem-turns``). ``held``: what the
     store holds; a turn with a message in it stays out. ``life``: as `request_id`'s.
+    ``conversation_id``: the source conversation shared by all participants of the session.
     """
     source = SOURCES[session.host]
     sid = _session_id(session)
@@ -577,7 +620,7 @@ def session_adds(session: Session, request: PlanRequest, *, keep: bool, done: se
                 reason = "in_progress"
             if reason is not None:
                 if plan is not None:
-                    plan.skip(reason)
+                    plan.skip(reason, turn=turn)
                 continue
         wired = wire_turn(turn, question=asked, keep=keep, assistant=assistant,
                           commands=source.commands, before=before,
@@ -592,7 +635,7 @@ def session_adds(session: Session, request: PlanRequest, *, keep: bool, done: se
         without = _planned_id(source, sid, beside, life) if beside else ""
         if holds(held.withheld, said, without):
             if plan is not None:
-                plan.skip("already_imported")
+                plan.skip("already_imported", turn=turn)
             continue
         if holds(held.whole, said, without):
             known.add(turn.key)
@@ -605,7 +648,8 @@ def session_adds(session: Session, request: PlanRequest, *, keep: bool, done: se
             else:
                 message.update(role="assistant", speaker=turn.speaker, source_participant={
                     "schema_version": 1, "namespace": CHAT_FILE.key,
-                    "conversation_id": session.session_id, "participant_id": turn.participant})
+                    "conversation_id": conversation_id or session.session_id,
+                    "participant_id": turn.participant})
         cells.setdefault(batch, []).append((turn, wired))
     batches: list[tuple[list[Turn], list[dict[str, object]]]] = []
     for cell in (cells[key] for key in sorted(cells)):
@@ -617,10 +661,11 @@ def session_adds(session: Session, request: PlanRequest, *, keep: bool, done: se
         for group in groups:
             if known and _planned_id(source, sid, [turn for turn, _ in group], life
                                      ) not in held.unread:
-                left = [entry for entry in group if entry[0].key not in known]
-                if plan is not None and len(left) < len(group):
-                    plan.skip("already_imported", len(group) - len(left))
-                group = left
+                if plan is not None:
+                    for turn, _ in group:
+                        if turn.key in known:
+                            plan.skip("already_imported", turn=turn)
+                group = [entry for entry in group if entry[0].key not in known]
             if not group:
                 continue
             batches.append(([turn for turn, _ in group],
@@ -644,50 +689,77 @@ class _Known:
     speakers of one chat.
 
     Attributes:
-        met: The sessions of which the store or the ledger holds a message.
-        begins: The first time in each session.
+        met: The file and session pairs with a turn in the store or the ledger.
         people: The participant that a speaker of a session is, by the one that the file gives.
+        conversations: The source conversation of a session, when established by held turns.
     """
 
     NAME_WORTH: Final = 2
 
     def __init__(self, held: Held, done: Set[str], sessions: Iterable[Session]) -> None:
-        self.met: set[str] = set()
-        self.begins: dict[str, int] = {}
+        self.met: set[tuple[int, str]] = set()
         self.people: dict[tuple[str, str], str] = {}
         # A participant without a name is named after his first message.
         named = {one.participant for one in held.people.values()} - held.people.keys()
         names: dict[tuple[str, str | None], set[str]] = defaultdict(set)
+        stored: dict[str, set[str]] = defaultdict(set)
         for one in held.people.values():
             names[one.session_id, one.name].add(one.participant)
+            stored[one.session_id].add(one.conversation_id)
+        adopted = {sid for sid, ids in stored.items()
+                   if sid.removeprefix(chat_import.PEOPLE_PREFIX) not in ids}
         votes: dict[tuple[str, str], Counter[str]] = {}
         shown: dict[tuple[str, str], str] = {}
         where: dict[str, set[str]] = defaultdict(set)
+        first: dict[tuple[str, str], str] = {}
+        repeated: set[tuple[str, str]] = set()
         for session in sessions:
             sid = _session_id(session)
             for turn in session.turns:
-                if (at := turn.users[0].time_ms) is not None:
-                    self.begins[sid] = min(self.begins.get(sid, at), at)
                 if (key := (turn.key, 0, 0)) in held.whole or key in held.withheld \
                         or turn_hash(session.host, sid, turn.key) in done:
-                    self.met.add(sid)
+                    self.met.add((cast(chat_import.FileTurn, turn).part, sid))
                 if isinstance(turn, chat_import.PersonTurn) and turn.speaker is not None:
                     shown[who := (sid, turn.participant)] = turn.speaker
                     said = votes.setdefault(who, Counter())
                     if one := held.people.get(turn.key):
                         said[one.participant] += 1
                         where[sid].add(one.session_id)
+                        if sid not in stored or sid in adopted:
+                            words = turn.words_key()
+                            if first.setdefault(who, words) != words:
+                                repeated.add(who)
         alike = {(sid, own): {own} if own in named else {
             one for held_in in where[sid] for one in names[held_in, name]}
             for (sid, own), name in shown.items()}
+        # Only the messages can establish a shared conversation. Count them before the names.
+        matched = {who: next(iter(said)) for who, said in votes.items()
+                   if who in repeated and len(said) == 1}
         for who, those in alike.items():
             votes[who].update(dict.fromkeys(those, self.NAME_WORTH))
+            sid, own = who
+            if sid in adopted:
+                # A continuation of an adopted session can bring another speaker.
+                # One shared line in the original conversation cannot identify them.
+                local = names[sid, shown[who]]
+                if who not in matched and not local:
+                    votes[who].clear()
+                    if own in held.people:
+                        self.people[who] = sha16(["another", own])
         taken: set[tuple[str, str]] = set()
         for _, _, who, one in sorted(((-count, one not in alike[who], who, one) for who, said in
                                       votes.items() for one, count in said.items())):
             if who not in self.people and (who[0], one) not in taken:
                 self.people[who] = one
                 taken.add((who[0], one))
+        # Each returning speaker needs two distinct turns in the same conversation.
+        adopt = {sid for sid, _ in matched} - stored.keys()
+        for who, said in votes.items():
+            if said and (who not in matched or matched[who] != self.people.get(who)):
+                adopt.discard(who[0])
+        for sid in adopt:
+            stored[sid] = {conversation for seen in where[sid] for conversation in stored[seen]}
+        self.conversations = {sid: next(iter(ids)) for sid, ids in stored.items() if len(ids) == 1}
         for sid, own in votes.keys() - self.people.keys():
             self.people[sid, own] = own if (sid, own) not in taken else sha16(["another", own])
 
@@ -710,14 +782,12 @@ class _Planner:
         held: As `session_adds`'s, and ``life`` as `request_id`'s.
         write: Keeps the messages of an Add and the turn id of each; the place it returns
             stands for the file they are read from again.
-        sessions: All that the files hold, for a source whose turns name themselves.
     """
 
     def __init__(self, request: PlanRequest, *, keep: bool, done: set[str], now_ms: int,
                  assistant: bool = True, live_from: LiveFrom = lambda _session: None,
                  held: Held = HOLDS_NOTHING, life: int = 0,
-                 write: Callable[[Mapping[str, object]], str] | None = None,
-                 sessions: Iterable[Session] = ()) -> None:
+                 write: Callable[[Mapping[str, object]], str] | None = None) -> None:
         self.plan = Plan(request)
         self.source = SOURCES[request.host]
         self.keep = keep
@@ -730,19 +800,53 @@ class _Planner:
         self.write = write
         self.seen: set[str] = set()
         self.listed: dict[str, dict[str, object]] = {}
-        self.known = _Known(held, done, sessions if held.ends else ())
+        self.combined_chats = 0
+        self.joined_by_id: set[str] = set()
+        self.known = _Known(held, done, ())
+        self.session_ids: dict[int, str] = {}
 
-    def strangers(self, *, new_form: bool) -> int:
-        """The sessions with something to import under whose names the store holds others,
-        without one message of theirs in the files. Two programs may number their chats alike,
-        or one chat's messages have other ids or times than before. In files of a form that was
-        read before they count as none when all of them begin after all of those in the store:
-        such a file may hold what was said since the last one."""
-        there = {add.session_id for add in self.plan.adds
-                 if add.session_id in self.held.ends} - self.known.met
-        since = min((self.known.begins.get(sid, math.inf) for sid in there), default=0)
-        later = since >= max((self.held.ends[sid] for sid in there), default=0)
-        return 0 if later and not new_form else len(there)
+    def learn(self, look: chat_import.Look, *, explicit: bool) -> bool:
+        """Compare both openings of an undated chat. Return whether to reverse it."""
+        reading = look.found.reading
+        compare = bool(self.held.openings and look.found.undated) and (
+            reading.newest_first or look.found.messages <= MAX_BRANCHED)
+        if not compare and not self.held.sessions:
+            return False
+        matched: dict[int, tuple[int, bool]] = {}
+
+        def consider(talk: int, newest: bool, saved: _Opening, width: int) -> None:
+            best = matched.get(talk, (0, newest))[0]
+            if not width or width < best:
+                return
+            if width == best:
+                previous = self.session_ids[talk]
+                if previous != saved.session_id and self.live_from(
+                        CHAT_FILE.session_prefix + previous) == "forgotten_conversation":
+                    return
+            matched[talk] = width, newest
+            self.session_ids[talk] = saved.session_id
+
+        def sessions(newest: bool) -> Iterator[Session]:
+            found = replace(look.found, reading=replace(reading, newest_first=newest))
+            trial = replace(look, found=found, skipped=chat_import.Skipped())
+            for session in trial.sessions(None, sys.maxsize):
+                first = cast(chat_import.FileTurn, session.turns[0])
+                if compare and (proof := chat_import.opening_of(session.turns)):
+                    key = proof[:chat_import.DIGEST_CHARS]
+                    for saved in self.held.openings.get(key, ()):
+                        consider(first.talk, newest, saved, saved.match(proof))
+                session.session_id = self.session_ids.get(first.talk, session.session_id)
+                yield session
+
+        # Look at the other end first. Even an explicit order keeps a known session ID.
+        other = (_Known(self.held, self.done, sessions(not reading.newest_first))
+                 if compare else None)
+        self.known = _Known(self.held, self.done, sessions(reading.newest_first))
+        if other is None or explicit or not matched or any(
+                newest == reading.newest_first for _, newest in matched.values()):
+            return False
+        self.known = other
+        return True
 
     def add(self, session: Session) -> None:
         """Plan one session, or a further piece of the one before."""
@@ -761,7 +865,8 @@ class _Planner:
                                live_since=min(cutoffs) if cutoffs else None, now_ms=self.now_ms,
                                plan=None if excluded else plan, assistant=self.assistant,
                                seen=self.seen, forgotten=start == "forgotten_conversation",
-                               keys=keys, held=self.held, life=self.life)
+                               keys=keys, held=self.held, life=self.life,
+                               conversation_id=self.known.conversations.get(sid))
         if not batches:
             return
         turns = sum(len(turns) for turns, _ in batches)
@@ -781,9 +886,17 @@ class _Planner:
         if excluded:
             plan.skip("excluded", turns)
             return
-        self.seen.update(turn_hash(session.host, sid, turn.key) for turns_of, _ in batches
-                         for turn in turns_of)
+        entry = self.listed[sid]
         for (turns_of, messages), said in zip(batches, keys, strict=True):
+            for turn in turns_of:
+                self.seen.add(turn_hash(session.host, sid, turn.key))
+                if isinstance(turn, chat_import.FileTurn):
+                    if sid in self.held.sessions and (turn.part, sid) not in self.known.met:
+                        self.joined_by_id.add(sid)
+                    first = entry.setdefault("_part", turn.part)
+                    if first is not None and first != turn.part:
+                        entry["_part"] = None
+                        self.combined_chats += 1
             chars = sum(len(str(message["content"])) for message in messages)
             plan.messages += len(messages)
             plan.chars += chars
@@ -806,6 +919,8 @@ class _Planner:
         plan.adds.sort(key=lambda add: (add.at_ms is None, add.at_ms or 0))
         plan.listed = sorted(self.listed.values(), key=lambda row: cast(int, row["last_ms"] or 0),
                              reverse=True)
+        for row in plan.listed:
+            row.pop("_part", None)
         return plan
 
 
@@ -1110,8 +1225,12 @@ class ServicePort(Protocol):
         ...
 
     def holds_add(self, user_id: str, session_id: str, request_id: str) -> bool:
-        """Whether the store holds an Add under these ids, also one it has yet to read,
-        whatever its words."""
+        """Whether the store holds this exact Add, including one still being read."""
+        ...
+
+    async def add_result(self, user_id: str, session_id: str, request_id: str,
+                         ) -> tuple[dict[str, object] | None, dict[str, str]]:
+        """The visible report and headers. None means try again, an empty report ends the read."""
         ...
 
     def prices(self) -> Prices:
@@ -1155,7 +1274,7 @@ class HistoryImports:
         self._sessions: dict[str, tuple[int, Session]] = {}
         self._turns: dict[str, list[str]] = {}
         """The host turn id of each message of an Add about to be sent (`body_of`)."""
-        self._last_live_ms = 0
+        self._turn = ServiceTurn(BACKGROUND_SECONDS, quiet=LIVE_QUIET_MS / 1000)
         self.log: Callable[[dict[str, object]], None] = lambda _line: None
         self.store.transact(self._end_unmeant)
         self.store.transact(lambda db: db.execute(
@@ -1245,9 +1364,12 @@ class HistoryImports:
         """The preview of chat files. While a question is open that decides what is imported,
         it says what was understood and has no ``preview_id``; so does a refusal that comes after
         the files were understood."""
-        answers = chat_import.Answers.of(request)
+        answers = chat_import.Answers.of(request, interactive=True)
         with _understood() as found, chat_import.refused(), self.chats.reading(
-                request.get("upload_id")) as (upload, files), ChatParts(files) as parts:
+                request.get("upload_id")) as (upload, files), ChatParts(
+                    files, no_header=answers.no_header) as parts:
+            if parts.csv:
+                found["csv"] = True
             user = self.port.user_of(_named_user(request) or DATASET + chat_import.dataset_for(
                 parts, answers.encoding, files[0].name))
             life, before = self._life(user), [*map(reading_of, self._readings(user))]
@@ -1265,15 +1387,23 @@ class HistoryImports:
             plan_request = self.plan_request(request, source, user, newest)
             job_id = f"imp-{secrets.token_hex(8)}"
             with self.chats.adds(job_id) as adds:
-                planner = self._planner(request, plan_request, life, adds.write, replace(
-                    look, skipped=chat_import.Skipped()).sessions(None, sys.maxsize))
+                planner = self._planner(request, plan_request, life, adds.write)
+                if planner.learn(look, explicit=answers.choices.newest_first is not None):
+                    reverse = not look.found.reading.newest_first
+                    choices = replace(answers.choices, newest_first=reverse)
+                    look = chat_import.look(parts, replace(answers, choices=choices), before,
+                                            now_ms=look.now_ms)
+                    found["chat"] = look.document()
                 planner.plan.found = True
                 for session in look.sessions(
                         plan_request.since_ms, plan_request.until_ms,
-                        include_undated=plan_request.include_undated):
+                        include_undated=plan_request.include_undated,
+                        leaves_out=plan_request.leaves_out, session_ids=planner.session_ids):
                     planner.add(session)
                 found["outside_chats"] = look.skipped.outside_chats
-                found["strangers"] = planner.strangers(new_form=look.new_form(before))
+                found["joined_by_id"] = len(planner.joined_by_id)
+                found["combined_chats"] = planner.combined_chats
+                found["word_matches"] = planner.plan.word_matches + look.skipped.word_matches
                 found["undated_only"] = look.found.since_ms is None
                 for reason in ("out_of_range", "duplicate"):
                     if count := getattr(look.skipped, reason):
@@ -1286,8 +1416,7 @@ class HistoryImports:
             return document
 
     def _planner(self, request: Mapping[str, object], plan_request: PlanRequest, life: int,
-                 write: Callable[[Mapping[str, object]], str] | None = None,
-                 sessions: Iterable[Session] = ()) -> _Planner:
+                 write: Callable[[Mapping[str, object]], str] | None = None) -> _Planner:
         host, user = plan_request.host, plan_request.user_id
         self.store.read(lambda db: _refuse_second(db, host, user))
         done = set(self.store.read(lambda db: [row[0] for row in db.execute(
@@ -1301,7 +1430,7 @@ class HistoryImports:
                         assistant=_saves_replies(request),
                         live_from=lambda session: _live_start(self.port, user, session),
                         held=Held.of(host, self.port.held_adds(user, host), unread), life=life,
-                        write=write, sessions=sessions)
+                        write=write)
 
     def _offer(self, job_id: str, planner: _Planner, found: Mapping[str, object],
                replaces: str | None = None) -> dict[str, object]:
@@ -1676,11 +1805,14 @@ class HistoryImports:
 
     async def _gate(self, job_id: str, keep: bool, sleep: Sleep, *, settling: bool = False,
                     ) -> bool:
-        """Wait until an import Add may go: serving, no live Add for `LIVE_QUIET_MS` and the
-        day's share left. False when the job is no longer running (or, ``settling``, no longer
+        """Wait for service, a turn beside live Adds and the day's remaining share.
+
+        False when the job is no longer running (or, ``settling``, no longer
         paused or cancelled). A job that was planned under another privacy setting (``keep``)
         ends here, also while it waits: it is previewed again."""
         allowed = ("paused", "cancelled") if settling else ("running",)
+        quiet_ms = 0
+        checked = self.clock_ms()
         while True:
             if self._state_of(job_id) not in allowed:
                 return False
@@ -1688,20 +1820,24 @@ class HistoryImports:
                 await asyncio.to_thread(self._fail, job_id, "secrets_setting_changed")
                 return False
             now = self.clock_ms()
-            if not self.port.serving():
+            serving = self.port.serving()
+            busy = serving and self.port.live_adds() > 0
+            # An idle observation counts at most one poll, even just after a live save.
+            if serving and not busy:
+                quiet_ms += min(LIVE_POLL_MS, max(0, now - checked))
+            checked = now
+            if not serving:
                 wait = "service_starting"
-            elif self.port.live_adds() > 0:
-                self._last_live_ms = now
-                wait = "live_turns"
-            elif now - self._last_live_ms < LIVE_QUIET_MS:
+            elif self._turn.defer(busy, now / 1000) and (busy or quiet_ms < LIVE_QUIET_MS):
                 wait = "live_turns"
             elif (spend := self.port.spend()) is not None and _over_share(spend):
+                quiet_ms = 0
                 wait = "daily_share"
             else:
                 self._set_wait(job_id, None)
                 return True
             self._set_wait(job_id, wait)
-            await sleep(0.5 if wait != "daily_share" else 60)
+            await sleep(LIVE_POLL_MS / 1000 if wait != "daily_share" else 60)
 
     def add_ended(self) -> None:
         """A completion thread wakes the importer once no other Add is in flight."""
@@ -1729,7 +1865,7 @@ class HistoryImports:
                 if running == 0:
                     return True
                 if running > 1:
-                    self._last_live_ms = self.clock_ms()
+                    self._turn.defer(True, self.clock_ms() / 1000)
             return False
 
         waiting: asyncio.Future[None] = asyncio.get_running_loop().create_future()
@@ -1783,12 +1919,34 @@ class HistoryImports:
                 return 504, {"code": "import_timeout"}, {}, True
             polls += 1
             hint = _retry_after(answer_headers)
-            pause = min(60.0, hint) if hint is not None else min(3.0, 2.0 ** min(polls, 2))
+            pause = min(60.0, _poll_delay(polls, hint))
             if untold or ended or hint is not None:
                 await sleep(pause)
                 ended = False
             else:
                 ended = await self._ended(sleep, pause)
+
+    async def _read_result(self, job_id: str, user: str, session: str, request: str,
+                           sleep: Sleep) -> dict[str, object]:
+        """Read a confirmed Add without submitting it again, even when its result is busy."""
+        until = self.clock_ms() + UNTOLD_LIMIT_MS
+        for attempt in range(1, MAX_TRIES + 1):
+            try:
+                report, headers = await self.port.add_result(user, session, request)
+            except Exception as error:  # noqa: BLE001 - the Add is already stored
+                service_log.hidden(error)
+                report, headers = None, {}
+            if report is not None:
+                return report
+            if attempt == MAX_TRIES or self._state_of(job_id) != "running":
+                break
+            delay = _poll_delay(attempt, _retry_after(headers))
+            if self.clock_ms() + delay * 1000 > until:
+                break
+            await sleep(delay)
+            if self.clock_ms() > until or self._state_of(job_id) != "running":
+                break
+        return {}
 
     async def run_once(self, sleep: Sleep) -> bool:
         """Send the next Add of a running job; False when there is none."""
@@ -1821,8 +1979,14 @@ class HistoryImports:
             await asyncio.to_thread(self._settle, job_id, host, user, item, "skipped",
                                     {"reason": "changed"}, None)
             return True
-        if not await asyncio.to_thread(self._mark_sent, job_id, seq):
+        # Rebuilding a large Add can outlast the gap between live saves.
+        if self.port.live_adds() and self._turn.defer(True, self.clock_ms() / 1000):
+            self._turns.pop(cast(str, item["request_id"]), None)
             return True
+        if not await asyncio.to_thread(self._mark_sent, job_id, seq):
+            self._turns.pop(cast(str, item["request_id"]), None)
+            return True
+        self._turn = ServiceTurn(BACKGROUND_SECONDS, quiet=LIVE_QUIET_MS / 1000)
         software = cast(dict[str, object], item["preview"]).get("software")
         before, sent_ms = self.port.usage(), self.clock_ms()
         status, document, headers, taken = await self._send(
@@ -1842,14 +2006,9 @@ class HistoryImports:
         agent = cast(dict[str, object], report) if isinstance(report, dict) else {}
         erased = status == 200 and agent.get("status") == "deleted"
         if status == 200 and not erased:
-            reasons = agent.get("reasons")
-            count = (cast(dict[str, object], reasons).get("possible_restatement")
-                     if isinstance(reasons, dict) else None)
-            held = count if type(count) is int else 0
-            added = agent.get("added")
-            await asyncio.to_thread(self._settle, job_id, host, user, item, "stored", {
-                "status": 200, "held": held, "memories": added if isinstance(added, int) else 0},
-                used, seconds if first else None)
+            await asyncio.to_thread(self._settle, job_id, host, user, item, "stored",
+                                    {"status": 200, **_counts(agent)}, used,
+                                    seconds if first else None)
         elif status == 429:
             # The service does not take or finish it now: that can last a day (a reached cap, a
             # provider that is out) and says nothing of the Add, so the answer uses up no try.
@@ -1869,12 +2028,12 @@ class HistoryImports:
             await asyncio.to_thread(self._settle, job_id, host, user, item, "skipped",
                                     {"reason": "forgotten_conversation"}, used)
         elif status == 422 and code == "operation_conflict" and await asyncio.to_thread(
-                self.port.holds_add, user, session_id,
-                cast(str, item["request_id"])):
-            # The id names the turns: they are stored, in the words they had when it was first
-            # sent. The setting that takes values out, or the tool's file, changed since.
+                self.port.holds_add, user, session_id, cast(str, item["request_id"])):
+            # The turn ids survive a change in the file or its privacy setting.
+            saved = await self._read_result(job_id, user, session_id,
+                                            cast(str, item["request_id"]), sleep)
             await asyncio.to_thread(self._settle, job_id, host, user, item, "stored",
-                                    {"status": status, "code": code}, used)
+                                    {"status": status, "code": code, **_counts(saved)}, used)
         elif erased or status == 422 and code == "operation_conflict":
             # Nothing is stored under this id (a forget or a change committed while it was
             # admitted, an acknowledgement that expired, or an erasure of the user, which a
@@ -1901,11 +2060,11 @@ class HistoryImports:
             (rotated, job_id, item["seq"])))
 
     def _mark_sent(self, job_id: str, seq: int) -> bool:
-        """Only a running job can start a new Add."""
+        """A picked item can be skipped by a conversation cut while it waits."""
         return self.store.transact(lambda db: db.execute(
             "UPDATE import_item SET state='sent', tries=tries+1 WHERE job_id=? AND seq=? "
-            "AND (state='sent' OR EXISTS (SELECT 1 FROM import_job "
-            "WHERE import_job.job_id=import_item.job_id AND state='running'))",
+            "AND (state='sent' OR (state='pending' AND EXISTS (SELECT 1 FROM import_job "
+            "WHERE import_job.job_id=import_item.job_id AND state='running')))",
             (job_id, seq)).rowcount) == 1
 
     def _send_later(self, job_id: str, seq: int) -> None:
@@ -1924,26 +2083,67 @@ class HistoryImports:
             "UPDATE import_job SET state='failed', error=?, finished_ms=?, updated_ms=? "
             "WHERE job_id=?", (error, now, now, job_id)))
 
+    def forget_conversation(self, user: str, lookup: Callable[[], str | None]) -> None:
+        """Apply a proved conversation cut to unsent turns of already confirmed jobs."""
+        jobs = self.store.read(lambda db: db.execute(
+            "SELECT job_id, host FROM import_job WHERE user_id=? AND state IN ('running','paused')",
+            (user,)).fetchall())
+        if not jobs or (session := lookup()) is None:
+            return
+
+        def first(db: sqlite3.Connection, job: str, name: str, after: int,
+                  ) -> tuple[int, str] | None:
+            return db.execute(
+                "SELECT i.seq, i.turn_keys FROM import_item i JOIN import_job j USING(job_id) "
+                "WHERE job_id=? AND i.seq>? AND i.session_id=? AND i.state='pending' "
+                "AND j.state IN ('running','paused') ORDER BY i.seq LIMIT 1",
+                (job, after, name)).fetchone()
+
+        for job_id, host in jobs:
+            for name in _session_names(session):
+                after = -1
+                while row := self.store.read(partial(first, job=job_id, name=name, after=after)):
+                    after = row[0]
+                    item = {"seq": after, "turn_keys": json.loads(row[1]), "session_id": name}
+                    self._settle(job_id, host, user, item, "skipped",
+                                 {"reason": "forgotten_conversation"}, None, pending_only=True)
+
     def _settle(self, job_id: str, host: str, user: str, item: Mapping[str, object],
                 state: ItemState, outcome: dict[str, object],
-                used: Mapping[str, int] | None, seconds: float | None = None) -> None:
-        """Note how an Add ended. ``seconds``: what it took, when it was stored at the first
-        try."""
+                used: Mapping[str, int] | None, seconds: float | None = None,
+                *, pending_only: bool = False) -> None:
+        """Record an outcome once. Only the sender can settle an Add in flight."""
         now, model = self.clock_ms(), self.port.prices().chat_model
-        keys = cast(list[str], item["turn_keys"])
         session = cast(str, item["session_id"])
 
         def settle(db: sqlite3.Connection) -> None:
-            row = db.execute("SELECT totals FROM import_job WHERE job_id=?",
-                             (job_id,)).fetchone()
-            if row is None:
-                return  # The job ended with its user, and so did the ledger.
-            db.execute("UPDATE import_item SET state=?, outcome=? WHERE job_id=? AND seq=?",
-                       (state, json.dumps(outcome, sort_keys=True), job_id, item["seq"]))
+            row = db.execute(
+                "SELECT j.totals, j.state, i.state FROM import_job j JOIN import_item i "
+                "ON j.job_id=i.job_id WHERE j.job_id=? AND i.seq=?",
+                (job_id, item["seq"])).fetchone()
+            if row is None or row[2] not in ("pending", "sent"):
+                return
+            if pending_only and (row[1] not in ACTIVE or row[2] != "pending"):
+                return
+            keys = list(cast(list[str], item["turn_keys"]))
+            batch = [cast(int, item["seq"])]
+            forgotten = outcome.get("reason") == "forgotten_conversation"
+            if forgotten and row[1] in ACTIVE:
+                # A session tombstone covers unsent turns without opening their files.
+                for seq, pending in db.execute(
+                    "SELECT seq, turn_keys FROM import_item WHERE job_id=? AND seq>? "
+                    "AND seq<? AND session_id=? AND state='pending'",
+                    (job_id, batch[0], batch[0] + SKIP_PAGE, session),
+                ):
+                    batch.append(seq)
+                    keys.extend(json.loads(pending))
+            encoded = json.dumps(outcome, sort_keys=True)
+            db.executemany("UPDATE import_item SET state=?, outcome=? WHERE job_id=? AND seq=?",
+                           ((state, encoded, job_id, seq) for seq in batch))
             totals = cast(dict[str, object], json.loads(row[0]))
             totals["held"] = (cast(int, totals.get("held", 0))
                               + cast(int, outcome.get("held", 0)))
-            totals["adds_done"] = cast(int, totals["adds_done"]) + 1
+            totals["adds_done"] = cast(int, totals["adds_done"]) + len(batch)
             if state == "stored":
                 totals["turns_stored"] = cast(int, totals["turns_stored"]) + len(keys)
                 totals["memories"] = cast(int, totals["memories"]) + cast(
@@ -1977,10 +2177,12 @@ class HistoryImports:
             db.execute("UPDATE import_job SET totals=?, updated_ms=? WHERE job_id=?",
                        (json.dumps(totals, sort_keys=True), now, job_id))
             # A turn that was no longer there was not sent; it can come in when it is back.
-            if state == "stored" or outcome.get("reason") == "forgotten_conversation":
+            if state == "stored" or forgotten:
                 db.executemany("INSERT OR IGNORE INTO import_turn VALUES (?,?,?,?)",
                                [(host, user, turn_hash(host, session, key), now)
                                 for key in keys])
+            if pending_only and row[1] == "running" and totals["adds_done"] == totals["adds"]:
+                _finish(db, job_id, host, user, now)
 
         self.store.transact(settle)
 
@@ -2037,22 +2239,34 @@ class HistoryImports:
                 waiting.cancel()
 
 
+def _counts(agent: Mapping[str, object]) -> dict[str, int]:
+    """Count what the report shows for a new or recovered Add."""
+    reasons = agent.get("reasons")
+    count = (cast(dict[str, object], reasons).get("possible_restatement")
+             if isinstance(reasons, dict) else None)
+    added = agent.get("added")
+    return {"held": count if type(count) is int else 0,
+            "memories": added if type(added) is int else 0}
+
+
 def _untold(answer: Mapping[str, object]) -> bool:
     """Whether the answer of a stored Add says that what it did cannot be read now."""
     report = answer.get("agent")
     return isinstance(report, dict) and "added" in report and report["added"] is None
 
 
-def _live_start(port: ServicePort, user: str, session_id: str,
-                ) -> int | Literal["forgotten_conversation"] | None:
-    """`ServicePort.live_session_start` of a conversation. One of a chat file is stored under
-    the prefix of who is said to speak in it, which another answer changes: it is forgotten
-    when it was forgotten under any."""
-    names = [session_id]
+def _session_names(session_id: str) -> list[str]:
+    """Chat files can name the same conversation under different speaker assignments."""
     for prefix in CHAT_PREFIXES:
         if session_id.startswith(prefix):
-            names = [one + session_id.removeprefix(prefix) for one in CHAT_PREFIXES]
-    starts = [start for name in names
+            return [one + session_id.removeprefix(prefix) for one in CHAT_PREFIXES]
+    return [session_id]
+
+
+def _live_start(port: ServicePort, user: str, session_id: str,
+                ) -> int | Literal["forgotten_conversation"] | None:
+    """A conversation is forgotten when it was forgotten under any speaker assignment."""
+    starts = [start for name in _session_names(session_id)
               if (start := port.live_session_start(user, name)) is not None]
     return "forgotten_conversation" if "forgotten_conversation" in starts else min(
         (start for start in starts if isinstance(start, int)), default=None)
@@ -2132,6 +2346,11 @@ def _rest(counts: Mapping[str, Any], prices: Prices, measured: Measured) -> dict
     adds, done = int(counts["adds"]), int(counts["adds_done"])
     left = max(0, adds - done)
     return estimate(left, int(counts.get("chars", 0)) * left // max(1, adds), prices, measured)
+
+
+def _poll_delay(attempt: int, hint: float | None) -> float:
+    """Seconds until the next result check."""
+    return hint if hint is not None else 2.0 if attempt == 1 else 3.0
 
 
 def _retry_after(headers: Mapping[str, str]) -> float | None:

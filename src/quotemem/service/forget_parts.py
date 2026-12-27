@@ -33,6 +33,7 @@ from quotemem.core.forget_cut import (
     optional_details,
     parallel_parts,
     quoted_companion,
+    repeated_activity,
     repeated_objects,
     retained_support,
     shared_clause_choice,
@@ -237,6 +238,13 @@ def one_reading() -> Iterator[None]:
         _READ.reset(token)
 
 
+def _page_text(offered: Sequence[tuple[str, Source]]) -> str:
+    return json.dumps(
+        {"candidates": [dict(id=handle, statement=source.statement,
+                             quotes=[q for _, q in source.quotes]) for handle, source in offered]},
+        ensure_ascii=False, separators=(",", ":"))
+
+
 def split(sources: Sequence[Source], *, send: Send | None, vote: int = 1) -> Split:
     """Ask once for one bounded page. Never send internal keys or the request.
 
@@ -249,20 +257,7 @@ def split(sources: Sequence[Source], *, send: Send | None, vote: int = 1) -> Spl
     offered = tuple(pair for pair in pairs if _offered(pair[1]))[:MAX_ROWS]
     if send is None or not offered:
         return Split(tuple(whole(s, h) for h, s in pairs), 0, 0, 0)
-    message = json.dumps(
-        {
-            "candidates": [
-                {
-                    "id": handle,
-                    "statement": source.statement,
-                    "quotes": [q for _, q in source.quotes],
-                }
-                for handle, source in offered
-            ]
-        },
-        ensure_ascii=False,
-        separators=(",", ":"),
-    )
+    message = _page_text(offered)
     calls = 0
     reading = None
     budget = forget_thinking.budget_ms(_TIMEOUT_MS)
@@ -290,9 +285,11 @@ def split(sources: Sequence[Source], *, send: Send | None, vote: int = 1) -> Spl
                     itemized(source, row) for (_, source), row in zip(
                         offered, reading.rows, strict=True)]})
     elapsed = int(1000 * (monotonic() - started))
-    rows = ground(offered, reading if elapsed <= budget else None)
-    if (reading and elapsed <= budget
-            and [r.id for r in reading.rows] == [h for h, _ in offered]):
+    if (elapsed > budget or reading is not None
+            and [r.id for r in reading.rows] != [h for h, _ in offered]):
+        reading = None
+    rows = ground(offered, reading)
+    if reading is not None:
         rows = tuple(
             (parallel_parts(source, proposal) or retiled(source, proposal) or row)
             if row.parts[0].kind == WHOLE else row
@@ -300,15 +297,17 @@ def split(sources: Sequence[Source], *, send: Send | None, vote: int = 1) -> Spl
         )
     failed = sum(row.parts[0].kind == WHOLE for row in rows)
     if (turn := _READ.get()) is not None:
-        turn.update({_text_of(source): row for (_, source), row in zip(offered, rows, strict=True)
-                     if row.parts[0].kind != WHOLE})
+        for (_, source), row in zip(offered, rows, strict=True):
+            if row.parts[0].kind != WHOLE:
+                turn[_text_of(source)] = row
+            elif reading is not None:
+                turn.setdefault(_text_of(source), row)
     known = {h: row for (h, _), row in zip(offered, rows, strict=True)}
     result = tuple(known[h] if h in known else whole(s, h) for h, s in pairs)
     loose: dict[str, Parts] = {}
     alone: dict[str, Parts] = {}
     valued: set[str] = set()
-    if (reading and elapsed <= budget
-            and [r.id for r in reading.rows] == [h for h, _ in offered]):
+    if reading is not None:
         for (handle, source), proposal, row in zip(offered, reading.rows, rows, strict=True):
             if row.parts[0].kind == WHOLE and (offer := unplaced(source, handle, proposal)):
                 loose[source.memory_id] = offer
@@ -474,17 +473,61 @@ def cut_offers(
               if text)) for row in rows}
     turn = _READ.get() or {}
     read = {key: turn[text] for key, source in sources.items()
-            if (text := _text_of(source)) in turn}
-    read |= _read([source for key, source in sources.items()
-                   if key not in read and _offered(source)], send, 1)
+            if (text := _text_of(source)) in turn and turn[text].parts[0].kind != WHOLE}
+    pending = [source for key, source in sources.items() if key not in read and _offered(source)]
+    mirrors = _other_order(pending, turn)
+    read |= _read([*pending, *mirrors.values()], send, 1)
+    links = {key: read.pop(source.memory_id) for key, source in mirrors.items()}
     poor = [sources[key] for key, row in read.items() if row.parts[0].kind == WHOLE]
     apart = {source.memory_id for source in poor
              if in_another_script(source.statement, (text for _, text in source.quotes))}
     read |= _read([source for source in poor if source.memory_id not in apart], send, 2)
-    read |= {key: _unquoted(row) for key, row in _read(
-        [_by_itself(source) for source in poor if source.memory_id in apart], send, 2).items()}
+    for key, row in _read([_by_itself(source) for source in poor
+                           if source.memory_id in apart], send, 2).items():
+        read[key] = _aligned(sources[key], row, links.get(key)) or _unquoted(row)
     return tuple(offer for row in rows for offer in _smaller(
         row, sources[row.memory_id], read.get(row.memory_id), statements))
+
+
+def _other_order(pending: Sequence[Source], turn: Mapping[_Text, Parts]) -> dict[str, Source]:
+    """Use spare slots on a repeated bilingual page to read in the quote's word order."""
+    extra: dict[str, Source] = {}
+    for i, source in enumerate(pending):
+        if len(pending) + len(extra) >= MAX_ROWS:
+            break
+        if _text_of(source) not in turn or len(source.quotes) != 1:
+            continue
+        _, text = source.quotes[0]
+        if not in_another_script(source.statement, (text,)):
+            continue
+        other = replace(_by_itself(source), memory_id=f"quote:{i}", statement=text)
+        page = [*pending, *extra.values(), other]
+        if (all(s.memory_id != other.memory_id for s in pending)
+                and len(_page_text([(f"c{n}", s) for n, s in enumerate(page)]).encode())
+                <= _MAX_INPUT_BYTES):
+            extra[source.memory_id] = other
+    return extra
+
+
+def _aligned(source: Source, row: Parts, other: Parts | None) -> Parts | None:
+    """Bind the independent statement split to a complete reading of the original words."""
+    if (other is None or not other.sources or not row.sources
+            or other.parts[0].kind == WHOLE or row.parts[0].kind == WHOLE
+            or len(row.parts) != len(other.parts)):
+        return None
+    # Roles can move in translation. Repeated instances of one role must stay in order.
+    parts = sorted(row.parts, key=lambda p: p.kind)
+    links = sorted(other.parts, key=lambda p: p.kind)
+    pieces: list[dict[str, object]] = []
+    for part, link in zip(parts, links, strict=True):
+        required = part.id in row.required
+        if (link.quote is None or (link.kind, link.quoted, link.quoted_value)
+                != (part.kind, part.text, part.value) or (link.id in other.required) != required):
+            return None
+        pieces.append(dict(kind=part.kind, text=part.text, value=part.value, q=0,
+                           quoted=link.text, quoted_value=link.value, required=required))
+    reading = ReadingV1.model_validate(dict(id=row.parts[0].id.rsplit("p", 1)[0], parts=pieces))
+    return _grounded(source, reading)
 
 
 def _by_itself(source: Source) -> Source:
@@ -756,6 +799,8 @@ def _smaller(
 ) -> list[Offer]:
     """The smaller changes of one row: the companion a request leaves out of the person's own
     sentence when the reading missed it, else the details read, else what the statement names."""
+    if read:
+        read = repeated_activity(read, statements)
     if read and (row.names or any(p.kind == NUMBER for p in read.parts)):
         read = _joined_details(read, row, statements)
     found = [] if read is None else _cuts(read, source.quotes)
@@ -1178,6 +1223,35 @@ def combined(offers: Sequence[Offer], row: CandidateRow) -> Offer | None:
         row.quotes, row.quote_texts, strict=False) if text]
     offer = _cut(read, gone, quotes)
     return offer and replace(offer, details=tuple(places))
+
+
+def kept_member(offer: Offer, target: str, limit: str) -> tuple[int, int] | None:
+    """The one named exception to a cut of all other members of one quoted list."""
+    read = offer.assignment
+    if (read is None or not offer.after or len(offer.details) < 2
+            or len(read.sources) != 1 or len(clause_pieces(limit)) != 1):
+        return None
+    gone = set(offer.details)
+    named, kept = set(token_seq(target)), set(token_seq(limit))
+    for listed in enumerations(read):
+        places = [(p.start, p.end) for p in listed.parts]
+        words = listed.said.bounds.words
+        if (listed.cited is None or len(places) != len(gone) + 1 or not gone < set(places)
+                or words != listed.cited.bounds.words
+                or any(word != p.value.casefold() or word != p.quoted_value.casefold()
+                       for p, word in zip(listed.parts, words, strict=True))):
+            continue
+        index = next(i for i, place in enumerate(places) if place not in gone)
+        # Even part of a name can single out one item, as in "basil" for "sweet basil".
+        if any((named if i == index else named | kept).intersection(token_seq(word))
+               for i, word in enumerate(words)):
+            continue
+        word = words[index]
+        selected = {p.id for p in listed.parts if (p.start, p.end) in gone}
+        if (token_contained(word, limit) and token_contained(word, offer.after)
+                and offer.sources == listed.withheld(selected)):
+            return places[index]
+    return None
 
 
 def lending_lists(offers: Sequence[Offer]) -> frozenset[str]:

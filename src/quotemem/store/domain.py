@@ -120,7 +120,7 @@ class SourceDescriptorV1(StrictModel):
     how far the latest date of the part's Add was ahead of the server's receipt of that
     Add, set by the Writer when it orders the Add (never by a client): the sender's clock
     ran at least that far ahead, so `quotemem.core.relearn.told` reads the part's date
-    that much earlier. A message with neither has no descriptor.
+    that much earlier. Attribution and undated imports keep their original meaning on replay.
     """
 
     uri: Annotated[ShortText, OpaqueIdSpec("external")] | None = _absent()
@@ -133,6 +133,10 @@ class SourceDescriptorV1(StrictModel):
     byte_range: ByteRangeV1 | None = _absent()
     utc_offset_minutes: UtcOffsetMinutes | None = _absent()
     clock_ahead_ms: Annotated[int, Field(gt=0)] | None = _absent()
+    attributed: bool = Field(default=False, exclude_if=lambda value: not value)
+    undated_import: bool = Field(default=False, exclude_if=lambda value: not value)
+    after_write_ms: SystemTimestamp | None = _absent()
+    """Service time of a committed write observed before the user sent this note."""
     reviews: list[str] | None = _absent()
     """Authenticated refused user ranges attached only by journal replay."""
     forget_turn_binding: Annotated[ContentBindingDigest, OpaqueIdSpec("digest")] | None = _absent()

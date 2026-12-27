@@ -359,6 +359,7 @@ from quotemem.core.forget_state import (
 from quotemem.core.forgotten_names import (
     NEUTRAL,
     asked_name,
+    gives_name,
     naming_statement,
     tie_of,
     written_form,
@@ -393,7 +394,7 @@ from quotemem.core.recall_agent import (
     word_stem,
 )
 from quotemem.core.recall_corpora import sparse_terms
-from quotemem.core.relearn import Forgotten, Told, group_told
+from quotemem.core.relearn import Forgotten, Told, another_owner, group_told
 from quotemem.core.relearn import relearned as relearns
 from quotemem.core.relearn import told as told_quote
 from quotemem.core.retained_policy import read_released_extraction_config
@@ -457,6 +458,7 @@ from quotemem.ingestion.forget_requests import (
     lived_value,
     old_value,
     person_only,
+    points_back,
     request_reach,
     requested,
     tells_new,
@@ -847,6 +849,7 @@ class _Part:
     embedding_space: str = ""
     clock_ahead_ms: int = 0
     request_id: str = ""
+    after_write_ms: int | None = None
 
     @classmethod
     def of(cls, row: Mapping[str, object], *, arrived: bool = False) -> _Part:
@@ -860,7 +863,8 @@ class _Part:
         return cls(cast(str | None, row["role"]), observed, received,
                    cast(int, row["byte_start"]), cast(str, row["text"]),
                    tuple(cast(Sequence[float], row["embedding"])),
-                   cast(str, row["embedding_space"]), ahead, cast(str, row["request_id"]))
+                   cast(str, row["embedding_space"]), ahead, cast(str, row["request_id"]),
+                   descriptor.get("after_write_ms"))
 
 
 @dataclass(frozen=True)
@@ -2517,6 +2521,14 @@ def _reply_claim(
     return span.model_copy(update={
         "byte_start": span.byte_start + len(text[:start].encode()),
         "byte_end": span.byte_start + len(text[:stop].encode())}), tail
+
+
+def resolved_reference(words: str, statement: str, reading: ReadRequest | None) -> str:
+    """Carry the pick's target when the command leaves it in a previous message."""
+    previous = (reading is not None and reading.refers_back and reading.asked
+                and all(quote.source == "previous" for quote in reading.asked))
+    return statement if (previous or points_back(words)) and not token_contained(
+        statement, words) else ""
 
 
 def _voted_repeat(pick: ForgetPickV1, index: int) -> bool:
@@ -7545,14 +7557,31 @@ class StatementForget(StatementChat, StatementPrepare, StatementRescan, Statemen
         is the user's brother." and "Daniel is the user's colleague." of one entity): two
         people the extraction made one, whose facts no name rule can tell apart."""
         heads = self._heads(scope, [row.memory_id for row in self._memories(scope)])
-        ties: dict[str, list[frozenset[str]]] = {}
-        for snapshot in heads.values():
+        ties: dict[str, dict[str, frozenset[str]]] = {}
+        for mid, snapshot in heads.items():
             entities = _about(snapshot)
             if entities and (tie := _head_naming(snapshot)) is not None:
                 for entity in entities:
-                    ties.setdefault(entity, []).append(tie[0])
-        return frozenset(entity for entity, found in ties.items()
-                         if any(not first & second for first in found for second in found))
+                    ties.setdefault(entity, {})[mid] = tie[0]
+        uncertain: set[str] = set()
+        for entity, found in ties.items():
+            if not any(not a & b for a in found.values() for b in found.values()):
+                continue
+            # The owner can confirm different ties on the same person. A new tie
+            # outside that decision still requires clarification.
+            with self._writer.write_scope():
+                row = self._writer.get_row("entity", entity)
+                info = row.get("identity") if row else None
+                decisions = info.get("decisions") if info else None
+                if decisions and decisions[-1]["action"] == "merge":
+                    confirmed = {h["memory_id"] for h in decisions[-1]["heads"]
+                                 if h["memory_id"] in found and (
+                                     item := self._writer.get_row("item", h["memory_id"]))
+                                 and item["current_revision_id"] == h["revision_id"]}
+                    if found.keys() <= confirmed:
+                        continue
+            uncertain.add(entity)
+        return frozenset(uncertain)
 
     def _forgotten_names(self, scope: ScopeV1, given: Set[tuple[str, str]],
                          found: Set[tuple[str, str]], *, uncertain: bool,
@@ -8023,6 +8052,7 @@ class StatementForget(StatementChat, StatementPrepare, StatementRescan, Statemen
         vocabulary = _vocabulary(snapshot.statement for snapshot in heads.values())
         # What each entity's own memories quote: there its name goes wherever it shows.
         quoted_by: dict[str, list[QuoteSpanV1]] = {}
+        claims: dict[str, list[str]] = {}
         listed = {row.memory_id for row in rows}
         for row in (*rows, *self._rows(scope, [memory_id for memory_id in targets
                                                if memory_id not in listed])):
@@ -8032,6 +8062,7 @@ class StatementForget(StatementChat, StatementPrepare, StatementRescan, Statemen
             for entity in {snapshot.entity_id, *snapshot.about_entity_ids,
                            *(entry.entity_id for entry in given_naming(snapshot.naming))}:
                 quoted_by.setdefault(entity, []).extend(row.quotes)
+                claims.setdefault(entity, []).append(snapshot.statement)
         # The titles each entity's own memories give its name: the name after another title
         # is another person's ("Dr. Lee" beside "Prof. Lee", `_given_titles`).
         titled = _given_titles(heads.values(), [(entity, name) for entity, name, _ in wanted])
@@ -8063,6 +8094,12 @@ class StatementForget(StatementChat, StatementPrepare, StatementRescan, Statemen
                             continue  # A piece of a longer Han word ("芝麻汤圆"), no name.
                         titles = titled.get((entity, name), set())
                         if titles and (title := title_before(text, low)) and title not in titles:
+                            continue
+                        # An unquoted reply can give the same name to somebody else's object.
+                        if (not quoted and part["role"] == MESSAGE_ROLE_ASSISTANT
+                                and gives_name(text[:high], name) and len(clause_pieces(text)) == 1
+                                and another_owner(text, low, high,
+                                                  " ".join(claims.get(entity, ())))):
                             continue
                         start = sentence.byte_start + len(text[:low].encode())
                         stop = start + len(text[low:high].encode())

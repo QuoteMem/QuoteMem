@@ -38,6 +38,7 @@ from quotemem.core.forget_detail import EN_PLAIN, choice_number
 from quotemem.core.forget_left import in_longer_name, value_candidates, verb_stem
 from quotemem.core.forget_match import (
     HONORIFIC,
+    asserted_user_tie,
     chain_ties,
     command_body,
     name_request,
@@ -88,7 +89,7 @@ from quotemem.core.statement import (
     token_seq,
     token_spans,
 )
-from quotemem.core.written_names import fold, latin_words, misspelt_in, near_spelling
+from quotemem.core.written_names import fold, is_initials, latin_words, misspelt_in, near_spelling
 from quotemem.decide.policy import (
     as_votes,
     at_most,
@@ -173,6 +174,8 @@ class CandidateRow:
     """The bearers an Add held this row's one bearer apart from because it could not settle
     whether they are the same: "Maxx" beside "Max". Recorded by that Add, never read from
     how alike two names are."""
+    confirmed_person: bool = False
+    """The memory has a single bearer whose spellings the owner joined by hand."""
     called: tuple[str, str] | None = field(default=None, repr=False)
     """The name and the tie to the user the memory gives its one bearer ("Omar", "the user's
     cousin"), where the Add that stored it never settled who bears a name."""
@@ -1291,9 +1294,13 @@ def _of_the_tie(
         return None
     (tie,), (name, *others) = ties, sorted(full, key=len, reverse=True)
     left = row.statement.removeprefix(name)
-    if (named and not others and left.startswith(" ") and _same_mention(row, name, named)
+    if (named and not others and left != row.statement and _same_mention(row, name, named)
             and not any(shows(tie + left, form) for form in names)):
-        return tie[:1].upper() + tie[1:] + left
+        # A matching apposition already supplies the subject of the predicate.
+        if user_tie((name, tie)):
+            left = left.removeprefix(f", {tie},")
+        if left.startswith(" "):
+            return tie[:1].upper() + tie[1:] + left
     if not cut or not all(any(
             token_contained(form, text) or misspelt_in(text, form) for text in row.quote_texts)
             for form in names):
@@ -1325,6 +1332,44 @@ def _of_someone(row: CandidateRow, who: str, names: Set[str]) -> str | None:
             return None
         left = told
     return left if keeps_language(row.statement, left) else None
+
+
+def initials_intro(
+    row: CandidateRow, rows: Iterable[CandidateRow],
+) -> tuple[str, str] | None:
+    """The introduction and role for a person named again in the same user message."""
+    if len(row.names) != 1 or len(row.quotes) != 1 or len(row.quote_texts) != 1:
+        return None
+    # A clipped subject can omit a different relationship or a condition.
+    activity = row.quote_texts[0].strip().rstrip(".。!！")
+    if activity.endswith(("?", "？")) or any(
+            text.strip().rstrip(".。!！") != activity for _, text in row.around):
+        return None
+    name, = row.names
+    mine = {row.entity_id, *row.about} - {USER, ""}
+    if (len(mine) != 1 or not name.islower() or not is_initials(name)
+            or not row.statement.startswith(name + " ") or not row.quote_texts[0].startswith(
+                name + " ") or naming_value(row.statement) or gives_name(row.statement, name)):
+        return None
+    others = [r for r in rows if r.readable and r.memory_id != row.memory_id
+              and mine.intersection((r.entity_id, *r.about))]
+    if len(others) != 1:
+        return None
+    other, = others
+    if (other.names != row.names or len(other.quotes) != 1 or len(other.quote_texts) != 1
+            or {other.entity_id, *other.about} - {USER, ""} != mine or any(
+                r.received_seq is None or r.maybe or r.lifecycle != _ACTIVE or len(r.people) != 1
+                for r in (other, row))):
+        return None
+    before, here = other.quotes[0], row.quotes[0]
+    if here.evidence_id != before.evidence_id or here.byte_start < before.byte_end:
+        return None
+    pair = told_tie(other.statement, stored_initials=name)
+    if (pair and pair[1] == name and all(
+            asserted_user_tie(text, name) == chain_ties(pair[0])
+            for text in (*other.quote_texts, *(s for _, s in other.around)))):
+        return other.memory_id, pair[0]
+    return None
 
 
 def _untied(
@@ -1507,7 +1552,13 @@ def named_along(
     votes did not refuse leaves the name there, as one that takes only a town does, the memory
     that gives the name is asked for by itself. So is one whose words may not go.
     """
-    own = {unit.row: unit for unit in units if unit.change == PART_WHOLE and not unit.protected}
+    if not names:
+        return tuple(units), dict(votes)
+    # Earlier versions have their own votes. A correction shares its number with what it fixes.
+    choices = Counter(unit.row for unit in units)
+    members = Counter(unit.n for unit in units)
+    own = {unit.row: unit for unit in units if unit.change == PART_WHOLE and not unit.protected
+           and choices[unit.row] == members[unit.n] == 1}
     along: list[UnitV1] = []
     for memory_id, teller in names.items():
         if memory_id not in own:
@@ -1618,6 +1669,7 @@ def things_kept(
     bare: list[CandidateRow] = []
     told: set[str] = set()
     nameless: set[str] = set()
+    identified: set[str] = set()
     for row in rows:
         mine = bearers(row)
         whose = {who: names for who in mine if (names := {
@@ -1641,6 +1693,13 @@ def things_kept(
                                         for after in cut.get(row.memory_id, ()) for name in names)
             kept = _of_the_tie(row, names, ties.get(who, set()), taken, [
                 span for name in names for span in subjects.get((who, name), ())])
+            if (kept is None and names_only and not ties.get(who)
+                    and (intro := initials_intro(row, store.values()))
+                    and _asks_for(asked, names, [intro[1]])):
+                kept = _of_the_tie(row, names, {USER_TIE_PREFIX + intro[1]}, False,
+                                   standing(_quoted(row), row.names))
+                if kept:
+                    identified.add(intro[0])
             if kept is None and not ties.get(who):
                 kept = _untied(row, who, borne[who], facts[who], asked)
         proposed = proposals.get(row.memory_id, ())
@@ -1678,7 +1737,7 @@ def things_kept(
         else:
             told.add(row.memory_id)
     naming = {row.memory_id: bearers(row) for row in bare
-              if naming_value(row.statement) is not None}
+              if naming_value(row.statement) is not None or row.memory_id in identified}
     only = {memory_id for memory_id, who in naming.items() if who & known}
     return (tuple(found), (
         frozenset(row.memory_id for row in bare) - only | nameless), frozenset(

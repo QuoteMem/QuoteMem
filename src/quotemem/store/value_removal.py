@@ -27,7 +27,7 @@ from quotemem.store.indexed import MAX_PAGE_SIZE, IndexedQuery, TombstoneRows
 from quotemem.store.registry import extract_text_leaves
 from quotemem.store.sealed_rows import seal_version
 from quotemem.store.value_rows import (
-    Finder,
+    RowFinder,
     check_removed,
     message_after,
     stone_after,
@@ -131,7 +131,7 @@ def check_owner(writer: Writer, ticket: WriteTicket) -> None:
 
 
 def removal_rows(
-    writer: Writer, ticket: WriteTicket, units: Sequence[RemovalUnit], finder: Finder, *,
+    writer: Writer, ticket: WriteTicket, units: Sequence[RemovalUnit], finder: RowFinder, *,
     now: int,
 ) -> Work:
     """What the named units become without their values. A unit without one adds nothing.
@@ -173,7 +173,7 @@ def _put(writer: Writer, work: Work, kind: str, row: Row) -> None:
     work.removing.add((kind, row["object_id"]))
 
 
-def _message(writer: Writer, ticket: WriteTicket, unit: RemovalUnit, finder: Finder,
+def _message(writer: Writer, ticket: WriteTicket, unit: RemovalUnit, finder: RowFinder,
              work: Work) -> None:
     parts = [part for row in writer.get_rows("evidence", list(unit.ids))
              if (part := _own(ticket, row)) is not None]
@@ -181,7 +181,7 @@ def _message(writer: Writer, ticket: WriteTicket, unit: RemovalUnit, finder: Fin
         _put(writer, work, "evidence", part)
 
 
-def _memories(writer: Writer, ticket: WriteTicket, ids: Sequence[str], finder: Finder,
+def _memories(writer: Writer, ticket: WriteTicket, ids: Sequence[str], finder: RowFinder,
               work: Work, sequence: int) -> None:
     from quotemem.store.writer import RowDelete
 
@@ -194,7 +194,7 @@ def _memories(writer: Writer, ticket: WriteTicket, ids: Sequence[str], finder: F
             continue
         before = versions.get(item["object_id"], {})
         after = {identity: found for identity, row in before.items()
-                 if (found := version_after(row, finder)) is not None}
+                 if (found := version_after(row, finder.at((row,)))) is not None}
         if not after:
             continue
         earlier = [identity for identity in after if identity != item["current_revision_id"]]
@@ -252,7 +252,7 @@ def _fact(writer: Writer, ticket: WriteTicket, unit: RemovalUnit, work: Work, se
                 row, commit_seq=sequence, now=now, key=writer.withheld_seal().forgotten_key))))
 
 
-def _stones(writer: Writer, ticket: WriteTicket, ids: Sequence[str], finder: Finder,
+def _stones(writer: Writer, ticket: WriteTicket, ids: Sequence[str], finder: RowFinder,
             work: Work) -> None:
     """The named tombstones without their values. Where two of an entity then say the same,
     the newer one stays."""
@@ -295,7 +295,7 @@ class Leaving:
             alone: what it deleted before could be written again by a review that still waits.
     """
 
-    finder: Finder
+    finder: RowFinder
     prints: Collection[str]
     ids: Collection[str] = ()
     ready: bool = False

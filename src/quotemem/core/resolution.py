@@ -1635,8 +1635,8 @@ def resolve(
             or ended in the Add, leaving no current residence. An event of
             another message still ends a state ("moved to Berlin" ends "lives in Paris").
             None (the benchmark modes) keeps the judged relations unchanged.
-        separate: Sibling pairs giving distinct current and retired values of one
-            field in separate clauses. Neither takes the other's write or support.
+        separate: Independent claims in separate clauses, including distinct current
+            and retired values. Neither takes the other's write or support.
         replaced (Mapping[PositionKey, frozenset[str]] | None): By position, the issued
             heads (memory ids) whose value the member's statement names as the one it
             replaces with one new value (``judge_structure.one_replacement``), given only

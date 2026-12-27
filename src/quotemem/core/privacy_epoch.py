@@ -5,6 +5,7 @@ so every privacy change clears them all. A change says which scopes it touched. 
 one scope ends with a change of that scope alone (`moved`).
 """
 
+import re
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -130,6 +131,19 @@ def owned(clear: Callable[[], None]) -> None:
             callback = clear_if_alive
     with _state_lock:
         _clears[id(callback)] = callback
+
+
+# The interpreter keeps the source of compiled patterns, including quoted values.
+owned(re.purge)
+
+
+def text_pattern(source: str, flags: int = 0) -> re.Pattern[str]:
+    """Compile a pattern containing user text without refilling a cleared cache."""
+    epoch = _epoch
+    pattern = re.compile(source, flags)
+    if epoch != _epoch:
+        re.purge()
+    return pattern
 
 
 def _discard(clear: Callable[[], None]) -> None:

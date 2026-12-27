@@ -197,7 +197,8 @@ function geometryOf(part) {
 }
 const tris = (g) => g.index.count / 3;
 
-export function createTwinTrees({ renderer, camera, parent, quality = "high", keep = (x) => x, culler, grower, arrivals, light, air = (m) => m, seed = 7 }) {
+export function createTwinTrees({ renderer, camera, parent, quality = "high", keep = (x) => x,
+  culler, grower, arrivals, light, air = (m) => m, seed = 7, onTree }) {
   const Q = NEAR[quality] ? quality : "high"; const many = (kind) => (VARIANTS[Q] || {})[kind] || 1;
   const group = new THREE.Group(); group.name = "vegetation"; group.visible = false; parent.add(group); // until everything here is ready
   const own = (x) => { mine.push(x); keep(x); return x; }; const mine = [];
@@ -264,6 +265,7 @@ export function createTwinTrees({ renderer, camera, parent, quality = "high", ke
       const tr = { x: t.x, y: t.y || 0, z: t.z, wide, tall, tp, m: new THREE.Matrix4().compose(new THREE.Vector3(t.x, (t.y || 0) - 0.04, t.z), q.setFromEuler(e), new THREE.Vector3(wide, tall, wide)) };
       tr.far = new THREE.Matrix4().compose(new THREE.Vector3(t.x, t.y || 0, t.z), new THREE.Quaternion(), new THREE.Vector3(wide, tall, wide)); // (the pictures are lit for the tree unturned)
       trees.push(tr); tp.instances.push(tr);
+      onTree?.(t, tr, tp.height * tall);
     }
     const instanced = (geometry, mat) => { const m = new THREE.InstancedMesh(geometry, mat, 1); m.instanceMatrix.setUsage(THREE.DynamicDrawUsage); m.matrixAutoUpdate = false; m.count = 0; group.add(m); return m; };
     for (const tp of templates) {
@@ -332,7 +334,8 @@ export function createTwinTrees({ renderer, camera, parent, quality = "high", ke
     const full = new Set(order.slice(0, most).filter((t) => t.d < near));
     for (const tp of templates) { tp.lists = [[], []]; }
     for (const t of order) {
-      const l = full.has(t) ? 0 : t.d < distant * Math.max(1, t.tp.height / 12) ? 1 : 2; count[l] += 1;
+      const l = full.has(t) ? 0 : t.felled || t.d < distant * Math.max(1, t.tp.height / 12) ? 1 : 2;
+      count[l] += 1;
       if (l < 2) { t.tp.lists[l].push(t.m); } else { far.setMatrixAt(n, t.far); far.geometry.attributes.aTree.setX(n, t.tp.index); n += 1; }
     }
     for (const tp of templates) { tp.meshes.forEach((m, l) => { m.bark.set(tp.lists[l]); m.leaves.set(tp.lists[l]); }); }

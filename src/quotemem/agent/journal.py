@@ -4,9 +4,8 @@ Within a release, ``quotemem export`` and ``quotemem rebuild`` use the journal
 to rebuild a store from its own verbatim evidence. A rebuild replays a journal of
 its own release only (`require_release`). It holds what the user
 said, in the order the store received it, and what the user asked to forget, and
-the coordinates of quoted words (``retired``, ``held``) and their digests. A memory
-whose only sources were withheld cannot be extracted again. Its original memory
-id in ``source_removed`` identifies it in the plan without carrying its text.
+the coordinates of quoted words (``retired``, ``held``) and their digests. When every
+support group lost a quote, ``source_removed`` identifies the memory by id in the plan.
 
 Format ``quotemem-source-journal``, version 2, or version 3 when it holds a
 ``forgotten_value`` range (`journal_version`); a reader reads versions 1, 2 and 3 (version 1
@@ -64,7 +63,8 @@ JSON object per line, keys sorted. Lines in order:
    as for ``retired``, and ``statement``, the SHA-256 of the memory's statement
    (`held_digest`), never its words. A rebuild's safety pass never forgets again a
    memory the replay drew with the same statement from the same words: the store kept
-   it through every forget (``quotemem.agent.rebuild``).
+   it through every forget (``quotemem.agent.rebuild``). A ``fragment`` is a visible part
+   of a quote. It can identify only that same statement.
 3. ``forget`` records, in the order the store carried them out: ``user_id``,
    ``at_ms``, ``statement_count`` and ``sealed``, the statements of the memories
    one forget operation retired, sealed with AES-256-GCM under the header's key
@@ -119,6 +119,7 @@ from quotemem.core.identity import ULID
 from quotemem.core.platform_files import open_private_file
 from quotemem.core.readability import WITHHELD_MARKER as WITHHELD_MARKER
 from quotemem.core.run_inputs import PrivacyPosition
+from quotemem.core.source_participants import SourceMetadataVersion
 from quotemem.store.add_review import HeldReview
 from quotemem.store.metadata import StrictModel
 
@@ -212,6 +213,7 @@ class JournalMessageV1(_Record):
         default_factory=list[int], exclude_if=lambda value: not value)
     """Zero-based occurrences inserted by export, excluding the person's own literal text."""
     timestamp: int | None = None
+    after_write_ms: int | None = Field(default=None, exclude_if=lambda value: value is None)
     undated_import: bool = Field(default=False, exclude_if=lambda value: not value)
     attributed: bool = Field(default=False, exclude_if=lambda value: not value)
     utc_offset_minutes: int | None = None
@@ -267,10 +269,11 @@ class JournalHeldV1(_Record):
     statement: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
     history_from: Annotated[int, Field(ge=2)] | None = None
     """First visible version in the original history. Replay assigns fresh version numbers."""
+    fragment: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class JournalRemovedV1(_Record):
-    """A surviving head with no quote to replay. Only its id is shown in the plan."""
+    """A surviving head whose support groups each lost a quote."""
 
     memory_id: ULID
     end_at: EndedV1 | None = None
@@ -280,6 +283,24 @@ class JournalRemovedV1(_Record):
 def held_digest(statement: str) -> str:
     """The ``statement`` of a ``held`` range: the SHA-256 of a memory's statement."""
     return hashlib.sha256(statement.encode("utf-8", errors="surrogatepass")).hexdigest()
+
+
+class JournalPersonFactV1(_Record):
+    """The original messages of one surviving head and its role in a decision."""
+
+    messages: list[str]
+    statement: str
+    kept: bool
+    moved: bool
+    spelling: str | None = None
+    length: int = 0
+
+
+class JournalPersonV1(_Record):
+    """A decision after this Add. All references are digests, with no local ids."""
+
+    action: Literal["merge", "part"]
+    facts: list[JournalPersonFactV1]
 
 
 class _Identities(_Record):
@@ -300,6 +321,10 @@ class JournalAddV1(_Record):
     """Both IDs and retirement links when a title is hidden. Open before replay."""
     _protect_ids: bool = PrivateAttr(default=False)
     ingested_at_ms: int
+    source_metadata_version: SourceMetadataVersion | None = Field(
+        default=None, exclude_if=lambda value: value is None)
+    unattended: bool = Field(default=False, exclude_if=lambda value: not value)
+    """A replay of this Add cannot answer a chat question."""
     privacy_data: PrivacyPosition | None = Field(
         default=None, exclude_if=lambda value: value is None)
     """The position of the privacy switch its words were written under
@@ -310,6 +335,8 @@ class JournalAddV1(_Record):
     retired: list[JournalRetiredV1] = Field(default_factory=list[JournalRetiredV1])
     held: list[JournalHeldV1] = Field(default_factory=list[JournalHeldV1],
                                       exclude_if=lambda value: not value)
+    people: list[JournalPersonV1] = Field(default_factory=list[JournalPersonV1],
+                                          exclude_if=lambda value: not value)
     source_removed: list[JournalRemovedV1] = Field(default_factory=list[JournalRemovedV1],
                                                    exclude_if=lambda value: not value)
 

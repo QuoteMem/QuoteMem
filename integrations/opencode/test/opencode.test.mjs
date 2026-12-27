@@ -581,6 +581,29 @@ async function v2(e, { runtime = process.execPath, refuse = [], noEvents = false
   return { ctx, hooks, bus, cleanup, prompt, request, finish, turn };
 }
 
+test('2.x: only successful compaction resets recall in the named session', async () => {
+  const server = await serve({
+    '/memory/add': ok,
+    '/memory/search': () => ({ body: { data: [
+      HIT('01JX0000000000000000000002', 'User drinks green tea', { score: 0.8 }),
+    ] } }),
+  });
+  const host = await v2(env(server.url));
+  const ask = async () => {
+    const result = await host.turn('ses_A', 'What do I usually drink?', 'Green tea.');
+    return result.system.some(part => part.text.includes('green tea'));
+  };
+  assert.ok(await ask());
+  await host.bus.emit(
+    ev('session.compaction.started', { sessionID: 'ses_A' }),
+    ev('session.compaction.failed', { sessionID: 'ses_A' }),
+    ev('session.compaction.ended', { sessionID: 'ses_B' }),
+  );
+  assert.equal(await ask(), false);
+  await host.bus.emit(ev('session.compaction.ended', { sessionID: 'ses_A' }));
+  assert.ok(await ask());
+});
+
 test('2.x: prompt, context and events give capture, recall and forget', async () => {
   let prepared = null;
   const server = await serve({

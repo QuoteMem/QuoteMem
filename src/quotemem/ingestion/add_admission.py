@@ -305,6 +305,15 @@ class AddAdmissionQueue:
                 for key, scope in self._scopes.items() for item in scope.receptions.values()
                 if item.refused is not None]
 
+    def has_successor(self, scope_id: str) -> bool:
+        """Whether a separate saved input waits behind the current owner."""
+        with self._condition:
+            scope = self._scopes.get(scope_id)
+            return scope is not None and any(
+                item.saved and (scope.running is None or item.run_id != scope.running.run_id)
+                for item in scope.receptions.values()
+            )
+
     def idle(self, scope_id: str) -> bool:
         """Whether no input of the scope waits, commits or runs."""
         with self._condition:

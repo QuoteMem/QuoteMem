@@ -236,7 +236,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from quotemem.adapters.http.auth import HTTPCredentials
 from quotemem.adapters.http.errors import public_error
-from quotemem.adapters.http.models import ARRIVED_SCOPE, parse_add_body
+from quotemem.adapters.http.models import AFTER_WRITE_SCOPE, ARRIVED_SCOPE, parse_add_body
 from quotemem.agent import privacy_projection, secret_reads
 from quotemem.agent.address import address_proof
 from quotemem.agent.console.clients import (
@@ -499,6 +499,8 @@ class RequestLog:
     """An Add's receipt stamp (``MemorySources.stamp``), with memory sources."""
     forgot: str | None = None
     """The user whose sources to settle once the answer is sent (a forget ran)."""
+    conversation_source: str | None = None
+    """One source to check for a whole conversation cut after confirmation."""
     photo_check: PhotoCheck | None = None
     derived_request_id: bool = False
     already_saved: int = 0
@@ -553,6 +555,18 @@ class RequestCounters:
     last_error_status: int | None = None
 
 
+def provider_report(
+    endpoints: Mapping[str, dict[str, object]],
+    health: Mapping[str, dict[str, object]],
+    thinking_unavailable: Callable[[str], bool],
+    shown: Callable[[Mapping[str, object]], dict[str, object]],
+) -> dict[str, dict[str, object]]:
+    """The same model settings, call counts and probe findings for check and status."""
+    return {role: shown({**endpoints.get(role, {}), **health.get(role, {}),
+                         **({"thinking_unavailable": True} if thinking_unavailable(role) else {})})
+            for role in {**health, **endpoints}}
+
+
 @dataclass
 class AgentState:
     """Everything ``/agent/status`` reports; updated by the service and the gateway."""
@@ -566,6 +580,7 @@ class AgentState:
     thinking_unavailable: Callable[[str], bool] = field(default=lambda _role: False)
     phase: Phase = "probing"
     phase_since_ms: int = 0
+    opening_refusal: dict[str, object] | None = None
     _opening_step: str | None = None
     _opening_count: int = 0
     _step_since_ms: int = 0
@@ -751,11 +766,8 @@ class AgentState:
                 **self._progress(private=True),
                 "started_at_ms": self.started_at_ms, "now_ms": self.clock_ms(),
                 "computer_ms": computer_ms(), "store": dict(self.store),
-                "providers": {role: self.shown(
-                    {**self.endpoints.get(role, {}), **health.get(role, {}),
-                     **({"thinking_unavailable": True} if self.thinking_unavailable(role)
-                        else {})})
-                    for role in {**health, **self.endpoints}},
+                "providers": provider_report(self.endpoints, health, self.thinking_unavailable,
+                                             self.shown),
                 "probe": asdict(self.probe),
                 "requests": {route: asdict(counters) for route, counters in self.requests.items()},
                 "ingest": dict(self.ingest),
@@ -1657,6 +1669,7 @@ class AgentGateway:
         self.default_top_k = default_top_k
         self.self_identity: SelfIdentityRule | None = self_identity
         self.store = store
+        self.replayed_note: tuple[tuple[str, str, str], int] | None = None
         self.spend = spend
         self.inner: ASGIApp | None = None
         self.address_nonce: str | None = None
@@ -1909,6 +1922,8 @@ class AgentGateway:
                 self.imports.drop_user(user_id)
             if self.tracker is not None:
                 self.tracker.drop_user(user_id)
+            if self.cloud is not None:
+                self.cloud.drop_user(user_id)
             if self.utterances is not None:
                 try:
                     self.utterances.drop_user(user_id)
@@ -2465,7 +2480,7 @@ class AgentGateway:
             return rules
 
     def _in_held_words(self, body: bytes, received: Sequence[tuple[str, str]],
-                       as_sent: Callable[[], bytes]) -> bytes:
+                       as_sent: Callable[[], bytes], after_write: int | None) -> bytes:
         """A normalized Add in the words the store knows it by, when they differ from its own
         only in the values taken out. The store then answers the Add it knows and stores
         nothing. Any other Add as it is; the store is asked only about one that a value was
@@ -2486,7 +2501,7 @@ class AgentGateway:
             return body
         try:
             sent = as_sent()
-            if self.store.holds(parse_add_body(sent)):
+            if self.store.holds(parse_add_body(sent, after_write=after_write)):
                 return sent
             known = self.store.arrived(*ids)
         except QuoteMemError as error:
@@ -2512,15 +2527,27 @@ class AgentGateway:
         def admit() -> tuple[bytes, Admission | None]:
             if not received:
                 return body, None  # No Add: the store answers it.
-            said = self._in_held_words(body, received, as_sent)
+            said = self._in_held_words(body, received, as_sent, scope.get(AFTER_WRITE_SCOPE))
             return said, utterances.admit(
                 said, client=client, turns=turns_header(headers, len(received)),
                 forms=[(fixed_form(name), fixed_form(text)) for name, text in received],
                 by_form=rules.one_form)
 
+        pending = asyncio.create_task(asyncio.to_thread(admit))
         try:
-            return await asyncio.to_thread(admit)
-        except Exception as error:  # noqa: BLE001 - never fails an Add: it is forwarded whole
+            return await asyncio.shield(pending)
+        except asyncio.CancelledError:
+            # The thread can reserve rows after the request stops. Nothing was forwarded.
+            try:
+                _, abandoned = await _finished(pending)
+                if abandoned is not None:
+                    await _finished(asyncio.to_thread(utterances.settle, abandoned, None))
+            except Exception as error:  # noqa: BLE001 - preserve the cancellation
+                service_log.fault(Place.DELIVERED_MESSAGES, error)
+            raise
+        except Exception as error:  # noqa: BLE001 - a broken ledger forwards the Add whole
+            if isinstance(error, QuoteMemError) and error.code == "delivery_busy":
+                raise
             service_log.fault(Place.DELIVERED_MESSAGES, error)
             return body, None
 
@@ -2691,6 +2718,11 @@ class AgentGateway:
     def user_of(self, name: str | None = None) -> str:
         """The user a name means on this service (``quotemem.agent.users.user_of``)."""
         return user_of(name, self.main_user, self.default_user_id)
+
+    def check_user(self, name: object) -> None:
+        """Reject an ambiguous request name before mapping aliases to one user."""
+        if self.main_user is not None and isinstance(name, str) and name != self.main_user:
+            check_name(name)
 
     @property
     def tracker(self) -> ClientTracker | None:
@@ -2915,8 +2947,9 @@ class AgentGateway:
         path, method = cast(str, scope["path"]), cast(str, scope["method"])
         if path == "/agent/ready" and method == "GET":
             ready = self.inner is not None and self.state.phase == "serving"
-            await _respond(send, 200 if ready else 503, {"ready": ready,
-                                                       "phase": self.state.phase})
+            await _respond(send, 200 if ready else 503, {
+                "ready": ready, "phase": self.state.phase, **(self.state.opening_refusal or {}),
+            })
             return
         if path == LISTENER_ROUTE and method == "GET":
             await self._listener(scope, send)
@@ -3000,12 +3033,11 @@ class AgentGateway:
                 fields = None
             named = None if fields is None else fields.get(USER_FIELD)
             if fields is not None and isinstance(named, str):
-                if named != used:
-                    try:
-                        check_name(named)
-                    except QuoteMemError as error:
-                        await _respond(send, 400, {"code": error.code, "message": str(error)})
-                        return None
+                try:
+                    self.check_user(named)
+                except QuoteMemError as error:
+                    await _respond(send, 400, {"code": error.code, "message": str(error)})
+                    return None
                 used = self.user_of(named)
                 if named != used:
                     fields[USER_FIELD] = used
@@ -3043,6 +3075,9 @@ class AgentGateway:
     ) -> None:
         inner = self.inner
         path, method = cast(str, scope["path"]), cast(str, scope["method"])
+        if self.state.opening_refusal and (path == "/health" or self.authenticated(scope)):
+            await _respond(send, 503, self.state.opening_refusal)
+            return
         if method != "GET" and self.state.phase == STOPPING:
             # No new work once the stop began: an Add is never acknowledged 202 that the
             # stopping store could not complete, and the client keeps it to send again.
@@ -3235,9 +3270,13 @@ class AgentGateway:
                 if path == "/add" and await self._refuse_add(body, send):
                     return
                 if path == "/add" and utterances is not None:
-                    body, admission = await self._admitted(
-                        utterances, scope, body, received, rules,
-                        partial(self._as_sent, sent, rules, imported=imported))
+                    try:
+                        body, admission = await self._admitted(
+                            utterances, scope, body, received, rules,
+                            partial(self._as_sent, sent, rules, imported=imported))
+                    except QuoteMemError as error:
+                        await _refused(send, error)
+                        return
                     if admission is not None and admission.nothing_new:
                         await self._already_saved(send, body, admission, record)
                         return
@@ -3289,6 +3328,8 @@ class AgentGateway:
                                    [(b"retry-after", b"5")])
                     return
             request = add_request(body) if counted == "add" and complete else None
+            if self.replayed_note is not None and self.replayed_note[0] == request:
+                scope = {**scope, AFTER_WRITE_SCOPE: self.replayed_note[1]}
             if arrival is not None:
                 await arrival.turn()
             # In a folder that keeps or kept secrets, an Add asking to forget something runs
@@ -3367,17 +3408,36 @@ class AgentGateway:
             if status and counted is not None:
                 self.state.responded(counted, status[0])
             if not settled and admission is not None and utterances is not None:
-                # No answer left: an unknown answer keeps the rows (`Utterances.settle`).
                 unanswered = admission
-                await _finished(self._guarded(lambda: utterances.settle(unanswered, None)))
+                await _finished(self._guarded(
+                    lambda: self._unanswered(scope, utterances, unanswered)))
         if path in _FORGET_CONFIRMS:
             record.forgot = record.user_id
         if record.forgot is not None:
             # After the answer: drop the kept graph, record what the user's finished Adds
             # saved, then drop the rows of the memories the forget took.
             self._forget_graphs()
+            source, user = record.conversation_source, record.forgot
+            imports = self.imports
+            if (source and imports is not None and status and status[0] == 200
+                    and (store := self._open_store()) is not None):
+                await self._guarded(lambda: imports.forget_conversation(
+                    user, lambda: store.forgotten_session(user, source)))
             await self._resolve_pending(scope, record.forgot)
             await self._settle(record.forgot, album=record.photo_check is None)
+
+    def _unanswered(self, scope: Scope, utterances: Utterances, admission: Admission) -> None:
+        """A lost answer counts as saved only if the store confirms the exact Add."""
+        status: int | None = None
+        try:
+            if self.store is not None:
+                request = parse_add_body(admission.body, scope.get(ARRIVED_SCOPE),
+                                         after_write=scope.get(AFTER_WRITE_SCOPE))
+                if self.store.holds(request, prepared=True):
+                    self.store.flush_log()
+                    status = 202
+        finally:
+            utterances.settle(admission, status)
 
     def _as_sent(self, body: bytes, rules: Rules, *, imported: bool) -> bytes:
         """An Add's body normalized with its words as they came. Nothing is registered: it only
@@ -3437,6 +3497,12 @@ class AgentGateway:
             session = request.get("session_id")
             if path == "/add" and isinstance(session, str):
                 record.session_id = session
+            if path == "/memory/forget/statement" and request.get("conversation"):
+                spans = request.get("spans")
+                if isinstance(spans, list) and spans:
+                    first = _object(cast(list[object], spans)[0])
+                    if first and isinstance(source := first.get("evidence_id"), str):
+                        record.conversation_source = source
             if path == "/add" and isinstance(request.get("messages"), list):
                 record.counts["messages"] = len(cast(list[Any], request["messages"]))
             top_k = request.get("top_k")

@@ -148,6 +148,7 @@ from quotemem.core.forget_detail import (
 from quotemem.core.forget_forms import FormIndexV1
 from quotemem.core.forget_match import (
     TIES,
+    asks_everything,
     asks_name,
     command_body,
     naming_tie,
@@ -663,6 +664,8 @@ class _AdmissionPlan:
     kept: frozenset[tuple[str, tuple[QuoteSpanV1, ...]]] = frozenset()
     rewords: tuple[str, ...] = ()
     cited: tuple[ForgottenCitation, ...] = ()
+    asked_at: int | None = None
+    """The request's own date, independent of admission and replay order."""
     stays: tuple[StayV1, ...] = ()
     """What its list asks for and a memory that stays needs (``forget.footprint.settle``)."""
 
@@ -928,7 +931,7 @@ class ForgetOwner(OwnerExact, OwnerWording):
         sent to be embedded again. None embeds them as any forget does. The tombstone says
         what the carried one says (`_as_left`)."""
         self._carries = True
-        if values is None and forms is not None and forms.gate is not None:
+        if values is None and forms is not None and forms.local:
             # Rebuild into another embedding space keeps the local gate.
             self._seed_values = ("", [], forms)
             return
@@ -1629,9 +1632,12 @@ class ForgetOwner(OwnerExact, OwnerWording):
         stays: tuple[StayV1, ...] = ()
         restoring = (consent.admin_kind == "replay" and not consent.items and all(
             self._span_text(span) == WITHHELD_MARKER for span in bounded))
+        asked_at = None
         if consent.admin_kind not in ("user", "conversation") and not restoring:
             record = ForgetRequests(self._writer, self._clock).load(
                 scope, consent.request.rsplit(":", 1)[1])
+            if record is not None and record.admin_kind is None:
+                asked_at = record.said.told_at
             settled = self._surviving_sources(
                 txn, bounded, going, {edit.memory_id for edit in intent.rewordings},
                 consent.versions(), agreed=consent.sources,
@@ -1643,7 +1649,7 @@ class ForgetOwner(OwnerExact, OwnerWording):
             if stays:
                 raise WordsNeeded(stays)
             raise PlanExceeds("consent_exceeded", "No selected source interval can be withheld")
-        return replace(planned, spans=bounded, stays=stays)
+        return replace(planned, spans=bounded, stays=stays, asked_at=asked_at)
 
     def footprint(
         self, scope: ScopeV1, target: ItemRef, *, rewording: ForgetRewordV1 | None = None,
@@ -3698,7 +3704,8 @@ class ForgetOwner(OwnerExact, OwnerWording):
             fence = ErasureFenceV1(
                 phase="admitting", scope_id=scope.scope_id, controller_run_id=controller_id,
                 sealed_gates=freeze_gates(writer.withheld_seal(), scope.scope_id, worker_id,
-                                          tombstones, created, gate_forms or {}),
+                                          tombstones, created, gate_forms or {},
+                                          asked_at=planned.asked_at),
                 worker_run_id=worker_id, memory_id=memory_id, chain_ids=chain,
                 reworded_ids=reworded, replacer_ids=replacers,
                 intent_key=intent,
@@ -7758,19 +7765,6 @@ def naming_only(snapshot: MemorySnapshotV2) -> bool:
 _NAME_ASKED: Final = re.compile(r"\bnames?\b|名字|姓名|叫什么", re.IGNORECASE)
 """Words by which a request asks for a name ("forget Ben's name", "忘掉小李的名字")."""
 
-_WHOLE: Final = re.compile(
-    r"\b(?:everything|all|anything)\s+(?:\w+\s+)?(?:about|regarding|concerning|to do with)\b"
-    r"|一切|所有|全部", re.IGNORECASE)
-"""A request for everything about someone or something ("forget everything about my ex",
-"忘掉关于我前任的一切"): it takes the whole entity, its name with it."""
-
-
-def asks_everything(text: str) -> bool:
-    """Whether the user's words ask to forget everything about someone or something
-    (``_WHOLE``): its name goes whole, as a name asked does."""
-    return _WHOLE.search(text) is not None
-
-
 _EN_LINKS = r"[a-z]+(?:\s+[a-z]+){0,2}(?:['\u2019]s\s+[a-z]+(?:\s+[a-z]+){0,2}){0,2}"
 _EN_ASKED_CHAINS: Final = (
     re.compile(rf"\bmy\s+(?P<chain>{_EN_LINKS})['\u2019]s\s+(?:(?:first|last|full)\s+)?name\b",
@@ -7901,8 +7895,7 @@ def bare_name_stays(snapshot: MemorySnapshotV2, requests: Sequence[str], names: 
     * A request giving the name keeps it never; one giving it only as the possessor of what
       it asks ("forget the name of Ben's wife", "忘掉小明老婆的名字", "forget Leo's age")
       keeps it always: its entity is not what is asked.
-    * A request for everything about something (``_WHOLE``: "forget everything about my
-      ex") keeps it never: the whole entity may be asked.
+    * A request for everything about something includes the name (``asks_everything``).
     * A request asking a name (``_NAME_ASKED``) forgets that name: it keeps a name of the
       scope's other ``names`` when it asks that one ("forget Ben's name" keeps "A person is
       named Alice.", ``_bearer``), and one no forgotten fact shows or anchors, another's

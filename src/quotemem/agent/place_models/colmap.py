@@ -611,7 +611,7 @@ class ColmapOpenMVS:
         mesh = self._work(plan_path, progress, cancel, started)
         progress(Stage.CONVERTING, 92.0, None)
         model = finish_model(mesh, work / "model.glb")
-        progress(Stage.CONVERTING, 97.0, 0.0)
+        progress(Stage.CONVERTING, 97.0, None)
         return model
 
     def _work(self, plan: Path, progress: Progress, cancel: threading.Event,
@@ -665,8 +665,10 @@ class ColmapOpenMVS:
                 percent = low + (high - low) * min(1.0, max(0.0, float(fraction)))
                 if percent >= highest:
                     highest = percent
-                    elapsed = time.monotonic() - started
-                    eta = elapsed * (100 - percent) / percent if percent >= 10 else None
+                    # After the depth maps, tools report only completion, with no image count.
+                    eta = None
+                    if 10 <= percent < _STEPS[Step.DENSIFY][2]:
+                        eta = (time.monotonic() - started) * (100 - percent) / percent
                     progress(stage, percent, eta)
             process.wait()
         finally:

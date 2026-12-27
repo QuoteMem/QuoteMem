@@ -25,13 +25,13 @@ import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 
 import { writeFileAtomic } from '../core/lock.mjs';
-import { removeDirectory } from '../core/files.mjs';
+import { removeDirectory, writableFolder } from '../core/files.mjs';
 import {
   DEFAULT_URL, EARLIER_DEFAULT_PORT, isEarlierDefaultUrl, setAddress,
 } from '../core/autostart.mjs';
 import { homeDir } from '../core/proc.mjs';
 import { sameService } from '../core/listener.mjs';
-import { serviceTokenFile } from '../core/token.mjs';
+import { serviceTokenFile, storePath } from '../core/token.mjs';
 
 import {
   backupOf, configFiles, inspectServer, install as codexInstall, isOurs as codexHook,
@@ -40,6 +40,7 @@ import {
 } from '../codex/install.mjs';
 import { hostEnv } from '../core/config.mjs';
 import { stateFolders } from '../core/folders.mjs';
+import { HOOK_TIMEOUT_S } from '../hooks/hosts.mjs';
 import { MANAGED } from './service.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -647,7 +648,7 @@ const TOOLS = {
       const mcp = blank ? {} : readJsonFile(mcpFile);
       if (hooks.problem ?? mcp.problem) return hooks.problem ? hooks : mcp;
       if (args.remove) return cursorRemovePlan({ hooksFile, mcpFile, hooks: hooks.value, mcp: mcp.value });
-      const timeouts = { sessionStart: 5, beforeSubmitPrompt: 15, afterAgentResponse: 5, stop: 5, sessionEnd: 5 };
+      const timeouts = HOOK_TIMEOUT_S.cursor;
       const server = { command: node, args: [HOOK_RUNNER, 'mcp'] };
       const ours = Object.fromEntries(Object.entries(timeouts).map(([event, timeout]) => [event, { command: hookCommand(node, 'cursor', event), timeout }]));
       return {
@@ -772,7 +773,7 @@ const TOOLS = {
           record: file, kept, folders: [path.dirname(file)],
         };
       }
-      const timeouts = { UserPromptSubmit: 15, Stop: 5, SessionEnd: 5 };
+      const timeouts = HOOK_TIMEOUT_S.devin;
       const ours = Object.fromEntries(Object.entries(timeouts).map(([event, timeout]) => [event, { type: 'command', command: hookCommand(node, 'devin', event), timeout }]));
       return {
         lines: [
@@ -816,7 +817,11 @@ const TOOLS = {
       const record = files[0].file;
       if (args.remove) return wholeRemovePlan(files, { record, folders: [path.join(dir, 'mcpServers'), path.join(dir, 'rules'), dir] });
       return {
-        lines: ['Continue has no per-message hooks: the model saves and searches memory through the tools, as the rule asks.'],
+        lines: [
+          'In Continue, the model saves and searches memory through the tools.',
+          'From the project folder, start the CLI with:',
+          '  cn --mcp ./.continue/mcpServers/quotemem.yaml',
+        ],
         files,
         record,
       };
@@ -1048,9 +1053,10 @@ export function install(name, { write = false, node = nodePath(), project = proc
  */
 function stateLeft() {
   const root = path.join(homeDir(), '.quotemem');
+  const pinned = writableFolder(root);
   const outside = stateFolders(root, hostEnv().env).filter((dir) => {
-    const way = path.relative(root, dir);
-    return fs.existsSync(dir) && (way.startsWith('..') || path.isAbsolute(way));
+    const folder = writableFolder(dir);
+    return folder !== pinned && !folder.startsWith(pinned + path.sep) && fs.existsSync(dir);
   });
   return outside.length === 0 ? [] : ['', 'What the plugins have not sent, and their logs, stay here. To remove everything, delete these folders too:',
     ...outside.sort().map((dir) => `  ${dir}`)];
@@ -1212,7 +1218,7 @@ export function inspectInstalls(settings) {
         }
         if (env?.QUOTEMEM_DATA_DIR && settings.localService) {
           const tokenFile = serviceTokenFile({ ...process.env, ...env }, settings.localService);
-          if (!samePath(path.dirname(tokenFile), settings.localService.dataDir, process.platform)) {
+          if (storePath(path.dirname(tokenFile)) !== settings.localService.dataDir) {
             issue('sets another QUOTEMEM_DATA_DIR. Remove that override');
           }
         }

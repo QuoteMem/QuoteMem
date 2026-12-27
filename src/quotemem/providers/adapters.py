@@ -80,6 +80,7 @@ from quotemem.providers.contracts import (
 from quotemem.providers.deadline_transport import (
     AsyncClientFactory,
     ProviderDeadlineExpired,
+    check_wait,
     post_with_budget,
     wait_backoff,
 )
@@ -87,6 +88,7 @@ from quotemem.service.cost_attribution import CostOperation, cost_span, current_
 from quotemem.service.forget_hooks import HOOKS, egress
 from quotemem.service.request_measurement import current_resource_context
 from quotemem.service.resource_observer import ProviderInvocation, ProviderOutcome, ResourceUsage
+from quotemem.store.writer_mutex import ProgressCancellation
 
 ErrorClass = ProviderErrorClass
 
@@ -522,6 +524,7 @@ class JsonTransport:
         self._random_fraction = random_fraction
         self._monotonic_ns = monotonic_ns
         self._async_client_factory = async_client_factory
+        self.stop: ProgressCancellation | None = None
 
     def post(
         self, path: str, payload: dict[str, Any], timeout_ms: int, policy: RetryPolicyV1,
@@ -560,6 +563,7 @@ class JsonTransport:
         request_url = self._base_url + path
         delay = float(policy.initial_backoff_ms)
         budget = current_budget()
+        stop = self.stop
         logical_deadline = None if call_budget is None else (
             self._monotonic_ns() + call_budget.logical_wall_ms * 1_000_000
         )
@@ -585,8 +589,7 @@ class JsonTransport:
             return failure
 
         for attempt in range(policy.max_attempts):
-            if budget is not None:
-                budget.check()
+            check_wait(budget, stop)
             remaining_ms: int | None = None
             wall_ms: int | None = None
             attempt_budget = budget
@@ -658,7 +661,7 @@ class JsonTransport:
             timeout_phase: TimeoutPhase | None = None
             unreached = False
             try:
-                if attempt_budget is None:
+                if attempt_budget is None and stop is None:
                     response = self._client.post(
                         request_url,
                         json=payload,
@@ -671,7 +674,7 @@ class JsonTransport:
                         self._async_client_factory, attempt_budget, request_url, payload,
                         headers, phase_timeout,
                         parent=budget if call_budget is not None else None,
-                        extensions=extensions,
+                        extensions=extensions, stop=stop,
                     )
                 status_code = response.status_code
                 if not 200 <= status_code <= 299 and observation is not None:
@@ -778,8 +781,7 @@ class JsonTransport:
                         if observation is not None:
                             observation.transport_attempt(recorded)
                     raise
-                if budget is not None:
-                    budget.check()
+                check_wait(budget, stop)
                 failure = ProviderError("timeout")
                 timeout_phase = "deadline"
             # Network retries and output-schema regenerations share this one
@@ -833,8 +835,8 @@ class JsonTransport:
                 )
                 raise failure from None
             with cost_span("provider.backoff"):
-                if budget is not None:
-                    wait_backoff(budget, backoff / 1000)
+                if budget is not None or stop is not None:
+                    wait_backoff(budget, backoff / 1000, stop)
                 else:
                     self._sleep(backoff / 1000)
             delay = min(float(policy.max_backoff_ms), delay * policy.multiplier)

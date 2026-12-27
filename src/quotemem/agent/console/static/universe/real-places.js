@@ -457,6 +457,7 @@ export function placeMenu(controls, gl, twin, current = HOME, choice, firstPictu
   trigger.setAttribute("aria-controls", "place-menu");
   trigger.setAttribute("aria-expanded", "false");
   const menu = element("div", "place-panel");
+  menu.setAttribute("data-float-avoid", "");
   menu.id = "place-menu";
   menu.setAttribute("role", "group");
   menu.hidden = true;

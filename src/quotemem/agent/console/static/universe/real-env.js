@@ -893,7 +893,10 @@ export function createEnvironment({ stage, assets, site, M, plazaR, awayDir, rig
     const x = sx * (parkX - 1.4); const zm = (zc + parkZ) / 2;
     vegHedges.push({ x0: x, z0: zc + 2.5, x1: x, z1: zm - 2.5 }, { x0: x, z0: zm + 2.5, x1: x, z1: parkZ - 2.5 });
   }
-  const veg = (place ? place.grow : vegetation)({ renderer, camera, parent: site, scene, sun, quality: tierAtLoad, keep, culler, grower, arrivals, seed: 7 }); // (a real place grows its own street trees)
+  const veg = (place ? place.grow : vegetation)({
+    renderer, camera, parent: site, scene, sun, quality: tierAtLoad, keep, culler,
+    grower, arrivals, seed: 7, onTree: (...args) => city.grow(...args),
+  });
   const townReady = townGrown.then(async (kit) => {
     if (place || disposed()) { return; }
     town = createTown({ site: townHeld, plazaR, quayZ, sunDir, renderer, quality: tierAtLoad, keep, seed: 1, sliced: true }, kit);
@@ -911,7 +914,10 @@ export function createEnvironment({ stage, assets, site, M, plazaR, awayDir, rig
   }).catch((e) => { if (city) { city.failed = true; } console.warn("real skin: no town", e && e.message); });
   const vegReady = townGrown.then((kit) => kit.treeSpots, () => []).then(async (spots) => {
     const rr = rng(31); const ROLE = { park: "park", court: "park" };
-    for (const t of spots) { vegTrees.push({ x: t.x, z: t.z, role: ROLE[t.kind] || "street", scale: (0.72 + 0.3 * rr()) * t.r }); }
+    for (const t of spots) {
+      vegTrees.push({ x: t.x, z: t.z, source: t, role: ROLE[t.kind] || "street",
+        scale: (0.72 + 0.3 * rr()) * t.r });
+    }
     await plantAll();
   });
   const plantAll = () => (place ? place.trees.then((trees) => (disposed() ? null : veg.plant({ trees, before: () => coreReady, shown: outOfTheHaze }).then(() => arrivals.work(() => (disposed() ? null : place.planted(veg.stand())), 2)))) : veg.plant({
@@ -1039,7 +1045,8 @@ export function createEnvironment({ stage, assets, site, M, plazaR, awayDir, rig
     if (kit && !disposed()) { fleet.build(kit); return arrivals.bring(fleet.group); }
   });
   const city = place ? mappedCity(site, place, fleet, unitBench, contactMat) : waterfront({
-    site, fleet, angle: site.rotation.y, props, trees: vegTrees, planters: vegPlanters, hedges: vegHedges,
+    site, fleet, shade: contactMat, angle: site.rotation.y, props, trees: vegTrees,
+    planters: vegPlanters, hedges: vegHedges,
     fountain: { x: fountainAt.x, z: fountainAt.y, r: 2.45 }, plazaR, parkX, parkZ, quayZ,
   });
   // Two reading rooms on opposite lawns. The illuminated book and clock are
@@ -1417,7 +1424,9 @@ export function createEnvironment({ stage, assets, site, M, plazaR, awayDir, rig
     culler.update();
     if (shown) { fleet.update(tick.dt); }
     tick.dt = 0;
-    sunShadows.frame({ moving: moved, walking: tick.walking, still: tick.reduced && !tick.walking, dist: tick.dist });
+    const moving = tick.walking || city.bodies.count > 0;
+    sunShadows.frame({ moving: moved, walking: moving, still: tick.reduced && !moving,
+      dist: tick.dist });
     // the mirrored world is still but for the boats: redrawn when the view has moved, every second frame at
     // most, else twice a second; not at all while no water is in view
     mirror.tick += 1;

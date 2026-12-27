@@ -160,9 +160,8 @@ _S, _D, _W, _L = "{{space}}", "{{digit}}", "{{word}}", "{{letter}}"
 _BLANKS: Final[Mapping[Group, str]] = {"secret": "\0", "email": "\x01", "phone": "\x01"}
 """What a text read holds in place of each character of a value found before, or of a mark, by
 its group. The words between a label and its value go around a contact, which says whose value
-it is ("la contraseña de ana@example.com es …"), unless it ends its line ("envié la contraseña a
-ana@example.com"), and never around a secret: what stands there is the value of the label before
-it."""
+it is ("la contraseña de ana@example.com es …"). A number needs its link right after it.
+A secret ends the search: it is already the value of the label before it."""
 _SECRET, _CONTACT = _BLANKS["secret"], _BLANKS["email"]
 READINGS: Final = 4
 READ_UP_TO: Final = 65_536
@@ -217,7 +216,7 @@ after it: a text cut short or trimmed leaves no more of one."""
 
 # The forms ----------------------------------------------------------------------------------
 type Step = Literal["stated", "loose", "number", "token", "contact"]
-type Check = Literal["value", "luhn", "prc_id", "random", "digits8"]
+type Check = Literal["value", "luhn", "prc_id", "random", "digits8", "column"]
 type Needs = tuple[str, ...] | Literal["label", "digits"]
 
 
@@ -280,8 +279,16 @@ def _in_class(signs: str) -> str:
 _EDGES: Final = ("\"'\u201c\u201d\u2018\u2019\u00ab\u00bb()[]{}<>"
                  "\u300c\u300d\u300e\u300f\uff08\uff09\u3010\u3011`*_~")
 """Quotation marks, brackets and Markdown marks: around a value, and no part of it."""
+_WIDE_STOPS: Final = "\u3002\uff0c\uff1b\uff1a\uff01\uff1f\u3001\u2026"
+_TRAILING: Final = ".,;:!?" + _WIDE_STOPS
+_LABEL_CLOSE: Final = "\"'\u201d\u2019\u00bb]\u300d\u300f\uff09\u3011`"
+_EMPHASIS: Final = "*_~"
+_CLOSERS: Final = _LABEL_CLOSE + ")}>\u300b"
+_SEPARATORS: Final = ",;" + _WIDE_STOPS + "\u060c\u061b\u061f\u06d4\u0964\u0965"
+_STOPS: Final = ".:" + _SEPARATORS
+"""Sentence punctuation outside a bare password. ASCII ! and ? can be part of it."""
 _CLOSED, _CLOSED_CODE = (
-    "[" + _in_class("\"'\u201d\u2019\u00bb]\u300d\u300f\uff09\u3011`*_~" + more) + "]{0,4}"
+    "[" + _in_class(_LABEL_CLOSE + _EMPHASIS + more) + "]{0,4}"
     for more in ("", ")"))
 """What closes around a label before its separator (``"pin": …``, ``**PIN**: …``). A parenthesis
 does so before the digits of a code alone (``(PIN): 4821``): in a program it closes a list of names
@@ -346,12 +353,20 @@ def _labelled() -> Iterator[Form]:
         yield form(kind, _ALONE, words, f"{_CLOSED}[{_S}]*{_BY_COLON}{_NEAR}{any_value}")
         yield form(kind, _ALONE, words, f"{_CLOSED}[{_S}]*{_BY_IS}{_NEAR}"
                    + _direct(ENGLISH, key=kind != "password"))
+        yield form(kind, _NAMED, words, f":[ \t]*{_TYPE}[ \t]+=[ \t]*{any_value}")
     yield form("password", _NAMED, SHAPED_LABELS,
                f"{_CLOSED}[{_S}]*{_BY_COLON}{_NEAR}{any_value}")
     yield form("password", _NAMED, SHAPED_LABELS,
                f"{_CLOSED}[{_S}]*{_BY_IS}[{_S}]*(?:{_QUOTED}|{_SHAPED})")
     for kind, words in {**LABELS, "password": ENGLISH.passwords}.items():
         yield from _linked(ENGLISH, words, kind)
+    # A qualified heading can also end in a colon. Only a whole mixed field counts there.
+    for kind, words in LABELS.items():
+        if kind == "password":
+            continue
+        yield _told(kind, "loose", words,
+                    f"{_ALONE}{_any_of(words, _EITHER_DASH)}{_qualified(ENGLISH)}"
+                    f"{_SPACE}{_COLON}{_SPACE}{_LINE_VALUE}")
     # In small letters a pin is also a thing somewhere: "the pin on the map is 4821 m away".
     own, any_opener = (_any_of(words, " ") for words in (("for", "of", TARGET), ENGLISH.openers))
     thing = f"(?!(?<=[Pp]in)[ \t]+(?!{own}[ \t]){any_opener}(?![{_W}]))"
@@ -363,10 +378,14 @@ def _labelled() -> Iterator[Form]:
         yield form("verification_code", _NAMED, words,
                    f"{thing}{_CLOSED_CODE}{_qualified(ENGLISH)}{_CLOSED}[{_S}]*{_COLON}{alone}")
         yield from _linked(ENGLISH, words, "verification_code", but=thing, value=alone)
+        yield form("verification_code", _NAMED, words,
+                   f"{_CLOSED_CODE}[{_S}]*{_any_of(LANGUAGES['zh'].copulas, ' ')}"
+                   f"{_AROUND}{code}{_NO_UNIT}")
     word = f"{_LOOSE_WORD}{{4,}}"
     yield _told("credential", "loose", LOOSE_LABELS,
                 f"{_any_of(LOOSE_LABELS, _EITHER_DASH)}[{_S}]*"
-                f"(?:[:=\uff1a]|{_any_of(LOOSE_COPULAS, ' ')})[{_S}]*"
+                f"(?:[:=\uff1a]|{_any_of(LOOSE_COPULAS, ' ')}"
+                f"(?![{_S}]*[{_D}]+[{UNITS}]))[{_S}]*"
                 f"(?:[\"']({word})[\"']|({word}))")
     # In quotation marks a file or a program names much that is no secret, without a digit and
     # a letter: "pad_token": "[PAD]", {'token': 'string'}, "jsonwebtoken": "^9.0.0".
@@ -409,13 +428,11 @@ _KEY_RUN: Final = (f"((?={_TYPED}*?[{_D}]){_TYPED}{{4,}})(?!{_TYPED})"
                    f"(?:(?![ \t]?[{_L}])|(?<={_TYPED}{{12}}))")
 """Typed characters that look like a key: with a digit, and long unless the sentence ends there
 (a Han sentence that names a cipher after its word for a key goes on)."""
-_GAP_WORD: Final = (f"[^{_S}{_SECRET}.!?;:,"
+_GAP_WORD: Final = (f"[^{_S}{_SECRET}.!?;:,|"
                     "\u060c\u061b\u061f\u0964\u3001\u3002\uff01\uff0c\uff1f]+")
 _NO_UNIT: Final = f"(?!(?<=[{_D}])[{UNITS}])"
 _TYPED_SHAPE: Final = f"{_NO_TYPED_DATE}(?={_TYPED}*?{_SIGN}){_TYPED_RUN}{_NO_UNIT}"
 """A shape in a text without spaces: a typed run ends where its own script goes on."""
-_ON_ITS_LINE: Final = rf"(?!(?<={_CONTACT})[{_S}]*\n)"
-"""What holds before each gap word: no contact ends its line there (`_BLANKS`)."""
 
 
 def _label(language: Language, words: Iterable[str]) -> str:
@@ -436,7 +453,8 @@ def _gap(language: Language, *, clause: bool = False, more: tuple[str, ...] = ()
     if clause and language.openers:
         return f"(?:[ \t]+{_aside(language)}|{_qualified(language, more)})??"
     stops = _stops((*language.stops, *(language.copulas if clause else ()), *more))
-    return f"(?:{_ON_ITS_LINE}[{_S}]+{stops}{_GAP_WORD}){{0,{language.gap}}}?"
+    same_line = rf"(?!(?<={_CONTACT})[{_S}]*\n)"
+    return f"(?:{same_line}[{_S}]+{stops}{_GAP_WORD}){{0,{language.gap}}}?"
 
 
 def _stops(ends: tuple[str, ...]) -> str:
@@ -480,8 +498,47 @@ def _separator(language: Language, *, clause: bool = False) -> str:
     return f"(?:{'|'.join(choices)}){after}(?:[{_S}]*[:\uff1a])?"
 
 
-_VARIABLE: Final = re.compile(r"\$\{[A-Z_][A-Z0-9_]*\}")
-_PLAIN_WORD: Final = "[A-Za-z][a-z]{0,6}"
+_NAME: Final = "[A-Za-z_][A-Za-z_0-9]*"
+_FIELD: Final = rf"(?:{_NAME}\.)+"
+_VARIABLE: Final = re.compile(rf"\$\{{{_NAME}\}}")
+"""A braced variable, also interpolated inside a quoted string."""
+
+
+def _expression_end(*, literal: bool) -> str:
+    """A separator or the end of a sentence, including its closing marks.
+
+    A call with an unquoted argument can be a password. Keep a sign on it.
+    A dot inside a longer run does not end the expression.
+    """
+    marks = _CLOSERS if literal else _CLOSERS + _EMPHASIS + "!?"
+    terminal = _in_class(".:" + marks)
+    separate = _SEPARATORS + "\u300d\u300f\uff09\u3011\u300b"
+    return rf"(?=[{terminal}]*(?:[{CLASSES['space']}{separate}]|(?![\s\S])))"
+
+
+_END_EXPR: Final = _expression_end(literal=False)
+_END_AMBIGUOUS: Final = _expression_end(literal=True)
+_ARGS: Final = r"[^\r\n()]{0,256}"
+_EXPRESSION: Final = re.compile(
+    rf"""(?:{_FIELD})?{_NAME}(?:\([ \t]*(?:["']{_ARGS}|\.\.\.)?\)"""
+    rf"""|\[[ \t]*["'][^\r\n\]]{{1,256}}\]){_END_EXPR}"""
+    rf"|{_FIELD}(?:{_NAME}\({_ARGS}\)|{_any_of(LOOSE_LABELS, _EITHER_DASH)}){_END_AMBIGUOUS}"
+    rf"|{_NAME}[ \t]*\)[ \t]*(?:->|[:{{])")
+"""An unquoted reference, call, index or end of a declaration."""
+_BARE_VARIABLE: Final = re.compile(_VARIABLE.pattern + _END_EXPR)
+_TYPE: Final = "[A-Za-z]+"
+_ANNOTATION: Final = re.compile(rf"{_TYPE}[ \t]+=(?!=)")
+_TYPED_LABEL: Final = re.compile(
+    _NAMED + _any_of((word for names in LABELS.values() for word in names), _EITHER_DASH)
+    + r":[ \t]*(?![\s\S])")
+"""A type can precede the value only after a label that takes a typed initializer."""
+_SHELL_OR_CALL: Final = re.compile(
+    rf"\$(?:\({_ARGS}\)|{_NAME}(?![A-Za-z_0-9])){_END_EXPR}"
+    rf"|{_NAME}\({_ARGS}\){_END_AMBIGUOUS}")
+_BINDING: Final = re.compile(r"[:=][ \t]*(?![\s\S])")
+_ASSIGN: Final = re.compile(r"=[ \t]*(?![\s\S])")
+"""An unqualified call with a bare argument needs an assignment, unlike a dotted call."""
+_PROSE: Final = re.compile("[A-Za-z][a-z]{0,6}[ \t]+[A-Za-z]")
 _PLAIN_KEY: Final = f"[A-Za-z][a-z]{{0,{_TOKEN_LENGTH - 2}}}"
 
 
@@ -528,17 +585,75 @@ def _linked(language: Language, words: Iterable[str], kind: str, value: str = ""
                     f"(?![{_W}]){value}")
 
 
-def _beside() -> Iterator[Form]:
-    """A password in quotation marks right behind its label (``PASSWORD 'hunter2210'``). It is
-    one that would count without its label (`MIN_DISTINCT`), as a person types it. Without
-    quotation marks nothing tells it from the next word of the text ("a password, 2-factor
-    …"), and in a list of names it is the next name (``["password", "password2"]``)."""
+_LINE: Final = r"(?<![^\r\n])"
+_SPACE: Final = "[ \t]*"
+_EOL: Final = (
+    rf"(?:(?![\r\n])[{_in_class(_STOPS + _CLOSERS)}{CLASSES['space']}])*(?=[\r\n]|(?![\s\S]))")
+"""A field belongs to one line. Indentation does not carry it to another."""
+
+
+_FIELD_WORDS: Final = tuple(dict.fromkeys(
+    word for language in (ENGLISH, *LANGUAGES.values()) for word in language.passwords))
+_FIELD_LABEL: Final = _any_of(_FIELD_WORDS, "[ \t]+")
+_SIGN_IN_FIELD: Final = "[A-Za-z0-9!#$%&*+.?@^_~/-]"
+_MIXED_FIELD: Final = (
+    f"(?={_SIGN_IN_FIELD}{{{MIN_DISTINCT}}})"
+    f"(?:(?={_SIGN_IN_FIELD}*[0-9]{{3}})"
+    f"|(?={_SIGN_IN_FIELD}*[A-Z])(?={_SIGN_IN_FIELD}*[0-9]{{2}}))"
+    f"([A-Za-z]{_SIGN_IN_FIELD}*)")
+_NUMBERED: Final = f"{_FIELD_LABEL}[0-9]+"
+_FIELD_VALUE: Final = re.compile(f"(?!{_NUMBERED}(?!{_SIGN_IN_FIELD})){_MIXED_FIELD}")
+_BARE_FIELD: Final = rf"(?!{_NUMBERED}{_EOL}){_MIXED_FIELD}(?<!\.)"
+_LINE_VALUE: Final = _BARE_FIELD + _EOL
+"""The run sets the minimum length. Its final stops stay outside an unquoted line value."""
+_EARLIER_FIELD: Final = re.compile(rf"\n{_SPACE}{_LINE_VALUE}\r?\n")
+_AFTER_OWNER: Final = re.compile(rf"{_CONTACT}[ \t]+[^ \t\r\n]+[ \t]+[^ \t\r\n]")
+_AMOUNT: Final = re.compile("[0-9]+")
+_COLUMNS: Final = ("|", "\t", ",")
+_QUOTED_CELL: Final = r""""([^"\r\n]+)"|'([^'\r\n]+)'"""
+_CELL: Final = re.compile(
+    rf"{_SPACE}(?:{_QUOTED_CELL}|"
+    r"""(?!\[[A-Za-z_]+\][ \t\r]*(?![\s\S]))([^ \t\r\n"']+))[ \t\r]*""")
+_LAST_CELL: Final = re.compile(rf"{_SPACE}(?:{_QUOTED_CELL}|{_BARE_FIELD}){_EOL}\r?")
+_DIVIDER: Final = re.compile(r"[ \t]*:?-+:?[ \t\r]*")
+"""A ruler under the heading gives the column a place even for a plain word."""
+
+
+def _fields() -> Iterator[Form]:
+    """A quoted password in prose, or the contents of a complete field.
+
+    A missing separator needs the bounds of a record. A list of names and a version
+    look like such a record too. Require a mixed run with a group of digits, longer
+    without a capital, and exclude a numbered label.
+    """
     sign = "[A-Za-z0-9!#$%&*+.?@^_~-]"
-    value = f"{_mixed(sign)}[A-Za-z0-9]{sign}{{{MIN_DISTINCT - 1},}}"
+    quoted = f"{_mixed(sign)}[A-Za-z0-9]{sign}{{{MIN_DISTINCT - 1},}}"
     for language in (ENGLISH, *LANGUAGES.values()):
         yield _told("password", "stated", language.passwords,
-                    f"{_label(language, language.passwords)}[ \t]*"
-                    f"{_OPEN_QUOTE}({value}){_CLOSE_QUOTE}")
+                    f"{_label(language, language.passwords)}{_SPACE}"
+                    f"{_OPEN_QUOTE}({quoted}){_CLOSE_QUOTE}")
+
+    words, label, value = _FIELD_WORDS, _FIELD_LABEL, _FIELD_VALUE.pattern
+    heading = rf"""(?<![\s\S]){_SPACE}["']?{label}["']?[ \t\r]*(?![\s\S])"""
+    yield Form("password", "secret", "loose", heading, "label", "column", labels=words)
+    line = _LINE + _SPACE
+    gap = f"(?:[ \t]+|{_SPACE}(?:->|=>|[-\u2013\u2014\u2192]|\\r?\\n){_SPACE})"
+    yield _told("password", "loose", words, f"{line}{label}{gap}{_LINE_VALUE}")
+    bar = rf"{_SPACE}\|{_SPACE}"
+    yield _told("password", "loose", words,
+                rf"{line}\|{_SPACE}{label}{bar}{value}{_SPACE}\|{_EOL}")
+    # Only a whole pair. Commas in prose and the next member of a longer list say nothing.
+    pair = rf"""\[{_SPACE}['"]{label}['"]{_SPACE},{_SPACE}['"]{value}['"]{_SPACE}\]"""
+    yield _told("password", "loose", words, pair)
+    yield _told("password", "stated", words,
+                rf"<{label}>{_SPACE}([^<> \t\r\n]+){_SPACE}</{label}>")
+
+    # A translation often repeats the label. A short word can name the field's type.
+    name = _any_of(LOOSE_PASSWORDS, _EITHER_DASH)
+    char = r"""[^"'\r\n]"""
+    plain = rf"""(?!{char}{{0,2048}}{name}){char}{{{MIN_DISTINCT},2048}}"""
+    yield _told("credential", "loose", LOOSE_PASSWORDS,
+                rf"""["']{_NAME}_{name}["']{_SPACE}:{_SPACE}["']({plain}|[0-9]{{4,}})["']""")
 
 
 def _worded() -> Iterator[Form]:
@@ -607,7 +722,8 @@ def _contacts() -> Iterator[Form]:
     every one of at least eight digits. A bare run of digits is none otherwise, and neither is
     a group of a longer run of groups (a card number, an address, a version): the group before
     or after it disqualifies the match. A number right behind another one is a number of its
-    own: its ``+`` or ``(`` begins it.
+    own when its ``+`` or ``(`` begins it, or when two local numbers each have their own
+    three, three and four digits joined by dots or hyphens.
 
     A contact is no part of a longer word: an ASCII letter, an underscore or a digit of any
     script beside a match makes it part of an identifier or a longer number. A letter of
@@ -621,8 +737,11 @@ def _contacts() -> Iterator[Form]:
                r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}"
                f"(?![A-Za-z_{_D}-])", ("@",), before=f"(?<![A-Za-z_.+%{_D}-])")
     digit = f"[{_D}]"
+    end = rf"(?![A-Za-z_\/:{_D}-]|[ .-]{digit})"
+    local = f"{digit}{{3}}[.-]{digit}{{3}}[.-]{digit}{{4}}"
     yield Form(
         "phone", "phone", "contact",
+        f"(?:{local}(?= {local}{end})|"
         rf"(?:\+{digit}{{1,3}}(?:[ .-]?(?:\({digit}{{1,4}}\)|\((?!{digit}{{1,4}}\)){digit}{{1,4}}"
         rf"|{digit}{{1,4}}\)?)){{2,5}}"  # international
         rf"|\({digit}{{2,4}}\)[ .-]?{digit}{{3,4}}[ .-]?{digit}{{3,4}}"  # (area) local
@@ -630,11 +749,11 @@ def _contacts() -> Iterator[Form]:
         f"|0{digit}{{2,3}}[ .-]{digit}{{7,8}}"  # area code
         f"|1[3-9]{digit}{{9}}"  # mainland China mobile
         f"|1[ .-]{digit}{{3}}[ .-]{digit}{{3}}[ .-]{digit}{{4}}"  # North America
-        rf")(?![A-Za-z_\/:{_D}-]|[ .-]{digit})", "digits", "digits8",
+        f"){end})", "digits", "digits8",
         before=rf"(?<![A-Za-z_+\/.:{_D}-])(?<!{digit}[ .-])")
 
 
-FORMS: Final = (*_keys(), *_labelled(), *_beside(), *_worded(), *_numbers(), *_contacts())
+FORMS: Final = (*_keys(), *_labelled(), *_fields(), *_worded(), *_numbers(), *_contacts())
 """Every form, in the order it is looked for."""
 
 
@@ -707,6 +826,7 @@ def _digits(digit: str) -> _Digits:
 
 _STATED: Final = _reads("stated")
 _VALUES: Final = (*_STATED, *_reads("loose"))
+_UNLABELLED: Final = tuple(read for read in _STATED if not read.form.labels)
 _NUMBERS: Final = _reads("number")
 _TOKENS: Final = _reads("token")
 _ALL_DIGITS: Final = _digits(CLASSES["digit"])
@@ -778,7 +898,6 @@ def is_label(word: str) -> bool:
 # Values -------------------------------------------------------------------------------------
 MIN_VALUE_CHARS: Final = 4
 """The fewest characters that are a value of their own."""
-_TRAILING: Final = ".,;:!?\u3002\uff0c\uff1b\uff1a\uff01\uff1f\u3001\u2026"
 _WHITE: Final = re.sub(r"(.)-(.)", lambda ends: "".join(
     map(chr, range(ord(ends[1]), ord(ends[2]) + 1))), CLASSES["space"], flags=re.DOTALL)
 """The characters of the class ``space``."""
@@ -803,8 +922,6 @@ _LONG_ENOUGH: Final = 64
 run of combining marks is so never composed, which takes a time by the square of its length."""
 
 
-_PLAIN: Final = re.compile(_PLAIN_WORD)
-_GOES_ON: Final = re.compile("[ \t]+[A-Za-z]")
 _HEX: Final = re.compile("[0-9a-fA-F]+")
 _JOINED_WORDS: Final = re.compile(r"^(?:[A-Za-z]+|[0-9]+)(?:[-_](?:[A-Za-z]+|[0-9]+))+(?![\s\S])")
 """A name built of words and numbers. No piece mixes letters with digits."""
@@ -904,10 +1021,18 @@ def _random(value: str) -> bool:
     return -math.fsum(share * math.log2(share) for share in shares) > 4.5
 
 
-def _passes(check: Check | None, text: str, start: int, end: int, *, bare: bool) -> bool:
+def _variable(value: str, *, bare: bool) -> bool:
+    """A quoted reference fills its quotes. A bare one may end a sentence."""
+    if bare:
+        return _BARE_VARIABLE.match(value) is not None
+    return _VARIABLE.fullmatch(value) is not None
+
+
+def _passes(check: Check | None, text: str, label: int, start: int, end: int, *, bare: bool,
+            ) -> bool:
     """Whether what a pattern matched, ``text[start:end]``, is a value.
 
-    ``value``, after a label: not the name of a variable (``${API_KEY}``), nor, without
+    ``value``, after a label: no variable or unquoted expression, nor, without
     quotation marks (``bare``), the first word of ordinary text: a plain word (fewer than 8
     ASCII letters, no capital after the first) that more words follow (spaces or tabs, then an
     ASCII letter): "password: what do I use". A word that ends the text or sentence is a value
@@ -918,8 +1043,23 @@ def _passes(check: Check | None, text: str, start: int, end: int, *, bare: bool)
         return True
     value = text[start:end]
     if check == "value":
-        return not (_VARIABLE.fullmatch(value) or (
-            bare and _PLAIN.fullmatch(value) and _GOES_ON.match(text, end)))
+        if "\n" in text[label:start] and _EARLIER_FIELD.search(text, label, start):
+            return False
+        if _variable(value, bare=bare):
+            return False
+        if not bare:
+            return True
+        # A bare amount after more words belongs to the next clause.
+        if _AMOUNT.fullmatch(value) and _AFTER_OWNER.search(text, label, start):
+            return False
+        if _PROSE.match(text, start):
+            return False
+        if _ANNOTATION.match(text, start) and _TYPED_LABEL.search(text, label, start):
+            return False
+        if _EXPRESSION.match(text, start):
+            return not _BINDING.search(text, max(0, start - 32), start)
+        return not (_SHELL_OR_CALL.match(text, start)
+                    and _ASSIGN.search(text, max(0, start - 32), start))
     if check == "prc_id":
         return _prc_id(value)
     if check == "random":
@@ -927,7 +1067,7 @@ def _passes(check: Check | None, text: str, start: int, end: int, *, bare: bool)
     return _ALL_DIGITS.enough.match(value) is not None
 
 
-def _end(check: Check | None, text: str, start: int, end: int, *, bare: bool) -> int:
+def _end(check: Check | None, text: str, match: re.Match[str], start: int, end: int) -> int:
     """Where the value ends that a pattern matched as ``text[start:end]``; ``start`` when it is
     none (`_passes`).
 
@@ -935,13 +1075,14 @@ def _end(check: Check | None, text: str, start: int, end: int, *, bare: bool) ->
     it. So the last group is left out until the check digit is right. A value without quotation
     marks (``bare``) does not hold the full stop of its sentence.
     """
+    bare = match.lastindex == 2
     if check == "luhn":
         while len(digits := text[start:end].replace(" ", "").replace("-", "")) >= _LEAST_CARD:
             if _luhn(digits):
                 return end
             end = max(text.rfind(" ", start, end), start)
         return start
-    if not _passes(check, text, start, end, bare=bare):
+    if not _passes(check, text, match.start(), start, end, bare=bare):
         return start
     if check == "value" and bare and end > start + 1 and text[end - 1] in ".。":
         return end - 1
@@ -992,9 +1133,65 @@ def _next(read: _Read, text: str, match: re.Match[str]) -> re.Match[str] | None:
         read.behind.match(text, end + 1) if text.startswith(" ", end) else None)
 
 
+def _columns(read: _Read, text: str) -> Iterator[_Hit]:
+    """A password column in consecutive rows of the same width.
+
+    An unruled row needs a distinctive value. Only simple cells are read. Offsets
+    refer to the original lines, including any quotes or carriage returns.
+    """
+    if "\n" not in text:
+        return
+    for separator in _COLUMNS:
+        if separator not in text:
+            continue
+        offset = width = 0
+        columns: set[int] = set()
+        ruled = False
+        for line in text.split("\n"):
+            cursor, offset = offset, offset + len(line) + 1
+            cells = line.split(separator)
+            if len(cells) != width or len(cells) < 2:
+                columns.clear()
+            if len(cells) < 2:
+                continue
+            if not columns:
+                # A label beside a value on the same row is not a column heading.
+                if _SECRET in line or any(_FIELD_VALUE.fullmatch(s.strip(" \t\r")) for s in cells):
+                    continue
+                columns = {i for i, raw in enumerate(cells) if read.pattern.fullmatch(raw)}
+                width, ruled = len(cells), False
+                continue
+            if separator == "|" and "-" in line and all(
+                    _DIVIDER.fullmatch(s) for s in cells if s.strip(" \t\r")):
+                ruled = True
+                continue
+            for index, raw in enumerate(cells):
+                at, cursor = cursor, cursor + len(raw) + 1
+                if index not in columns:
+                    continue
+                last = not ruled and index == width - 1
+                cell = _LAST_CELL if last else _CELL
+                if not (match := cell.fullmatch(raw)):
+                    continue
+                group = match.lastindex or 0
+                value = match[group]
+                bare = group == 3
+                if not ruled and not (last and bare) and not _FIELD_VALUE.fullmatch(value):
+                    continue
+                if _variable(value, bare=bare) or bare and _EXPRESSION.match(value):
+                    continue
+                start, end = at + match.start(group), at + match.end(group)
+                yield _Hit(read.form, start, end, start, end)
+
+
 def _hits(reads: Iterable[_Read], text: str) -> Iterator[_Hit]:
     """What the forms find in ``text``, form by form."""
     held: dict[Needs | None, bool] = {None: True}
+    if reads is _VALUES or reads is _STATED:
+        if _holds_label(text):
+            held["label"] = True
+        else:
+            reads = _UNLABELLED
     told: dict[tuple[str, ...], bool] = {}
     labels: list[tuple[Form, re.Pattern[str]]] = []
     ends: set[int] = set()
@@ -1006,12 +1203,15 @@ def _hits(reads: Iterable[_Read], text: str) -> Iterator[_Hit]:
         if holds and form.labels and (holds := told.get(form.labels)) is None:
             small = small or _small(text)
             holds = told[form.labels] = _in_text(read.labels, small)
+        if holds and form.check == "column":
+            yield from _columns(read, text)
+            continue
         if holds and form.labels and read.behind is not None:
             labels.append((form, read.behind))
         match = read.pattern.search(text) if holds else None
         while match is not None:
             start, end = match.span(match.lastindex or 0)
-            end = _end(form.check, text, start, end, bare=match.lastindex == 2)
+            end = _end(form.check, text, match, start, end)
             if end > start:
                 yield _Hit(form, start, end, *match.span())
                 if form.labels and end == match.end():
@@ -1028,7 +1228,7 @@ def _hits(reads: Iterable[_Read], text: str) -> Iterator[_Hit]:
             if (match := pattern.match(text, at)) is None:
                 continue
             start, stop = match.span(match.lastindex or 0)
-            end = _end(form.check, text, start, stop, bare=match.lastindex == 2)
+            end = _end(form.check, text, match, start, stop)
             if end > start and end not in ends:
                 yield _Hit(form, start, end, *match.span())
                 ends.add(end)
@@ -1301,6 +1501,16 @@ def table() -> dict[str, object]:
         "readUpTo": READ_UP_TO,
         "classes": dict(CLASSES),
         "joinedWords": _JOINED_WORDS.pattern,
+        "columns": {"separators": list(_COLUMNS), "cell": _CELL.pattern,
+                    "lastCell": _LAST_CELL.pattern, "divider": _DIVIDER.pattern,
+                    "value": _FIELD_VALUE.pattern},
+        "valueChecks": {"variable": _VARIABLE.pattern, "expression": _EXPRESSION.pattern,
+                        "field": _EARLIER_FIELD.pattern, "owner": _AFTER_OWNER.pattern,
+                        "bareVariable": _BARE_VARIABLE.pattern,
+                        "type": _ANNOTATION.pattern, "typedLabel": _TYPED_LABEL.pattern,
+                        "amount": _AMOUNT.pattern,
+                        "prose": _PROSE.pattern, "shellOrCall": _SHELL_OR_CALL.pattern,
+                        "binding": _BINDING.pattern, "assign": _ASSIGN.pattern},
         "labels": {
             "en": {**{kind: list(words) for kind, words in LABELS.items()},
                    "password": [*LABELS["password"], *SHAPED_LABELS], "scheme": [SCHEME],

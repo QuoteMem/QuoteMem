@@ -195,7 +195,7 @@ class ColdRows:
         """Every stored row of a kind but ``revision``; the audited kinds are read once."""
         assert self.writer is not None
         if kind not in _AUDITED:
-            return self.writer.indexed_reader().cold_rows(kind)
+            return counted(self.writer.indexed_reader().cold_rows(kind), self.progress)
         if kind not in self._read:
             self._read[kind] = list(self.writer.indexed_reader().cold_rows(kind))
         return self._read[kind]
@@ -244,8 +244,11 @@ class ColdRows:
 
     def _decode(self) -> None:
         """Validate every revision `record` only proved, decoding its vector once."""
-        while self._proven:
-            row, stored = self._proven.popleft()
+        def pending() -> Iterable[tuple[Row, StoredSnapshot]]:
+            while self._proven:
+                yield self._proven.popleft()
+
+        for row, stored in counted(pending(), self.progress):
             numbers = stored.numbers()
             if numbers is None:
                 self._ordinary({**row, "snapshot": from_json(stored.text)})

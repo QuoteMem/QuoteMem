@@ -102,7 +102,7 @@ RevisionOp = Literal["create", "merge", "revise", "requote", "erase"]
 RevisionReason = Literal[
     "independent", "contradiction", "external_correction", "update", "correction",
     "retraction", "same_support", "supplement", "historical_correction",
-    "privacy_requote", "privacy_erase", "rewording",
+    "privacy_requote", "privacy_erase", "rewording", "person",
 ]
 LinkType = Literal["supersedes", "contradicts", "about_entity", "corrects_history"]
 SupersedeRelation = Literal["update", "correct", "retract"]
@@ -172,7 +172,7 @@ REVISION_REASONS: Final[Mapping[RevisionOp, frozenset[RevisionReason]]] = Mappin
     }),
     "merge": frozenset({"same_support"}),
     "revise": frozenset({"supplement", "correction", "retraction", "rewording"}),
-    "requote": frozenset({"privacy_requote"}),
+    "requote": frozenset({"privacy_requote", "person"}),
     "erase": frozenset({"privacy_erase"}),
 })
 """The reason codes each revision op may carry."""

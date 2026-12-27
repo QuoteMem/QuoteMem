@@ -94,12 +94,14 @@ function setup(server, env = {}) {
 }
 
 /** The parsed hook output, checked against Codex's UserPromptSubmit output schema. */
-function contextOf(result) {
+function contextOf(result, warning) {
   assert.equal(result.code, 0);
   assert.equal(result.err, '', 'nothing on stderr');
   if (result.out === '') return null;
   const parsed = JSON.parse(result.out);
-  assert.deepEqual(Object.keys(parsed), ['hookSpecificOutput'], 'no systemMessage, decision or continue');
+  assert.equal(parsed.systemMessage, warning);
+  assert.deepEqual(Object.keys(parsed).sort(), warning
+    ? ['hookSpecificOutput', 'systemMessage'] : ['hookSpecificOutput']);
   assert.deepEqual(Object.keys(parsed.hookSpecificOutput).sort(), ['additionalContext', 'hookEventName']);
   assert.equal(parsed.hookSpecificOutput.hookEventName, 'UserPromptSubmit');
   return parsed.hookSpecificOutput.additionalContext;
@@ -348,11 +350,14 @@ test('forget: pending turns are stored first, then prepare and confirm; the mode
 });
 
 test('degradation: service down, no token, bad input, unknown event: exit 0, silent, fast', async () => {
-  const c = setup({ url: DOWN_URL }, { QUOTEMEM_FORGET_TIMEOUT_MS: '600' });
+  const c = setup({ url: DOWN_URL }, {
+    QUOTEMEM_FORGET_TIMEOUT_MS: '600', LC_ALL: 'fr_FR.UTF-8',
+  });
   // A memory question while the service is down: one short note, so the
   // model does not say that nothing is stored.
   const asked = await c.hook(P.prompt(SID(7), TID(1), 'What is my address? Do you remember?'));
-  assert.match(contextOf(asked), /^\[QuoteMem: memory unavailable\]/);
+  const message = 'QuoteMem n’a pas pu consulter la mémoire pour ce message.';
+  assert.match(contextOf(asked, message), /^\[QuoteMem: memory unavailable\]/);
   assert.ok(asked.ms < 4000, `returned near the recall deadline (${asked.ms} ms)`);
   silent(await c.hook(P.stop(SID(7), TID(1), 'I do not know.')));
   silent(await c.hook(P.end(SID(7))));
@@ -401,9 +406,15 @@ test('notify fallback: records turns when no hook runs, stays out when hooks run
 
 test('privacy: secrets redacted; no token or message text in the log or the state folder', async () => {
   const server = await serve({ '/memory/add': () => ({ status: 500, body: { code: 'internal' } }), '/memory/search': () => ({ status: 503, body: { code: 'busy' } }) });
-  const c = setup(server, { QUOTEMEM_CAPTURE_EVERY: '1', QUOTEMEM_CAPTURE_RETRY_BASE_MS: '10', QUOTEMEM_CAPTURE_MAX_ATTEMPTS: '2', QUOTEMEM_FLUSHER_MAX_WAIT_MS: '1000', QUOTEMEM_DEBUG: '1' });
+  const c = setup(server, {
+    QUOTEMEM_CAPTURE_EVERY: '1', QUOTEMEM_CAPTURE_RETRY_BASE_MS: '10',
+    QUOTEMEM_CAPTURE_MAX_ATTEMPTS: '2', QUOTEMEM_FLUSHER_MAX_WAIT_MS: '1000',
+    QUOTEMEM_DEBUG: '1', LC_ALL: 'en_US.UTF-8',
+  });
   await c.turn(SID(12), 1, 'My key is sk-proj-AbCdEfGhIjKlMnOpQrStUvWxYz012345 and I live near the river.', 'Never share keys.');
-  const busy = contextOf(await c.hook(P.prompt(SID(12), TID(2), 'What is my email again? My password is hunter2xyz')));
+  const question = P.prompt(SID(12), TID(2), 'What is my email again? My password is hunter2xyz');
+  const message = 'QuoteMem could not check memory for this message.';
+  const busy = contextOf(await c.hook(question), message);
   assert.match(busy, /memory unavailable/);
   assert.ok(!busy.includes('hunter2xyz'));
   await waitFor(() => server.of('/memory/add').length === 2, 8000, 'two attempts');

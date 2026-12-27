@@ -522,7 +522,8 @@ _TOLD_NAME = (rf"(?P<name>(?:{HONORIFIC}[A-Z][\w'’-]*"
               rf"(?:\s?{_FORM})?)")
 """A name told after "is" alone: one to three capitalized words, after an optional honorific,
 or a Han run, never a lowercase word ("The user's dog is friendly.")."""
-_TOLD_TIE: Final = re.compile(rf"The user's {_DESCRIPTION}{_GLOSS} is {_TOLD_NAME}\.")
+_TOLD_TIE: Final = re.compile(
+    rf"The user's {_DESCRIPTION}{_GLOSS} is (?:{_TOLD_NAME}|(?P<lower>[a-z]+))\.")
 _NOT_GIVEN: Final = frozenset({
     "American", "British", "English", "French", "German", "Italian", "Spanish", "Portuguese",
     "Chinese", "Japanese", "Korean", "Indian", "Mexican", "Canadian", "Australian", "Russian",
@@ -718,6 +719,16 @@ def name_only(words: str) -> bool:
     return any(pattern.fullmatch(text) is not None for pattern in _NAME_ONLY)
 
 
+_WHOLE: Final = re.compile(
+    r"\b(?:everything|all|anything)\s+(?:\w+\s+)?(?:about|regarding|concerning|to do with)\b"
+    r"|一切|所有|全部", re.IGNORECASE)
+
+
+def asks_everything(text: str, *, whole: bool = False) -> bool:
+    """A request for everything about a subject includes its name."""
+    return (_WHOLE.fullmatch(text) if whole else _WHOLE.search(text)) is not None
+
+
 def asks_name(words: str, *, whole: bool = False) -> bool:
     """Whether ``words`` end by asking for a name, whoever bears it: "forget my manager's
     name", "forget Tom's name", "the name of my son's teacher", "忘掉Emma的名字", "我的猫叫什
@@ -804,7 +815,9 @@ def tied_name(statement: str) -> tuple[str, str] | None:
     return None
 
 
-def told_tie(statement: str, *, any_tie: bool = False) -> tuple[str, str] | None:
+def told_tie(
+    statement: str, *, any_tie: bool = False, stored_initials: str = "",
+) -> tuple[str, str] | None:
     """The description and the name of a statement saying who someone of the user's is by a
     name alone: ("wife", "Sofia") of "The user's wife is Sofia.", ("brother's girlfriend",
     "Chloe") of "The user's brother's girlfriend is Chloe.". Only a description naming a
@@ -815,11 +828,11 @@ def told_tie(statement: str, *, any_tie: bool = False) -> tuple[str, str] | None
     a confirmation's check of what a forget left (``service/forget_statement``) read this
     shape, never what a forget takes or what an Add keeps (`tied_name`). With ``any_tie``,
     a description no tie word names counts too ("trainer" of "The user's trainer is
-    Dario.")."""
+    Dario."). Lowercase initials need a matching stored name."""
     match = _TOLD_TIE.fullmatch(statement.strip())
-    if match is None:
+    if match is None or (match["lower"] and match["lower"] != stored_initials):
         return None
-    description, name = match["description"], match["name"].strip()
+    description, name = match["description"], (match["name"] or match["lower"]).strip()
     first = name.split()[0]
     if (not (any_tie or chain_ties(description)) or first.casefold() in _NOT_NAMES
             or first in _NOT_GIVEN or name in TIES or name in _ZH_ROLES):
@@ -910,6 +923,56 @@ def direct_user_tie(prefix: str) -> frozenset[str] | None:
     if han is not None:
         return _zh_chain(han["chain"]) or None
     return None
+
+
+COPULA: Final = re.compile(r"\s+is\s+|\s*是\s*", re.IGNORECASE)
+"""An "is" between a noun and its name."""
+
+
+def asserted_user_tie(quote: str, name: str, *, apposition: bool = False) -> frozenset[str]:
+    """A direct identification of a name with one unqualified relationship to the user."""
+    text = quote.strip().rstrip(".。!！")
+    sides = COPULA.split(text, maxsplit=1)
+    if len(sides) == 1 and apposition:
+        sides = text.split(",", maxsplit=1)
+    if len(sides) != 2:
+        return frozenset()
+    first, last = (side.strip() for side in sides)
+    role = last if first == name else first if last == name else ""
+    match = _unqualified_role(role + " ")
+    if match and match["singular_owner"] and match.end("head") == len(role):
+        return chain_ties(match["head"])
+    han = _QUOTED_HAN_TIE.fullmatch(role)
+    if han and han.end("chain") == len(role) and not role.startswith("我们"):
+        return _zh_chain(han["chain"])
+    return frozenset()
+
+
+_HAN_NAMING: Final = re.compile(rf"我的?(?P<role>{_HAN_TIE})也(?:叫做|名叫|叫)")
+_HAN_SUBJECT: Final = re.compile(rf"用户的(?P<role>{_HAN_TIE})")
+
+
+def bearer_tie(statement: str, name: str) -> frozenset[str]:
+    """A relationship the statement gives this bearer directly."""
+    if negated(statement) or statement.count(name) != 1:
+        return frozenset()
+    pair = naming_tie(statement)
+    if pair and pair[1] == name:
+        return pair[0]
+    if role := subject_description(statement, name):
+        return chain_ties(role)
+    han = _HAN_SUBJECT.fullmatch(statement.partition(name)[0])
+    return TIES[han["role"]] if han else frozenset()
+
+
+def quoted_naming_tie(prefix: str) -> frozenset[str] | None:
+    """The user's direct relationship to someone they explicitly give a name."""
+    match = _unqualified_role(prefix)
+    if (match and match["singular_owner"] and match["present_copula"]
+            and match["additional_name"] and match["naming_verb"] and not match["name_field"]):
+        return chain_ties(match["head"]) or None
+    han = _HAN_NAMING.fullmatch(prefix.strip())
+    return TIES[han["role"]] if han else None
 
 
 def quoted_user_naming_description(prefix: str) -> str | None:

@@ -1,9 +1,12 @@
 # Use with your agents
 
+[Updating from 0.6.7 or earlier? Start with an empty data folder.](#update-quotemem)
+
 One npm package, `quotemem`, carries the agent adapters, the MCP server
 and the command. The plugins share a local service. That service uses the
 model providers you configure. The default setup uses one main user across
-tools. Setup saves the name in `QUOTEMEM_USER_ID`.
+tools. Setup saves the name in `QUOTEMEM_USER_ID`. Different names still
+share that user's memories unless you enable [multi-user mode](service.md#which-user).
 
 Agents search your memory by default. To search a dataset, name it in the
 request, for example “Search the Work dataset for the release date.”
@@ -13,7 +16,7 @@ Results come from that dataset alone. An empty result stays empty.
 A search never changes where later turns are saved.
 
 Every hook and MCP server reads `~/.quotemem/env` (up to 64 KiB, UTF-8).
-Set `QUOTEMEM_ENV_FILE` to move it. Give one setting as `NAME=value` per line.
+Set `QUOTEMEM_ENV_FILE` to use another file. Give one setting as `NAME=value` per line.
 Blank lines and lines starting with `#` are ignored. The agent's environment
 wins over the file. Claude Code's URL, token and memory name options win
 over both. Setup keeps the other lines when it saves your name. Run
@@ -24,7 +27,8 @@ nothing, and the doctor names it. If the whole file cannot be read (over
 save and search nothing until it can. So do they while the memory name
 (`QUOTEMEM_USER_ID`) is not UTF-8. Restart the agent after editing.
 
-`QUOTEMEM_STATE_DIR` moves plugin state. `QUOTEMEM_DEBUG=1` adds diagnostic
+`QUOTEMEM_STATE_DIR` selects the plugin's folder for queues and logs.
+It does not move files. `QUOTEMEM_DEBUG=1` adds diagnostic
 events in `quotemem.debug.log`. `QUOTEMEM_CURSOR_PROMPT_CONTEXT` accepts `auto`, `on` and `off`.
 For MCP, `QUOTEMEM_SESSION_ID` sets the session, `QUOTEMEM_TIMEOUT_MS`
 the tool deadline, and `QUOTEMEM_AUTO=1` hides Add during automatic capture.
@@ -59,7 +63,7 @@ Quick start (to run a clone instead, follow "From a clone" below):
    | Preset | Models | Trade-off |
    |---|---|---|
    | `default` (recommended) | The competition configuration: chat `deepseek-v4.1-flash-1017` with thinking at high effort, embeddings `qwen3.7-text-embedding` (1024 dimensions), both through Alibaba Cloud Model Studio (DashScope), one API key | Saving memories is slower: a large batch of corrections can take several minutes. Thinking tokens are billed as output tokens. |
-   | `fast` | The same models and key, thinking off | Memories are saved in seconds. |
+   | `fast` | The same models and key, thinking off | Asks for no thinking from the first call. |
    | `custom` | Your own OpenAI-compatible chat and embedding models | Yours to choose |
    | `local` | The chat model and key of `fast`, with [embeddings on this computer](configuration.md#embeddings-on-this-computer) | About 665 MB to download once |
 
@@ -92,19 +96,21 @@ Quick start (to run a clone instead, follow "From a clone" below):
    `QUOTEMEM_CHAT_REASONING=off` asks for no thinking from the first call.
    With `--chat-reasoning default` (`none`), QuoteMem first sends no thinking
    parameter. If a reply shows thinking, QuoteMem learns how to turn it off
-   for that model. What you saved last counts. For scripts,
+   for that model. Models chosen in the console take precedence over a
+   manual edit to `service.env`. Setup normally clears that choice and
+   warns if it remains. For scripts,
    `npx quotemem setup --yes --preset default|fast|custom|local --review fast|standard|full` asks nothing and
    takes the keys from `QUOTEMEM_CHAT_API_KEY` and `QUOTEMEM_EMBED_API_KEY`
    (or `DASHSCOPE_API_KEY` for the presets); `npx quotemem setup --help`
    lists the options.
-3. Done. When an agent first needs memory, its plugin starts the service in
-   the background (`uvx --from quotemem==<plugin version> quotemem serve`,
-   so [uv](https://docs.astral.sh/uv/) must be installed). With the [desktop
-   app](desktop.md) on this computer, its own Python starts it instead
-   ([Desktop apps](#desktop-apps)). That turn goes on
-   without memory; the next ones use it. The first start downloads the
-   service and can take a few minutes; `~/.quotemem/service.log` shows its
-   progress. When the service stops because of a line in `service.env`, the
+3. When an agent first needs memory, its plugin starts the service in
+   the background. It uses the [desktop app](desktop.md)'s Python if the
+   releases match. Otherwise it runs
+   `uvx --from quotemem==<plugin version> quotemem serve` with
+   [uv](https://docs.astral.sh/uv/). The first download can take a few
+   minutes. Check `~/.quotemem/service.log` for progress. Turns can go on
+   without memory until the service answers.
+   When the service stops because of a line in `service.env`, the
    agent is told which, once. `npx quotemem start`, `npx quotemem status` and
    `npx quotemem doctor` say why the service stopped, or which model it waits
    for, and what to do.
@@ -115,6 +121,13 @@ Quick start (to run a clone instead, follow "From a clone" below):
    the model host must be reached directly, add that host to `NO_PROXY`, for
    example `NO_PROXY=127.0.0.1,localhost,.aliyuncs.com` for Model Studio.
    [What Windows does](desktop.md#behind-a-proxy) without a proxy variable.
+
+Run `npx quotemem open` on the computer running the service to see the
+memory console. In the **Memory web**, open a person's card to merge two
+cards for the same person or split a card that mixes up two people.
+In **Parallel City**, turn on **Free walk**. Use the touch controls to
+walk or drive. Tap **Jump** or press Space to jump onto a car. Cars can
+push each other in a collision.
 
 The service keeps running after the agents exit, because they all share it.
 `npx quotemem status` shows whether it runs, its pid, URL and log.
@@ -130,10 +143,20 @@ only for a service URL on this computer (`QUOTEMEM_URL` unset, or
 
 ### Update QuoteMem
 
-From 0.6.1 or later, the new release opens the same data folder as it is:
+**From 0.6.7 or earlier, [start 0.6.9 with an empty data folder](service.md#start-fresh).**
+Keep the old folder untouched and use the release that made it to open it.
+You can import conversations from the original chat files. Review them first
+because earlier forget decisions do not carry over.
+
+Quit connected agents and run `quotemem stop`. Set `QUOTEMEM_DATA_DIR` in
+`~/.quotemem/service.env` to the full path of the new, empty folder.
+Check any custom service URL or token file. If you switch releases later,
+stop the service and select the matching folder first. Both releases
+use the same settings file.
+
+For a global npm installation, continue with these commands.
 
 ```bash
-quotemem stop
 npm install -g quotemem@latest
 quotemem start
 quotemem doctor
@@ -166,16 +189,14 @@ openclaw gateway restart
 
 The other tools run the plugin from the `quotemem` package itself.
 
-From 0.6.0 or earlier, [start fresh](service.md#start-fresh) before you open
-the new release.
-
 ### Resuming after a pause on the same version
 
-If you see “memory is stopped”, run `npx quotemem start`. Check
-`npx quotemem status` and save a fresh turn. The background sender can now
-send queued turns in order. Look for a fact you mentioned during the pause.
+If you see “memory is stopped”, run `npx quotemem start`. It wakes the
+senders for your user and store, even if the agent has closed. Check
+`npx quotemem status` and look for a fact you mentioned during the pause.
 
-Each plugin state folder has a queue for each user and service. By default
+Each plugin state folder has a queue for each user and store. For a
+remote service the queue uses the service address. By default
 the sender keeps up to 10,000 unsent batches (`QUOTEMEM_CAPTURE_QUEUE_MAX`).
 A batch usually holds three turns. Large turns can span batches, and a
 chat can end with a smaller batch.
@@ -241,14 +262,21 @@ address. Port 8765, the default of releases before 0.4.0, always means the
 service of this computer itself. A gateway on this computer that puts keys of
 its own in front of the service is refused too.
 
-No token needs to be copied: the service creates one in `<data-dir>/token` on
-its first start, and every plugin reads it from there. The data folder is
-`~/.local/share/quotemem`; a `QUOTEMEM_DATA_DIR` line in
-`~/.quotemem/service.env` moves it. The started service takes its settings,
-token and data folder from that file only, never from the environment of the
-tool that happened to start it, so every tool gets the same service. Leave
-`QUOTEMEM_TOKEN` unset for it (or put the same token in `service.env`), and
-use the same `QUOTEMEM_URL`, or none, in every tool.
+By default, the local service creates `<data-dir>/token` on its first start.
+Every plugin reads it there. Leave `QUOTEMEM_TOKEN` unset and use the same
+`QUOTEMEM_URL`, or none, in every tool. When a plugin starts the service,
+the model settings and data folder come from `~/.quotemem/service.env`.
+The default folder is `~/.local/share/quotemem`, or
+`$XDG_DATA_HOME/quotemem` if you set `XDG_DATA_HOME` in that file.
+
+**[Moving a data folder](service.md#move-a-data-folder).** For a service
+started by plugins, quit the agents and run `npx quotemem stop`.
+Move the whole folder, set `QUOTEMEM_DATA_DIR`
+in `~/.quotemem/service.env` to its new absolute path and run
+`npx quotemem start`. Let the checks finish before reopening the agents.
+Run `npx quotemem doctor` to check for waiting saves. They can follow the
+move on this account if QuoteMem already recorded the store at its old
+location. Plugin queues stay on the computer where the messages were sent.
 
 **Running the service yourself** still works: start
 `uvx quotemem serve` (or `quotemem serve`) with the model settings of
@@ -257,9 +285,9 @@ npm command reads `~/.quotemem/service.env`: `npx quotemem serve` and
 `npx quotemem check` add its settings, while a plain `uvx quotemem serve` or
 `quotemem serve` from pip does not. The plugins find a running service and start
 nothing. Started by hand, it keeps its data in `~/.local/share/quotemem`, or
-in `$XDG_DATA_HOME/quotemem` when that is set (`QUOTEMEM_DATA_DIR` moves it),
-and the agents read its `<data-dir>/token` the same way, so they need no token
-setting either.
+in `$XDG_DATA_HOME/quotemem` when that is set. `QUOTEMEM_DATA_DIR` selects
+another folder. Make sure the plugins point to that same folder. If you
+ran setup, they still look for the token in the folder set by `service.env`.
 
 **From a clone.** The automatic start and setup's check run
 `uvx --from quotemem==<plugin version>`, the published package. To run a clone
@@ -277,20 +305,18 @@ start the published service while yours is stopped.
 
 **Do not export the token in the shell that starts an agent.** The agent's
 own shell tool inherits that environment, so the model could print the token
-with `env`. For a service on another computer, keep its token in a file that
-only you can read, and point the agents at the file:
+with `env`. For a service on another computer, keep its token in a file
+only you can read, such as `~/.quotemem/token`. Add or update these two
+lines in `~/.quotemem/env`, keeping your other settings.
 
-All agents read `QUOTEMEM_URL` and `QUOTEMEM_TOKEN_FILE` from the
-environment or `~/.quotemem/env`. Claude Code can also keep the token in
-its plugin option, which goes only to its hooks and MCP server.
+```text
+QUOTEMEM_URL=https://memory.example.org
+QUOTEMEM_TOKEN_FILE=~/.quotemem/token
+```
 
-  ```bash
-  mkdir -p ~/.quotemem && chmod 700 ~/.quotemem
-  # save the service's token, and nothing else, in ~/.quotemem/token; then:
-  chmod 600 ~/.quotemem/token
-  printf 'QUOTEMEM_URL=https://memory.example.org\nQUOTEMEM_TOKEN_FILE=~/.quotemem/token\n' > ~/.quotemem/env
-  chmod 600 ~/.quotemem/env
-  ```
+On macOS or Linux, run `chmod 700 ~/.quotemem` and
+`chmod 600 ~/.quotemem/token ~/.quotemem/env`. Claude Code can also keep
+the token in its plugin option, which goes only to its hooks and MCP server.
 
 A variable set in the environment wins over the file. `QUOTEMEM_TOKEN` itself
 is still read when it is set, so unset it if an old setup exported it. The
@@ -309,20 +335,30 @@ A file it changes keeps its permissions and is written through a symlink; its
 text from before QuoteMem was in it is kept as `<file>.quotemem.bak`.
 [Remove QuoteMem](#remove-quotemem) says how to take it out again.
 `quotemem doctor` checks the settings, the token, the service, its
-autostart and `uvx`; `quotemem doctor --compact` runs `uvx quotemem compact`,
-which rewrites the stopped store without its free pages
+autostart and `uvx`. After a rebuild, it reports any changes to people
+that QuoteMem could not apply again. `quotemem doctor --compact` runs
+`quotemem compact`, which rewrites the stopped store without its free pages
 ([What stays in the store's files](forgetting.md#what-stays-in-the-stores-files)). The service's own
 commands also run through this
 command: `quotemem serve`, `check`, `settings`, `remove-kept`, `memories`, `import`, `forget`,
 `place`, `phone`, `cloud`, `export`, `rebuild`, `compact`, `delete-user`, `repair`, `report` and
-`bench` are handed to `uvx quotemem` with their arguments and
-the settings of `~/.quotemem/service.env`. `memories`, `import`, `forget`, `phone`, `place`,
+`bench` run through the matching Python package with their arguments and
+the settings of `~/.quotemem/service.env`. The command uses the matching
+desktop app's Python when available, otherwise `uvx`. Commands that need
+extras such as `bench` use `uvx`.
+If uv cannot get the service,
+`check` and `report` show its error and what the first run needs. Connect to
+the network. If your Python is older than 3.12, run `uv python install 3.12`.
+Then try again.
+
+`memories`, `import`, `forget`, `phone`, `place`,
 `settings`, `remove-kept`, `cloud`, `delete-user` and `repair` call the running service as the
 plugins do: with their `QUOTEMEM_URL`, user and token, from the environment or `~/.quotemem/env`.
 The token of `service.env`, or of the service's data folder, goes only to a
 service on this computer, never to another one. For another data folder than
-that service has (`--data-dir`, or `QUOTEMEM_DATA_DIR` in the shell), they call
-the service of that folder, with its own token. The Python package installs a
+that service has (`--data-dir`, or `QUOTEMEM_DATA_DIR` in the shell when
+`service.env` leaves it unset), they use that folder's address and token
+unless the shell overrides them. The Python package installs a
 command named `quotemem` too, which runs only the service commands. With both
 installed, the first one on `PATH` answers; `npx quotemem` always runs the npm one.
 
@@ -330,15 +366,15 @@ installed, the first one on `PATH` answers; `npx quotemem` always runs the npm o
 |---|---|---|
 | DSH | `dsh plugin --profile quotemem add quotemem` (DSH installs plugins with [pnpm](https://pnpm.io), so `pnpm` must be on `PATH`), then start `dsh --profile quotemem` | seamless |
 | Claude Code | `claude plugin marketplace add QuoteMem/QuoteMem --sparse .claude-plugin integrations`, then `claude plugin install quotemem@quotemem` | seamless |
-| Codex CLI | `codex plugin marketplace add QuoteMem/QuoteMem --sparse .agents --sparse integrations/codex`, then `codex plugin add quotemem@quotemem`, then trust the hooks once with `/hooks` (without the plugin system: `quotemem install codex --write`) | seamless after the one-time trust |
+| Codex CLI | `codex plugin marketplace add QuoteMem/QuoteMem --sparse .agents --sparse integrations/codex`, then `codex plugin add quotemem@quotemem`. Without the plugin system, use `quotemem install codex --write`. | seamless after you trust the hooks with `/hooks`. Repeat after updates. |
 | OpenCode 1.x, 2.x | `quotemem install opencode` prints the block to merge into `opencode.jsonc` | seamless |
 | Gemini CLI | `quotemem install gemini` prints the `gemini extensions install` command | seamless |
 | Cline (VS Code) | `quotemem install cline --write`, then turn on Enable Hooks | seamless |
 | goose | `quotemem install goose --write`, then set `GOOSE_MOIM_MESSAGE_FILE` as it prints | seamless |
-| OpenClaw | `quotemem install openclaw` prints the `openclaw plugins install` command | seamless |
+| OpenClaw | `quotemem install openclaw` prints the `openclaw plugins install` command | seamless for the owner. [Separate channel senders](../integrations/hooks/README.md#openclaw) need multi-user mode. |
 | Cursor | `quotemem install cursor --write`, plus the rule it prints, in each project | Cursor CLI in interactive mode, 2026.11.19 and later: seamless through the turn hooks. Cursor CLI in print mode (`-p`): recall is a session-start digest plus the tools; each run's turns are saved at its end, from the chat's transcript that `sessionEnd` names; forget through the tools or when the conversation is saved; the MCP tools need `--approve-mcps --force`. Keep `QUOTEMEM_*` settings in `~/.quotemem/env`, which both the hooks and the MCP tools read. App 3.20.17 and later: per-turn recall through the prompt hook, and a note to the model for each forget. Every app version saves its turns through the turn hooks; on versions before 3.20.17, recall is a session digest plus the tools |
 | Devin CLI and Desktop | `quotemem install devin --write` in each project | seamless; with Devin CLI 3000.5.20 and later, each turn is saved with the agent's reply |
-| Continue | `quotemem install continue --write` in each project | through the tools: the model saves and searches, guided by a rule |
+| Continue | `quotemem install continue --write` in each project | the model saves and searches through MCP tools. Continue's CLI showed the rule but no tools in testing. |
 | WorkBuddy | the [desktop app](desktop.md), or `quotemem install workbuddy --write`; then Trust the server once in WorkBuddy ([Desktop apps](#desktop-apps)) | through the tools: the model saves and searches, guided by a rule |
 | Claude Desktop | the [desktop app](desktop.md), or `quotemem install claude-desktop --write` | through the tools (the model decides) |
 | Cherry Studio | the [desktop app](desktop.md) shows the entry to import, or `quotemem install cherry-studio` prints it | through the tools (the model decides) |
@@ -405,6 +441,8 @@ previous message text, including replies, recall notes and tool results, to
 your local QuoteMem service for a check before the model call. The service
 returns only character positions. The plugin masks matches in the outgoing
 copy. The current prompt and the saved chat stay as you wrote them.
+The service reuses the local check while the store is unchanged. A forget
+or user deletion clears the cached check and session labels immediately.
 
 Gemini CLI can mask matching text through `BeforeModel`. Non-text tool
 parts stay in place. OpenClaw can mask matches in the outgoing request
@@ -420,8 +458,9 @@ another name.
 
 When the forget saved a translation index, the service can also match
 a translated value and its relation in the same sentence. For example,
-after forgetting “I speak Finnish”, it can mask “芬兰语” in “我会说芬兰语”
-while keeping “我买了芬兰语字典” (I bought a Finnish dictionary). The
+after forgetting “I speak Finnish”, it can mask the word for Finnish in
+a Chinese translation of that sentence while keeping the translation of
+“I bought a Finnish dictionary”. The
 check runs locally without sending the chat to a model. It can miss
 different descriptions of the same fact, such as “I never eat meat”
 and “I’m a vegetarian”. Attachments and provider caches can also
@@ -463,25 +502,28 @@ batches. See [how the hook waits](../integrations/core/README.md#what-hookmemory
   running waits until it has been idle a minute.
 - **Claude Code, Codex, Gemini CLI, Devin, goose, OpenCode, OpenClaw and DSH**
   send other chats idle for a minute at prompts in the first 10 minutes.
-  Claude Code and Codex also check at session start.
+  Claude Code, Codex and Gemini CLI also check at session start.
 
 A memory question can include your recent words from the plugin's files
 before the service can search them. A forget on record at the service
 blocks these messages. See [Recent messages](../integrations/core/README.md#recent-messages)
 for the local checks, including the week after a forget through a plugin.
 
-Otherwise a chat's last turns go out when it ends, or before a forget. A
-chat's last turns are saved once it has been idle for 5 minutes
-(`QUOTEMEM_IDLE_FLUSH_MS`), with no further prompt. (On Windows, PowerShell
-starts this background sender. When it cannot, the plugins start it directly,
-and the turns are saved at the next prompt or session start;
-`quotemem doctor` says which.) The MCP tools stay available for explicit requests: search, history,
+Otherwise a chat's last turns go out when the agent reports that it ended,
+before a forget or after 5 minutes of inactivity (`QUOTEMEM_IDLE_FLUSH_MS`).
+Closing a Codex or goose window can leave the last turn or two waiting
+until your next chat or message. On Windows, PowerShell starts the
+background sender. When it cannot, the plugins start it directly and the
+turns can wait for the next prompt or session start. Run `quotemem doctor`
+to see how the sender started.
+
+The MCP tools stay available for explicit requests: search, history,
 provenance (the quoted evidence behind a memory), a list of what is
 remembered (`quotemem_memories`) and a two-step forget.
 When the service cannot be reached, the turns wait on disk and go out on a
-later hook, after a retry delay of up to 5 minutes, or at once when a hook's
-search reaches the service again. Turns queued when an agent's console is
-closed also go out on a later hook.
+later hook, after a retry delay of up to 5 minutes, or when the service
+answers a search or a background check. After closing a tool, check
+`npx quotemem status` for any turns still waiting.
 
 The [plugin files](../integrations/core/README.md#files-in-the-state-folder)
 include a timestamp for recent recall. A pending forget can still hold the
@@ -572,7 +614,7 @@ name saved by QuoteMem setup, or your OS user name.
 |---|---|---|---|---|
 | DSH | yes | yes | yes, with a note to the model | yes |
 | Claude Code | yes | yes | yes, with a note to the model | yes |
-| Codex CLI | yes, after a one-time `/hooks` trust | yes | yes, with a note | yes |
+| Codex CLI | yes, after you trust the hooks in `/hooks` | yes | yes, with a note | yes |
 | OpenCode 1.x and 2.x | yes | yes | yes, with a note | yes |
 | Gemini CLI | yes | yes | yes, with a note | yes |
 | Cline (VS Code) | yes, once hooks are turned on | yes | yes, with a note | yes |

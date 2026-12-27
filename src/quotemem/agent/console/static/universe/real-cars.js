@@ -1125,6 +1125,26 @@ const WEARS = { // which of them each design comes in
 const NAMES = Object.keys(DESIGNS);
 const FOLK = 6, DYES = 4; // the figures that drive, the ways each is dressed (real-seat.js)
 
+// The same crown, roof edge and bonnet curves as the mesh, under the middle of a shoe.
+const tops = new Map();
+export function carTop(car, x, z, margin = 0) {
+  const name = car.design;
+  const d = DESIGNS[name];
+  const { base, cant, crown } = d.house;
+  const c = cos(car.yaw), s = sin(car.yaw), dx = x - car.x, dz = z - car.z;
+  const a = dx * c - dz * s, b = abs(dx * s + dz * c);
+  if (!tops.has(name)) { tops.set(name, { deck: curve(d.centre), width: curve(d.wide) }); }
+  const { deck, width } = tops.get(name);
+  if (a < d.tail.x - margin || a > d.nose.x + margin || b > width(a) + margin) {
+    return -Infinity;
+  }
+  const r = (p) => (abs((a - p.x) / p.a) ** p.n + (b / p.b) ** p.n) ** (1 / p.n);
+  const edge = r(cant), foot = r(base);
+  const roof = mix(crown.y, cant.y, min(1, edge) ** 2.7);
+  return (car.y ?? 0) + (edge <= 1 ? roof : foot >= 1 ? deck(a)
+    : mix(deck(a), roof, (1 - foot) / (edge - foot)));
+}
+
 // design, paint and driver (one number for a figure and its clothes) of the car with this number,
 // always the same for the same number; the next whole number is another design, and another figure
 // at the wheel (steps of the golden ratio)
@@ -1542,7 +1562,18 @@ export function createFleet({ parent, camera, street = [0.3, 1] }) {
   }
   function place(mesh, { at }, lift = 0, long = 1) {
     const m = mesh.instanceMatrix.array, i = mesh.count++, c = cos(at.yaw), s = sin(at.yaw);
-    const k = i * 16; // (its other numbers stay what they are: a flat turn, no more)
+    const k = i * 16;
+    const u = at.motion;
+    if (u && !lift) {
+      const rock = min(0.32, (abs(u.spin) + 0.4) * 0.075) * sin(u.age * 11)
+        * Math.exp(-2.1 * u.age);
+      view.makeRotationY(at.yaw).multiply(behind.makeRotationX(rock));
+      view.multiply(behind.makeRotationZ(rock * 0.48));
+      const y = max(u.y, (at.y ?? 0) + 1.38 * abs(rock));
+      view.setPosition(at.x, y, at.z).toArray(m, k);
+      return i;
+    }
+    m[k + 1] = m[k + 4] = m[k + 6] = m[k + 9] = 0;
     m[k] = c * long; m[k + 2] = -s * long; m[k + 5] = m[k + 15] = 1; m[k + 8] = s; m[k + 10] = c;
     m[k + 12] = at.x; m[k + 13] = (at.y ?? 0) + lift; m[k + 14] = at.z;
     return i;
@@ -1627,7 +1658,7 @@ export function createFleet({ parent, camera, street = [0.3, 1] }) {
       }
       ground(shades, car, shown * (level > 2 ? 1 - mix : was > 2 ? mix : 1), 0.012, SHADE_AT);
       if (car.driven && night > 0) { ground(beams, car, shown * night, 0.02, BEAM_AT); }
-      if (car.brake || car.driven) { glow(car, shown); }
+      if (!car.at.motion && (car.brake || car.driven)) { glow(car, shown); }
     }
     for (const m of group.children) {
       m.visible = m.count > 0;

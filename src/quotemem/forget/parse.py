@@ -50,8 +50,15 @@ from quotemem.core.early_check import beyond_latin
 from quotemem.core.entities import USER, QuoteSpanV1
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.forget_cut import list_bounds
+from quotemem.core.forget_detail import choice_number
 from quotemem.core.forget_left import ask_clause, asked_characters
-from quotemem.core.forget_match import clauses, negated, prohibits_forget
+from quotemem.core.forget_match import (
+    asks_everything,
+    clauses,
+    negated,
+    only_joins,
+    prohibits_forget,
+)
 from quotemem.core.forget_pick import MAX_FORGET_STATEMENT_CHARS
 from quotemem.core.forget_remainder import readable_text, says
 from quotemem.core.forget_reword import (
@@ -61,6 +68,7 @@ from quotemem.core.forget_reword import (
     command_object,
     given_value,
     listed_values,
+    lone_characters,
     possessive_reference,
 )
 from quotemem.core.forget_time import source_reference
@@ -128,6 +136,8 @@ from quotemem.ingestion.forget_requests import (
     points_back,
     reports_change,
     requested,
+    speech_reference,
+    whole_object,
     withdrawn,
 )
 from quotemem.ingestion.forget_requests import bounded_statement as _bounded
@@ -288,6 +298,8 @@ class Parse(_Frozen):
     """Whether another request of its sentence comes before it."""
     repeats: int | None = Field(default=None, exclude=True)
     """The request of its message, by position, that already asks for the same."""
+    references: tuple[Span, ...] = Field(default=(), exclude=True)
+    """The complete set of earlier quotes that every reader gave together."""
     pending_start: int | None = Field(default=None, exclude=True)
     """A disjoint replacement before every possible target of an unresolved read."""
 
@@ -603,15 +615,48 @@ def _told(reading: Reading, key: str, named: Sequence[Target]) -> str | None:
     return _covering_scope(own) if own else "[]"
 
 
-def _own_things(things: Sequence[Target], sentence: int, context: ParseContext) -> list[Target]:
-    """The targets that name a thing of their own. "Their details" after a person asked for
-    as a whole says nothing more."""
+def _amount_of_it(words: str) -> bool:
+    """A quantity pointing back, without a subject of its own."""
+    parts = words.split()
+    if not parts or not points_back(parts[-1]):
+        return False
+    return not content_terms(words) or asks_everything(" ".join(parts[:-1]), whole=True)
+
+
+def _amount_scope(words: str) -> bool:
+    """A scope may name only the amount of the subject a reader already points at."""
+    if _amount_of_it(words):
+        return True
+    if not beyond_latin(words):
+        return False
+    return asks_everything(words, whole=True) or (
+        asks_everything(words[:-1], whole=True) and beyond_latin(words[-1])
+        and not lone_characters(words[-1]))
+
+
+def _appended_amount(text: str, end: int) -> bool:
+    """A continuation that names no object beyond the original subject."""
+    tail = text[end:].rstrip(" .。")
+    listing = listed_values(text, require_personal_label=False)
+    return bool(listing and text[:end].casefold() in listing.values and len(listing.values) == 2
+                and any(_amount_of_it(value) and tail.casefold().endswith(value)
+                        and only_joins(tail[:-len(value)]) for value in listing.values))
+
+
+def _own_things(things: Sequence[Target], sentence: int, context: ParseContext, *,
+                subjects: bool) -> list[Target]:
+    """The targets that name a thing of their own."""
     own: list[Target] = []
     for thing in things:
         part, = _placed([thing.place], sentence, context)
-        if not (own and own[-1].kind in _WHOLE_KINDS and own[-1].state != "open"
-                and possessive_reference(context.words(part))):
-            own.append(thing)
+        if own and own[-1].kind in _WHOLE_KINDS and own[-1].state != "open":
+            if possessive_reference(context.words(part)):
+                continue
+            if (subjects and len(things) == 2 and _amount_of_it(context.words(part))
+                    and all(item.state == "settled" and item.place[0] == context.key(sentence)
+                            for item in things)):
+                continue
+        own.append(thing)
     return own
 
 
@@ -630,8 +675,10 @@ def from_reading(sentence: int, context: ParseContext, reading: Reading, *,
         return Parse(sentence=span, is_request=False, kind=None, about=None, asked=[],
                      scope=[], replacement=None, none_reason=_DISMISSAL if dismissed else None,
                      confidence=_AGREED, decision_id=reading.decision_id)
-    found = _own_things(reading.targets(holds, unattended), sentence, context) if (
-        request == _YES) else []
+    subjects = (reading.unanimous and set(reading.kinds) == {KINDS[0]}
+                and set(reading.scopes) == set(reading.replacements) == {"[]"})
+    found = _own_things(reading.targets(holds, unattended), sentence, context,
+                        subjects=subjects) if request == _YES else []
     named = [thing for thing in found if thing.state == "settled" or ties and thing.state == "tied"]
     unnamed = not named and "[]" in reading.asked
     if request is None or (request == _YES and unnamed):
@@ -686,6 +733,10 @@ def from_reading(sentence: int, context: ParseContext, reading: Reading, *,
                         "pending_start": part.start, "pending_end": part.end}))
     first, *others = sorted(rows, key=lambda row: (
         not row.settled, [(part.source != PREVIOUS, part.start) for part in row.asked]))
+    if others and subjects and len(set(reading.asked)) == 1:
+        together = tuple(_spans(reading.asked[0], sentence, context))
+        if all(part.source == span.source and part.end <= span.start for part in together):
+            first = first.model_copy(update={"references": together})
     return first.model_copy(update={"beside": tuple(others)}) if others else first
 
 
@@ -911,62 +962,118 @@ def _agreed_suffix(
     return wide
 
 
-def _agreed_field(
-    text: str, target: str, votes: Sequence[Mapping[str, str] | None],
+def _agreed_list(
+    texts: Mapping[str, str], target: str, votes: Sequence[Mapping[str, str] | None],
     *, expand: bool = False,
-) -> str | None:
-    """The same field quoted alone, in pieces or with its examples is one target.
+) -> tuple[_Place, Kind, tuple[_Place, ...]] | None:
+    """A field or subject and its examples form one target.
 
-    A reader who read a request and quoted nothing names no other target: where the others
-    are a majority, it does not veto."""
+    A subject needs agreement on the whole and two readings of the complete list.
+    A personal field can stand on its own when every reader who names it agrees.
+    """
     if unread(votes):
         return None
     nothing = [vote for vote in votes if vote is not None and vote.get(_REQUEST_KEY) == _YES
                and vote.get(_ASKED_KEY) == "[]" and vote.get(_SCOPE_KEY) == "[]"]
     if nothing and enough(len(votes) - len(nothing), len(votes)):
         votes = [vote for vote in votes if vote not in nothing]
-    starts: set[int] = set()
+    readings: list[tuple[list[_Place], list[_Place]]] = []
+    personal = entity = True
     for vote in votes:
-        if (vote is None or vote.get(_REQUEST_KEY) != _YES or vote.get("about") != _USER
+        if (vote is None or vote.get(_REQUEST_KEY) != _YES
                 or vote.get("replacement") != "[]"):
             return None
-        asked = json.loads(vote[_ASKED_KEY])
-        if not asked or any(key != target for key, _, _ in asked):
+        quotes = _places(vote[_ASKED_KEY])
+        asked = [part for part in quotes if part[0] == target]
+        if not asked:
             return None
-        starts.add(min(low for _, low, _ in asked))
-    if len(starts) != 1:
-        return None
-    start, = starts
+        # A reference in another sentence must pass the same test in either role.
+        scope = _places(vote[_SCOPE_KEY])
+        scope.extend(part for part in quotes if part[0] != target)
+        readings.append((asked, scope))
+        personal &= vote.get(_ABOUT_KEY) == _USER
+        entity &= vote.get(_KIND_KEY) == KINDS[0]
+    text = texts[target]
+    starts = {min(low for _, low, _ in asked) for asked, _ in readings}
+    start = min(starts)
     clause = text[start:]
-    listing = listed_values(clause, require_personal_label=not expand)
+    field = listed_values(clause)
+    listing = field or listed_values(clause, require_personal_label=False)
     if not listing or not listing.inclusive or ask_clause(clause) != clause:
+        return None
+    subject = entity and not nothing and (field is None or asks_everything(listing.label)
+                                          or not any(scope for _, scope in readings))
+    if not subject and (not personal or len(starts) != 1 or not (field or expand)):
         return None
     label_end = start + len(listing.label)
     end = len(text.rstrip(" .。"))
-    anchored = listed_values(clause) is not None
+    place = (target, start, end)
+    label = (target, start, label_end)
+    prefix = text[start:max(starts)]
+    named = whole_object(text[max(starts):label_end] if points_back(prefix) else listing.label)
+    limits: set[_Place] = set()
+    if subject:
+        if not any(label in asked or place in asked for asked, _ in readings):
+            return None
+        # Readers can finish an enumeration before naming another subject.
+        ends = Counter(high for asked, _ in readings
+                       for (_, base, high), (_, low, stop) in pairwise(asked)
+                       if label_end < high < low and (outer := list_bounds(text[base:stop]))
+                       and outer.spans[-2][1] == high - base and outer.spans[-1][0] == low - base)
+        for cut in sorted(ends):
+            if not enough(ends[cut], len(readings)):
+                continue
+            earlier = listed_values(text[start:cut], require_personal_label=False)
+            if earlier and earlier.inclusive:
+                if any(key == target and high > cut for _, scope in readings
+                       for key, _, high in scope):
+                    return None
+                listing = earlier
+                place = target, start, cut
+                break
+    anchored = field is not None
     complete = 0
-    for vote in votes:
-        assert vote is not None
-        asked = json.loads(vote[_ASKED_KEY])
+    requested = False
+    for asked, scope in readings:
         anchored &= any(low == start and high >= label_end for _, low, high in asked)
-        scope = json.loads(vote["scope"])
+        if subject:
+            # The readers name one common subject, in more or fewer words.
+            heads = [quote for quote in asked if quote[1] < label_end]
+            if (len(heads) != 1 or heads[0][2] <= max(starts)
+                    or not (_inside(heads[0], label) or heads[0][2] in (place[2], end))):
+                return None
         for key, low, high in scope:
+            if subject and (key, low, high) == place:
+                continue
+            # A reader can quote the subject itself as scope, or the
+            # reference preceding it. A qualifier alone is a real limit.
+            if subject and _inside((key, low, high), label):
+                if not (token_contained(named, text[low:high])
+                        or asks_everything(text[low:high], whole=True)
+                        or low == start and high in starts and points_back(text[low:high])):
+                    limits.add((key, low, high))
+                continue
+            if (subject and key != PREVIOUS and tuple(texts).index(key) > tuple(texts).index(target)
+                    and _amount_scope(texts[key][low:high])):
+                continue
             if key != target or low < label_end or high < end:
                 return None
             if text[label_end:low].strip(" ,，"):
                 quoted = listed_values(text[low:high])
                 if quoted is None or quoted.values != listing.values:
                     return None
-        examples = [text[max(low, label_end):high] for _, low, high in (*asked, *scope)
-                    if high > label_end]
+        examples = [text[max(low, label_end):min(high, place[2])]
+                    for key, low, high in (*asked, *scope)
+                    if key == target and high > label_end and low < place[2]]
         if all(any(token_contained(value, quote) for quote in examples)
                for value in listing.values):
             complete += 1
-    # For a clause label or shorter field quotes, the list itself needs
-    # corroboration, separate from agreement on the start of the field.
+            requested |= not scope
+    if subject:
+        return (place, KINDS[0], tuple(sorted(limits))) if complete >= 2 and requested else None
     if not anchored and (not expand or complete < 2):
         return None
-    return json.dumps([[target, start, end]])
+    return place, _ATTRIBUTE, ()
 
 
 type _Place = tuple[str, int, int]
@@ -1117,7 +1224,7 @@ def targets(votes: _Votes, texts: Mapping[str, str], target: str,
     speaks = {at: runs or scopes[at] for at, runs in asked.items()}
     quoted = sorted({run for runs in asked.values() for run in runs},
                     key=lambda run: (run[2] - run[1], run))
-    field = _agreed_field(texts[target], target, votes, expand=expand_fields)
+    listing = _agreed_list(texts, target, votes, expand=expand_fields)
     pieces: list[_Place] = []
     for run in quoted:
         if not any(_overlap(run, piece) for piece in pieces):
@@ -1139,7 +1246,7 @@ def targets(votes: _Votes, texts: Mapping[str, str], target: str,
                 return run
         return None
 
-    whole = None if field is None else _places(field)[0]
+    whole = listing[0] if listing else None
     if whole is None and not enough(sum(len(runs) > 1 for runs in asked.values()), count):
         whole = holding(quoted, None, enough)
         if whole is not None:
@@ -1147,9 +1254,9 @@ def targets(votes: _Votes, texts: Mapping[str, str], target: str,
             agreed = [enough(len(readers(piece)), count) for piece in joined]
             if len(_things(joined, texts)) > 1 and any(agreed) and not all(agreed):
                 whole = None
-    found = {} if whole is None else {whole: set(heard) if field else readers(whole)}
+    found = {} if whole is None else {whole: set(heard) if listing else readers(whole)}
     for piece in pieces:
-        if whole is not None and _overlap(piece, whole):
+        if listing and piece[0] != target or whole is not None and _overlap(piece, whole):
             continue
         own = [run for run in quoted if _overlap(run, piece)
                and sum(_overlap(run, other) for other in pieces) == 1]
@@ -1176,6 +1283,10 @@ def targets(votes: _Votes, texts: Mapping[str, str], target: str,
             return False
         if any(_inside(limit, other) for other in kept):
             return _inside(limit, place) and enough(said, count)
+        if (place[0] == limit[0] == target and place[2] <= limit[1] and len(kept) == 1
+                and all(vote[_KIND_KEY] == KINDS[0] for vote in heard.values())
+                and _appended_amount(texts[target][place[1]:], place[2] - place[1])):
+            return False
         beside = limit[0] != target or any(
             other[0] == target and len(_runs_of((other, limit), texts)) == 1
             for other in kept if other == place or kept[other] != "open")
@@ -1186,8 +1297,8 @@ def targets(votes: _Votes, texts: Mapping[str, str], target: str,
         """What one reader says of a target: its own quotes when that is all the sentence asks
         for, else those of this target, and of a quote that names another too only its part."""
         kind = heard[at][_KIND_KEY]
-        if field and place == whole:
-            return kind, (place,), ()
+        if listing and place == whole:
+            return kind, (place,), listing[2]
         if len(kept) == 1:
             return kind, tuple(_places(heard[at][_ASKED_KEY])), tuple(scopes[at])
         words = tuple(place if any(_overlap(run, other) for other in kept if other != place)
@@ -1198,11 +1309,14 @@ def targets(votes: _Votes, texts: Mapping[str, str], target: str,
     for place, named in kept.items():
         # Who read a request and quotes nothing of it speaks for the only thing it asks.
         who = sorted(found[place] | silent if len(kept) == 1 else found[place])
-        limits = [] if field and place == whole else sorted(
-            {limit for quotes in scopes.values() for limit in quotes if limited(place, limit)})
+        limits = sorted({limit for quotes in scopes.values() for limit in quotes
+                         if (not listing or place != whole or limit[0] != target)
+                         and limited(place, limit)})
+        if listing and place == whole:
+            limits.extend(listing[2])
         words = texts[place[0]][place[1]:place[2]]
         kinds = [heard[at][_KIND_KEY] for at in who]
-        kind, split = (_ATTRIBUTE, False) if field and place == whole else _counted_kind(
+        kind, split = (listing[1], False) if listing and place == whole else _counted_kind(
             kinds, count, None if holds is None else functools.partial(holds, words),
             lambda: len(kept) == 1 and unattended is not None and unattended(),
             {heard[at][_KIND_KEY] for at in who if any(limit in limits for limit in scopes[at])})
@@ -2356,6 +2470,103 @@ def _each_once(context: ParseContext, rows: Sequence[Parse]) -> list[Parse]:
     def back(part: Span) -> bool:
         return points_back(context.words(part))
 
+    def names_another(later: str) -> bool:
+        another = direct_object(later)
+        return bool((another and not _amount_of_it(another))
+                    or listed_values(later, require_personal_label=False)
+                    or len(clauses(later, min_terms=1)) > 1)
+
+    def subject_only(item: Parse) -> bool:
+        return (item.kind == KINDS[0] and item.projection_ready and not item.replacement
+                and not item.split and not item.part_only and len(item.asked) == 1
+                and item.asked[0].source != PREVIOUS)
+
+    def same_start(part: Span, subject: Span) -> bool:
+        low, high = sorted((part.start, subject.start))
+        return low == high or speech_reference(context.text[low:high].strip())
+
+    def within(part: Span, subject: Span, end: int) -> bool:
+        return (part.source == subject.source and subject.start <= part.end <= end
+                and (subject.start <= part.start or same_start(part, subject)))
+
+    def refers(part: Span, subject: Span, later: Span) -> bool:
+        """A word in the original subject or its quantity in the later request."""
+        return within(part, subject, subject.end) or (
+            part.source == later.source and later.start <= part.start < part.end <= later.end
+            and _amount_scope(context.words(part)))
+
+    def included(ask: Parse, row: Parse) -> bool:
+        """A later reading repeats the subject or its complete enumeration."""
+        if not subject_only(ask) or not subject_only(row):
+            return False
+        original, again = ask.asked[0], row.asked[0]
+        if again.start >= row.sentence.start:
+            return (not ask.scope and not row.scope and len(asks) == 1
+                    and _amount_of_it(context.words(again)))
+        later = context.words(row.sentence)
+        if names_another(later):
+            return False
+        clause = context.text[original.start:ask.sentence.end].rstrip(" .。")
+        if (not ask.scope and not row.scope and len(asks) == 1
+                and original.end <= again.start and again.end == original.start + len(clause)
+                and _amount_of_it(context.words(again)) and _appended_amount(
+                    clause, original.end - original.start)):
+            return True
+        listing = listed_values(clause, require_personal_label=False)
+        end = stop = original.end
+        if listing and listing.inclusive:
+            end = original.start + len(listing.label)
+            if original.end == end and ask_clause(clause) == clause:
+                stop = original.start + len(clause)
+            if any(limit.source != original.source or not (
+                    row.sentence.start <= limit.start < limit.end <= row.sentence.end
+                    and _amount_scope(context.words(limit))
+                    or end <= limit.start < limit.end == stop and all(
+                        token_contained(value, context.words(limit)) for value in listing.values))
+                   for limit in ask.scope):
+                return False
+        elif ask.scope:
+            return False
+        if not within(again, original, stop):
+            return False
+
+        if not all(refers(limit, original, row.sentence) for limit in row.scope):
+            return False
+        if (listing and listing.inclusive and again.end in (end, stop)
+                and same_start(again, original)):
+            return True
+        # The same sentence can quote the head and its examples separately.
+        # A name inside a description can be a different subject by itself.
+        parts: list[Span] = []
+        peers = [peer for peer in rows if peer.sentence == row.sentence]
+        for peer in peers:
+            if not subject_only(peer) or not all(
+                    refers(limit, original, row.sentence) for limit in peer.scope):
+                return False
+            part, = peer.asked
+            if within(part, original, stop):
+                parts.append(part)
+            elif not refers(part, original, row.sentence):
+                return False
+        if not parts or parts[-1].end != stop:
+            return False
+        head, *examples = parts
+        if listing and listing.inclusive:
+            return (context.text[original.start:head.end].casefold() == listing.label
+                    and all(any(token_contained(value, context.words(part)) for part in examples)
+                            for value in listing.values))
+        # Individual majorities cannot establish a joint reference. A later
+        # sentence that names or counts the targets has its own selection.
+        if listing or len(asks) != 1 or len(examples) < 2:
+            return False
+        if (any(content_terms(context.words(part)) & content_terms(later) for part in parts)
+                or any(choice_number(word) == len(parts) for word in token_seq(later))):
+            return False
+        if any(len(token_seq(context.text[a.end:b.start])) > 1 for a, b in pairwise(parts)):
+            return False
+        return peers[0].references == tuple(parts) or any(
+            words == tuple(parts) and not limits for words, limits in ask.variants)
+
     def meant(part: Span, ask: Parse) -> bool:
         words = context.words(part)
         return any(said([part]) == said([own]) or part.source == own.source
@@ -2379,13 +2590,29 @@ def _each_once(context: ParseContext, rows: Sequence[Parse]) -> list[Parse]:
         if row.settled and row.is_request and row.asked and row.replacement is None:
             own = [part for part in row.asked if part.source == row.sentence.source
                    and row.sentence.start < part.end and part.start < row.sentence.end]
-            first = next((ask for ask in asks if same(ask) == same(row)), None) or (
-                None if any(not back(part) for part in (*own, *row.scope)) else next(
-                    (ask for ask in reversed(asks) if ask.sentence != row.sentence and all(
-                        back(part) or meant(part, ask) for part in row.asked)), None))
+            points = all(back(part) for part in (*own, *row.scope))
+            first = next((ask for ask in asks if same(ask) == same(row)), None) or next(
+                (ask for ask in reversed(asks) if ask.sentence != row.sentence and (
+                    included(ask, row) or points and all(
+                        back(part) or meant(part, ask) for part in row.asked))), None)
             if first is not None:
-                row = row.model_copy(update={"repeats": next(
-                    at for at, other in enumerate(kept) if other is first)})
+                at = next(i for i, other in enumerate(kept) if other is first)
+                if (row.scope or first.scope) and first.sentence != row.sentence and included(
+                        first, row):
+                    # A qualifier in the original subject stays in its quoted
+                    # words. A later reader can confirm the complete examples
+                    # another reader called a limit, never a subset of them.
+                    row = row.model_copy(update={"scope": [
+                        part for part in row.scope if part.start >= row.sentence.start]})
+                    end = row.asked[0].end
+                    if first.scope and end >= first.asked[0].end and all(
+                            limit.start >= row.sentence.start or limit.end <= end
+                            for limit in first.scope):
+                        whole = first.asked[0].model_copy(update={"end": end})
+                        kept[at] = first.model_copy(update={
+                            "scope": [], "variants": (), "asked": [whole]})
+                        asks[asks.index(first)] = kept[at]
+                row = row.model_copy(update={"repeats": at})
         if row.settled and row.is_request and row.asked and row.repeats is None:
             asks.append(row)
         kept.append(row)

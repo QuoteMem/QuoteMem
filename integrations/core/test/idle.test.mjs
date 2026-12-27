@@ -14,7 +14,10 @@ import path from 'node:path';
 import { after, before, test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 
-import { CORE, TOKEN, logText, ownProcesses, plan, sleep, stopOwn, stubServer, tempDir, testSettings, waitFor } from './helpers.mjs';
+import {
+  CORE, TOKEN, logText, ownProcesses, plan, sleep, stopOwn, stubServer, tempDir, testSettings,
+  treeTexts, waitFor,
+} from './helpers.mjs';
 
 const CORE_URL = pathToFileURL(path.join(CORE, 'index.mjs')).href;
 const core = await import(CORE_URL);
@@ -322,6 +325,135 @@ test('idle: one waiting flusher serves the owners of its credential, each with i
   if (!windows) assert.equal(fs.statSync(key).mode & 0o777, 0o600);
 });
 
+async function idleStore({ firstStart = false } = {}) {
+  const server = await serve({ '/memory/add': stored });
+  const home = tempDir('qm-idle-store-');
+  const data = path.join(home, 'store');
+  fs.mkdirSync(data);
+  const token = path.join(data, 'token');
+  if (firstStart) {
+    const dir = path.join(home, '.quotemem');
+    fs.mkdirSync(dir, { mode: 0o700 });
+    fs.writeFileSync(path.join(dir, 'service.env'),
+      `QUOTEMEM_DATA_DIR=../store\nQUOTEMEM_CHAT_BASE_URL=${server.url}\n`, { mode: 0o600 });
+  } else {
+    fs.writeFileSync(token, 'earlier', { mode: 0o600 });
+  }
+  const env = {
+    HOME: home, USERPROFILE: home, QUOTEMEM_DATA_DIR: data, QUOTEMEM_URL: server.url,
+    QUOTEMEM_STATE_DIR: path.join(home, 'plugin'), QUOTEMEM_USER_ID: 'first',
+    QUOTEMEM_CAPTURE_EVERY: '3', QUOTEMEM_IDLE_FLUSH_MS: '1000',
+    QUOTEMEM_AUTOSTART: firstStart ? '1' : '0',
+  };
+  const settings = (extra = {}) => core.resolveSettings({}, { ...env, ...extra });
+  const pending = async (settings, text) => {
+    const memory = new HookMemory({ settings, host: 'test', log: quiet, env, idleWait: true });
+    const id = memory.sessionId('one');
+    await memory.update(id, (state) => {
+      core.recordTurn(settings, state.capture, { users: [{ text, time: Date.now() }], turn: 1 });
+    });
+    const past = new Date(Date.now() - 10_000);
+    fs.utimesSync(memory.fileOf(id), past, past);
+    return memory;
+  };
+  const deliver = (current) => runIdleWaiter(current, quiet, { env });
+  const adds = () => server.of('/memory/add').map(users);
+  return { token, settings, pending, deliver, adds, home };
+}
+
+test('idle: a rotated store token saves pending turns of all its registered owners', async () => {
+  const { token, settings, pending, deliver, adds, home } = await idleStore();
+  const french = 'Je prends le train.';
+  const greek = 'Μου αρέσει το ποδήλατο.';
+  const first = await pending(settings(), french);
+  await pending(settings({ QUOTEMEM_USER_ID: 'second' }), greek);
+  fs.writeFileSync(token, TOKEN);
+  const other = path.join(home, 'another');
+  fs.mkdirSync(other);
+  fs.writeFileSync(path.join(other, 'token'), TOKEN, { mode: 0o600 });
+  await deliver(settings({ QUOTEMEM_DATA_DIR: other }));
+  assert.deepEqual(adds(), []);
+  first.settings.idleFlushMs = 0;
+  first.registerOwner();
+  await deliver(settings());
+  assert.deepEqual(adds(), [[greek]]);
+  first.settings.idleFlushMs = 1000;
+  first.registerOwner();
+  const saved = fs.readFileSync(first.queue.ownerFile);
+  await deliver(settings());
+  assert.deepEqual(adds(), [[greek], [french]]);
+  assert.deepEqual(fs.readFileSync(first.queue.ownerFile), saved);
+});
+
+test('idle: a turn registered before the store creates its first token is saved', async () => {
+  const { token, settings, pending, deliver, adds } = await idleStore({ firstStart: true });
+  const text = 'Coltivo le mele.';
+  const before = settings();
+  assert.ok(before.localService.followsStore && !before.token && !before.problem);
+  await pending(before, text);
+  fs.writeFileSync(token, TOKEN, { mode: 0o600 });
+  await deliver(before);
+  assert.deepEqual(adds(), [[text]]);
+});
+
+test('idle: an independent token file still binds the pending turn to its sender', async () => {
+  const { token, settings, pending, deliver, adds, home } = await idleStore();
+  const named = path.join(home, 'separate');
+  fs.writeFileSync(named, TOKEN, { mode: 0o600 });
+  const independent = () => settings({ QUOTEMEM_TOKEN_FILE: named });
+  const text = 'Me gusta nadar.';
+  const memory = await pending(independent(), text);
+  const file = memory.fileOf(memory.sessionId('one'));
+  const saved = fs.readFileSync(file);
+  fs.writeFileSync(token, TOKEN);
+  await deliver(settings());
+  fs.writeFileSync(named, 'another');
+  await deliver(independent());
+  assert.deepEqual(adds(), []);
+  assert.deepEqual(fs.readFileSync(file), saved);
+  fs.writeFileSync(named, TOKEN);
+  await deliver(independent());
+  assert.deepEqual(adds(), [[text]]);
+});
+
+test('idle: a delayed sender cannot replace or restore a registration', async () => {
+  const server = await serve({ '/memory/add': stored });
+  const settings = await testSettings(server.url, tempDir(), { captureEvery: 2 });
+  const current = new HookMemory({
+    settings, log: quiet, host: 'test', env: {}, idleWait: true,
+  });
+  const file = current.queue.ownerFile;
+  const hook = fs.readFileSync(file, 'utf8');
+  const delayed = () => runIdleWaiter({ ...settings, captureEvery: 4 }, quiet, { env: {} });
+  await delayed();
+  assert.equal(fs.readFileSync(file, 'utf8'), hook);
+  fs.unlinkSync(file);
+  await delayed();
+  assert.equal(fs.existsSync(file), false);
+});
+
+test('idle: a delayed sender observes a change to its own idle rule', async () => {
+  const server = await serve({ '/memory/add': stored });
+  const settings = await testSettings(server.url, tempDir(), {
+    captureEvery: 3, idleFlushMs: 1000, forget: 'off', recall: 'off',
+  });
+  const current = new HookMemory({
+    settings: { ...settings, idleFlushMs: 0 }, log: quiet, host: 'test', env: {}, idleWait: true,
+  });
+  await current.prompt({ session: 'one', turn: 'a', text: 'I travel by train.' });
+  await current.reply({ session: 'one', turn: 'a', text: 'Noted.' });
+  const file = current.fileOf(current.sessionId('one'));
+  const past = new Date(Date.now() - 10_000);
+  fs.utimesSync(file, past, past);
+  const deliver = () => runIdleWaiter({ ...settings }, quiet, { env: {} });
+  await deliver();
+  assert.equal(server.of('/memory/add').length, 0);
+  current.settings.idleFlushMs = settings.idleFlushMs;
+  current.registerOwner();
+  await deliver();
+  assert.deepEqual(server.of('/memory/add').map(users), [['I travel by train.']]);
+});
+
 test('idle: an owner registered again is not unregistered as idle for a week', async () => {
   const server = await serve({ '/memory/add': stored });
   const hooks = setup(server, { QUOTEMEM_IDLE_FLUSH_MS: idle(1200) });
@@ -511,8 +643,11 @@ test('idle: the token is in no argument and no log line; a piped caller sees the
     release();
   }
   await exited(hooks, pid);
-  const files = fs.readdirSync(hooks.stateDir, { recursive: true }).map((name) => path.join(hooks.stateDir, String(name))).filter((file) => fs.statSync(file).isFile());
-  for (const file of files) assert.ok(!fs.readFileSync(file, 'utf8').includes(TOKEN), `no token in ${path.relative(hooks.stateDir, file)}`);
+  const files = treeTexts(hooks.stateDir);
+  assert.ok(files.some(({ file }) => file.endsWith('.log')), 'the log was read');
+  for (const { file, text } of files) {
+    assert.ok(!text.includes(TOKEN), `no token in ${path.relative(hooks.stateDir, file)}`);
+  }
 });
 
 test('idle: the Windows way of starting is chosen for win32; without PowerShell a direct start does not wait for idle chats', { skip: windows && 'not on Windows (it would start through PowerShell)' }, async () => {

@@ -2,8 +2,8 @@
 
 Privacy data at Off hides what was kept earlier; the values stay in the files. This job takes
 them out. The person looks at what is there, confirms, and one thread does it while the service
-goes on answering (`Remover`). No memory goes: a mark takes the place of each value
-(``api.remove_kept``), and the job ends with a proof.
+goes on answering (`Remover`). A mark takes the place of each value. A pending forget
+can delete memories. The job ends with a proof.
 
 `PrivacyRemoval` holds the one state of it (`PrivacyRemoval.status`):
 
@@ -17,10 +17,10 @@ goes on answering (`Remover`). No memory goes: a mark takes the place of each va
 - ``done``, with what it did.
 
 The job is one sealed file in the data folder (`REMOVAL_FILE`), written before the first change
-and gone after the proof. It holds each user's values and the plain digests of his old words,
-because a value known from one sentence alone would be unknown once that sentence changed. It
-holds no position: the rows are the position. While it is there privacy data cannot be turned
-to Keep, and no rebuild reads the folder (``privacy.refuse_unfinished``).
+and gone after the proof. It keeps each user's values, digests of the old words and the
+positions ruled out by a nearer answer to the same label. A retry needs those decisions
+after the answers are gone. The file bars switching to Keep and rebuilding the folder
+(``privacy.refuse_unfinished``).
 
 For each user, one after another: his sweeps of forgotten values end, his photos are settled,
 his rows change (``KeptRemoval.remove``), his photos and the names of his 3D models follow. A
@@ -50,19 +50,30 @@ from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple
 
 from quotemem.agent import kept_bytes
 from quotemem.agent.chat_folder import Seal
-from quotemem.agent.kept_values import PROVABLE_CHARS, ValueFinder
+from quotemem.agent.console.clients import CLIENTS_FILE
+from quotemem.agent.history_import import IMPORTS_FILE
+from quotemem.agent.kept_values import ValueFinder
 from quotemem.agent.photos import PhotoError, SubjectPhotos
 from quotemem.agent.place_models.vault import MODELS_FILE, ModelVault
 from quotemem.agent.privacy import REMOVAL_FILE, Privacy
 from quotemem.agent.secret_registry import OPEN_STATES, REGISTRY_FILE, SecretRegistry, store_key
-from quotemem.api.remove_kept import KeptRemoval, Look, Stopped, Wait
+from quotemem.agent.secrets import is_distinct
+from quotemem.agent.settings import AgentBindingV1
+from quotemem.agent.sources import SOURCES_FILE
+from quotemem.agent.utterances import UTTERANCES_FILE
+from quotemem.api.remove_kept import DOOR_SECONDS, KeptRemoval, Look, Stopped, Wait
+from quotemem.cloud.sqlite_pages import outside_rows
 from quotemem.core import service_log
+from quotemem.core.bootstrap import WorkspaceConfiguration
 from quotemem.core.clock import now_ms
 from quotemem.core.errors import QuoteMemError
-from quotemem.core.identity import new_ulid, scope_id
+from quotemem.core.identity import canonical_json, new_ulid, scope_id
 from quotemem.core.platform_files import NotFlushed, read_private, replace_private
 from quotemem.core.privacy_words import Group
+from quotemem.core.service_turns import BACKGROUND_SECONDS, Turn
 from quotemem.core.storage_faults import refused_for_now
+from quotemem.store.hb_runtime import DECLARATIONS, shipped_module_files
+from quotemem.store.registry import extract_text_leaves
 from quotemem.store.value_removal import Leaving, UnitKind
 from quotemem.store.value_rows import whole_mark
 
@@ -82,9 +93,11 @@ RETRY_SECONDS: Final = 30.0
 """The pause after an error; it doubles each time, up to `RETRY_MAX_SECONDS`."""
 RETRY_MAX_SECONDS: Final = 3_600.0
 FIRST_PATIENCE: Final = 5.0
-"""How long a user's open work holds up the other users the first time, and `PATIENCE` later:
-longer than the door for his Adds needs to shut (``api.remove_kept.GAP_SECONDS``)."""
-PATIENCE: Final = 90.0
+"""How long one user's open work holds up the others on the first pass."""
+PATIENCE: Final = BACKGROUND_SECONDS + DOOR_SECONDS + FIRST_PATIENCE
+"""A later pass allows both the wait for a turn and the drain of admitted Adds."""
+LOG_WAIT_SECONDS: Final = 90.0
+"""How long to retry a checkpoint while a reader keeps the log open."""
 AGAIN: Final = 3
 """How often a user's rows are done again when the proof finds a value in them."""
 _LABEL: Final = b"quotemem kept removal v1"
@@ -92,6 +105,7 @@ _SHORT_DIGEST: Final = 16
 """The start of a digest that names a message in the ids a plugin makes."""
 
 
+_RECEIPTS: Final = (CLIENTS_FILE, SOURCES_FILE, UTTERANCES_FILE, IMPORTS_FILE)
 _KINDS: Final[tuple[UnitKind, ...]] = ("memory", "message", "fact", "forgotten")
 
 
@@ -124,6 +138,10 @@ class _Kept:
     prints: set[str] = field(default_factory=set[str], repr=False)
     counts: dict[str, int] = field(default_factory=dict[str, int])
     """How many units of each kind held one when the person agreed."""
+    unlabelled: set[tuple[str, int, int]] = field(
+        default_factory=set[tuple[str, int, int]], repr=False)
+    finder: ValueFinder | None = field(default=None, repr=False)
+    """The last look's source positions, rebuilt on each run."""
 
 
 @dataclass(slots=True)
@@ -147,14 +165,16 @@ class _Job:
         return json.dumps({
             "v": 1, "id": self.id, "began_ms": self.began_ms, "stopped": self.stopped,
             "users": {user: {"forms": kept.forms, "prints": sorted(kept.prints),
-                             "counts": kept.counts}
+                             "counts": kept.counts,
+                             **({"unlabelled": sorted(kept.unlabelled)} if kept.unlabelled else {})}
                       for user, kept in self.users.items()}}).encode("utf-8")
 
     @classmethod
     def read(cls, data: bytes) -> _Job:
         found: dict[str, Any] = json.loads(data)
         return cls(found["id"], found["began_ms"], {
-            user: _Kept(kept["forms"], set(kept["prints"]), kept["counts"])
+            user: _Kept(kept["forms"], set(kept["prints"]), kept["counts"],
+                        {(part, low, high) for part, low, high in kept.get("unlabelled", ())})
             for user, kept in found["users"].items()}, found["stopped"])
 
 
@@ -221,6 +241,10 @@ class _Wanted(NamedTuple):
     stays (module docstring of ``api.remove_kept``)."""
     values: frozenset[str]
     """The values among them."""
+    words: frozenset[bytes]
+    """Forms that can also occur inside longer words or numbers."""
+    identities: frozenset[str]
+    """Values in client ids. Only the service's own receipts can account for these."""
 
 
 @dataclass(slots=True)
@@ -233,8 +257,8 @@ class _Search:
     """The old log files that went."""
     inside: set[str] = field(default_factory=set[str], repr=False)
     """The values whose characters stay where Off shows them."""
-    unread: set[str] = field(default_factory=set[str], repr=False)
-    """Those of them that an old part of the store's file could hold as well."""
+    checked: set[str] = field(default_factory=set[str], repr=False)
+    """Matches checked without a rewrite."""
 
 
 class Parts(NamedTuple):
@@ -253,17 +277,21 @@ class _Going:
     patience: float
     alone: bool
     why: Wait | None = None
-    since: float = 0.0
+    turn: Turn | None = None
 
     def stopping(self) -> bool:
-        if self.why is not None and not self.alone and (
-                time.monotonic() - self.since > self.patience):
+        if self.turn is not None and self.turn.due(time.monotonic()):
             raise _Later
         return self.job.halted()
 
     def waiting(self, why: Wait | None) -> None:
         self.job.waits_for(self.user, why)
-        self.why, self.since = None if why == "records" else why, time.monotonic()
+        self.why = None if why == "records" else why
+        if self.why is None:
+            self.turn = None
+        elif not self.alone and self.turn is None:
+            self.turn = Turn(self.patience)
+            self.turn.defer(True, time.monotonic())
         if why == "quarantined":
             raise _Closed
         if why in ("attention", "answer") and not self.alone:
@@ -476,7 +504,7 @@ class PrivacyRemoval:
     def _begin(self, looked: _Looked) -> None:
         """Write the job; from here on it goes on after a stop."""
         job = _Job(new_ulid(), self.clock_ms(), {
-            user: _Kept(dict(finder.forms), set(look.prints), _units(look))
+            user: _Kept(dict(finder.forms), set(look.prints), _units(look), set(finder.unlabelled))
             for user, (finder, look) in looked.users.items()})
         self._save(job)
         # The switch refuses Keep from here on; it was turned before if it says so now.
@@ -579,8 +607,7 @@ class PrivacyRemoval:
 
     def _finder(self, user: str, forms: Mapping[str, Group] | None = None) -> ValueFinder:
         assert self.privacy.kept is not None
-        return ValueFinder(self.privacy.kept.matcher(user, forgotten=True, pieces=True),
-                           dict(forms or {}))
+        return ValueFinder.of(self.privacy.kept, user, forms)
 
     def _read(self) -> _Looked:
         registry = None if self.privacy.kept is None else self.privacy.kept.registry()
@@ -678,8 +705,7 @@ class PrivacyRemoval:
 
     def _user(self, job: _Job, user: str, going: _Going) -> None:
         """One user's part: his rows, and what the files beside the store say of him."""
-        # An open Add is waited for beside the first step, which can shut the door for more.
-        while (why := self._open(user)) not in (None, "add"):
+        while (why := self._open(user)) is not None:
             if why != going.why:
                 going.waiting(why)
             if going.stopping():
@@ -691,6 +717,8 @@ class PrivacyRemoval:
         # What the person agreed to is where the work begins. What was said since is found by
         # the look that ends it.
         finder, seen = self._looks.pop(user, None) or (self._finder(user, kept.forms), None)
+
+        finder.unlabelled.update(kept.unlabelled)
 
         def run(removal: KeptRemoval, scope: Any) -> Look:
             look = _named_too(removal.look(scope, finder, going.stopping), finder, user) \
@@ -705,17 +733,17 @@ class PrivacyRemoval:
 
         if self.store.removing(user, run):
             raise QuoteMemError("removal_unfinished", "Values came back while they were removed")
+        kept.finder = finder
         self._settle(user)
         if self.parts.models is not None:
             self.parts.models.rename(user, lambda name: whole_mark(name, finder))
 
     def _open(self, user: str) -> Wait | None:
-        """What of the user must end first (``KeptRemoval.pursue``). A sweep of a forgotten value
-        needs that value."""
+        """Wait for unfinished work. A sweep of a forgotten value still needs that value."""
         registry = None if self.privacy.kept is None else self.privacy.kept.registry()
         if registry is not None and registry.sweeps(states=OPEN_STATES, user_id=user):
             return "forget"
-        return self.store.removing(user, lambda removal, scope: removal.pursue(scope))
+        return self.store.removing(user, lambda removal, scope: removal.before_steps(scope))
 
     def _settle(self, user: str) -> None:
         photos = self.parts.photos
@@ -732,11 +760,13 @@ class PrivacyRemoval:
 
     def _learned(self, job: _Job, kept: _Kept, finder: ValueFinder, look: Look) -> None:
         """Keep what a new look adds to the user's list, before any of it changes."""
-        if finder.forms.keys() <= kept.forms.keys() and look.prints <= kept.prints:
+        if (finder.forms.keys() <= kept.forms.keys() and look.prints <= kept.prints
+                and finder.unlabelled <= kept.unlabelled):
             return
         with self._lock:
             kept.forms = dict(finder.forms)
             kept.prints |= look.prints
+            kept.unlabelled |= finder.unlabelled
             self._save(job)
 
     # The folder and its proof -----------------------------------------------------------
@@ -762,40 +792,42 @@ class PrivacyRemoval:
         self._registered(registry, wanted)
         self.privacy.let_go()
         self.store.outdate_copies()
-        short = search.unread | {form for user, kept in job.users.items() for form in (
-            kept.forms.keys() - self._finder(user, kept.forms).provable())}
         with self._lock:
             result: dict[str, object] = {
                 "at_ms": self.clock_ms(), "counts": job.counts(), "files": search.read,
-                "short": len(short), "inside": len(search.inside), "logs": search.deleted}
+                "short": len(search.checked), "inside": len(search.inside), "logs": search.deleted}
             self.path.unlink(missing_ok=True)
             self._forget_job()
             self._result = result
 
     def _wanted(self, job: _Job) -> _Wanted:
-        """The values that no other text says by chance, as written and as JSON writes them, and
-        each old digest, whole and by its start."""
-        ids = {*self.store.users(), *(
-            name for user, kept in job.users.items() for name in self._ids(user, kept))}
+        """Every known form in text and JSON, and the digests removed from the rows."""
         wanted: dict[bytes, str] = {}
         starts, values = set[str](), set[str]()
-        for user, kept in job.users.items():
-            for value in self._finder(user, kept.forms).provable():
-                if not any(value in name for name in ids):
-                    values.add(value)
-                    for form in (value, json.dumps(value)[1:-1],
-                                 json.dumps(value, ensure_ascii=False)[1:-1]):
-                        wanted[form.encode("utf-8")] = value
+        words = set[bytes]()
+        for kept in job.users.values():
+            for value, group in kept.forms.items():
+                if not value:
+                    continue
+                values.add(value)
+                for form in (value, json.dumps(value)[1:-1],
+                             json.dumps(value, ensure_ascii=False)[1:-1]):
+                    raw = form.encode("utf-8")
+                    wanted[raw] = value
+                    if group == "secret" and not is_distinct(value):
+                        words.add(raw)
             for digest in kept.prints:
                 start = digest[:_SHORT_DIGEST]
                 wanted |= {digest.encode("ascii"): digest, start.encode("ascii"): start}
                 starts.add(start)
-        return _Wanted(wanted, frozenset(starts), frozenset(values))
+        ids = {*self.store.users(), *(name for left in self._owners(job).values()
+                                     for name in left.ids)}
+        identities = frozenset(value for value in values if any(value in name for name in ids))
+        return _Wanted(wanted, frozenset(starts), frozenset(values), frozenset(words), identities)
 
-    def _ids(self, user: str, kept: _Kept) -> frozenset[str]:
+    def _ids(self, user: str, finder: ValueFinder) -> frozenset[str]:
         """The user's ids that hold a value: his own, or a chat named by a phone number. They
         stay as they were sent."""
-        finder = self._finder(user, kept.forms)
         return frozenset({user} if finder.in_name(user) else ()) | frozenset(
             self.store.removing(user, lambda removal, scope: removal.named(scope, finder)))
 
@@ -807,8 +839,8 @@ class PrivacyRemoval:
         """
         self._empty_log()
         register = self.folder / REGISTRY_FILE
-        read, found = self._holding(self.folder, wanted, but={
-            self.path, register, register.with_name(register.name + "-journal")})
+        later = {self.path, register, register.with_name(register.name + "-journal")}
+        read, found = self._holding(wanted, later=later)
         search = _Search(read)
         in_store: set[str] = set()
         places: list[dict[str, str]] = []
@@ -817,12 +849,20 @@ class PrivacyRemoval:
             if name.parts[0] == service_log.LOG_FOLDER:
                 path.unlink(missing_ok=True)
                 search.deleted.append(name.name)
-            elif name.parts[0] == self.workspace.name and name.name.startswith("memory.db"):
+            elif path in self._store_files():
                 in_store |= held - wanted.starts
+            elif self._binding(path, held):
+                continue
             elif name == MODELS_FILE and held <= (names := self._in_names(held)):
                 search.inside |= names
-            elif name.as_posix() != _IMPORT_NOTES or held - wanted.starts:
-                places.append({"kind": "file", "file": name.as_posix()})
+            else:
+                if name in _RECEIPTS:
+                    # These receipts hold client ids, never the messages.
+                    held -= wanted.identities
+                if name == IMPORTS_FILE:
+                    held -= wanted.starts
+                if held:
+                    places.append({"kind": "file", "file": name.as_posix()})
         if in_store:
             places = self._explained(job, wanted, in_store, search) + places
         if places:
@@ -830,23 +870,66 @@ class PrivacyRemoval:
         return search
 
     def _empty_log(self) -> None:
-        until = time.monotonic() + PATIENCE
+        until = time.monotonic() + LOG_WAIT_SECONDS
         while not self.store.emptied_log():
             if time.monotonic() > until:
                 raise QuoteMemError("reader_busy", "The store's log could not be emptied")
             if self.halted():
                 raise Stopped
 
-    def _holding(self, folder: Path, wanted: _Wanted, *, but: Collection[Path] = (),
+    def _store_files(self) -> tuple[Path, ...]:
+        """Only these files can hold copies of the store's entries."""
+        return tuple(self.workspace / name for name in ("memory.db", "memory.db-wal",
+                                                        "memory.db-shm"))
+
+    def _holding(self, wanted: _Wanted, *, later: Collection[Path] = (), rewritten: bool = False,
                  ) -> tuple[int, dict[Path, set[str]]]:
-        """How many files of ``folder`` were read, and what of ``wanted`` each one holds."""
+        """The whole folder on the first pass, only the rewritten store on the second."""
         def between() -> None:
             if self.halted():
                 raise Stopped
             time.sleep(0.001)
 
-        read, found = kept_bytes.holding(folder, wanted.texts, between=between, but=but)
-        return read, {path: {wanted.texts[hit] for hit in hits} for path, hits in found.items()}
+        logs = self.folder / service_log.LOG_FOLDER
+
+        def records(path: Path) -> bool:
+            return path.is_relative_to(logs) or path == self.folder / CLIENTS_FILE
+
+        def words(path: Path) -> Collection[bytes]:
+            # The first pass covers even fragments on old pages. After a rewrite only
+            # entries remain, including arbitrary runs of digits in their identifiers.
+            if (rewritten or path.is_relative_to(logs)
+                    or path.relative_to(self.folder) in _RECEIPTS):
+                return wanted.words
+            return ()
+
+        paths = self._store_files() if rewritten else (
+            path for path in kept_bytes.files_of(self.folder) if path not in later)
+        read, found = kept_bytes.holding(paths, wanted.texts, between=between, words=words,
+                                         records=records)
+        for path in shipped_module_files(self.workspace, set(found)):
+            del found[path]
+        for path, tables in ((self.workspace / "memory.db", DECLARATIONS),
+                             (self.workspace / "hb-system.db", {"sys_registry_state"})):
+            if hits := found.get(path):
+                found[path] = outside_rows(path, hits, declarations=tables)
+        return read, {path: {wanted.texts[hit] for hit in hits}
+                      for path, hits in found.items() if hits}
+
+    def _binding(self, path: Path, held: set[str]) -> bool:
+        """A number in the service's own binding can be a dimension or a time."""
+        if path == self.folder / "agent.json":
+            raw = read_private(path)
+            binding = AgentBindingV1.model_validate_json(raw)
+            expected = binding.model_dump_json(indent=2)
+        elif path == self.workspace / "workspace.json":
+            raw = read_private(path)
+            binding = WorkspaceConfiguration.model_validate_json(raw)
+            expected = canonical_json(binding)
+        else:
+            return False
+        return raw == (expected + "\n").encode() and not any(
+            value in field.value for field in extract_text_leaves(binding) for value in held)
 
     def _in_names(self, held: set[str]) -> set[str]:
         """Those of ``held`` that a name of a 3D model still says after it was renamed."""
@@ -861,7 +944,7 @@ class PrivacyRemoval:
         entry may go on saying is ``inside``."""
         if rewritten := self.store.rewritten():
             self._empty_log()
-            _, found = self._holding(self.workspace, wanted)
+            _, found = self._holding(wanted, rewritten=True)
             held = {text for texts in found.values() for text in texts} - wanted.starts
         if not held:
             return []
@@ -870,29 +953,47 @@ class PrivacyRemoval:
         if wrong:
             return [{"kind": "entry"}]
         search.inside |= held & said & wanted.values
+        if held - said:
+            return [{"kind": "old_part"}]
         if not rewritten:
-            # An old part may hold what an entry says as well: the bytes do not tell.
-            search.unread |= held & said & wanted.values
-        return [{"kind": "old_part"}] if held - said else []
+            # A surviving entry cannot account for a second copy on an unused page.
+            raw = {form for form, value in wanted.texts.items() if value in held}
+            if outside_rows(self.workspace / "memory.db", raw):
+                return [{"kind": "old_part"}]
+            search.checked |= held & wanted.values
+        return []
 
     def _owners(self, job: _Job) -> dict[str, Leaving]:
         """What had to go from each user's rows, by scope."""
-        return {scope_id("user", user): Leaving(
-            self._finder(user, kept.forms), frozenset(kept.prints), self._ids(user, kept),
-            ready=True) for user, kept in job.users.items()}
+        owners: dict[str, Leaving] = {}
+        for user, kept in job.users.items():
+            assert kept.finder is not None
+            owners[scope_id("user", user)] = Leaving(
+                kept.finder, frozenset(kept.prints), self._ids(user, kept.finder), ready=True)
+        return owners
 
     def _registered(self, registry: SecretRegistry | None, wanted: _Wanted) -> None:
         """Read the register once more, now that it gave its values up: it holds none that its
         key opens, and its file says none."""
         register = self.folder / REGISTRY_FILE
-        if registry is not None and registry.kept_counts() or register.exists() and (
-                kept_bytes.Wanted(wanted.texts).within(register.read_bytes())):
+        if registry is not None and registry.kept_counts():
             raise _Left([{"kind": "file", "file": REGISTRY_FILE}])
+        scan = kept_bytes.Wanted(wanted.texts)
+        for path in (register, register.with_name(register.name + "-journal")):
+            try:
+                with path.open("rb") as stream:
+                    hits = scan.of(stream)
+                    if not hits:
+                        continue
+                    if path == register and not outside_rows(
+                            path, hits, declarations=(), matches=lambda data, raw, at:
+                            raw not in wanted.words or kept_bytes.word_at(data, raw, at)):
+                        continue
+                raise _Left([{"kind": "file", "file": path.name}])
+            except FileNotFoundError:
+                continue
 
 
-_IMPORT_NOTES: Final = "console/imports.sqlite3"
-"""Its entries of a chat that gives no ids begin with the start of a digest of the message;
-without them the same chat would come in twice."""
 _WORKS: Final = "The removal still works: stop it first"
 _NONE: Final = "No removal is under way"
 _ON: Final = "Privacy data is not Off"
@@ -937,4 +1038,4 @@ class Remover(threading.Thread):
             self.removal.wake.clear()
 
 
-__all__ = ["LOOK_MS", "PAGE", "PROVABLE_CHARS", "Parts", "PrivacyRemoval", "Remover"]
+__all__ = ["LOOK_MS", "PAGE", "Parts", "PrivacyRemoval", "Remover"]

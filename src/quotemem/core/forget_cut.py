@@ -1146,6 +1146,46 @@ def _last_connector(text: str) -> tuple[str, int] | None:
     return head, word
 
 
+def repeated_activity(row: Parts, requests: Sequence[str]) -> Parts:
+    """Keep the object of a repeated activity outside the companion's phrase.
+
+    In "pick | berries with Ana", the companion's value is Ana. Move berries
+    to the action only where both tracks agree and the request repeats it.
+    """
+    if len(row.sources) != 1 or len(row.parts) < 3:
+        return row
+    actor, action, companion, *rest = row.parts
+    told, given = action.quote, companion.quote
+    if ((actor.kind, action.kind, companion.kind) != (BEARER, RELATION, COMPANION)
+            or companion.id in row.required or told is None or given is None
+            or not companion.text.endswith(companion.value)
+            or not companion.quoted.endswith(companion.quoted_value)
+            or _bare_words(companion.value) != _bare_words(companion.quoted_value)):
+        return row
+    lead = companion.text.removesuffix(companion.value)
+    if not lead.endswith(" ") or lead != companion.quoted.removesuffix(companion.quoted_value):
+        return row
+    split = _last_connector(lead.rstrip())
+    if split is None or not _bound(row, *row.sources[0]):
+        return row
+    head, start = split
+    spoken = action.quoted + " " + head
+    if (row.statement.encode()[action.end:companion.start] != b" "
+            or given.byte_start != told.byte_end + 1
+            or not any(token_contained(spoken, words) for words in requests)):
+        return row
+    kept = action.text + " " + head
+    moved = len(lead[:start].encode())
+    action = replace(action, text=kept, value=kept, end=action.start + len(kept.encode()),
+                     quoted=spoken, quoted_value=spoken, quote=told.model_copy(update={
+                         "byte_end": told.byte_start + len(spoken.encode())}))
+    companion = replace(companion, text=companion.text[start:], start=companion.start + moved,
+                        quoted=companion.quoted[start:], quote=given.model_copy(update={
+                            "byte_start": given.byte_start + moved}))
+    result = replace(row, parts=(actor, action, companion, *rest))
+    return result if _bound(result, *row.sources[0]) else row
+
+
 def _handed_quote(
     row: Parts, relation: Part, detail: Part, connector: str,
 ) -> tuple[QuoteSpanV1, str, QuoteSpanV1, str] | None:

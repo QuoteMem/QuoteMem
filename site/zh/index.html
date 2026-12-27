@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
   <title>QuoteMem — 给 AI 智能体的长期记忆</title>
-  <meta name="description" content="为 AI 智能体打造的开源本地记忆服务。每条记忆都有原话可查，改动有记录，也能忘掉你不想保留的内容。">
+  <meta name="description" content="为 AI 智能体打造的开源本地记忆服务。可以核对原话、查看改动，也能选择忘掉哪些内容。">
   <link rel="canonical" href="https://quotemem.github.io/QuoteMem/zh/">
   <link rel="alternate" hreflang="en" href="https://quotemem.github.io/QuoteMem/">
   <link rel="alternate" hreflang="zh-Hans" href="https://quotemem.github.io/QuoteMem/zh/">
@@ -15,7 +15,7 @@
   <meta property="og:locale" content="zh_CN">
   <meta property="og:locale:alternate" content="en_US">
   <meta property="og:title" content="QuoteMem — 给 AI 智能体的长期记忆">
-  <meta property="og:description" content="为 AI 智能体打造的开源本地记忆服务，每条记忆都有原话可查。">
+  <meta property="og:description" content="为 AI 智能体打造的开源本地记忆服务，可查看记忆引用的原话。">
   <meta property="og:url" content="https://quotemem.github.io/QuoteMem/zh/">
   <meta property="og:image" content="https://quotemem.github.io/QuoteMem/assets/og-image.png">
   <meta property="og:image:width" content="1200">
@@ -23,7 +23,7 @@
   <meta property="og:image:alt" content="QuoteMem 标志与英文标语：每条记忆都有出处">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="QuoteMem — 给 AI 智能体的长期记忆">
-  <meta name="twitter:description" content="为 AI 智能体打造的开源本地记忆服务，每条记忆都有原话可查。">
+  <meta name="twitter:description" content="为 AI 智能体打造的开源本地记忆服务，可查看记忆引用的原话。">
   <meta name="twitter:image" content="https://quotemem.github.io/QuoteMem/assets/og-image.png">
   <meta name="twitter:image:alt" content="QuoteMem 标志与英文标语：每条记忆都有出处">
   <link rel="icon" href="../assets/favicon.svg" type="image/svg+xml">
@@ -34,11 +34,11 @@
     "@context": "https://schema.org",
     "@type": "SoftwareApplication",
     "name": "QuoteMem",
-    "description": "为 AI 智能体打造的开源本地记忆服务。每条记忆都有原话可查，改动有记录，也能忘掉你不想保留的内容。",
+    "description": "为 AI 智能体打造的开源本地记忆服务。可以核对原话、查看改动，也能选择忘掉哪些内容。",
     "url": "https://quotemem.github.io/QuoteMem/zh/",
     "inLanguage": "zh-Hans",
     "image": "https://quotemem.github.io/QuoteMem/assets/og-image.png",
-    "softwareVersion": "0.6.8",
+    "softwareVersion": "0.6.9",
     "screenshot": "https://quotemem.github.io/QuoteMem/assets/console-overview-zh.webp",
     "applicationCategory": "DeveloperApplication",
     "operatingSystem": "Windows, macOS, Linux",
@@ -78,7 +78,7 @@
       <div class="hero-copy">
         <p class="eyebrow"><span></span> 给 AI 智能体的开源记忆</p>
         <h1 id="tagline">记得住，<em>也说得出出处。</em></h1>
-        <p class="lede">让常用的 AI 工具共享一份本地长期记忆，每条记忆都能追溯到你的原话。</p>
+        <p class="lede">让常用的 AI 工具共享一份本地长期记忆。打开记忆，查看它引用的原话。</p>
         <div class="command">
           <code>npm install -g quotemem
 quotemem setup</code>
@@ -168,17 +168,26 @@ quotemem setup</code>
     <section class="section shell places" aria-labelledby="walk-title">
       <div class="section-intro split">
         <h2 id="walk-title">在镜城里走走，开开车</h2>
-        <p>打开「自由行走」，记忆里的人和宠物会走到你身边。可以和他们聊天、开车兜风，也可以去记忆书屋翻看最近的记忆。</p>
+        <p>在电脑的记忆网里打开「自由行走」，就能见到记忆里的人和宠物，也可以去记忆书屋翻看最近的记忆。在触摸屏上，拖动摇杆走路或开车，按住「跑步」就能跑，点「跳跃」就能跳。双指捏合或张开可以缩放地图。</p>
+      </div>
+      <div class="clip-grid">
+        <img class="screenshot" src="../assets/city-jump-zh.webp" width="1280" height="720"
+             alt="镜城中，人物在水边跃起，屏幕上的摇杆和跳跃按钮正被按住。"
+             loading="lazy" decoding="async">
+        <img class="screenshot" src="../assets/city-drive-zh.webp" width="1280" height="720"
+             alt="一辆米黄色小车以每小时 32 公里的速度驶过镜城的路口。"
+             loading="lazy" decoding="async">
       </div>
       <dl class="keys" aria-label="自由行走的按键">
-        <div><dt>W A S D</dt><dd>走路，或开车和转弯</dd></div>
+        <div><dt>WASD 或方向键</dt><dd>走路或开车</dd></div>
         <div><dt>Shift</dt><dd>跑步，或加速</dd></div>
+        <div><dt><kbd>空格键</kbd></dt><dd>跳跃。跳上车顶就能搭车。</dd></div>
         <div><dt>E</dt><dd>聊天、上车、坐下或买咖啡</dd></div>
         <div><dt>M</dt><dd>打开地图</dd></div>
         <div><dt>拖动</dt><dd>环顾四周</dd></div>
         <div><dt>Esc</dt><dd>结束行走</dd></div>
       </dl>
-      <p>方向键也可以用。走路和开车需要键盘。</p>
+      <p>开车时可以推开别的车，撞断路边的树。被撞倒的行人会自己站起来。遇到记忆里的人和宠物，你的车会停下。</p>
     </section>
 
     <section class="section shell places" aria-labelledby="places-title">
@@ -223,8 +232,8 @@ quotemem setup</code>
         <h2 id="features-title">QuoteMem 有什么不同</h2>
         <div class="features-grid">
           <article class="feature">
-            <h3>每条记忆都能找到原话</h3>
-            <p>记忆会指向原话在消息里的确切位置，随时可以打开核对。</p>
+            <h3>核对原话</h3>
+            <p>打开引文就能看到上下文。忘掉某个细节后，保留的记忆可能只显示部分引文，或提示原话已移除。</p>
           </article>
           <article class="feature">
             <h3>记忆更新，来龙去脉还在</h3>
@@ -232,7 +241,7 @@ quotemem setup</code>
           </article>
           <article class="feature">
             <h3>忘掉什么，由你决定</h3>
-            <p>直接在对话里说出想忘掉哪件事或哪个人。说得不够清楚时，QuoteMem 会列出带编号的选项，你没选的不会动。</p>
+            <p>在对话里说出想忘掉的事、细节或人。看一眼回复，确认哪些内容已改动，哪些需要你选择，还有哪些没能核对。</p>
           </article>
           <article class="feature">
             <h3>不同工具，同一份记忆</h3>
@@ -240,7 +249,7 @@ quotemem setup</code>
           </article>
           <article class="feature">
             <h3>记忆库留在本机</h3>
-            <p>记忆、原话和历史都保存在自己电脑上的 SQLite 文件里，集中在一个数据目录。</p>
+            <p>记忆、原话和历史都保存在你的电脑上。要<a href="https://github.com/QuoteMem/QuoteMem/blob/main/docs/service.md#move-a-data-folder">移动数据文件夹</a>，先退出接入的应用并停止服务。移动整个文件夹，再从新路径启动同一版本的 QuoteMem，等它完成全面检查。</p>
           </article>
           <article class="feature">
             <h3>带上以前的聊天</h3>
@@ -280,7 +289,7 @@ quotemem setup</code>
           <p class="story-kind">遗忘</p>
           <h3>忘掉看牙预约</h3>
           <blockquote>「请忘掉我预约了看牙这件事。」</blockquote>
-          <p>搜索时不再出现这条预约。同一句话里的其他事会留下。如果还有别的记忆提到它，回复会列出来。</p>
+          <p>搜索时不再出现这条预约。看看回复里有没有列出可能还提到它的其他记忆。</p>
           <a href="../assets/quotemem-forgetting.svg">看图了解如何遗忘（英文）</a>
         </article>
       </div>
@@ -318,9 +327,13 @@ quotemem setup</code>
         </figure>
         <figure>
           <img class="screenshot" src="../assets/console-memory-zh.webp" alt="记忆详情面板显示上海马拉松的完赛时间为 4 小时 12 分，并列出记录这一成绩的原话。" width="2880" height="1800" loading="lazy">
-          <figcaption><strong>查看和管理每条记忆。</strong> 翻看原话和历史版本，也可以手动添加、更正或忘掉记忆。</figcaption>
+          <figcaption><strong>查看和管理记忆。</strong> 翻看原话和历史版本，手动添加、更正或忘掉记忆。</figcaption>
         </figure>
-        <figure class="system-data">
+        <figure>
+          <a href="../assets/console-merge-zh.webp"><img class="screenshot" src="../assets/console-merge-zh.webp" alt="合并窗口列出可与 Sarah 合并的人物卡，每张卡都附有一条带日期的记忆。" width="2880" height="1800" loading="lazy"></a>
+          <figcaption><strong>更正记忆里的人物。</strong> 在记忆网里，可以<a href="https://github.com/QuoteMem/QuoteMem/blob/main/docs/cli.md#correct-who-a-memory-is-about">合并同一个人的两张卡片，或把混在一起的两个人分开</a>。可以先预览更改，也可以在人物卡上撤销。</figcaption>
+        </figure>
+        <figure>
           <picture class="screenshot">
             <source media="(prefers-color-scheme: dark)" srcset="../assets/console-system-dark-zh.webp">
             <img src="../assets/console-system-zh.webp" alt="版本表中相邻两行显示住址从北京朝阳变为上海静安。" width="2880" height="1800" loading="lazy">
@@ -334,9 +347,9 @@ quotemem setup</code>
       <div class="shell quick-grid">
         <div class="quick-intro">
           <h2 id="start-title">快速开始</h2>
-          <p><strong>从旧版升级？</strong>从 0.6.1 或更新的版本升级，保留原来的数据目录即可。从 0.6.0 或更早的版本升级，请从新的空数据目录开始，用 <code>quotemem import</code> 重新导入 Claude Code、Codex 和 Cursor 的历史会话。</p>
+          <p><strong>从 0.6.7 或更早版本升级到 0.6.9 时，<a href="https://github.com/QuoteMem/QuoteMem/blob/main/docs/service.md#start-fresh">请从空的数据文件夹开始</a>。</strong>保留旧文件夹，不要改动。用创建它的版本仍可打开。可以从原始聊天文件重新导入以前的对话。之前的遗忘请求不会一起导入，请先核对要导入的内容。</p>
           <p>下面的 npm 安装方式需要 PATH 中有 Node.js 20.3 或以上版本和 <a href="https://docs.astral.sh/uv/">uv</a>。默认预设需要一个<a href="https://bailian.console.aliyun.com/">阿里云百炼（中国内地）API 密钥</a>。</p>
-          <p>桌面版不需要 Node.js 和 uv。<a href="https://github.com/QuoteMem/QuoteMem/releases/latest">下载桌面版</a>：Windows 10 或 11（x64，zip），或 macOS 13.5 及以上、Apple 芯片的 Mac（dmg）。步骤见<a href="https://github.com/QuoteMem/QuoteMem/blob/main/docs/desktop.md#中文说明">桌面版说明</a>。Windows 版支持彻底卸载。</p>
+          <p>桌面版不需要 Node.js 和 uv。<a href="https://github.com/QuoteMem/QuoteMem/releases/latest">下载桌面版</a>，可选 Windows 10 或 11（x64，zip），或 macOS 13.5 及以上、Apple 芯片的 Mac（dmg）。步骤见<a href="https://github.com/QuoteMem/QuoteMem/blob/main/docs/desktop.md#中文说明">桌面版说明</a>。卸载后，记忆和设置仍会保留。</p>
           <a href="https://github.com/QuoteMem/QuoteMem#quick-start">查看完整步骤</a>
         </div>
         <ol class="steps">
@@ -352,7 +365,7 @@ quotemem setup</code>
           </li>
           <li>
             <h3>接入一个工具</h3>
-            <p>以 Cursor 为例，运行 <code>quotemem install cursor --write</code>，把输出的规则复制到每个项目中。运行 <code>quotemem doctor</code> 检查配置。</p>
+            <p>以 Cursor 为例，在每个项目里运行 <code>quotemem install cursor --write</code>，再复制它输出的规则。运行 <code>quotemem doctor</code> 检查配置。</p>
           </li>
           <li>
             <h3>试着记一件事</h3>
@@ -366,8 +379,12 @@ quotemem setup</code>
       <h2 id="faq-title">常见问题</h2>
       <div class="questions">
         <details>
+          <summary>可以只运行 Python 服务吗？</summary>
+          <p>可以。用 Python 3.12 或更新版本运行 <code>pip install quotemem</code>，按<a href="https://github.com/QuoteMem/QuoteMem/blob/main/docs/service.md">服务指南</a>配置模型，然后运行 <code>quotemem serve</code>。</p>
+        </details>
+        <details>
           <summary>我的数据会发到哪里？</summary>
-          <p>记忆库保存在你的电脑上。QuoteMem 会把相关文字发给你选择的模型服务商，发送前先把它认出的手机号和邮箱替换掉。你也可以设置加密的云端副本。</p>
+          <p>记忆库保存在你的电脑上。QuoteMem 会把相关文字发给你选择的模型服务商。默认情况下，它会先遮住识别出的密码、密钥、电话号码和邮箱，也可能漏掉一些。详见<a href="https://github.com/QuoteMem/QuoteMem/blob/main/docs/configuration.md#privacy-data">隐私数据说明</a>。你也可以设置加密的云端副本。</p>
         </details>
         <details>
           <summary>可以用哪些模型？</summary>
@@ -375,11 +392,11 @@ quotemem setup</code>
         </details>
         <details>
           <summary>开机登录时会自动启动吗？</summary>
-          <p>桌面版默认在登录时启动，你可以关闭这个选项。用 npm 安装时，服务会在首次使用时启动。运行 <code>quotemem stop</code> 即可停止服务。</p>
+          <p>设置桌面版时，可以选择是否在登录时启动。用 npm 安装时，服务会在首次使用时启动。运行 <code>quotemem stop</code> 即可停止服务。</p>
         </details>
         <details>
           <summary>可以在手机上用吗？</summary>
-          <p>可以，手机和电脑需要连在同一个你信任的局域网里。在控制台打开“设置 → 手机”，用手机扫描二维码。电脑不能休眠。<a href="https://github.com/QuoteMem/QuoteMem/blob/main/docs/service.md#use-quotemem-on-your-phone">查看连接步骤</a>。</p>
+          <p>可以。手机和电脑连到同一个你信任的局域网后，在控制台打开「设置 → 手机」，用手机扫描二维码。电脑不能休眠。手机上可以查看、搜索和添加记忆。记忆网和镜城在电脑上使用。<a href="https://github.com/QuoteMem/QuoteMem/blob/main/docs/service.md#use-quotemem-on-your-phone">查看连接步骤</a>。</p>
         </details>
         <details>
           <summary>怎么忘掉一件事？</summary>

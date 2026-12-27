@@ -12,7 +12,9 @@ import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { fileBusy, removeFile, sleepMs, whileBusy, writableFolder } from './files.mjs';
+import {
+  checkParents, fileBusy, removeFile, sleepMs, whileBusy, writableFolder,
+} from './files.mjs';
 import { ownerGone, ownerRecord, processIdentity } from './proc.mjs';
 
 // A lock file still empty or half written this long after its creation was
@@ -113,11 +115,18 @@ export function createWhole(file, data, { link = fs.linkSync, open = fs.openSync
 // A temporary file name taken already (one another process uses, or one
 // left by a process killed before it removed it) is replaced by a new one.
 const TEMP_TRIES = 10;
+const TEMP_BYTES = 8;
+const TEMP_NAME = new RegExp(`^(.+)\\.[1-9][0-9]*\\.[0-9a-f]{${TEMP_BYTES * 2}}\\.tmp$`);
+
+/** The file an interrupted atomic write was about to publish. */
+export function tempTarget(name) {
+  return TEMP_NAME.exec(name)?.[1];
+}
 
 /** Create a temporary file beside `file` exclusively: its name and descriptor. */
 function createTemp(file, open) {
   for (let attempt = 1; ; attempt += 1) {
-    const tmp = `${file}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`;
+    const tmp = `${file}.${process.pid}.${randomBytes(TEMP_BYTES).toString('hex')}.tmp`;
     try {
       return { tmp, fd: openExclusive(tmp, 0o600, { open }) };
     } catch (error) {
@@ -150,7 +159,7 @@ function sameFile(a, b) {
 
 // Some mounts allow the rename but do not support opening or syncing a directory.
 // The new file is already in place. Never suppress a failure to flush its contents.
-function flushFolder(dir) {
+export function flushFolder(dir) {
   if (process.platform === 'win32') return;
   try {
     const fd = fs.openSync(dir, 'r');
@@ -158,6 +167,15 @@ function flushFolder(dir) {
   } catch (error) {
     if (!['EINVAL', 'ENOTSUP', 'EOPNOTSUPP', 'EPERM', 'EISDIR', 'ENOSYS'].includes(error.code)) throw error;
   }
+}
+
+/** Publish a private record once and flush its directory entry. */
+export function createPrivateRecord(file, data) {
+  checkParents(file);
+  const dir = path.dirname(file);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  createWhole(file, data);
+  flushFolder(dir);
 }
 
 /**
@@ -522,15 +540,17 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
  * Run `fn` while holding the lock, waiting for it up to `timeoutMs`.
  * @throws {Error} code `ELOCKED` when the lock could not be taken in time.
  */
-export async function withLock(file, fn, { timeoutMs = 2000, staleMs = 30_000 } = {}) {
+export async function withLock(file, fn, {
+  timeoutMs = 2000, staleMs = 30_000, acquire = tryLock,
+} = {}) {
   const end = Date.now() + timeoutMs;
-  let handle = tryLock(file, { staleMs });
+  let handle = acquire(file, { staleMs });
   let pause = 5;
   while (!handle) {
     if (Date.now() >= end) throw Object.assign(new Error('lock busy'), { code: 'ELOCKED' });
     await sleep(pause);
     pause = Math.min(50, pause * 2);
-    handle = tryLock(file, { staleMs });
+    handle = acquire(file, { staleMs });
   }
   try {
     return await fn();

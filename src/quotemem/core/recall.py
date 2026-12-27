@@ -46,6 +46,7 @@ from quotemem.core.pool_rerank import (
     Rerank,
     RerankCandidate,
 )
+from quotemem.core.privacy import leads
 from quotemem.core.query import (
     MAX_CARRIED_PARTS,
     FrozenScopeGrantSetV1,
@@ -83,12 +84,16 @@ from quotemem.core.recall_agent import (
     kind_factor,
     name_question_rest,
     non_increasing,
+    question_parts,
     quoted_share,
     recency_order,
     relevance,
+    separate_hits,
+    single_details,
     states_change,
     unstated_parts,
     word_forms,
+    word_stem,
 )
 from quotemem.core.recall_corpora import (
     EvidenceDocument,
@@ -102,6 +107,7 @@ from quotemem.core.recall_corpora import (
 )
 from quotemem.core.recall_policy import NormalizedRecallPolicyV4, RecallPolicySnapshotV4, Route
 from quotemem.core.recall_preparation import (
+    FIRST_PERSON,
     PreparedRecall,
     RankingQuery,
     listed_memories,
@@ -1529,6 +1535,7 @@ class _AgentScope:
         said: The user parts of ``facts``.
         readings: Each allowed memory's and user part's query-independent reading.
         store: Each stated memory's `AgentHit` at the read's time: what `StandingReader` reads.
+        participants: Readable turns of imported people in the assistant slot, for quotes only.
     """
 
     allowed: list[_Document]
@@ -1538,6 +1545,7 @@ class _AgentScope:
     said: list[_Document]
     readings: dict[_Key, _HitEntry]
     store: dict[str, AgentHit]
+    participants: set[_Key]
 
 
 def _supported(
@@ -1585,10 +1593,12 @@ def _agent_scope(
     original = sources if received is None else received
     open_documents = [shown for document in memories if (
         shown := _supported(document, original, now)) is not None]
+    participants: set[_Key] = set()
     for document in evidence:
         if isinstance(document.value, EvidenceDocument):
             part = document.value.row
-            if part.role == MESSAGE_ROLE_ASSISTANT and not asks_assistant:
+            reply = part.role == MESSAGE_ROLE_ASSISTANT and not asks_assistant
+            if reply and part.source_participant is None:
                 continue
             if (part.role in (MESSAGE_ROLE_ASSISTANT, MESSAGE_ROLE_TOOL)
                     and part.object_id not in context.retaught and context.replies
@@ -1597,7 +1607,10 @@ def _agent_scope(
                         stored=part.ingested_at,
                         kept=partial(_read_by_its_forget, context.replies, part.ingested_at))):
                 continue
-            open_documents.append(document)
+            if reply:
+                participants.add(document.key)
+            else:
+                open_documents.append(document)
     quotes = {document.key: [_quoted(span, sources) for span in _spans(document.value)]
               for document in open_documents if isinstance(document.value, MemoryDocument)}
     allowed = ([document for document in open_documents if document.key[1] in early]
@@ -1615,7 +1628,7 @@ def _agent_scope(
                     and value.row.role == "user")}
     store = {document.key[1]: _at(readings[document.key], now, held=held)
              for document in stated if document.key[0] == "memory"}
-    return _AgentScope(allowed, quotes, stated, facts, said, readings, store)
+    return _AgentScope(allowed, quotes, stated, facts, said, readings, store, participants)
 
 
 def _terms(document: _Document, quotes: Mapping[_Key, list[str]]) -> frozenset[str]:
@@ -1662,7 +1675,7 @@ def _own_name_proved(value: MemoryDocument, name: str,
 def _possible_terms(
     root: RecallSnapshot, scope_id: str, candidates: Sequence[_Document],
     sources: Mapping[str, SourceRowV2], query: str, standings: _Standings,
-) -> tuple[dict[_Key, set[str]], set[_Key], frozenset[str]]:
+) -> tuple[dict[_Key, set[str]], set[_Key], frozenset[str], dict[_Key, set[str]]]:
     """Lend only a visible, explicitly asked spelling to its direct neighbours.
 
     Return the terms by memory and the keys eligible for an exact, name-only
@@ -1691,9 +1704,13 @@ def _possible_terms(
                 asked.setdefault(entity, set()).update(sparse_terms(text))
 
     owners: dict[str, str] = {}
+    confirmed: dict[str, set[str]] = {}
     for value in memories.values():
         for entry in value.snapshot.naming:
             offer(entry.entity_id, entry.name)
+            if (entry.name_kind in GIVEN_KINDS and token_contained(entry.name, query)
+                    and (person := root.get_entity(entry.entity_id)) and person.decision):
+                confirmed.setdefault(entry.entity_id, set()).update(sparse_terms(entry.name))
             if (entry.entity_id == USER and entry.name_kind in GIVEN_KINDS
                     and token_contained(entry.name, query)
                     and (hit := standings.store.get(value.row.object_id)) is not None
@@ -1730,7 +1747,10 @@ def _possible_terms(
                     token_contained(name, row.name) or token_contained(row.name, name))
                     for value in memories.values() for row in value.snapshot.naming)):
             own.update(sparse_terms(name))
-    return result, lookup, frozenset(own)
+    decided = {key: {term for anchor in value.snapshot.anchors
+                     for term in confirmed.get(anchor, ())}
+               for key, value in memories.items() if confirmed.keys() & set(value.snapshot.anchors)}
+    return result, lookup, frozenset(own), decided
 
 
 def _current_detail(hit: AgentHit, found: Standing) -> bool:
@@ -1738,14 +1758,82 @@ def _current_detail(hit: AgentHit, found: Standing) -> bool:
     return hit.key in found.status and hit.current and hit.key not in found.replacers
 
 
+def _matching_statements(
+    documents: Mapping[str, _Document], holders: Collection[_Key],
+    possible: Mapping[_Key, set[str]], before: Collection[str],
+) -> Iterable[MemoryDocument]:
+    """Read only direct matches in the authorized candidates, without borrowed names."""
+    for kind, key in holders:
+        if kind != "memory" or key in before or (kind, key) in possible:
+            continue
+        doc = documents.get(key)
+        if doc is not None and isinstance(doc.value, MemoryDocument):
+            yield doc.value
+
+
+def _several_speakers(rows: Sequence[SourceRowV2], question: str) -> bool:
+    """Within one exchange, a known label alone adds no voice to its participant."""
+    conversations: set[tuple[str, str]] = set()
+    people: set[str] = set()
+    labels: set[str] = set()
+    identified: set[str] = set()
+    for row in rows:
+        label = name_norm(row.speaker_entity or "")
+        labels.add(label)
+        if person := row.source_participant:
+            conversations.add((person.namespace, person.conversation_id))
+            people.add(person.participant_id)
+            identified.add(label)
+    return (len(conversations) <= 1 and len(people) + len(labels - identified) > 1
+            and not any(token_contained(label, question) for label in labels))
+
+
+def _conversation_matches(
+    question: str, documents: Iterable[MemoryDocument], sources: Mapping[str, SourceRowV2],
+    allowed: Callable[[SourceRowV2], bool],
+) -> list[set[str]]:
+    """Find exchanges whose speakers answer separate questions together.
+
+    Each statement must answer a whole part by itself. A quote from another
+    turn cannot lend it a match. Keep an exchange within one source request.
+    """
+    parts = {frozenset(stem for stem in part if not leads(stem))
+             for part in question_parts(question)}
+    parts.discard(frozenset())
+    if (len(parts) < 2 or single_details(question)
+            or not FIRST_PERSON.isdisjoint(token_seq(question))):
+        return []
+    groups: dict[tuple[str, str], dict[str, set[frozenset[str]]]] = {}
+    speakers: dict[tuple[str, str], list[SourceRowV2]] = {}
+    for value in documents:
+        snapshot = value.snapshot
+        rows = [sources[span.evidence_id] for span in snapshot.quote_spans]
+        if not rows or any(not row.speaker_entity or not allowed(row) for row in rows):
+            continue
+        origins = {(row.session_id, row.request_id) for row in rows}
+        if len(origins) != 1:
+            continue
+        words = frozenset(sparse_terms(snapshot.statement))
+        match = {part for part in parts if all(
+            not words.isdisjoint(word_forms(stem)) for stem in part)}
+        if match and match != parts:
+            origin = origins.pop()
+            groups.setdefault(origin, {})[value.memory_id] = match
+            speakers.setdefault(origin, []).extend(rows)
+    return [set(group) for origin, group in groups.items()
+            if set[frozenset[str]]().union(*group.values()) == parts
+            and _several_speakers(speakers[origin], question)]
+
+
 def _missing_details(
     page: Sequence[AgentHit], members: Mapping[str, _Scored], found: Standing,
-    terms: Mapping[_Key, frozenset[str]], weights: Mapping[str, Decimal],
+    terms: Mapping[_Key, frozenset[str]], weights: Mapping[str, Decimal], depth: int,
 ) -> tuple[int, frozenset[str]]:
-    """Find the repeated tail of a full page and the query words the page missed.
+    """Find room for another clue and the query words the page missed.
 
     Only consecutive memories matching the same words about the same
-    anchor can give way. Keep the first, and never split a correction.
+    anchor can give way. On a short page keep them all and require that
+    every hit has the same match. Never split a correction.
     """
     protected = {key for keys in found.replacers.values() for key in keys}
     previous: tuple[str, frozenset[str]] | None = None
@@ -1760,6 +1848,9 @@ def _missing_details(
         ) else None
         slots = slots + 1 if pair is not None and pair == previous else 0
         previous = pair
+    if len(page) < depth:
+        same = previous is not None and len(previous[1]) >= 2 and slots == len(page) - 1
+        slots = depth - len(page) if same else 0
     return slots, frozenset(form for stem in missing for form in word_forms(stem))
 
 
@@ -1789,8 +1880,33 @@ def _detail_links(
     return linked
 
 
+def _other_details(
+    first: AgentHit, documents: Iterable[MemoryDocument], missing: frozenset[str],
+    weights: Mapping[str, Decimal], relevances: Mapping[_Key, Decimal],
+) -> dict[str, set[str]]:
+    """Find two answers sharing a subject, each with its own requested detail."""
+    clues = {stem: word_forms(stem) for word in sparse_terms(first.text)
+             if (stem := word_stem(word)) in weights}
+    if len(clues) < 2:
+        return {}
+    # Two people can share a topic under the same anchor. Keep the leading clue.
+    subject = next(iter(clues.values()))
+    linked: dict[str, set[str]] = {}
+    for value in documents:
+        if (value.snapshot.entity_id != first.anchor or missing.isdisjoint(value.sparse.counts)
+                or relevances[("memory", value.memory_id)] < RELEVANCE_FLOOR):
+            continue
+        # Both clues must be in the statement. A keyword or a quote can name somebody else.
+        words = frozenset(sparse_terms(value.snapshot.statement))
+        extra = missing.intersection(words)
+        if (extra and not words.isdisjoint(subject)
+                and any(words.isdisjoint(forms) for forms in clues.values())):
+            linked[value.memory_id] = set(extra)
+    return linked
+
+
 def _complete_page(
-    page: list[AgentHit], slots: int, choices: list[_Scored],
+    page: list[AgentHit], depth: int, slots: int, choices: list[_Scored],
     linked: Mapping[str, set[str]], members: dict[str, _Scored], hit_of: Callable[[str], AgentHit],
 ) -> list[AgentHit]:
     """Keep the first of each match and the best witness to each missing keyword."""
@@ -1807,8 +1923,9 @@ def _complete_page(
         members[key] = choice
     if not details:
         return page
-    result = collapse([*page[:-len(details)], *details], len(page))
-    return result if len(result) == len(page) else page
+    # Check for repeats without letting a newer detail take a stronger hit's place.
+    combined = [*page[:depth - len(details)], *details]
+    return combined if len(collapse(combined, depth)) == len(combined) else page
 
 
 def _joint_matches(
@@ -1930,8 +2047,13 @@ def recall_interactive(
     On a full page missing an asked term, a repeated match can give its slot to
     a current memory holding a matching keyword or category member. This
     lookup has its own relative floor and shares Search's absolute floor.
+    Spare places can take another detail the same subject's statement
+    matches directly, with an independent clue shared by the two answers.
     When words occur separately, a redundant match can instead give way
     to a hit that connects them in the same ranking (`_joint_matches`).
+
+    On a short page, a complete lexical match across speakers in one
+    exchange can fill spare places without changing the other hits.
 
     A part the query chose in its own right can hold what no memory states, in the
     words around a quote. It never takes a memory's place: when the scope's memories do
@@ -2006,11 +2128,12 @@ def recall_interactive(
                   and (asks_user or document.key[0] == "memory" or document.key in factual)]
     possible: dict[_Key, set[str]] = {}
     lookup: set[_Key] = set()
+    decided: dict[_Key, set[str]] = {}
     own_name: frozenset[str] = frozenset()
     # A present-day link has no authority over a historical read. Early
     # evidence also has no stored name binding and keeps its own terms.
     if query.as_of is None:
-        possible, lookup, own_name = _possible_terms(
+        possible, lookup, own_name, decided = _possible_terms(
             root, prepared.scope_id, candidates, sources, query.query, standings)
     pending: list[_Document] = []
     if early:
@@ -2076,7 +2199,7 @@ def recall_interactive(
             """The query's `coverage`; full for a memory giving a name that holds every
             other word of a question asking for one (`asks_name`)."""
             value = document.value
-            borrowed = possible.get(document.key)
+            borrowed = decided.get(document.key) or possible.get(document.key)
             # The question calls the user by the name the user gave themself: the user's
             # own memories answer to it, as if they wrote it.
             own = bool(own_name) and isinstance(value, MemoryDocument) and (
@@ -2206,15 +2329,22 @@ def recall_interactive(
         # No hit is delivered below the floor: not one the query chose whose factors took it
         # there (a past memory, a part), nor one that joined such a hit at its score.
         order = [hit for hit in order if hit.final >= RELEVANCE_FLOOR]
-        ranked = collapse(order, len(order) if not (asks_assistant or summary) else depth)
+        ranked, versions = separate_hits(
+            order, len(order) if not (asks_assistant or summary) else depth)
         page = ranked[:depth]
-        if len(page) == depth and not (asks_assistant or summary):
-            # A full page can repeat a name without matching the requested
-            # detail even once. Read those missing keywords independently,
-            # within the same authorized and forget-filtered candidate set.
-            slots, missing = _missing_details(page, members, found, reading.terms, weights)
+        full = len(page) == depth
+        spare = not (pending or full or asks_assistant or summary)
+        direct = partial(_matching_statements, open_memories, holders, possible, before)
+        if not (asks_assistant or summary) and (full or (
+                spare and page and len(weights) >= 3
+                and not any(("memory", hit.key) in possible for hit in page))):
+            # Score missing details independently of the best match within
+            # the same authorized and forget-filtered candidate set.
+            slots, missing = _missing_details(page, members, found, reading.terms, weights, depth)
             if slots and missing:
-                linked = _detail_links(open_memories, missing, possible, before, page[-1].anchor)
+                linked = (_detail_links(open_memories, missing, possible, before, page[-1].anchor)
+                          if full else _other_details(page[0], direct(), missing, weights,
+                                                      relevances))
                 if linked:
                     found = statuses(linked, found)
                     current = [open_memories[key] for key in linked
@@ -2227,10 +2357,41 @@ def recall_interactive(
                         final = None if score < minimum else scored_as(doc, score)
                         if final is not None and final >= RELEVANCE_FLOOR:
                             choices.append(_Scored(doc, final))
-                    page = _complete_page(page, slots, choices, linked, members, hit_of)
-            if page == ranked[:depth]:
+                    page = _complete_page(page, depth, slots, choices, linked, members, hit_of)
+            if full and page == ranked[:depth]:
                 page = _joint_matches(ranked, depth, members, found, reading.terms, weights,
                                       possible)
+        if spare and len(weights) >= 2 and not prepared.participant_read:
+            def can_quote(row: SourceRowV2) -> bool:
+                key = ("evidence", row.object_id)
+                if row.role == MESSAGE_ROLE_USER:
+                    return key in relevances
+                return key in scope.participants and key not in excluded and key not in echo
+
+            groups = _conversation_matches(query.query, direct(), sources, can_quote)
+            placed_keys = {hit.key for hit in page}
+            for group in sorted(groups, key=lambda keys: (-max(
+                    relevances[("memory", key)] for key in keys), min(keys))):
+                if not placed_keys < group or len(group) > depth:
+                    continue
+                found = statuses(group, found)
+                answers = [hit_of(key) for key in group]
+                if len({hit.anchor for hit in answers}) < 2 or not all(
+                        _current_detail(hit, found) for hit in answers):
+                    continue
+                # The full lexical match belongs to the exchange as a whole.
+                additions: list[AgentHit] = []
+                for key in sorted(group - placed_keys, key=lambda k: (
+                        -relevances[("memory", k)], *open_memories[k].tie)):
+                    doc = open_memories[key]
+                    score = scored_as(doc, relevance(_ZERO, _ONE))
+                    if score is not None and score >= RELEVANCE_FLOOR:
+                        additions.append(replace(hit_of(key), final=score))
+                        members[key] = _Scored(doc, score)
+                combined = collapse([*page, *additions], depth)
+                if combined[:len(page)] == page:
+                    page = combined
+                    break
         listed = non_increasing(
             page, lambda hit: hit.final,
             lambda hit, value: replace(hit, final=value))
@@ -2258,6 +2419,14 @@ def recall_interactive(
             shown_early.append(EarlyHit(value.row, position, float(final)))
         else:
             delivered.append(listed.pop(0))
+    # Distinct versions fill the places left after all main and early hits.
+    if position < query.top_k and versions:
+        ceiling = min(delivered[-1].final if delivered else _ONE,
+                      early_hits[-1][0] if early_hits else _ONE)
+        extra = [hit for hit in versions if hit.key not in stored_keys]
+        for hit in extra[:query.top_k - position]:
+            ceiling = min(ceiling, hit.final)
+            delivered.append(replace(hit, final=ceiling))
     returned: list[ReturnedItemV1] = []
     for position, hit in enumerate(delivered, 1):
         value = members[hit.key].document.value

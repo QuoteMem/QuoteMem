@@ -14,6 +14,7 @@ names nothing a forget has taken.
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable, Mapping
 from typing import Annotated, Final, Literal, Self
 
 from pydantic import Field, model_validator
@@ -87,6 +88,50 @@ def _sorted_unique(values: list[str]) -> bool:
     return values == sorted(set(values))
 
 
+class PersonHeadV1(StrictModel):
+    """A participating head after a decision. A moved head links to its predecessor."""
+
+    memory_id: Annotated[ULID, OpaqueIdSpec("local")]
+    revision_id: Annotated[ULID, OpaqueIdSpec("local")]
+    before: Annotated[ULID, OpaqueIdSpec("local")]
+    moved: bool
+    kept: bool
+
+
+class PersonDecisionV1(StrictModel):
+    """A confirmed change, with no copy of the name or the memories."""
+
+    action: Literal["merge", "part"]
+    other: Annotated[ULID, OpaqueIdSpec("local")]
+    heads: list[PersonHeadV1]
+    sequence: int
+    held: Annotated[list[ULID], OpaqueIdSpec("local")]
+    reason: HeldReason | None
+    named: Annotated[ULID | None, OpaqueIdSpec("local")] = None
+    start: int = 0
+    end: int = 0
+
+
+def undo_heads(
+    decided: Iterable[tuple[str, str, bool, bool]], current: Mapping[str, str],
+    erased: Callable[[str], bool],
+) -> bool:
+    """Only erased heads may be absent. Both sides must still have support."""
+    kept = moved = False
+    remaining = len(current)
+    for mid, revision, was_kept, was_moved in decided:
+        if mid not in current:
+            if not erased(mid):
+                return False
+            continue
+        if current[mid] != revision:
+            return False
+        kept |= was_kept
+        moved |= was_moved
+        remaining -= 1
+    return kept and moved and not remaining
+
+
 class IdentityFieldsV1(StrictModel):
     """The identity an Add decided for one entity, stored on its entity row.
 
@@ -120,6 +165,12 @@ class IdentityFieldsV1(StrictModel):
     replaced: Annotated[list[ReplacedRefV1], Field(max_length=MAX_REPLACED)] = Field(
         default_factory=lambda: [])
 
+    manual_link: bool = Field(default=False, exclude_if=lambda value: not value)
+    decisions: list[PersonDecisionV1] = Field(
+        default_factory=list[PersonDecisionV1], exclude_if=lambda value: not value)
+    parted_from: Annotated[ULID | None, OpaqueIdSpec("local"),
+                           Field(exclude_if=lambda value: value is None)] = None
+
     def confirmed_links(self) -> frozenset[str]:
         """Only a settled identity grants permission to follow a link for a write."""
         return frozenset() if self.same_as is None else frozenset({self.same_as})
@@ -134,12 +185,15 @@ class IdentityFieldsV1(StrictModel):
         if self.state != "complete" and (
             self.held_apart_from or self.held_reason is not None or self.as_written
             or self.not_names or self.replaced or self.same_as is not None
+            or self.decisions or self.manual_link or self.parted_from
         ):
             raise ValueError("Only a complete identity record holds fields")
         if not _sorted_unique(self.held_apart_from) or "user" in self.held_apart_from:
             raise ValueError("held_apart_from is sorted, unique and excludes the user")
         if (self.held_reason is None) != (not self.held_apart_from):
             raise ValueError("A held-apart reason is given exactly when something is held apart")
+        if self.manual_link and not self.same_as:
+            raise ValueError("A manual link must name a person")
         if self.same_as == USER or self.same_as is not None and self.held_apart_from:
             raise ValueError("A confirmed identity cannot also have possible matches")
         for spans in (self.as_written, self.not_names):

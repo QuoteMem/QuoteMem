@@ -8,7 +8,7 @@ and nothing is sent to a model.
 
 1. `look` reads every text of the user's rows, sealed ones opened, and names the units that hold
    a value (`Look`). It writes nothing.
-2. The messages, the memories with all their versions, the facts that wait for a review, and
+2. Memories with all their versions, messages, facts that wait for review and
    what ended forgets keep (``Writer.commit_removal``, ``forgotten_needles.take_out``). The
    first transaction advances ``erase_epoch``, so nothing read before it is used afterwards.
 3. The records of model calls and of searches, by the background cleaner
@@ -20,8 +20,8 @@ words and may write them again, a saved one is kept sealed as it was sent until 
 is done, and a forget holds words of its own. `waits` names what is open, for a look as well;
 `pursue`, for a removal alone, also has the forget work done of a saved Add that nobody works on.
 The Writer asks for unfinished Adds again inside the transaction (``value_removal.unfinished``).
-A step that finds the scope busy for `GAP_SECONDS` shuts the door for Adds once
-(``erasure_gate.shut``).
+After `GAP_SECONDS` a step can join the users' queue or pause new Adds while
+the accepted ones finish. It checks again inside the turn.
 
 Everything is read from the store, so a stop between two steps leaves what the next run finds.
 """
@@ -38,13 +38,15 @@ from functools import partial
 from typing import Any, Final, Literal, Protocol, cast
 
 from quotemem.core.admission import admission_identity, canonicalize_admission
-from quotemem.core.artifacts import ManifestV1
+from quotemem.core.artifacts import ManifestV1, parse_artifact_body
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.identity import new_ulid
 from quotemem.core.privacy_words import MARKS, Group
 from quotemem.core.proposal import ProposalV2
 from quotemem.core.query import ScopeV1
 from quotemem.core.run_inputs import EntityUpdateKeyV1, RemoveKeptRunInputV1, RemoveKeptV1
+from quotemem.core.service_turns import BACKGROUND_SECONDS as GAP_SECONDS
+from quotemem.core.service_turns import Turn
 from quotemem.ingestion.authorization import check_add_grant
 from quotemem.ingestion.boundary import AddRequestV1
 from quotemem.providers.auth import AuthProvider, AuthRequest
@@ -70,6 +72,7 @@ from quotemem.store.indexed import (
 from quotemem.store.owed_adds import owed_adds, settle_owed
 from quotemem.store.read_model import StoreReadModel
 from quotemem.store.records_scrub import nudge, pending_rows
+from quotemem.store.registry import extract_text_leaves
 from quotemem.store.value_removal import (
     Leaving,
     RemovalUnit,
@@ -79,14 +82,15 @@ from quotemem.store.value_removal import (
     unfinished,
 )
 from quotemem.store.value_rows import (
-    Finder,
+    Found,
+    RowFinder,
     digests_gone,
     message_after,
     opened_stone,
     runs_of,
     version_after,
 )
-from quotemem.store.withheld_bytes import restore
+from quotemem.store.withheld_bytes import restored_row
 from quotemem.store.writer import RowWrite, Writer, WriteTicket
 
 STEP_SECONDS: Final = 0.4
@@ -102,10 +106,8 @@ SEARCH_WAIT_SECONDS: Final = 10.0
 Search reads, so without the wait a Search over many memories would never keep up."""
 WAIT_SECONDS: Final = 0.25
 """How often open work is looked at again."""
-GAP_SECONDS: Final = 60.0
-"""How long Adds may leave no gap before the door is shut for one step; half as long before
-each next one, down to `SHORT_GAP_SECONDS`, while they still leave none."""
 SHORT_GAP_SECONDS: Final = 2.0
+"""Each step that had to claim its turn halves the next wait down to this limit."""
 DOOR_SECONDS: Final = 60.0
 """How long the door stays shut at most while the Adds that were let in end."""
 ROUNDS: Final = 5
@@ -118,15 +120,15 @@ its next try, a forget or the forget work of a saved Add, a question of a forget
 yet, a scope closed for repair, or the cleaner's work on the records."""
 
 
-class Values(Finder, Protocol):
+class Values(RowFinder, Protocol):
     """The user's values, learnt from the texts (``agent.kept_values.ValueFinder``)."""
 
     def learn(self, text: str) -> bool:
         """Read one text and keep its values; whether it holds one."""
         ...
 
-    def close(self) -> None:
-        """Every text was read: the list is complete."""
+    def close(self, messages: Iterable[Sequence[Row]]) -> None:
+        """Bind ambiguous values to their sources after reading the texts."""
         ...
 
     def forget_texts(self) -> None:
@@ -194,13 +196,16 @@ class _Said:
     unit: RemovalUnit
     texts: tuple[str, ...]
     rows: Sequence[Row] = ()
-    changed: Callable[[Finder], Sequence[Row]] | None = None
+    changed: Callable[[RowFinder], Sequence[Row]] | None = None
 
-    def prints(self, values: Finder) -> set[str]:
-        """The digests that leave with the values."""
-        return set() if self.changed is None else digests_gone(
-            "revision" if self.unit.kind == "memory" else "evidence", self.rows,
-            self.changed(values))
+    def matches(self, values: RowFinder) -> Iterator[tuple[str, Sequence[Found]]]:
+        """Only the start of the message can have registered character positions."""
+        finder = values.at(self.rows)
+        for index, text in enumerate(self.texts):
+            if index == 0 and self.unit.kind == "message":
+                yield text, values.at(self.rows, body=text).find(text)
+            else:
+                yield text, finder.find(text)
 
 
 class KeptRemoval:
@@ -228,8 +233,8 @@ class KeptRemoval:
              stopping: Callable[[], bool] = lambda: False) -> Look:
         """Read every text of the scope's rows and say what holds a value. Writes nothing.
 
-        Every text is read before any is judged: a value that one sentence says beside its
-        label counts in every other sentence of the user as well.
+        Read every text before judging any. Distinctive values also count in other
+        sentences. A short one needs a label or a citation of its source.
 
         Raises:
             Stopped: When ``stopping`` said so.
@@ -242,24 +247,29 @@ class KeptRemoval:
             for text in part.texts:
                 breath()
                 values.learn(text)
-        values.close()
+        values.close(part.rows for part in said if part.unit.kind == "message")
         units: dict[UnitKind, list[RemovalUnit]] = {}
-        prints: set[str] = set()
+        changes: list[tuple[str, Sequence[Row], Sequence[Row]]] = []
         found: Counter[Group] = Counter()
         seen: set[str] = set()
         for part in said:
             hit = False
-            for text in part.texts:
+            for text, matches in part.matches(values):
                 breath()
-                for one in values.find(text):
+                for one in matches:
                     hit = True
                     value = text[one.start:one.end]
                     if value not in seen:
                         seen.add(value)
                         found[_GROUP_OF[one.mark]] += 1
             if hit:
-                units.setdefault(part.unit.kind, []).append(part.unit)
-                prints |= part.prints(values)
+                group = units.setdefault(part.unit.kind, [])
+                if not group or group[-1] != part.unit:
+                    group.append(part.unit)
+            if part.changed is not None:
+                entity = "revision" if part.unit.kind == "memory" else "evidence"
+                changes.append((entity, part.rows, part.changed(values) if hit else ()))
+        prints = digests_gone(changes)
         named = _named(names, values)
         facts = self._facts(scope, Leaving(values, frozenset(prints), named), breath)
         if facts:
@@ -282,24 +292,16 @@ class KeptRemoval:
         kept = tuple(text for _, text in forgotten_needles.opened_kept(writer, scope_id))
         if kept:
             yield _Said(RemovalUnit("forgotten", ()), kept)
-        for parts, texts in self._messages(scope):
-            names.update((parts[0]["session_id"], parts[0]["request_id"]))
-            if texts:
-                rows = [_plain(part) for part in parts]
-                yield _Said(RemovalUnit("message", tuple(part["object_id"] for part in parts)),
-                            texts, rows, partial(message_after, seal, rows))
+        for said in self._messages(scope):
+            names.update((said.rows[0]["session_id"], said.rows[0]["request_id"]))
+            if said.texts:
+                yield said
         memories = [row["object_id"] for row in pages(writer, MemoryTableRows(
             scope_kind=kind, scope_id=scope_id))]
-        versions: list[Row] = []
         for row in writer.indexed_reader().versions_of(memories):
-            if versions and versions[-1]["memory_id"] != row["memory_id"]:
-                yield _memory(versions)
-                versions = []
-            versions.append(_plain(row))
-        if versions:
-            yield _memory(versions)
+            yield _memory(_plain(row))
 
-    def _messages(self, scope: ScopeV1) -> Iterator[tuple[list[Row], tuple[str, ...]]]:
+    def _messages(self, scope: ScopeV1) -> Iterator[_Said]:
         """Every message of the scope: its parts, and its texts, each read whole over the parts
         that follow each other."""
         seal = self._writer.withheld_seal()
@@ -310,11 +312,16 @@ class KeptRemoval:
                                 []).append(row)
         for parts in messages.values():
             texts: list[str] = []
-            for run in runs_of(parts):
-                texts.append("".join(restore(seal, part) for part in run))
+            rows = [_plain(part) for part in parts]
+            opened = [restored_row(seal, row) if row["state"] == "active" else row for row in rows]
+            for run in runs_of(opened):
+                if not texts and run[0]["byte_start"]:
+                    texts.append("")
+                texts.append("".join(part["text"] for part in run))
                 for part in run:
                     texts.extend(_beside(seal, part))
-            yield parts, tuple(texts)
+            yield _Said(RemovalUnit("message", tuple(part["object_id"] for part in rows)),
+                        tuple(texts), opened, partial(message_after, seal, rows))
 
     def _facts(self, scope: ScopeV1, leaving: Leaving, breath: _Breath) -> list[RemovalUnit]:
         """The facts that wait for a review and whose records must leave: what the model
@@ -352,13 +359,13 @@ class KeptRemoval:
             for field in ("session_id", "request_id")}
         return _named(names, values)
 
-    def shown(self, values: Finder, memories: Sequence[str]) -> dict[str, str]:
+    def shown(self, values: RowFinder, memories: Sequence[str]) -> dict[str, str]:
         """What each of the named memories reads afterwards: the newest statement it has, with
         the marks."""
         said: dict[str, str] = {}
         for row in self._writer.indexed_reader().versions_of(memories):
             if row["snapshot"]["statement"]:
-                after = version_after(row, values) or row
+                after = version_after(row, values.at((row,))) or row
                 said[row["memory_id"]] = after["snapshot"]["statement"]
         return said
 
@@ -433,12 +440,19 @@ class KeptRemoval:
                 elif scope_id is not None and kind in ("artifact", "recall"):
                     records.add(scope_id)
                 else:
-                    wrong |= any(leaf not in judge.ids and judge.finder.find(leaf)
+                    if kind == "artifact" and row["body"] in leaves:
+                        # A global record can mention a field name beside an unrelated digest.
+                        body = parse_artifact_body(
+                            row["artifact_kind"], row["body"], row["schema_version"])
+                        leaves.remove(row["body"])
+                        leaves.extend(part.value for part in extract_text_leaves(body)
+                                      if any(form in part.value for form in forms))
+                    wrong |= any(leaf not in judge.ids and judge.finder.at((row,)).find(leaf)
                                  for judge in judges for leaf in leaves)
         for scope_id in messages:
-            for _, texts in self._messages(ScopeV1(scope_kind="user", scope_id=scope_id)):
+            for said in self._messages(ScopeV1(scope_kind="user", scope_id=scope_id)):
                 breath()
-                wrong |= any(owners[scope_id].finder.find(text) for text in texts)
+                wrong |= any(matches for _, matches in said.matches(owners[scope_id].finder))
         if records:
             wrong |= bool(self.records_left({one: owners[one] for one in records}, stopping))
         return found, wrong
@@ -497,6 +511,23 @@ class KeptRemoval:
                 settle_owed(self._writer, scope, request.session_id, request.request_id)
         return self._waits(scope, removing=True)
 
+    def _active_work(self, scope: ScopeV1, why: Wait | None) -> Literal["add", "turn"] | None:
+        """An active Add can keep a saved Add's forget waiting for a gap."""
+        if why == "add":
+            return "add"
+        gate, name = gate_for(self._writer), scope.scope_id
+        if why == "forget" and not gate.withheld(name):
+            if gate.adds(name):
+                return "add"
+            if gate.busy(name):
+                return "turn"
+        return None
+
+    def before_steps(self, scope: ScopeV1) -> Wait | None:
+        """Let the first step claim a turn alongside active requests."""
+        why = self.pursue(scope)
+        return why if self._active_work(scope, why) is None else None
+
     def _controls(self, family: str, scope_id: str) -> list[str]:
         reader = self._writer.indexed_reader()
         keys: list[str] = []
@@ -552,7 +583,8 @@ class KeptRemoval:
         run = _Runs(self, scope, job)
         first = True
         try:
-            for kind in ("message", "memory", "fact", "forgotten"):
+            # Keep the source positions of short values intact until their citations are done.
+            for kind in ("memory", "message", "fact", "forgotten"):
                 units = [unit for unit in look.units.get(kind, ()) if unit.ids]
                 size = 2
                 while units:
@@ -587,46 +619,63 @@ class KeptRemoval:
                     ready: Callable[[], None] | None = None) -> T:
         """Run one step while nothing of the scope is open, ``ready`` right before it."""
         gate = gate_for(self._writer)
-        since = time.monotonic()
+        turn = Turn(self._gap)
         told: Wait | None = None
-        shut = False
         while True:
             if progress.stopping():
                 raise Stopped
+            why = self.pursue(scope)
+            active = self._active_work(scope, why)
+            now = time.monotonic()
+            turn.defer(active is not None, now)
+            due = turn.due(now)
+            shut = due and active == "add"
             with gate.shut(scope.scope_id) if shut else nullcontext():
-                until = time.monotonic() + (DOOR_SECONDS if shut else 0)
-                # An Add that was let in ends with its forget work.
-                while (why := self.pursue(scope)) in ("add", "forget") and (
-                        time.monotonic() < until):
+                until = now + (DOOR_SECONDS if due else WAIT_SECONDS)
+                # An admitted Add may need the erasure turn to finish.
+                while shut and time.monotonic() < until:
                     if progress.stopping():
                         raise Stopped
+                    why = self.pursue(scope)
+                    active = self._active_work(scope, why)
+                    if active != "add":
+                        break
                     time.sleep(WAIT_SECONDS)
-                if why is None:
+                if why is None or due and active == "turn":
+                    claim = partial(gate.turn, scope.scope_id, user=due, deadline=until,
+                                    stopping=progress.stopping)
                     try:
-                        if ready is not None:
-                            ready()  # Before the turn: what it settles may need one itself.
-                        with gate.turn(scope.scope_id, user=False,
-                                       deadline=time.monotonic() + WAIT_SECONDS):
-                            result = step()
+                        if ready is not None and why is not None:
+                            with claim():
+                                why = self.waits(scope)
+                        if ready is not None and why is None:
+                            ready()  # What it settles may need a turn of its own.
+                        if ready is None or why is None:
+                            with claim():
+                                if progress.stopping():
+                                    raise Stopped
+                                why = self.waits(scope)
+                                if why is None:
+                                    result = step()
+                                    break
                     except QuoteMemError as error:
                         why = _WAITS.get(error.code)
                         if why is None:
                             raise
-                    else:
-                        self._gap = max(self._gap / 2, SHORT_GAP_SECONDS) if shut \
-                            else GAP_SECONDS
-                        if told is not None:
-                            progress.waiting(None)
-                        return result
+                    # Work can arrive between the first check and the turn itself.
+                    turn.defer(why in ("add", "forget"), time.monotonic())
             if why != told:
                 told = why
                 progress.waiting(why)
             if shut:
                 # An Add that does not end is no reason to refuse the others for good.
-                shut, since, self._gap = False, time.monotonic(), GAP_SECONDS
-            else:
-                shut = why == "add" and time.monotonic() - since > self._gap
+                self._gap = GAP_SECONDS
+                turn = Turn(self._gap)
             time.sleep(WAIT_SECONDS)
+        self._gap = max(self._gap / 2, SHORT_GAP_SECONDS) if due else GAP_SECONDS
+        if told is not None:
+            progress.waiting(None)
+        return result
 
     def _records(self, scope: ScopeV1, progress: Progress) -> None:
         """Have the cleaner read every record of the scope, and wait for it."""
@@ -687,7 +736,7 @@ class KeptRemoval:
                                         "updated_at": now}))])
         return ticket
 
-    def commit(self, ticket: WriteTicket, units: Sequence[RemovalUnit], finder: Finder, *,
+    def commit(self, ticket: WriteTicket, units: Sequence[RemovalUnit], finder: RowFinder, *,
                first: bool) -> tuple[bool, float]:
         """Write one step (``Writer.commit_removal``): whether it wrote anything, and how long
         it kept the Writer. The wait for the Writer says nothing of the step's size."""
@@ -720,7 +769,7 @@ class _Runs:
         self._removal, self._scope, self._job = removal, scope, job
         self._ticket: WriteTicket | None = None
 
-    def commit(self, units: Sequence[RemovalUnit], finder: Finder, *,
+    def commit(self, units: Sequence[RemovalUnit], finder: RowFinder, *,
                first: bool) -> tuple[bool, float]:
         """Write one step under the run (`KeptRemoval.commit`)."""
         if self._ticket is None:
@@ -788,16 +837,18 @@ def _strings(value: object) -> Iterator[str]:
             pending += cast("list[object]", current)
 
 
-def _memory(versions: Sequence[Row]) -> _Said:
-    texts: list[str] = []
-    for row in versions:
-        snapshot = row["snapshot"]
-        texts += (snapshot["statement"], *snapshot["keywords"],
-                  *(entry["name"] for entry in snapshot["naming"]),
-                  snapshot["time_expr"].get("text") or "")
-    return _Said(RemovalUnit("memory", (versions[0]["memory_id"],)),
-                 tuple(text for text in texts if text), versions, lambda values: [
-                     after for row in versions if (after := version_after(row, values))])
+def _memory(row: Row) -> _Said:
+    """Each version has its own sources. Versions of a memory are written together."""
+    snapshot = row["snapshot"]
+    texts = (snapshot["statement"], *snapshot["keywords"],
+             *(entry["name"] for entry in snapshot["naming"]),
+             snapshot["time_expr"].get("text") or "")
+
+    def changed(values: RowFinder) -> Sequence[Row]:
+        return [after] if (after := version_after(row, values.at((row,)))) else []
+
+    return _Said(RemovalUnit("memory", (row["memory_id"],)),
+                 tuple(text for text in texts if text), (row,), changed)
 
 
 def _plain(row: Row) -> Row:

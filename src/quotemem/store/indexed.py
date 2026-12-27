@@ -1126,6 +1126,21 @@ class IndexedReader:
         ))
         return rows[0] if rows else None
 
+    def created_entity(self, scope: ScopeV1, run_id: str) -> str | None:
+        """The unique active entity created by this Run in this scope, if any."""
+        creator = self._run_id(run_id)
+        rows = self._select(
+            "entity",
+            lambda table: select(table.c.object_id).where(
+                table.c.created_by_run_id == creator,
+                table.c.scope_kind == scope.scope_kind,
+                table.c.scope_id == scope.scope_id,
+                table.c.state == "active",
+            ).limit(2),
+            complete=False,
+        )
+        return str(rows[0]["object_id"]) if len(rows) == 1 else None
+
     def latest_scope_owner(self, scope: ScopeV1) -> dict[str, Any] | None:
         """Locate one actual scope Run for a content-free quarantine receipt.
 

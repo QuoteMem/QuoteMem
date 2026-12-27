@@ -155,11 +155,12 @@ class InteractiveSearch:
             raise ValueError("Interactive Search needs 0 < embedding_seconds <= deadline_seconds")
 
     @classmethod
-    def within(cls, deadline_seconds: float, *, early_parts: bool = True) -> InteractiveSearch:
-        """The settings of one deadline: the query embedding waits at most 60% of it and
-        at most 1.5 s (``--search-deadline-seconds``)."""
+    def within(cls, deadline_seconds: float, *, early_parts: bool = True,
+               embedding_seconds: float = 1.5) -> InteractiveSearch:
+        """Bound the query vector wait to leave at least 40% for ranking and delivery."""
         return cls(deadline_seconds=deadline_seconds,
-                   embedding_seconds=min(1.5, 0.6 * deadline_seconds), early_parts=early_parts)
+                   embedding_seconds=min(embedding_seconds, 0.6 * deadline_seconds),
+                   early_parts=early_parts)
 
 
 class DeadlineDelivery:

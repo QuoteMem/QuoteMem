@@ -1013,13 +1013,27 @@ test('a refused custom key gets no advice for a preset provider', async () => {
   }
 });
 
+test('setup warns about calibration costs before a key check', async () => {
+  const page = pageScript('en', { preset: 'custom' });
+  const notice = () => page.$('checkCost')?.textContent ?? '';
+  const english = notice();
+  assert.match(english, /provider may charge.*calibration.*extra calls/i);
+  page.language('zh');
+  assert.match(notice(), /收费.*校准.*额外调用/);
+  const env = { ...WINDOWS_ENV, HOME, USERPROFILE: HOME, PATH: process.env.PATH };
+  const help = await quotemem(['setup', '--help'], env);
+  assert.equal(help.code, 0);
+  assert.ok(help.out.includes(english));
+});
+
 test('the page: a message follows the language, and "fix the fields in red" goes with the last red field', async () => {
   const page = pageScript();
   const text = (id) => page.$(id).textContent;
   const problems = [{ field: 'key', code: 'missing' }];
   page.check();
+  assert.equal(text('checkResult'), 'Checking the models...');
   page.language('zh');
-  assert.equal(text('checkResult'), '正在检查（每个模型调用一次）……');
+  assert.equal(text('checkResult'), '正在检查模型……');
   await page.answer('/api/check', { ok: false, problems });
   page.save();
   await page.answer('/api/save', { ok: false, problems });

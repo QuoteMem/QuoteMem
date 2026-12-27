@@ -66,6 +66,15 @@ class QuotedRange:
     ordinal: int
     byte_start: int
     byte_end: int
+    fragment: bool = False
+
+    def matches(self, ordinal: int, start: int, end: int) -> bool:
+        """A clipped quote supports only citations wholly inside its visible bytes."""
+        if ordinal != self.ordinal:
+            return False
+        if self.fragment:
+            return self.byte_start <= start and end <= self.byte_end
+        return self.byte_start < end and start < self.byte_end
 
 
 @dataclass(frozen=True, slots=True)
@@ -173,11 +182,10 @@ def memories_held(
     sentence the old store's quote may hold the comma before it and the new one not. The
     caller holds the Writer mutex or reads a settled store.
     """
-    named: dict[tuple[str, str], set[tuple[int, int, int, str]]] = {}
+    named: dict[tuple[str, str], set[tuple[QuotedRange, str]]] = {}
     for item, statement in held:
-        named.setdefault((item.session_id, item.request_id), set()).add(
-            (item.ordinal, item.byte_start, item.byte_end, statement))
-    parts: dict[str, tuple[int, set[tuple[int, int, int, str]]]] = {}
+        named.setdefault((item.session_id, item.request_id), set()).add((item, statement))
+    parts: dict[str, tuple[int, set[tuple[QuotedRange, str]]]] = {}
     for (session_id, request_id), ranges in named.items():
         for row in _pages(writer, EvidenceRows(
             scope_kind=scope.scope_kind, scope_id=scope.scope_id,
@@ -193,9 +201,9 @@ def memories_held(
         statement = digest(head["snapshot"]["statement"])
         if spans and all(
             (located := parts.get(span["evidence_id"])) is not None
-            and any(ordinal == located[0] and named_as == statement
-                    and start < span["byte_end"] and span["byte_start"] < end
-                    for ordinal, start, end, named_as in located[1])
+            and any(named_as == statement and quoted.matches(
+                    located[0], span["byte_start"], span["byte_end"])
+                    for quoted, named_as in located[1])
             for span in spans
         ):
             found.add(item["object_id"])

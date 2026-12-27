@@ -8,21 +8,31 @@ import fs from 'node:fs';
 import http from 'node:http';
 import { createRequire } from 'node:module';
 import net from 'node:net';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
+export { tempDir } from './profile.mjs';
 import { blockedPort } from '../config.mjs';
 
 export const CORE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const { listenerProof, plainAddress } = await import(pathToFileURL(path.join(CORE, 'listener.mjs')).href);
 const { bootTime, powershellEnv, powershellPath } = await import(pathToFileURL(path.join(CORE, 'proc.mjs')).href);
 
-// No test starts a real memory service: settings resolved from this process's
-// environment (and every child that inherits it) keep autostart off. The
-// autostart tests pass their own environment with a stub uvx.
-process.env.QUOTEMEM_AUTOSTART ??= '0';
 export const TOKEN = 'qm-core-test-token-5d2b';
+
+// Linux models two names for an ordinary directory. A real junction stays a link.
+export function shortHome(t, home) {
+  if (process.platform === 'win32') return fs.realpathSync.native(home);
+  const long = home + ' Maison longue';
+  fs.renameSync(home, long);
+  fs.symlinkSync(long, home, 'dir');
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+  Object.defineProperty(process, 'platform', { value: 'win32' });
+  t.after(() => Object.defineProperty(process, 'platform', platform));
+  const lstat = fs.lstatSync;
+  t.mock.method(fs, 'lstatSync', (name, ...rest) => lstat(name === home ? long : name, ...rest));
+  return long;
+}
 
 let taken = 0;
 
@@ -54,39 +64,6 @@ export async function listen(server, port = 0, host = '127.0.0.1') {
     await new Promise((resolve) => server.close(resolve));
   }
 }
-
-// No test may touch the real profile's ~/.quotemem: every test that gives
-// the code a home of its own sets HOME and USERPROFILE (Windows reads
-// USERPROFILE). The files a test could write there are checked when the
-// test file's process exits; a change fails it. QUOTEMEM_TEST_PROFILE_GUARD=off
-// turns the check off (a machine whose own plugins write there meanwhile).
-const REAL_QUOTEMEM = path.join(os.userInfo().homedir, '.quotemem');
-const GUARDED = ['service.env', 'service.lock', 'env', 'token', 'direct-start.json', 'connected.json'];
-// And the native-adapter markers (native/<host>.json) and the kept forgets
-// (forgotten/<owner>.json).
-const filesIn = (folder) => {
-  try {
-    return fs.readdirSync(path.join(REAL_QUOTEMEM, folder)).map((name) => path.join(folder, name));
-  } catch {
-    return [];
-  }
-};
-const snapshot = () => [...GUARDED, ...filesIn('native'), ...filesIn('forgotten')].map((name) => {
-  try {
-    const stat = fs.statSync(path.join(REAL_QUOTEMEM, name));
-    return `${name}:${stat.size}:${stat.mtimeMs}`;
-  } catch {
-    return `${name}:none`;
-  }
-}).join('\n');
-const before = snapshot();
-process.on('exit', () => {
-  if (process.env.QUOTEMEM_TEST_PROFILE_GUARD === 'off') return;
-  const now = snapshot();
-  if (now === before) return;
-  process.stderr.write(`a test changed the real profile's ${REAL_QUOTEMEM}:\nbefore:\n${before}\nafter:\n${now}\n`);
-  process.exitCode = 1;
-});
 
 // What a Windows program needs in an environment a test builds from scratch:
 // SystemRoot (and cmd.exe's ComSpec and PATHEXT), as every real host passes
@@ -331,15 +308,6 @@ export function listenerCheck(req, res, handlers = {}, token = TOKEN) {
   res.writeHead(200, { 'content-type': 'application/json' });
   res.end(JSON.stringify({ proof }));
   return true;
-}
-
-/** A fresh private temp folder, removed at exit. */
-export function tempDir(prefix = 'qm-core-') {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-  // A detached background flusher may still be writing its log there; a
-  // leftover temp folder must not fail the run.
-  process.on('exit', () => { try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 }); } catch { /* left for the OS */ } });
-  return dir;
 }
 
 // A forget body names one target. The stub refuses missing or ambiguous targets

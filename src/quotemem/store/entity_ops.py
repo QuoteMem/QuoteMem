@@ -225,6 +225,23 @@ class TxnRows:
         return snapshot if not told else snapshot.model_copy(update={
             "naming": [*snapshot.naming, *dict.fromkeys(told)]})
 
+    def person(self, key: str) -> str:
+        """Resolve a pending binding through manual links within this scope."""
+        seen: set[str] = set()
+        while key not in seen:
+            seen.add(key)
+            row = self.get("entity", key)
+            if not row or row["state"] != _ACTIVE or (row["scope_kind"], row["scope_id"]) != (
+                self.scope_kind, self.scope_id
+            ):
+                return key
+            info = row.get("identity")
+            target = info.get("same_as") if info and info.get("manual_link") else None
+            if not target:
+                return key
+            key = str(target)
+        raise QuoteMemError("parity_mismatch", "A confirmed person link forms a cycle")
+
     def memories_of(self, entity_id: str) -> list[Row]:
         """Every memory whose primary anchor is the entity (its head is not erased)."""
         query = MemoryTableRows(
@@ -232,7 +249,7 @@ class TxnRows:
         )
         return self.merged("item", self.pages(query), lambda row: row["entity_id"] == entity_id)
 
-    def current_about(self, entity_id: str) -> list[tuple[Row, Row]]:
+    def current_about(self, entity_id: str, *, past: bool = False) -> list[tuple[Row, Row]]:
         """Current heads anchored to the entity, including secondary anchors."""
         items = {row["object_id"]: row for row in self.memories_of(entity_id)}
         for link in self.links_to("about_entity", entity_id):
@@ -243,7 +260,8 @@ class TxnRows:
             if item is not None and item["current_revision_id"] == revision["object_id"]:
                 items[item["object_id"]] = item
         return [(item, head) for _, item in sorted(items.items())
-                if item["lifecycle_state"] == _ACTIVE
+                if (item["lifecycle_state"] == _ACTIVE
+                    or past and item["lifecycle_state"] != "erased")
                 and (head := self.get("revision", item["current_revision_id"])) is not None]
 
     def row_writes(self) -> list[RowWrite]:
@@ -312,7 +330,8 @@ def name_rows(txn: TxnRows, item: Row, head: Row) -> list[Row]:
     } for index, annotation in enumerate(snapshot["naming"])]
 
 
-def rederive_entity_names(txn: TxnRows, memory_id: str, *, before: Row | None) -> None:
+def rederive_entity_names(txn: TxnRows, memory_id: str, *, before: Row | None,
+                          rebind: tuple[str, str] | None = None) -> None:
     """Re-derive one memory's names after the transaction changed its head or lifecycle.
 
     The rows of its previous head are deleted and its current head's derived,
@@ -324,7 +343,9 @@ def rederive_entity_names(txn: TxnRows, memory_id: str, *, before: Row | None) -
             One transaction changes a memory's head at most once.
         memory_id: The memory.
         before: The memory's stored row before the transaction; None for a new memory.
+        rebind: A person change carries name checks across one change of anchor.
     """
+    proofs: dict[tuple[str, str], Row] = {}
     item = txn.get("item", memory_id)
     if before is not None and item is not None and (
         before["current_revision_id"], before["lifecycle_state"],
@@ -336,6 +357,8 @@ def rederive_entity_names(txn: TxnRows, memory_id: str, *, before: Row | None) -
             for entity_id in sorted({entry["entity_id"] for entry in old["snapshot"]["naming"]}):
                 for row in txn.names_of(entity_id):
                     if row["naming_revision_id"] == old["object_id"]:
+                        if rebind and row.get("identity"):
+                            proofs[entity_id, row["name_norm"]] = row["identity"]
                         txn.delete("entity_name", row["object_id"])
     if item is None:
         return
@@ -343,6 +366,13 @@ def rederive_entity_names(txn: TxnRows, memory_id: str, *, before: Row | None) -
     if head is None:
         raise QuoteMemError("reference_missing", "An Item lost its head revision")
     for row in name_rows(txn, item, head):
+        if rebind:
+            key, norm = row["entity_id"], row["name_norm"]
+            proof = proofs.get((key, norm))
+            if not proof and key == rebind[1]:
+                proof = proofs.get((rebind[0], norm))
+            if proof:
+                row["identity"] = proof
         txn.put("entity_name", row)
 
 
@@ -592,7 +622,7 @@ def project_about(txn: TxnRows, head: Row) -> None:
 
 
 def rebind_head(txn: TxnRows, item: Row, head: Row, snapshot: MemorySnapshotV2, *,
-                policy_release_ref: str) -> None:
+                policy_release_ref: str, manual: bool = False) -> None:
     """Change a head's anchors or naming while keeping its fact, support and relations."""
     memory_id = str(item["object_id"])
     revision_id = str(head["object_id"])
@@ -606,7 +636,8 @@ def rebind_head(txn: TxnRows, item: Row, head: Row, snapshot: MemorySnapshotV2, 
                 txn.delete("link", link["object_id"])
     else:
         revision = revision_row(
-            txn, memory_id=memory_id, previous=head, op="revise", reason="rewording",
+            txn, memory_id=memory_id, previous=head, op="requote" if manual else "revise",
+            reason="person" if manual else "rewording",
             snapshot=snapshot, source_candidate_id=None, policy_release_ref=policy_release_ref,
         )
         carry_links(txn, head, revision, _REQUOTE_CARRY)
@@ -946,6 +977,11 @@ def anchored(txn: TxnRows, entity_id: str) -> bool:
     return False
 
 
+def is_sdk_entity(row: Row) -> bool:
+    """Only an active SDK entity has neither a participant key nor a mint key."""
+    return row["state"] == "active" and row["mint_key"] is None and row["participant_key"] is None
+
+
 def erase_unanchored_entities(
     txn: TxnRows, entity_ids: Iterable[str], *,
     participant_has_source: Callable[[Row], bool],
@@ -971,8 +1007,18 @@ def erase_unanchored_entities(
         row = txn.get("entity", entity_id)
         if row is None or row["state"] != "active" or anchored(txn, entity_id):
             continue
-        if row["mint_key"] is None and row["participant_key"] is None:
-            continue  # an SDK entity
+        if is_sdk_entity(row):
+            continue
+        # A surviving, manually rebound memory still anchors its former person for undo.
+        target = row["identity"].get("same_as") if row.get("identity") else None
+        owner = txn.get("entity", target) if target else None
+        if owner and owner.get("identity") and owner["state"] == "active" and any(
+            h["moved"] and (item := txn.get("item", h["memory_id"]))
+            and item["lifecycle_state"] != "erased"
+            for choice in owner["identity"].get("decisions", ())
+            if choice["other"] == entity_id for h in choice["heads"]
+        ):
+            continue
         if row["participant_key"] is not None and participant_has_source(row):
             continue
         txn.put("entity", {**row, "entity_type": "", "participant_key": None, "state": "erased",

@@ -277,7 +277,7 @@ async function startup(env, { settings, release, auto, autostart, out, known, pr
   waitMs, pollMs, interrupt, openingConsole = false }) {
   const { resolveSettings } = await core('config.mjs');
   const { pinnedUrl } = await core('http.mjs');
-  const { CLI_CLIENT, openingProgress, serviceSays, waitsFor } =
+  const { CLI_CLIENT, checkStore, openingProgress, serviceSays, waitsFor } =
     await import(pathToFileURL(path.join(here, 'service.mjs')).href);
   const base = pinnedUrl(settings.url);
   const logFile = auto.servicePaths(env).log;
@@ -311,6 +311,14 @@ async function startup(env, { settings, release, auto, autostart, out, known, pr
     }
   }
 
+  // A failed launch can leave no service record to tie the log to this folder.
+  function refusal(reason = null) {
+    const why = reason ?? checkStore(env, settings.localService, auto);
+    if (!why) return null;
+    known.reason = why;
+    return ['schema_mismatch', why];
+  }
+
   function begin() {
     const local = settings.localService;
     if (openingConsole && !local.autostart) {
@@ -334,8 +342,11 @@ async function startup(env, { settings, release, auto, autostart, out, known, pr
       ? 'the memory service is stopped. Run `quotemem start` to start it again.'
       : 'QuoteMem is being stopped or uninstalled'];
     if (!['started', 'starting'].includes(result?.state)) {
-      return [stateCode(result?.state), auto.setupNote(result?.state) ??
+      const code = stateCode(result?.state);
+      const problem = [code, auto.setupNote(result?.state) ??
         `the memory service could not be started (${result?.state ?? 'unknown'}); see ${logFile}`];
+      if (code === 'schema_mismatch') return refusal(result.reason) ?? problem;
+      return code === 'failed' ? refusal() ?? problem : problem;
     }
     if (!openingConsole && result.state === 'started') {
       out.write('Starting the memory service...\n');
@@ -361,6 +372,10 @@ async function startup(env, { settings, release, auto, autostart, out, known, pr
           const { running, record } = auto.serviceState(env, { checkCommand: false });
           if (!running && (record || position || !openingConsole)) {
             known.reason = auto.startFailure(env);
+            if (!known.reason) {
+              const problem = refusal();
+              if (problem) return problem;
+            }
             return ['stopped', because(
               `the memory service stopped while it was starting; see ${logFile}`, known.reason)];
           }
@@ -389,7 +404,8 @@ async function startup(env, { settings, release, auto, autostart, out, known, pr
  */
 export const SERVICE_CODES = Object.freeze([
   'settings', 'remote', 'no-setup', 'disabled', 'paused', 'record', 'interrupted', 'port', 'stopped', 'no-uvx',
-  'other-url', 'failed', 'slow', 'unreachable', 'old', 'token', 'answer', 'no-browser',
+  'other-url', 'failed', 'slow', 'unreachable', 'old', 'schema_mismatch', 'token',
+  'answer', 'no-browser',
 ]);
 
 /**

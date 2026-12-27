@@ -11,7 +11,7 @@ import httpx
 from pydantic import ValidationError
 
 from quotemem.agent.rebuild import describe_upgrade
-from quotemem.core.errors import QuoteMemError, in_words
+from quotemem.core.errors import OtherRelease, QuoteMemError, in_words
 from quotemem.core.platform_files import WorkspaceUnsafe, in_shell
 from quotemem.core.storage_faults import STORAGE_CODES, own_error, say_fault, storage_fault
 from quotemem.providers.adapters import ProviderError
@@ -140,6 +140,8 @@ def failure_line(
     if (denied := _denied(error, again)) is not None:
         return {"status": "failed", "code": error.code if isinstance(error, QuoteMemError)
                 else "configuration_failed", "message": denied}
+    if isinstance(error, OtherRelease):
+        return {"status": "failed", "code": error.code, "message": in_words(error)}
     if isinstance(error, QuoteMemError):
         model = (". A model did not answer as it should. `quotemem check` says which one and why"
                  if isinstance(error, ProviderError) else "")

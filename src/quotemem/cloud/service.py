@@ -190,6 +190,7 @@ class CloudService:
         self.approvals = CloudApprovals()
         self.approval_action_lock = threading.Lock()
         self._running: dict[str, Any] | None = None
+        self._receipt_generation = 0
         self._waiting: dict[str, Any] | None = None
         self._unreached = False
         """Whether the log says that the folder or the server cannot be reached (`_unreachable`)."""
@@ -344,6 +345,22 @@ class CloudService:
                     state.rotation.reason = reason
             self.save_state()
 
+    def drop_user(self, user: str) -> None:
+        """Remove the name from past and pending receipts even while copying is paused."""
+        with self.lock:
+            self._receipt_generation += 1
+            state = self.state
+            if state is None or (not state.receipts and state.rotation is None):
+                return
+            labels = [cast(list[str], receipt["users"]) for receipt in state.receipts
+                      if receipt.get("users")]
+            if state.rotation is not None:
+                labels.append(state.rotation.users)
+            for users in labels:
+                users[:] = [name for name in users if name != user]
+            # A failed save can leave the name on disk alone.
+            self.save_state()
+
     # Thread ---------------------------------------------------------------------------------
     def start(self) -> None:
         """Start the scheduler thread (once the store is attached)."""
@@ -484,13 +501,21 @@ class CloudService:
             if compacted == copy.compacted_at_ms:
                 self.rotation_due("forget", [])
                 return True
-        users: list[str] = []
-        for scope in changed[:20]:
-            with contextlib.suppress(QuoteMemError):
-                user = store.user_of(scope) if store is not None else None
-                users.append(user if user is not None else scope)
-        self.rotation_due(receipt_kind(scopes, state.marks, changed), users)
-        return True
+        # Look up names outside the cloud lock. A concurrent deletion invalidates the list.
+        while True:
+            generation = self._receipt_generation
+            users: list[str] = []
+            for scope in changed[:20]:
+                # A scope ID can itself be another user's literal name.
+                if store is None or receipt_kind(scopes, state.marks, [scope]) == "delete_user":
+                    continue
+                with contextlib.suppress(QuoteMemError):
+                    if user := store.user_of(scope):
+                        users.append(user)
+            with self.lock:
+                if generation == self._receipt_generation:
+                    self.rotation_due(receipt_kind(scopes, state.marks, changed), users)
+                    return True
 
     def _due(self, now: int) -> str | None:
         state, settings, keys = self.state, self.settings, self.keys

@@ -18,6 +18,7 @@
      The cars' step keeps the time: while nobody calls it, or with a dt of 0, whoever waits goes on waiting.
    onRoad(x, z, r): whether a circle there reaches ground that cars sweep. */
 import * as THREE from "./three.js";
+import { WALKER } from "./real-bodies.js";
 import { CAR } from "./real-cars.js";
 
 const far = (x, z) => Math.sqrt(x * x + z * z); // much faster than Math.hypot
@@ -108,12 +109,13 @@ export function streetLife({ streets, parkX, parkZ, quayZ, clear, inRange, spots
   let seed = 501;
   const random = () => (seed = Math.imul(1664525, seed) + 1013904223 >>> 0) / 4294967296;
   const cars = [], walkers = [], visible = [], lanes = [];
+  const displaced = new Set(), parked = new WeakMap();
   const addWalk = (x, z, yaw, path = null, s = 0) => {
     if (!clear(x, z, 0.34)) { return; }
     walkers.push({ x, z, yaw, path, s, sign: random() > 0.5 ? 1 : -1,
       speed: 1.05 + random() * 0.55, distance: 0, wait: 0, turn: random() * 6 + 2,
-      kind: "visitor", tip: tips[walkers.length % tips.length],
-      w: 0.22, d: 0.22, moving: false });
+      kind: "visitor", material: WALKER, tip: tips[walkers.length % tips.length],
+      w: 0.22, d: 0.22, moving: false, r: BODY, vx: 0, vz: 0 });
   };
   for (const { corners } of streets) {
     if (!corners.every(([x, z]) => inRange(x, z, -3))) { continue; }
@@ -172,6 +174,7 @@ export function streetLife({ streets, parkX, parkZ, quayZ, clear, inRange, spots
   function room(car, most, spare, soon) {
     let free = most;
     for (const b of bodies) {
+      if (b.car === car) { continue; }
       const vx = soon ? b.vx : 0, vz = soon ? b.vz : 0;
       const near = free + LONG + WIDE + b.r + spare + Math.abs(vx) + Math.abs(vz);
       if ((b.x - car.x) ** 2 + (b.z - car.z) ** 2 > near * near) { continue; }
@@ -198,16 +201,34 @@ export function streetLife({ streets, parkX, parkZ, quayZ, clear, inRange, spots
       const goes = !waits || waits.go || waits.on;
       bodies.push({ x: o.x, z: o.z, vx: goes && o.vx || 0, vz: goes && o.vz || 0, r: o.r ?? BODY });
     }
+    for (const o of visible) {
+      if (o.shown) { bodies.push(o); }
+    }
+    if (displaced.size) {
+      for (const car of displaced) {
+        let outline = parked.get(car);
+        if (!outline || outline.x !== car.x || outline.z !== car.z || outline.yaw !== car.yaw) {
+          const circles = discs(car, 0).map(d => ({ ...d, car, vx: 0, vz: 0 }));
+          outline = { x: car.x, z: car.z, yaw: car.yaw, circles };
+          parked.set(car, outline);
+        }
+        bodies.push(...outline.circles);
+      }
+    }
     if (driving && driven?.yaw !== undefined) {
       const vx = Math.cos(driven.yaw) * (driven.speed || 0), vz = -Math.sin(driven.yaw) * (driven.speed || 0);
       for (const o of discs(driven, 0)) { bodies.push({ ...o, vx, vz }); }
-    } else if (showPeople) { bodies.push({ x: player.x, z: player.z, vx: player.vx || 0, vz: player.vz || 0, r: BODY }); }
+    } else if (showPeople && !player.riding) {
+      bodies.push({ x: player.x, z: player.z, vx: player.vx || 0, vz: player.vz || 0, r: BODY });
+    }
   }
-  function traffic(dt, player, driving, showPeople) {
+  function traffic(dt, player, driving, showPeople, rejoin) {
     clock += dt;
     for (const [who, o] of askers) { if (clock - o.asked > 1) { askers.delete(who); } }
     for (const car of cars) {
-      const close = showPeople && gap(car, player) < 90;
+      if (car.motion) { continue; }
+      if (car.returning) { rejoin(car, dt); continue; }
+      const close = showPeople && car !== player.riding && gap(car, player) < 90;
       const ahead = car.path.at(car.s + 3.1 + car.speed * 0.38);
       const slow = !clear(ahead.x, ahead.z, 1.03, true) ||
         (close && gap(ahead, player) < (driving ? 4.1 : 2.25)) ||
@@ -441,9 +462,10 @@ export function streetLife({ streets, parkX, parkZ, quayZ, clear, inRange, spots
     visible.length = 0;
     for (const o of walkers) {
       const dist = gap(player, o);
-      if (dist > 52 && o !== talking) { continue; }
+      if (dist > 52 && o !== talking && !o.motion) { continue; }
       visible.push(o);
       o.moving = false;
+      if (o.motion) { continue; }
       if (o === talking) {
         o.yaw = Math.atan2(player.x - o.x, player.z - o.z);
         continue;
@@ -459,11 +481,14 @@ export function streetLife({ streets, parkX, parkZ, quayZ, clear, inRange, spots
       const step = dt * o.speed;
       const s = o.s + step * o.sign;
       const p = o.path ? o.path.at(s) : { x: o.x + step * Math.sin(o.yaw), z: o.z + step * Math.cos(o.yaw) };
-      const outside = !spots && !o.path && p.z > quayZ + 7 && (Math.abs(p.x) > parkX - 1 || p.z > parkZ - 1);
+      const outside = !spots && !o.path && !o.roaming && p.z > quayZ + 7 &&
+        (Math.abs(p.x) > parkX - 1 || p.z > parkZ - 1);
       if (outside || !clear(p.x, p.z, 0.3) ||
+          cars.some(car => Math.abs(p.x - car.x) < 4 && Math.abs(p.z - car.z) < 4 &&
+            reach(p.x, p.z, car) < Math.min(BODY + 0.1, reach(o.x, o.z, car))) ||
           gap(p, player) < Math.min(dist, driving ? 2.9 : 0.92) ||
           people.some(v => gap(p, v) < 0.78 && gap(p, v) < gap(o, v)) ||
-          visible.some(v => v !== o && gap(p, v) < 0.68 && gap(p, v) < gap(o, v))) {
+          visible.some(v => v !== o && gap(p, v) < BODY + v.r && gap(p, v) < gap(o, v))) {
         o.sign *= -1;
         o.yaw += Math.PI * (0.72 + random() * 0.56);
         o.wait = 0.3 + random() * 0.7;
@@ -476,10 +501,11 @@ export function streetLife({ streets, parkX, parkZ, quayZ, clear, inRange, spots
     }
     visible.sort((a, b) => gap(a, player) - gap(b, player));
   }
-  return { cars, walkers, visible, crossing, onRoad, step(dt, player, driving, people, talking, showPeople = true) {
+  return { cars, walkers, visible, displaced, crossing, onRoad,
+    step(dt, player, driving, people, talking, showPeople = true, rejoin) {
     if (dt > 0 && cars.length) {
       gather(player, driving, people, talking, showPeople);
-      traffic(dt, player, driving, showPeople);
+      traffic(dt, player, driving, showPeople, rejoin);
     }
     if (showPeople) { stroll(dt, player, driving, people, talking); }
   } };

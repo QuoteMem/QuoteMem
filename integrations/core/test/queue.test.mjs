@@ -5,12 +5,15 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { after, test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 
 import { CORE, DOWN_URL, TOKEN, WINDOWS_ENV, forgetTargetRefusal, logText, memoryLog, plan, sleep, stubServer, tempDir, testSettings, waitFor } from './helpers.mjs';
+import { queueReport } from '../diskqueue.mjs';
+import { queuedLine } from '../folders.mjs';
 
 // The queue drains and prunes replay markers using process.env, even
 // when resolveSettings received an explicit per-test state directory.
@@ -1130,6 +1133,51 @@ test('flusher: one that loses its lock stops before its next job', async () => {
   fs.unlinkSync(queue.lockFile);
 });
 
+test('private dataset saves wait quietly for their original user', async (t) => {
+  const network = t.mock.method(http, 'request', () => { throw new Error('unexpected request'); });
+  const settings = await testSettings('http://memory.example:28765', newDir(), {
+    userId: 'dataset:' + '\u{10400}'.repeat(508) + ' call reader@example.org',
+    captureMaxAttempts: 1, flusherMaxWaitMs: 0,
+  }, { HOME: root, USERPROFILE: root });
+  const log = memoryLog();
+  const queue = new DiskQueue(settings, log);
+  const job = addJob(settings, 'S', 1, 'A violet umbrella');
+  queue.enqueue([job]);
+  const [entry] = queue.entries();
+  const result = await runFlusher(settings, log);
+  assert.deepEqual(queue.entries(), [entry]);
+  assert.equal(result, 'paused');
+  const held = core.readJson(entry.file);
+  assert.deepEqual(held.body, job.body);
+  assert.equal(held.body.user_id, settings.userId);
+  assert.equal(held.url, settings.url);
+  assert.equal(held.attempts, 0);
+  assert.equal(held.maybeSent, false);
+  assert.equal(held.lastFailure, 'private_dataset');
+  assert.equal(queue.contactId(), null);
+  assert.equal(queue.probedAt(), 0);
+  assert.ok(queue.pausedUntil() > Date.now());
+  const notice = queuedLine(settings.stateDir, profile);
+  assert.match(notice, /dataset name.*private data/i);
+  assert.match(notice, /original user/i);
+  const report = queueReport(settings, profile);
+  assert.match(report, /private dataset/i);
+  queue.noteContact();
+  assert.equal(await runFlusher(settings, log), 'paused');
+  const other = { ...settings, userId: 'dataset:letters' };
+  assert.equal(await runFlusher(other, log), 'empty');
+  assert.deepEqual(core.readJson(entry.file), held);
+  queue.setState({ pausedUntil: 0 });
+  makeDue(queue);
+  assert.equal(await runFlusher(settings, log), 'paused');
+  assert.equal(core.readJson(entry.file).attempts, 0);
+  assert.deepEqual(core.readJson(entry.file).body, job.body);
+  assert.equal(network.mock.callCount(), 0);
+  const faults = log.lines.map(JSON.parse).filter(row => row.level === 'fault');
+  assert.deepEqual(faults.map(row => row.code), ['private_dataset']);
+  assert.doesNotMatch([notice, report, ...log.lines].join(' '), /reader@|umbrella/);
+});
+
 test('flusher: drop rules, refused token, interrupted attempts and other services', async () => {
   // Non-retryable answers drop at once; repeated 500s never do.
   const failing = await serve({
@@ -1811,6 +1859,92 @@ test('in-chat forget: a sentence the service could not read reaches the next pro
   assert.deepEqual(await told({ ...done('Maybe drop my zebra?', 'choose'), choose_ref: 'r', choices: [] }, open('Maybe drop my zebra?')), { statuses: [], lines: 0 });
   assert.deepEqual(await told(done('my zebra'), open('Please drop my zebra.'), open('And the lion?')), { statuses: ['forgotten', 'not_done'], lines: 1 });
 });
+
+test('a late question closure outlasts the quoted words until its chat returns', async () => {
+  const settings = await testSettings(DOWN_URL, newDir());
+  const memory = new core.HookMemory({ settings, host: 'test', log: memoryLog() });
+  const { queue } = memory;
+  const session = memory.sessionId('one');
+  queue.writeResult('reply', { status: 'none', requests: [], ended: 'expired' });
+  queue.writeResult('private', { status: 'forgotten', forgotten: 1, matched: 'O meu jardim.' });
+  await memory.followForgets(session, ['reply']);
+  const earlier = new Date(Date.now() - 61_000);
+  for (const id of ['reply', 'private']) fs.utimesSync(queue.resultFile(id), earlier, earlier);
+  queue.cleanResults();
+  assert.equal(queue.result('private').matched, undefined);
+  assert.equal(queue.result('private').forgotten, 1);
+  assert.notEqual(queue.result('reply').read, true);
+  assert.deepEqual(await memory.finishedForgets(memory.sessionId('two')), []);
+  const receipts = [];
+  assert.equal((await memory.finishedForgets(session, null, receipts)).length, 1);
+  assert.deepEqual(receipts, [{ status: 'expired', earlier: true, memories: 0, sentences: 0 }]);
+  assert.deepEqual(await memory.finishedForgets(session), []);
+});
+
+for (const [result, expected] of [
+  [{ status: 'forgotten', forgotten: 1 }, ['forgotten']],
+  [{ status: 'lost' }, ['lost']],
+  [{ status: 'unsure' }, ['unsure']],
+  [{ status: 'none', ended: 'expired' }, ['expired']],
+  [{ status: 'lost', ended: 'declined' }, ['lost', 'declined']],
+]) {
+  test(`the report counts ${expected.join(' and ')} until publication`, async () => {
+    const { queueReport } = await import(pathToFileURL(path.join(CORE, 'diskqueue.mjs')).href);
+    const home = newDir();
+    const env = { HOME: home, USERPROFILE: home };
+    const settings = await testSettings(DOWN_URL, path.join(home, 'state'), {}, env);
+    const memory = new core.HookMemory({ settings, host: 'test', log: memoryLog(), env });
+    const session = memory.sessionId('jardin privé');
+    const report = () => queueReport(settings, env);
+    const waiting = '1 x folder with a reply waiting for its original chat';
+    await memory.followForgets(session, ['late']);
+    assert.equal(report(), '');
+    memory.queue.writeResult('late', result);
+    assert.equal(report(), waiting);
+    for (const written of [false, true]) {
+      const delivery = { ids: new Set(), publish: () => written };
+      const receipts = [];
+      const notes = await memory.finishedForgets(session, null, receipts, delivery);
+      assert.equal(notes.length, expected.length);
+      assert.deepEqual(receipts.map(r => r.status), expected);
+      assert.deepEqual(await memory.finishedForgets(session), []);
+      await memory.publishNotes({}, delivery);
+      assert.deepEqual(await memory.finishedForgets(memory.sessionId('two')), []);
+      assert.equal(report(), written ? '' : waiting);
+    }
+    assert.deepEqual(await memory.finishedForgets(session), []);
+  });
+}
+
+for (const retry of [true, false]) {
+  const outcome = retry ? 'a successful retry' : 'the last attempt';
+  test(`a late question closure survives ${outcome} of an unread message`, async () => {
+    const server = await serve({
+      '/memory/forget/read': body => ({
+        body: body.choose_ref ? { status: 'unread', pick: 'other' } : { status: 'no' },
+      }),
+    });
+    const settings = await testSettings(server.url, newDir(), {
+      retryBaseMs: 10, captureMaxAttempts: retry ? 2 : 1,
+    });
+    const log = memoryLog();
+    const memory = new core.HookMemory({ settings, host: 'test', log });
+    const session = memory.sessionId('one');
+    const body = core.forgetReadBody(settings, session, 't', 'Où habite Léa ?', '', 'list');
+    memory.queue.enqueue(memory.readJobs([{ id: 'reply', body, alone: true }]));
+    await memory.followForgets(session, ['reply']);
+    assert.equal(await runFlusher(settings, log), 'empty');
+    const sent = server.of('/memory/forget/read').map(entry => entry.body);
+    const { choose_ref, ...own } = body;
+    assert.deepEqual(sent, retry ? [body, own] : [body]);
+    assert.deepEqual(await memory.finishedForgets(memory.sessionId('two')), []);
+    const receipts = [];
+    await memory.finishedForgets(session, null, receipts);
+    assert.deepEqual(receipts.map(r => r.status), retry ? ['declined'] : ['lost', 'declined']);
+    assert.deepEqual(await memory.finishedForgets(session), []);
+    assert.equal(server.of('/memory/forget/prepare').length, 0);
+  });
+}
 
 test('an outcome names memories for its note only: its file holds no statement', async () => {
   const settings = await testSettings(DOWN_URL, newDir());

@@ -146,12 +146,16 @@ function cardRoom() {
 function room() {
   const phone = window.innerWidth <= PHONE;
   const gap = phone ? 10 : 16;
+  const stage = document.querySelector(".stage").getBoundingClientRect();
   // each view has its own; the one being left or built ahead may still have a size
   const controls = document.querySelector(
     `#view-${document.body.dataset.view} :is(.u-controls, .transit-legend)`);
   // On phones the card has its own Ask button. Keep the floating one parked for when it returns.
   const at = controls && controls.offsetHeight ? controls.getBoundingClientRect().top : window.innerHeight - 68;
-  return { left: gap, right: Math.max(gap, cardRoom() + gap), top: 72, bottom: Math.max(gap, window.innerHeight - at + 12) };
+  return {
+    left: stage.left + gap, right: Math.max(window.innerWidth - stage.right, cardRoom()) + gap,
+    top: 72, bottom: Math.max(gap, window.innerHeight - at + 12),
+  };
 }
 
 /* The console's "ask" icon, a speech bubble with a question mark. */
@@ -218,8 +222,7 @@ export function clearAssistant(stage, planets, best) {
   }
   if (!best && now - fab.wait.since < 1000) { return; }
   const inset = room();
-  const avoid = Array.from(document.querySelectorAll("#legend, #picks, #card-panel, .view:not([hidden]) .u-controls, #skin-switch, .place-panel"))
-    .filter((el) => el.offsetWidth).map((el) => el.getBoundingClientRect());
+  const avoid = fab.handle.obstacles();
   const inward = at.x > window.innerWidth / 2 ? -1 : 1;
   for (let d = 16; d < Math.max(rect.width, rect.height); d += 16) {
     for (const [x, y] of [[at.x, at.y - d], [at.x + inward * d, at.y], [at.x, at.y + d]]) {
@@ -345,6 +348,7 @@ export function assistantSelection() {
   if (!host || !host.selection) { return; }
   if (opened && !ready && pending) { pending = { ...pending, ...selected(host.selection()) }; }
   if (opened && ready) { post({ ...selected(host.selection()), type: "assist-context" }); }
+  if (!fab) { return; }
   const free = JSON.stringify(room());
   if (free === stood) { return; }
   stood = free;

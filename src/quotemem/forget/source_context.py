@@ -38,6 +38,34 @@ def as_shown(raw: bytes) -> str:
     return re.sub(_GAP + b"+", "\N{HORIZONTAL ELLIPSIS}".encode(), raw).decode(errors="ignore")
 
 
+def single_span(parts: Sequence[QuoteSpanV1]) -> QuoteSpanV1 | None:
+    """A paired cut needs one uninterrupted span of original text."""
+    return parts[0] if len(parts) == 1 else None
+
+
+def paired_loss(
+    text: str, context: QuoteSpanV1, sources: Sequence[QuoteSpanV1],
+) -> tuple[str, str] | None:
+    """Two values in one sentence, preserving every byte between them."""
+    if len(sources) != 2 or any(s.evidence_id != context.evidence_id for s in sources):
+        return None
+    a, b = sources
+    base = context.byte_start
+    data = text.encode()
+    low, end = a.byte_start - base, a.byte_end - base
+    start, high = b.byte_start - base, b.byte_end - base
+    if not 0 <= low < end < start < high <= context.byte_end - base == len(data):
+        return None
+    try:
+        first, second = data[low:end].decode(), data[start:high].decode()
+        after = (data[:low] + data[end:start] + data[high:]).decode()
+        if leaves_assignment(data[high:].decode()):
+            return None
+    except UnicodeDecodeError:
+        return None
+    return first + "\N{HORIZONTAL ELLIPSIS}" + second, after
+
+
 def source_loss(
     unit: UnitV1, effect: Effect, context: Sequence[QuoteSpanV1],
     texts: Mapping[QuoteSpanV1, str],
@@ -52,6 +80,8 @@ def source_loss(
     start, raw = context[0].byte_start, in_place(context, texts)
     if raw is None or as_shown(raw) != effect.now:
         return False
+    if len(unit.sources) == 2 and (span := single_span(context)) is not None:
+        return paired_loss(effect.now, span, unit.sources) == (unit.now, effect.after)
     low, high = unit.sources[0].byte_start, unit.sources[-1].byte_end
     if not start <= low < high <= start + len(raw):
         return False

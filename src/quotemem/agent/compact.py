@@ -182,9 +182,10 @@ def _rewrite(workspace: Path, name: str, temp: Path) -> CompactedFile | None:
 
 
 def rewrite_open(database: Path) -> bool:
-    """Write an open database's file anew with nothing but its rows, in one transaction of its
-    own (``VACUUM``). Its older bytes then stand only in its log, which the caller empties.
-    The caller keeps every other write out.
+    """Rewrite the open database in one transaction while the caller holds the Writer.
+
+    The new pages commit to the log. The caller copies them into the database
+    and empties the log after it releases the Writer.
 
     Returns:
         False when a folder lacks room for it; nothing changed then.
@@ -199,6 +200,9 @@ def rewrite_open(database: Path) -> bool:
     except QuoteMemError:
         return False
     with closing(_open_database(database)) as connection:
+        # A full rewrite can fill the log many times over its automatic checkpoint threshold.
+        connection.execute("PRAGMA wal_autocheckpoint = 0")
+        connection.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
         connection.execute("VACUUM")
     return True
 

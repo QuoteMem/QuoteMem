@@ -23,11 +23,11 @@ import logging
 import re
 import time
 from collections.abc import Callable, Mapping, Sequence
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field, replace
 from functools import partial
-from typing import TYPE_CHECKING, Protocol, cast
+from typing import TYPE_CHECKING, Any, Protocol, cast
 
 from pydantic import ValidationError
 
@@ -88,7 +88,7 @@ from quotemem.core.name_check import (
     combine,
     directed,
 )
-from quotemem.core.plain_names import PlainNamesV1
+from quotemem.core.plain_names import MAX_PLAIN_NAMES, PlainNamesV1
 from quotemem.core.provider_budget import CallAllowanceEnded, SendsSpent
 from quotemem.core.provider_diagnostics import regenerable_refusal
 from quotemem.core.run_inputs import MESSAGE_ROLE_USER, PrivacyPosition
@@ -111,7 +111,7 @@ from quotemem.ingestion.context import ExtractionContext, build_request
 from quotemem.ingestion.extraction_admission import Admission, admit, split_proposals
 from quotemem.ingestion.model_words import without_values
 from quotemem.ingestion.person_names import ground_people, left_out, with_left_out
-from quotemem.ingestion.plain_names import PlainNames, about, ask, question, shown
+from quotemem.ingestion.plain_names import PlainNames, about, ask, question, separate, shown
 from quotemem.ingestion.sources import RenderedSource
 from quotemem.ingestion.unread import Unanswered
 from quotemem.providers.adapters import ProviderError
@@ -148,6 +148,8 @@ if TYPE_CHECKING:
     from quotemem.store.writer import Writer, WriteTicket
 
 _LOG = logging.getLogger(__name__)
+_CHECKPOINT_SECONDS = 1.0
+"""How long a finished extraction waits for the other readers before it needs a checkpoint."""
 _DECLARED = re.compile(r"[NR][0-9]+")
 """A handle that a reply declares itself (new entities, unresolved referents)."""
 
@@ -829,16 +831,24 @@ def _pause(error: ProviderError) -> None:
 
 def _beside[T, R, N](
     call: Callable[[], T], read: Callable[[], R] | None, name: Callable[[], N] | None,
+    checkpoint: Callable[[T], None] | None,
 ) -> tuple[T, R | None, N | None]:
     """Run ``call`` and, at the same time in copies of the current context, ``read`` and ``name``;
     None is not run.
 
+    Checkpoint a finished call if its readers are still working after a second.
     All have ended when this returns or raises. A failed ``call`` raises first.
     """
     with ThreadPoolExecutor(max_workers=2, thread_name_prefix="quotemem-reader") as pool:
         reading = pool.submit(contextvars.copy_context().run, read) if read else None
         naming = pool.submit(contextvars.copy_context().run, name) if name else None
         called = call()
+        if checkpoint is not None:
+            pending: list[Future[Any]] = [
+                task for task in (reading, naming) if task is not None and not task.done()
+            ]
+            if pending and wait(pending, timeout=_CHECKPOINT_SECONDS).not_done:
+                checkpoint(called)
     return (called, reading.result() if reading else None, naming.result() if naming else None)
 
 
@@ -931,7 +941,7 @@ def extract(
         QuoteMemError: Revoked authority, exhausted owner allowance, or binding mismatch.
 
     An ``agent`` release asks whom the names in small letters name at the same time as the
-    extraction, too (``ingestion/plain_names.py``): one small question, only when the user wrote
+    extraction, too (``ingestion/plain_names.py``), only when the user wrote
     such a name. When a fact of the reply then writes the name of somebody known, in small
     letters or in a writing without capitals, and does not list them, the same question is asked
     about that name (``person_names.left_out``). Its answers are read once and recorded with the
@@ -941,7 +951,7 @@ def extract(
     asks for them alone. Admission reads both. When the extraction fails, the readings it
     was asked with are kept (``forget_hooks.add_parsed``) and its resume asks none again.
 
-    Only an unanswered read checkpoints a pending reply. The integration must replay any
+    A slow or unanswered read checkpoints the pending reply. The integration must replay any
     stored reply with ``replay_admission`` before invoking it, and atomically
     recheck authority at the Writer boundary before storing reply and admission.
 
@@ -993,19 +1003,37 @@ def extract(
             privacy == OFF and isinstance(result.output, ExtractOutputV12)) else result
 
     def name(asked: Inputs, bind: Callable[[str, object], ContentBindingDigest],
-             previous: PlainNamesV1 | None = None) -> PlainNames:
+             previous: PlainNamesV1 | None = None, remaining: int | None = None) -> PlainNames:
         """Whom the names of a question name (``ingestion/plain_names.py``)."""
+        pair = (separate(asked, remaining=MAX_PLAIN_NAMES, fresh=context) if remaining is None
+                else separate(asked, remaining=remaining))
+        if pair:
+            first, second = pair
+            heard = name(first, bind, previous)
+            rest = previous.answers[len(first.candidates):] if previous else []
+            later = PlainNamesV1(answers=rest, model=previous.model) if previous and rest else None
+            return heard.joined(name(second, bind, later))
         carried = part_texts(extraction_texts(context, policy), shown(asked))
         with provider_attempts(authorize), request_texts(carried):
             return ask(asked, send=provider_sender(provider, judged, bind, once=True), bind=bind,
                        add=context.record.unit.owner_run_id, previous=previous)
+
+    staged = waiting is not None
+
+    def checkpoint(answer: InferenceResult) -> None:
+        """Keep one sanitized answer under this call's input and privacy epochs."""
+        nonlocal staged
+        if replies is not None and not staged:
+            replies.defer(binding, request, call, answer)
+            staged = True
 
     asked = question(context) if agent_release(policy) else None
     prior_names = previous.reply.plain_names if previous else None
     naming = partial(name, asked, bind, prior_names) if asked and bind else None
     result, parsed, named = _beside(
         infer if waiting is None else lambda: waiting,
-        read if HOOKS.add_parse else None, naming)
+        read if HOOKS.add_parse else None, naming,
+        checkpoint if replies is not None and not staged else None)
     readings = parsed or {}
     if not isinstance(result.output, ExtractOutputV12):
         raise QuoteMemError("binding_mismatch", "A pending extraction lost its output")
@@ -1034,8 +1062,7 @@ def extract(
                 if source.fresh and source.attribution.authenticated_self
                 and source.readable_texts())
         ):
-            if replies is not None and waiting is None:
-                replies.defer(binding, request, call, result)
+            checkpoint(result)
             unread(heard.failure())
         context = replace(context, request_parses=support_readings(context, readings, store))
     output = split_proposals(
@@ -1043,12 +1070,17 @@ def extract(
         model_review=model_review,
     )
     if agent_release(policy):
-        output = ground_people(output, context, named.answers if named else None)
-        missing = left_out(output, context, named.answers if named else ())
+        output = ground_people(output, context, named.answers if named else None,
+                               readings=named.readings if named else None)
+        used = len(named.record.answers) if named else 0
+        remaining = MAX_PLAIN_NAMES - used
+        missing = left_out(output, context, named.answers if named else (), remaining=remaining)
         if missing and bind:
+            # Only one question per unit can split.
+            room = 0 if named and used > len(named.answers) else remaining
             told = name(about((said for one in missing for said in one.sentences),
-                              (one.name for one in missing)), bind)
-            output = with_left_out(output, missing, told.answers)
+                              (one.name for one in missing)), bind, remaining=room)
+            output = with_left_out(output, missing, told.readings)
             named = told if named is None else named.joined(told)
         if named:
             output = output.model_copy(update={"plain_names": named.record})

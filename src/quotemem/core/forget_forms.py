@@ -14,6 +14,7 @@ from pydantic import Field, model_validator
 from quotemem.core.early_check import letter_scripts
 from quotemem.core.forget_gate import GateRecord
 from quotemem.core.forget_left import verb_stem
+from quotemem.core.semantic import HistoricalTimestamp
 from quotemem.core.statement import own_token, token_seq, token_spans
 from quotemem.store.metadata import OpaqueIdSpec, StrictModel
 
@@ -87,7 +88,22 @@ class FormIndexV1(StrictModel):
     values: dict[str, list[str]]
     relations: dict[str, list[str]]
     gate: GateRecord | None = Field(default=None, exclude_if=lambda value: value is None)
+    asked_at: HistoricalTimestamp | None = Field(
+        default=None, exclude_if=lambda value: value is None)
+    """The date on the request, for details in other statements."""
+    price_asserted: bool = Field(default=False, exclude_if=lambda value: not value)
+    """The user's withheld words stated this item's full price."""
     bound_values: list[str] = Field(default_factory=list[str], exclude_if=lambda value: not value)
+
+    @property
+    def local(self) -> bool:
+        """Whether the check needs this index even without embeddings."""
+        return self.gate is not None or self.asked_at is not None or self.price_asserted
+
+    @property
+    def has_translations(self) -> bool:
+        """Whether a search for translated values can match anything."""
+        return bool(self.values or self.bound_values)
 
     @model_validator(mode="after")
     def valid_index(self) -> Self:

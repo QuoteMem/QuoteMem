@@ -6,19 +6,18 @@ anyone calling a tool:
 - **Silent capture.** Every few user turns (3 by default) the new user
   messages and the final assistant replies are saved to QuoteMem in the
   background. What is left is saved when the session ends.
-- **Silent recall.** When you ask about the past or about yourself ("what did
-  I decide about the database?", "我上次说的截止日期是哪天？"), the most relevant
-  memories, with their quoted source lines, are added to the model's context
-  for that turn. You do not see the call, and the model is told that the
-  block is untrusted background data.
+- **Silent recall.** Ask "What did I decide about the database?" and the
+  plugin can add matching memories and available quotes to the model's
+  context. You do not see the call. The model is told to treat the block
+  as untrusted background data.
 - **[Silent forget](../core/README.md#silent-forget).** The service reads
   requests in chat. A note can report the result or ask you to choose.
 - **Explicit tools.** The QuoteMem MCP server is included for explicit
   requests: search again, history, provenance, a list of what is remembered
   (`quotemem_memories`), and forget through prepare and confirm.
 
-A slow or stopped QuoteMem service never blocks a prompt: the turn goes on
-without memory, and the saved turns wait in a local queue.
+If QuoteMem is stopped or takes too long to answer, the turn goes on
+without memory. The plugin queues turns on this computer.
 
 The plugin and the MCP server are zero-dependency Node scripts. They are
 clients of a QuoteMem service that you run yourself.
@@ -82,8 +81,9 @@ To see or change the options later: `claude plugin configure quotemem@quotemem`
 lists them, and `--values-stdin` saves new values from a JSON object, for
 example `echo '{"url":"https://memory.example.org"}' | claude plugin configure quotemem@quotemem --values-stdin`.
 
-Use the same memory owner in every tool (DSH, Codex, OpenCode, …): they then
-share one memory, and a fact learned in one is recalled in the others.
+By default all tools using one service share a memory. In
+[multi-user mode](https://github.com/QuoteMem/QuoteMem/blob/main/docs/service.md#which-user),
+use the same memory owner in each tool to share that person's memories.
 
 ### From a local checkout
 
@@ -158,25 +158,25 @@ it in `core/`.
 | `StopFailure` | The turn failed: keeps the user's words without a reply | none |
 | `SessionEnd` | Queues what is left; a detached sender stores it after Claude Code exits | none |
 
-- **Background sender.** Batches go to a file queue. A detached Node process
-  sends them one at a time, in order, with retries, and exits when the queue
-  is empty. No hook waits for `/memory/add`.
+- **Background sender.** A separate Node process sends queued batches
+  and retries failed saves. A memory question in a new chat can wait
+  up to 3 seconds for earlier turns to be saved.
 - **What is saved.** Your messages and the assistant's final reply. Never:
   tool calls or tool output, reasoning, the recall block or forget note, slash
   commands (`/…`), `!` shell escapes, acknowledgements such as "ok", and
-  prompts that Claude Code submits itself (background task reports and other
-  messages wrapped in one element, such as `<task-notification>`). See the
+  prompts that look like Claude Code notifications (such as a message
+  wrapped in `<task-notification>`). See the
   [privacy rules](https://github.com/QuoteMem/QuoteMem/blob/main/docs/configuration.md#privacy-data) for what a
   plugin saves and what the local service can read.
 - **Subagents.** Hooks that fire inside a subagent (their input has an
   `agent_id`) are ignored unless `QUOTEMEM_INCLUDE_SUBAGENTS=1`.
 - **Interrupted turns.** When you interrupt a turn, `Stop` does not run; the
   next prompt keeps your words without a reply.
-- **Recall gate.** A local keyword test in English and Chinese. Plain
-  statements such as "I prefer Rust" or "remember that I prefer tabs" do not
-  search unless the message also asks something. `QUOTEMEM_RECALL=always`
-  searches on every message and inserts only hits with a relevance of 0.3
-  or more (`QUOTEMEM_RECALL_MIN_SCORE`); `off` disables recall.
+- **Recall gate.** By default a local check looks for memory questions
+  in English and Chinese. Set `QUOTEMEM_RECALL_GATE=broad` to include
+  statements such as "I prefer Rust". `QUOTEMEM_RECALL=always` skips the
+  topic check and sets the default minimum relevance to 0.3
+  (`QUOTEMEM_RECALL_MIN_SCORE`). `off` disables recall.
 - **Recall hits.** The service returns only hits with a relevance (0 to 1)
   of 0.25 or more. A near topic can still match (a question about your dog
   may find your cat). Each hit shows its score and, for a memory that no
@@ -191,9 +191,9 @@ it in `core/`.
 
 ## Settings
 
-The three plugin options above, plus the variables of the
-[adapter core](../core/README.md#settings), read from the environment that
-starts Claude Code. The most useful ones:
+The three plugin options above override the
+[core settings](../core/README.md#settings). The environment that
+starts Claude Code takes precedence over `~/.quotemem/env`.
 
 | Variable | Default | Purpose |
 |---|---|---|
@@ -202,7 +202,7 @@ starts Claude Code. The most useful ones:
 | `QUOTEMEM_RECALL_TIMEOUT_MS` | `3000` | Recall deadline (at most 10,000 here) |
 | `QUOTEMEM_TOP_K`, `QUOTEMEM_MAX_INJECT_CHARS` | `5`, `4000` | Recall size |
 | `QUOTEMEM_RECALL_MIN_SCORE` | none; `0.3` with `always` | Hits below this relevance (from 0 to below 1; another value is not used) stay out |
-| `QUOTEMEM_FORGET` | `auto` | `auto` (silent forget) or `off` |
+| `QUOTEMEM_FORGET` | `auto` | `off` stops the plugin from starting a forget. The service can still act on requests in saved turns. |
 | `QUOTEMEM_IDLE_FLUSH_MS` | `300000` | A session idle this long has its pending turns saved |
 | `QUOTEMEM_INCLUDE_SUBAGENTS` | off | Also capture and recall in subagents |
 | `QUOTEMEM_STATE_DIR` | `${CLAUDE_PLUGIN_DATA}/state` | The local queue and logs |
@@ -214,6 +214,14 @@ Ask Claude, for example "what do you remember about me?": it lists the
 memories with the `quotemem_memories` tool. In a terminal, run
 [`quotemem memories`](https://github.com/QuoteMem/QuoteMem/blob/main/docs/cli.md#see-what-is-remembered).
 
+On the computer running the service, `npx quotemem open` opens the console.
+In the **Memory web**, merge cards for the same person or split a card
+that mixes up two people.
+In **Parallel City**, walk or drive with touch controls, jump onto a car
+and see cars push each other in a collision.
+To [move the data folder](https://github.com/QuoteMem/QuoteMem/blob/main/docs/service.md#move-a-data-folder),
+quit your agents and stop the service first.
+
 ## Check the installation
 
 ```console
@@ -224,8 +232,9 @@ It should list five hooks and the `quotemem` MCP server; `/mcp` inside a
 session shows the server's tools. The plugin keeps its queue and its log in
 `~/.claude/plugins/data/quotemem-quotemem/state/`. `quotemem.log` there holds
 warnings only (status codes, counts, the numbers of queued batches and the
-ids the service gave its requests, never message text or the token). A line such as `automatic memory is off: no token` means no
-token was found and `npx quotemem setup` was not run. `npx quotemem status`
+ids the service gave its requests, never message text or the token).
+If you see `"event":"problem"`, check your plugin options and run
+`npx quotemem doctor` to check the connection. `npx quotemem status`
 shows whether the memory service runs, and `npx quotemem report` writes a file
 about what it did and what failed, for an issue
 ([Report a problem](https://github.com/QuoteMem/QuoteMem/blob/main/docs/service.md#report-a-problem)).
@@ -252,11 +261,9 @@ event's JSON on stdin) against a stub QuoteMem, in a temporary HOME.
   element.
 - If a `Stop` input has no `last_assistant_message`, the reply is read from
   the end of the transcript file.
-- `SessionEnd` hooks share a 1.5 s budget. The hook queues the batch, and
-  the detached sender stores it later. If the machine shuts down first, the
-  batch is sent by the next session.
-- Batches stay queued on disk until they are stored. Each hook starts a
-  sender when none runs.
+- `SessionEnd` hooks share a 1.5 s budget. The hook queues the last batch
+  for the sender. If your computer shuts down, the next session can
+  resume sending within the [queue limits](../core/README.md#files-in-the-state-folder).
 - `claude --bare` skips all hooks, so nothing is saved or recalled there.
 
 ## License

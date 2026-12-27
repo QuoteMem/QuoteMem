@@ -32,7 +32,7 @@
 // The token is never written to stdout, stderr or a tool result.
 
 import { randomUUID, randomBytes } from 'node:crypto';
-import { homedir, userInfo } from 'node:os';
+import { homedir } from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 
@@ -61,7 +61,7 @@ async function loadCore() {
 const core = await loadCore();
 
 const SERVER_NAME = 'quotemem';
-const SERVER_VERSION = '0.6.8';
+const SERVER_VERSION = '0.6.9';
 const PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 
 const MAX_ID_CHARS = 1024;
@@ -210,20 +210,11 @@ function readSettings() {
     localService,
     authMode,
     // The name `quotemem setup` saved is found even when this host passes no settings file.
-    userId: core?.config ? core.config.resolveUser(env).userId : (env.QUOTEMEM_USER_ID || osUser() || 'default').slice(0, MAX_ID_CHARS),
+    userId: core?.config.resolveUser(env).userId,
     sessionId: env.QUOTEMEM_SESSION_ID || `mcp-${Date.now()}-${randomBytes(4).toString('hex')}`,
     timeoutMs: Number.isFinite(timeout) && timeout >= 1000 ? timeout : 1_800_000,
     autoCapture: env.QUOTEMEM_AUTO === '1' && !captureOff,
   };
-}
-
-function osUser() {
-  try {
-    const name = userInfo().username;
-    return typeof name === 'string' && name.length > 0 && name.length <= MAX_ID_CHARS ? name : null;
-  } catch {
-    return null;
-  }
 }
 
 const host = core?.config.hostEnv(process.env);
@@ -451,8 +442,8 @@ async function call(method, path, body, signal, { auth = true, check = false, st
     // check went on. Without a token only the check goes there, and it
     // carries no token; without the core that checks, nothing goes there,
     // and no request with a body goes anywhere: the core also takes the
-    // privacy data out of the words for another computer (core/secrets.mjs
-    // leaving). The service on this computer gets them as typed and decides
+    // privacy data out of the words for another computer (core/http.mjs
+    // remoteBody). The service on this computer gets them as typed and decides
     // by its own setting.
     let base = settings.url;
     const checked = auth || body !== undefined || check;
@@ -465,12 +456,10 @@ async function call(method, path, body, signal, { auth = true, check = false, st
     const connection = checked && core?.http?.onThisComputer(settings.url) ? core.http.listenerConnection(settings.url) : null;
     let sent = body;
     if (body !== undefined && !connection) {
-      // A redacted dataset name could select a different store.
-      if (body?.user_id?.startsWith(DATASET)
-          && core.secrets.leaving(body.user_id.slice(DATASET.length)).kinds.length) {
+      const out = core.http.remoteBody(body);
+      if (!out) {
         throw new ToolError('A dataset name containing privacy data must stay on this computer.');
       }
-      const out = core.secrets.leaving(body);
       sent = out.body;
       for (const kind of out.kinds) leftOut.get(signal)?.add(kind);
     }
@@ -811,18 +800,10 @@ function addStamp(requestId) {
 
 const DATASET = 'dataset:';
 
-// What a dataset is called: `Work`, also when its name is given in full
-// (`dataset:Work`). The word counts however it is written, as the service
-// reads it (src/quotemem/core/tool_names.py after_reserved).
-function calledDataset(said) {
-  const colon = said.search(/[:\ufe13\ufe55\uff1a]/);
-  const word = said.slice(0, Math.max(colon, 0)).normalize('NFKC').replace(/\p{Cf}/gu, '');
-  return (word.trim().toLowerCase() + ':' === DATASET ? said.slice(colon + 1) : said).trim();
-}
-
 function searchOwner(dataset) {
   if (dataset === undefined) return userId();
-  const name = calledDataset(text(dataset, 'dataset'));
+  const said = text(dataset, 'dataset');
+  const name = core?.config.datasetName(said, { allowBare: true }) ?? said.trim();
   if (!name) throw new ToolError('Give the name of the dataset to search.');
   return text(DATASET + name, 'dataset');
 }

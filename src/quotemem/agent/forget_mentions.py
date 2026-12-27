@@ -163,12 +163,26 @@ def account_message(account: Mapping[str, Any], texts: _Texts) -> str:
     state, reason = account.get("state"), account.get("reason")
     left, kept = _items(account.get("left")), _heads(_items(account.get("kept")))
     search = _object(account.get("search"))
+    standing = _heads(left)
+    places = sum(row.get("count", 1) for row in left if row.get("surface") != _HEAD
+                 and row.get("kind") != _UNCHECKED)
+    unread = sum(row.get("count", 1) for row in left if row.get("kind") == _UNCHECKED) + (
+        account.get("unread") or 0)
+    details: list[str] = []
+    if places:
+        details.append(f"{_count(places, 'place', 'places')} in Original text may still tell it.")
+    if unread:
+        details.append(f"{_count(unread, 'place was', 'places were')} not checked.")
+    protected = _heads(left, _HELD)
+    if any(mid in texts and texts[mid] is None for mid in protected):
+        details.append("Check sensitive memories in Memories.")
     if state == "asks":
-        held = _heads(left, _HELD)
+        held = [mid for mid in protected if texts.get(mid) is not None]
         return " ".join((*([_ONE_EACH] if reason == "unclear" else []), *(
             f"{why}: {named}.{more}" for why, more, ids in (
-                (_NO_LINE, _ASK_ALONE, [mid for mid in _heads(left) if mid not in held]),
+                (_NO_LINE, _ASK_ALONE, [mid for mid in standing if mid not in held]),
                 (_NO_LINE_HELD, "", held)) if (named := _quoted(ids, texts))),
+            *details,
             *([_searched(search)] if search else [])))
     gone, reworded = len(account.get("gone") or ()), _reworded({"account": account})
     lost = sum(row.get("kind") == _LOST for row in left)
@@ -195,22 +209,19 @@ def account_message(account: Mapping[str, Any], texts: _Texts) -> str:
         said.insert(0, _NOTHING.get(str(reason), "Nothing was changed."))
     if lost:
         said.append(f"{_count(lost, 'memory', 'memories')} lost more than you asked for.")
-    standing = _heads(left)
+    unchecked = _heads(left, _UNCHECKED)
+    standing = [mid for mid in standing if mid not in unchecked]
     if stays := _quoted(standing, texts):
         said.append(f"{'It is about' if about else 'This can still be read'}: {stays}.")
+    if pending := _quoted(unchecked, texts):
+        said.append(f"Not checked: {pending}.")
     unnamed = sum(mid not in texts for mid in standing)
-    messages = [row for row in left if row.get("surface") != _HEAD]
-    unread = sum(row.get("kind") == _UNCHECKED for row in messages) + (
-        account.get("unread") or 0)
     if unnamed:
         said.append(f"{_count(unnamed, 'memory', 'memories')} that the list does not show "
                     "may still tell it.")
-    if places := sum(row.get("kind") != _UNCHECKED for row in messages):
-        said.append(f"{_count(places, 'place', 'places')} in Original text may still tell it.")
     if state != "nothing" and reason is not None:
         said.append(_PARTLY.get(str(reason), "Not all of it was done."))
-    if unread:
-        said.append(f"{_count(unread, 'place was', 'places were')} not checked.")
+    said.extend(details)
     if account.get("review_pending"):
         said.append("QuoteMem will retry the message check automatically.")
     if near := _quoted(kept, texts):
@@ -219,6 +230,9 @@ def account_message(account: Mapping[str, Any], texts: _Texts) -> str:
         if state == "nothing" and reason == "nothing_matched":
             said[0] = "No match was found among the memories checked."
         said.append(_searched(search))
+    if account.get("unplaced"):
+        said.append("Your request may still be visible in Original text." if state == "nothing"
+                    else "I may have missed part of your request. Ask for it separately.")
     return " ".join(said)
 
 
@@ -227,12 +241,15 @@ def _searched(search: Mapping[str, Any]) -> str:
     something asks to go on, in the way that goes on. A place is a memory, or a sentence that
     no memory quotes."""
     checked, rest = search["checked"], search["remaining"]
+    if search.get("stopped") == "filtered":
+        return (f"{_count(rest, 'sentence was', 'sentences were')} outside the review. "
+                "Check Original text for other wording.")
     if not search["near"]:
         return (f"Checked the {_count(checked, 'nearest place', 'nearest places')}. "
                 f"{_count(rest, 'other was', 'others were')} not checked.")
     return (f"Checked {_count(checked, 'memory', 'memories')} for this topic. "
             f"{_count(rest, 'memory remains', 'memories remain')} to check. "
-            "Send the same request again to go on.")
+            "Send the same request again in this chat within 24 hours to continue.")
 
 
 def _elsewhere(report: Mapping[str, Any]) -> str:

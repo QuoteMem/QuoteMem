@@ -29,7 +29,7 @@ import stat
 import zipfile
 import zlib
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import chain
 from pathlib import Path
 from types import TracebackType
@@ -105,6 +105,7 @@ class Left:
     """What was passed while files were read.
 
     Attributes:
+        headers: First rows used as column names.
         lines: Lines that are no JSON, in files with one value a line.
         texts: Single texts over `WHOLE` characters.
         records: Records too large to hold without their long texts.
@@ -113,6 +114,7 @@ class Left:
     lines: int = 0
     texts: int = 0
     records: int = 0
+    headers: int = 0
 
 
 # The files ------------------------------------------------------------------------------------
@@ -123,6 +125,7 @@ class Part:
     name: str
     size: int
     begin: Callable[[], IO[bytes]] = field(repr=False)
+    no_header: bool = False
 
     def open(self) -> IO[bytes]:
         """The bytes from the beginning. A file may be gone since it was chosen."""
@@ -139,7 +142,9 @@ class ChatParts:
         others: How many begin as something else.
     """
 
-    def __init__(self, files: Sequence[Path | Part]) -> None:
+    def __init__(self, files: Sequence[Path | Part], *, no_header: bool = False) -> None:
+        self.no_header = no_header
+        self.csv = False
         self.parts: list[Part] = []
         self.others = 0
         self._broken: list[Part] = []
@@ -152,6 +157,7 @@ class ChatParts:
             self.close()
             raise
         if not self.parts and self._broken:
+            self.csv = True
             self.parts = self._broken[:1]
             self.others -= 1
         if not self.parts:
@@ -201,8 +207,11 @@ class ChatParts:
                 and _delimiter(text) is not None
             rest = raw.read(_CHUNK) if separated else b""
         beginnings.append(text[:1])
+        if separated:
+            part = replace(part, no_header=self.no_header)
         if text[:1] in ("[", "{") or separated and _is_table(
-                _as_text(head + rest), ended=len(rest) < _CHUNK):
+                _as_text(head + rest), ended=len(rest) < _CHUNK, no_header=self.no_header):
+            self.csv |= separated
             self.parts.append(part)
             return
         self.others += 1
@@ -264,7 +273,7 @@ def _delimiter(text: str) -> str | None:
     return best
 
 
-def _is_table(text: str, *, ended: bool) -> bool:
+def _is_table(text: str, *, ended: bool, no_header: bool) -> bool:
     """Whether the beginning of a file, or all of it (``ended``), is a table: there is a row
     below the first one, and all have the same number of fields."""
     separator = _delimiter(text)
@@ -282,13 +291,13 @@ def _is_table(text: str, *, ended: bool) -> bool:
     if len(rows) < 2 or any(len(row) != len(rows[0]) for row in rows):
         return False
     try:
-        _columns(rows)
+        _columns(rows, no_header)
     except Refused:
         return False
     return True
 
 
-def _columns(rows: Sequence[Sequence[str]]) -> tuple[list[str], bool]:
+def _columns(rows: Sequence[Sequence[str]], no_header: bool) -> tuple[list[str], bool]:
     """The names of a table's columns, and whether its first row gives them.
 
     Where a column has only numbers or times below its first field, that field is one too when
@@ -304,7 +313,7 @@ def _columns(rows: Sequence[Sequence[str]]) -> tuple[list[str], bool]:
                if column and all(field[0].isdigit() for field in column)]
     message = any(first[place][:1].isdigit() for place in counted) if counted else any(
         field and field in column for field, column in zip(first, columns, strict=True))
-    if message:
+    if no_header or message:
         return [f"column{place}" for place in range(1, len(first) + 1)], False
     if not all(first) or len(set(first)) != len(first):
         raise Refused("csv")
@@ -317,7 +326,8 @@ class Values:
     who reads takes it (`whole`, `opened`, `held`) or passes it (`passed`) before the next."""
 
     def __init__(self, raw: IO[bytes], encoding: str | None = None,
-                 left: Left | None = None) -> None:
+                 left: Left | None = None, *, no_header: bool = False) -> None:
+        self._no_header = no_header
         with _reading():
             head = raw.read(4)
         found = json.detect_encoding(head)
@@ -525,7 +535,8 @@ class Values:
             size += sum(map(len, row))
             if len(ahead) > _ROWS_AHEAD or size > _CHUNK:
                 break
-        fields, named = _columns(ahead)
+        fields, named = _columns(ahead, self._no_header)
+        self.left.headers += named
         for row in chain(ahead[int(named):], rows):
             if len(row) != len(fields):
                 raise Refused("csv")

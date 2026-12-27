@@ -10,8 +10,8 @@
    takeStride(scene, clip) → {times, way, start, down} for strideOf (real-gait.js)
    createFeet(figure) → feet; figure: {person (Rocketbox's skeleton in its first pose), mixer, actions, walks,
      steps, gait, posture}. feet.step(dt, legs, at, floor): one step of all its clips, then its feet.
-     at: {x, y, z, yaw}, where the figure is drawn (m; y: the ground under it), or null where no ground holds it
-     (it sits, or motion is reduced); floor(x, z): how high the ground is there; without it, level with y */
+     at: {x, y, z, yaw, slope} in metres, or null where no ground holds it.
+     A mapped slope gives the rise per metre in x and z. The town has floor(x, z) for kerbs. */
 
 import * as THREE from "./three.js";
 import { strideStart } from "./real-gait.js";
@@ -110,6 +110,10 @@ export function createFeet(figure) {
     to: v3(), size: 0, roll: quat(), rolls: false,   // where its ankle goes (cm), the leg's length for it, and the heel's way up
   }));
   const moved = [root.position, ...chain.legs.flatMap((b) => [b.thigh, b.calf, b.foot, b.toe].map((o) => o.quaternion))];
+  const arms = ["L", "R"].map(side => ["UpperArm", "Forearm"].map(name =>
+    person.getObjectByName("Bip01_" + side + "_" + name)));
+  for (const bone of arms.flat()) { if (bone) { moved.push(bone.quaternion); } }
+  moved.push(root.quaternion);
   const given = moved.map((o) => o.clone()); // what the clips gave them: a mixer writes only what changes
   let held = false; let known = false; let idle = true;
   let low = 0; let late = 0; // how far the hips are down for a foot (cm), and the body behind the ground under it (m)
@@ -143,15 +147,23 @@ export function createFeet(figure) {
       const u = (pivot.x + x * a + z * b) * s + f.x; const w = (pivot.z - x * b + z * a) * s + f.z;
       f[k].x = at.x + u * c + w * n; f[k].z = at.z - u * n + w * c;
     }
+    if (at.slope) {
+      const point = pivot === f.b.ball ? f.ball : f.heel;
+      return at.y + at.slope.x * (point.x - at.x) + at.slope.z * (point.z - at.z);
+    }
     return max(ground(f.ball, at.y, floor), ground(f.heel, at.y, floor));
   }
 
   function hold(dt, at, legs, floor) {
-    const way = hypot(at.x - last.x, at.z - last.z); const turn = atan2(sin(at.yaw - last.yaw), cos(at.yaw - last.yaw));
+    const way = hypot(at.x - last.x, at.z - last.z);
     const { gait } = figure; const goes = legs && gait ? legs.weight : 0; const s = person.scale.x;
-    if (!known || way > JUMP + 8 * dt) { low = late = 0; known = idle = true; Object.assign(last, at); return; }
+    if (!known || way > JUMP + 8 * dt) {
+      low = late = 0; known = idle = true; Object.assign(last, at);
+    }
+    const turn = atan2(sin(at.yaw - last.yaw), cos(at.yaw - last.yaw));
+    const tilted = at.slope && (at.slope.x || at.slope.z);
     const still = !goes && way < 1e-5 && abs(turn) < 1e-5;
-    if (dt <= 0 || (idle && still && at.y === last.y)) { return; }
+    if (dt <= 0 || (idle && still && at.y === last.y && !tilted)) { return; }
     chain.read();
     if (idle) { // its feet are where the clips have them
       for (const f of feet) {
@@ -161,11 +173,22 @@ export function createFeet(figure) {
       idle = false;
     }
     const c = cos(at.yaw); const n = sin(at.yaw); let sink = 0; let done = true;
+    const dx = tilted ? at.slope.x * c - at.slope.z * n : 0;
+    const dz = tilted ? at.slope.x * n + at.slope.z * c : 0;
     const rise = at.y - last.y; const before = late;
     late = floor ? (late - rise) * exp(-RISE * dt) : 0; // (without a floor of its own the ground under it goes up evenly)
     const climb = CLIMB * dt + abs(rise + late - before); // no foot falls behind on a slope
     for (const f of feet) {
       const { b } = f; const pivot = b.ball.y < b.heel.y ? b.ball : b.heel; const was = f.next;
+      const recorded = pivot.y;
+      const tip = min(0, b.ball.y + (b.ball.y - b.heel.y) / 3 - recorded);
+      if (tilted) {
+        // Turn the shoe with the street, preserving its recorded lift off that street.
+        q.setFromUnitVectors(UP, v.set(-dx, 1, -dz).normalize());
+        b.qFoot.premultiply(q);
+        b.ball.sub(b.ankle).applyQuaternion(q).add(b.ankle);
+        b.heel.sub(b.ankle).applyQuaternion(q).add(b.ankle);
+      }
       f.next = goes ? gait.lands(legs.shares, legs.phase, f.side) : 0;
       if (f.down) {
         const other = feet[1 - f.side]; const up = goes && f.next > SOON && !gait.stands(legs.shares, legs.phase, f.side);
@@ -181,11 +204,18 @@ export function createFeet(figure) {
         const own = (dt / STEP + abs(turn) / (4 * STEP)) * (1 - goes);
         const walked = !goes || !was ? 0 : f.next > was + 0.5 ? 1 : (1 - f.part) * max(0, 1 - f.next / was);
         f.early = own > walked; f.part += max(own, walked);
-        if (f.part >= 1) { f.down = true; f.reach = b.ball.z * s; }
+        // A low heel can touch in the last frame before the recorded landing.
+        if (f.part >= 1 || (goes && f.next <= was - f.next && f.above * s <= LIFT[0])) {
+          f.down = true; f.reach = b.ball.z * s;
+        }
       }
       const { part } = f; const stays = f.down ? 1 : 1 - smooth(part / (LEAVE[0] * goes + LEAVE[1] * (1 - goes)));
       const on = pivot === b.ball ? f.ball : f.heel; let x = on.x - at.x; let z = on.z - at.z; // off the recording, if it stays there
-      const stay = { x: x * c - z * n - pivot.x * s, z: x * n + z * c - pivot.z * s, twist: clamp(f.twist - turn, -TWIST, TWIST) };
+      // Hold the shoe's direction too. A pivot at the heel alone lets the toes sweep.
+      const delta = atan2(f.ball.x - f.heel.x, f.ball.z - f.heel.z)
+        - at.yaw - atan2(b.ball.x - b.heel.x, b.ball.z - b.heel.z);
+      const stay = { x: x * c - z * n - pivot.x * s, z: x * n + z * c - pivot.z * s,
+        twist: clamp(atan2(sin(delta), cos(delta)), -TWIST, TWIST) };
       let up = 0;
       if (f.down && still && !amiss(f)) { // the rest of a step
         const left = 1 - FADE * dt / max(1e-9, off(f), abs(f.twist) / 10); for (const k in stay) { f[k] *= left < 0.02 ? 0 : left; }
@@ -196,15 +226,17 @@ export function createFeet(figure) {
         up = min(LIFT[2], LIFT[0] + LIFT[1] * hypot(f.from.x, f.from.z)) * (1 - stays) * (part < 0.5 ? 1 : goes * (1 - (2 * part - 1) ** 4) + (1 - goes) * smooth(2 - 2 * part));
       }
       let level = put(f, pivot, at, floor);
-      if (!f.down && was > f.next) { // up to where it will come down
+      if (floor && !f.down && was > f.next) { // up to where it will come down
         const soon = f.next / (was - f.next); ahead.x = at.x + (at.x - last.x) * soon + n * f.reach; ahead.z = at.z + (at.z - last.z) * soon + c * f.reach;
         level = max(level, ground(ahead, at.y, floor));
       }
-      f.level += clamp(level - f.level, -climb, climb);
+      f.level = floor ? f.level + clamp(level - f.level, -climb, climb) : level;
       const a = cos(f.twist); const d = sin(f.twist); x = b.ankle.x - pivot.x; z = b.ankle.z - pivot.z;
-      const tip = min(0, b.ball.y + (b.ball.y - b.heel.y) / 3 - pivot.y); // the toes hang lower than the ball
-      const high = (pivot.y + tip * (1 - stays) - chain.sole) * s; f.above = max(high, up) / s;
-      f.to.set(pivot.x + x * a + z * d + f.x / s, b.ankle.y + (f.level - at.y - high) / s + f.above, pivot.z - x * d + z * a + f.z / s);
+      const high = (recorded + tip * (1 - stays) - chain.sole) * s;
+      f.above = max(high, up) / s;
+      f.to.set(pivot.x + x * a + z * d + f.x / s,
+        b.ankle.y + recorded - pivot.y + (f.level - at.y - high) / s + f.above,
+        pivot.z - x * d + z * a + f.z / s);
       // the leg gives way: the heel, then the hips
       const long = b.upper + b.lower; const now = b.ankle.distanceTo(b.hip);
       const soft = max(now, REACH[0] * long); const most = min(long - 0.05, max(now, REACH[1] * long));
@@ -213,7 +245,12 @@ export function createFeet(figure) {
       f.rolls = far > f.size;
       if (f.rolls && !f.down && part > 0.5) { // it comes down no farther off than the leg reaches
         x = f.to.x - v.x; z = f.to.z - v.z;
-        const less = max(0, 1 - sqrt(max(0, f.size * f.size - (f.to.y - v.y) ** 2)) / hypot(x, z)); x *= less; z *= less;
+        // The line back towards the hip follows the slope. Stop where the leg reaches.
+        const rise = dx * x + dz * z, span = x * x + z * z;
+        const length = span + rise * rise, dot = span + rise * (f.to.y - v.y);
+        const left = dot * dot - length * (far * far - f.size * f.size);
+        const less = length ? clamp((dot - sqrt(max(0, left))) / length, 0, 1) : 0;
+        f.to.y -= rise * less; x *= less; z *= less;
         f.to.x -= x; f.to.z -= z; x *= s; z *= s; f.x -= x; f.z -= z; f.rolls = !less;
         for (const o of [f.ball, f.heel]) { o.x -= x * c + z * n; o.z -= z * c - x * n; }
       }
@@ -221,7 +258,7 @@ export function createFeet(figure) {
         spot.copy(b.ball).sub(b.ankle).applyAxisAngle(UP, f.twist); aim.copy(f.to).add(spot); spot.negate(); v.sub(aim); // from the ball
         const r = spot.length(); const h = v.length();
         const angle = max(0, spot.angleTo(v) - acos(clamp((r * r + h * h - f.size * f.size) / (2 * r * h), -1, 1)));
-        f.roll.setFromAxisAngle(v.cross(spot).normalize().negate(), ROLL * (1 - exp(-angle / ROLL)));
+        f.roll.setFromAxisAngle(v.cross(spot).normalize().negate(), min(ROLL, angle));
         f.to.copy(aim).add(spot.applyQuaternion(f.roll));
       }
       if (f.down) {
@@ -255,11 +292,54 @@ export function createFeet(figure) {
     b.foot.quaternion.copy(p.multiply(q));
   }
 
+  // Rotation about the hips. A loose arm trails the shoulder, then pushes the body up.
+  function tumble(u) {
+    const fly = min(1, u.age / u.duration);
+    const rise = smooth((u.rest - u.recovery + 1.15) / 1.1);
+    const turn = Math.PI * (u.duration > 0.55 ? 2.5 : 0.5);
+    const roll = smooth(fly) * turn - rise * Math.PI / 2;
+    const down = smooth(fly) * (1 - rise);
+    const brace = sin(rise * Math.PI);
+    const loose = sin(fly * Math.PI);
+    chain.read();
+    chain.legs.forEach((b, i) => {
+      const lag = sin(13 * u.age + i * 3.1) * loose;
+      const knee = (0.28 + 0.22 * i) * down + loose + lag * 0.4 + brace * (i ? 1 : 1.6);
+      v.set(1, 0, 0).applyQuaternion(q.copy(chain.turned).invert());
+      b.thigh.quaternion.premultiply(p.setFromAxisAngle(v, -knee * (i ? 0.44 : 0.84)));
+      b.calf.rotateZ(-knee);
+      b.foot.rotateZ(knee * 0.35);
+      arms[i][0]?.rotateY((i ? 1 : -1) * (0.57 * down + lag * 0.6 + loose));
+      arms[i][0]?.rotateZ(0.92 * brace + 0.6 * lag);
+      arms[i][1]?.rotateZ(-down * 0.55 - (loose + brace) * 0.76);
+    });
+    root.quaternion.premultiply(q.setFromAxisAngle(v.set(1, 0, 0), roll));
+    root.rotateY(0.48 * loose + 0.11 * down);
+    root.position.y *= 1 - 0.78 * down - 0.12 * brace;
+  }
+
+  // Bend at the hip in figure axes. Each knee folds about its own hinge.
+  function spring(air) {
+    moved.forEach((o, i) => given[i].copy(o)); held = true;
+    if (air.recovery) { tumble(air); return; }
+    const fold = smooth(air.age * 8) * smooth((air.vy + 6.8) / 5);
+    chain.read();
+    chain.legs.forEach((b, i) => {
+      const lift = fold * (i ? 0.43 : 0.96);
+      const swing = v.set(1, 0, 0).applyQuaternion(q.copy(chain.turned).invert());
+      b.thigh.quaternion.premultiply(p.setFromAxisAngle(swing, -lift));
+      b.calf.rotateZ(-fold * (i ? 1.25 : 1.1));
+      b.foot.rotateZ(0.26 * fold);
+      arms[i][0]?.rotateY((i ? 0.65 : -0.45) * fold);
+      arms[i][1]?.rotateZ(-0.68 * fold);
+    });
+  }
   return {
-    step(dt, legs, at, floor) { // (a frame without time shows the last one again)
+    step(dt, legs, at, floor, air) { // (a frame without time shows the last one again)
       if (held && (dt > 0 || !at)) { held = false; moved.forEach((o, i) => o.copy(given[i])); }
       play(figure, legs); figure.mixer.update(dt); figure.posture?.apply();
       if (at) { hold(dt, at, legs, floor); } else { known = false; }
+      if (air) { spring(air); }
     },
   };
 }

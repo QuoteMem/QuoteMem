@@ -44,10 +44,9 @@ message is said to be saved that is not.
 
 **Durability and races.** The rows live in ``<data-dir>/console/utterances.sqlite3``
 (`UTTERANCES_FILE`): SQLite, one transaction per Add, mode 600 in a private directory, at
-most `MAX_ROWS` rows (the oldest go first). A row is written when its Add is forwarded, so a
-second delivery racing the first is left out too, and it is kept once the store answers 200
-or 202, or when the answer is unknown (the store may have the request). A refused Add (an
-answer of 400 or more) releases its rows (on 422, and when it is answered ``deleted``, also
+most `MAX_ROWS` rows (the oldest go first). A row reserves a message while its Add runs.
+Another delivery of it retries until the store confirms or releases the reservation.
+A refused Add releases its rows (on 422, and when it is answered ``deleted``, also
 those of its earlier sendings: the importer and the plugins send the messages again under a
 new id after a conflict, and an erased user may tell the same again), and so
 does a restart for an Add still in flight then (`Utterances.admit` drops rows of requests no
@@ -206,7 +205,7 @@ class Utterances:
         self._clock_ms = clock_ms
         self._lock = threading.Lock()
         self._connection: sqlite3.Connection | None = None
-        self._in_flight: dict[str, int] = {}
+        self._in_flight: dict[tuple[str, str], int] = {}
         self._written = 0
         self.replaying = False
         """Whether the Adds are a rebuild's (see the module docstring)."""
@@ -310,6 +309,7 @@ class Utterances:
 
         Raises:
             QuoteMemError: ``service_unhealthy`` while the store is not open or stopping.
+                ``delivery_busy`` while another delivery of a message is unconfirmed.
         """
         try:
             document: object = json.loads(body)
@@ -356,8 +356,12 @@ class Utterances:
             tools = (self._hash("tool", client),
                      self._hash("ids", session.removesuffix(place),
                                 "import" if imports_own(session, request_id) else ""))
-            return self._write(lambda connection: self._admit(
+            decision = self._write(lambda connection: self._admit(
                 connection, user, request, tools, said, by_form, fields, messages, body))
+            if decision is not None and decision.kept:
+                owner = user, request
+                self._in_flight[owner] = self._in_flight.get(owner, 0) + 1
+            return decision
 
     def _write(self, operation: Callable[[sqlite3.Connection], Admission | None],
                ) -> Admission | None:
@@ -382,8 +386,9 @@ class Utterances:
                messages: list[dict[str, object]], body: bytes) -> Admission | None:
         # Rows of a request that is no longer in flight and was never kept: its sender
         # died before the store answered (a restart), so nothing of it is known stored.
-        stale = [(seq,) for seq, owner in connection.execute(
-            "SELECT seq, request FROM utterance WHERE kept = 0") if owner not in self._in_flight]
+        stale = [(seq,) for seq, who, owner in connection.execute(
+            "SELECT seq, user_id, request FROM utterance WHERE kept = 0")
+            if (who, owner) not in self._in_flight]
         connection.executemany("DELETE FROM utterance WHERE seq = ?", stale)
         own = connection.execute(
             "SELECT said, same FROM utterance WHERE user_id = ? AND request = ?",
@@ -421,8 +426,6 @@ class Utterances:
                 connection.execute(
                     "DELETE FROM utterance WHERE seq <= (SELECT MAX(seq) FROM utterance) - ?",
                     (MAX_ROWS,))
-        if kept:
-            self._in_flight[request] = self._in_flight.get(request, 0) + 1
         left_out = len(said) - len(kept)
         if left_out and kept:
             body = json.dumps({**fields, "messages": [messages[index] for index in kept]},
@@ -438,10 +441,10 @@ class Utterances:
         nearest in time first. ``tools``: what a row of the same tool says, by its name and by
         its ids. ``again``: a resend's messages that its first sending may have
         left out, whenever it arrives and however values are kept now."""
-        pairs: list[tuple[bool, int, int, int, str | None, int]] = []
+        pairs: list[tuple[bool, int, int, int, str | None, bool, int]] = []
         for message in said:
-            for seq, words, turn, at_ms, sender in connection.execute(
-                    "SELECT seq, said, turn, at_ms, client FROM utterance "
+            for seq, words, turn, at_ms, sender, kept in connection.execute(
+                    "SELECT seq, said, turn, at_ms, client, kept FROM utterance "
                     "WHERE user_id = ? AND (said = ? OR same = ?) AND request != ?",
                     (user, message.said, message.same, request)):
                 reworded = words != message.said
@@ -455,13 +458,15 @@ class Utterances:
                     gap = abs(message.at_ms - at_ms)
                     if gap > WINDOW_MS and not again:
                         continue
-                pairs.append((reworded, gap, message.index, seq, message.turn, turn is None))
+                pairs.append((reworded, gap, message.index, seq, message.turn, turn is None, kept))
         pairs.sort()
         matched: set[int] = set()
         taken: set[int] = set()
-        for _reworded, _gap, index, seq, turn, untagged in pairs:
+        for _reworded, _gap, index, seq, turn, untagged, kept in pairs:
             if index in matched or seq in taken:
                 continue
+            if not kept:
+                raise QuoteMemError("delivery_busy", "Another delivery of this message is pending")
             matched.add(index)
             taken.add(seq)
             if turn is not None and untagged:
@@ -469,31 +474,31 @@ class Utterances:
         return matched
 
     def settle(self, admission: Admission, status: int | None) -> None:
-        """Keep the rows of a forwarded Add the store accepted (200 or 202) or whose answer
-        is unknown; release them when it refused the Add (400 or more), and on 422 also the
-        rows an earlier sending of the request kept: the store holds nothing under its id."""
+        """Keep confirmed rows. Release unconfirmed ones when the last attempt ends.
+        A conflict also releases the rows an earlier sending kept."""
         if not admission.kept:
             return
         with self._lock:
-            count = self._in_flight.get(admission.request, 0) - 1
+            owner = admission.user_id, admission.request
+            count = self._in_flight.get(owner, 0) - 1
             if count > 0:
-                self._in_flight[admission.request] = count
+                self._in_flight[owner] = count
+                if status not in (200, 202):
+                    return
             else:
-                self._in_flight.pop(admission.request, None)
+                self._in_flight.pop(owner, None)
             connection = self._open()
             if status == 422:
                 # Nothing is stored under this request (a refused body, or a conflict after
                 # which its sender sends the messages again under a new id).
                 connection.execute("DELETE FROM utterance WHERE user_id = ? AND request = ?",
-                                   (admission.user_id, admission.request))
-            elif status is not None and status >= 400:
+                                   owner)
+            elif status not in (200, 202):
                 connection.execute(
-                    "DELETE FROM utterance WHERE user_id = ? AND request = ? AND kept = 0",
-                    (admission.user_id, admission.request))
+                    "DELETE FROM utterance WHERE user_id = ? AND request = ? AND kept = 0", owner)
             else:
                 connection.execute(
-                    "UPDATE utterance SET kept = 1 WHERE user_id = ? AND request = ?",
-                    (admission.user_id, admission.request))
+                    "UPDATE utterance SET kept = 1 WHERE user_id = ? AND request = ?", owner)
 
     def drop_user(self, user_id: str) -> None:
         """Drop every row of one user (the user's memory was deleted)."""

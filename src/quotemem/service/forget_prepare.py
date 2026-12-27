@@ -66,6 +66,7 @@ from quotemem.core.forget_left import (
 )
 from quotemem.core.forget_match import (
     Exclusion,
+    asks_everything,
     asks_name,
     exclusion,
     given_request,
@@ -132,7 +133,6 @@ from quotemem.ingestion.forget_requests import (
     declines_forget,
     lived_value,
     old_value,
-    points_back,
     requested,
     tells_new,
     whole_statement,
@@ -185,7 +185,6 @@ from quotemem.store.forget_ledger import (
 )
 from quotemem.store.forget_run import (
     ForgottenFact,
-    asks_everything,
     bare_name_stays,
     names_tied,
     naming_only,
@@ -1657,7 +1656,9 @@ class StatementPrepare(StatementForgetBase):
                 named_people=self.choice_named(scope, plan.statement) if plan.people else {},
                 all_of=asks_all_of(whole_statement(plan.statement), plan.whole)
                 and not plan.naming,
-                refers=_refers(request, reading, plan.statement),
+                refers=resolved_reference(
+                    request.statement if reading is None else reading.sentence.text,
+                    plan.statement, reading),
                 listed=listed, still_tells=plan.still_tells,
                 same_fact=tuple(mid for mid in plan.same_fact if mid in rows),
                 naming=plan.naming or reading is not None and reading.kind == NAME_READ_KIND,
@@ -2851,6 +2852,7 @@ from quotemem.service.forget_statement import (
     not_the_fact,
     places_checked,
     read_on,
+    resolved_reference,
     sentence_classifications,
     the_fact_itself,
     topic_rows,
@@ -2977,13 +2979,6 @@ class _Proposed:
     """Memories the pick read and did not call the asked fact itself."""
     itself: frozenset[str] = frozenset()
     """Memories it called the asked fact, and no vote a part of it."""
-
-
-def _refers(request: MemoryForgetStatementPrepareRequestV1, reading: ReadRequest | None,
-            statement: str) -> str:
-    """What a request that points back was read to mean; "" for one that says it itself."""
-    said = request.statement if reading is None else reading.sentence.text
-    return statement if points_back(said) and not token_contained(statement, said) else ""
 
 
 def _kept_apart(reading: ReadRequest) -> bool:

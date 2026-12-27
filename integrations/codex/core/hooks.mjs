@@ -39,12 +39,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { stateFolders } from './folders.mjs';
-import { removeFile } from './files.mjs';
+import { checkParents, removeFile } from './files.mjs';
 import {
   SESSION_KEEP_MS, cutBatch, cutMark, newCaptureState, ownerKey,
   keyedHash, messageHash, recordTurn, sha16, timeOf,
 } from './capture.mjs';
-import { replaceOlder, SERVICE_RELEASE, setupNote } from './autostart.mjs';
+import { replaceOlder, SERVICE_RELEASE, setupNote, storeRefusal } from './autostart.mjs';
 import { clientId, publicSettings, resolveSettings } from './config.mjs';
 import {
   DiskQueue, IDLE_LOCK_STALE_MS, forgetKeepMs, runFlusher, wakeQueues,
@@ -52,7 +52,7 @@ import {
 import {
   AUTOMATIC_SAVE, FORGET_HEADER, NOTHING_WHY, RECALL_HEADER, chatForgetNote, forgetChoiceNote,
   forgetEndedNote, forgetNote,
-  forgetReadingNote, forgetUnreadNote, forgetUnsureNote, forgetWaitingNote, plainForgetDone,
+  forgetReadingNote, forgetUnreadNote, forgetUnsureNote, forgetWaitingNote, noRoom, plainForgetDone,
   setupHeader, unavailableNote, undoneNote, unkeptNote, waitingNote,
 } from './format.mjs';
 import { CHOICE_TTL_MS, forgetBody, forgetReadBody, openContext, pruneForgotten, readForgetRequests, readRequestId, sealContext, sealTyped, typedRead } from './forget.mjs';
@@ -61,13 +61,15 @@ import { takeUncheckedNotice, uncheckedNote } from './history-kept.mjs';
 import { errKind, withRequest } from './http.mjs';
 import { lifecycleDir, pauseEpoch, STOPPED_MESSAGE } from './lifecycle.mjs';
 import { checkListener, onThisComputer } from './listener.mjs';
-import { adoptLock, readJson, releaseLock, touchLock, tryLock, withLock, writeFileAtomic } from './lock.mjs';
-import { settleLaunches } from './proc.mjs';
+import {
+  adoptLock, createWhole, readJson, releaseLock, touchLock, tryLock, withLock, writeFileAtomic,
+} from './lock.mjs';
+import { ownerGone, ownerRecord, settleLaunches } from './proc.mjs';
 import { RecallBreaker, newRecallMemo, recallQuery, recallTurn, rememberIds, searchRecall } from './recall.mjs';
 import {
   leansOnReplies, listStateFolder, namesSecret, noteForgetTime, readRecent, waitsElsewhere,
 } from './recent.mjs';
-import { headOf, hide, redactText } from './redact.mjs';
+import { MARKS, headOf, hide, redactText } from './redact.mjs';
 import {
   LEFT_OUT_MESSAGE, leftOut, redactFor, redactHead, takeLeftOut, wordsLock, writeWords,
 } from './secrets.mjs';
@@ -75,10 +77,62 @@ import { serviceToken } from './token.mjs';
 import { promptHead, readConversation, turnReply } from './transcript.mjs';
 
 const SESSION_LOCK_STALE_MS = 15_000;
+const RESERVE_BYTES = 256 * 1024;
+
+function reserveContents() {
+  const data = Buffer.alloc(RESERVE_BYTES);
+  data.write('QuoteMem capture reserve\n');
+  return data;
+}
+
+// The state folder shares one blank file. Allocate real blocks while there is room.
+function reserveSpace(file) {
+  try {
+    if (fs.existsSync(file)) return;
+    checkParents(file);
+    const { bavail, bsize } = fs.statfsSync(path.dirname(file));
+    if (bavail * bsize < 8 * RESERVE_BYTES) return;
+    createWhole(file, reserveContents());
+  } catch {
+    // Another hook may have made it. Capture does not depend on it.
+  }
+}
+
+// Retry only the failed file operation. A session edit may already have queued a job.
+function withSpace(file, operation) {
+  try {
+    return operation();
+  } catch (error) {
+    if (!noRoom(error?.code)) throw error;
+    try {
+      checkParents(file);
+      const stat = fs.lstatSync(file);
+      if (!stat.isFile() || stat.nlink !== 1 || stat.size !== RESERVE_BYTES) throw error;
+      const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+      const fd = fs.openSync(file, flags);
+      try {
+        if (!fs.readFileSync(fd).equals(reserveContents())) throw error;
+      } finally {
+        fs.closeSync(fd);
+      }
+      removeFile(file);
+    } catch {
+      throw error;
+    }
+    return operation();
+  }
+}
+
 const CAPTURE_NOTICES = readJson(new URL('./capture-notices.json', import.meta.url)) ?? {};
 const SESSION_LOCK_WAIT_MS = 3000;
 const LAST_USER_CHARS = 4000;
+const hasMark = (text) => Object.values(MARKS).some((mark) => text.includes(mark));
 const MAX_PENDING_FORGETS = 50;
+
+// Overlapping hooks share a list. Only the hook writing a note can retire its IDs.
+function claimNote(delivery) {
+  return delivery.publisher ??= ownerRecord({ nonce: randomBytes(8).toString('hex') });
+}
 // The user messages prompt hooks recorded, kept so a transcript read at the
 // session's end skips them (catchUp): at most this many, newest last. Past
 // it (or for a chat begun before the record existed) the transcript is not
@@ -362,6 +416,8 @@ export class HookMemory {
     // that gave resolveSettings no `client` ('idle' is no tool).
     if (!settings.client && host !== 'idle') settings.client = clientId(host);
     this.queue = new DiskQueue(settings, log);
+    this.reserve = path.join(settings.stateDir, 'capture.reserve');
+    this.acquire = (file, options) => withSpace(this.reserve, () => tryLock(file, options));
     this.sessionsDir = path.join(settings.stateDir, 'sessions');
     // A session belongs to one user of one store.
     this.user = this.queue.owner;
@@ -375,9 +431,8 @@ export class HookMemory {
     pruneForgotten(env, settings);
   }
 
-  // The waiting flusher of this service saves the idle chats of every owner
-  // registered here with the same credential: it reads who they are and
-  // their own settings from here (never the token: only a hash of it).
+  // A waiter reads each owner's settings and the hash of its credential here.
+  // The store's own credential may change before the chat goes idle.
   registerOwner() {
     const record = { version: 2, url: this.settings.url, userId: this.settings.userId, credential: this.queue.credential, settings: publicSettings(this.settings) };
     try {
@@ -419,12 +474,12 @@ export class HookMemory {
         this.idleSessions.delete(sessionId);
       } else {
         state.updated = Date.now();
-        writeWords(this.settings, file, state);
+        withSpace(this.reserve, () => writeWords(this.settings, file, state));
         if (waitsIdle(state)) this.idleSessions.add(sessionId); else this.idleSessions.delete(sessionId);
       }
       ends.splice(0, late);
       return result;
-    }, { timeoutMs: lockMs, staleMs: SESSION_LOCK_STALE_MS });
+    }, { timeoutMs: lockMs, staleMs: SESSION_LOCK_STALE_MS, acquire: this.acquire });
   }
 
   // Jobs the queue folder did not take stay with a chat until it does.
@@ -476,12 +531,16 @@ export class HookMemory {
 
   // The last message, for a later "forget what I just said", sealed. Off can
   // read no sealed text: `lastSafe` tells it whether this one held privacy data.
-  keepLast(state, sessionId, stored) {
+  keepLast(state, sessionId, stored, readKey = null) {
+    delete state.lastReadKey;
     if (!stored) return;
     const last = headOf(stored, LAST_USER_CHARS);
     const chat = JSON.stringify([this.user, sessionId]);
     state.lastUser = sealContext(this.settings.stateDir, chat, last);
     state.lastSafe = redactText(last).text === last;
+    if (readKey && hasMark(last) && onThisComputer(this.settings.url)) {
+      state.lastReadKey = readKey;
+    }
   }
 
   // Close the open turn of a state; returns jobs when a batch is due.
@@ -612,6 +671,13 @@ export class HookMemory {
     return this.settings.localService && pauseEpoch(lifecycleDir(this.env), { env: this.env, release: SERVICE_RELEASE });
   }
 
+  // A direct host warning contains no message, model instructions or service details.
+  recallNotice(kind) {
+    if (kind !== 'unavailable') return null;
+    return CAPTURE_NOTICES[this.captureLanguage()]?.unavailable
+      ?? 'QuoteMem could not check memory for this message.';
+  }
+
   captureLanguage() {
     const locale = this.env.LC_ALL || this.env.LC_MESSAGES || this.env.LANG || Intl.DateTimeFormat().resolvedOptions().locale;
     const language = locale.split('.')[0].replace('_', '-').split('-')[0].toLowerCase();
@@ -710,9 +776,11 @@ export class HookMemory {
 
   /**
    * The user sent a message.
-   * @param {{session: string, turn?: string|number|null, text: string, time?: any}} input -
+   * @param {{session: string, turn?: string|number|null, text: string, time?: any,
+   *   publish?: Function}} input -
    *   `turn` is the host's id of this turn: the same text again with it is recorded once, and
    *   another text is one more message of that turn while it runs.
+   *   A file-backed host returns true from synchronous `publish` once it has written the note.
    * @returns {Promise<{context: string|null, kind: string|null, ids?: string[],
    *   forgets?: object[], receipts?: object[]}>}
    *   `kind`: `recall`, `forget`, `unavailable`, `waiting`, `setup`,
@@ -726,13 +794,16 @@ export class HookMemory {
    *   forget, is lost, as this computer took no file. `saving`: just the once-per-context
    *   instruction for a model without the MCP server's instructions.
    */
-  async prompt({ session, turn = null, text, time, notice = true }) {
+  async prompt({ session, turn = null, text, time, notice = true, publish }) {
     const started = Date.now();
+    if (this.settings.captureEvery > 0) reserveSpace(this.reserve);
     const advice = NEW_SESSION[this.settings.client?.split('/')[0] ?? this.host];
     let warn = false;
     const receipts = [];
+    const delivery = publish && { ids: new Set(), publish };
     const result = await this.promptTurn({
-      session, turn, text, time, started, receipts, onHistoryNotice: () => { warn = true; },
+      session, turn, text, time, started, receipts, delivery,
+      onHistoryNotice: () => { warn = true; },
     });
     this.log.debug('prompt', { ms: Date.now() - started });
     const stopped = notice ? await this.captureNotice(session) : null;
@@ -743,18 +814,25 @@ export class HookMemory {
     // old messages (history.mjs): say so once. Counts only, never the text.
     const missed = nativeHistory ? null : await takeUncheckedNotice(this.settings);
     const unchecked = missed && (missed.unchecked || missed.stale) ? uncheckedNote(missed) : null;
-    const notices = [stopped, hint, unchecked].filter(Boolean);
+    // The failed start may have finished between turns, even when recall is on hold.
+    const reason = !result.context && !stopped
+      && storeRefusal(this.settings.localService, this.env);
+    const refusal = reason
+      ? await this.setupNoteOnce(this.sessionId(session), 'schema_mismatch', reason) : null;
+    const notices = [stopped, refusal, hint, unchecked].filter(Boolean);
     const context = notices.length === 0 ? result.context : (
       result.context?.startsWith(FORGET_HEADER) ? [result.context, ...notices] : [...notices, result.context]
     ).filter(Boolean).join('\n\n');
-    return {
+    const answer = {
       ...result, context, ...(history ? { notice: history } : {}),
       ...(receipts.length ? { receipts } : {}),
     };
+    if (delivery) await this.publishNotes(answer, delivery);
+    return answer;
   }
 
   async promptTurn({ session, turn = null, text, time, started = Date.now(),
-    receipts = [], onHistoryNotice }) {
+    receipts = [], delivery, onHistoryNotice }) {
     const none = { context: null, kind: null };
     let earlier = null;
     // The note for a turn that an error stops, and its kind, by how far the turn came: until
@@ -848,7 +926,7 @@ export class HookMemory {
           if ((!Array.isArray(state.seen) && state.prompts > 1) || (state.seen?.length ?? 0) >= MAX_SEEN) state.seenBlind = true;
           state.seen = [...(Array.isArray(state.seen) ? state.seen : []), head].slice(-MAX_SEEN);
         }
-        this.keepLast(state, sessionId, stored);
+        this.keepLast(state, sessionId, stored, reading?.body.turn_key);
         // A chat that names a password, a key, a token or a code gives no
         // recent message to recall for a while (recent.mjs): its next words
         // may hold the value.
@@ -885,11 +963,11 @@ export class HookMemory {
       // without recall.
       const held = !outcome.duplicate && Boolean(recallQuery(this.settings, raw)) && await this.forgetHeld();
       const finished = outcome.duplicate ? []
-        : await this.finishedForgets(sessionId, onHistoryNotice, receipts);
+        : await this.finishedForgets(sessionId, onHistoryNotice, receipts, delivery);
       const unsure = finished.includes(forgetUnsureNote({ earlier: true }));
-      const updates = outcome.duplicate ? [] : [
-        ...finished, ...await this.chatForgets(unsure, receipts),
-      ];
+      if (delivery && !outcome.duplicate) delivery.batch = { unsure };
+      const updates = outcome.duplicate || delivery ? finished
+        : [...finished, ...await this.chatForgets(unsure, receipts)];
       if (updates.length > 0) earlier = updates.join('\n');
       // A new session (its first NEW_SESSION_MS): the unsent turns of this
       // user's other sessions idle for OTHER_IDLE_MS go now (a chat closed
@@ -1015,7 +1093,7 @@ export class HookMemory {
         await this.queueSessions({ all: true, except: sessionId });
         const result = await this.forget(sessionId, statements,
           started + this.settings.forgetTimeoutMs,
-          { at: saidAt, readTurnKey: reading.body.turn_key, turnKey, saved, receipts });
+          { at: saidAt, readTurnKey: reading.body.turn_key, turnKey, saved, receipts, delivery });
         stopped = { kind: result.kind, note: () => result.context };
         if (NEW_SESSION[this.settings.client?.split('/')[0] ?? this.host] && result.forgets?.some((item) => item.status === 'forgotten')) {
           await this.update(sessionId, (state) => { state.historyNotice = true; });
@@ -1128,12 +1206,53 @@ export class HookMemory {
   // Run fn on the list of pending forgets under its lock, and save the list.
   async withForgets(fn) {
     return withLock(`${this.forgetsFile}.lock`, async () => {
-      const list = readJson(this.forgetsFile)?.items;
+      const list = readJson(this.forgetsFile, { busyThrows: true })?.items;
       const items = Array.isArray(list) ? list : [];
       const result = await fn(items);
-      writeFileAtomic(this.forgetsFile, JSON.stringify({ version: 1, items: items.slice(-MAX_PENDING_FORGETS) }));
+      if (items.length > 0) {
+        const text = JSON.stringify({ version: 1, items: items.slice(-MAX_PENDING_FORGETS) });
+        withSpace(this.reserve, () => writeFileAtomic(this.forgetsFile, text));
+      } else removeFile(this.forgetsFile);
       return result;
-    }, { timeoutMs: SESSION_LOCK_WAIT_MS, staleMs: SESSION_LOCK_STALE_MS });
+    }, { timeoutMs: SESSION_LOCK_WAIT_MS, staleMs: SESSION_LOCK_STALE_MS, acquire: this.acquire });
+  }
+
+  // Retire only the receipts that this host wrote. No lock spans a service call.
+  async publishNotes(answer, { ids, batch, publish, publisher }) {
+    let written;
+    if (batch) {
+      try {
+        await this.queue.takeChatForgets((out) => {
+          const items = out.filter((item) => !batch.unsure || item.status !== 'not_done');
+          if (items.length > 0) {
+            const note = chatForgetNote(items, { keepsTranscript: this.keepsTranscript });
+            answer.context = [note, answer.context].filter(Boolean).join('\n');
+            answer.kind ??= 'forget';
+            const before = items.map((item) => receipt(item, true));
+            answer.receipts = [...before, ...(answer.receipts ?? [])];
+          }
+          written = publish(answer);
+          return written;
+        });
+      } catch (error) {
+        this.log.warnOnce('chat-forgets', { code: errKind(error) });
+      }
+    }
+    written ??= publish(answer);
+    if (publisher) {
+      try {
+        await this.withForgets((items) => {
+          const left = items.filter((item) => {
+            if (item.publisher?.nonce !== publisher.nonce) return true;
+            delete item.publisher;
+            return !written || (item.requestId && !ids.has(item.requestId));
+          });
+          items.splice(0, items.length, ...left);
+        });
+      } catch (error) {
+        this.log.warnOnce('forgets', { code: errKind(error) });
+      }
+    }
   }
 
   // What the service's in-chat forget did while storing this user's batches
@@ -1161,16 +1280,22 @@ export class HookMemory {
   // success (plainForgetDone) is told only in the session that asked for it
   // (`sessionId` here): another session says nothing of it, and it waits for
   // that session's next prompt until the age limit.
-  async finishedForgets(sessionId, notice, receipts = []) {
+  async finishedForgets(sessionId, notice, receipts = [], delivery) {
     if (!fs.existsSync(this.forgetsFile)) return [];
     try {
       const pending = [];
+      const ready = [];
       const shown = await this.withForgets((items) => {
         const notes = [];
         const left = [];
         const work = [...items];
         while (work.length > 0) {
           const item = work.shift();
+          const owner = item?.publisher;
+          if (owner && !ownerGone(owner, owner.pid, item.at, { quietMs: 20_000 })) {
+            left.push(item);
+            continue;
+          }
           const result = item?.requestId ? this.queue.result(item.requestId) : null;
           // A background read (queueRead): what it found is followed as the
           // forgets it queued; a message it found no request in, or that is
@@ -1192,14 +1317,21 @@ export class HookMemory {
             settle();
             continue;
           }
-          const unclear = item?.ended ? () => forgetEndedNote(item.ended)
-            : { unsure: forgetUnsureNote, lost: forgetUnreadNote }[result?.status];
+          const status = item.ended ?? item.summary ?? result?.status;
+          const unclear = item.ended ? () => forgetEndedNote(item.ended)
+            : { unsure: forgetUnsureNote, lost: forgetUnreadNote }[status];
           if (unclear) {
             if (!item.session || item.session === sessionId) {
               const note = unclear({ earlier: true });
               if (!notes.includes(note)) {
                 notes.push(note);
-                pending.push(receipt(item.ended ? { status: item.ended } : result, true));
+                pending.push(receipt(result ?? { status }, true));
+                if (delivery) {
+                  const summary = item.ended ? { ended: status } : { summary: status };
+                  left.push({
+                    ...summary, session: item.session, at: item.at, publisher: claimNote(delivery),
+                  });
+                }
               }
               settle();
             } else if (Date.now() - (item.at ?? 0) < forgetKeepMs(this.settings)) {
@@ -1219,12 +1351,18 @@ export class HookMemory {
           if (item.session === sessionId && result.status === 'forgotten') notice?.();
           pending.push(receipt(result, true));
           notes.push(forgetNote('', result, { earlier: true, keepsTranscript: this.keepsTranscript }));
+          if (delivery) {
+            item.publisher = claimNote(delivery);
+            left.push(item);
+            ready.push(item.requestId);
+          }
           this.queue.markResultRead(item.requestId);
         }
         items.splice(0, items.length, ...left);
         return notes;
       });
       receipts.push(...pending);
+      for (const id of ready) delivery.ids.add(id);
       return shown;
     } catch (error) {
       this.log.warnOnce('forgets', { code: errKind(error) });
@@ -1280,9 +1418,15 @@ export class HookMemory {
 
   // What the service is asked to read of a message (forgetReadBody), under a key of this message
   // and its Add: some hosts repeat turn ids. `ref`: the shown list it comes after.
-  readBody(state, sessionId, raw, ref) {
-    const previous = openContext(this.settings.stateDir, JSON.stringify([this.user, sessionId]), state?.lastUser);
-    return forgetReadBody(this.settings, sessionId, randomBytes(16).toString('hex'), raw, previous, ref);
+  readBody(state, sessionId, raw, ref, turnKey = randomBytes(16).toString('hex')) {
+    const chat = JSON.stringify([this.user, sessionId]);
+    const previous = openContext(this.settings.stateDir, chat, state?.lastUser);
+    const body = forgetReadBody(this.settings, sessionId, turnKey, raw, previous, ref);
+    if (body?.previous && hasMark(body.previous) && onThisComputer(this.settings.url)) {
+      // An unread message has no value to recover from an earlier matching mark.
+      body.previous_turn_key = state?.lastReadKey ?? '';
+    }
+    return body;
   }
 
   // The note for what is lost when the files refuse a message, null when nothing is: words worth
@@ -1337,24 +1481,29 @@ export class HookMemory {
       .map(({ id, body, typed, saidAt, alone }) => ({ kind: 'forget', read: true, request_id: id, body, ...sealTyped(this.settings, id, typed), saidAt, ...(alone ? { alone } : {}), inChat: true, quiet: true, url: this.settings.url, created: Date.now(), attempts: 0, nextAt: 0 }));
   }
 
-  // The next prompt of this user reports what the queued reads came to.
-  async followReads(sessionId, readings) {
-    if (readings.length === 0) return;
+  // Keep only the IDs until their notes reach the host.
+  async followForgets(sessionId, ids, delivery) {
+    if (ids.length === 0) return;
     try {
       await this.withForgets((items) => {
-        for (const { id } of readings) {
-          if (!items.some((known) => known.requestId === id)) items.push({ requestId: id, session: sessionId, at: Date.now() });
+        for (const requestId of ids) {
+          if (!items.some((known) => known.requestId === requestId)) {
+            items.push({
+              requestId, session: sessionId, at: Date.now(),
+              ...(delivery ? { publisher: claimNote(delivery) } : {}),
+            });
+          }
         }
       });
-    } catch {
-      // without the entry, what a read finds is only logged
+    } catch (error) {
+      this.log.warnOnce('forgets', { code: errKind(error) });
     }
   }
 
   // A message the service has not read (in time): read in the background.
   async queueRead(sessionId, reading) {
     await this.enqueueHeld(sessionId, this.readJobs([reading]));
-    await this.followReads(sessionId, [reading]);
+    await this.followForgets(sessionId, [reading.id]);
     this.flush();
   }
 
@@ -1365,9 +1514,14 @@ export class HookMemory {
   // its turn is stored (`inChat`), so a forget waits only briefly for the
   // saved batches before it. `saved`: an Add will hold the message. The note
   // says of the requests that the files refuse whether that Add brings them.
-  async forget(sessionId, statements, deadline, { at, readTurnKey, turnKey, saved, receipts }) {
+  async forget(sessionId, statements, deadline, {
+    at, readTurnKey, turnKey, saved, receipts, delivery,
+  }) {
     const forgets = [];
     let refused = null;
+    if (delivery) {
+      await this.followForgets(sessionId, statements.map(({ body }) => body.request_id), delivery);
+    }
     for (const { statement, body, refersBack = false } of statements) {
       if (!body.request_key) noteForgetTime(this.env, this.settings, at);
       if (!this.queue.result(body.request_id) && !this.queue.has(body.request_id)) {
@@ -1408,21 +1562,15 @@ export class HookMemory {
         }));
         receipts.push(receipt(outcome));
       }
-      if (result) this.queue.markResultRead(item.requestId);
+      if (result) {
+        this.queue.markResultRead(item.requestId);
+        delivery?.ids.add(item.requestId);
+      }
       this.log.debug('forget', { count: forgets.length });
     }
-    const pending = forgets.filter((item) => item.status === 'pending');
-    if (pending.length > 0) {
-      try {
-        await this.withForgets((items) => {
-          for (const item of pending) {
-            // No words of the request are kept: its later note names none.
-            if (!items.some((known) => known.requestId === item.requestId)) items.push({ requestId: item.requestId, session: sessionId, at: Date.now() });
-          }
-        });
-      } catch {
-        // without the entry, a forget that fails later is only logged
-      }
+    if (!delivery) {
+      const pending = forgets.filter((item) => item.status === 'pending');
+      await this.followForgets(sessionId, pending.map((item) => item.requestId));
     }
     if (refused) {
       receipts.push(receipt({ status: saved ? 'queued' : 'unsaved' }));
@@ -1794,8 +1942,8 @@ export class HookMemory {
           const raw = turn.user.text;
           const stored = this.stored(raw.trim());
           if (this.unsaved(stored)) {
-            const previous = number > 1 ? openContext(this.settings.stateDir, JSON.stringify([this.user, sessionId]), state.lastUser) : '';
-            const body = forgetReadBody(this.settings, sessionId, `transcript:${number}`, raw, previous);
+            const body = this.readBody(number > 1 ? state : null, sessionId, raw, null,
+              `transcript:${number}`);
             if (body) {
               const reading = { id: readRequestId(sessionId, body.turn_key, body.text), body, typed: typedRead(this.settings, body, raw), saidAt: timeOf(turn.user.time ?? now), alone: true };
               readings.push(reading);
@@ -1821,7 +1969,7 @@ export class HookMemory {
         state.transcript = { ...next, capture };
         return count;
       });
-      await this.followReads(sessionId, readings);
+      await this.followForgets(sessionId, readings.map(({ id }) => id));
       this.flush();
       return queued;
     } catch (error) {
@@ -1879,6 +2027,7 @@ export class HookMemory {
     // A closed chat needs the sequence and recall memo, not the last
     // prompt used to resolve "forget what I just said" within a turn.
     delete state.lastUser;
+    delete state.lastReadKey;
     state.ended = Date.now();
     return out;
   }
@@ -1894,7 +2043,7 @@ export class HookMemory {
     const file = this.fileOf(sessionId);
     let handle = null;
     try {
-      handle = tryLock(wordsLock(file), { staleMs: SESSION_LOCK_STALE_MS });
+      handle = this.acquire(wordsLock(file), { staleMs: SESSION_LOCK_STALE_MS });
       if (!handle) return 0;
       const state = readJson(file);
       if (!state) return 0;
@@ -1903,7 +2052,7 @@ export class HookMemory {
       this.enqueue(jobs);
       this.keepUnqueued(state);
       state.updated = Date.now();
-      writeWords(this.settings, file, state);
+      withSpace(this.reserve, () => writeWords(this.settings, file, state));
       return jobs.length;
     } catch (error) {
       this.log.warnOnce('end', { code: errKind(error) });
@@ -2244,27 +2393,23 @@ export async function runIdleWaiter(settings, log, {
   signal, env = process.env, extraLifeMs = IDLE_EXTRA_LIFE_MS
 } = {}) {
   const started = Date.now();
-  const memory = new HookMemory({ settings, log, host: 'idle', env, idleWait: true });
+  // A delayed launch must not publish its settings over the current hook's.
+  const memory = new HookMemory({ settings, log, host: 'idle', env });
   // This process sends what it queues.
   memory.flush = () => false;
   const others = new Map();
-  // The flusher's credential tells which owners it may serve.
-  const { credential } = memory.queue;
   if (!settings.token && settings.localService) settings.token = serviceToken(env, settings.localService);
-  // The owners whose idle chats this flusher keeps, with the sessions of the
-  // state folder read once: its own, and every owner of the same service and
-  // credential registered in this state folder (owner.json) with the idle
-  // rule on and a session in use, each with its own settings. An owner
-  // registered long ago with no session left is unregistered.
+  // Read the sessions once per wake. Each owner keeps its registered idle rule.
   const owners = () => {
     const sessions = readSessions(memory.sessionsDir);
     const users = new Set(sessions.map(({ data }) => data.user));
-    const list = [memory];
+    const list = [];
+    let registered = false;
     const dir = path.join(settings.stateDir, 'owners');
     let names = [];
     try { names = fs.readdirSync(dir); } catch { /* none yet */ }
     for (const name of names) {
-      if (name === memory.queue.owner || !/^[0-9a-f]{16}$/.test(name)) continue;
+      if (!/^[0-9a-f]{16}$/.test(name)) continue;
       const file = path.join(dir, name, 'owner.json');
       if (!users.has(name)) {
         try {
@@ -2279,12 +2424,17 @@ export async function runIdleWaiter(settings, log, {
         continue;
       }
       const data = readJson(file);
+      if (name === memory.queue.owner && data) registered = true;
       const own = data?.settings;
       if (data?.version !== 2 || typeof data.userId !== 'string' || !own
         || ownerKey(data.url, data.userId, own.store) !== name
         || ownerKey(settings.url, data.userId, settings.store) !== name) continue;
-      if (data.credential !== credential || own.url !== data.url
-        || own.userId !== data.userId || own.stateDir !== settings.stateDir) continue;
+      if (own.url !== data.url || own.userId !== data.userId
+        || own.stateDir !== settings.stateDir) continue;
+      // The store can create or replace its token after a hook registers.
+      const sameStore = own.store && own.store === settings.store
+        && own.localService?.followsStore && settings.localService?.followsStore;
+      if (!sameStore && data.credential !== memory.queue.credential) continue;
       if (!(own.idleFlushMs > 0) || !(own.captureEvery > 0)) continue;
       const text = JSON.stringify(own);
       let other = others.get(name);
@@ -2298,6 +2448,8 @@ export async function runIdleWaiter(settings, log, {
       }
       list.push(other);
     }
+    // A hook without room to register can still save its own turns.
+    if (!registered && users.has(memory.user)) list.push(memory);
     return { list, sessions };
   };
   const dueOf = ({ list, sessions }) => {

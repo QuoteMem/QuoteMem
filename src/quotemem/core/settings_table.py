@@ -603,6 +603,10 @@ _SETTINGS: Final = (
             doc="The time a Search of the interactive profile may take.",
             values=_REQUEST_SECONDS, default="2.5", flag="--search-deadline-seconds",
             used_with=(("search_profile", "interactive"),)),
+    Setting(name="search_embedding_seconds", label="wait for a query vector (seconds)",
+            doc="Wait for a query vector.",
+            values=_REQUEST_SECONDS, default="1.5", flag="--search-embedding-seconds",
+            used_with=(("search_profile", "interactive"),)),
     Setting(name="host_base_url", label="host's chat address", group="host", earlier="waiting",
             doc="The address of the desktop program's chat service, on this computer.",
             values=_ADDRESS, variables=("QUOTEMEM_HOST_BASE_URL",), otherwise="none"),
@@ -750,7 +754,7 @@ INTERNAL: Final = frozenset({
         "CODEX_BIN", "FLUSHER_SETTINGS", "IDLE_LOCK", "LAUNCH", "LAUNCHER", "PHOTO3D_HELPER",
         "PLUGIN_OPTION_TOKEN", "PLUGIN_OPTION_URL", "PLUGIN_OPTION_USER_ID", "SECRET",
         "SESSION_DIGEST", "SETUP_WINPTY", "STARTED_DIRECTLY", "START_PID",
-        "STOP_PID", "STOP_SINCE", "TEST_LAUNCH_HOLD", "TEST_PROFILE_GUARD", "TOKEN_PATH",
+        "STOP_PID", "STOP_SINCE", "TEST_LAUNCH_HOLD", "TOKEN_PATH",
         "UNINSTALL_PID", "UNINSTALL_ROOT", "WORKER_EPOCH", "WORKER_ID")),
 })
 """What our own programs hand each other, and what only their tests set."""

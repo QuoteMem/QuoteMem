@@ -265,13 +265,15 @@ PLUGIN_FILES: Final[tuple[str, ...]] = (
     "sessions/<id>.json", "folders/<id>.json", "results/<id>.json", "queue/<job>.json",
     "config.json", "direct-start.json", "forgets.json.lock", "hooks.json", "hooks.v1.json",
     "secrets.json", "off.json", "left-out.json", "left-out-told.json",
+    "context.lock", "keep-<id>.json", "keep-<id>.json.ready", "off-<id>.json",
     "service.json", "service.lock", "runtime.json", "bundle.json",
     "capture-loss.json", "capture-retention.lock", "lifecycle.json", "lifecycle.lock",
-    "user-scope.json",
+    "user-scope.json", "workspace/workspace.json",
     "history-ranges.json", "history-ranges.lock", "history-ranges.d/<id>.json",
 )
 """Local plugin state. The desktop runtime and bundle records hold paths and versions.
 
+Plugins read the workspace manifest for the database ID of their queue.
 Even a whole-user forget leaves the capture loss notice's pause ID and the installation's
 lifecycle controls alone. Neither holds a message. Desktop uninstall keeps that ID and
 writes a paused, uninstalled lifecycle record so old hooks cannot restart the service.

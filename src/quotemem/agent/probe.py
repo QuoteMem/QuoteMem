@@ -184,12 +184,16 @@ _MODEL_SHOWN = 80
 
 
 def _mismatch(
-    part: Part, endpoint: ChatEndpoint | EmbeddingEndpoint, reported: object,
+    routes: ProviderRoutes, part: Part, endpoint: ChatEndpoint | EmbeddingEndpoint,
+    reported: object,
 ) -> ProbeResult:
+    def label(text: str) -> str:
+        return routes.model_label(without_keys(text, endpoint.api_key))
+
     prefix = _SETTINGS[part]
-    shown = reported[:_MODEL_SHOWN] if isinstance(reported, str) and reported else "no model"
+    shown = label(reported)[:_MODEL_SHOWN] if isinstance(reported, str) and reported else "no model"
     if endpoint.model_pattern is not None:
-        pattern = without_keys(endpoint.model_pattern.pattern, endpoint.api_key)
+        pattern = label(endpoint.model_pattern.pattern)
         shown_pattern = "".join(c if c.isprintable() else ascii(c)[1:-1] for c in pattern)
         return replace(_failed(
             part, "model_mismatch",
@@ -198,7 +202,7 @@ def _mismatch(
         ), pattern=shown_pattern)
     return _failed(
         part, "model_mismatch",
-        f"The {part} reply names {shown!r}, not the configured {endpoint.model!r}; set "
+        f"The {part} reply names {shown!r}, not the configured {label(endpoint.model)!r}; set "
         f"{prefix}_MODEL to the served model, or {prefix}_MODEL_PATTERN to a pattern "
         "that matches both",
     )
@@ -275,7 +279,7 @@ def probe_embedding(client: httpx.Client, routes: ProviderRoutes) -> ProbeResult
     if routes.health.count("embedding", "model_mismatch") > mismatches or (
         raw.get("model") != EMBEDDING_MODEL
     ):
-        return _mismatch("embedding", routes.embedding, raw.get("model"))
+        return _mismatch(routes, "embedding", routes.embedding, raw.get("model"))
     values = cast(list[object], vector)
     if len(values) > routes.dimensions:
         way = (f"create the store with --embedding-dimensions {LARGEST_STORE}"
@@ -340,7 +344,7 @@ def probe_chat(client: httpx.Client, routes: ProviderRoutes, *, judge: bool = Fa
         if endpoint.managed:
             return ProbeResult(False, "chat", "model_mismatch",
                                "Check QUOTEMEM_HOST_MODEL and QUOTEMEM_HOST_MODEL_PATTERN")
-        return _mismatch(part, endpoint, reported)
+        return _mismatch(routes, part, endpoint, reported)
     return ProbeResult(True, "chat", resolved_model=cast(str, reported))
 
 

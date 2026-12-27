@@ -46,6 +46,7 @@ from quotemem.core.run_inputs import (
     FinalizeBusinessKeyV1,
     MemoryRetireV1,
     MessagesRequestPayloadV1,
+    PersonChangeV1,
     PolicyBootstrapKeyV1,
     PublishCommitSeedV1,
     RemoveKeptV1,
@@ -130,6 +131,7 @@ class CanonicalRunAdmission(StrictModel):
         | EntityCreateV1
         | EntitySetTypeV1
         | MemoryRetireV1
+        | PersonChangeV1
         | RemoveKeptV1
         | PublishCommitSeedV1
         | JudgmentAdmissionSeedV1
@@ -222,7 +224,7 @@ class CanonicalRunAdmission(StrictModel):
             if (
                 not isinstance(key, EntityUpdateKeyV1)
                 or not isinstance(payload, EntityCreateV1 | EntitySetTypeV1 | MemoryRetireV1
-                                      | RemoveKeptV1)
+                                      | PersonChangeV1 | RemoveKeptV1)
                 or key.request_id != payload.request_id
                 or not scoped
                 or self.target_kind != "scope"
@@ -420,6 +422,15 @@ def source_labels_family(
     return _family_identity({
         "scope_kind": exact.scope_kind, "scope_id": exact.scope_id,
         "principal_id": principal_id, "business_key": source_labels_business_key(selected),
+    })
+
+
+def entity_update_family(scope: ScopeV1, principal_id: str, request_id: str) -> str:
+    """Locate an SDK update by the caller and request that admitted it."""
+    key = EntityUpdateKeyV1(request_id=request_id)
+    return _family_identity({
+        "scope_kind": scope.scope_kind, "scope_id": scope.scope_id,
+        "principal_id": principal_id, "business_key": key.model_dump(mode="json"),
     })
 
 

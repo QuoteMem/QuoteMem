@@ -150,6 +150,11 @@ class PrivacyResidualScanner:
         """How many findings this scan reported so far."""
         return self._reports
 
+    @property
+    def remaining_identities(self) -> int:
+        """The identity budget still available to cover unchanged direct bodies."""
+        return self._limit - len(self._tracked)
+
     def _reject(self, message: str) -> Never:
         self._failed = True
         raise QuoteMemError("closure_incomplete", message)

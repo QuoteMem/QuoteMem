@@ -33,7 +33,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-import { removeDirectory, removeFile } from '../core/files.mjs';
+import { removeDirectory, removeFile, writableFolder } from '../core/files.mjs';
 import { BUNDLE_FILE, DEFAULT_PORT, bundledRuntime, recordedRuntime, resumeService } from '../core/autostart.mjs';
 import { nodePath } from '../codex/install.mjs';
 import { nativeMarkers } from '../core/native.mjs';
@@ -484,7 +484,25 @@ async function cmdDoctor(args) {
   if (process.env.QUOTEMEM_TOKEN || process.env.QUOTEMEM_HTTP_AUTH_SECRET) {
     line(null, 'the token is exported in this shell: an agent started from it hands it to its own shell tool, where the model can print it; unset it, and leave the token in its file');
   }
-  for (const [good, text] of await doctorLines(env, settings)) line(good, text);
+  const setup = await doctorLines(env, settings);
+  for (const [good, text] of setup) line(good, text);
+  const refused = setup.some(([, , code]) => code === 'schema_mismatch');
+  const data = settings.localService?.dataDir;
+  if (data && !refused) {
+    const state = path.join(data, 'rebuild', 'state.json');
+    if (fs.existsSync(state)) {
+      try {
+        const missed = JSON.parse(fs.readFileSync(state, 'utf8')).missed_people;
+        if (missed?.length) {
+          const noun = missed.length === 1 ? 'decision' : 'decisions';
+          line(null, `Rebuild could not apply ${missed.length} person ${noun}.`);
+          await cmdService('memories', ['--data-dir', data, '--missed-people']);
+        }
+      } catch {
+        line(false, 'Could not read the result of the last rebuild.');
+      }
+    }
+  }
   const ownerNote = { os: ' (the OS user name, the default in every agent; `npx quotemem setup` saves a name)', default: ' (no OS user name was found; `npx quotemem setup` saves a name)', setup: ' (saved by `npx quotemem setup`)' };
   line(!fileProblem, fileProblem ?? `memory owner (QUOTEMEM_USER_ID): ${settings.userId}${ownerNote[settings.userSource] ?? ''}`);
   line(null, 'Claude Code plugin options override the URL, token and memory name when set.');
@@ -502,7 +520,7 @@ async function cmdDoctor(args) {
   const folders = await import(pathToFileURL(integration('core', 'folders.mjs')).href);
   let used = [];
   let said = null;
-  if (settings.url) {
+  if (settings.url && !refused) {
     const http = await import(pathToFileURL(path.join(here, '..', 'core', 'http.mjs')).href);
     // A service on this computer is reached at one address (`localhost` is 127.0.0.1).
     const base = http.onThisComputer(settings.url) ? http.pinnedUrl(settings.url) : settings.url;
@@ -551,6 +569,7 @@ async function cmdDoctor(args) {
             + 'service and restart it, or set userScope to owner in OpenClaw.');
         }
         said = checked.data;
+        if (said?.store?.move_notice) line(null, said.store.move_notice);
         used = usedLines(said);
         for (const text of waitingLines(checked.data)) line(null, text);
         for (const [good, text] of scrubLines(checked.body)) line(good, text);
@@ -621,12 +640,9 @@ function scrubLines(body) {
  */
 function stateFolders(env, envFilePath, parseEnvFile, { servers, lines: findings }) {
   const home = homeDir(env);
-  const resolve = (dir) => (dir ? path.resolve(home, String(dir).replace(/^~(?=$|[\\/])/, home)) : null);
-  // Windows paths are compared without case (`C:\Data\qm` is `c:/data/qm/`).
-  const key = (dir) => {
-    const full = resolve(dir);
-    return full && process.platform === 'win32' ? full.toLowerCase() : full;
-  };
+  const key = (dir) => dir
+    ? writableFolder(path.resolve(home, String(dir).replace(/^~(?=$|[\\/])/, home)))
+    : null;
   const read = (file) => {
     try { return fs.readFileSync(file, 'utf8'); } catch { return null; }
   };

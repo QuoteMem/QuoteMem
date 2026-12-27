@@ -26,6 +26,11 @@ test('a command left at an earlier version is reported with its file and line', 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qm-versions-'));
   fs.mkdirSync(path.join(dir, 'integrations', 'dsh'), { recursive: true });
   fs.mkdirSync(path.join(dir, 'docs'));
+  fs.mkdirSync(path.join(dir, 'site', 'zh'), { recursive: true });
+  fs.mkdirSync(path.join(dir, 'packaging', 'windows'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'site', 'index.html'), '"softwareVersion": "9.9.9"');
+  fs.writeFileSync(path.join(dir, 'site', 'zh', 'index.html'), '"softwareVersion": "9.9.5"');
+  fs.writeFileSync(path.join(dir, 'packaging', 'windows', 'README.txt'), 'quotemem@9.9.6');
   fs.writeFileSync(path.join(dir, 'README.md'), 'uvx --from quotemem==9.9.9 quotemem serve\n');
   fs.writeFileSync(path.join(dir, 'integrations', 'dsh', 'README.md'), [
     'dsh plugin --profile quotemem add file:/path/to/quotemem-9.9.8.tgz',
@@ -36,6 +41,8 @@ test('a command left at an earlier version is reported with its file and line', 
   assert.deepEqual(docVersionProblems(dir, '9.9.9'), [
     'integrations/dsh/README.md:1 names quotemem 9.9.8, not 9.9.9',
     'integrations/dsh/README.md:2 names quotemem 9.9.7, not 9.9.9',
+    'packaging/windows/README.txt:1 names quotemem 9.9.6, not 9.9.9',
+    'site/zh/index.html:1 names quotemem 9.9.5, not 9.9.9',
   ]);
   fs.rmSync(dir, { recursive: true, force: true });
 });

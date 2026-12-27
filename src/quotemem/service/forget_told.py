@@ -7,6 +7,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from quotemem.core.entities import QuoteSpanV1
+from quotemem.core.relearn import witnessed
 from quotemem.core.run_inputs import MESSAGE_ROLE_USER
 
 
@@ -54,7 +55,7 @@ class Reach:
     def of_late_add(cls, rows: Iterable[Mapping[str, Any]], before: int) -> Reach:
         """A replayed request reaches only the older sources of the one Add in ``rows``."""
         return cls({row["object_id"]: row["byte_end"] for row in rows
-                    if row["ingested_at"] >= before and (
+                    if row["ingested_at"] >= before and (witnessed(row) or before) <= before and (
                         row["source_observed_at"] is None or row["source_observed_at"] < before)})
 
     @classmethod
@@ -74,6 +75,8 @@ class Reach:
         only: set[str] = set()
         others: list[Mapping[str, Any]] = []
         received: int | None = None
+        arrived: int | None = None
+        seen: int | None = None
         for row in rows:
             if (row["session_id"], row["request_id"]) == about:
                 only.add(row["object_id"])
@@ -83,13 +86,21 @@ class Reach:
             own.append(_Part(row["object_id"], row["ordinal"], row["byte_start"],
                              row["byte_end"], row["role"] == MESSAGE_ROLE_USER))
             received = min(row["ingested_commit_seq"], received or row["ingested_commit_seq"])
+            arrived = row["ingested_at"]
+            seen = witnessed(row)
         told: dict[str, int] = {}
         replies: set[str] = set()
         for row in others:
             date, stored = row["source_observed_at"], row["ingested_at"]
             date = stored if date is None else min(date, stored)
-            if date < before or date == before and (
-                    received is None or row["ingested_commit_seq"] < received):
+            first = received is None or row["ingested_commit_seq"] < received
+            earlier = date < before or date == before and first
+            # A lower bound orders only what had already arrived by that write.
+            if first and seen is not None and stored < seen:
+                earlier = True
+            if arrived is not None and (witnessed(row) or arrived) > arrived:
+                earlier = False
+            if earlier:
                 told[row["object_id"]] = row["byte_end"]
             elif row["role"] != MESSAGE_ROLE_USER:
                 replies.add(row["object_id"])

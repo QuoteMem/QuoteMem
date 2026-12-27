@@ -14,7 +14,7 @@ import { pathToFileURL } from 'node:url';
 
 import {
   CORE, DOWN_URL, HIT, ended, freePort, memoryLog, ownProcesses, sleep, stopChild, stopOwn,
-  tempDir, waitFor,
+  shortHome, tempDir, waitFor,
 } from './helpers.mjs';
 
 const auto = await import(pathToFileURL(path.join(CORE, 'autostart.mjs')).href);
@@ -23,6 +23,9 @@ const { resolveSettings } = configModule;
 const { resolveToken, serviceToken } = await import(pathToFileURL(path.join(CORE, 'token.mjs')).href);
 const { postJson } = await import(pathToFileURL(path.join(CORE, 'http.mjs')).href);
 const { HookMemory } = await import(pathToFileURL(path.join(CORE, 'hooks.mjs')).href);
+const { buildJobs } = await import(pathToFileURL(path.join(CORE, 'capture.mjs')).href);
+const { DiskQueue, runFlusher } = await import(
+  pathToFileURL(path.join(CORE, 'diskqueue.mjs')).href);
 const { MEMORY_OFF_HEADER, SETUP_HEADER, UNAVAILABLE_HEADER } = await import(pathToFileURL(path.join(CORE, 'format.mjs')).href);
 // What a user should never see in a reply when the service is down: the
 // notes the model relays name no command, variable, address or error code.
@@ -75,11 +78,21 @@ function freePid() {
 // plays the service on the port it was given: it writes its token to the
 // data folder and answers /health and /memory/search for that token only.
 const STUB_HIT = JSON.stringify({ data: [HIT('01JX0000000000000000000009', 'I live in Lisbon.', { score: 0.9 })] });
+const STORE_REASON = 'Store refused. See docs/service.md#start-fresh.';
 const STUB = `const crypto = require('node:crypto');
 const fs = require('node:fs');
 const http = require('node:http');
 const path = require('node:path');
 const args = process.argv.slice(2);
+const message = ${JSON.stringify(STORE_REASON)};
+if (args.includes('check')) {
+  const data = args[args.indexOf('--data-dir') + 1];
+  if (args[0] === '--offline' && args.includes('--store-only')
+      && fs.existsSync(path.join(data, 'workspace', 'memory.db'))) {
+    console.error(JSON.stringify({ status: 'failed', code: 'schema_mismatch', message }));
+  }
+  process.exit(1);
+}
 fs.appendFileSync(process.env.STUB_RECORD, JSON.stringify({ pid: process.pid, args, noProxy: process.env.NO_PROXY ?? null, settingsFile: process.env.QUOTEMEM_SETTINGS_FILE ?? null }) + '\\n');
 const port = args.includes('--port') ? Number(args[args.indexOf('--port') + 1]) : 28765;
 function serve() {
@@ -91,6 +104,12 @@ function serve() {
   }
   if (process.env.STUB_MODE === 'hang') { setInterval(() => {}, 1000); return; }
   const dataDir = process.env.QUOTEMEM_DATA_DIR;
+  if (process.env.STUB_MODE === 'old-store'
+      && fs.existsSync(path.join(dataDir, 'workspace', 'memory.db'))) {
+    const refusal = { status: 'failed', code: 'schema_mismatch', message, upgrade: message };
+    process.stderr.write(JSON.stringify(refusal) + '\\n', () => process.exit(1));
+    return;
+  }
   fs.mkdirSync(dataDir, { recursive: true });
   fs.writeFileSync(path.join(dataDir, 'token'), 'stub-service-token-77\\n', { mode: 0o600 });
   const opensAt = Date.now() + Number(process.env.STUB_OPENING_MS || 0);
@@ -438,15 +457,17 @@ test('no token and no setup: automatic memory stays off with a problem that name
   assert.equal(remote.localService, null);
 });
 
-test('set up but never started: no token is needed until the service creates one', () => {
+test('set up but never started: no token is needed until the service creates one', (t) => {
   const box = sandbox();
+  const disk = shortHome(t, box.home);
   const settings = resolveSettings({}, envOf(box, 8765), {});
   assert.equal(settings.problem, null);
   assert.equal(settings.token, '');
   assert.equal(settings.localService.autostart, true);
-  assert.equal(settings.localService.dataDir, box.dataDir, 'QUOTEMEM_DATA_DIR of service.env decides where the token is');
+  assert.equal(settings.localService.dataDir, path.join(disk, 'data'));
   fs.mkdirSync(box.dataDir, { recursive: true });
   fs.writeFileSync(path.join(box.dataDir, 'token'), 'later-token\n');
+  assert.equal(resolveSettings({}, envOf(box, 8765), {}).store, settings.store);
   assert.equal(serviceToken({ HOME: box.home, USERPROFILE: box.home }, settings.localService), 'later-token');
   // One token reader (token.mjs) for the started service too: its data folder
   // and service.env decide, not this environment's; QUOTEMEM_TOKEN_FILE and
@@ -593,6 +614,25 @@ test('setup saves one memory name for the service and every agent: the OS user n
   assert.match(bad.stderr, /--user is one line/);
 });
 
+test('setup keeps a memory name on one line for both readers', async () => {
+  const service = pathToFileURL(path.resolve(CORE, '..', 'cli', 'service.mjs'));
+  const { validUser } = await import(service.href);
+  for (const ch of ['\u0085', '\u2028', '\u2029']) {
+    assert.equal(validUser('Ana' + ch + 'Lee'), false);
+  }
+  for (const ch of ['á', '\u00a0', '🌳']) assert.equal(validUser('Ana' + ch + 'Lee'), true);
+});
+
+test('setup counts Unicode memory names in code points', async () => {
+  const service = pathToFileURL(path.resolve(CORE, '..', 'cli', 'service.mjs'));
+  const { validUser } = await import(service.href);
+  for (const letter of ['\u{10400}', 'π', 'a']) {
+    const limit = letter.repeat(configModule.MAX_ID_CHARS);
+    assert.equal(validUser(limit), true);
+    assert.equal(validUser(limit + letter), false);
+  }
+});
+
 test('setup saves no dataset as the memory name: not from --user, an answer or an agent\'s own QUOTEMEM_USER_ID', () => {
   const box = sandbox({ setup: false });
   const env = { HOME: box.home, USERPROFILE: box.home, PATH: process.env.PATH, QUOTEMEM_CHAT_API_KEY: 'sk-chat-secret-AAAA' };
@@ -603,6 +643,11 @@ test('setup saves no dataset as the memory name: not from --user, an answer or a
     assert.equal(refused.status, 2, refused.stdout + refused.stderr);
     assert.match(refused.stderr, /dataset[^]*--user/, 'the reason, and what to give instead');
   }
+  for (const name of ['data\u3164set:Work', 'dataset\ufe0f:Work', 'data\u2800set:Work']) {
+    const refused = setup(['--yes', '--user', name]);
+    assert.equal(refused.status, 2, name);
+    assert.match(refused.stderr, /dataset[^]*--user/);
+  }
   for (const file of ['env', 'service.env']) assert.ok(!fs.existsSync(path.join(box.home, '.quotemem', file)), `${file} is not written`);
   const named = setup(['--yes', '--user', 'my dataset: Work'], agent);
   assert.equal(named.status, 0, named.stderr);
@@ -610,6 +655,15 @@ test('setup saves no dataset as the memory name: not from --user, an answer or a
     auto.readEnvFile(path.join(box.home, '.quotemem', 'service.env')).QUOTEMEM_USER_ID,
     'my dataset: Work');
 });
+
+function afterCheckNotice(result) {
+  const notice =
+    'Your provider may charge for checks. Embedding calibration may need extra calls.\n';
+  const parts = result.stdout.split(notice);
+  assert.equal(parts.length, 2);
+  assert.ok(/^Checking the keys?\.\.\. The first check downloads the service\.\n$/m.test(parts[0]));
+  return parts[1];
+}
 
 test('setup checks the settings through uvx with the saved file and sums the check up in a line or two, without printing keys', () => {
   const box = sandbox({ setup: false });
@@ -635,27 +689,35 @@ test('setup checks the settings through uvx with the saved file and sums the che
   const run = setup(custom);
   assert.equal(run.status, 0, run.stdout + run.stderr);
   assert.deepEqual(JSON.parse(fs.readFileSync(seen, 'utf8')), { args: ['--from', `quotemem==${auto.SERVICE_RELEASE}`, 'quotemem', 'check'], key: true });
-  assert.match(run.stdout, /^Checking the key \(one call to each model; the first check downloads the service\)\.\.\.\nKey works\. The memory service starts by itself when an agent needs it\.\n$/m);
+  assert.equal(afterCheckNotice(run),
+    'Key works. The memory service starts by itself when an agent needs it.\n');
   assert.doesNotMatch(run.stdout + run.stderr, /sk-chat-secret|Installed 61|"status"/, 'the key, uvx\'s lines and the report are not shown');
 
   // Failures: the model, the HTTP status and the provider's code, then one hint.
-  const lines = (result) => result.stdout.slice(result.stdout.indexOf('...\n') + 4);
   fs.writeFileSync(modeFile, 'arrearage');
   const arrears = setup(['--preset', 'default']);
   assert.equal(arrears.status, 1);
-  assert.equal(lines(arrears), 'Check failed: chat model, HTTP 400 Arrearage.\nThe Alibaba Cloud account is overdue: top it up, then run `quotemem check`.\n');
+  assert.equal(afterCheckNotice(arrears),
+    'Check failed: chat model, HTTP 400 Arrearage.\n' +
+    'The Alibaba Cloud account is overdue: top it up, then run `quotemem check`.\n');
   fs.writeFileSync(modeFile, 'refused');
   const refused = setup(['--preset', 'fast']);
   assert.equal(refused.status, 1);
-  assert.match(lines(refused), /^Check failed: embedding model, HTTP 401\.\nUse a Model Studio key \(bailian\.console\.aliyun\.com, China region\), not a DeepSeek key; run `quotemem setup` again\.\n$/);
+  assert.equal(afterCheckNotice(refused),
+    'Check failed: embedding model, HTTP 401.\n' +
+    'Use a Model Studio key (bailian.console.aliyun.com, China region), ' +
+    'not a DeepSeek key; run `quotemem setup` again.\n');
   fs.writeFileSync(modeFile, 'config');
   const config = setup(custom);
   assert.equal(config.status, 1);
-  assert.equal(lines(config), 'Check failed: schema_invalid.\nQUOTEMEM_EMBED_MODEL is required\n');
+  assert.equal(afterCheckNotice(config),
+    'Check failed: schema_invalid.\nQUOTEMEM_EMBED_MODEL is required\n');
   fs.writeFileSync(modeFile, 'crash');
   const crash = setup(custom);
   assert.equal(crash.status, 1);
-  assert.equal(lines(crash), 'Check failed: `quotemem check` exited with 4.\nRun `quotemem check` to see why; the settings are saved.\n');
+  assert.equal(afterCheckNotice(crash),
+    'Check failed: `quotemem check` exited with 4.\n' +
+    'Run `quotemem check` to see why; the settings are saved.\n');
   for (const result of [arrears, refused, config, crash]) assert.doesNotMatch(result.stdout + result.stderr, /sk-chat-secret|Traceback|Installed 61|"status"/);
   fs.rmSync(modeFile);
 
@@ -815,6 +877,135 @@ test('a service that refused its settings: the hooks tell the user once, and the
   } finally {
     child.kill();
   }
+});
+
+async function oldStore() {
+  const box = sandbox({ serviceEnv: { STUB_MODE: 'old-store' } });
+  const env = envOf(box, await freePort(), { QUOTEMEM_IDLE_FLUSH_MS: '0' });
+  const db = path.join(box.dataDir, 'workspace', 'memory.db');
+  fs.mkdirSync(path.dirname(db), { recursive: true });
+  fs.writeFileSync(db, 'old');
+  return { box, env, db };
+}
+
+test('doctor checks an existing store offline before a first start', async () => {
+  const { box, env } = await oldStore();
+  const run = await runNode([CLI, 'doctor'], env);
+  assert.equal(run.code, 1, run.out + run.err);
+  assert.equal(run.out.split(STORE_REASON).length, 2, run.out);
+  assert.doesNotMatch(run.out, /a plugin starts/);
+  assert.deepEqual(starts(box), []);
+});
+
+test('start and doctor give the store refusal once and accept a fresh folder', async () => {
+  const { box, env } = await oldStore();
+  for (const command of ['start', 'doctor']) {
+    const run = await runNode([CLI, command], env);
+    const text = run.out + run.err;
+    assert.equal(run.code, 1, text);
+    assert.equal(text.split(STORE_REASON).length, 2, text);
+  }
+  assert.equal(starts(box).length, 1);
+  fs.renameSync(box.dataDir, box.dataDir + '-old');
+  assert.equal(auto.startFailure(env), null);
+  try {
+    const run = await runNode([CLI, 'start'], env);
+    assert.equal(run.code, 0, run.out + run.err);
+    assert.equal(starts(box).length, 2);
+  } finally {
+    await auto.stopService(env);
+  }
+});
+
+for (const [name, writesLog] of [['start', true], ['open', false]]) {
+  test(`${name} checks the current store when the service record cannot be published`, async (t) => {
+    const { box, env } = await oldStore();
+    const cli = await import(pathToFileURL(path.resolve(CORE, '..', 'cli', 'open.mjs')).href);
+    const command = name === 'start' ? cli.cmdStart : cli.cmdOpen;
+    const paths = auto.servicePaths(env);
+    const rename = fs.renameSync;
+    let blocked = false;
+    t.mock.method(fs, 'renameSync', (from, to) => {
+      if (blocked && to === paths.lock) throw Object.assign(new Error('full'), { code: 'ENOSPC' });
+      return rename(from, to);
+    });
+    const autostart = (settings, full) => auto.ensureService(settings, {
+      env: full, retryAfterCrash: true, spawnFn(_command, _args, { logFile }) {
+        blocked = true;
+        if (writesLog) fs.appendFileSync(logFile, JSON.stringify({
+          status: 'failed', code: 'schema_mismatch', message: STORE_REASON,
+        }) + '\n');
+        return { started: true };
+      },
+    });
+    const run = async (launch) => {
+      const reports = [];
+      let text = '';
+      const output = { write(line) { text += line; } };
+      const exit = await command(env, {
+        release: auto.SERVICE_RELEASE, out: output, err: output, bundle: null,
+        report: (row) => reports.push(row), autostart: launch,
+      });
+      assert.equal(exit, 1);
+      assert.equal(reports.length, 1);
+      return [reports[0].code, text.split(STORE_REASON).length - 1];
+    };
+    const refused = await run(autostart);
+    assert.ok(blocked);
+    assert.equal(fs.existsSync(paths.lock), false);
+    if (!writesLog) {
+      fs.writeFileSync(paths.lock, JSON.stringify({ pid: freePid(), startedAt: Date.now() }));
+      assert.deepEqual(await run(() => ({ state: 'started' })), ['schema_mismatch', 1]);
+    }
+    fs.renameSync(box.dataDir, box.dataDir + '-old');
+    assert.deepEqual(await run(() => ({ state: 'failed' })), ['failed', 0]);
+    const direct = () => ({ state: 'schema_mismatch', reason: STORE_REASON });
+    assert.deepEqual(await run(direct), ['schema_mismatch', 1]);
+    assert.deepEqual(starts(box), []);
+    assert.deepEqual(refused, ['schema_mismatch', 1]);
+  });
+}
+
+test('plugins report an incompatible store and leave the waiting queue alone', async () => {
+  const { box, env, db } = await oldStore();
+  const settings = resolveSettings({}, env, {});
+  const log = memoryLog();
+  const queue = new DiskQueue(settings, log);
+  queue.enqueue(buildJobs(settings, 'one', 1, 1, [
+    { role: 'user', content: 'Je bois du thé. 我喝茶。', timestamp: Date.now() },
+  ]));
+  const [{ file }] = queue.entries();
+  const before = fs.readFileSync(file);
+  auto.resetAutostartMemo();
+  assert.equal(auto.ensureService(settings, { env }).state, 'started');
+  await waitFor(() => auto.startFailure(env) && !auto.serviceState(env).running,
+    LAUNCH_MS, 'the refused store');
+  const paths = auto.servicePaths(env);
+  const record = auto.serviceState(env).record;
+  record.startedAt -= 2 * auto.RESTART_BACKOFF_MS;
+  fs.writeFileSync(paths.lock, JSON.stringify(record), { mode: 0o600 });
+  auto.resetAutostartMemo();
+  const again = auto.ensureService(settings, { env });
+  assert.equal(again.state, 'schema_mismatch');
+  assert.equal(again.reason, STORE_REASON);
+  assert.equal(await runFlusher(settings, log), 'paused');
+  assert.deepEqual(fs.readFileSync(file), before);
+  for (const prompt of ['Bonjour !', 'What is my address?']) {
+    const hook = spawnSync(process.execPath, [CLI, 'hook', 'claude-code', 'UserPromptSubmit'], {
+      env, encoding: 'utf8', input: JSON.stringify({
+        hook_event_name: 'UserPromptSubmit', session_id: prompt, prompt_id: 'one', prompt,
+        cwd: root, transcript_path: null,
+      }),
+    });
+    assert.ok(hook.stdout.includes(STORE_REASON), hook.stdout + hook.stderr);
+  }
+  assert.equal(starts(box).length, 1);
+  fs.renameSync(db, db + '-old');
+  fs.writeFileSync(db, 'new');
+  assert.equal(auto.startFailure(env), null);
+  assert.equal(auto.ensureService(settings, {
+    env, spawnFn: () => ({ pid: freePid() }),
+  }).state, 'started');
 });
 
 test('why the service ended is read from the end of its log, in one line and without the home folder', () => {
@@ -1636,7 +1827,8 @@ test('setup: a key Model Studio refuses for the default or fast preset names the
     const hint = code === 'http_403'
       ? 'Check that the model is activated and your account or API key is allowed to use it.\n'
       : modelStudio;
-    assert.ok(run.stdout.endsWith(`...\nCheck failed: embedding model, HTTP ${code.slice(5)}.\n${hint}`), run.stdout);
+    assert.equal(afterCheckNotice(run),
+      `Check failed: embedding model, HTTP ${code.slice(5)}.\n${hint}`);
     assert.doesNotMatch(run.stdout, /"code"/, 'the report is summed up, not shown');
     assert.doesNotMatch(run.stdout + run.stderr, /sk-refused-dash/);
     assert.ok(fs.existsSync(path.join(box.home, '.quotemem', 'service.env')), 'the settings are saved');
@@ -1646,12 +1838,16 @@ test('setup: a key Model Studio refuses for the default or fast preset names the
   failing(busy, 'http_429');
   const limited = setup(busy, ['--preset', 'default'], { DASHSCOPE_API_KEY: 'sk-refused-dash-UUUU' });
   assert.equal(limited.status, 1);
-  assert.ok(limited.stdout.endsWith('...\nCheck failed: embedding model, HTTP 429.\nThe provider is rate limiting or out of quota; run `quotemem check` later.\n'), limited.stdout);
+  assert.equal(afterCheckNotice(limited),
+    'Check failed: embedding model, HTTP 429.\n' +
+    'The provider is rate limiting or out of quota; run `quotemem check` later.\n');
   const custom = sandbox({ setup: false });
   failing(custom, 'http_401');
   const run = setup(custom, ['--chat-url', 'https://api.deepseek.com/v1', '--chat-model', 'deepseek-chat', '--embed-model', 'm'], { QUOTEMEM_CHAT_API_KEY: 'sk-refused-custom-VVVV' });
   assert.equal(run.status, 1, run.stdout + run.stderr);
-  assert.ok(run.stdout.endsWith('...\nCheck failed: embedding model, HTTP 401.\nThe embedding key was refused. Run `quotemem setup` again with a working key.\n'), run.stdout);
+  assert.equal(afterCheckNotice(run),
+    'Check failed: embedding model, HTTP 401.\n' +
+    'The embedding key was refused. Run `quotemem setup` again with a working key.\n');
   assert.doesNotMatch(run.stdout, /Model Studio|bailian/);
   assert.doesNotMatch(run.stdout + run.stderr, /sk-refused-custom/);
 });

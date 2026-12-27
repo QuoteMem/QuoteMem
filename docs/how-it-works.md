@@ -31,8 +31,9 @@ in the conversation are in November 2026.
 
 Take the message of 20 November, "I moved from Beijing to Shanghai last month."
 
-1. **Keep the message.** It is stored word for word, with its session and the
-   time it was said. Every memory must quote these bytes.
+1. **Keep the message.** QuoteMem saves the message with its session and
+   time. With [privacy data](configuration.md#privacy-data) off, it first
+   masks private values it recognizes. Each memory must quote the saved text.
 2. **A model proposes facts.** It reads the message, the user's related memories
    and the people and things it already knows. It copies each quote from the
    message. Here is part of its proposal.
@@ -56,8 +57,8 @@ Take the message of 20 November, "I moved from Beijing to Shanghai last month."
    similarity) and by word match (BM25). It also adds the memory that
    `revises` names and the tombstones of similar facts. Here it picked five of
    the six stored memories, with "The user lives in Beijing." first on both
-   rankings. This input is saved with each decision, so every decision can be
-   checked and replayed later.
+   rankings. QuoteMem records which memories it compared and their scores
+   so you can check how it reached a decision.
 5. **The judge reviews.** With the default `standard` review, local rules
    handle simple cases. A judge model reviews possible updates, corrections,
    close matches and [other cases that need a decision](architecture.md#review).
@@ -109,9 +110,15 @@ lists the limits.
 
 ## What Search returns
 
-Search ranks memories and stored message parts together, highest score first.
-Each memory comes with its status and quotes. Search leaves out forgotten
-memories, withheld words and hits flagged as referring to a forgotten fact.
+Search ranks memories and message parts together. By default, `/memory/search`
+returns up to 10 results. You can ask for up to 20 with `top_k`. The
+agent sees each memory's status and up to two quotes. A quote that just
+repeats the statement can be omitted. Search leaves out forgotten memories,
+withheld words and hits flagged as referring to a forgotten fact.
+
+Search can combine answers from several speakers in one conversation. When
+there's room, it can include a second detail about the same subject. If
+you asked for several facts and got only one, try asking for each separately.
 
 A saved message usually appears within about a second, before QuoteMem has
 made memories from it. The user's words come back marked `Status: not_reviewed`.
@@ -150,8 +157,14 @@ The store uses two SQLite files in the `workspace/` folder of the service's
 data folder. The memories, their versions, their quotes and every review
 decision live in `memory.db`, with the vectors in the rows.
 [The data folder](architecture.md#the-data-folder) lists every other file, such
-as photos and settings. Back up the whole folder, with the service stopped, and
-put a copy back at the same path: the store opens only there.
+as photos and settings. Stop the service before backing up the whole folder.
+To restore it, stop the service and put the copy back at the same path.
+Restoring an older backup can bring back things you have since forgotten.
+
+To [move the data folder](service.md#move-a-data-folder), quit the agents,
+stop the service and move the whole folder. Start the service at the new
+path and let it check the store. It refuses to open a second copy if it
+finds the original at the old path.
 
 | Table or place | One row is, or it holds |
 |---|---|
@@ -165,7 +178,7 @@ put a copy back at the same path: the store opens only there.
 | `agent_memory_artifact` | model outputs, the saved comparison inputs, decisions and receipts |
 | `agent_memory_evolution_run` | one run: an Add, a forget or a start-up task, with its status |
 | `agent_memory_control` | a setting or counter: the store binding, counters, per-user forget state |
-| `agent_memory_recall` | one Search answer: which memories and message parts it returned |
+| `agent_memory_recall` | the memories and message parts already stored when Search returned them |
 | `hb-system.db` | the registry of HeavenBase, the included storage engine. It holds no user data. |
 | RAM, not a file | a read copy of each user's memories and messages, for Search and the list |
 | an export, outside the store | the messages, and the forgotten statements encrypted |
@@ -176,8 +189,8 @@ embedding model are fixed when you create it. To change them, stop the
 service first. The `export` command writes the
 messages and forgets to a journal. The `rebuild` command can read that
 journal or the original store and replay it into an empty data folder. Both
-take a store that this release opens, and a journal is replayed only by the
-release that wrote it.
+commands can read a stopped copy at another path. The store must be in a
+format this release can read. Use the release that wrote a journal to replay it.
 Rebuilding calls your configured models. See
 [Export and rebuild](architecture.md#export-rebuild-and-deleting-a-user).
 

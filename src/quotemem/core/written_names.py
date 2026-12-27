@@ -294,6 +294,12 @@ _JOINS: Final[frozenset[str]] = frozenset(
 """Words that may follow a name in a mention that still names it ("Jhon from work")."""
 
 
+def is_initials(name: str) -> bool:
+    """Whether a name consists of one to three English consonants."""
+    return len(name) <= 3 and name.isascii() and name.isalpha() and not (
+        set("aeiou") & set(name.lower()))
+
+
 def written_name(mention: str | None) -> str | None:
     """The name an unresolved mention writes, or None.
 

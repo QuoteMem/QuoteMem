@@ -785,6 +785,7 @@ def _evidence_record(raw: Mapping[str, Any]) -> EvidenceRecord:
         ),
         utc_offset_minutes=descriptor.get("utc_offset_minutes"),
         clock_ahead_ms=descriptor.get("clock_ahead_ms") or 0,
+        after_write_ms=descriptor.get("after_write_ms"),
     )
 
 

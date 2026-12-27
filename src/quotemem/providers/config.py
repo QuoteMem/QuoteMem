@@ -39,6 +39,10 @@ from quotemem.store.metadata import StrictModel
 
 EMBEDDING_MODEL = "qwen3.7-text-embedding"
 DEFAULT_ADD_MODE: Final[AddMode] = "lean-local"
+AGENT_JOB_ID: Final = "agent-local"
+"""The one job of a continuing local service."""
+CANONICAL_CHAT_BASE_URL: Final = "https://chat.agent-route.invalid/v1"
+CANONICAL_EMBEDDING_BASE_URL: Final = "https://embedding.agent-route.invalid/v1"
 
 
 class AddTiersV1(StrictModel):
@@ -120,6 +124,13 @@ class ProviderConfig(StrictModel):
         if value is not None and type(value) is not int:
             raise ValueError("Extraction contract version must be an exact integer")
         return value
+
+    @property
+    def agent_routed(self) -> bool:
+        """Whether both endpoints are reserved for the local routing clients."""
+        return (self.openai_base_url, self.model_studio_base_url) == (
+            CANONICAL_CHAT_BASE_URL, CANONICAL_EMBEDDING_BASE_URL,
+        )
 
     @field_validator("model_studio_base_url", "openai_base_url")
     @classmethod

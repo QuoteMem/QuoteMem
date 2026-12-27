@@ -63,18 +63,26 @@ quotemem memories --html memories.html      # one read-only page with a search b
   name](service.md#name-your-tool) (`saved by claude-code <version>`, or `saved
   by an unknown tool` for an Add that named none). The text output shows
   up to three quotes. JSON and HTML include all the quotes in the listing.
-- `--limit` is 50 by default; with `--html` every memory is listed.
-- `--html FILE` writes a file that only you can read (mode 0600). It holds no
-  token and loads nothing from the network. A file already at `FILE` is replaced.
-- Without `--user` it lists the user the agents save under: `QUOTEMEM_USER_ID`,
-  else the name `quotemem setup` saved in `~/.quotemem/env`, else your OS user
-  name. A running service answers every name with its main user, except a
-  dataset's and with several users ([Which user](service.md#which-user)). A
-  stopped store is read by exactly the name you give.
+- Use `--limit N` with a positive number. The default is 50 for text and
+  JSON, or all matching memories for HTML.
+- `--html FILE` writes a private file (mode 0600 on macOS and Linux).
+  It holds no service token and loads nothing from the network. It can
+  replace an existing file. Later forgets cannot change this snapshot.
+- Without `--user`, the command checks `QUOTEMEM_USER_ID`, the name
+  `quotemem setup` saved in `~/.quotemem/env`, then your OS user name.
+  The fallback is `default`. A running service uses the main user unless
+  you name a dataset or run in [multi-user mode](service.md#which-user).
+  A stopped store first looks for the exact name you give. If it finds none
+  and the last service recorded one main user, the same aliases and dataset
+  spellings work as when it was running. Otherwise use the exact name.
 - It changes nothing. It asks the running service, or reads the data folder of a
   stopped one ([Reaching the service](#reaching-the-service)), where a quote
-  names only the speaker's role. It refuses while another process holds the store,
-  and after a crash until the service was started once.
+  names only the speaker's role. It refuses while another process holds
+  the store or a deletion is unfinished. After a crash or a
+  [move](service.md#move-a-data-folder), start the service there once
+  before reading the folder offline.
+- When the service is stopped, new memories awaiting a saved forget stay
+  off the list until you restart the service and it attempts the check.
 
 ## Open the memory console
 
@@ -92,10 +100,14 @@ quotemem open --no-window     # Python command only: print the one-time link ins
 
 - The npm command (`quotemem open` or `npx quotemem open`) starts the service
   when it is not running and automatic start is allowed (after
-  `quotemem setup`, unless `QUOTEMEM_AUTOSTART=0`), the way the plugins do,
-  then waits up to 90 seconds until it serves. It says what the service waits
-  for, such as a model that does not answer. The first start downloads the
-  service and can take longer; run `quotemem open` again once it is up.
+  `quotemem setup`, unless `QUOTEMEM_AUTOSTART=0`). After `quotemem stop`,
+  use `npx quotemem start` to allow automatic starts again. The first start
+  may download the service. The command keeps waiting while it sees progress.
+  When building the search index, QuoteMem reports completed batches of
+  source messages and memory versions. The count includes separate checks
+  of the same memory.
+  After about a minute without progress, it reports what it is waiting for.
+  If the service is still starting, try `quotemem open` again once it is up.
 - The Python command (`uvx quotemem open`, or `quotemem open` from a `pip`
   install) does not start a service. It finds the service and its token as
   `quotemem memories` does ([Reaching the service](#reaching-the-service)).
@@ -107,7 +119,40 @@ quotemem open --no-window     # Python command only: print the one-time link ins
   must name `localhost`, `127.0.0.1` or `[::1]`. With a `QUOTEMEM_URL` on
   another computer, run `quotemem open` there.
 
+### Correct who a memory is about
+
+Open a person's card in **Memory universe** or **Memory web** at the present
+time. The page needs the [complete graph](service.md#memory-graph) and
+waits for any pending forget to finish.
+
+Choose **Merge with another person** to bring two spellings together.
+Check the memories on both cards. If both have portraits, choose
+one before merging.
+
+Choose **Part into two people** to split a card. Select the memories to
+move. Use a name that appears in full in a selected memory and its quote.
+Pick one that is still current and leave at least one current memory on
+the first card. Both people can have the same name.
+
+Choose **Review changes**, then **Confirm merge** or **Confirm split**.
+The quotes stay the same. Neither change calls a model. You can undo the
+change on the first card while the surviving memories still agree and
+both people have at least one memory left. Undo leaves forgotten facts out.
+
+Undo returns a figure that moved with the person. A figure you chose after
+the merge stays on the card where you chose it. A photo tag follows the
+memory you move to a new card. If you merge those cards again, undoing
+that merge restores the separate tags you kept.
+
+You cannot merge or split your own card. Each dataset has its own people.
+
 ## Manage Parallel City places
+
+In [Parallel City](service.md#memory-universe-and-memory-web), turn on
+**Free walk**. On a touch screen, drag the stick to walk or drive. Tap
+**Jump** or press Space to jump onto a car and ride along. In a collision
+you can push another car or knock over a passer-by. Your car stops for
+the people, pets and things in your memories.
 
 The waterfront comes with QuoteMem. To use Place Bellecour in Lyon, choose
 **Place** in Parallel City and confirm the download, or run the install
@@ -243,7 +288,9 @@ details and follow the licence's attribution and share-alike terms.
 ## Build 3D models of places from your photos
 
 Take 20 to 200 overlapping photos of one real thing, such as a fountain,
-a statue or a facade, walking around it. A short video works too on a Mac.
+a statue or a facade, walking around it. Each photo can be up to 12 MiB.
+For JPEG, PNG and WebP, each side must be 256 to 8192 pixels.
+A short video works too in the console on a Mac (up to 512 MiB).
 QuoteMem reconstructs a textured model on this computer and shows it in
 Parallel City where you place it. It only builds what your photos show.
 It never invents a model from a single picture.
@@ -269,25 +316,38 @@ It never invents a model from a single picture.
   every build. With about 24 photos, a `preview` build takes a few
   minutes, and a `medium` build takes from about two minutes on a
   16-core PC to about a quarter of an hour on a 2-core machine.
+  The time left is a rough estimate. Once the depth maps are ready,
+  the console shows only the stage and percentage. The remaining tools
+  report when they finish but give no count of work left.
   A `preview` build uses 1.5 to 4 GB of memory; higher detail needs 6 to
   8 GB. The model has no true size, so set its scale.
-- **Import** a model you already have: a GLB anywhere, or a USDZ from an
-  iPhone app on a Mac.
+- **Import** a model in the console. Use a GLB (up to 40 MiB) anywhere,
+  or a USDZ (up to 100 MiB) from an iPhone app on a Mac.
 
-Your photos, videos and models never leave this computer. QuoteMem reads
-where a photo was taken once, to suggest where the model stands, then keeps
-the photos without location data or camera details, encrypted in
-`<data-dir>/console/place_models.sqlite3`. The cloud copy
-and exports never include them. Deleting a model, its photos, the place or
-the user deletes them. A model built from memory photos is hidden while one
-of them waits for a forget, and deleted when one of them is removed or
-forgotten.
+QuoteMem builds the model locally. It encrypts the uploaded photos and
+keeps their GPS coordinates separately, also encrypted, to suggest where
+the model stands. The chosen position is readable. These files stay in
+`<data-dir>/console/place_models.sqlite3`, outside cloud copies and journal
+exports.
+
+Deleting a model alone leaves the photos. In the console, choose **Also
+delete the uploaded photos** to remove them and all models made from them.
+Original photos from memories stay with those memories. A model made from
+them is hidden while a forget is pending and deleted when one of those
+photos is removed or forgotten.
+
+While Parallel City is visible, it checks the list of models for changes
+every 30 seconds. It checks again when you return to the tab.
+
+Use the running service for these commands. Give photo files or folders
+immediately after `build`.
 
 ```sh
 quotemem place model status
-quotemem place model build --place waterfront --name "Fountain" ~/Pictures/fountain --wait
-quotemem place model build --place ID --name "Statue" a.jpg b.jpg ... --at 45.7578,4.8327 --heading 90
+quotemem place model build ~/Pictures/fountain --place waterfront --name "Fountain" --wait
+quotemem place model build *.jpg --place ID --name "Statue" --at 45.7578,4.8327 --heading 90
 quotemem place model list
+quotemem place model jobs
 quotemem place model progress JOB_ID --follow
 quotemem place model cancel JOB_ID
 quotemem place model place MODEL_ID --at 45.7578,4.8327 --heading 30 --scale 1.5
@@ -305,10 +365,10 @@ and SHA-256 match the pinned release.
 Builds run one at a time in the service. A build interrupted by a restart
 starts again by itself, at most twice. `--detail` is `preview` (fastest, the
 default), `reduced`, `medium` or `full`. Without `--at`, a model stands where
-the photos' GPS says, or at the centre of the place; set where it stands,
-which way it faces (`--heading`, degrees clockwise from north) and its size
-(`--scale`, metres per model unit). Photos without depth give no true size,
-so check the scale.
+the photos' GPS says, or at the centre of the place. Supply `--at LAT,LON`
+to set the position and use `--heading` (degrees clockwise from north)
+or `--scale` (metres per model unit) with it. Photos without depth give
+no true size, so check the scale.
 
 The console uses the same routes under `/console/api/`, each a POST with
 a JSON body: `place-models`, `place-model/capture`, `place-model/photo/put`,
@@ -318,8 +378,10 @@ a JSON body: `place-models`, `place-model/capture`, `place-model/photo/put`,
 `place-model/restart`, `place-model/glb` (the model as `model/gltf-binary`),
 `place-model/placement`, `place-model/rename`, `place-model/delete`,
 `place-model/engine`, `place-model/engine/install`,
-`place-model/engine/cancel` and `place-model/engine/file`. A job is `queued`,
-`running` (with `stage` and `percent`), then `done`, `failed` (with a stable `error.code`) or
+`place-model/engine/cancel` and `place-model/engine/file`.
+If the service refuses a request, the Place menu shows the reason in your
+language. A job is `queued`, `running` (with `stage` and `percent`), then
+`done`, `failed` (with a stable `error.code`) or
 `cancelled`. The codes of a failed build are `reconstruction_failed`,
 `matching_failed`, `densify_failed`, `mesh_failed`, `texture_failed` (the step of
 COLMAP or OpenMVS that failed on Windows or Linux), `insufficient_memory`,
@@ -343,14 +405,15 @@ curl -s http://127.0.0.1:28765/memory/list \
 
 - The body takes `user_id` (required), `status` (`current`, `past`,
   `possibly_outdated` or `all`, the default), `limit` (1 to 200, default 50),
-  `cursor` (the `next_cursor` of the previous page) and `memory_ids` (1 to 200
-  ids: only these memories, each exactly as the whole listing shows it; one
-  that is not listed is left out). Any other body
-  answers 422 `invalid_request`.
+  `cursor` (the previous page's `next_cursor`, up to 512 characters)
+  and `memory_ids` (1 to 200 IDs of 1 to 64 characters each). Use IDs to
+  return just those memories. Missing memories are left out. An invalid
+  body returns 422 `invalid_request`.
 - The answer holds `schema_version` (`1`), `memories`, `next_cursor`
   (`null` on the last page) and `counts`: how many memories have each status,
-  whatever the filter.
-- Each memory has `memory_id`, `statement`, `status`, `kind`,
+  whatever the filter. `pending_forget` tells you whether a forget is
+  temporarily hiding memories.
+- Each memory has `memory_id`, `revision_id`, `statement`, `status`, `kind`,
   `created_at_ms`, `updated_at_ms`, `quotes` (each with `role`, `speaker`,
   `said_at_ms`, `utc_offset_minutes` and `text`; the offset is the sender's, or `null`
   for UTC or none stated, and the text listing shows each quote on the sender's day),
@@ -363,36 +426,42 @@ curl -s http://127.0.0.1:28765/memory/list \
     about, the one its statement is about first (`role` is `primary`) and the
     others as the statement names them (`entity_id`, `entity_type`, `role` and
     `names`, as `/memory/graph` names them, and `tie`: how the memory says each
-    is tied to the user, such as `sibling` or `colleague`, or `null`);
+    is tied to the user, such as `sibling` or `colleague`, or `null`).
+    `possible_matches` lists other cards that might be the same person
+    when there are any.
   - `time`: when the fact holds (`valid_from_ms`, `valid_to_ms`, `granularity`,
     `anchored_from`, `anchor_time_ms`, `utc_offset_minutes`), and the source's
-    time words in `expression` when the statement or a listed quote shows them;
+    time words in `expression` when the statement or a listed quote shows
+    them. `expression_kind` is `absolute`, `relative` or `none`.
   - `trust`, `origin`, `security_level`, `sensitivity` and `sensitivity_basis`
     (`explicit_source`: the user said it is sensitive; `policy_classification`),
     `importance`, `keywords`, `activation`, `last_confirmed_at_ms` and `versions`;
   - `links`: every link to another listed memory, either way (`supersedes`,
     `superseded_by`, `contradicts`, `contradicted_by`, `corrects_history`,
-    `corrected_by`), with that memory's `statement`;
+    `corrected_by`, `possible_match`), with that memory's `statement`;
   - `support_groups`: the listed quotes that support the statement together, as
     quote indexes, and `quotes_omitted`, the readable quotes past the four
     listed (History lists them all);
-  - for each quote, `source_kind` (the kind of message it quotes) and `trust`.
+  - for each quote, `source_kind` (the kind of message it quotes), `trust`
+    and, where available, `diary_date`.
 - The status is the one Search's `Status:` line gives. The newest change
   comes first (`updated_at_ms`, then `memory_id`), so a page boundary stays
   stable while memories are added.
-- The list omits memories marked forgotten and withholds removed passages.
-  A new user with no memories gets an empty list.
+- The list omits forgotten memories. When a forget removes words from
+  another memory's quotes, that memory has `source_removed: true`. Its
+  statement stays and `quotes` may be empty. A new user gets an empty list.
 
 In a terminal, [`quotemem memories`](#see-what-is-remembered) shows the same list.
 
 ## Keep a cloud copy
 
-`quotemem cloud` keeps an end-to-end encrypted copy of the store in a folder
-you choose: an external disk, a network drive, or a folder a cloud drive
-syncs ([Cloud copy](service.md#cloud-copy)). Every command but `restore` asks
-the running service, found as the other commands find it (`--data-dir`,
-`--url`, `--timeout-seconds`). A failure prints one JSON line on stderr and
-exits 1.
+`quotemem cloud` keeps an end-to-end encrypted [copy](service.md#cloud-copy)
+of the store on a QuoteMem server or in a folder you choose. You can use
+an external disk, a network drive or a folder a cloud drive syncs.
+Every command except `restore` asks the running service (`--data-dir`,
+`--url`, `--timeout-seconds`). If the service is unavailable, `status`
+can read local settings. A failed operation prints a JSON error on stderr
+and exits 1.
 
 | Command | What it does |
 |---|---|
@@ -401,16 +470,16 @@ exits 1.
 | `quotemem cloud enable --folder PATH [--frequency MODE]` | Checks the folder, shows your 24-word recovery key once, asks you to type two of the words back, and turns the copy on; the first copy starts at once |
 | `quotemem cloud status [--json]` | The state, folder and free space, frequency, last and next copy, key version and anything that needs attention; with the service stopped, what its settings say |
 | `quotemem cloud sync [--wait] [--wait-seconds N]` | Copies now (only what changed); while a forget, its cleanup or an Add is under way, the copy starts as soon as it ends. `--wait` follows the copy until it is up to date (at most an hour unless `--wait-seconds` says otherwise) and stops early when the folder is missing or the copy needs attention |
-| `quotemem cloud frequency manual\|15min\|hourly\|daily` | How often a copy is made; `manual` copies only when you run `sync` |
+| `quotemem cloud frequency manual\|15min\|hourly\|daily` | Choose how often to copy. The default is hourly. With `manual`, use `sync` for updates. |
 | `quotemem cloud pause`, `resume` | Stops and restarts copying; a forget still deletes the copy at once while paused |
 | `quotemem cloud verify` | Checks that the 24 words you type open the copy (they are never kept) |
 | `quotemem cloud recovery` | Replaces the recovery key; the copy is made again under a new key, and until that copy is finished only the old words open it |
-| `quotemem cloud disable [--keep-copy] [--yes]` | Turns the copy off and deletes it from the folder; `--keep-copy` keeps it when the folder is unavailable, another computer keeps it, or the copy cannot be deleted |
-| `quotemem cloud reupload` | Makes a new copy in the configured folder when the existing copy is missing or damaged |
+| `quotemem cloud disable [--keep-copy] [--yes]` | Turns copying off and deletes the copy. Use `--keep-copy` when the destination is unavailable, another computer keeps the copy or deletion failed. |
+| `quotemem cloud reupload` | Replaces a missing or damaged copy at the same destination |
 | `quotemem cloud restore --folder PATH [--data-dir NEW] [--no-continue]` | Restores the store from the copy into a new data folder, offline, with your 24 words |
 
-Run `enable`, `recovery`, `disable`, `pause`, `resume` and `reupload` in an
-interactive terminal. Check the action, folder and reference in the QuoteMem
+Run `setup`, `enable`, `recovery`, `disable`, `pause`, `resume` and `reupload` in
+an interactive terminal. Check the action, destination and reference in the QuoteMem
 tray notification or the terminal running `quotemem serve`. Enter the matching
 code in the CLI. The console uses the same approval. With `disable --yes`,
 the CLI skips the prompt to type “turn off” and still asks for the code. To
@@ -433,16 +502,19 @@ Your recovery key. Write these 24 words on paper, in order, and keep it safe:
 QuoteMem does not keep these words. Without them nobody can open the copy, not even you.
 ```
 
-`restore` runs with the service stopped. The target data folder must be
-missing or empty (by default the default data folder). It reads the copy's
-release first: a copy made by another release is refused with the
-`uvx --from quotemem==<version>` and `npx quotemem@<version>` commands that
-restore it. Then it asks for your 24 words, writes and checks every file,
-moves the store to its new folder and prints the embedding model the service
-on this computer must use. When the service starts there, this computer takes
-the copy over and the old computer stops copying; `--no-continue` only tests
-the copy and leaves it with the old computer. `npx quotemem cloud ...` runs
-the same commands.
+Stop the service before `restore`. Choose a new or empty data folder with
+`--data-dir`. For `--folder`, give the full path to the copy. Keep the two
+folders separate, each outside the other. Use the release that made the
+copy. A folder restore checks the release before asking for your 24 words
+and gives the matching commands if needed. A server restore needs your
+words first.
+
+QuoteMem writes and checks the files and tells you which embedding model
+to use. Start the service in the new folder. A folder copy passes to this
+computer on first start. A server copy changes hands during restore.
+For a test, add `--no-continue`. This still writes a restored store but
+leaves the old computer in charge of copying. Anything forgotten since
+the copy was made can come back. Check the restored memories.
 
 ## Show and change the settings
 
@@ -458,16 +530,19 @@ $ quotemem settings clear daily_chat_calls
 $ quotemem settings clear models
 ```
 
-`quotemem settings` prints each setting that can be changed while the service runs, with its
-value and where it comes from, and every other setting that is not at its default
-([Settings](configuration.md#settings)). `set` changes one of the first at once, without a
-restart, and `clear` drops your choice, so that the value the service is started with counts
-([Changing a setting](configuration.md#changing-a-setting-while-the-service-runs)). Turning
-`privacy_data` to `keep` asks you to type `keep`; `--confirm` answers for a script. The models
-hold keys, so they are changed in the console or with `npx quotemem setup`; `clear models` goes
-back to those the service was started with, after a test call to each. With `--next-start` the
-choice is dropped for the next start, and a service that runs keeps it until then. That is
-refused when the next start would have a daily budget without the price of a model.
+`quotemem settings` shows [settings](configuration.md#settings) you can
+change while the service runs, plus any others that differ from the
+defaults. Each line shows where the value came from. Use `set` to change
+a value now, or `clear` to [return to the startup
+value](configuration.md#changing-a-setting-while-the-service-runs).
+Turning `privacy_data` to `keep` asks you to type `keep`. Use `--confirm`
+to answer for a script.
+
+Change models in the console or with `npx quotemem setup`.
+`quotemem settings clear models` tests the original models before
+switching a running service back to them. Add `--next-start` to keep
+the current choice until restart. This is refused if the next start
+would have a daily budget but lack a model price.
 
 Run it on the computer the service runs on. It asks the running service of the data
 directory. When none runs, it changes the data directory itself, and the next start uses the
@@ -484,27 +559,57 @@ $ quotemem remove-kept --stop
 $ quotemem remove-kept --end
 ```
 
-With privacy data at `off`, what was kept earlier is hidden and still stored. Without an option
-the command counts it, says what waits, and changes nothing. `--yes-for-good` asks you to type
-`remove` (`--confirm remove` answers for a script), replaces each value by its mark and follows
-the work until every entry and every file was read again
-([Remove for good what was kept](configuration.md#remove-for-good-what-was-kept)). It also goes
-on with a removal that stopped. `--stop` stops one after its next step, and `--end` gives up
-the rest: what is gone stays gone, and what is left stays hidden.
+With privacy data at `off`, previously kept values stay hidden in the store.
+Run `quotemem remove-kept` to count them or check progress. The preview
+does not run a pending forget request. **Check for unfinished forgets
+before you confirm.** Starting removal can resume an earlier request
+and delete the memories it names.
 
-Run it on the computer the service runs on. It asks the running service of the data directory
-(`--data-dir`, `--url`). When none runs, it opens the data directory itself with the settings
-that `quotemem serve` would use. It exits with 1 when the removal is not finished.
+To start [permanent removal](configuration.md#remove-for-good-what-was-kept), add
+`--yes-for-good` and type `remove` (`--confirm remove` for a script).
+The command replaces recognized values with marks and follows the checks.
+If a removal already exists, `--yes-for-good` follows or resumes it
+without asking again.
+
+Run the command on the service computer (`--data-dir`, `--url`). If the
+service is stopped, the command can open the folder itself using the
+settings for `quotemem serve`. With the service running, `--stop` pauses
+removal after the next step. Following a removal that stops or fails
+returns exit code 1. Use `--end` to abandon the rest of a stopped removal.
+What is gone stays gone. The rest stays hidden.
 
 ## Export and rebuild
 
-`quotemem export --data-dir <data dir> --out <file>` writes a journal of the
-stopped store's messages and forgets. `quotemem rebuild --from <data dir or
-journal> --to <new data dir>` replays a store or a journal into a new, empty
-folder, for example to change the Add mode, review or embedding model. What
-you do not name stays as in the old folder, and the plan (`--dry-run`) lists
-what goes along and what does not
-([Export and rebuild](architecture.md#export-rebuild-and-deleting-a-user)).
+To keep the same store at a new location, [move the data
+folder](service.md#move-a-data-folder). You can also export or rebuild
+from a stopped copy without first starting the service there.
+
+`quotemem export --data-dir DIR --out FILE` writes a journal of the
+stopped store's messages and forgets. `quotemem rebuild --from SOURCE
+--to NEW` replays a data folder or journal into a new, empty folder.
+Use this to change the Add mode, review or embedding model. The models
+read the messages again, so the memories can differ. A journal records
+the Add mode and vector size but omits the review, privacy setting and
+main user. When rebuilding directly from a folder, use `--privacy-data off`
+to leave out hidden privacy data.
+
+Use a new file for the journal and keep it private. Keep any matching
+`.photos` file beside it. For sealed entries or photos, pass
+`--key-file DIR/journal.key` to `rebuild`, using the folder you exported
+from. If you chose `--passphrase-env VAR` on export, use that option
+instead, with the same passphrase in the variable.
+
+Add `--dry-run` to write the working files in the new folder and see
+[what carries over](architecture.md#export-rebuild-and-deleting-a-user)
+before any model calls. If saved messages are still waiting, they are
+left out. Let the service finish reading them in the original folder,
+stop it, then make a new plan with a fresh destination. Otherwise run
+the same command without `--dry-run` to continue.
+
+The journal also carries your decisions about people. If the new memories
+cannot be matched, the result lists how many decisions need attention and
+why. Once you point the plugins at the new folder, run
+`npx quotemem doctor` to see them again with the names available there.
 
 Use the same release to export and rebuild a journal. For other stores,
 see [Start fresh](service.md#start-fresh). If you get `erasure_in_progress`,
@@ -513,34 +618,33 @@ then stop it and try again.
 
 ## Reaching the service
 
-The commands that ask the running service (`memories`, `import`, `forget`,
-`phone`, `place`, `settings`, `remove-kept`, `cloud`, `repair` and
-`delete-user`) find it as the plugins do.
+The commands that ask the running service (`open`, `memories`, `import`,
+`forget`, `phone`, `place model`, `settings`, `remove-kept`, `cloud` except
+`restore`, `repair` and `delete-user`) find it as the plugins do.
+Other `place` commands work directly in the data folder.
 
 - Use `--url` or `QUOTEMEM_URL` to choose the service address. Without them,
   the command uses the address that the running service of the data directory
   recorded there, at whatever port, else `http://127.0.0.1:28765`.
+  An old `QUOTEMEM_URL` of `http://127.0.0.1:8765` also gives priority
+  to the recorded address. Use `--url` to demand a particular port.
 - The token is `QUOTEMEM_TOKEN` (`QUOTEMEM_HTTP_AUTH_SECRET` also works),
   then the file that `QUOTEMEM_TOKEN_FILE` names. For a service on this
   computer only, it is then `<data-dir>/token` (`--data-dir`, else
   `QUOTEMEM_DATA_DIR`).
-- A service is on this computer, for its token file, when its host is
-  `localhost`, `127.0.0.1` or `[::1]`. `127.0.0.2`, `0.0.0.0`, `[::]` and
-  `localhost.` are not.
-- Before the token goes to a URL that reaches this computer (those three
-  hosts, any other `127.` address, `0.0.0.0`, `[::]`, `localhost.` and names
-  under `localhost`), the program on its port must prove that it holds the
-  token (`GET /agent/listener`), and the request goes on the connection the
-  check went on; the check itself keeps to `--timeout-seconds` in all.
+- For the default token file, the host must normally be `localhost`,
+  `127.0.0.1` or `[::1]`. The local commands `settings` and `remove-kept`
+  can also use that file for another address of this computer.
+- When a command recognizes an address of this computer, it asks the
+  program on that port to prove it holds the token (`GET /agent/listener`).
+  It sends the token on the same connection only after that check.
   Without that proof no request with the token is sent, to a service from
   0.3.2 or older too: see "Two people signed in at once" in
   [agents.md](agents.md).
-- A URL is refused with `schema_invalid` exactly when the plugins refuse it.
-  After `http://` or `https://` it needs a host of letters, digits and
-  `._~-`, or a bracketed IPv6 address. An optional `:port` of digits may
-  follow, then `/`, `?`, `#` or the end. So a backslash, a space, `%` or `@`
-  in the address is refused: a browser's URL parser and Python's would read
-  another host.
+- A bad URL gives `schema_invalid`. After `http://` or `https://` use a
+  host of letters, digits and `._~-`, or a bracketed IPv6 address. The
+  optional `:port` takes one to five digits. Leave credentials, backslashes,
+  spaces and `%` out of the host.
 - A host that a browser's parser would rewrite is refused too. An IPv4
   address must be four decimal numbers without a final dot (`127.0.0.1.`,
   `127.1` and `2130706433` are refused). An IPv6 address must be in its
@@ -563,6 +667,6 @@ The commands that ask the running service (`memories`, `import`, `forget`,
   another store, so `memories` reads the stopped one. While what answers
   there is not serving (a service still starting, or not a QuoteMem service),
   the refusal stands.
-- The listing always says where it came from: a last `source:` line, and
-  `source` in `--json` and in the `--html` report
-  (`{"kind": "service", "url": ...}` or `{"kind": "store", "data_dir": ...}`).
+- Look for the last `source:` line in text, or `source` in the JSON printed
+  with `--json` or after writing an HTML file. It shows the service URL
+  or the stopped store's data folder.

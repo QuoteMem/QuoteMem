@@ -95,23 +95,33 @@ test('what the plugin writes to its own files holds no value of the shared fixtu
   assert.deepEqual(kept, CASES.filter(({ secretOnly }) => !secretOnly).map((one) => marked(one)));
 });
 
-test('a request to forget of a few words beside a secret reaches the service', async () => {
+test('a request to forget of a few words beside a secret reaches the service', async (t) => {
   const [said, hidden] = ['忘掉密码:1234', '忘掉密码:[redacted credential]'];
   const service = await stubServer({
-    '/memory/forget/read': () => ({ body: { schema_version: 1, status: 'yes', requests: [{ statement: hidden, request_key: 'k', refers_back: false }], unsettled: false } }),
-    '/memory/forget/prepare': () => ({ body: { schema_version: 1, status: 'nothing_to_forget' } }),
+    '/memory/forget/read': ({ text }) => ({ body: {
+      schema_version: 1, status: text === said ? 'yes' : 'no', unsettled: false,
+      requests: text === said ? [{ statement: hidden, request_key: 'k', refers_back: false }] : [],
+    } }),
+    '/memory/forget/prepare': () => ({ body: { schema_version: 1, status: 'nothing_matched' } }),
   });
   try {
-    const settings = await testSettings(service.url, tempDir());
-    const memory = new core.HookMemory({ settings, log: memoryLog(), host: 'test' });
+    // The sender starts after the prompt returns. Drain its actual queue before checking delivery.
+    const settings = await testSettings(service.url, tempDir(), { forgetTimeoutMs: 0 });
+    const log = memoryLog();
+    const memory = new core.HookMemory({ settings, log, host: 'test' });
+    const flush = t.mock.method(memory, 'flush', () => false);
     assert.equal(memory.stored(said), '', 'too little to be worth saving');
     const answer = await memory.prompt({ session: 's', turn: 'a', text: said });
     assert.equal(answer.kind, 'forget');
+    assert.equal(answer.forgets[0].status, 'pending');
+    assert.ok(flush.mock.callCount() > 0);
+    assert.equal(await core.runFlusher(settings, log), 'empty');
     // The service on this computer finds by the typed words what it stored; nothing else has them.
     assert.equal(service.of('/memory/forget/read')[0].body.text, said);
     assert.equal(service.of('/memory/forget/prepare')[0].body.statement, hidden);
     assert.doesNotMatch(JSON.stringify(service.requests.filter(({ route }) => route !== '/memory/forget/read')), /1234/);
-    await memory.prompt({ session: 's', turn: 'b', text: 'Thanks.' });
+    const next = await memory.prompt({ session: 's', turn: 'b', text: 'Thanks.' });
+    assert.ok(next.receipts.some((item) => item.earlier && item.status === 'nothing'));
     assert.equal(forgetBody(settings, 's', 't', said).statement, hidden);
   } finally {
     await service.close();
@@ -346,12 +356,15 @@ test('nothing leaves for another computer with privacy data, whoever kept it as 
       const settings = await testSettings(elsewhere ? onAnotherComputer(service, state).url : service.url, state);
       const from = service.requests.length;
       assert.equal((await sendAdd(settings, job)).kind, 'stored');
-      await core.postJson(settings, '/memory/forget/read', read);
+      const prior = { previous_turn_key: '1234567890abcdef'.repeat(2) };
+      await core.postJson(settings, '/memory/forget/read', { ...read, ...prior });
       await core.postJson(settings, '/memory/forget/confirm', confirmation);
       const [add, reading, confirmed] = service.requests.slice(from).filter(({ route }) => route.startsWith('/memory/'));
       const words = elsewhere ? HIDDEN : SAID;
       assert.deepEqual(add.body, { ...job.body, request_id: job.request_id, messages: [{ ...job.body.messages[0], content: words }] });
-      assert.deepEqual(reading.body, { ...read, text: words, previous: words });
+      assert.deepEqual(reading.body, {
+        ...read, text: words, previous: words, ...(elsewhere ? {} : prior),
+      });
       assert.deepEqual(confirmed.body, { ...confirmation, statement: words }, 'ids and digests arrive as they are');
       assert.equal(add.headers['x-quotemem-secrets'], elsewhere ? undefined : 'kept');
       // The person is told, also when only an earlier release had read the words.
@@ -593,6 +606,26 @@ test('Off heard while another process writes a file of words leaves no value in 
   }
 });
 
+test('unread marked messages cannot borrow the previous read of the chat', async () => {
+  const settings = await testSettings(DOWN_URL, tempDir());
+  const memory = ownerMemory(settings);
+  const session = 'test:one';
+  const state = {};
+  const prior = '1234567890abcdef'.repeat(2);
+  const ask = () => memory.readBody(state, session, 'Forget that.');
+  memory.keepLast(state, session, HIDDEN, prior);
+  assert.equal(ask().previous_turn_key, prior);
+  memory.addWritten(state, session, { users: [] }, [{ text: SAID }], Date.now());
+  assert.equal(ask().previous, HIDDEN);
+  assert.equal(ask().previous_turn_key, '');
+  memory.keepLast(state, session, HIDDEN, prior);
+  memory.keepLast(state, session, '');
+  assert.equal(ask().previous_turn_key, '');
+  const remote = ownerMemory({ ...settings, url: 'http://memory.example' });
+  remote.keepLast(state, session, HIDDEN, prior);
+  assert.equal(remote.readBody(state, session, 'Forget that.').previous_turn_key, undefined);
+});
+
 test('a message read before Off is written without its values', async () => {
   const settings = await testSettings(DOWN_URL, tempDir());
   const memory = ownerMemory(settings);
@@ -614,7 +647,45 @@ test('a message read before Off is written without its values', async () => {
   assert.ok(core.readJson(memory.fileOf('test:two')).lastUser);
 });
 
-test('Off cleans every file of words, and removes the copy a killed process left', async () => {
+// Leave the writer's own file in place at the point of publication.
+function interruptedCopy(t, file, text) {
+  let copy;
+  const rename = t.mock.method(fs, 'renameSync', (from, to) => {
+    assert.equal(to, file);
+    copy = from;
+  });
+  try {
+    core.writeFileAtomic(file, text);
+  } finally {
+    rename.mock.restore();
+  }
+  assert.equal(fs.readFileSync(copy, 'utf8'), text);
+  return copy;
+}
+
+test('Off waits for the chat lock before removing an interrupted reply', async (t) => {
+  const settings = await testSettings(DOWN_URL, tempDir());
+  hear(settings, true);
+  const dir = path.join(settings.stateDir, 'replies');
+  const file = path.join(dir, 'bbbbbbbbbbbbbbbb.cccccccccccccccc.json');
+  const lock = core.tryLock(path.join(dir, 'bbbbbbbbbbbbbbbb.lock'));
+  assert.ok(lock);
+  let copy;
+  const unrelated = file + '.notes.tmp';
+  try {
+    copy = interruptedCopy(t, file, SAID);
+    fs.writeFileSync(unrelated, 'otro');
+    hear(settings, false);
+    assert.equal(fs.readFileSync(copy, 'utf8'), SAID);
+  } finally {
+    core.releaseLock(lock);
+  }
+  hear(settings, false);
+  assert.equal(fs.existsSync(copy), false);
+  assert.equal(fs.readFileSync(unrelated, 'utf8'), 'otro');
+});
+
+test('Off cleans every file of words, and removes the copy a killed process left', async (t) => {
   const settings = await testSettings(DOWN_URL, tempDir());
   hear(settings, true);
   const memory = ownerMemory(settings);
@@ -636,7 +707,7 @@ test('Off cleans every file of words, and removes the copy a killed process left
     dir('digests', 'dddddddddddddddd.json'),
     dir('replies', 'bbbbbbbbbbbbbbbb.eeeeeeeeeeeeeeee.json'),
   ];
-  for (const file of cut) put(`${file}.0a1b2c3d.tmp`, digest);
+  for (const file of cut) interruptedCopy(t, file, digest);
   assert.equal(valuesIn(settings.stateDir).length, 9);
   hear(settings, false);
   assert.deepEqual(valuesIn(settings.stateDir), []);
@@ -651,7 +722,6 @@ test('Off heard by one agent cleans what the others of this computer kept for th
   const before = [process.env.HOME, process.env.USERPROFILE];
   process.env.HOME = process.env.USERPROFILE = home;
   t.after(() => { [process.env.HOME, process.env.USERPROFILE] = before; });
-  // No other test of this file heard Off from this address: a process looks once a minute.
   const here = 'http://127.0.0.1:16';
   const agent = async (url, extra, ...names) => {
     const settings = await testSettings(url, path.join(home, ...names), extra);
@@ -709,14 +779,470 @@ test('Off cleans every file goose read its context from under Keep, whoever hear
   assert.deepEqual(files(), Array(4).fill(HIDDEN));
 });
 
-test('under Keep, a copy a killed process left goes after a day', async () => {
+test('Off retries a locked session when another agent next hears it', async () => {
+  const first = await testSettings('http://127.0.0.1:24', tempDir());
+  const other = { ...first, userId: 'other' };
+  hear(first, true);
+  const memory = ownerMemory(first);
+  await openTurn(memory, 'locked');
+  const file = memory.fileOf('test:locked');
+  const lock = core.tryLock(core.wordsLock(file));
+  assert.ok(lock);
+  try {
+    hear(other, false);
+    assert.equal(core.keepsSecrets(first), false);
+    assert.equal(core.readJson(file).open.users[0].text, SAID);
+    await openTurn(memory, 'next');
+    assert.equal(core.readJson(memory.fileOf('test:next')).open.users[0].text, HIDDEN);
+  } finally {
+    core.releaseLock(lock);
+  }
+  hear(other, false);
+  assert.equal(core.readJson(file).open.users[0].text, HIDDEN);
+  assert.deepEqual(valuesIn(first.stateDir), []);
+  hear(first, true);
+  assert.equal(core.keepsSecrets(first), true);
+});
+
+test('Off retries a failed context write without holding up other files or owners', async (t) => {
+  const home = tempDir();
+  const before = [process.env.HOME, process.env.USERPROFILE];
+  process.env.HOME = process.env.USERPROFILE = home;
+  t.after(() => { [process.env.HOME, process.env.USERPROFILE] = before; });
+  const url = 'http://127.0.0.1:26';
+  const goose = await testSettings(url, path.join(home, '.quotemem', 'goose'), {
+    contextFile: path.join(home, 'moim.md'),
+  });
+  const other = await testSettings(url, path.join(home, '.quotemem', 'other'));
+  hear(goose, true);
+  core.writeContext(goose, SAID);
+  await openTurn(ownerMemory(goose), 'one');
+  hear(other, true);
+  await openTurn(ownerMemory(other), 'other');
+
+  const { renameSync } = fs;
+  const fail = t.mock.method(fs, 'renameSync', (from, to) => {
+    if (to === goose.contextFile) throw Object.assign(new Error('write failed'), { code: 'EIO' });
+    renameSync(from, to);
+  });
+  hear(goose, false);
+  fail.mock.restore();
+  assert.equal(fs.readFileSync(goose.contextFile, 'utf8'), SAID);
+  assert.deepEqual(valuesIn(goose.stateDir), []);
+  assert.deepEqual(valuesIn(other.stateDir), []);
+  assert.equal(core.keepsSecrets(other), false);
+  hear(other, false);
+  assert.equal(fs.readFileSync(goose.contextFile, 'utf8'), HIDDEN);
+  const receipt = path.join(path.dirname(core.secretsFile(goose)), 'off.json');
+  assert.deepEqual(core.readJson(receipt), {});
+});
+
+test('Off still revokes Keep when the clean marker cannot replace a directory', async () => {
+  const settings = await testSettings(DOWN_URL, tempDir());
+  hear(settings, true);
+  const off = path.join(path.dirname(core.secretsFile(settings)), 'off.json');
+  fs.mkdirSync(off);
+  await openTurn(ownerMemory(settings), 'one');
+  hear(settings, false);
+  assert.equal(core.keepsSecrets(settings), false);
+  assert.deepEqual(valuesIn(settings.stateDir), []);
+});
+
+for (const locked of [true, false]) {
+  const state = locked ? 'times out' : 'succeeds';
+  test('a second goose path is private when registration ' + state, async () => {
+    const dir = tempDir();
+    const first = await testSettings('http://127.0.0.1:32', dir, {
+      contextFile: path.join(dir, 'uno.md'),
+    });
+    const next = { ...first, contextFile: path.join(dir, 'deux.md') };
+    const other = { ...first, userId: 'other', contextFile: undefined };
+    const raw = 'Écrivez à dana@example.org';
+    const clean = 'Écrivez à [redacted email]';
+    hear(first, true);
+    const lock = locked && core.tryLock(core.secretsFile(first) + '.lock');
+    assert.ok(!locked || lock);
+    try {
+      hear(next, true);
+    } finally {
+      core.releaseLock(lock);
+    }
+    core.writeContext(first, raw);
+    core.writeContext(next, raw);
+    assert.equal(fs.readFileSync(first.contextFile, 'utf8'), raw);
+    const written = fs.readFileSync(next.contextFile, 'utf8');
+    hear(other, false);
+    hear(other, false);
+    for (const owner of [first, next]) {
+      assert.equal(fs.readFileSync(owner.contextFile, 'utf8'), clean);
+    }
+    assert.equal(written, locked ? clean : raw);
+    hear(next, true);
+    core.writeContext(next, raw);
+    assert.equal(fs.readFileSync(next.contextFile, 'utf8'), raw);
+  });
+}
+
+for (const who of ['owner', 'neighbor', 'another service', 'updating owner']) {
+  test('Off before Keep publication from ' + who, async (t) => {
+    const dir = tempDir();
+    const first = await testSettings('http://127.0.0.1:33', dir, {
+      contextFile: path.join(dir, 'uno.md'),
+    });
+    const next = { ...first, contextFile: path.join(dir, 'dos.md') };
+    const unrelated = who === 'another service';
+    const off = unrelated ? await testSettings('http://127.0.0.1:34', dir)
+      : who === 'neighbor' ? { ...first, userId: 'other', contextFile: undefined } : first;
+    if (who === 'updating owner') {
+      hear(first, true);
+      core.writeContext(first, SAID);
+    }
+    let interrupted = false;
+    const { renameSync } = fs;
+    const race = t.mock.method(fs, 'renameSync', (from, to) => {
+      if (!interrupted && to === core.secretsFile(next)) {
+        interrupted = true;
+        hear(off, false);
+      }
+      renameSync(from, to);
+    });
+    hear(next, true);
+    race.mock.restore();
+    assert.equal(interrupted, true);
+    const raw = 'Correo de trabajo: dana@example.org';
+    core.writeContext(next, raw);
+    assert.equal(core.keepsSecrets(next), unrelated);
+    assert.equal(fs.existsSync(core.secretsFile(next)), unrelated);
+    assert.equal(fs.readFileSync(next.contextFile, 'utf8'),
+      unrelated ? raw : 'Correo de trabajo: [redacted email]');
+    if (who === 'updating owner') {
+      assert.equal(fs.readFileSync(first.contextFile, 'utf8'), HIDDEN);
+    }
+    hear(next, true);
+    assert.equal(core.keepsSecrets(next), true);
+    core.writeContext(next, raw);
+    assert.equal(fs.readFileSync(next.contextFile, 'utf8'), raw);
+  });
+}
+
+// Keep and Off heard at the same time by two agents of one service.
+for (const timing of ['after', 'another service', 'new grant']) {
+  test('Off while Keep registers a file: ' + timing, async (t) => {
+    const dir = tempDir();
+    const first = await testSettings('http://127.0.0.1:40', dir, {
+      contextFile: path.join(dir, 'uno.md'),
+    });
+    const next = { ...first, contextFile: path.join(dir, 'dos.md') };
+    const unrelated = timing === 'another service';
+    const other = unrelated ? await testSettings('http://127.0.0.1:38', dir)
+      : { ...first, userId: 'other', contextFile: undefined };
+    hear(first, true);
+    core.writeContext(first, SAID);
+    const { linkSync } = fs;
+    let interrupted = false;
+    const race = t.mock.method(fs, 'linkSync', (from, to) => {
+      linkSync(from, to);
+      if (interrupted || !/^keep-[0-9a-f]+\.json$/.test(path.basename(to))) return;
+      interrupted = true;
+      hear(other, false);
+      if (timing === 'new grant') hear(first, true);
+    });
+    hear(next, true);
+    race.mock.restore();
+    assert.ok(interrupted);
+    core.writeContext(next, SAID);
+    assert.equal(fs.readFileSync(next.contextFile, 'utf8'), unrelated ? SAID : HIDDEN);
+    assert.equal(fs.readFileSync(first.contextFile, 'utf8'), unrelated ? SAID : HIDDEN);
+    hear(next, true);
+    core.writeContext(next, SAID);
+    assert.equal(fs.readFileSync(next.contextFile, 'utf8'), SAID);
+  });
+}
+
+// Off comes between reading the permission and registering the new file.
+for (const known of [true, false]) {
+  test(known ? 'Off ends a permission that Keep was extending'
+    : 'a first Keep that arrives after Off lasts until the next answer', async (t) => {
+    const dir = tempDir();
+    const first = await testSettings('http://127.0.0.1:41', dir, {
+      contextFile: path.join(dir, 'uno.md'),
+    });
+    const next = { ...first, contextFile: path.join(dir, 'dos.md') };
+    const other = { ...first, userId: 'other', contextFile: undefined };
+    if (known) {
+      hear(first, true);
+      core.writeContext(first, SAID);
+    }
+    const { linkSync } = fs;
+    let interrupted = false;
+    const race = t.mock.method(fs, 'linkSync', (from, to) => {
+      if (!interrupted && /^keep-[0-9a-f]+\.json$/.test(path.basename(to))) {
+        interrupted = true;
+        hear(other, false);
+        assert.equal(core.keepsSecrets(first), false);
+      }
+      return linkSync(from, to);
+    });
+    hear(next, true);
+    race.mock.restore();
+    assert.ok(interrupted);
+    assert.equal(core.keepsSecrets(next), !known);
+    core.writeContext(next, SAID);
+    if (known) assert.equal(fs.readFileSync(first.contextFile, 'utf8'), HIDDEN);
+    else hear(other, false);
+    assert.equal(core.keepsSecrets(next), false);
+    assert.equal(fs.readFileSync(next.contextFile, 'utf8'), HIDDEN);
+    hear(next, true);
+    core.writeContext(next, SAID);
+    assert.equal(fs.readFileSync(next.contextFile, 'utf8'), SAID);
+  });
+}
+
+test('Off stands when the file Keep prepared cannot be removed at once', async (t) => {
+  const dir = tempDir();
+  const first = await testSettings('http://127.0.0.1:39', dir, {
+    contextFile: path.join(dir, 'uno.md'),
+  });
+  const next = { ...first, contextFile: path.join(dir, 'dos.md') };
+  const other = { ...first, userId: 'other', contextFile: undefined };
+  hear(first, true);
+  core.writeContext(first, SAID);
+  const { renameSync, unlinkSync } = fs;
+  let source;
+  let failed = false;
+  const unlink = t.mock.method(fs, 'unlinkSync', (file) => {
+    if (file === source && !failed) {
+      failed = true;
+      throw Object.assign(new Error('busy'), { code: 'EIO' });
+    }
+    unlinkSync(file);
+  });
+  const rename = t.mock.method(fs, 'renameSync', (from, to) => {
+    if (to === core.secretsFile(first) && !source) {
+      source = from;
+      hear(other, false);
+    }
+    renameSync(from, to);
+  });
+  hear(next, true);
+  rename.mock.restore();
+  unlink.mock.restore();
+  assert.ok(failed);
+  assert.equal(core.keepsSecrets(next), false);
+  core.writeContext(next, SAID);
+  for (const owner of [first, next]) assert.equal(fs.readFileSync(owner.contextFile, 'utf8'), HIDDEN);
+});
+
+test('a second Off finds a new writer in another plugin before it takes the lock', async (t) => {
+  const dir = tempDir();
+  const first = await testSettings('http://127.0.0.1:36', dir, {
+    contextFile: path.join(dir, 'archivo.md'),
+  });
+  const other = { ...first, userId: 'other', contextFile: undefined };
+  const peer = await import(pathToFileURL(path.join(CORE, 'secrets.mjs')).href + '?peer');
+  peer.noteSecrets(other, null);
+  const guard = core.secretsFile(first) + '.lock';
+  const { linkSync } = fs;
+  let interrupted = false;
+  const race = t.mock.method(fs, 'linkSync', (from, to) => {
+    if (to === guard && !interrupted) {
+      interrupted = true;
+      peer.noteSecrets(other, null);
+    }
+    linkSync(from, to);
+  });
+  hear(first, true);
+  race.mock.restore();
+  assert.ok(interrupted);
+  assert.equal(core.keepsSecrets(first), false);
+  core.writeContext(first, SAID);
+  assert.equal(fs.readFileSync(first.contextFile, 'utf8'), HIDDEN);
+});
+
+test('Off retries a context still being published if its writer cannot mask it', async (t) => {
+  const dir = tempDir();
+  const first = await testSettings('http://127.0.0.1:35', dir, {
+    contextFile: path.join(dir, 'correo.md'),
+  });
+  const other = { ...first, userId: 'other', contextFile: undefined };
+  hear(first, true);
+  const { renameSync } = fs;
+  let interrupted = false;
+  const race = t.mock.method(fs, 'renameSync', (from, to) => {
+    if (to === first.contextFile) {
+      if (interrupted) throw Object.assign(new Error('busy context'), { code: 'EIO' });
+      interrupted = true;
+      hear(other, false);
+    }
+    renameSync(from, to);
+  });
+  assert.throws(() => core.writeContext(first, SAID), { code: 'EIO' });
+  race.mock.restore();
+  assert.equal(core.keepsSecrets(first), false);
+  hear(other, false);
+  assert.equal(fs.readFileSync(first.contextFile, 'utf8'), HIDDEN);
+});
+
+test('an interrupted Keep cannot discard a later Off', async (t) => {
+  const dir = tempDir();
+  const first = await testSettings('http://127.0.0.1:28', dir, {
+    contextFile: path.join(dir, 'first.md'),
+  });
+  const other = { ...first, userId: 'other', contextFile: undefined };
+  const { renameSync } = fs;
+  let failed = 0;
+  let busy = false;
+  const race = t.mock.method(fs, 'renameSync', (from, to) => {
+    if (busy && to === first.contextFile) {
+      failed += 1;
+      throw Object.assign(new Error('busy context'), { code: 'EIO' });
+    }
+    renameSync(from, to);
+    if (to === core.secretsFile(first)) {
+      core.writeContext(first, 'Écrivez à dana@example.org');
+      busy = true;
+      hear(other, false);
+    }
+  });
+  hear(first, true);
+  race.mock.restore();
+  assert.equal(failed, 1);
+  assert.equal(core.keepsSecrets(first), false);
+  assert.equal(fs.readFileSync(first.contextFile, 'utf8'), 'Écrivez à dana@example.org');
+  hear(other, false);
+  assert.equal(fs.readFileSync(first.contextFile, 'utf8'), 'Écrivez à [redacted email]');
+});
+
+test('an earlier cleanup cannot retire a newer failed revocation', async (t) => {
+  const dir = tempDir();
+  const first = await testSettings('http://127.0.0.1:29', dir, {
+    contextFile: path.join(dir, 'first.md'),
+  });
+  const next = { ...first, contextFile: path.join(dir, 'next.md') };
+  const other = { ...first, userId: 'other', contextFile: undefined };
+  hear(first, true);
+  core.writeContext(first, SAID);
+  const { renameSync } = fs;
+  let busy = false;
+  let failed = 0;
+  const race = t.mock.method(fs, 'renameSync', (from, to) => {
+    if (busy && to === next.contextFile) {
+      failed += 1;
+      throw Object.assign(new Error('busy context'), { code: 'EIO' });
+    }
+    renameSync(from, to);
+    if (to === first.contextFile && !busy) {
+      hear(next, true);
+      core.writeContext(next, 'Correo de trabajo: dana@example.org');
+      busy = true;
+      hear(other, false);
+    }
+  });
+  hear(first, false);
+  race.mock.restore();
+  assert.equal(failed, 1);
+  assert.equal(core.keepsSecrets(first), false);
+  assert.equal(fs.readFileSync(first.contextFile, 'utf8'), HIDDEN);
+  assert.equal(fs.readFileSync(next.contextFile, 'utf8'), 'Correo de trabajo: dana@example.org');
+  hear(other, false);
+  assert.equal(fs.readFileSync(next.contextFile, 'utf8'), 'Correo de trabajo: [redacted email]');
+});
+
+test('repeated revocations retain both busy paths in one pending receipt', async (t) => {
+  const dir = tempDir();
+  const first = await testSettings('http://127.0.0.1:30', dir);
+  const other = { ...first, userId: 'other' };
+  const files = ['uno.md', 'deux.md'].map((name) => path.join(dir, name));
+  const folder = path.dirname(core.secretsFile(first));
+  const receipts = () => fs.readdirSync(folder).filter((name) => name.startsWith('off-'));
+  const { renameSync, unlinkSync } = fs;
+  let saved = 0;
+  t.mock.method(fs, 'unlinkSync', (file) => {
+    if (file === core.secretsFile(first)) {
+      const originals = receipts().map((name) => core.readJson(path.join(folder, name)));
+      const active = core.readJson(file);
+      if (originals.some((row) => JSON.stringify(row) === JSON.stringify(active))) saved += 1;
+    }
+    unlinkSync(file);
+  });
+  let busy = false;
+  const race = t.mock.method(fs, 'renameSync', (from, to) => {
+    if (from === core.secretsFile(first)) {
+      throw Object.assign(new Error('rename failed'), { code: 'EIO' });
+    }
+    if (busy && files.includes(to)) {
+      throw Object.assign(new Error('busy context'), { code: 'EIO' });
+    }
+    renameSync(from, to);
+  });
+  for (const contextFile of [...files, ...files]) {
+    const current = { ...first, contextFile };
+    hear(current, true);
+    assert.ok(core.keepsSecrets(current));
+    busy = false;
+    core.writeContext(current, SAID);
+    busy = true;
+    hear(other, false);
+    assert.equal(core.keepsSecrets(current), false);
+    assert.equal(receipts().length, 1);
+  }
+  race.mock.restore();
+  assert.equal(saved, 4);
+  assert.deepEqual(files.map((file) => fs.readFileSync(file, 'utf8')), [SAID, SAID]);
+  hear(other, false);
+  assert.deepEqual(files.map((file) => fs.readFileSync(file, 'utf8')), [HIDDEN, HIDDEN]);
+  assert.deepEqual(receipts(), []);
+});
+
+test('an unreadable receipt folder cannot cancel revocation or its next retry', async (t) => {
+  const dir = tempDir();
+  const first = await testSettings('http://127.0.0.1:31', dir, {
+    contextFile: path.join(dir, 'premier.md'),
+  });
+  const other = { ...first, userId: 'other', contextFile: undefined };
+  hear(first, true);
+  core.writeContext(first, SAID);
+  const folder = path.dirname(core.secretsFile(first));
+  const { readdirSync, renameSync } = fs;
+  const busy = t.mock.method(fs, 'renameSync', (from, to) => {
+    if (to === first.contextFile) throw Object.assign(new Error('busy context'), { code: 'EIO' });
+    renameSync(from, to);
+  });
+  const unreadable = t.mock.method(fs, 'readdirSync', (file, ...args) => {
+    if (file === folder) throw Object.assign(new Error('read failed'), { code: 'EIO' });
+    return readdirSync(file, ...args);
+  });
+  hear(first, false);
+  assert.equal(core.keepsSecrets(first), false);
+  hear(other, false);
+  unreadable.mock.restore();
+  busy.mock.restore();
+  hear(other, false);
+  assert.equal(fs.readFileSync(first.contextFile, 'utf8'), HIDDEN);
+});
+
+test('Off redacts context before the file is published', async (t) => {
+  const settings = await testSettings(DOWN_URL, tempDir(), {
+    contextFile: path.join(tempDir(), 'moim.md'),
+  });
+  const published = [];
+  const { renameSync } = fs;
+  t.mock.method(fs, 'renameSync', (from, to) => {
+    if (to === settings.contextFile) published.push(fs.readFileSync(from, 'utf8'));
+    renameSync(from, to);
+  });
+  core.writeContext(settings, SAID);
+  assert.deepEqual(published, [HIDDEN]);
+});
+
+test('under Keep, a copy a killed process left goes after a day', async (t) => {
   const settings = await testSettings(DOWN_URL, tempDir());
   hear(settings, true);
   const memory = ownerMemory(settings);
   await openTurn(memory, 'one');
   const file = memory.fileOf('test:one');
-  const [old, fresh] = [`${file}.0a1b2c3d.tmp`, `${file}.1a1b2c3d.tmp`];
-  for (const copy of [old, fresh]) fs.writeFileSync(copy, SAID);
+  const old = interruptedCopy(t, file, SAID);
+  const fresh = interruptedCopy(t, file, SAID);
   const then = new Date(Date.now() - 2 * 86_400_000);
   fs.utimesSync(old, then, then);
   await memory.sweep();

@@ -50,7 +50,7 @@ from quotemem.core.forget_reword import (
     year_at,
 )
 from quotemem.core.judge_structure import ended_parts
-from quotemem.core.statement import token_contained
+from quotemem.core.statement import token_contained, token_seq
 
 _CODE: Final = re.compile(
     r"(?<![0-9A-Za-z])(?:[A-Z]{1,3} (?=[0-9]))?"
@@ -1149,7 +1149,23 @@ def _subject_verb(text: str, subject: re.Pattern[str]) -> str | None:
     match = subject.match(text)
     if match is None:
         return None
-    words = re.findall(r"[a-z]+", text[match.end():].casefold())[:10]
+    return predicate_verb(text[match.end():])
+
+
+_DERIVED_ADVERB: Final = re.compile(
+    r"[^aeiouy]*[aeiouy][a-z]*(?:al|ant|ate|ed|ent|ful|ing|ive|less|ous)ly")
+"""An English stem with both adjective and adverb endings. The last ending alone fits names."""
+
+
+def action_modifier(word: str, *, derived: bool = True) -> bool:
+    """A folded word between a subject and its action, or before an action on its own."""
+    return word in _MODIFIERS or derived and _DERIVED_ADVERB.fullmatch(word) is not None
+
+
+def predicate_verb(predicate: str, *, active: bool = False) -> str | None:
+    """The verb after a subject. A passive subject does not establish the actor."""
+    words = re.findall(r"[a-z]+", predicate.casefold())[:10]
+    passive = False
     helper: str | None = None
     index = 0
     while index < len(words):
@@ -1157,18 +1173,35 @@ def _subject_verb(text: str, subject: re.Pattern[str]) -> str | None:
         if word == "used" and words[index + 1:index + 2] == ["to"]:
             index += 2
             continue
-        if word in _MODIFIERS:
+        if action_modifier(word, derived=active):
             index += 1
             continue
         if word in _AUXILIARIES:
+            passive = _AUXILIARIES[word] == "be"
             helper = helper or _AUXILIARIES[word]
             index += 1
             continue
+        if active and passive and not word.endswith("ing"):
+            return None
         if helper in ("be", "have") and not (
                 word.endswith(("ing", "ed", "en")) or word in _PARTICIPLES):
             return helper
         return verb_stem(word)
     return helper if helper in ("be", "have") else None
+
+
+def completed_subject(words: Sequence[str], verb: str) -> str | None:
+    """The last subject word before a completed action, past modifiers and perfect tense."""
+    if len(words) < 2 or any(_AUXILIARIES.get(w.casefold()) == "modal" for w in words):
+        return None
+    action = words[-1].casefold()
+    if verb_stem(action) != verb or not (action.endswith("ed") or action in _PARTICIPLES):
+        return None
+    for subject in reversed(words[:-1]):
+        word = subject.casefold()
+        if not action_modifier(word) and _AUXILIARIES.get(word) != "have":
+            return subject
+    return None
 
 
 def fact_verbs(request: str) -> list[str]:
@@ -1194,6 +1227,13 @@ def bare_fact(request: str) -> bool:
         return False
     body = _FACT_LEAD.sub("", without_ask(ask), count=1)
     return _BARE_FACT.fullmatch(body) is not None
+
+
+def opens_user_predicate(text: str, auxiliary: str, word: str) -> bool:
+    """Whether the same auxiliary and predicate follow the user as subject."""
+    subject = _USER_SUBJECT.match(text)
+    return bool(subject and auxiliary in _AUXILIARIES
+                and token_seq(text[subject.end():])[:2] == [auxiliary, word])
 
 
 def user_verb(text: str) -> str | None:

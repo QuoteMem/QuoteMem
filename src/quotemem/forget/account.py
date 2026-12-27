@@ -25,10 +25,11 @@ from __future__ import annotations
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence, Set
 from dataclasses import dataclass, replace
 from functools import reduce
+from itertools import pairwise
 from typing import Final, Literal, Protocol
 
 from quotemem.core.entities import QuoteSpanV1
-from quotemem.core.forget import AccountState, ForgetAccountV1, TopicSearchV1
+from quotemem.core.forget import AccountState, ForgetAccountV1, ForgetRemainV1, TopicSearchV1
 from quotemem.core.forget_consent import VOTE_ASKED, VOTE_NOT_ASKED, EffectAnswer
 from quotemem.core.forget_receipts import ForgetChangedV1, StayV1
 from quotemem.core.placement import Says, Words
@@ -71,6 +72,45 @@ ASKS: Final = "asks"
 FORGOTTEN: Final = "forgotten"
 PARTLY: Final = "partly"
 NOTHING: Final = "nothing"
+
+
+def _unplaced(record: ForgetRequestV1, state: AccountState) -> bool:
+    """A stored command with no removal, or words that could not be linked to a decision."""
+    if state == NOTHING:
+        return record.said.route == "chat" or record.said.evidence is not None
+    return bool(record.topic and record.topic.unplaced)
+
+
+def separate_ranges(spans: Iterable[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Count overlapping ranges as one place. Adjacent ranges stay separate."""
+    found: list[tuple[int, int]] = []
+    for start, end in sorted(spans):
+        if found and start < found[-1][1]:
+            found[-1] = found[-1][0], max(end, found[-1][1])
+        else:
+            found.append((start, end))
+    return found
+
+
+def _remains(places: Sequence[LeftV1]) -> list[ForgetRemainV1]:
+    """Count continuous passages after each range has its verdict. An unlocated lead
+    adds no place to the ones already located in the same message."""
+    groups: dict[ForgetRemainV1, list[tuple[int, int]]] = {}
+    checked: dict[str, list[QuoteSpanV1]] = {}
+    for place in places:
+        if not place.unread and (span := place.span):
+            checked.setdefault(span.evidence_id, []).append(span)
+    for place in places:
+        if place.unread and (span := place.span) and _meet(span, checked.get(span.evidence_id, ())):
+            continue
+        ranges = groups.setdefault(place.remain, [])
+        if place.byte_start is not None and place.byte_end is not None:
+            ranges.append((place.byte_start, place.byte_end))
+    rows: list[ForgetRemainV1] = []
+    for row, ranges in groups.items():
+        gaps = sum(a[1] < b[0] for a, b in pairwise(separate_ranges(ranges)))
+        rows.append(row if not gaps else row.model_copy(update={"count": gaps + 1}))
+    return rows
 
 
 class Head(Protocol):
@@ -127,6 +167,7 @@ class Account:
         kept: The places the votes refused or the person did not pick.
         unread: Open places beyond those ``left`` has room for.
         search: What the topic reader checked and how much remains to check.
+        unplaced: Some words in the request had no decision.
         checking: The check of the whole store gave no answer. A later sweep checks again
             (`again`); nothing answers a ``stop``, the words it needs end with the request.
     """
@@ -143,6 +184,7 @@ class Account:
     checking: bool = False
     search: TopicSearchV1 | None = None
     messages: int = 0
+    unplaced: bool = False
 
     def __post_init__(self) -> None:
         """A search that may still find something limits what a write or a sweep can certify."""
@@ -170,9 +212,9 @@ class Account:
         return cls(
             state, stop, record.changed, record.reply_sentences,
             (*record.left, *(left_span(span, unread=True) for span in record.unseen)),
-            record.kept, record.unread if state != ASKS else 0, record.state == FAILED,
+            record.kept, record.unread, record.state == FAILED,
             record.checking, record.topic.search if record.topic else None,
-            record.reply_messages)
+            record.reply_messages, _unplaced(record, state))
 
     @classmethod
     def found(cls, leads: LeftOpen, search: TopicSearchV1 | None = None) -> Account:
@@ -207,7 +249,7 @@ class Account:
                    max(account.unread for account in accounts),
                    checking=any(account.checking for account in accounts),
                    search=TopicSearchV1.told(account.search for account in accounts),
-                   messages=messages)
+                   messages=messages, unplaced=any(account.unplaced for account in accounts))
 
     @property
     def words_only(self) -> bool:
@@ -235,10 +277,10 @@ class Account:
         return ForgetAccountV1(
             state=self.state, reason=self.reason, sentences=self.sentences,
             messages=self.messages, unread=self.unread, search=self.search,
+            unplaced=self.unplaced,
             gone=[] if changed is None else list(changed.taken),
             reworded=[] if changed is None else list(changed.reworded),
-            left=list(dict.fromkeys(place.remain for place in self.left)),
-            kept=list(dict.fromkeys(place.remain for place in self.kept)))
+            left=_remains(self.left), kept=_remains(self.kept))
 
     def again(self, leads: LeftOpen, view: View, scope: ScopeV1, *,
               checking: bool = False) -> Account:
@@ -345,7 +387,8 @@ def asking(record: ForgetRequestV1, leads: Iterable[LeftV1] = ()) -> Account:
     held = {unit.row for unit in units if _whole(unit) and unit.protected}
     judged = {unit.row for unit in units}
     left: dict[tuple[object, ...], LeftV1] = {}
-    for place in (*_by_votes(record, record.taken, touched), *leads, *record.left, *(
+    for place in (*_by_votes(record, record.taken, touched), *leads, *record.left,
+                  *(left_span(span, unread=True) for span in record.unseen), *(
             LeftV1(memory_id=item.memory_id) for item in record.mentions
             if item.memory_id not in judged)):
         if (place.memory_id in rows or place.memory_id in refused
@@ -357,6 +400,7 @@ def asking(record: ForgetRequestV1, leads: Iterable[LeftV1] = ()) -> Account:
     again = record.answer is not None and record.answer.again
     return Account(ASKS, UNCLEAR if again else _unanswered(record), record.changed,
                    left=tuple(left.values())[:MAX_UNITS],
+                   unread=record.unread + max(0, len(left) - MAX_UNITS),
                    search=record.topic.search if record.topic else None)
 
 
@@ -500,10 +544,16 @@ def close(
         if place.unread:
             counted.append(span)
         put(left, place)
-    # It took words of messages and no memory. A memory the votes refused that rests on those
-    # words is what the person still finds of them.
-    if record.changed and all(unit.item is None for unit in units if unit.n in taken):
-        gone = subtract_spans(record.changed.withheld, own)
+    # A refused memory can still tell what went from an independently chosen sentence.
+    hidden = _hidden(record, taken, own)
+    if record.changed and refused and hidden:
+        chosen = [unit for unit in units if unit.n in taken]
+        gone = hidden
+        if any(unit.item is not None for unit in chosen):
+            covered = [span for unit in chosen if unit.item is not None for span in unit.sources]
+            separate = [span for unit in chosen if unit.item is None for span in unit.sources
+                        if not _meet(span, covered)]
+            gone = subtract_spans(separate, subtract_spans(separate, hidden))
         for row in sorted(refused - open_rows - beside):
             if readable(row) and _where(needs := LeftV1(memory_id=row)) not in left and any(
                     _meet(span, heads[row].quotes) for span in gone):
@@ -517,15 +567,16 @@ def close(
     open_places = tuple(left.values())
     beyond = record.unread + max(0, len(open_places) - MAX_UNITS)
     why = LeftOpen(stop=_unanswered(record)).joined(LeftOpen(stop=stop)).stop
-    hidden = _hidden(record, taken, own) if not asks else ()
-    sentences, messages = view.counted(hidden)
+    sentences, messages = view.counted(() if asks else hidden)
     did = not asks and _changed(record, taken, sentences)
     clean = not open_places and not beyond and why is None and not checking
+    state: AccountState = ASKS if asks else (FORGOTTEN if clean else PARTLY) if did else NOTHING
     account = Account(
-        ASKS if asks else (FORGOTTEN if clean else PARTLY) if did else NOTHING, why, record.changed,
+        state, why, record.changed,
         sentences, open_places[:MAX_UNITS],
         tuple(kept.values())[:MAX_UNITS], beyond, failed, checking,
-        record.topic.search if record.topic else None, messages)
+        record.topic.search if record.topic else None, messages,
+        _unplaced(record, state))
     if account.state == NOTHING and record.answer is not None and not record.answer.numbers:
         # The person has just read what they leave.
         return replace(account, stop=DECLINED, kept=())
@@ -807,7 +858,7 @@ def _by_votes(record: ForgetRequestV1, taken: Collection[int],
         if row in touched:
             if not gone and (tied or held):
                 yield LeftV1(memory_id=row, tied=tied, protected=not tied)
-            elif not gone and _in_part(mine, taken):
+            elif not gone and _in_part(record, mine, taken):
                 yield LeftV1(memory_id=row)
             continue
         said = _said_of(mine)
@@ -820,14 +871,23 @@ def _by_votes(record: ForgetRequestV1, taken: Collection[int],
             yield LeftV1(memory_id=row, unread=said == "unread")
 
 
-def _in_part(units: Sequence[UnitV1], taken: Collection[int]) -> bool:
-    """Whether what stays of a memory that lost a piece still tells what was asked: its readers
-    did not refuse that text, or most votes asked for the whole memory. A wording without the
-    name is all a request for a name asks, and a cut with no details takes all that was asked
-    (``forget.decide.decide``)."""
+def _in_part(record: ForgetRequestV1, units: Sequence[UnitV1], taken: Collection[int]) -> bool:
+    """Whether the remaining wording may still tell what was asked."""
+    # Removing history leaves today's statement untouched, with its own votes.
+    if any(unit.n in taken and unit.change == VERSIONS for unit in units):
+        current = [unit for unit in units if unit.change != VERSIONS]
+        if current and _said_of(current) != VOTE_NOT_ASKED:
+            return True
+        # The classifiers read the target alone. A limit or replacement in the full
+        # request can explain why the readers declined to remove a match.
+        return not (record.limits or record.selects or record.told) and any(
+            _whole(unit) and unit.item in record.mentions and (basis := unit.basis)
+            and not basis.apart and basis.roles[0] == basis.roles[-1] >= 2
+            for unit in current)
     if any(unit.n in taken and unit.basis and not unread(unit.basis.remainder)
            and verdict(unit.basis.remainder) != VOTE_NOT_ASKED for unit in units):
         return True
+    # A name or a cut with no details takes all that was asked (forget.decide).
     cut = any(unit.n in taken and not _whole(unit) and unit.change != REWORD
               and not (unit.change == CUT and not unit.details) for unit in units)
     unchecked = any(unit.n in taken and unit.remainder_unchecked for unit in units)

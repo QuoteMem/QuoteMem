@@ -59,7 +59,8 @@ class TopicSearchV1(StrictModel):
     checked: NonNegativeInt
     remaining: PositiveInt
     near: bool
-    stopped: Literal["quiet", "budget", "unavailable"]
+    stopped: Literal["quiet", "budget", "unavailable", "filtered"]
+    """A filtered search counts unquoted sentences left outside the review."""
 
     @classmethod
     def quiet(cls, checked: int, remaining: int) -> TopicSearchV1 | None:
@@ -69,10 +70,9 @@ class TopicSearchV1(StrictModel):
 
     @staticmethod
     def told(searches: Iterable[TopicSearchV1 | None]) -> TopicSearchV1 | None:
-        """The one that a reply gives of all ``searches`` of its request: one whose rest may
-        hold a match before one that ended, and of these the one that left the most."""
+        """Give priority to pending reviews, then stopped pages, then filtered sentences."""
         return max(filter(None, searches), default=None,
-                   key=lambda search: (search.near, search.remaining))
+                   key=lambda search: (search.near, search.stopped != "filtered", search.remaining))
 
 
 class ForgetAccountV1(StrictModel):
@@ -85,6 +85,7 @@ class ForgetAccountV1(StrictModel):
         state: ``forgotten`` when something changed and nothing is left; ``partly`` when
             something changed otherwise; ``nothing``; ``asks`` while its question waits.
         search: The counts and stopping point of a topic search that ended early.
+        unplaced: Some words in the request had no decision.
         reason: Why nothing, or not everything, happened.
         gone: Memories no reader finds any more.
         reworded: Memories that now read otherwise.
@@ -109,6 +110,7 @@ class ForgetAccountV1(StrictModel):
     left: Annotated[list[ForgetRemainV1], Field(exclude_if=lambda value: not value)] = []
     kept: Annotated[list[ForgetRemainV1], Field(exclude_if=lambda value: not value)] = []
     unread: Annotated[NonNegativeInt, Field(exclude_if=lambda value: not value)] = 0
+    unplaced: Annotated[bool, Field(exclude_if=lambda value: not value)] = False
     review_pending: Annotated[bool, Field(exclude_if=lambda value: not value)] = False
     message: Annotated[str | None, Field(exclude_if=lambda value: value is None)] = None
 

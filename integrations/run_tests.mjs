@@ -38,7 +38,9 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   const named = args.filter((arg) => /\.[cm]?js$/.test(arg));
   const options = args.filter((arg) => !named.includes(arg));
   const files = named.length > 0 ? named : testFiles();
-  const run = spawnSync(process.execPath, ['--test', ...options, ...files], {
+  const profile = new URL('./core/test/profile.mjs', import.meta.url);
+  await import(profile.href);
+  const run = spawnSync(process.execPath, ['--test', `--import=${profile}`, ...options, ...files], {
     cwd: ROOT, stdio: 'inherit',
   });
   if (run.error) {

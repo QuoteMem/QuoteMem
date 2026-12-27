@@ -151,6 +151,7 @@ class QueryVectorCache:
     def embed(
         self, provider: EmbeddingProvider, request: EmbeddingRequest,
         identity: tuple[str, ...], scope: ScopeId, binding: IntegrityDigest,
+        on_miss: Callable[[], None] | None = None,
     ) -> _VectorOutcome:
         """Reuse a validated success, or call and validate the exact boundary.
 
@@ -160,6 +161,7 @@ class QueryVectorCache:
             identity: Complete request, release and embedding-space binding.
             scope: Exact scope's opaque identity, used for bounded invalidation.
             binding: Current authority, privacy epochs and embedding-state digest.
+            on_miss: Called outside the lock just before asking the provider.
 
         Returns:
             An immutable validated vector.
@@ -185,7 +187,7 @@ class QueryVectorCache:
             if cached is not None and cached[0] > self._clock():
                 self._vectors[key] = cached
                 return cached[1]
-        vector = _embedding(provider, request)
+        vector = _embedding(provider, request, on_miss)
         with self._lock:
             # The admission generation also distinguishes A -> B -> A or
             # eviction/re-entry while this call ran outside the lock.
@@ -242,9 +244,11 @@ def _strict_result(supplied: object) -> EmbeddingResult:
 
 
 def _embedding(
-    provider: EmbeddingProvider, request: EmbeddingRequest
+    provider: EmbeddingProvider, request: EmbeddingRequest, on_miss: Callable[[], None] | None,
 ) -> _VectorOutcome:
     """Call the bound embedding boundary; a failure is a Search error."""
+    if on_miss is not None:
+        on_miss()
     try:
         supplied = provider.embed(request)
     except ProviderError as error:
@@ -314,6 +318,7 @@ def prepare_bench_query(
     vector_cache: QueryVectorCache | None = None,
     vector_isolation: IntegrityDigest | None = None,
     lexical_only: bool = False,
+    on_miss: Callable[[], None] | None = None,
 ) -> PreparedBenchQuery:
     """Freeze one Search's recall v4 query with exactly bound vector reuse.
 
@@ -329,6 +334,7 @@ def prepare_bench_query(
             ``lexical_only``.
         previous: This Search's earlier frozen result after a delivery retry,
             retaining at most two exact provider outcomes (one stale recompute).
+        on_miss: Called only for a real provider request.
         vector_cache: Optional bounded cache owned by this service and provider.
             Only successful vectors cross request boundaries, never bundles.
         vector_isolation: Required with the cache: current principal, exact scope
@@ -458,9 +464,10 @@ def prepare_bench_query(
                         "authority": vector_isolation,
                         "embedding_space": embedding_space, "embedding_epoch": embedding_epoch,
                     }),
+                    on_miss,
                 )
                 if vector_cache is not None and vector_isolation is not None
-                else _embedding(embedding, provider_request)
+                else _embedding(embedding, provider_request, on_miss)
             )
             outcomes = (*outcomes, (identity, vector))
     raw = preflight.model_dump(mode="json")

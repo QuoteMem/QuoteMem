@@ -494,6 +494,8 @@ class DeliveryProjection:
     target: ReturnedItemV1
     memory: MemoryPresentation | None = None
     source: SourceRowV2 | None = None
+    # All evidence at one pin shares the same set of pending teachings.
+    reviewing: frozenset[str] = field(default=frozenset(), repr=False, compare=False)
 
 
 def delivery_projections(
@@ -506,6 +508,7 @@ def delivery_projections(
     speakers: Mapping[QuoteKey, str | None],
     as_of: int | None = None,
     remainders: bool = False,
+    reviewing: frozenset[str] = frozenset(),
     join_parts: bool = False,
     replaced: bool = False,
 ) -> tuple[DeliveryProjection, ...]:
@@ -524,6 +527,7 @@ def delivery_projections(
         speakers: Frozen labels resolved for the same pin's spans.
         as_of: Explicit world instant; required in world mode.
         join_parts: Join adjacent cited message parts in the newest readable support.
+        reviewing: Newly learned memory IDs awaiting a saved forget's first check.
         remainders: Whether an Evidence part a complete forget withheld bytes of may be
             delivered by its current remainder (the interactive Search of an ``agent``
             workspace, ``core.forget_remainder``): its source then shows its readable bytes
@@ -607,7 +611,7 @@ def delivery_projections(
                 )
             ):
                 raise QuoteMemError("delivery_stale", "Delivery Evidence is no longer readable")
-            projections.append(DeliveryProjection(target, source=source))
+            projections.append(DeliveryProjection(target, source=source, reviewing=reviewing))
             continue
         row = root.get_memory(target.object_id)
         if row is not None and (row.scope_kind, row.scope_id) != (scope.scope_kind, scope.scope_id):
@@ -769,10 +773,13 @@ def recheck_delivery(
     Raises:
         QuoteMemError: delivery_stale when any locator, end or rendered bytes changed.
     """
-    if any(value.source is not None and not value.source.withheld_spans
-           and (stored := root.get_source(value.source.object_id)) is not None
-           and stored.withheld_spans for value in previous):
-        root, _ = after_reteach(root, scope.scope_id, at_time)
+    # A pending teaching cannot replace a reviewed one that expired during Search.
+    for value in previous:
+        source = value.source
+        if source is not None and (stored := root.get_source(source.object_id)) is not None:
+            if len(source.withheld_spans) < len(stored.withheld_spans):
+                root, _ = after_reteach(root, scope.scope_id, at_time, reviewing=value.reviewing)
+                break
     current = delivery_projections(
         root,
         scope=scope,

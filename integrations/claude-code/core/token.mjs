@@ -28,9 +28,10 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { isLoopbackUrl, localService, readEnvFile } from './autostart.mjs';
+import { isLoopbackUrl, localService, readEnvFile, serviceDataDir } from './autostart.mjs';
 import { writableFolder } from './files.mjs';
 import { pinnedUrl } from './listener.mjs';
+import { createPrivateRecord } from './lock.mjs';
 import { homeDir } from './proc.mjs';
 
 const MAX_TOKEN_FILE_BYTES = 4096;
@@ -102,11 +103,123 @@ export function tokenAgain(settings, env = process.env) {
   return serviceToken(settings.store ? { QUOTEMEM_DATA_DIR: local.dataDir } : env, local);
 }
 
-// Keep the case on disk. A different link or a case-sensitive sibling stays separate.
-function storePath(name) {
+// The link's own spelling is absent from the target's resolved path.
+function linkName(parent, typed, link) {
+  if (!link.ino) return typed;
+  for (const child of fs.readdirSync(parent, { withFileTypes: true })) {
+    if (!child.isSymbolicLink()) continue;
+    const name = child.name;
+    if (name === typed) return typed;
+    const entry = fs.lstatSync(path.join(parent, name), { bigint: true, throwIfNoEntry: false });
+    if (entry?.isSymbolicLink() && entry.dev === link.dev && entry.ino === link.ino) return name;
+  }
+  return typed;
+}
+
+// Keep disk names between junctions, including the existing prefix of a new store.
+export function storePath(name) {
   if (process.platform !== 'win32') return name;
-  const real = writableFolder(name);
-  return real.toLowerCase() === name.toLowerCase() ? real : name;
+  let disk = writableFolder(name);
+  const tail = [];
+  try {
+    for (let at = name; at !== disk && at !== path.dirname(at); at = path.dirname(at)) {
+      const entry = fs.lstatSync(at, { bigint: true, throwIfNoEntry: false });
+      if (entry?.isSymbolicLink()) {
+        const parent = path.dirname(at);
+        tail.push(linkName(parent, path.basename(at), entry));
+        disk = writableFolder(parent);
+      } else {
+        tail.push(path.basename(disk));
+        disk = path.dirname(disk);
+      }
+    }
+    return path.join(disk, ...tail.reverse());
+  } catch { return name; }
+}
+
+const digest = text => createHash('sha256').update(text).digest('hex');
+
+function record(file) {
+  const st = fs.lstatSync(file);
+  if (!st.isFile() || st.size > 65536 || st.nlink !== 1) return null;
+  if (process.platform !== 'win32' && (st.uid !== process.getuid() || (st.mode & 0o077))) {
+    return null;
+  }
+  return JSON.parse(fs.readFileSync(file, 'utf8'));
+}
+
+// A queue may already hold turns before the first start creates workspace.json.
+// Bind it once. Reusing its address gives the next database its own waiting queue.
+function queueFor(places, queue, database, reserved) {
+  const claims = path.join(places, 'queues');
+  try {
+    for (;;) {
+      if (reserved?.has(queue)) {
+        queue = digest(queue);
+        continue;
+      }
+      const file = path.join(claims, queue);
+      if (!fs.existsSync(file)) {
+        if (!database) return queue;
+        try {
+          createPrivateRecord(file, JSON.stringify(database));
+          return queue;
+        } catch (error) {
+          if (error.code !== 'EEXIST') throw error;
+        }
+      }
+      const bound = record(file);
+      if (bound === database) return queue;
+      if (!/^[a-f0-9]{64}$/.test(bound)) break;
+      queue = digest(queue);
+    }
+  } catch { /* An unreadable claim never gives out its queue. */ }
+  return digest(JSON.stringify([queue, database]));
+}
+
+// Only the service's private receipt on this account can keep the earlier queue.
+// A mark copied with a data folder is not sufficient.
+function localQueue(folder, dir) {
+  const places = path.join(path.dirname(dir), '.local', 'state', 'quotemem');
+  let database;
+  try {
+    const workspace = path.join(folder, 'workspace');
+    database = digest(record(path.join(workspace, 'workspace.json')).db_uuid);
+    const mark = record(path.join(workspace, 'service-place'));
+    if (mark && (mark.restore == null || /^[a-f0-9]{64}$/.test(mark.restore))) {
+      const saved = record(path.join(places, database, mark.restore ?? 'route'));
+      if (saved?.folder === folder && !saved.pending && saved.mark?.owner === mark.owner
+          && saved.mark.generation === mark.generation && /^[a-f0-9]{64}$/.test(saved.queue)) {
+        return queueFor(places, saved.queue, database);
+      }
+    }
+  } catch { /* No completed opening here. */ }
+  // Match the service's first opening, even if no plugin saw the previous store.
+  const queue = digest(folder);
+  const reserved = new Set();
+  try {
+    for (const item of fs.readdirSync(places, { withFileTypes: true })) {
+      if (!item.isDirectory() || item.name === database) continue;
+      if (!/^[a-f0-9]{64}$/.test(item.name)) continue;
+      const route = path.join(places, item.name, 'route');
+      if (fs.existsSync(route)) reserved.add(record(route).queue);
+    }
+  } catch (error) {
+    if (error.code !== 'ENOENT') return digest(JSON.stringify([queue, database]));
+  }
+  return queueFor(places, queue, database, reserved);
+}
+
+/** A running sender may outlive its store, even at the same address and with the same token. */
+export function currentStore(settings) {
+  const local = settings.localService ?? settings.storeLocation;
+  if (!settings.store || !local) return true;
+  const { dataDir, dir, configured, followsStore } = local;
+  if (configured && dir) {
+    const home = path.dirname(dir);
+    if (storePath(serviceDataDir({ HOME: home, USERPROFILE: home })) !== dataDir) return false;
+  }
+  return !followsStore || localQueue(dataDir, dir) === settings.store;
 }
 
 /**
@@ -128,11 +241,15 @@ export function destination(env, url) {
       && storePath(fromHome(env.QUOTEMEM_TOKEN_FILE, env)) === storePath(file))
     || (found.source === 'env' && Boolean(env.QUOTEMEM_DATA_DIR)
       && found.token === readTokenFile(file));
-  const identity = followsStore ? folder
-    : listener.configured || env.QUOTEMEM_DATA_DIR ? JSON.stringify([folder, address]) : null;
+  const store = followsStore ? localQueue(folder, listener.dir)
+    : listener.configured || env.QUOTEMEM_DATA_DIR
+      ? digest(JSON.stringify([folder, address])) : undefined;
   return {
     ...found, localService: local && { ...local, dataDir: folder, followsStore },
-    store: identity ? createHash('sha256').update(identity).digest('hex') : undefined,
+    ...(!local && followsStore ? { storeLocation: {
+      dir: listener.dir, dataDir: folder, configured: listener.configured, followsStore,
+    } } : {}),
+    store,
   };
 }
 

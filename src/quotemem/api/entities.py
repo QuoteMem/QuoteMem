@@ -38,7 +38,9 @@ from quotemem.core.run_inputs import (
     EntityCreateV1,
     EntitySetTypeV1,
     EntityUpdateKeyV1,
+    EntityUpdateRequestV1,
     EntityUpdateSdkRunInputV1,
+    PersonChangeV1,
 )
 from quotemem.core.semantic import SystemTimestamp
 from quotemem.core.sensitivity_rules import stored_entity_type as stored_type
@@ -48,8 +50,11 @@ from quotemem.ingestion.authorization import check_add_grant
 from quotemem.providers.auth import AuthRequest, PrincipalGrant
 from quotemem.publication.history import MemoryReads, MemoryRows, cite
 from quotemem.store.domain import DOMAIN_ADAPTERS, EntityNameRowV1, EntityRowV1
-from quotemem.store.indexed import EntityNameRows, EntityRows
+from quotemem.store.entity_ops import TxnRows, is_sdk_entity
+from quotemem.store.erasure_gate import gate_for
+from quotemem.store.indexed import EntityNameRows, EntityRows, RunRevisionRows
 from quotemem.store.metadata import StrictModel
+from quotemem.store.people import decide
 from quotemem.store.writer import RowWrite, WriteTicket
 
 MAX_ENTITY_NAMES: Final = 32
@@ -170,7 +175,12 @@ def _active(rows: MemoryRows, entity_id: str) -> EntityRowV1 | None:
     if raw is None:
         return None
     entity = _ENTITY.validate_python(raw)
-    return entity if entity.state == "active" else None
+    return entity if entity.state == "active" and not _redirected(entity) else None
+
+
+def _redirected(entity: EntityRowV1) -> bool:
+    """A manual link remains for pending writes and undo but has no card of its own."""
+    return entity.identity is not None and entity.identity.manual_link
 
 
 class EntityService:
@@ -324,10 +334,15 @@ class EntityService:
                     scope_kind=rows.scope.scope_kind, scope_id=rows.scope.scope_id,
                     state="active",
                 )
-                page = [
-                    _ENTITY.validate_python(raw)
-                    for raw in rows.page(query, after=after, limit=limit)
-                ]
+                cursor = after
+                while len(page) < limit:
+                    batch = rows.page(query, after=cursor, limit=limit)
+                    page.extend(entity for raw in batch
+                                if not _redirected(entity := _ENTITY.validate_python(raw)))
+                    if len(batch) < limit:
+                        break
+                    cursor = batch[-1]["object_id"]
+                page = page[:limit]
             with_user = len(page) < limit and after != USER
             names = {row.object_id: _names_of(rows, row.object_id) for row in page}
             if with_user:
@@ -377,7 +392,7 @@ class EntityService:
         Args:
             scope (ScopeV1): The caller's exact scope.
             request_id (str): Idempotency key per (principal, scope, request_id).
-            entity_id (str): An entity an ``entity_update`` run created.
+            entity_id (str): An entity the SDK created.
             expected_type (str): The type the caller observed.
             entity_type (str): The new type, stored as ``stored_entity_type`` returns it.
 
@@ -404,7 +419,17 @@ class EntityService:
         )
         return self._update(scope, request)
 
-    def _update(self, scope: ScopeV1, request: EntityCreateV1 | EntitySetTypeV1) -> EntityRecordV1:
+    def decide(self, scope: ScopeV1, body: dict[str, Any]) -> str:
+        """Apply a card decision in the same turn as a forget or refuse a stale card."""
+        try:
+            request = PersonChangeV1.model_validate(body)
+        except ValidationError:
+            raise QuoteMemError("invalid_request", "Invalid person selection") from None
+        gate = gate_for(self._reads.writer)
+        with gate.turn(scope.scope_id, user=True), gate.shut(scope.scope_id):
+            return self._update(scope, request).entity_id
+
+    def _update(self, scope: ScopeV1, request: EntityUpdateRequestV1) -> EntityRecordV1:
         """Admit, run and finish one ``entity_update`` run under the Writer."""
         reads = self._reads
         writer = reads.writer
@@ -429,21 +454,43 @@ class EntityService:
                 if not isinstance(body, EntityUpdateSdkRunInputV1) or body.request != request:
                     raise QuoteMemError("binding_mismatch", "An entity update changed its input")
                 return self._written(exact, body.entity_id)
+            run_id = new_ulid() if run is None else run["object_id"]
+            txn = None
+            prior = None
+            if isinstance(request, PersonChangeV1):
+                txn = TxnRows(writer, exact.scope_kind, exact.scope_id,
+                              writer.get_counter("commit_seq") + 1, reads.clock(), run_id)
+                # One moved head proves the whole transaction, including an undo.
+                if run is None or not writer.indexed_reader().page(
+                    RunRevisionRows(origin_run_id=run_id), limit=1,
+                ):
+                    decide(txn, request)
+            elif isinstance(request, EntitySetTypeV1):
+                prior = self._observed(exact, request)
             if run is None:
-                run = self._admit(grant, exact, family, digest)
+                run = self._admit(grant, exact, family, digest, run_id)
+            else:
+                run = writer.resume_entity_update(run_id, digest)
             ticket = writer.issue_ticket(run["object_id"])
             selected = self._input(ticket, run, request, digest, payload)
-            entity = self._effect(ticket, exact, run, selected)
+            if txn is None:
+                return _record(exact, self._effect(ticket, exact, run_id, selected, prior))
+            if txn.written:
+                txn.stamp()
+                writer.commit_rows(
+                    ticket, txn.row_writes(), deletes=txn.row_deletes(), updated_at=txn.now,
+                    publish=lambda committed: reads.publisher.publish_commit(writer, committed))
             now = reads.clock()
             current = writer.get_row("run", run["object_id"])
             if current is None:
                 raise QuoteMemError("reference_missing", "An entity update lost its run")
             finished = {**current, "status": "succeeded", "updated_at": now, "finished_at": now}
             writer.write_bookkeeping(ticket, [RowWrite("run", _run(finished))])
-            return _record(exact, entity)
+            return self._written(exact, selected.entity_id)
 
     def _admit(
         self, grant: PrincipalGrant, scope: ScopeV1, family: str, digest: ContentBindingDigest,
+        run_id: str,
     ) -> dict[str, Any]:
         """Admit the request's run, empty and queued, at the scope's current epochs."""
         writer = self._reads.writer
@@ -451,7 +498,7 @@ class EntityService:
         if lease is None:
             raise QuoteMemError("lease_lost", "Entity updates need the active Writer")
         ticket = writer.admit_run(_run({
-            "object_id": new_ulid(), "run_kind": "entity_update",
+            "object_id": run_id, "run_kind": "entity_update",
             "commit_mode": "single_compensatable", "status": "queued", "stage": "await_input",
             "attempt": 0, "idempotency_key": family, "run_generation": 0,
             "admission_digest": digest, "principal_id": grant.principal_id,
@@ -469,7 +516,7 @@ class EntityService:
 
     def _input(
         self, ticket: WriteTicket, run: dict[str, Any],
-        request: EntityCreateV1 | EntitySetTypeV1, digest: ContentBindingDigest,
+        request: EntityUpdateRequestV1, digest: ContentBindingDigest,
         payload: ContentBindingDigest,
     ) -> EntityUpdateSdkRunInputV1:
         """Write the run's input once and attach it; on a repeat, read the attached one."""
@@ -486,7 +533,7 @@ class EntityService:
                 admission_digest=digest, payload_digest=payload, run_kind="entity_update",
                 source="sdk", business_key=EntityUpdateKeyV1(request_id=request.request_id),
                 request=request,
-                entity_id=request.entity_id if isinstance(request, EntitySetTypeV1) else new_ulid(),
+                entity_id=new_ulid() if isinstance(request, EntityCreateV1) else request.entity_id,
             )
             reference = writer.put_logical_artifact(
                 ticket, "run_input", body, created_at=self._reads.clock(),
@@ -501,61 +548,48 @@ class EntityService:
         return body
 
     def _effect(
-        self, ticket: WriteTicket, scope: ScopeV1, run: dict[str, Any],
-        selected: EntityUpdateSdkRunInputV1,
+        self, ticket: WriteTicket, scope: ScopeV1, run_id: str,
+        selected: EntityUpdateSdkRunInputV1, prior: EntityRowV1 | None,
     ) -> EntityRowV1:
-        """Write the run's one entity row, unless an earlier attempt already did."""
+        """Write the SDK entity and end the run together."""
         writer = self._reads.writer
-        stored = writer.get_row("entity", selected.entity_id)
         request = selected.request
-        if stored is not None and isinstance(request, EntityCreateV1):
-            entity = _ENTITY.validate_python(stored)
-            if entity.created_by_run_id != run["object_id"]:
-                raise QuoteMemError("binding_mismatch", "An SDK entity id belongs to another run")
-            return entity
         now = self._reads.clock()
         sequence = writer.get_counter("commit_seq") + 1
         if isinstance(request, EntityCreateV1):
+            if writer.get_row("entity", selected.entity_id) is not None:
+                raise QuoteMemError("binding_mismatch", "An SDK entity id is already in use")
             entity = EntityRowV1(
                 object_id=selected.entity_id, scope_kind=scope.scope_kind,
                 scope_id=scope.scope_id, entity_type=request.entity_type, state="active",
-                created_by_run_id=run["object_id"], commit_seq=sequence, created_at=now,
-                updated_at=now,
+                created_by_run_id=run_id, commit_seq=sequence, created_at=now, updated_at=now,
             )
         else:
-            entity = self._retyped(scope, request, stored, sequence, now)
-            if entity is None:
-                return _ENTITY.validate_python(stored)
-        writer.commit_rows(
-            ticket, [RowWrite("entity", entity)], updated_at=now,
+            assert isinstance(request, EntitySetTypeV1) and prior is not None
+            entity = prior.model_copy(update={
+                "entity_type": request.entity_type, "commit_seq": sequence, "updated_at": now,
+            })
+        writer.commit_sdk_entity(
+            ticket, entity, updated_at=now,
             publish=lambda committed: self._reads.publisher.publish_commit(writer, committed),
         )
         return entity
 
-    def _retyped(
-        self, scope: ScopeV1, request: EntitySetTypeV1, stored: dict[str, Any] | None,
-        sequence: int, now: int,
-    ) -> EntityRowV1 | None:
-        """The retyped row, or None when this run's retype is already written."""
-        writer = self._reads.writer
+    def _observed(self, scope: ScopeV1, request: EntitySetTypeV1) -> EntityRowV1:
+        """Check the observed SDK type before admission under the commit mutex."""
+        stored = self._reads.writer.get_row("entity", request.entity_id)
         if stored is None or (stored["scope_kind"], stored["scope_id"]) != (
             scope.scope_kind, scope.scope_id,
         ) or stored["state"] != "active":
             raise QuoteMemError("scope_denied", "Entity is unavailable")
         entity = _ENTITY.validate_python(stored)
-        creator = writer.get_row("run", entity.created_by_run_id)
-        if creator is None or creator["run_kind"] != "entity_update":
+        creator = self._reads.writer.get_row("run", entity.created_by_run_id)
+        if not is_sdk_entity(stored) or creator is None or creator["run_kind"] != "entity_update":
             raise QuoteMemError("operation_conflict", "Only an SDK entity changes its type")
-        if entity.entity_type == request.entity_type and entity.entity_type != (
-            request.expected_type
-        ):
-            return None
         if entity.entity_type != request.expected_type:
             raise QuoteMemError("operation_conflict",
                                 "The entity's type is no longer the observed one")
-        return entity.model_copy(update={
-            "entity_type": request.entity_type, "commit_seq": sequence, "updated_at": now,
-        })
+        return entity
 
     def _written(self, scope: ScopeV1, entity_id: str) -> EntityRecordV1:
         """The current record of the entity a finished run wrote."""

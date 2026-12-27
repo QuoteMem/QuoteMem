@@ -71,6 +71,7 @@ const EXIT_SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP'];
 const V2_EVENTS = [
   'session.created',
   'session.deleted',
+  'session.compaction.ended',
   'session.text.ended',
   'session.execution.succeeded',
   'session.execution.failed',
@@ -582,11 +583,15 @@ export class OpenCodeMemory {
         if (p.sessionID) await this.turnEnd(p.sessionID);
         break;
       case 'session.compacted':
-        if (p.sessionID) await this.serial(p.sessionID, () => this.memory.compacted({ session: p.sessionID }));
+        await this.compacted(p.sessionID);
         break;
       default:
         break;
     }
+  }
+
+  async compacted(session) {
+    if (session) await this.serial(session, () => this.memory.compacted({ session }));
   }
 
   // ------------------------------------------------------------ 2.x wiring
@@ -599,6 +604,9 @@ export class OpenCodeMemory {
         break;
       case 'session.deleted':
         if (data.sessionID) await this.endSession(data.sessionID);
+        break;
+      case 'session.compaction.ended':
+        await this.compacted(data.sessionID);
         break;
       case 'session.text.ended':
         this.assistantText({ sessionID: data.sessionID, messageID: data.assistantMessageID, partID: data.ordinal, text: data.text });

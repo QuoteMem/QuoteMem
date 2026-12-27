@@ -52,8 +52,8 @@ work done that nobody is doing (`AddFollowups.goes_on`). An exact resend of an A
 finds it without a record, starts a new background run and answers 202; that run reads the
 settled forget work.
 
-A forget of the same user that commits after an Add's input was saved and before it was
-ordered deletes that input, and the Writer refuses the Add's Run for good
+A forget that overtakes a saved Add before ordering retires its raw input and leaves
+the service a sealed request. The Writer refuses the Add's original Run for good
 (``erase_fenced``). In the agent service the forget is often the service's own: the
 in-chat forget work of the user's previous Add, which runs in the background while the
 plugin sends the next batch. The core's answer, 422
@@ -116,7 +116,7 @@ from quotemem.core.errors import ProviderAway, QuoteMemError, RecoveryInProgress
 from quotemem.core.identity import canonical_json, scope_id
 from quotemem.core.readmission import MAX_READMISSIONS, readmitted_request_id
 from quotemem.core.request_budget import RequestBudget, current_budget, request_budget
-from quotemem.ingestion.boundary import AddRequestV1
+from quotemem.ingestion.boundary import SAVED_ADD, AddRequestV1
 from quotemem.ingestion.service import admitted_consent
 from quotemem.providers.egress_guard import texts_of
 
@@ -174,7 +174,7 @@ def readmitted_request(request: AddRequestV1, admission: int) -> AddRequestV1:
     return AddRequestV1.model_validate({
         **request.model_dump(mode="json"), "privacy_data": request.privacy_data,
         "request_id": readmitted_request_id(request.request_id, admission),
-    })
+    }, context=SAVED_ADD)
 
 
 def _readmissions(request_id: str) -> tuple[str, ...]:
@@ -474,9 +474,10 @@ class AddFollowups:
         self.start(request)
         return False
 
-    def start(self, request: AddRequestV1) -> bool:
+    def start(self, request: AddRequestV1, *, life: int | None = None) -> bool:
         """Start a background run of this Add unless one is known.
 
+        A paused synchronous forget supplies the consent epoch of its saved Add.
         A run beyond ``MAX_RUNNING`` waits for a thread, and its resends read it meanwhile as
         any other. An Add without a run is received again by every resend: with 120 Adds of
         one user waiting, those receptions took more time than storing the Adds.
@@ -490,7 +491,8 @@ class AddFollowups:
                 return True
         store = self.store
         epoch = None if store is None else store.erase_epoch(request.user_id)
-        life = self.life(request.user_id)
+        if life is None:
+            life = self.life(request.user_id)
         with self._lock:
             if key in self._runs or key in self._refused:
                 return True
@@ -901,7 +903,8 @@ class FollowedDispatch:
         """Gives up the attempt's place in the admission queue once a background run
         re-admits the Add."""
         self._waiting = False
-        self._retry_life: int | None = None
+        self._retried = False
+        self._life: int | None = None
 
     def step(self) -> bool:
         """The inner step; an Add a forget overtook is completed by its background run.
@@ -913,23 +916,22 @@ class FollowedDispatch:
                 resend after the start starts it); the refusal of an Add refused for good.
         """
         followups = self._followups
-        life = None
         if not self._inner.accepted:
-            # A deletion can finish before the first step reports its refusal.
-            if self._retry_life is None:
-                life = followups.life(self._request.user_id)
+            # A deletion can finish before even the first step reaches the store.
+            if self._life is None:
+                self._life = followups.life(self._request.user_id)
             if followups.held_back(self._request):
                 raise QuoteMemError("delivery_busy",
                                     "An earlier Add of this session awaits its re-admission; retry")
         try:
-            with (nullcontext() if self._retry_life is None else admitted_consent(
-                    scope_id("user", self._request.user_id), self._retry_life)):
+            with (nullcontext() if self._life is None else admitted_consent(
+                    scope_id("user", self._request.user_id), self._life)):
                 return self._inner.step()
         except QuoteMemError as error:
-            if (error.code == "erasure_in_progress" and life is not None
+            if (error.code == "erasure_in_progress" and not self._retried and self._life is not None
                     and not self._inner.accepted and followups.store is not None
                     and not followups.store.deleting(self._request.user_id)):
-                self._retry_life = life
+                self._retried = True
                 self._waiting = True
                 return False
             if error.code != OVERTAKEN:

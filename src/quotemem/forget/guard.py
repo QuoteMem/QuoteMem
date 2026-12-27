@@ -99,6 +99,7 @@ from quotemem.core.recall_agent import request_sentences
 from quotemem.core.relearn import (
     _HAN_LINKING,  # pyright: ignore[reportPrivateUsage]
     _HAN_PRONOUN,  # pyright: ignore[reportPrivateUsage]
+    other_person,
 )
 from quotemem.core.statement import folded, own_token, token_seq, token_spans
 from quotemem.forget.request_record import UnitV1
@@ -240,6 +241,23 @@ def _spoken(text: str) -> list[tuple[str, int, int]]:
 
 def _words(text: str) -> list[str]:
     return [word for word, _, _ in _spoken(text)]
+
+
+def _reported_verb(required: list[str], words: list[str]) -> list[int] | None:
+    """A cited relative repeats the speaker's verb and object in another tense."""
+    if (len(required) < 4 or required[0] != USER_TIE_PREFIX or required[1] not in TIES
+            or not clause_words(required[3])):
+        return None
+    subject, verb, obj = required[1:4]
+    stem = verb_stem(verb)
+    if words[:3] != [_SELF, stem, obj]:
+        return None
+    forms = [i for i in range(4, len(words) - 1) if words[i - 1] == subject
+             and words[i + 1] == obj and verb_stem(words[i]) == stem]
+    if len(forms) != 1:
+        return None
+    at = forms[0]
+    return _positions(required, [*words[:at], verb, *words[at + 1:]])
 
 
 def _aligned(
@@ -394,6 +412,13 @@ def bound_spans(
             matches.append([(low, high)])
             continue
         positions = list(range(len(words))) if sub else _aligned(claim, sentence, spans)
+        if positions is None and told and not protect and (report := _reported_verb(claim, words)):
+            # Only a modifier of the role can intervene. Never add another speaker's object.
+            gap = sentence[spans[report[0]][2]:spans[report[1]][1]]
+            if (report[-1] - report[1] != len(report) - 2 or other_person(gap, token_seq(gap))
+                    or negated(gap) or _CLAUSE_CUT.search(gap)):
+                return ()
+            positions = report
         if positions is None:
             continue
         # A gap never licenses the intervening characters or even their separators.
@@ -556,6 +581,9 @@ def names_bearer(tie: tuple[str, str], clause: str) -> bool | None:
         if clause[start:end] != name:
             continue
         prefix = clause[:start]
+        # When the name is the subject, the tense follows it.
+        if not prefix.strip() and not tells_now(clause[end:]):
+            return False
         direct = _direct_owner(description, _HAN_ONE.sub("", prefix))
         if not direct and not gives_name(clause[:end], name):
             continue

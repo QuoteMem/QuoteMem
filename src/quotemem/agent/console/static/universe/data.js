@@ -123,6 +123,7 @@ export function adaptGraph(graph, options = {}) {
       id: e.entity_id,
       type: ENTITY_TYPES.has(e.entity_type) ? e.entity_type : "other",
       names: names(e.names),
+      ...(["merge", "part"].includes(e.undo) ? { undo: e.undo } : {}),
       ...(e.entity_type === "pet" && e.species ? { species: e.species } : {}),
     });
   });
@@ -167,6 +168,7 @@ export function adaptGraph(graph, options = {}) {
   memories.sort((a, b) => a.created_at_ms - b.created_at_ms || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   return {
     now_ms: nowMs,
+    ...(Number.isSafeInteger(graph.scope_seq) ? { scope_seq: graph.scope_seq } : {}),
     range: viewRange(nowMs, memories.map((m) => m.created_at_ms), offset),
     entities,
     memories,
@@ -260,9 +262,6 @@ async function call(method, route, body, signal) {
       error.retryAfter = detail?.retry_after_ms;
     }
     if (route.startsWith("place-model")) {
-      const body = await res.json().catch(() => null);
-      const detail = body?.error && typeof body.error === "object" ? body.error : body; // {code, message, ...}
-      error.code = typeof detail?.code === "string" ? detail.code : undefined;
       error.detail = detail && typeof detail === "object" ? detail : null;
     }
     throw error;
@@ -359,6 +358,14 @@ export async function readFigures(user) {
     if (figures && typeof figures === "object" && !Array.isArray(figures)) { return { stamp, figures }; }
   } catch (err) { /* The browser's copy still works. */ }
   return null;
+}
+
+export async function changePerson(user, body) {
+  const response = await call("POST", "people", { user_id: user, ...body },
+    AbortSignal.timeout(30000));
+  const changed = await response.json();
+  try { QMPrefs.setItem("quotemem.console.changed", String(Date.now())); } catch {}
+  return changed;
 }
 
 export async function writeFigure(user, subject, look, n) {

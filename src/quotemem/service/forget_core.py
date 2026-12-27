@@ -229,6 +229,7 @@ from quotemem.service.forget_complete import (
     complete,
     preview_names,
     quote_matches,
+    unplaced,
     voted_citations,
 )
 from quotemem.service.forget_lines import (
@@ -242,6 +243,7 @@ from quotemem.service.forget_parts import (
     beside_corrections,
     clauses_apart,
     combined,
+    kept_member,
     lending_lists,
     list_places,
     may_tell,
@@ -1032,7 +1034,8 @@ def _rounds(units: Sequence[UnitV1], numbers: Sequence[int]) -> Iterator[tuple[i
 
 
 def _progress(topic: TopicProgressV1 | None, pool: Mapping[str, CandidateRow],
-              named: Iterable[str], beside: TopicSearchV1 | None = None) -> TopicProgressV1 | None:
+              named: Iterable[str], beside: TopicSearchV1 | None = None, *,
+              unmatched: bool = False) -> TopicProgressV1 | None:
     """How far a request was searched: its ``topic`` without the memories it ``named``, and what
     the search for its other words (``beside``) left.
 
@@ -1043,6 +1046,8 @@ def _progress(topic: TopicProgressV1 | None, pool: Mapping[str, CandidateRow],
         again = {pool[key].revision_id for key in named if key in pool}
         topic = topic.model_copy(update={
             "revisions": tuple(key for key in topic.revisions if key not in again)})
+    if unmatched:
+        topic = (topic or TopicProgressV1()).model_copy(update={"unplaced": True})
     return searched(topic, beside)
 
 
@@ -1263,7 +1268,7 @@ def places_of(row: OutcomeRow) -> tuple[LeftV1, ...]:
     if row.memory_id:
         return (LeftV1(memory_id=row.memory_id, own_day=row.reason == OWN_DAY),)
     if row.span is not None:
-        return (left_span(row.span),)
+        return (left_span(row.span, unread=row.reason == UNCHECKED),)
     return () if row.message is None else (LeftV1(evidence_id=row.message),)
 
 
@@ -2253,7 +2258,7 @@ class ForgetCore:
                 part=part - names_alone, assigned=(
                     own & names_alone if proposal.naming else frozenset()),
                 reached=reached - only_named,
-                theirs=frozenset(whose),
+                theirs=frozenset(whose), unrelated=proposal.unrelated_in(rows),
                 kind=kind, selects=proposal.selects, limited=limited, only_asked=only_asked,
                 alone=alone, selected=chosen, told=told_whole, all_of=proposal.all_of,
                 protected=protected, once=once,
@@ -2309,6 +2314,19 @@ class ForgetCore:
                     only_asked) else set[str]()
         agreed = {(u.row, u.details[0]) for u in units if len(u.details) == 1
                   and one_mind(ballots.get(effect_key(u), ()), _VOTE_ASKED)}
+        complements: dict[str, Offer] = {}
+        if len(record.limits) == 1 and len(record.named) == 1 and len(agreed) > 1:
+            # A limit can name the sole member left by the voted cuts. Bind that proof
+            # to the exact joint change, never the whole memory or another combination.
+            limit, = limit_texts(record)
+            target = " ".join(self._phrases(record))
+            refused = {(u.row, u.details[0]) for u in units if len(u.details) == 1
+                       and is_refused(ballots.get(effect_key(u), ()))}
+            for offer in offers:
+                if (len(offer.details) > 1 and set(offer.details) == {
+                        place for row, place in agreed if row == offer.memory_id}
+                        and (offer.memory_id, kept_member(offer, target, limit)) in refused):
+                    complements[offer.memory_id] = offer
         if not only_asked:
             # When the only offered detail is disputed, every vote for
             # the remainder and only part of the whole places the target
@@ -2399,10 +2417,10 @@ class ForgetCore:
                            or proposal.selects or proposal.refers) else final)
             checked = [unit.model_copy(update={"votes": ()})
                        if unit.details and unit.row in picked else unit for unit in choices]
-            closed = self._bounded_by(
-                record, checked,
-                rest, agreed, prior=prior, unresolved=unresolved, rows=rows, choosing=choosing,
-                limits=limits)
+            bounded = functools.partial(
+                self._bounded_by, record, rest=rest, agreed=agreed, prior=prior, rows=rows,
+                choosing=choosing, limits=limits, complements=complements, unresolved=unresolved)
+            closed = bounded(checked)
             # What stays although most votes asked for it is named too.
             if unsettled := missing | {key for key, given in tallies.items() if full(given)
                                        and verdict(given) == _VOTE_ASKED}:
@@ -2443,9 +2461,7 @@ class ForgetCore:
                 names_asked=proposal.naming, asked=lambda shown: self._asked_alone(
                     asking, shown, send=send, bind=bind, missing=unchecked, disputed=unchecked,
                     read=clauses))
-            pieces = self._read_apart(checked, pieces, lambda narrowed: self._bounded_by(
-                record, narrowed, rest, agreed, prior=prior, unresolved=unresolved, rows=rows,
-                choosing=choosing, limits=limits))
+            pieces = self._read_apart(checked, pieces, bounded)
             # What a cut takes out of a statement goes out of the quotes it rests on as well.
             pieces, in_doubt = settle_lost(pieces, numbers, rows, lambda shown: self._answers(
                 asking, shown, send=send, bind=bind), retold, decision.take)
@@ -2464,10 +2480,12 @@ class ForgetCore:
                 left_open = left_open.joined(LeftOpen.of(
                     (new for _, new in pairs if new.n in refused_numbers), unread=False))
                 pairs = [(old, new) for old, new in pairs if new.n not in refused_numbers]
+            withheld = tuple(s for s, effect in questions.items()
+                             if not one_mind(clauses.get(effect.memory_id, ()), _VOTE_ASKED))
             extra = self._supplement(
                 scope, record, () if unresolved else self._targets(record, proposal.refers),
                 pool, rows, offers, pieces, decision.take, answers, asking, protected,
-                proposal, send=send, bind=bind)
+                proposal, primary, withheld, send=send, bind=bind)
             proposed = set(decision.take)
             if primary and final is bound:
                 # Resolve inferred extents and ties after the normal readings.
@@ -2493,10 +2511,8 @@ class ForgetCore:
                     # overlap using the first bounds, keeping every other limit.
                     initial = [u.model_copy(update={"votes": first_bound.get((u.n, u.row), ())})
                                if u.row in restore else u for u in checked]
-                    available = {(u.n, u.row) for u in self._bounded_by(
-                        record, initial, rest, agreed, prior=prior, rows=rows, choosing=choosing,
-                        limits=limits)
-                        if u.row in restore and not u.protected and not u.choosable}
+                    available = {(u.n, u.row) for u in bounded(initial)
+                                 if u.row in restore and not u.protected and not u.choosable}
                     for index, (old, new) in enumerate(pairs):
                         if old.protected and (old.n, old.row) in available and old == new:
                             free = old.model_copy(update={"protected": False})
@@ -2555,6 +2571,7 @@ class ForgetCore:
                 phrases=self._anchors(phrases, proposal.all_of, record),
                 rows=rows, offers=offers, contexts=extra.context, read=self._rows.said,
                 proposed=proposed,
+                withheld=withheld,
                 constrained=(fixed - resolved_rows) | _namesakes(rows.values()),
                 identified=set(whose) - _namesakes(rows.values()))
             pieces, votes = elected_units(pieces, votes)
@@ -2585,7 +2602,9 @@ class ForgetCore:
                 unseen=unseen, topic=_progress(proposal.topic, pool, (
                     *rows, *(unit.row for unit in pieces if unit.item is not None),
                     *(place.memory_id for place in left_open.left if place.memory_id)),
-                    extra.search))
+                    extra.search, unmatched=any(
+                        not any(a < high and low < b for a, b in beside)
+                        for low, high in unplaced(record, decided=True))))
             # An unanswered check cannot show whether the other words in the same
             # message are new information. Keep them, and say that it is not finished.
             unanswered = (chat and bool(news) and not any(news)
@@ -2694,7 +2713,8 @@ class ForgetCore:
         self, scope: ScopeV1, record: ForgetRequestV1, phrases: Sequence[str],
         pool: Mapping[str, CandidateRow], rows: dict[str, CandidateRow], offers: list[Offer],
         pieces: Sequence[UnitV1], going: Collection[int], ballots: Answers, asking: str,
-        protected: frozenset[str], proposal: Proposal, *, send: Send, bind: Bind,
+        protected: frozenset[str], proposal: Proposal, primary: Readings | None,
+        withheld: Sequence[QuoteSpanV1], *, send: Send, bind: Bind,
     ) -> Supplement:
         """Use the store's regular builder on newly discovered carriers only."""
         if not self._reader or not phrases:
@@ -2713,6 +2733,7 @@ class ForgetCore:
 
         return complete(
             self._reader, scope, record, phrases, pool, pieces, going, ballots,
+            primary=primary, withheld=withheld,
             judge=lambda page: self._answers(asking, page, send=send, bind=bind),
             nearby=None if proposal.naming else self._nearby, build=build,
             apart=proposal.apart if going else frozenset(),
@@ -2725,6 +2746,7 @@ class ForgetCore:
         unresolved: bool = False,
         rows: Mapping[str, CandidateRow] = MappingProxyType({}),
         choosing: bool = False, limits: Limits | None = None,
+        complements: Mapping[str, Offer] = MappingProxyType({}),
     ) -> tuple[UnitV1, ...]:
         """Close each choice with its limit, independent of later votes or answers.
 
@@ -2735,9 +2757,9 @@ class ForgetCore:
         """
         limits = limits or Limits.of(record, [unit.now or "" for unit in units])
         held = {u.n for u in units} if unresolved else self._protected(
-            record, units, limits, rest, agreed, prior)
+            record, units, limits, rest, agreed, prior, complements=complements)
         free = held - self._protected(
-            record, units, limits, rest, agreed, prior, choosing=True) if (
+            record, units, limits, rest, agreed, prior, complements=complements, choosing=True) if (
             choosing and not unresolved) else set[int]()
         # A previous edit can leave the old citation unreadable while
         # another fact still quotes its surviving words. Approval of the
@@ -2763,7 +2785,7 @@ class ForgetCore:
         self, record: ForgetRequestV1, units: Sequence[UnitV1], limits: Limits,
         rest: Set[str], agreed: Set[tuple[str, tuple[int, int]]],
         prior: Mapping[str, tuple[QuoteSpanV1, ...]] = MappingProxyType({}),
-        *, choosing: bool = False,
+        *, choosing: bool = False, complements: Mapping[str, Offer] = MappingProxyType({}),
     ) -> set[int]:
         """Choices that would also take what stays, in a statement or its source.
 
@@ -2798,10 +2820,8 @@ class ForgetCore:
                 and is_refused(u.votes) and u.sources]
         target = " ".join(self._phrases(record))
         if record.limits and len(record.named) <= 1:
-            # With a single target, two approved cuts must either name
-            # their values explicitly or be alternative extents of one
-            # value, the words of one within those of the other. Two
-            # that each take words the other leaves are two values.
+            # One target can have nested boundaries. Distinct values must be
+            # named, or form the voted complement of one named list member.
             cut_words: dict[str, list[Counter[str]]] = {}
             for unit in units:
                 if len(unit.details) == 1 and (unit.row, unit.details[0]) in agreed:
@@ -2812,7 +2832,13 @@ class ForgetCore:
                         if any(a - b and b - a for a in taken for b in taken)
                         and any(not token_contained(statements[row][a:b].decode(), target)
                                 for mine, (a, b) in agreed if mine == row)}
-            held.update(unit.n for unit in units if unit.row in separate)
+            for unit in units:
+                if unit.row not in separate:
+                    continue
+                offer = complements.get(unit.row)
+                if not (unit.asked and unit.bindings and offer and unit.details == offer.details
+                        and unit.after == offer.after and unit.sources == offer.sources):
+                    held.add(unit.n)
         if not phrases and not kept and not prior:
             return held
         asked = content_terms(target)

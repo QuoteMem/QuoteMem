@@ -56,15 +56,13 @@ import os
 import sqlite3
 import struct
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from functools import cache
 from pathlib import Path
 from typing import Any, Final, Literal, cast
 
-from quotemem.agent.chat_import import PEOPLE_PREFIX
 from quotemem.agent.exact_values import ExactValues
-from quotemem.agent.history_import import chat_add
 from quotemem.agent.journal import (
     FORGOTTEN_CONVERSATION,
     FORGOTTEN_MESSAGE,
@@ -77,6 +75,8 @@ from quotemem.agent.journal import (
     JournalHeaderV1,
     JournalHeldV1,
     JournalMessageV1,
+    JournalPersonFactV1,
+    JournalPersonV1,
     JournalRemovedV1,
     JournalRetiredV1,
     JournalStoreV1,
@@ -88,20 +88,23 @@ from quotemem.agent.journal import (
     write_journal,
 )
 from quotemem.agent.journal_key import JournalKey, data_dir_key
+from quotemem.agent.person_replay import person_request
 from quotemem.agent.photo_copies import EXPORTED
 from quotemem.agent.photo_transfer import change_seq, photo_marks, sidecar_path, write_sidecar
-from quotemem.agent.photos import PHOTOS_FILE, PhotoError, SubjectPhotos
+from quotemem.agent.photos import PHOTOS_FILE, MergeRequests, PhotoError, SubjectPhotos
 from quotemem.agent.pii import mask_pii
 from quotemem.agent.privacy import Privacy, Rules
 from quotemem.agent.privacy_projection import Disclosure
 from quotemem.agent.secret_registry import recorded_matchers, store_key, sweeps_unfinished
 from quotemem.agent.secrets import REDACTION, SecretMatcher
 from quotemem.agent.settings import no_store
+from quotemem.api.subject_reads import message_key
 from quotemem.core.clock import computer_ms, now_ms
-from quotemem.core.controls import AddReviewV1, ForgetSeriesV1
+from quotemem.core.controls import AddReviewV1, CounterV1, ForgetSeriesV1, OwedAddV1
 from quotemem.core.entities import USER, EndedV1, SourceRole, is_sealed_statement
-from quotemem.core.errors import QuoteMemError
+from quotemem.core.errors import OtherRelease, QuoteMemError
 from quotemem.core.forgotten_names import bearer_of
+from quotemem.core.judge_output import JUDGE_BATCH_V8_SCHEMA_REVISION
 from quotemem.core.platform_files import (
     OWNER_LOCK_NAME,
     exclusive_owner,
@@ -109,12 +112,19 @@ from quotemem.core.platform_files import (
     sqlite_uri,
     validate_private_path,
 )
+from quotemem.core.query import ScopeV1
 from quotemem.core.run_inputs import MESSAGE_ROLE_TOOL, PrivacyPosition
+from quotemem.core.source_participants import SourceMetadataVersion
 from quotemem.core.storage_faults import damage_in, damaged, is_damage
+from quotemem.identity.records import PersonDecisionV1
+from quotemem.ingestion.late_message import carry_price
+from quotemem.providers.config import AGENT_JOB_ID
 from quotemem.providers.keyring import LocalKeyring
 from quotemem.store.add_review import HeldReview, positions, review_key, review_of, tool_of
 from quotemem.store.domain import PENDING_RUN_STATUSES
 from quotemem.store.forget_values import opened_forms, opened_values, values_key
+from quotemem.store.owed_adds import opened_request, retry_families
+from quotemem.store.readable_effect import remaining
 from quotemem.store.schemas import schema_fingerprint
 from quotemem.store.session_labels import session_labels
 from quotemem.store.withheld_bytes import WithheldSeal, restore
@@ -140,7 +150,9 @@ _TOMBSTONE_COLUMNS: Final = (
     "object_id", "scope_kind", "scope_id", "statement", "forget_run_id", "tombstone_seq",
     "created_at", "embedding", "embedding_space",
 )
-_TOMBSTONE_OPTIONAL: Final = ("statement_digest", "entity_id", "about_entity_ids")
+_TOMBSTONE_OPTIONAL: Final = (
+    "statement_digest", "entity_id", "about_entity_ids", "source_evidence_ids",
+)
 _ENDED: Final[Mapping[str, Literal["update", "correct", "retract"]]] = {
     "superseded": "update", "corrected": "correct", "retracted": "retract",
 }
@@ -193,12 +205,22 @@ class _Message:
     utc_offset_minutes: int | None
     speaker: str | None
     participant: dict[str, Any] | None
+    after_write_ms: int | None = None
+    attributed: bool = False
+    undated_import: bool = False
     reviews: list[HeldReview] = field(default_factory=list[HeldReview])
     pieces: list[tuple[int, int, str | None, list[tuple[int, int]]]] = field(
         default_factory=lambda: [],
     )
     """(part_no, the part's first message byte, text or None when erased, withheld ranges
     relative to the part)."""
+
+
+@dataclass(frozen=True)
+class _Arrival:
+    privacy: PrivacyPosition | None = None
+    version: SourceMetadataVersion | None = None
+    unattended: bool = False
 
 
 @dataclass
@@ -212,14 +234,12 @@ class _Request:
     withheld: list[JournalWithheldV1] = field(default_factory=lambda: [])
     """By the stored message ordinal, until the export knows which messages it writes."""
     erased: int = 0
-    arrived: PrivacyPosition | None = None
-    """The position of the privacy switch the store kept with the Add."""
+    arrived: _Arrival = _Arrival()
 
 
-def _arrived(connection: sqlite3.Connection) -> dict[tuple[str, str, str], PrivacyPosition]:
-    """The position of the privacy switch each stored Add keeps (``core.run_inputs``), by its
-    scope, session and request ids."""
-    found: dict[tuple[str, str, str], PrivacyPosition] = {}
+def _arrived(connection: sqlite3.Connection) -> dict[tuple[str, str, str], _Arrival]:
+    """The privacy and chat settings recorded with each Add."""
+    found: dict[tuple[str, str, str], _Arrival] = {}
     if not _columns(connection, RUN_TABLE):
         return found
     for scope_id, body in connection.execute(
@@ -227,23 +247,49 @@ def _arrived(connection: sqlite3.Connection) -> dict[tuple[str, str, str], Priva
             f'JOIN "{ARTIFACT_TABLE}" AS a ON a."object_id" = r."input_ref" '
             'WHERE r."run_kind" = ?', ("session_ingestion",)):
         fields = cast(dict[str, Any], _json(body))
-        said, ids = fields.get("privacy_data"), fields["business_key"]
-        if said is not None:
-            found[scope_id, ids["session_id"], ids["request_id"]] = said
+        ids = fields["business_key"]
+        found[scope_id, ids["session_id"], ids["request_id"]] = _Arrival(
+            fields.get("privacy_data"), fields.get("source_metadata_version"),
+            fields.get("replay_unattended", False))
     return found
 
 
-def _waiting(connection: sqlite3.Connection) -> int:
-    """How many Adds the store has saved and not read yet: their words are no Evidence."""
+def _waiting(connection: sqlite3.Connection, seal: Callable[[], WithheldSeal]) -> int:
+    """Count unordered saves once, including during handoff to a retry."""
     if not _columns(connection, RUN_TABLE):
         return 0
-    return sum(body is None or cast(dict[str, Any], _json(body)).get("input_phase") == "admission"
-               for body, in connection.execute(
-                   f'SELECT a."body" FROM "{RUN_TABLE}" AS r '
-                   f'LEFT JOIN "{ARTIFACT_TABLE}" AS a ON a."object_id" = r."input_ref" '
-                   'WHERE r."run_kind" = ? AND r."status" IN '
-                   f'({", ".join("?" * len(PENDING_RUN_STATUSES))})',
-                   ("session_ingestion", *PENDING_RUN_STATUSES)))
+
+    def owner(run_id: str) -> str | None:
+        row = connection.execute(
+            f'SELECT r.scope_id, r.admitted_consent_epoch, c.value FROM "{RUN_TABLE}" r '
+            f'JOIN "{CONTROL_TABLE}" c ON c.key = ? || r.scope_id WHERE r.object_id = ?',
+            ("consent_epoch:", run_id)).fetchone()
+        if row is None or row[1] < CounterV1.model_validate(_json(row[2])).seq:
+            return None
+        return str(row[0])
+
+    # The admission artifact belongs to the Run before it has an input_ref.
+    pending = {family for run_id, family in connection.execute(
+        f'SELECT r.object_id, r.idempotency_key FROM "{RUN_TABLE}" r '
+        'WHERE r.run_kind = ? AND r.input_ref IS NULL AND r.status IN '
+        f'({", ".join("?" * len(PENDING_RUN_STATUSES))}) '
+        f'AND EXISTS (SELECT 1 FROM "{ARTIFACT_TABLE}" a WHERE a.created_by_run_id = r.object_id '
+        'AND a.artifact_kind IN (?, ?))',
+        ("session_ingestion", *PENDING_RUN_STATUSES, "run_input", "manifest"))
+        if owner(run_id) is not None}
+    sealed = 0
+    for key, value in connection.execute(
+            f'SELECT key, value FROM "{CONTROL_TABLE}" WHERE key >= ? AND key < ? '
+            'AND updated_by_run_id IS NULL', ("add_owed:", "add_owed;")):
+        owed = OwedAddV1.model_validate(_json(value))
+        if (scope_id := owner(owed.run_id)) is None:
+            continue
+        if (request := opened_request(seal(), scope_id, key, owed)) is None:
+            continue
+        scope = ScopeV1(scope_kind="user", scope_id=scope_id)
+        pending.difference_update(retry_families(scope, request))
+        sealed += 1
+    return len(pending) + sealed
 
 
 def _withheld(raw: object) -> list[dict[str, Any]]:
@@ -379,7 +425,7 @@ class ExportSkips:
     """Adds the store has saved and not read yet: a start of the service reads them."""
 
 
-def _users(connection: sqlite3.Connection) -> dict[str, str]:
+def _users(connection: sqlite3.Connection, *, erased: set[str] | None = None) -> dict[str, str]:
     users: dict[str, str] = {}
     present = _columns(connection, CONTROL_TABLE)
     if not {"key", "value"} <= present:
@@ -394,8 +440,12 @@ def _users(connection: sqlite3.Connection) -> dict[str, str]:
             continue
         fields = cast(dict[str, Any], decoded)
         raw = fields.get("raw_external_id")
-        if fields.get("scope_kind") == "user" and isinstance(raw, str) and raw:
-            users[key.removeprefix("scope:")] = raw
+        if fields.get("scope_kind") == "user":
+            scope = key.removeprefix("scope:")
+            if isinstance(raw, str) and raw:
+                users[scope] = raw
+            elif erased is not None and fields.get("erased_binding"):
+                erased.add(scope)
     return users
 
 
@@ -422,10 +472,12 @@ class _RetiredSpan:
 _NO_END: Final = 2 ** 63
 """The ``retired_at`` of a memory that records no end time: no bound."""
 type _Retired = Mapping[_MessageKey, list[_RetiredSpan]]
-type _Held = dict[_MessageKey, list[tuple[int, int, str, int | None]]]
-"""Per quote, byte start, byte end, statement digest and original history boundary."""
+type _Held = dict[_MessageKey, list[JournalHeldV1]]
+"""The original coordinates of intact quotes and the visible parts of cut quotes."""
 type _Removed = dict[tuple[str, str, str], list[JournalRemovedV1]]
-"""One citing Add per surviving memory whose quotes were all withheld."""
+"""One citing Add per surviving memory with a cut in every support group."""
+type _Quote = tuple[int, _MessageKey, int, int, list[tuple[int, int]]]
+"""Support index, message, original range and cuts that overlap it."""
 
 
 def _forgetting(connection: sqlite3.Connection) -> set[str]:
@@ -477,7 +529,7 @@ def _memory_ranges(
     cuts: dict[str, list[tuple[int, int]]] = {}
     removed: _Removed = {}
 
-    def quotes(scope: str, raw: object) -> Iterator[tuple[int, _MessageKey, int, int, bool]]:
+    def quotes(scope: str, raw: object) -> Iterator[_Quote]:
         """The head's live quotes with their original indices into the support groups."""
         snapshot = _json(raw)
         spans = cast(dict[str, Any], snapshot).get("quote_spans") if isinstance(
@@ -506,8 +558,8 @@ def _memory_ranges(
             row = located[evidence]
             if row is None or row[0] != scope or row[4] in {"expired", "invalidated", "erased"}:
                 continue
-            cut = any(low < end and start < high for low, high in cuts[evidence])
-            yield index, row[:4], start, end, cut
+            yield index, row[:4], start, end, [
+                (low, high) for low, high in cuts[evidence] if low < end and start < high]
 
     current: dict[_MessageKey, list[tuple[int, int]]] = {}
     held: _Held = {}
@@ -533,7 +585,7 @@ def _memory_ranges(
         spans = list(quotes(scope, raw))
         # A group can need several quotes. A single cut loses that group's support.
         live = {index for index, *_ in spans}
-        cut = {index for index, _, _, _, removed_span in spans if removed_span}
+        cut = {index for index, _, _, _, overlaps in spans if overlaps}
         groups = [group for group in cast(list[list[int]], head.get("support_groups", []))
                   if group and live.issuperset(group)]
         if statement and groups and all(cut.intersection(group) for group in groups):
@@ -541,11 +593,15 @@ def _memory_ranges(
             removed.setdefault(source[:3], []).append(JournalRemovedV1(
                 memory_id=memory, history_from=floor,
                 end_at=None if end is None else EndedV1.model_validate(_json(end))))
-        for _, key, start, stop, _ in spans:
+        for _, key, start, stop, overlaps in spans:
             if active:
                 current.setdefault(key, []).append((start, stop))
-            if digest is not None:
-                held.setdefault(key, []).append((start, stop, digest, floor))
+            if digest is None or overlaps and not active:
+                continue
+            for low, high in remaining([(start, stop)], overlaps):
+                held.setdefault(key, []).append(JournalHeldV1(
+                    message=key[3], byte_start=low, byte_end=high, statement=digest,
+                    history_from=floor, fragment=bool(overlaps)))
     states = tuple(_ENDED)
     cursor = connection.execute(
         f'SELECT i."scope_id", i."lifecycle_state", i."commit_seq", i."retired_at", '
@@ -632,20 +688,85 @@ def _hide_marked(request: _Request, exact: ExactValues) -> None:
                     reason="forgotten_value"))
 
 
+def _people(
+    connection: sqlite3.Connection, entries: list[JournalAddV1], meta: list[tuple[str, int, int]],
+    locators: Mapping[_MessageKey, str],
+) -> MergeRequests:
+    """Put each decision after its last Add, naming only surviving facts and spellings."""
+    merges: MergeRequests = {}
+    if "identity" not in _columns(connection, "agent_memory_entity"):
+        return merges
+    choices: list[tuple[str, str, PersonDecisionV1]] = []
+    for scope, owner, raw in connection.execute(
+        "SELECT scope_id, object_id, identity FROM agent_memory_entity WHERE state = 'active' "
+        "AND identity IS NOT NULL"
+    ):
+        identity = cast(dict[str, Any], _json(raw))
+        if identity:
+            choices.extend((scope, owner, PersonDecisionV1.model_validate(d))
+                           for d in identity.get("decisions", ()))
+    for scope, owner, choice in sorted(choices, key=lambda row: row[2].sequence):
+        place = next((i for i in reversed(range(len(meta))) if meta[i][0] == scope
+                      and meta[i][1] <= choice.sequence), None)
+        if place is None:
+            continue
+        facts: list[JournalPersonFactV1] = []
+        for head in choice.heads:
+            row = connection.execute(
+                "SELECT r.snapshot FROM agent_memory_item i JOIN agent_memory_revision r "
+                "ON r.object_id=i.current_revision_id WHERE i.object_id=? AND i.scope_id=? "
+                "AND i.lifecycle_state != 'erased'", (head.memory_id, scope)).fetchone()
+            if row is None:
+                continue
+            snapshot = cast(dict[str, Any], _json(row[0]))
+            statement = snapshot["statement"]
+            if not statement or is_sealed_statement(statement, snapshot["statement_digest"]):
+                continue
+            messages: set[str] = set()
+            for span in snapshot["quote_spans"]:
+                part = connection.execute(
+                    "SELECT session_id, request_id, ordinal, withheld_spans FROM "
+                    "agent_memory_evidence WHERE object_id=? AND scope_id=? AND state='active'",
+                    (span["evidence_id"], scope)).fetchone()
+                if part is None or any(
+                    cut["byte_start"] < span["byte_end"] and span["byte_start"] < cut["byte_end"]
+                    for cut in _withheld(part[3])
+                ):
+                    continue
+                if key := locators.get((scope, part[0], part[1], part[2])):
+                    messages.add(key)
+            name = ""
+            if choice.named == head.memory_id:
+                name = statement[choice.start:choice.end]
+            facts.append(JournalPersonFactV1(
+                messages=sorted(messages), statement=held_digest(statement),
+                kept=head.kept, moved=head.moved, spelling=held_digest(name) if name else None,
+                length=len(name)))
+        if any(f.kept for f in facts) and any(f.moved for f in facts):
+            entry = entries[place]
+            source, target = ((choice.other, owner) if choice.action == "merge"
+                              else (owner, choice.other))
+            key = entry.user_id, choice.action, source, target
+            merges[key] = person_request(entry, len(entry.people))
+            entry.people.append(JournalPersonV1(action=choice.action, facts=facts))
+    return merges
+
+
 def _requests(
-    connection: sqlite3.Connection, users: Mapping[str, str], skips: ExportSkips,
+    connection: sqlite3.Connection, users: Mapping[str, str], erased: set[str], skips: ExportSkips,
     retired: _Retired, held: _Held, removed: _Removed,
     marked: Callable[[str], ExactValues | None] = _unmarked,
     private: Callable[[str], Callable[[str], str] | None] = _public,
     seal: Callable[[], WithheldSeal] | None = None,
     forgets: Sequence[Forget] = (),
-) -> list[JournalAddV1]:
+) -> tuple[list[JournalAddV1], MergeRequests]:
     wordings: dict[str, set[str]] = {}
     statements: dict[str, list[dict[str, str]]] = {}
     for forget in forgets:
         statements.setdefault(forget.user_id, []).extend(
             {"statement": text} for text in forget.statements)
     requests: dict[tuple[str, str, str], _Request] = {}
+    last_erased: _MessageKey | None = None
     arrived = _arrived(connection)
     for row in _rows(
         connection, EVIDENCE_TABLE, _EVIDENCE_COLUMNS, _EVIDENCE_OPTIONAL,
@@ -660,6 +781,14 @@ def _requests(
         if role is None:
             skips.non_message_parts += 1
             continue
+        if state == "erased" and row["scope_kind"] == "user" and row["scope_id"] in erased:
+            # The parts of a message are consecutive, including after its user is gone.
+            identity = (str(row["scope_id"]), str(row["session_id"]), str(row["request_id"]),
+                        int(row["ordinal"]))
+            if last_erased != identity:
+                skips.erased_messages += 1
+                last_erased = identity
+            continue
         if row["scope_kind"] != "user" or row["scope_id"] not in users:
             skips.unknown_scope_parts += 1
             continue
@@ -670,7 +799,7 @@ def _requests(
             request = requests[key] = _Request(
                 *key, ingested_at=int(row["ingested_at"]),
                 ingested_commit_seq=int(row["ingested_commit_seq"]),
-                arrived=arrived.get(key))
+                arrived=arrived.get(key, _Arrival()))
         ordinal = int(row["ordinal"])
         message = request.messages.get(ordinal)
         if message is None:
@@ -686,11 +815,13 @@ def _requests(
             message.pieces.append((int(row["part_no"]), start, None, []))
             continue
         # An erased part keeps none of these, so they come from the first part that has them.
+        details = cast(dict[str, Any], _json(row.get("source_descriptor")) or {})
         if message.utc_offset_minutes is None:
-            descriptor = _json(row.get("source_descriptor"))
-            offset = (cast(dict[str, Any], descriptor).get("utc_offset_minutes")
-                      if isinstance(descriptor, dict) else None)
+            offset = details.get("utc_offset_minutes")
             message.utc_offset_minutes = offset if type(offset) is int else None
+        message.after_write_ms = details.get("after_write_ms")
+        message.attributed = details.get("attributed", False)
+        message.undated_import = details.get("undated_import", False)
         if message.speaker is None:
             message.speaker = cast(str | None, row.get("speaker_entity"))
         if message.participant is None:
@@ -700,7 +831,6 @@ def _requests(
             )
         relative: list[tuple[int, int]] = []
         spans = _withheld(row["withheld_spans"])
-        details = cast(dict[str, Any], _json(row.get("source_descriptor")) or {})
         if (seal is not None and row.get("object_id") and (details.get("reviews")
                 or any(span.get("review") for span in spans))
                 and (row.get("expires_at") is None
@@ -734,6 +864,7 @@ def _requests(
         message.pieces.append((int(row["part_no"]), start, cast(str, row["text"]), relative))
     entries: list[JournalAddV1] = []
     meta: list[tuple[str, int, int]] = []
+    locators: dict[_MessageKey, str] = {}
     pending: list[tuple[int, int, int, int, _RetiredSpan]] = []
     """(entry, message, rendered start, rendered end, span) of each placed retired quote."""
     labels = {scope: session_labels(scope, statements.get(user, []), wordings.get(scope, set()))
@@ -748,7 +879,6 @@ def _requests(
                or shown and shown(value) != value
                for value in (request.session_id, request.request_id)):
             protected.add((users[request.scope_id], request.session_id, request.request_id))
-        imported = chat_add(request.session_id, request.request_id)
         messages: list[JournalMessageV1] = []
         holding: set[JournalHeldV1] = set()
         places: dict[int, int] = {}
@@ -769,20 +899,19 @@ def _requests(
                     skips.unplaced_retired += 1
                     continue
                 pending.append((len(entries), len(messages), place[0], place[1], span))
-            # A held quote a withheld range or an erased part cuts has no place: the
-            # memory quoting it is not named, and the safety pass reaches it as before.
-            for byte_start, byte_end, digest, floor in held.get(
+            for held_span in held.get(
                     (request.scope_id, request.session_id, request.request_id, ordinal), ()):
-                if (place := located(byte_start, byte_end)) is not None and place[1] > place[0]:
-                    holding.add(JournalHeldV1(message=len(messages), byte_start=place[0],
-                                              byte_end=place[1], statement=digest,
-                                              history_from=floor))
+                place = located(held_span.byte_start, held_span.byte_end)
+                if place is not None and place[1] > place[0]:
+                    holding.add(held_span.model_copy(update={
+                        "message": len(messages), "byte_start": place[0], "byte_end": place[1]}))
             places[ordinal] = len(messages)
+            locators[request.scope_id, request.session_id, request.request_id, ordinal] = (
+                message_key(request.session_id, request.request_id, len(messages)))
             messages.append(JournalMessageV1(
                 role=message.role, content=content, markers=markers, timestamp=message.timestamp,
-                undated_import=imported and message.timestamp is None,
-                attributed=imported and request.session_id.startswith(PEOPLE_PREFIX)
-                and message.role == "user",
+                after_write_ms=message.after_write_ms,
+                undated_import=message.undated_import, attributed=message.attributed,
                 utc_offset_minutes=message.utc_offset_minutes,
                 speaker=message.speaker if message.role != "system" else None,
                 source_participant=message.participant if message.role != "system" else None,
@@ -792,7 +921,9 @@ def _requests(
             entries.append(JournalAddV1(
                 user_id=users[request.scope_id], session_id=request.session_id,
                 request_id=request.request_id, ingested_at_ms=request.ingested_at,
-                privacy_data=request.arrived, messages=messages,
+                privacy_data=request.arrived.privacy, messages=messages,
+                source_metadata_version=request.arrived.version,
+                unattended=request.arrived.unattended,
                 # A message left out holds no marker, so it has no withheld range either.
                 withheld=sorted((span.model_copy(update={"ordinal": places[span.ordinal]})
                                  for span in request.withheld if span.ordinal in places),
@@ -802,7 +933,8 @@ def _requests(
                 source_removed=removed.get(
                     (request.scope_id, request.session_id, request.request_id), []),
                 held=sorted(holding, key=lambda span: (
-                    span.message, span.byte_start, span.byte_end, span.statement)),
+                    span.message, span.byte_start, span.byte_end, span.statement,
+                    span.fragment, span.history_from or 0)),
             ))
             meta.append((request.scope_id, request.ingested_commit_seq, request.ingested_at))
     ended: dict[int, set[JournalRetiredV1]] = {}
@@ -817,12 +949,13 @@ def _requests(
             spans, key=lambda span: (span.message, span.byte_start, span.byte_end,
                                      span.ended, span.after.session_id,
                                      span.after.request_id))})
+    merges = _people(connection, entries, meta, locators)
     for entry in entries:
         if (entry.user_id, entry.session_id, entry.request_id) in protected or any(
                 (entry.user_id, span.after.session_id, span.after.request_id) in protected
                 for span in entry.retired):
             entry.protect_ids()
-    return entries
+    return entries, merges
 
 
 def _vector(raw: object) -> tuple[float, ...]:
@@ -834,6 +967,20 @@ def _vector(raw: object) -> tuple[float, ...]:
             isinstance(value, int | float) for value in cast(list[object], decoded)):
         return tuple(float(value) for value in cast(list[float], decoded))
     raise QuoteMemError("schema_mismatch", "A stored tombstone vector is malformed")
+
+
+def _tombstone_sources(
+    connection: sqlite3.Connection, stone: Mapping[str, Any],
+) -> Iterator[dict[str, Any]]:
+    """Read cited parts only when a statement needs a source check."""
+    for source in cast(list[str], _json(stone.get("source_evidence_ids")) or []):
+        row = connection.execute(
+            f'SELECT kind, text, byte_start, withheld_spans FROM "{EVIDENCE_TABLE}" '
+            "WHERE object_id=? AND scope_id=? AND state='active'",
+            (source, stone["scope_id"])).fetchone()
+        if row is not None:
+            yield {"object_id": source, "scope_id": stone["scope_id"], "role": _ROLES.get(row[0]),
+                   "text": row[1], "byte_start": row[2], "withheld_spans": _withheld(row[3])}
 
 
 def _tombstone_vectors(
@@ -860,6 +1007,8 @@ def _tombstone_vectors(
         values = tuple(tuple(value) for value in opened)
         stated = stated or bool(data.get("stated"))
         with_message = bool(data.get("with_message"))
+    forms = carry_price(statement, forms, row, _tombstone_sources(connection, row),
+                        lambda source: restore(seal(), source))
     about = cast(list[str], _json(row.get("about_entity_ids")) or [])
     bearer = bearer_of(row.get("entity_id", USER), about, statement)
     return ForgottenVectors(_vector(row["embedding"]), cast(str, row["embedding_space"]),
@@ -990,31 +1139,52 @@ class StoreContent:
     """Whether the messages were exported as a read shows them: the privacy-data setting off."""
     kept: bool = False
     """Whether the folder holds something from a Keep (``Rules.held``)."""
+    merges: MergeRequests = field(default_factory=dict[tuple[str, str, str, str], str], repr=False)
 
 
 STORE_BINDING: Final = "binding:workspace"
 
 
-def _same_release(connection: sqlite3.Connection) -> None:
-    """Refuse a store another release made: its workspace binding names another store
-    contract (``schema_fingerprint``), as a start of the service refuses it."""
-    try:  # Not by an index: a damaged one would make the store another release's.
-        row = connection.execute(
-            f'SELECT "value" FROM "{CONTROL_TABLE}" NOT INDEXED WHERE "key" = ?',
-            (STORE_BINDING,)).fetchone()
+def _same_release(connection: sqlite3.Connection, *, starting: bool = False) -> None:
+    """The workspace and its job each pin a schema. An interrupted start may lack either."""
+    job = f"job:{AGENT_JOB_ID}"
+    try:
+        rows = dict(connection.execute(
+            f'SELECT "key", "value" FROM "{CONTROL_TABLE}" NOT INDEXED '
+            'WHERE "key" IN (?, ?) LIMIT 2',
+            (STORE_BINDING, job)))
     except sqlite3.OperationalError as error:
-        if error.sqlite_errorcode != sqlite3.SQLITE_ERROR:  # A schema without the table.
+        if error.sqlite_errorcode != sqlite3.SQLITE_ERROR:
             raise
-        row = None
-    value = _json(row[0]) if row is not None else None
+        rows = {}
+    value = _json(rows.get(STORE_BINDING))
+    if value is None and starting:
+        return
     fields = cast(dict[str, Any], value) if isinstance(value, dict) else {}
     dimension = fields.get("embedding_dimension")
     if dimension not in (1024, 2048) or fields.get("schema_fingerprint") != schema_fingerprint(
             cast(int, dimension)):
-        raise QuoteMemError("schema_mismatch", (
-            f"This store was made by another QuoteMem release than {running_release()}, so "
-            "export, rebuild and compact leave it as it is: they take a store of the same "
-            "release only"))
+        raise OtherRelease()
+    match _json(rows.get(job)):
+        case {"provider_bindings": {"judge": {"schema_revision": int(revision)}}}:
+            if revision != JUDGE_BATCH_V8_SCHEMA_REVISION:
+                raise OtherRelease()
+        case _:
+            pass
+
+
+def check_store_release(data_dir: Path) -> None:
+    """Check an existing store before setup, logging or provider calls."""
+    folder = data_dir.expanduser()
+    database = folder / "workspace" / "memory.db"
+    if not os.path.isfile(database) or not database.stat().st_size:
+        return
+    from quotemem.agent.rebuild import require_prepared
+
+    validate_private_path(folder, directory=True)
+    require_prepared(folder)
+    with _reading(folder, starting=True):
+        pass
 
 
 def require_store_release(data_dir: Path) -> None:
@@ -1051,7 +1221,7 @@ def store_change_seq(data_dir: Path) -> int | None:
 
 
 @contextmanager
-def _reading(data_dir: Path) -> Iterator[sqlite3.Connection]:
+def _reading(data_dir: Path, *, starting: bool = False) -> Iterator[sqlite3.Connection]:
     """A read-only connection to a store of this release that no service owns.
 
     Raises:
@@ -1062,16 +1232,26 @@ def _reading(data_dir: Path) -> Iterator[sqlite3.Connection]:
     database = workspace / "memory.db"
     if not database.is_file():
         raise no_store(data_dir)
-    with exclusive_owner(workspace):
+    # A copy without the lock still identifies its release. It cannot authorize an export.
+    has_lock = os.path.lexists(workspace / OWNER_LOCK_NAME)
+    if not has_lock:
+        validate_private_path(workspace, directory=True)
+    with exclusive_owner(workspace) if has_lock else nullcontext():
         validate_private_path(database)
-        logged = any(
-            (workspace / f"memory.db{suffix}").exists() for suffix in ("-wal", "-shm")
-        )
-        uri = sqlite_uri(database, "mode=ro" if logged else "immutable=1")
+        wal = workspace / "memory.db-wal"
+        if wal.exists():
+            validate_private_path(wal)
+        logged = wal.is_file() and wal.stat().st_size > 0
+        uri = sqlite_uri(database, "mode=ro" if logged else "immutable=1", private_wal=logged)
         with closing(sqlite3.connect(uri, uri=True)) as connection:
             try:
+                if logged:
+                    # SQLite keeps this read-only connection's WAL index in memory.
+                    connection.execute("PRAGMA locking_mode = EXCLUSIVE")
                 connection.execute("PRAGMA query_only = ON")
-                _same_release(connection)
+                _same_release(connection, starting=starting)
+                if not has_lock and (logged or not starting):
+                    raise QuoteMemError("reference_missing", "The store has no owner lock")
                 yield connection
             except sqlite3.DatabaseError as error:
                 # The caller reads other database files too, as the registry of kept values.
@@ -1142,6 +1322,18 @@ def _written(entry: JournalAddV1, rules: Rules) -> JournalAddV1:
         [message.speaker for message in entry.messages if message.speaker])})
 
 
+def rebuilt_users(data_dir: Path) -> dict[str, str]:
+    """Resolve scope ids for doctor even when the local service holds the store."""
+    database = data_dir.expanduser() / "workspace" / "memory.db"
+    validate_private_path(database)
+    logged = database.with_name("memory.db-wal").exists()
+    uri = sqlite_uri(database, "mode=ro" if logged else "immutable=1")
+    with closing(sqlite3.connect(uri, uri=True)) as connection:
+        connection.execute("PRAGMA query_only = ON")
+        _same_release(connection)
+        return _users(connection)
+
+
 def listed_texts(data_dir: Path, memory_ids: Iterable[str],
                  position: str) -> dict[str, str]:
     """What the store's listing shows, with the privacy-data switch in ``position``, of the
@@ -1196,22 +1388,22 @@ def read_store(data_dir: Path, environment: Mapping[str, str] | None = None, *,
     workspace = data_dir.expanduser() / "workspace"
     rules = Privacy.of_folder(data_dir, environment, position=position)
     with _settled(data_dir) as connection:
-        if not (workspace / OWNER_LOCK_NAME).is_file():
-            raise QuoteMemError("reference_missing", "The store has no owner lock")
-        skips = ExportSkips(waiting_adds=_waiting(connection))
-        users = _users(connection)
+        seal = cache(lambda: WithheldSeal(LocalKeyring.load(workspace / "tenant.key").digest))
+        skips = ExportSkips(waiting_adds=_waiting(connection, seal))
+        erased: set[str] = set()
+        users = _users(connection, erased=erased)
         marks = photo_marks(connection, CONTROL_TABLE, users)
         seq = change_seq(connection, CONTROL_TABLE)
-        seal = cache(lambda: WithheldSeal(LocalKeyring.load(workspace / "tenant.key").digest))
         forgets = _forgets(connection, users, seal)
+        adds, merges = _requests(
+            connection, users, erased, skips, *_memory_ranges(connection, users, skips),
+            _marked(rules), _masked(rules), seal, forgets)
         entries: list[ReplayEntry] = [
-            *(_written(entry, rules) for entry in _requests(
-                connection, users, skips, *_memory_ranges(connection, users, skips),
-                _marked(rules), _masked(rules), seal, forgets)),
+            *(_written(entry, rules) for entry in adds),
             *forgets,
         ]
     return StoreContent(_store_binding(data_dir.expanduser()), entries, skips, marks, seq,
-                        redacted=rules.leaving().pii, kept=rules.held)
+                        redacted=rules.leaving().pii, kept=rules.held, merges=merges)
 
 
 def export_store(
@@ -1273,7 +1465,7 @@ def export_photos(data_dir: Path, journal: Path, journal_sha256: str, content: S
     try:
         total, _ = photos.counts()
         written, models = write_sidecar(sidecar_path(journal), photos.records(
-            content.marks, content.change_seq), key, journal_sha256)
+            content.marks, content.change_seq, merges=content.merges), key, journal_sha256)
         if written and not temporary:
             os.close(open_private_file(data_dir / EXPORTED, os.O_CREAT | os.O_WRONLY))
         return written, models, total - written

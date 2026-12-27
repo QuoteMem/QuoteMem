@@ -75,7 +75,8 @@ user, under the usual body limit.
 ``overview``, ``clients``, ``activity``, ``users`` and ``tray`` are the
 console's own reads (their delivery's projection hides, with the privacy-data setting off,
 the email addresses and phone numbers in ``users`` labels and in the user ids ``clients``
-and ``activity`` name); ``users`` also carries the settings' revision number. ``settings``
+and ``activity`` name); ``users`` also carries the settings' revision and dataset count marks.
+``settings``
 ``{"name": "privacy_data", "value": "keep", "confirm": "keep"}`` turns a switch
 (``AgentGateway.change_setting``, as ``/agent/settings`` does); ``providers`` is what the form
 of the models is filled from (``ProviderSettings.view``). While the settings are locked
@@ -125,6 +126,7 @@ from uuid import uuid4
 from pydantic import ValidationError
 from starlette.types import Message, Receive, Scope, Send
 
+from quotemem.adapters.http.models import AFTER_WRITE_SCOPE
 from quotemem.agent.chat_folder import PART_BODY
 from quotemem.agent.client import head_revision
 from quotemem.agent.console import list_pages, peer, versioned
@@ -296,7 +298,7 @@ API_ROUTES: Final[Mapping[str, str]] = {
     **{route: "POST" for route in _ATTACHMENTS},
     **PHONE_ROUTES, PHONE_API: "POST", PAIR_API: "POST",
     "session": "POST", REOPEN_API: "POST", "logout": "POST", "overview": "GET", "clients": "GET",
-    PLACES_API: "GET", FIGURES_API: "POST", "figures/index": "POST",
+    PLACES_API: "GET", FIGURES_API: "POST", "figures/index": "POST", "people": "POST",
     "activity": "GET", "delete-user": "POST", "tray": "POST", "providers": "GET",
     SETTINGS_API: "POST",
     "report": "GET", "faults": "GET",
@@ -996,6 +998,9 @@ class ConsoleApp:
             await self._error(send, 401, "console_session_required",
                               "Open QuoteMem from the tray icon, or run `quotemem open`")
             return
+        if self.gateway.state.opening_refusal:
+            await self._answer(send, 503, self.gateway.state.opening_refusal)
+            return
         if method == "GET":
             if device is not None and route == "assist/status":
                 await self._answer(send, 200, {"available": bool(
@@ -1141,6 +1146,11 @@ class ConsoleApp:
             await self._answer(send, 200, dict(rows, build=build))
         elif route == "overview":
             document = await self.gateway.status_document()
+            store = self.gateway.store
+            computer = cast(int, document["computer_ms"])
+            if store is not None and store.open and cast(int, document["now_ms"]) > computer:
+                with contextlib.suppress(QuoteMemError):
+                    document["after_write"] = await asyncio.to_thread(store.note_order, computer)
             facts = dict(self.info())
             host = _header(scope, b"host")[0].decode("latin-1").lower()
             facts["url"] = f"http://{host}/console/"
@@ -1192,30 +1202,34 @@ class ConsoleApp:
             await self._error(send, 503, "service_unhealthy", "The store is not open",
                               [(b"retry-after", b"5")])
             return
+
+        def listing() -> list[dict[str, object]]:
+            known = store.users()
+            # Pending notes for the configured default still need its erase count.
+            if default not in known and (count := store.erasures(default)):
+                known[default] = count
+            first = [default] if default in known else []
+            # The label is masked for display. The id still addresses the user's memories.
+            # A write from before an erasure is refused by `_add`.
+            return [
+                {"user_id": user, "label": user if (name := dataset_name(user)) is None else name,
+                 "default": user == default, "erased": known[user],
+                 **({} if name is None else
+                    {"dataset": name, "count_mark": store.count_mark(user)})}
+                for user in [*first, *(user for user in known if user != default)]]
+
         try:
-            known = await asyncio.to_thread(store.users)
+            users = await asyncio.to_thread(listing)
         except QuoteMemError as error:
             await self._error(send, 503, error.code, "The store cannot list its users",
                               [(b"retry-after", b"5")])
             return
-        # Only the store's users: the page adds the default user when the store has none of it,
-        # so it can open on a user who has memories instead.
-        first = [default] if default in known else []
         settings = self.gateway.settings
         await self._answer(send, 200, {"default_user_id": default,
                                        # All that a phone gets of the settings: when to read again.
                                        "revision": settings.now().revision if settings else 0,
-                                       "multi_user": self.gateway.main_user is None, "users": [
-            # A label to show, a dataset's its name, which the delivery's projection masks as
-            # text (with the privacy-data setting off, its email addresses and phone numbers
-            # hidden); the id itself addresses the user's memories.
-            # ``erased`` marks what the page writes: words from before an erasure are not taken
-            # after it (`_add`).
-            # ``dataset`` is the name of a dataset, which the page lists apart from people.
-            {"user_id": user, "label": user if (dataset := dataset_name(user)) is None else dataset,
-             "default": user == default, "erased": known[user],
-             **({} if dataset is None else {"dataset": dataset})}
-            for user in [*first, *(user for user in known if user != default)]]})
+                                       "multi_user": self.gateway.main_user is None,
+                                       "users": users})
 
     async def _cloud(self, send: Send, route: str, request: dict[str, object], *,
                      session_key: str | None = None) -> None:
@@ -1242,6 +1256,12 @@ class ConsoleApp:
         if imports is None:
             await self._error(send, 404, "not_found", "Not found")
             return
+        if action == "preview":
+            try:
+                self.gateway.check_user(request.get("user_id"))
+            except QuoteMemError as error:
+                await self._error(send, 400, error.code, in_words(error))
+                return
         status, document = await asyncio.to_thread(import_answer, imports, action, request)
         await self._answer(send, status, document)
 
@@ -1352,6 +1372,9 @@ class ConsoleApp:
         memory = request.get("memory_id")
         if not isinstance(user, str) or not user:
             await self._error(send, 400, "invalid_request", "user_id is required")
+            return
+        if route == "people":
+            await self._person(scope, send, user, request)
             return
         if route == "history" or route == "provenance":
             item = request.get("item")
@@ -1517,6 +1540,42 @@ class ConsoleApp:
             leaving.cancel()
             if not worker.done():
                 worker.cancel()
+
+    async def _person(self, scope: Scope, send: Send, user: str,
+                      request: dict[str, object]) -> None:
+        """Keep the selected dataset, its media and its forgets in the same turn."""
+        user = self.gateway.user_of(user)
+        owner(scope).user_id = user
+        store, photos = self.gateway.store, self.photos
+        if store is None or self.gateway.inner is None or not store.open:
+            await self._error(send, 503, "service_unhealthy", "The store is not open")
+            return
+        body = {k: v for k, v in request.items() if k != "user_id"}
+
+        def apply() -> str:
+            if photos is None:
+                return store.change_person(user, body)
+            return photos.change_person(user, store, body, lambda: store.change_person(user, body))
+
+        async def operate() -> dict[str, object]:
+            return {"entity_id": await asyncio.to_thread(apply)}
+
+        try:
+            answer = await self.gateway.photo_forgets.fenced(user, operate, photo_write=True)
+        except (QuoteMemError, PhotoError) as error:
+            status = {"invalid_request": 400, "scope_denied": 409, "operation_conflict": 409,
+                      "photo_changed": 409}.get(error.code, 503)
+            message = ("This person is no longer available. The change cannot be undone."
+                       if body.get("op") == "undo" and error.code == "scope_denied"
+                       else in_words(error))
+            await self._error(send, status, error.code, message,
+                              [(b"retry-after", b"1")] if status == 503 else None)
+            return
+        except sqlite3.Error as error:
+            service_log.hidden(error)
+            await self._error(send, 503, "photos_settling", "Check the photos and try again")
+            return
+        await self._answer(send, 200, answer)
 
     async def _photos(self, scope: Scope, send: Send, route: str, request: dict[str, object],
                       ) -> None:
@@ -1694,11 +1753,21 @@ class ConsoleApp:
             }, client=DIARY_CLIENT, respond_async=bool(named))
             await self._answer(send, status, None, headers=headers, body=answer)
             return
-        if (said_at is None) is not (identity is None) or said_at is not None and not _instant(
-                said_at):
+        dated = _instant(said_at)
+        if (said_at is None) is not (identity is None) or said_at is not None and dated is None:
             await self._error(send, 400, "invalid_request",
                               "Send request_id and timestamp, an ISO 8601 instant, together")
             return
+        if dated is not None and store is not None and "after_write" in request:
+            try:
+                bound = await asyncio.to_thread(
+                    store.witnessed_write, request["after_write"], dated)
+            except QuoteMemError as error:
+                await self._error(send, 503, error.code, "The store is not open",
+                                  [(b"retry-after", b"5")])
+                return
+            if bound is not None:
+                scope = {**scope, AFTER_WRITE_SCOPE: bound}
         message: dict[str, object] = {
             "role": "user", "content": text,
             "timestamp": said_at or datetime.now(UTC).isoformat(timespec="milliseconds")}
@@ -1890,12 +1959,13 @@ class ConsoleApp:
         return cast(int, starts[0]["status"]), kept, data
 
 
-def _instant(value: object) -> bool:
-    """Whether ``value`` is an ISO 8601 time with its offset."""
+def _instant(value: object) -> int | None:
+    """The milliseconds of an ISO 8601 time with its offset."""
     try:
-        return isinstance(value, str) and datetime.fromisoformat(value).tzinfo is not None
-    except ValueError:
-        return False
+        at = datetime.fromisoformat(value) if isinstance(value, str) else None
+        return None if at is None or at.tzinfo is None else round(at.timestamp() * 1000)
+    except (ValueError, OverflowError, OSError):
+        return None
 
 
 def _list_page(body: bytes, fields: Callable[[dict[str, object]], dict[str, object]]) -> bytes:
