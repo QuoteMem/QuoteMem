@@ -42,7 +42,8 @@ already have.**
 - OpenCode 2 can keep the plugin current through an npm range.
 - A notice of a prompt now comes before the recalled memories.
 - On Windows, `quotemem stop` and an uninstall no longer take another
-  program for a background sender that has already finished.
+  program for a background sender that has already finished. `quotemem start`
+  and an update no longer take one for a memory service that has ended.
 
 ### Saving turns
 

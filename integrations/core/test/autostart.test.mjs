@@ -13,7 +13,7 @@ import { after, test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 
 import {
-  CORE, DOWN_URL, HIT, ended, freePort, memoryLog, ownProcesses, sleep, stopChild, stopOwn,
+  CORE, DOWN_URL, HIT, ended, formerOwner, freePort, memoryLog, ownProcesses, sleep, stopChild, stopOwn,
   sendersEnded, shortHome, tempDir, waitFor,
 } from './helpers.mjs';
 
@@ -1190,6 +1190,36 @@ test('a recorded pid that another program reuses is replaced at once on POSIX, b
   assert.equal(ended(other), false);
   stopChild(other);
   await auto.stopService({ HOME: box.home, USERPROFILE: box.home });
+});
+
+test('a start and a wait for the service tell it from a later program with its pid', async () => {
+  const box = sandbox({ serviceEnv: { STUB_MODE: 'hang' } });
+  const env = envOf(box, await freePort());
+  const settings = resolveSettings({}, env, {});
+  const lockFile = path.join(box.home, '.quotemem', 'service.lock');
+  // Its command line does not tell it from the service either.
+  const other = held(spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', 'quotemem', 'serve'], {
+    detached: true, stdio: 'ignore', windowsHide: true,
+  }));
+  const runs = () => auto.serviceState(env, { checkCommand: false }).running;
+  const record = { startedAt: Date.now(), nonce: 'gone', url: settings.url };
+  fs.writeFileSync(lockFile, JSON.stringify(formerOwner(other.pid, record)), { mode: 0o600 });
+  assert.deepEqual([runs(), runs()], [false, false]);
+  auto.resetAutostartMemo();
+  assert.equal(auto.ensureService(settings, { env, retryAfterCrash: true }).state, 'started');
+  await waitFor(() => starts(box).length === 1, LAUNCH_MS, 'the stub to start');
+  assert.deepEqual([runs(), runs()], [true, true]);
+  auto.resetAutostartMemo();
+  assert.equal(auto.ensureService(settings, { env, retryAfterCrash: true }).state, 'starting');
+  assert.equal((await auto.stopService({ HOME: box.home, USERPROFILE: box.home })).stopped, true);
+  assert.equal(runs(), false);
+  // The background check of a hook on Windows compares the start time too.
+  fs.writeFileSync(lockFile, JSON.stringify(formerOwner(other.pid, record)), { mode: 0o600 });
+  const args = [path.join(CORE, 'autostart.mjs'), '--check-lock', lockFile, 'gone', String(other.pid)];
+  assert.equal(spawnSync(process.execPath, args).status, 0);
+  assert.equal(fs.existsSync(lockFile), false);
+  assert.equal(ended(other), false);
+  stopChild(other);
 });
 
 /**

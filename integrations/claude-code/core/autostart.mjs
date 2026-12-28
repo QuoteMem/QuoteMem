@@ -113,6 +113,8 @@ const MEMO_MS = 2000;
 // Windows: how often a background check may ask whether a recorded pid that
 // does not answer is still the service (reading a command line there is slow).
 const WINDOWS_CHECK_EVERY_MS = 5 * 60_000;
+// How often a command that waits for the service asks whether another program has its pid.
+const ASK_MS = 5000;
 
 /**
  * The home folder (homeDir in proc.mjs): the one the service finds too.
@@ -796,12 +798,27 @@ function isServiceCommand(commandLine) {
  *   `ours`: the pid's command line is the service's (null when unknown).
  */
 export function serviceState(env = process.env, { checkCommand = true } = {}) {
-  return stateOf(servicePaths(env), { checkCommand });
+  return stateOf(servicePaths(env), { checkCommand, ask: true });
+}
+
+// Windows soon gives the pid of a finished service to another program, and only that program's
+// start time tells them apart. Each answer takes a PowerShell start. A command or the updater
+// waits for it; a hook uses only what is known and leaves the rest to checkInBackground.
+let asked = {};
+function pidTaken(record, ask) {
+  if (process.platform !== 'win32') return false;
+  const owner = `${record.nonce} ${record.pid}`;
+  const known = asked.owner === owner && (asked.taken || performance.now() - asked.at < ASK_MS);
+  if (ask && !known) {
+    const taken = ownerGone(record, record.pid, 0, { ignoreHost: true, quietMs: 0 });
+    asked = { owner, taken, at: performance.now() };
+  }
+  return asked.owner === owner && asked.taken;
 }
 
 // The host name is not compared: it changes with the network on macOS, and
 // the service only ever listens on this computer. The boot time and pid decide.
-function stateOf(paths, { checkCommand }) {
+function stateOf(paths, { checkCommand, ask = false }) {
   const record = readJson(paths.lock);
   if (!record) return { record, running: false, ours: null };
   // Started, but PowerShell stopped before it told the pid (Windows): it
@@ -813,6 +830,7 @@ function stateOf(paths, { checkCommand }) {
     return { record, running, ours: null };
   }
   if (ownerGone(record, record.pid, 0, { ignoreHost: true })) return { record, running: false, ours: null };
+  if (pidTaken(record, ask)) return { record, running: false, ours: null, taken: true };
   const ours = checkCommand ? (() => { const line = commandLineOf(record.pid); return line === null ? null : isServiceCommand(line); })() : null;
   return { record, running: ours !== false, ours };
 }
@@ -1065,8 +1083,10 @@ function abort(pid) {
 function dropReusedLock(lock, nonce, pid) {
   const record = readJson(lock);
   if (!record || record.nonce !== nonce || record.pid !== pid) return false;
-  const line = commandLineOf(pid);
-  if (line === null || isServiceCommand(line)) return false;
+  if (!ownerGone(record, pid, 0, { ignoreHost: true, quietMs: 0 })) {
+    const line = commandLineOf(pid);
+    if (line === null || isServiceCommand(line)) return false;
+  }
   removeLock(lock, nonce);
   return true;
 }
@@ -1221,7 +1241,8 @@ function startService(settings, local, options) {
 
   // An instance is recorded: still starting (uvx may be downloading), or gone.
   let failure = null;
-  const current = stateOf(paths, { checkCommand: false });
+  const ask = retryAfterCrash || Boolean(change);
+  const current = stateOf(paths, { checkCommand: false, ask });
   if (current.record && (Number.isInteger(current.record.pid) || current.running
       || current.record.pid === null && current.record.storeStamp)) {
     // A record without startedAt is a starter's, written while it starts
@@ -1231,9 +1252,9 @@ function startService(settings, local, options) {
     if (current.running) {
       if (service) {
         // The recorded pid may have been reused by another program after the
-        // service died. POSIX reads its command line at once (cheap); Windows
-        // leaves that to a background check.
-        if (platform === 'win32') {
+        // service died. POSIX reads its command line at once (cheap); a hook
+        // on Windows leaves that to a background check.
+        if (platform === 'win32' && !ask) {
           if (age > RESTART_BACKOFF_MS && Number.isInteger(current.record.pid)) checkInBackground(paths, current.record, spawnFn, settings?.userId);
         } else if (Number.isInteger(current.record.pid)) {
           const line = commandLineOf(current.record.pid);
@@ -1274,6 +1295,8 @@ function startService(settings, local, options) {
   let handle;
   try {
     fs.mkdirSync(paths.dir, { recursive: true, mode: 0o700 });
+    // tryLock would leave a fresh record to the program that has its pid now.
+    if (current.taken) removeLock(paths.lock, current.record.nonce);
     handle = tryLock(paths.lock, { ignoreHost: true });
   } catch (error) {
     log?.warnOnce?.('autostart-lock', { code: error?.code });
@@ -1372,7 +1395,8 @@ export async function stopService(env = process.env, {
   nonce,
 } = {}) {
   const paths = servicePaths(env);
-  const state = serviceState(env, { checkCommand: false });
+  // stopServiceTree compares the start time in the step that stops the process.
+  const state = stateOf(paths, { checkCommand: false });
   if (!state.record) return { stopped: false, message: 'no started memory service is recorded (it was not started by a plugin, or it already stopped)' };
   if (nonce && state.record.nonce !== nonce) {
     return { stopped: false, message: 'The service changed.' };

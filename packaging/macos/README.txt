@@ -47,7 +47,8 @@ with the new ones, then open QuoteMem.
 
 Keep your data folder where it is. QuoteMem 0.7.0 opens folders from 0.6.1 onward.
 It checks the public version number daily and updates when memory is idle.
-The check sends no personal data. To turn it off, open Settings in the memory
+The check sends none of your messages or memories. To turn it off, open
+Settings in the memory
 console, choose Service and turn off Automatic updates.
 https://github.com/QuoteMem/QuoteMem/blob/main/docs/service.md#start-fresh
 

@@ -341,19 +341,6 @@ h2 + figure > figcaption { margin-block: 1rem; color: var(--qm-muted); }
 .places figure a { display: block; border-radius: .75rem; }
 .places > p { margin-block-start: .75rem; color: var(--qm-muted); font-size: .875rem; }
 
-.keys { display: flex; flex-wrap: wrap; gap: .75rem 1.5rem; margin: 1rem 0 0; }
-.keys div { display: flex; align-items: center; gap: .625rem; }
-.keys dt {
-  padding: .2rem .6rem;
-  border: 1px solid var(--qm-line);
-  border-radius: .5rem;
-  background: var(--qm-card);
-  color: var(--qm-ink);
-  font-weight: 650;
-  font-size: .875rem;
-}
-.keys dd { margin: 0; color: var(--qm-muted); }
-
 .assistant-demo { max-inline-size: 58rem; margin-inline: auto; }
 .demo video { display: block; inline-size: 100%; block-size: auto; }
 .demo img { display: none; }

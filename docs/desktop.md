@@ -6,7 +6,8 @@ and stop memory from the QuoteMem icon. Follow the replacement steps for
 where it is. QuoteMem 0.7.0 opens folders from 0.6.1 onward.
 
 From 0.7.0 the app checks the public version number daily and updates
-when memory is idle. The check sends no personal data. The setup page
+when memory is idle. The check sends none of your
+messages or memories. The setup page
 and tray menu show progress. In the memory console, open **Settings →
 Service** to see release notes or turn off **Automatic updates**.
 If QuoteMem cannot write to the app folder, use the download for your
@@ -81,7 +82,7 @@ Apple notarization. See the first-opening instructions below.
    打开 QuoteMem.exe，核对登录启动和应用连接。Mac 用户用新磁盘映像中的两个应用
    替换“应用程序”中的旧版，再打开 QuoteMem。[数据文件夹](service.md#start-fresh)
    留在原处。0.7.0 可直接打开从 0.6.1 起各发布版本的数据文件夹。
-   从 0.7.0 起，应用每天查询公开版本号，空闲时自动更新。查询不发送个人数据。
+   从 0.7.0 起，应用每天查询公开版本号，空闲时自动更新。查询时不会发送你的消息或记忆。
    设置页面和托盘菜单会显示进度。在记忆控制台的“设置”里打开“服务”，
    可以查看版本说明或关闭“自动更新”。如果没有写入权限，请用页面提供的链接
    下载适合本机的版本，或联系管理员。空间不足时请先腾出空间。

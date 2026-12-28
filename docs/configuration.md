@@ -335,7 +335,7 @@ A service the plugins started in the background says why it stopped in
 | Name | Meaning | Values | Default |
 |---|---|---|---|
 | `--privacy-data`, `QUOTEMEM_PRIVACY_DATA` | Keep the passwords, keys, ID and card numbers, email addresses and phone numbers a message holds (keep), or redact the ones it recognizes before it is stored (off). | `keep`, `off` | `off` |
-| `QUOTEMEM_AUTO_UPDATE` | Check the public version number daily and update the service, desktop app and plugins when idle. The check sends no personal data. | `on`, `off` | `on` |
+| `QUOTEMEM_AUTO_UPDATE` | Check the public version number daily and update the service, desktop app and plugins when idle. The check sends none of your messages or memories. | `on`, `off` | `on` |
 | `--user-id`, `QUOTEMEM_USER_ID` | The main user: every request that names no dataset uses it, and with several users those that name none. | a name | the name `quotemem setup` saved, else the one the first start chose: your OS account name, else `default` |
 | `--review`, `QUOTEMEM_REVIEW` | The review of a new store: local rules only (fast), the judge for what needs it (standard) or for every new memory (full). | `fast`, `standard`, `full` | `standard` |
 | `DASHSCOPE_API_KEY` | The key of Alibaba Cloud Model Studio, for each model it serves that has no key of its own. | a key of visible ASCII characters without blanks | none |
@@ -594,7 +594,7 @@ data folder. Privacy changes apply to the next request, caps and models to the
 next model call. Change models in the console to keep keys off the command line.
 
 From 0.7.0, **Automatic updates** is on by default. QuoteMem checks the public
-version number daily without sending personal data. When memory is idle it can
+version number daily and sends none of your messages or memories. When memory is idle it can
 switch the service, desktop app and plugin code to the new version. To stop
 automatic checks and updates, open **Settings → Service** or run
 `quotemem settings set auto_update off`. To start with checks off, set

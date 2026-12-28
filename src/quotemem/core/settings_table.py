@@ -428,7 +428,7 @@ _SETTINGS: Final = (
             kept_in=SETTINGS_FILE, values=SWITCH, default=ON,
             variables=("QUOTEMEM_AUTO_UPDATE",),
             doc="Check the public version number daily and update the service, desktop app "
-                "and plugins when idle. The check sends no personal data."),
+                "and plugins when idle. The check sends none of your messages or memories."),
     Setting(name="user_id", label="main user", group="person", earlier="shown",
             doc="The main user: every request that names no dataset uses it, and with several "
                 "users those that name none.",
