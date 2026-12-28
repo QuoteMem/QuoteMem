@@ -1216,8 +1216,8 @@ the plan is made is not in the new one. A rebuild that goes on names that in
 its plan, and one that has sent nothing yet asks for a new `--to`.
 
 Rebuild leaves the original store unchanged. Use it to change the Add mode,
-review, vector dimension or embedding model. Use the [release that made
-the store](service.md#start-fresh) to export and rebuild it. A journal
+review, vector dimension or embedding model. For an older store,
+[start the new service once](service.md#start-fresh) before an offline export or rebuild. A journal
 records the release that wrote it (`aml_version`), and one that another release
 wrote is refused before anything is written. Use the release that wrote the
 journal to rebuild it and open the result. Add `--privacy-data keep` to that

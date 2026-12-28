@@ -335,6 +335,7 @@ A service the plugins started in the background says why it stopped in
 | Name | Meaning | Values | Default |
 |---|---|---|---|
 | `--privacy-data`, `QUOTEMEM_PRIVACY_DATA` | Keep the passwords, keys, ID and card numbers, email addresses and phone numbers a message holds (keep), or redact the ones it recognizes before it is stored (off). | `keep`, `off` | `off` |
+| `QUOTEMEM_AUTO_UPDATE` | Check the public version number daily and update the service, desktop app and plugins when idle. The check sends no personal data. | `on`, `off` | `on` |
 | `--user-id`, `QUOTEMEM_USER_ID` | The main user: every request that names no dataset uses it, and with several users those that name none. | a name | the name `quotemem setup` saved, else the one the first start chose: your OS account name, else `default` |
 | `--review`, `QUOTEMEM_REVIEW` | The review of a new store: local rules only (fast), the judge for what needs it (standard) or for every new memory (full). | `fast`, `standard`, `full` | `standard` |
 | `DASHSCOPE_API_KEY` | The key of Alibaba Cloud Model Studio, for each model it serves that has no key of its own. | a key of visible ASCII characters without blanks | none |
@@ -586,13 +587,21 @@ certificate changes the fingerprint. Keep this folder private.
 
 ## Changing a setting while the service runs
 
-A setting that can be changed while the service runs is a switch: privacy data, the caps of a
-day, and the models with their prices. The console's Settings and
-`quotemem settings set privacy_data off` ([the command](cli.md#show-and-change-the-settings))
-do the same: the change acts without a restart, privacy data on the next request and the others
-from the next model call on, is saved in the data directory, and can be made only on the
-computer the service runs on. A change of the models is made in the console, for a key does not
-belong on a command line.
+You can change automatic updates, privacy data, daily caps and models with their
+prices on the computer running the service. Settings in the console and
+[`quotemem settings`](cli.md#show-and-change-the-settings) save your choice in the
+data folder. Privacy changes apply to the next request, caps and models to the
+next model call. Change models in the console to keep keys off the command line.
+
+From 0.7.0, **Automatic updates** is on by default. QuoteMem checks the public
+version number daily without sending personal data. When memory is idle it can
+switch the service, desktop app and plugin code to the new version. To stop
+automatic checks and updates, open **Settings → Service** or run
+`quotemem settings set auto_update off`. To start with checks off, set
+`QUOTEMEM_AUTO_UPDATE=off`. The switch works without a restart. You can
+still run `quotemem update --check` and `quotemem update`. See
+[Update QuoteMem](agents.md#update-quotemem) for the one manual update from
+0.6.9 or earlier and the separate copies installed by your tools.
 
 The last word counts. A start value (the variable or the flag) and your own choice are both
 remembered:
@@ -670,7 +679,7 @@ this computer cost nothing. A budget needs these prices, and is refused with the
 missing ones. Tokens of a model whose price was not known are shown apart, and count as soon as
 its price is given.
 
-The data folder's `settings.json` keeps model choices and caps. It can
+The data folder's `settings.json` keeps the update choice, model choices and caps. It can
 contain keys. Keep it private. The [privacy setting](#privacy-data) has
 its own file, `kept-secrets.json`. A cloud copy omits `settings.json`.
 If that file is unreadable, startup stops and names the file.

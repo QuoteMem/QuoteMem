@@ -15,7 +15,9 @@ import path from 'node:path';
 import { after, test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 
-import { CORE, DOWN_URL, TOKEN, listen, stubServer, tempDir, testSettings } from './helpers.mjs';
+import {
+  CORE, DOWN_URL, HANG_MS, TOKEN, deadline, freePort, listen, stubServer, tempDir, testSettings, waitFor,
+} from './helpers.mjs';
 
 delete process.env.QUOTEMEM_TOKEN;
 const core = await import(pathToFileURL(path.join(CORE, 'index.mjs')).href);
@@ -98,7 +100,7 @@ test('buffered replies keep every byte up to the limit and reject longer answers
   }
 });
 
-test('a resume after a slow recall uses the prepared socket once', async () => {
+test('a resume after a slow recall uses the prepared socket once', async (t) => {
   const { prepareHistory, postHistory } = await import(pathToFileURL(path.join(CORE, 'http.mjs')).href);
   const sockets = [];
   const listener = await program((req, port) => {
@@ -107,8 +109,15 @@ test('a resume after a slow recall uses the prepared socket once', async () => {
     return { status: 200, body: { ranges: [[]] } };
   });
   const settings = await local(listener.url);
+  const timer = setTimeout;
+  const waits = [];
+  t.mock.method(globalThis, 'setTimeout', (fn, ms, ...args) => {
+    waits.push(ms);
+    return timer(fn, ms === 5000 ? HANG_MS : ms, ...args);
+  });
   prepareHistory(settings);
-  await new Promise((resolve) => setTimeout(resolve, 1100));
+  await waitFor(() => listener.seen.length, HANG_MS, 'the prepared proof');
+  assert.ok(waits.includes(5000), 'the prepared socket outlasts the proof deadline');
   assert.deepEqual(listener.seen.map((r) => r.url), ['/agent/listener']);
   for (let i = 0; i < 2; i++) {
     const result = await postHistory(settings, ['older message'], AbortSignal.timeout(2000));
@@ -231,19 +240,21 @@ test('a program on the port that does not prove the token gets no token and no c
   });
 });
 
-test('a program that stalls on the check gets no token and no content, and the caller does not wait past its time', async () => {
-  const stall = await program(() => null);
+test('a program that stalls on the check gets no token and no content, and the '
+  + 'caller does not wait past its time', async (t) => {
+  const expire = deadline(t, 957);
+  const stall = await program(expire);
   const settings = await local(stall.url);
-  const t0 = Date.now();
-  const verdict = await checkListener(settings, { timeoutMs: 300 });
+  const verdict = await checkListener(settings, { timeoutMs: 957 });
   assert.equal(verdict.kind, 'no-answer');
-  assert.ok(Date.now() - t0 < 2000);
-  await assert.rejects(postJson(settings, '/memory/add', add, AbortSignal.timeout(300)), (error) => error.code === 'ELISTENER');
+  await assert.rejects(postJson(settings, '/memory/add', add, AbortSignal.timeout(957)),
+    (error) => error.code === 'ELISTENER');
+  assert.equal(stall.seen.length, 2);
   assert.ok(stall.onlyChecks());
 });
 
 test('without a token only the check reaches a program on the port; with nothing listening the service may start', async () => {
-  const squat = await program(() => ({ status: 200, body: { data: [] } }));
+  const squat = await program(() => ({ status: 200, body: { data: [] } }), '127.0.0.1', await freePort());
   // No token exists yet (a service set up but never started); no real profile's token is read here.
   const settings = await local(squat.url, { token: '', localService: null });
   const { log } = quiet();
@@ -354,7 +365,7 @@ test('every request is checked: a program that takes the port after the service 
       return { status: 200, body: { proof: listenerProof(TOKEN, '127.0.0.1', port, challengeOf(req)) } };
     }
     return { status: 200, body: { data: [] } };
-  });
+  }, '127.0.0.1', await freePort());
   const settings = await local(service.url, {}, { QUOTEMEM_TOKEN: TOKEN });
   assert.equal((await postJson(settings, '/memory/search', {})).status, 200);
   assert.equal((await postJson(settings, '/memory/search', {})).status, 200);
@@ -436,7 +447,8 @@ test('a held batch keeps its attempts and is not marked as maybe sent', async ()
   assert.equal(server.of('/memory/add').length, 1);
 });
 
-test('a session that asks nothing of memory is told on its first prompt; its batch outlives the age limit while held and goes once the service proves itself', async () => {
+test('a session that asks nothing of memory is told on its first prompt; its '
+  + 'batch survives the age limit and goes once the service proves itself', async (t) => {
   // An older service the user started by hand (no service.lock): it answers 404 to the check.
   const handlers = { '/agent/listener': () => ({ status: 404, body: {} }), '/memory/add': () => ({ body: { success: true } }) };
   const server = await stubServer(handlers);
@@ -446,6 +458,8 @@ test('a session that asks nothing of memory is told on its first prompt; its bat
   const { HookMemory, MEMORY_OFF_HEADER, resolveSettings } = core;
   const settings = resolveSettings({}, { HOME: home, USERPROFILE: home, QUOTEMEM_URL: server.url, QUOTEMEM_TOKEN: TOKEN, QUOTEMEM_USER_ID: 'quei', QUOTEMEM_STATE_DIR: dir, QUOTEMEM_CAPTURE_EVERY: '1', QUOTEMEM_CAPTURE_RETRY_BASE_MS: '50' });
   // The setting's floor is a minute; the queue honours any value.
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
   settings.captureMaxAgeMs = 1500;
   const log = { warn() {}, warnOnce() {}, debug() {} };
   const memory = new HookMemory({ settings, log, host: 'test-host' });
@@ -461,8 +475,10 @@ test('a session that asks nothing of memory is told on its first prompt; its bat
   assert.equal(answers[1].context, null, 'told once per session');
   const queued = () => fs.readdirSync(dir, { recursive: true }).filter((name) => /queue[\\/].*\.json$/.test(name) && !/state\.json$/.test(name));
   // Held past the age limit: still queued, no batch sent.
-  const until = Date.now() + 3000;
-  while (Date.now() < until) await core.runFlusher(settings, log, { signal: AbortSignal.timeout(Math.max(1, until - Date.now())) });
+  const flush = () => core.runFlusher(settings, log, { maxWaitMs: 0 });
+  await flush();
+  now += 3000;
+  await flush();
   const files = queued();
   assert.ok(files.length >= 1, 'the batch is kept');
   const job = JSON.parse(fs.readFileSync(path.join(dir, files[0]), 'utf8'));
@@ -471,7 +487,9 @@ test('a session that asks nothing of memory is told on its first prompt; its bat
   assert.ok(server.requests.length >= 2 && server.requests.every((r) => r.route === '/agent/listener' && r.headers.authorization === undefined && r.body === null), JSON.stringify(server.requests));
   // The user restarts it with the current release, which proves itself: the batch goes.
   delete handlers['/agent/listener'];
-  assert.equal(await core.runFlusher(settings, log, { signal: AbortSignal.timeout(20_000) }), 'empty');
+  now += 3000;
+  assert.equal(await core.runFlusher(settings, log, { signal: AbortSignal.timeout(HANG_MS) }),
+    'empty');
   assert.ok(server.of('/memory/add').length >= 1);
   assert.deepEqual(queued(), []);
 });
@@ -528,7 +546,8 @@ test('the request goes on the connection the check proved: a program that takes 
   }
 });
 
-test('the user\'s own service that stalls, or that cannot be checked yet, is "memory unavailable", not another program; a stalled check counts against recall', async () => {
+test('the user\'s own service that stalls, or that cannot be checked yet, is '
+  + '"memory unavailable" and a stalled check counts against recall', async (t) => {
   const { HookMemory, MEMORY_OFF_HEADER, UNAVAILABLE_HEADER, resolveSettings } = core;
   const log = { warn() {}, warnOnce() {}, debug() {} };
   const session = (url, env = {}) => {
@@ -540,7 +559,19 @@ test('the user\'s own service that stalls, or that cannot be checked yet, is "me
   };
   const question = 'What do you remember about my sister?';
   // A paused or busy service: it takes the connection and never answers.
-  const stall = await program(() => null);
+  const limits = [];
+  const armed = t.mock.method(AbortSignal, 'timeout', (ms) => {
+    const controller = new AbortController();
+    limits.push({ ms, controller });
+    return controller.signal;
+  });
+  const stall = await program(() => {
+    // Recall and the read for forgets may be waiting for separate proofs.
+    for (const { controller } of limits) {
+      controller.abort(new DOMException('No answer', 'TimeoutError'));
+    }
+    return null;
+  });
   const paused = session(stall.url);
   const answer = await paused.memory.prompt({ session: 'S', turn: 's1', text: question });
   assert.equal(answer.kind, 'unavailable', JSON.stringify(answer));
@@ -556,15 +587,16 @@ test('the user\'s own service that stalls, or that cannot be checked yet, is "me
     memory.flush = () => false;
     return memory;
   };
-  const t1 = Date.now();
+  const first = limits.length;
   const plain = await later('S2').prompt({ session: 'S2', turn: 't1', text: plainPrompt });
   assert.equal(plain.context, null, JSON.stringify(plain));
-  assert.ok(Date.now() - t1 < core.LISTENER_NOTE_MS + 700, `${Date.now() - t1} ms`);
+  assert.ok(limits.slice(first).some(({ ms }) => ms === core.LISTENER_NOTE_MS));
   // The privacy check still precedes a write when recall's breaker is open.
   const checks = stall.seen.length;
   const third = await later('S3').prompt({ session: 'S3', turn: 't1', text: plainPrompt });
   assert.equal(third.context, null, JSON.stringify(third));
   assert.equal(stall.seen.length, checks + 1, 'only the privacy check runs');
+  armed.mock.restore();
   // No token yet for the user's own service: no token and no memory data are sent, and memory is just unavailable.
   const service = await program(proving('127.0.0.1'));
   const tokenless = session(service.url);
@@ -575,22 +607,46 @@ test('the user\'s own service that stalls, or that cannot be checked yet, is "me
   assert.ok(service.onlyChecks());
 });
 
-test('the owner lookup keeps its time limit when the lookup program leaves a child holding its output', { skip: process.platform === 'win32' }, async () => {
+test('the owner lookup keeps its time limit when the lookup program leaves a '
+  + 'child holding its output', { skip: process.platform === 'win32' }, async (t) => {
   // A stand-in lsof whose shell waits on a child: stopping the shell leaves
   // the child holding the output pipe, as netstat under PowerShell may.
   const bin = tempDir('qm-owner-bin-');
-  fs.writeFileSync(path.join(bin, 'lsof'), '#!/bin/sh\nsleep 8\necho u1\n', { mode: 0o755 });
+  const ready = path.join(bin, 'ready');
+  const release = path.join(bin, 'release');
+  const done = path.join(bin, 'done');
+  fs.writeFileSync(path.join(bin, 'lsof'), `#!/bin/sh
+    cd "$(dirname "$0")" || exit 1
+    (touch ready; while ! test -f release; do sleep .05; done; touch done) &
+    wait
+    echo u1
+  `, { mode: 0o755 });
+  let expire;
+  const timer = setTimeout;
+  t.mock.method(globalThis, 'setTimeout', (wake, ms, ...args) => {
+    if (ms !== 12_457) return timer(wake, ms, ...args);
+    expire = wake;
+    return timer(wake, HANG_MS);
+  });
   const saved = process.env.PATH;
   process.env.PATH = `${bin}${path.delimiter}${saved}`;
   try {
-    const started = Date.now();
-    assert.equal(await core.portOwnerAsync(23401, '127.0.0.1', { platform: 'darwin', timeoutMs: 300 }), null);
-    assert.ok(Date.now() - started < 3000, `took ${Date.now() - started} ms`);
-    const aborted = new AbortController();
-    const begun = Date.now();
-    setTimeout(() => aborted.abort(), 200);
-    assert.equal(await core.portOwnerAsync(23401, '127.0.0.1', { platform: 'darwin', timeoutMs: 10_000, signal: aborted.signal }), null);
-    assert.ok(Date.now() - begun < 3000, `took ${Date.now() - begun} ms`);
+    for (const abort of [false, true]) {
+      const controller = new AbortController();
+      const lookup = core.portOwnerAsync(23401, '127.0.0.1', {
+        platform: 'darwin', timeoutMs: 12_457, signal: controller.signal,
+      });
+      try {
+        await waitFor(() => fs.existsSync(ready), HANG_MS, 'child holding stdout');
+        if (abort) controller.abort();
+        else expire();
+        assert.equal(await lookup, null);
+      } finally {
+        fs.writeFileSync(release, '');
+      }
+      await waitFor(() => fs.existsSync(done), HANG_MS, 'lookup child exit');
+      for (const file of [ready, release, done]) fs.unlinkSync(file);
+    }
   } finally {
     process.env.PATH = saved;
   }

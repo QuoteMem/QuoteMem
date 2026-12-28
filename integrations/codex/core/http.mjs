@@ -4,7 +4,7 @@
 // searchable, which can outlast fetch's default header timeout.
 import { AsyncLocalStorage } from 'node:async_hooks';
 
-import { ensureService, refused, replaceOlder } from './autostart.mjs';
+import { ensureService, refused, olderState } from './autostart.mjs';
 import { CLIENT_HEADER, datasetName } from './config.mjs';
 import { checkListener, listenerConnection, onThisComputer, requestOn } from './listener.mjs';
 import { GENERATION_HEADER, noteGeneration } from './history-kept.mjs';
@@ -59,19 +59,20 @@ export function authHeaders(settings) {
 /**
  * The error of a request that was not sent because the listener failed
  * checkListener (`code` ELISTENER, `kind` the verdict's). `autostart`, for
- * the hooks to tell the user once (setupNote): `restarting` when an older
- * service the plugins started is being replaced (replaceOlder), `older` for
- * one they started but cannot replace, `older-hand` for one the user
+ * the hooks to tell the user once (setupNote): `older` for services
+ * the plugins started, `older-hand` for one the user
  * started, `listener` when another program answered without the token
  * (`foreign`). A listener that stalled or broke off (`no-answer`), as a
  * busy or paused service does, and one that cannot be checked yet
  * (`no-token`) get none: memory is just unavailable for now.
  */
 function listenerRefusal(settings, verdict) {
-  const replaced = verdict.kind === 'older' ? replaceOlder(settings, { log: settings.autostartLog }).state : null;
-  const message = `no token and no memory data were sent to ${settings.url}: the program on its port is not shown to be this user's QuoteMem service: ${verdict.why}${replaced === 'restarting' ? '; it is the service the plugins started, so it is replaced by the current release' : ''} (run \`quotemem doctor\`)`;
+  const older = verdict.kind === 'older' ? olderState(settings) : null;
+  const message = `no token and no memory data were sent to ${settings.url}: the program `
+    + `on its port is not shown to be this user's QuoteMem service: ${verdict.why} `
+    + `(run \`quotemem doctor\`)`;
   settings.autostartLog?.warnOnce?.('listener', { code: verdict.kind });
-  const autostart = replaced ?? (verdict.kind === 'foreign' ? 'listener' : undefined);
+  const autostart = older ?? (verdict.kind === 'foreign' ? 'listener' : undefined);
   return Object.assign(new Error(message), { code: 'ELISTENER', kind: verdict.kind, ...(autostart ? { autostart } : {}) });
 }
 

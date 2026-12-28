@@ -585,6 +585,26 @@ class AgentStore:
 
         return cast(ControllerFactory, build)
 
+    def pending_work(self) -> bool:
+        """Read live Add owners and queued forgets without the status cache."""
+        from quotemem.store.records_scrub import queued_scopes
+
+        def pending(captured: _Captured) -> bool:
+            writer = captured.ready.writer
+            return bool(queued_scopes(writer)
+                        or writer.indexed_reader().active_finalize_leases(limit=1))
+
+        return self._admitted(pending)
+
+    def pause_if_idle(self) -> bool:
+        """Reserve the store and its Add workers together for a change of release."""
+        from quotemem.ingestion.add_scheduler import AddController
+
+        captured, lifetime = self._captured, self._lifetime
+        return (lifetime is not None and captured is not None and not self.deleting_any()
+                and isinstance(captured.controller, AddController)
+                and lifetime.pause_if_idle(captured.controller.pool.pause_if_idle))
+
     def read_waiting_again(self) -> None:
         """Read the messages set aside again now, with other models. A store that is not open
         yet does so when it opens."""

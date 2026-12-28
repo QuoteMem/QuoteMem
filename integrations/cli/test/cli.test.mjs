@@ -14,7 +14,7 @@ import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import {
-  DOWN_URL, HIT, TOKEN, listen, stubServer, tempDir, waitFor,
+  DOWN_URL, HIT, TOKEN, WINDOWS_ENV, listen, stubServer, tempDir, waitFor,
 } from '../../core/test/helpers.mjs';
 import { listenerProof } from '../../core/listener.mjs';
 import { bootTime } from '../../core/proc.mjs';
@@ -56,6 +56,78 @@ function run(args, { env, cwd, input = '' }) {
 }
 
 const quotemem = (args, options) => run([CLI, ...args], options);
+
+test('update --check prints only public state and fetches no code', async () => {
+  const home = freshHome();
+  const dir = path.join(home, '.quotemem');
+  const name = 'quotemem';
+  const version = '99.1.2';
+  const registry = await serve({
+    '/quotemem': () => ({
+      body: {
+        name, 'dist-tags': { latest: version }, time: { [version]: '2021-01-01T00:00:00Z' },
+        versions: {
+          [version]: {
+            name, version, dist: {
+              integrity: 'sha512-' + Buffer.alloc(64).toString('base64'),
+              tarball: registry.url + '/quotemem/-/package.tgz',
+            },
+          },
+        },
+      },
+    }),
+  });
+  const env = {
+    ...WINDOWS_ENV, HOME: home, USERPROFILE: home, PATH: process.env.PATH,
+    npm_config_registry: registry.url, QUOTEMEM_URL: DOWN_URL, QUOTEMEM_TOKEN: TOKEN,
+  };
+  const options = { env, cwd: path.join(home, 'project') };
+  const checked = await quotemem(['update', '--check', '--json'], options);
+  assert.equal(checked.code, 0, checked.err);
+  const state = JSON.parse(checked.out);
+  assert.deepEqual(state, JSON.parse(fs.readFileSync(path.join(dir, 'update.json'))));
+  assert.equal(state.latest, version);
+  assert.equal(state.state, 'available');
+  assert.equal(state.active, null);
+  assert.ok(state.checked_at > 0);
+  assert.ok(!fs.existsSync(path.join(dir, 'releases', version)));
+  assert.ok(!(checked.out + checked.err).includes(registry.url));
+  assert.deepEqual(registry.requests.map((r) => r.route), ['/quotemem']);
+  assert.ok(!JSON.stringify(registry.requests).includes(TOKEN));
+  for (const command of ['doctor', 'status']) {
+    const result = await quotemem([command], options);
+    assert.ok(result.out.includes(`QuoteMem ${version} is available.`), result.out);
+  }
+  assert.equal(registry.requests.length, 1);
+});
+
+test('removal clears downloads and leaves settings and queued messages', async () => {
+  const home = freshHome();
+  const dir = path.join(home, '.quotemem');
+  const releases = path.join(dir, 'releases');
+  const queue = path.join(dir, 'queue', 'job.json');
+  const env = { HOME: home, USERPROFILE: home, PATH: process.env.PATH, ...WINDOWS_ENV };
+  const options = { env, cwd: path.join(home, 'project') };
+  fs.mkdirSync(path.dirname(queue), { recursive: true });
+  fs.writeFileSync(queue, '{}');
+  fs.writeFileSync(path.join(dir, 'env'), 'QUOTEMEM_AUTOSTART=0\n');
+  for (const args of [['continue', '--remove'], ['--remove', '--all']]) {
+    const receipt = path.join(dir, 'updated-1.0.0.seen');
+    const unrelated = path.join(dir, 'updated-other.seen');
+    fs.writeFileSync(receipt, '');
+    fs.writeFileSync(unrelated, '');
+    fs.mkdirSync(path.join(releases, '1.0.0'), { recursive: true, mode: 0o700 });
+    assert.equal((await quotemem(['install', ...args], options)).code, 0);
+    assert.ok(fs.existsSync(releases));
+    const removed = await quotemem(['install', ...args, '--write'], options);
+    assert.equal(removed.code, 0, removed.err);
+    assert.ok(!fs.existsSync(releases));
+    assert.ok(!fs.existsSync(receipt));
+    assert.ok(fs.existsSync(unrelated));
+    assert.ok(fs.existsSync(path.join(dir, 'env')));
+    assert.ok(fs.existsSync(queue));
+  }
+});
 
 test('stop is visible in status and doctor; only writing a plugin install resumes it', async () => {
   const home = freshHome();
@@ -220,6 +292,7 @@ test('a command says what it does not know and does nothing; --help shows how it
   const home = freshHome();
   const options = { env: { PATH: process.env.PATH, HOME: home, USERPROFILE: home }, cwd: path.join(home, 'project') };
   const wrong = [
+    ['update', '--registry=sk-typed-9d2c'], ['update', 'other'], ['update', '--check=true'],
     ['install', 'codex', '--uninstall', '--write'], ['install', 'cursor', '--wrote'], ['install', 'cursor', 'cline', '--write'],
     ['install', 'cursor', '--remove', '--all', '--write'], ['install', 'devin', '--write', '--project'], ['install', '-w', 'cursor'],
     ['setup', '--nonsense', '--yes'], ['setup', '--yes', 'custom'], ['setup', '--chat-key=sk-typed-9d2c', '--yes'], ['setup', '--yes', '--preset'],
@@ -231,7 +304,11 @@ test('a command says what it does not know and does nothing; --help shows how it
     assert.match(result.err, new RegExp(`^quotemem ${args[0]}: .+ \\(nothing was done\\)\\. \`quotemem ${args[0]} --help\` shows how it is used\\.\\n$`));
     assert.ok(!result.err.includes('sk-typed-9d2c'), 'a key typed by mistake is not shown');
   }
-  for (const command of ['install', 'setup', 'status', 'doctor', 'stop', 'start', 'open', 'autostart', 'uninstall']) {
+  const commands = [
+    'install', 'setup', 'status', 'doctor', 'stop', 'start', 'open', 'autostart', 'uninstall',
+    'update',
+  ];
+  for (const command of commands) {
     const help = await quotemem([command, '--help'], options);
     assert.deepEqual([help.code, help.err], [0, ''], command);
     assert.match(help.out, new RegExp(`^usage: quotemem ${command}`));
@@ -320,6 +397,24 @@ test('install: print-only tools, an unknown tool, and invalid JSON in a config f
     const result = await quotemem(['install', tool, '--write'], { env, cwd });
     assert.equal(result.code, 0, `${tool}: ${result.err}`);
     assert.match(result.out, pattern, tool);
+    if (tool === 'opencode') {
+      const block = result.out.split('--- OpenCode 2.x (@opencode/cli)')[1].trim();
+      const config = JSON.parse(block.slice(0, block.lastIndexOf('}') + 1));
+      assert.deepEqual(config.plugins, [`quotemem@${VERSION.split('.')[0]}.x`]);
+      assert.equal(path.basename(config.mcp.servers.quotemem.command[1]), 'mcp.js');
+    }
+    if (tool === 'gemini') {
+      assert.match(result.out, /gemini extensions update quotemem/);
+      const installs = result.out.trim().split(/\r?\n/).map((line) => line.trim())
+        .filter((line) => line.startsWith('gemini extensions install '));
+      assert.equal(installs.length, 2);
+      assert.equal(installs[0],
+        'gemini extensions install https://github.com/QuoteMem/QuoteMem --auto-update');
+      assert.match(installs[1], expected.gemini);
+      assert.doesNotMatch(installs[1], /--auto-update/);
+      assert.match(result.out, /gemini extensions uninstall quotemem/);
+    }
+    if (tool === 'claude-code') assert.match(result.out, /Marketplaces[\s\S]*auto-update/);
     // A printed path is copied into a Windows shell as it is: no doubled backslash.
     if (process.platform === 'win32' && tool !== 'opencode') assert.doesNotMatch(result.out, /\\\\/, tool);
   }
@@ -523,12 +618,13 @@ test('status, doctor and start say when the running service is of another releas
   const env = { PATH: process.env.PATH, HOME: home, USERPROFILE: home, QUOTEMEM_URL: server.url, QUOTEMEM_TOKEN: TOKEN };
   const service = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', 'quotemem', 'serve'], { stdio: 'ignore' });
   try {
-    for (const release of ['0.0.1', VERSION]) {
+    for (const release of ['0.0.1', '99.1.2', VERSION]) {
       fs.writeFileSync(path.join(home, '.quotemem', 'service.lock'), JSON.stringify({ pid: service.pid, startedAt: Date.now(), nonce: release, url: server.url, release, boot: bootTime() }), { mode: 0o600 });
       for (const command of ['status', 'doctor', 'start']) {
         const { out, err } = await quotemem([command], { env, cwd });
-        const said = `the service that runs is release 0.0.1, and this QuoteMem is ${VERSION}. Run \`quotemem stop\`, then \`quotemem start\`, to use ${VERSION}`;
+        const said = `the service runs release ${release} and this QuoteMem is ${VERSION}`;
         assert.equal(out.includes(said), release !== VERSION, `${command}: ${out}${err}`);
+        assert.equal(out.includes('Run `quotemem update`'), release === '0.0.1', out);
         assert.doesNotMatch(out, /by a plugin/, 'a plugin or a command may have started it');
       }
     }
@@ -910,6 +1006,8 @@ test('service commands: handed to `uvx --from quotemem==<this version> quotemem`
   const cases = [
     ['serve', '--port', '9000', '--data-dir', 'my dir'],
     ['check'],
+    ['format', '--data-dir', 'my dir', '--json'],
+    ['format', '--undo', '--data-dir', 'my dir', '--json'],
     ['report', '--data-dir', 'my dir', '--out', 'my report.txt'],
     ['memories', '--user', 'alice', '--status', 'all', '--limit', '5', '--json'],
     ['memories', '--data-dir', 'my dir', '--html', 'my memories.html'],
@@ -932,7 +1030,11 @@ test('service commands: handed to `uvx --from quotemem==<this version> quotemem`
     assert.equal(run.code, index + 3, `${args[0]}: the exit code is uvx's`);
     // `memories` without --user lists the plugins' user, not the service's `default`.
     const sent = args[0] === 'memories' && !args.includes('--user') ? [...args, '--user', 'quei'] : args;
-    assert.deepEqual(fs.readFileSync(argsFile, 'utf8').split('\n').slice(0, -1), ['--from', `quotemem${args[0] === 'bench' ? '[bench]' : ''}==${VERSION}`, 'quotemem', ...sent], `${args[0]}: pinned to this version (bench with its extra), the arguments unchanged`);
+    const extra = args[0] === 'bench' ? '[bench]' : '';
+    const offline = args[0] === 'format' ? ['--offline'] : [];
+    assert.deepEqual(fs.readFileSync(argsFile, 'utf8').split('\n').slice(0, -1),
+      [...offline, '--from', `quotemem${extra}==${VERSION}`, 'quotemem', ...sent],
+      `${args[0]}: pinned to this version with the arguments unchanged`);
     assert.equal(fs.readFileSync(stdinFile, 'utf8'), `stdin ${index}\n`, `${args[0]}: stdin is passed on`);
     assert.equal(run.out, 'fake uvx out\n');
     assert.equal(run.err, 'fake uvx err\n');
@@ -1269,8 +1371,27 @@ test('help lists the plugin commands and the service commands; doctor reports uv
   assert.match(help.out, /quotemem memories \[--user U\] \[--status S\] \[--json \| --html FILE\]\n +list what is remembered \(read-only\)/);
 });
 
-/** A fake `uvx` that counts the SIGINTs it gets and exits with 7 a while after the first. */
-function slowUvx(home, { drainMs }) {
+// Hold the wrapper's grace period until both signals have reached it or the service exits.
+function grace(home) {
+  const file = path.join(home, 'grace.cjs');
+  fs.writeFileSync(file, `
+    const timer = setTimeout;
+    let expire;
+    let count = 0;
+    global.setTimeout = (wake, ms, ...args) => {
+      if (ms !== 500) return timer(wake, ms, ...args);
+      expire = wake;
+      require('node:fs').writeFileSync(${JSON.stringify(path.join(home, 'armed'))}, '');
+      return timer(wake, 120_000);
+    };
+    process.on('SIGINT', () => {
+      if (++count === 2) setImmediate(() => expire());
+    });
+  `);
+  return ['--require', file, CLI, 'serve'];
+}
+
+function slowUvx(home) {
   const bin = path.join(home, 'slow-bin');
   fs.mkdirSync(bin, { recursive: true });
   const script = [
@@ -1280,7 +1401,7 @@ function slowUvx(home, { drainMs }) {
     "process.on('SIGINT', () => {",
     '  count += 1;',
     "  fs.writeFileSync(process.env.QM_FAKE_UVX_INTS, String(count));",
-    `  if (count === 1) setTimeout(() => process.exit(7), ${drainMs});`,
+    '  if (count === 1) setImmediate(() => process.exit(7));',
     '});',
     "fs.writeFileSync(process.env.QM_FAKE_UVX_READY, 'ready');",
     'setInterval(() => {}, 1000);',
@@ -1292,16 +1413,18 @@ function slowUvx(home, { drainMs }) {
 
 test('service commands: a SIGINT sent to the wrapper alone reaches the service once', { skip: process.platform === 'win32' ? 'POSIX signals' : false }, async () => {
   const home = freshHome();
-  const bin = slowUvx(home, { drainMs: 1500 });
+  const bin = slowUvx(home);
   const ints = path.join(home, 'uvx-ints');
   const ready = path.join(home, 'uvx-ready');
   const env = { PATH: `${bin}${path.delimiter}${process.env.PATH}`, HOME: home, USERPROFILE: home, QM_FAKE_UVX_INTS: ints, QM_FAKE_UVX_READY: ready };
-  const wrapper = spawn(process.execPath, [CLI, 'serve'], { env, cwd: path.join(home, 'project'), stdio: ['ignore', 'pipe', 'pipe'] });
+  const wrapper = spawn(process.execPath, grace(home), {
+    env, cwd: path.join(home, 'project'), stdio: ['ignore', 'pipe', 'pipe']
+  });
   const exited = new Promise((resolve) => wrapper.on('exit', (code, signal) => resolve({ code, signal })));
   await waitFor(() => fs.existsSync(ready), 8000, 'the fake service started');
   // Only the wrapper is signalled (kill -INT <pid>, a supervisor): twice.
   wrapper.kill('SIGINT');
-  await new Promise((resolve) => setTimeout(resolve, 100));
+  await waitFor(() => fs.existsSync(path.join(home, 'armed')), 30_000, 'SIGINT grace');
   wrapper.kill('SIGINT');
   await waitFor(() => fs.existsSync(ints), 8000, 'the SIGINT passed on');
   const { code, signal } = await exited;
@@ -1312,12 +1435,14 @@ test('service commands: a SIGINT sent to the wrapper alone reaches the service o
 
 test('service commands: a Ctrl-C the service got itself is not passed on again', { skip: process.platform === 'win32' ? 'POSIX signals' : false }, async () => {
   const home = freshHome();
-  const bin = slowUvx(home, { drainMs: 100 });
+  const bin = slowUvx(home);
   const ints = path.join(home, 'uvx-ints');
   const ready = path.join(home, 'uvx-ready');
   const env = { PATH: `${bin}${path.delimiter}${process.env.PATH}`, HOME: home, USERPROFILE: home, QM_FAKE_UVX_INTS: ints, QM_FAKE_UVX_READY: ready };
   // Its own process group, like a terminal's foreground job.
-  const wrapper = spawn(process.execPath, [CLI, 'serve'], { env, cwd: path.join(home, 'project'), stdio: ['ignore', 'pipe', 'pipe'], detached: true });
+  const wrapper = spawn(process.execPath, grace(home), {
+    env, cwd: path.join(home, 'project'), stdio: ['ignore', 'pipe', 'pipe'], detached: true
+  });
   const exited = new Promise((resolve) => wrapper.on('exit', (code, signal) => resolve({ code, signal })));
   await waitFor(() => fs.existsSync(ready), 8000, 'the fake service started');
   process.kill(-wrapper.pid, 'SIGINT');

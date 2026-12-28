@@ -1,6 +1,6 @@
 {
   "name": "quotemem",
-  "version": "0.6.9",
+  "version": "0.7.0",
   "mcpName": "io.github.QuoteMem/quotemem",
   "description": "Auditable long-term memory for agents: every memory keeps its exact source quote, updates are versioned, and forgetting is confirmed.",
   "main": "integrations/dsh/index.cjs",
@@ -9,6 +9,7 @@
     "./dsh": "./integrations/dsh/index.cjs",
     "./core": "./integrations/core/index.mjs",
     "./opencode": "./integrations/opencode/index.js",
+    "./server": "./integrations/opencode/index.js",
     "./openclaw": "./integrations/openclaw/index.mjs",
     "./package.json": "./package.json"
   },
@@ -39,6 +40,7 @@
     "integrations/dsh/skills",
     "integrations/dsh/README.md",
     "integrations/hooks/quotemem-hook.mjs",
+    "integrations/hooks/runner.mjs",
     "integrations/hooks/hosts.mjs",
     "integrations/hooks/env.mjs",
     "integrations/hooks/mcp.mjs",
@@ -56,6 +58,7 @@
     "integrations/codex/hooks",
     "integrations/codex/core",
     "integrations/codex/hook.mjs",
+    "integrations/codex/runner.mjs",
     "integrations/codex/install.mjs",
     "integrations/codex/server.mjs",
     "integrations/codex/toml.mjs",

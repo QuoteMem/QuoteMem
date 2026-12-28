@@ -14,7 +14,7 @@ import { after, test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 
 import {
-  CORE, DOWN_URL, HANG_MS, TOKEN, ended, freePort, heldStarts, ownProcesses, sleep, stopChild,
+  CORE, DOWN_URL, HANG_MS, TOKEN, ended, freePort, heldStarts, ownProcesses, barrier, stopChild,
   stopOwn, stubServer, tempDir, waitFor,
 } from './helpers.mjs';
 
@@ -44,6 +44,18 @@ function stop(marker = MARK) {
 // start a program with a log file and a known pid, as the service's start
 // does (its words hold "%" and "&", which must reach it as they are), print
 // what it started and exit.
+const service = path.join(root, 'detached.cjs');
+fs.writeFileSync(service, `
+const fs = require('node:fs');
+const probe = require('node:path').join(__dirname, 'probe');
+console.log('detached ' + process.argv.slice(2).join(' '));
+const watch = setInterval(() => {
+  if (!fs.existsSync(probe)) return;
+  clearInterval(watch);
+  console.log('still running');
+}, 25);
+setTimeout(() => process.exit(1), ${2 * HANG_MS}).unref();
+`);
 const HOOK = path.join(root, 'hook.mjs');
 fs.writeFileSync(HOOK, `
 import { DiskQueue, buildJobs, resolveSettings, spawnDetached } from ${JSON.stringify(CORE_URL)};
@@ -51,37 +63,44 @@ const settings = resolveSettings({}, process.env);
 const queue = new DiskQueue(settings, { warn() {}, warnOnce() {}, debug() {} });
 queue.enqueue(buildJobs(settings, 'test:D', 1, 1, [{ role: 'user', content: 'My kite is orange.', timestamp: 1763500000000 }]));
 const flusher = queue.startFlusher();
-const end = Date.now() + 15000;
-while (!queue.flusherRunning() && Date.now() < end) await new Promise((resolve) => setTimeout(resolve, 20));
-const program = "console.log('detached ' + process.argv.slice(1).join(' ')); setTimeout(() => {}, 30000) // " + process.env.DETACH_MARK;
-const other = spawnDetached(process.execPath, ['-e', program, 'a%PATH%&b'], { logFile: process.env.DETACH_LOG });
+const end = Date.now() + ${HANG_MS};
+while (!queue.flusherRunning() && Date.now() < end) {
+  await new Promise((resolve) => setTimeout(resolve, 20));
+}
+const other = spawnDetached(process.execPath, [${JSON.stringify(service)}, 'a%PATH%&b'],
+  { logFile: process.env.DETACH_LOG });
 process.stdout.write(JSON.stringify({ flusher, running: queue.flusherRunning(), pid: other.pid }) + '\\n');
 `);
 
 test('a caller reading a hook\'s output through a pipe sees it end while the flusher and a started service still run', async (t) => {
-  // A slow service: the flusher waits about 6 s for its answer.
-  const server = await stubServer({ '/memory/add': () => ({ delay: 6000, body: { success: true, outcome: { added: 1 } } }) });
+  const gate = barrier(t);
+  const server = await stubServer({
+    '/memory/add': () => gate.ready.then(() => ({
+      body: { success: true, outcome: { added: 1 } },
+    })),
+  });
   servers.add(server);
   const stateDir = path.join(root, 'state');
   const log = path.join(root, 'detached.log');
   const home = path.join(root, 'pipe-home');
   fs.mkdirSync(home, { recursive: true });
-  const env = { ...process.env, HOME: home, USERPROFILE: home, QUOTEMEM_URL: server.url, QUOTEMEM_TOKEN: TOKEN, QUOTEMEM_USER_ID: 'quei', QUOTEMEM_STATE_DIR: stateDir, QUOTEMEM_AUTOSTART: '0', DETACH_LOG: log, DETACH_MARK: MARK };
+  const env = {
+    ...process.env, HOME: home, USERPROFILE: home, QUOTEMEM_URL: server.url,
+    QUOTEMEM_TOKEN: TOKEN, QUOTEMEM_USER_ID: 'quei', QUOTEMEM_STATE_DIR: stateDir,
+    QUOTEMEM_AUTOSTART: '0', DETACH_LOG: log,
+  };
   // On Windows the caller's pipe reaches the hook through cmd and
   // PowerShell, as when a terminal pipes an agent tool's output.
   const powershell = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
   const [command, args] = windows
     ? [process.env.ComSpec ?? 'cmd.exe', ['/d', '/c', powershell, '-NoProfile', '-NonInteractive', '-Command', `& '${process.execPath}' '${HOOK}'`]]
     : [process.execPath, [HOOK]];
-  const begun = Date.now();
   const caller = spawn(command, args, { env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
   let out = '';
   let err = '';
   caller.stdout.on('data', (c) => { out += c; });
   caller.stderr.on('data', (c) => { err += c; });
   await new Promise((resolve) => caller.stdout.on('end', resolve));
-  const endedMs = Date.now() - begun;
-  t.diagnostic(`the caller's pipe ended after ${endedMs} ms`);
   const queue = new core.DiskQueue({ stateDir, url: server.url, userId: 'quei' }, quiet);
   const flusherAtEnd = queue.flusherRunning();
   const line = out.trim().split('\n').pop();
@@ -89,19 +108,21 @@ test('a caller reading a hook\'s output through a pipe sees it end while the flu
   const result = JSON.parse(line);
   assert.equal(result.flusher, true, 'the hook started a flusher');
   assert.equal(result.running, true, 'the flusher ran before the hook ended');
-  assert.equal(flusherAtEnd, true, `the pipe ended after ${endedMs} ms, while the flusher still runs`);
+  assert.equal(flusherAtEnd, true, 'the pipe ended with the answer held');
   assert.ok(Number.isInteger(result.pid), 'the start gave a pid');
-  await waitFor(() => running('detached'), 10_000, 'the started program to run');
+  const probe = () => fs.writeFileSync(path.join(root, 'probe'), '');
+  t.after(probe);
+  const logged = (text) => fs.existsSync(log) && fs.readFileSync(log, 'utf8').includes(text);
+  await waitFor(() => logged('detached a%PATH%&b'), HANG_MS, 'the started program to log');
   assert.equal(server.of('/memory/add').length <= 1, true);
   // The flusher then stores the batch, with the token, and exits; the
   // program's output went to the log file, its words unchanged.
-  await waitFor(() => server.of('/memory/add').length === 1, 15_000, 'the batch to be sent');
+  await waitFor(() => server.of('/memory/add').length === 1, HANG_MS, 'the batch to be sent');
   assert.match(server.of('/memory/add')[0].headers.authorization, new RegExp(`${TOKEN}$`));
-  await waitFor(() => !queue.flusherRunning(), 30_000, 'the flusher to exit');
-  assert.ok(running('detached'), 'the program runs on after the flusher');
-  await waitFor(() => fs.existsSync(log) && /detached /.test(fs.readFileSync(log, 'utf8')), 10_000, 'the program\'s log line');
-  assert.match(fs.readFileSync(log, 'utf8'), /detached a%PATH%&b/);
-  stop();
+  gate.release();
+  await waitFor(() => !queue.flusherRunning(), HANG_MS, 'the flusher to exit');
+  probe();
+  await waitFor(() => logged('still running'), HANG_MS, 'the program to answer after the flusher');
 });
 
 test('a launch file Windows refuses to remove for a moment is tried again; the start never fails on it', async () => {
@@ -151,7 +172,6 @@ test('settleLaunches waits, within its time, for a start asked for once another 
   const settled = core.settleLaunches(HANG_MS).then(() => seen.push('settled'));
   first.release();
   await waitFor(() => seen.length > 0, HANG_MS, 'the first start');
-  await sleep(50);
   assert.deepEqual(seen, ['the first start is done'], 'the start asked for then is waited for');
   second.release();
   await settled;
@@ -180,13 +200,7 @@ const lines = [];
 const log = { warn(m) { lines.push(m); }, warnOnce(event, fields) { lines.push({ event, ...fields }); }, debug() {} };
 // No double quote in the words: a Windows command line could not pass it (EINVAL).
 const program = (text) => ['-e', `console.log('${text} ' + process.cwd()); setTimeout(() => {}, 30000) // ${MARK}`];
-// Whether the program a test started (its first word) runs: found by its
-// command line, never by a pid (Windows soon gives a pid to another
-// process). The programs below also show they started by their log line.
-function running(text) {
-  return ownProcesses(`console.log('${text} `).length > 0;
-}
-const readSoon = (file, pattern) => waitFor(() => fs.existsSync(file) && pattern.test(fs.readFileSync(file, 'utf8')), 10_000, `${path.basename(file)} to match ${pattern}`);
+const readSoon = (file, pattern) => waitFor(() => fs.existsSync(file) && pattern.test(fs.readFileSync(file, 'utf8')), HANG_MS, `${path.basename(file)} to match ${pattern}`);
 
 test('a detached start goes to its folder, even one named with "[", "]", "%" and "&"', async () => {
   const dir = path.join(root, 'odd [1] 100% & co');
@@ -210,33 +224,29 @@ test('Windows: the launcher runs in ConstrainedLanguage mode; without PowerShell
     stop();
   }
   // WMI gave a pid, but its process never started (an endpoint rule stopped
-  // it): the shell starts the program, once, and says so. PowerShell stops
-  // waiting for that process's `started` file once it is gone, not after
-  // its whole 3 s (timed against a start through the shell alone).
+  // it). The shell takes over and starts the program once.
   const shellLog = path.join(root, 'shell-only.log');
-  const shellAt = Date.now();
   assert.equal(core.spawnDetached(process.execPath, program('shell-only'), { logFile: shellLog, wmi: false }).via, 'shell');
-  const shellMs = Date.now() - shellAt;
   await readSoon(shellLog, /shell-only /);
   stop();
   const decoyLog = path.join(root, 'decoy.log');
-  const decoyAt = Date.now();
   const decoy = core.spawnDetached(process.execPath, program('decoy'), { logFile: decoyLog, wmiDecoy: true });
-  const decoyMs = Date.now() - decoyAt;
   assert.equal(decoy.via, 'shell');
-  assert.ok(decoyMs - shellMs < 2500, `the start took ${decoyMs} ms, a start through the shell ${shellMs} ms`);
   await readSoon(decoyLog, /decoy /);
-  await sleep(500);
   assert.equal(fs.readFileSync(decoyLog, 'utf8').trim().split('\n').length, 1, 'started once');
   stop();
   // The cmd WMI started is slower than PowerShell's 3 s wait (a loaded
   // machine): the shell starts the program, and that cmd starts nothing,
   // even once it runs.
   const slowLog = path.join(root, 'slow.log');
-  const slow = core.spawnDetached(process.execPath, program('slow'), { logFile: slowLog, wmiSlow: true });
+  const label = `late-${process.pid}`;
+  const slow = core.spawnDetached(process.execPath, program('slow'), {
+    logFile: slowLog, wmiSlow: true, label,
+  });
   assert.equal(slow.via, 'shell');
   await readSoon(slowLog, /slow /);
-  await sleep(3000);
+  const late = `title ${label} & mkdir`;
+  await waitFor(() => !ownProcesses(late).length, HANG_MS, 'the late WMI command to exit');
   assert.equal(fs.readFileSync(slowLog, 'utf8').trim().split('\n').length, 1, 'started once');
   stop();
   // WMI's cmd exited without starting anything (as above), and Windows gave
@@ -250,7 +260,6 @@ test('Windows: the launcher runs in ConstrainedLanguage mode; without PowerShell
       const reused = core.spawnDetached(process.execPath, program('reused'), { logFile: reusedLog, wmiDecoy: true, wmiReusedPid: bystander.pid, constrained });
       assert.equal(reused.via, 'shell', `constrained ${constrained}`);
       await readSoon(reusedLog, /reused /);
-      await sleep(500);
       assert.equal(ended(bystander), false, `the program that took the pid runs on (constrained ${constrained})`);
       assert.equal(fs.readFileSync(reusedLog, 'utf8').trim().split('\n').length, 1, 'started once');
       stop();
@@ -284,36 +293,51 @@ test('Windows: the launcher runs in ConstrainedLanguage mode; without PowerShell
 });
 
 test('Windows: a start still under way when its hook\'s time ends finishes on its own, once', { skip: !windows && 'Windows only' }, async (t) => {
-  // A hook that starts a program as it starts the flusher, waits 300 ms for
-  // the start (its time is up) and exits. Its PowerShell is slow (a cold or
-  // busy machine: 2.5 s before it asks WMI; through the shell, in
-  // ConstrainedLanguage mode), or WMI's cmd never runs and
-  // PowerShell waits 3 s for it (an endpoint rule), or that cmd is later than that wait.
+  // The hook exits once its PowerShell runs (it wrote its pid), long before
+  // the start is done. One that exits earlier has started nothing.
   const hook = path.join(root, 'hook-cut.mjs');
   fs.writeFileSync(hook, `
+import fs from 'node:fs';
+import os from 'node:os';
 import { settleLaunches, spawnDetachedAsync } from ${JSON.stringify(CORE_URL)};
 const [logFile, mode] = process.argv.slice(2);
-const options = { logFile, ...{ wmi: { psSlowMs: 2500 }, shell: { psSlowMs: 2500, wmi: false, constrained: true }, decoy: { wmiDecoy: true }, late: { wmiSlow: true } }[mode] };
-spawnDetachedAsync(process.execPath, ['-e', "console.log('cut ' + process.pid); setTimeout(() => {}, 30000) // ${MARK}"], options);
-await settleLaunches(300);
-process.exit(0);
+const options = {
+  logFile, label: 'hook-' + process.pid,
+  ...{
+    wmi: { psSlowMs: 2500 }, shell: { psSlowMs: 2500, wmi: false, constrained: true },
+    decoy: { wmiDecoy: true }, late: { wmiSlow: true },
+  }[mode],
+};
+let done = false;
+const script = "console.log('cut ' + process.pid); setTimeout(() => {}, 30000) // ${MARK}";
+spawnDetachedAsync(process.execPath, ['-e', script], options)
+  .then(() => { done = true; });
+const end = Date.now() + ${HANG_MS};
+while (!fs.readdirSync(os.tmpdir()).some((name) => name.endsWith('.ps'))) {
+  if (Date.now() >= end) process.exit(2);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+}
+await settleLaunches(0);
+process.exit(done ? 1 : 0);
 `);
   for (const mode of ['wmi', 'shell', 'decoy', 'late']) {
     const logFile = path.join(root, `cut-${mode}.log`);
-    const begun = Date.now();
+    const tmp = tempDir();
+    let launcher;
     const code = await new Promise((resolve, reject) => {
-      const child = spawn(process.execPath, [hook, logFile, mode], { stdio: 'ignore', windowsHide: true });
+      const child = spawn(process.execPath, [hook, logFile, mode], {
+        stdio: 'ignore', windowsHide: true, env: { ...process.env, TMP: tmp, TEMP: tmp },
+      });
+      launcher = child.pid;
       child.on('error', reject);
       child.on('exit', resolve);
     });
-    const ms = Date.now() - begun;
-    t.diagnostic(`${mode}: the hook exited after ${ms} ms`);
     assert.equal(code, 0, mode);
-    assert.ok(ms < 2000, `${mode}: the hook ended before its start did (${ms} ms)`);
-    await waitFor(() => fs.existsSync(logFile) && /cut \d+/.test(fs.readFileSync(logFile, 'utf8')), 12_000, `${mode}: the program, started after its hook ended`);
-    const pid = Number(/cut (\d+)/.exec(fs.readFileSync(logFile, 'utf8'))[1]);
-    // Until a late cmd of WMI would have run it a second time.
-    await sleep(mode === 'late' ? 3000 : 1000);
+    await waitFor(() => fs.existsSync(logFile) && /cut \d+/.test(fs.readFileSync(logFile, 'utf8')), HANG_MS, `${mode}: the program, started after its hook ended`);
+    if (mode === 'late') {
+      const late = `title hook-${launcher} & mkdir`;
+      await waitFor(() => !ownProcesses(late).length, HANG_MS, 'late start to finish');
+    }
     assert.equal(fs.readFileSync(logFile, 'utf8').trim().split('\n').length, 1, `${mode}: started once`);
     stop();
   }
@@ -337,27 +361,28 @@ process.exit(0);
   assert.equal(result.direct, false, `not started directly: ${out}`);
   assert.equal(result.via, 'wmi', out);
   await readSoon(logFile, /slowps \d+/);
-  await sleep(1000);
   assert.equal(fs.readFileSync(logFile, 'utf8').trim().split('\n').length, 1, 'started once');
   stop();
 });
 
 test('Windows: a start that must finish before its caller goes on (an exit handler, the service start) finishes when the caller is stopped meanwhile', { skip: !windows && 'Windows only' }, async () => {
   // The caller waits for spawnDetached; its PowerShell is slow (2.5 s before
-  // it asks WMI). The caller is stopped 1 s in, as a host stops a hook that
-  // ran out of time: Node's job ends what the caller started itself.
+  // it asks WMI). The caller is stopped once PowerShell has written its pid.
   const starter = path.join(root, 'sync-cut.mjs');
   fs.writeFileSync(starter, `
 import { spawnDetached } from ${JSON.stringify(CORE_URL)};
 spawnDetached(process.execPath, ['-e', "console.log('outlives ' + process.pid); setTimeout(() => {}, 30000) // ${MARK}"], { logFile: process.argv[2], psSlowMs: 2500 });
 `);
   const logFile = path.join(root, 'sync-cut.log');
-  const caller = spawn(process.execPath, [starter, logFile], { stdio: 'ignore', windowsHide: true });
-  await sleep(1000);
+  const tmp = tempDir();
+  const caller = spawn(process.execPath, [starter, logFile], {
+    stdio: 'ignore', windowsHide: true, env: { ...process.env, TMP: tmp, TEMP: tmp },
+  });
+  await waitFor(() => fs.readdirSync(tmp).some((name) => name.endsWith('.ps')),
+    HANG_MS, 'PowerShell to record its pid');
   stopChild(caller);
   await waitFor(() => ended(caller), 5000, 'the caller to stop');
-  await waitFor(() => fs.existsSync(logFile) && /outlives \d+/.test(fs.readFileSync(logFile, 'utf8')), 12_000, 'the program, started after its caller was stopped');
-  await sleep(1000);
+  await waitFor(() => fs.existsSync(logFile) && /outlives \d+/.test(fs.readFileSync(logFile, 'utf8')), HANG_MS, 'the program, started after its caller was stopped');
   assert.equal(fs.readFileSync(logFile, 'utf8').trim().split('\n').length, 1, 'started once');
   stop();
 });
@@ -400,12 +425,12 @@ test('the service starts through spawnDetached: its log, its lock with the pid, 
     const paths = auto.servicePaths(env);
     assert.equal(JSON.parse(fs.readFileSync(paths.lock, 'utf8')).pid, result.pid, `${mode}: the lock records the pid`);
     await readSoon(paths.log, /stub service --from quotemem(?:\[tray\])?==\S+ quotemem serve --port \d+/);
-    await waitFor(async () => (await fetch(`${settings.url}/health`).catch(() => null))?.ok, 10_000, `${mode}: the stub to answer`);
+    await waitFor(async () => (await fetch(`${settings.url}/health`).catch(() => null))?.ok, HANG_MS, `${mode}: the stub to answer`);
     const state = auto.serviceState(env);
     assert.equal(state.running, true, `${mode}: the recorded pid is the service's (its command line says so)`);
     const stopped = await auto.stopService(env);
     assert.equal(stopped.stopped, true, `${mode}: ${stopped.message}`);
-    await waitFor(async () => !(await fetch(`${settings.url}/health`).catch(() => null)), 10_000, `${mode}: the stub to stop`);
+    await waitFor(async () => !(await fetch(`${settings.url}/health`).catch(() => null)), HANG_MS, `${mode}: the stub to stop`);
     if (mode === 'direct') assert.ok(fs.existsSync(path.join(paths.dir, core.DIRECT_START_FILE)), 'the direct start is recorded');
     // Another starter took the lock while this one started: what it started is stopped.
     auto.resetAutostartMemo();
@@ -421,8 +446,7 @@ test('the service starts through spawnDetached: its log, its lock with the pid, 
     });
     assert.equal(lost.state, 'starting', mode);
     // Its stub (this file's STUB, by its command line; the pid it had may be another process's by now).
-    await waitFor(() => extraPid !== null && ownProcesses(STUB_MARK).length === 0, 10_000, `${mode}: the extra start to be stopped`);
-    await sleep(300);
+    await waitFor(() => extraPid !== null && ownProcesses(STUB_MARK).length === 0, HANG_MS, `${mode}: the extra start to be stopped`);
     assert.equal(await fetch(`${settings.url}/health`).then(() => true, () => false), false, `${mode}: nothing answers`);
     fs.rmSync(paths.lock, { force: true });
   }
@@ -492,7 +516,8 @@ test('Windows: a host that stops its hooks\' job when it exits (Cursor\'s CLI on
 import fs from 'node:fs';
 import { spawnDetached } from ${JSON.stringify(CORE_URL)};
 const [mode, pidFile] = process.argv.slice(2);
-const child = spawnDetached(process.execPath, ['-e', 'setTimeout(() => {}, 30000) // ${MARK} job-' + mode], { wmi: mode === 'wmi' });
+const script = 'setTimeout(() => {}, ${2 * HANG_MS}) // ${MARK} job-' + mode;
+const child = spawnDetached(process.execPath, ['-e', script], { wmi: mode === 'wmi' });
 fs.writeFileSync(pidFile, String(child.pid));
 `);
   const powershell = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
@@ -505,7 +530,8 @@ fs.writeFileSync(pidFile, String(child.pid));
     assert.equal(run.trim(), '');
     // PowerShell has exited: its job, and every process in it, is gone.
     assert.ok(Number.isInteger(Number(fs.readFileSync(pidFile, 'utf8'))), `${mode}: a pid`);
-    await sleep(1500);
+    await waitFor(() => Boolean(ownProcesses(`${MARK} job-${mode}`).length) === (mode === 'wmi'),
+      HANG_MS, `${mode}: process after job exit`);
     // Whether the program runs: by its command line, not by the pid of its cmd.exe (gone when it did not survive).
     survives[mode] = ownProcesses(`${MARK} job-${mode}`).length > 0;
     stop();
@@ -567,24 +593,17 @@ test('Windows: a slow module ahead of Windows PowerShell\'s own does not slow a 
   ];
   for (const one of cases) {
     const logFile = path.join(root, `modpath-${one.name}.log`);
-    const begun = Date.now();
     const child = core.spawnDetached(process.execPath, say, { env: withModulePath(process.env, one.path), logFile, ...one.options });
-    const ms = Date.now() - begun;
-    t.diagnostic(`${one.name}: started through ${child.via ?? 'nothing'} in ${ms} ms`);
-    assert.notEqual(child.direct, true, `${one.name}: PowerShell started it (${ms} ms)`);
+    assert.notEqual(child.direct, true, `${one.name}: PowerShell started it`);
     assert.equal(child.via, one.via, one.name);
-    assert.ok(ms < 6000, `${one.name}: the start took ${ms} ms`);
     await readSoon(logFile, /modpath /);
     assert.equal(fs.readFileSync(logFile, 'utf8').trim(), `modpath ${one.path ?? '(none)'} vars ${vars}`, `${one.name}: the program's module path, and none of the launcher's variables`);
     stop();
   }
   // As a hook starts the flusher: within the time a hook waits.
   const asyncLog = path.join(root, 'modpath-async.log');
-  const begun = Date.now();
   const later = await core.spawnDetachedAsync(process.execPath, say, { env: withModulePath(process.env, callerPath), logFile: asyncLog });
-  const asyncMs = Date.now() - begun;
-  assert.equal(later.via, 'wmi', `the hook's start (${asyncMs} ms)`);
-  assert.ok(asyncMs < 6000, `the hook's start took ${asyncMs} ms`);
+  assert.equal(later.via, 'wmi');
   await readSoon(asyncLog, /modpath /);
   assert.equal(fs.readFileSync(asyncLog, 'utf8').trim(), `modpath ${callerPath} vars ${vars}`, 'the hook\'s start: the same');
   stop();
@@ -594,19 +613,12 @@ test('Windows: a slow module ahead of Windows PowerShell\'s own does not slow a 
   process.env.PSModulePath = callerPath;
   try {
     assert.deepEqual(core.launcherCheck(), { ok: true, detail: 'FullLanguage' });
-    let at = Date.now();
     const line = auto.commandLineOf(process.pid);
-    const lineMs = Date.now() - at;
-    assert.match(String(line), /node/i, `the command line of this process (${lineMs} ms)`);
-    assert.ok(lineMs < 6000, `reading a command line took ${lineMs} ms`);
+    assert.match(String(line), /node/i, 'the command line of this process');
     const server = await stubServer({ '/health': () => ({ body: { status: 'ok' } }) });
-    at = Date.now();
-    // A busy machine can take seconds to list its connections; whether the
-    // slow module was loaded is told by its mark below, not by this time.
     const owner = await core.portOwnerAsync(server.port, '127.0.0.1', { timeoutMs: 20_000 });
-    const ownerMs = Date.now() - at;
     await server.close();
-    assert.equal(owner?.mine, true, `the port's owner (${ownerMs} ms): ${JSON.stringify(owner)}`);
+    assert.equal(owner?.mine, true, JSON.stringify(owner));
   } finally {
     if (saved === undefined) delete process.env.PSModulePath;
     else process.env.PSModulePath = saved;

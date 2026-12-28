@@ -270,6 +270,10 @@ PLUGIN_FILES: Final[tuple[str, ...]] = (
     "capture-loss.json", "capture-retention.lock", "lifecycle.json", "lifecycle.lock",
     "user-scope.json", "workspace/workspace.json",
     "history-ranges.json", "history-ranges.lock", "history-ranges.d/<id>.json",
+    "update.json", "update.lock", "update-trial.json", "update-served.json",
+    "update-failed.json", "update-wake.json", "update-watch.lock", "update-stop.lock",
+    "settings.json", "console/clients.json", "package.json", "files.json",
+    "desktop-assets.json",
 )
 """Local plugin state. The desktop runtime and bundle records hold paths and versions.
 
@@ -289,6 +293,11 @@ answered check; an entry unused for 30 days expires, and so does a user of an ea
 token. Deleting a user through the launcher and desktop uninstall remove the file and the
 waiting records in every plugin state folder; ``history-ranges.lock`` is released by its
 holder alone.
+
+The ``update`` files hold release numbers, times, process ids, one-time start ids and fixed
+failure words. They hold nothing that a user said, so no forget changes them. The updater only
+reads the last row: the automatic update switch in the data folder's settings, the console's
+connected browsers of an earlier release, and the lists of files that a release ships.
 """
 
 PLUGIN_STATIC_FILES: Final = ("capture-notices.json", "privacy-forms.json")

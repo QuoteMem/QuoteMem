@@ -10,7 +10,8 @@ name: Release
 # GitHub Release, and lists server.json in the official MCP Registry once npm
 # serves the new version. The desktop app (bundle-windows: a zip for Windows x64;
 # bundle-macos-arm64: a disk image for Apple silicon) is built from the same
-# files and attached to the GitHub Release too. No token is
+# files. After both binaries pass, finalize adds their sizes and SHA-256 digests
+# as desktop.json in the published npm package. No token is
 # stored anywhere: PyPI and npm trust this workflow file through OpenID Connect
 # (Trusted Publishing), and only in the
 # `pypi` and `npm` environments, which are limited to v* tags; the MCP Registry
@@ -149,7 +150,6 @@ jobs:
       - name: Check the npm package manifest and file list
         run: node integrations/check_package.mjs --pack
       - name: Build the wheel, the sdist and the npm tarball
-        id: build
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
@@ -167,6 +167,14 @@ jobs:
             exit 1
           fi
           sha256sum "quotemem-${VERSION}-py3-none-any.whl" "quotemem-${VERSION}.tar.gz" "quotemem-${VERSION}.tgz" > SHA256SUMS
+      - name: Build and verify the Gemini CLI archives and seal the checksums
+        id: build
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          uv run --no-project --python 3.12 -- python -I .github/release/gemini.py "$VERSION"
+          cd dist
+          sha256sum {darwin,linux,win32}.quotemem-"${VERSION}".zip >> SHA256SUMS
           sha256sum --check SHA256SUMS
           echo "sums=$(sha256sum SHA256SUMS | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
           ls -l
@@ -281,15 +289,15 @@ jobs:
     # (packaging/build_bundle.py). The zip is tested as a user gets it: unpacked
     # into a folder whose name holds a space and Chinese characters, then
     # started through the bundled Node and through QuoteMem.exe
-    # (.github/ci/bundle_smoke.py). Its SHA256SUMS line goes to github-release
-    # through the job output, like the build's.
+    # (.github/ci/bundle_smoke.py). The job outputs pin those bytes for npm.
     needs: build
     runs-on: windows-2025
     timeout-minutes: 40
     permissions:
       contents: read
     outputs:
-      sums: ${{ steps.zip.outputs.sums }}
+      sha256: ${{ steps.zip.outputs.sha256 }}
+      size: ${{ steps.zip.outputs.size }}
     steps:
       # Keep the files' LF line endings: the bundle copies them as they are.
       - name: Keep line endings
@@ -329,10 +337,8 @@ jobs:
           uv run --no-project --python 3.12 -- python -I .github/ci/bundle_smoke.py \
             --zip "$RUNNER_TEMP/out/$zip" --work "$RUNNER_TEMP/smoke"
           cd "$RUNNER_TEMP/out"
-          # Written by hand: Git for Windows' sha256sum may mark the name with a binary '*'.
-          printf '%s  %s\n' "$(sha256sum < "$zip" | cut -c 1-64)" "$zip" > SHA256SUMS-windows-x64
-          sha256sum --check --strict SHA256SUMS-windows-x64
-          echo "sums=$(sha256sum < SHA256SUMS-windows-x64 | cut -c 1-64)" >> "$GITHUB_OUTPUT"
+          echo "sha256=$(sha256sum < "$zip" | cut -c 1-64)" >> "$GITHUB_OUTPUT"
+          echo "size=$(wc -c < "$zip")" >> "$GITHUB_OUTPUT"
           ls -l
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -345,15 +351,15 @@ jobs:
     # QuoteMem.app for Apple silicon, in a disk image: the release's own wheel
     # and npm tarball beside a python-build-standalone CPython and the official
     # Node (packaging/build_bundle.py), signed ad hoc and checked from the
-    # mounted image (packaging/macos/build_dmg.sh). Its SHA256SUMS line goes to
-    # github-release through the job output, like the build's.
+    # mounted image (packaging/macos/build_dmg.sh). The job outputs pin its bytes for npm.
     needs: build
     runs-on: macos-15
     timeout-minutes: 40
     permissions:
       contents: read
     outputs:
-      sums: ${{ steps.dmg.outputs.sums }}
+      sha256: ${{ steps.dmg.outputs.sha256 }}
+      size: ${{ steps.dmg.outputs.size }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -385,8 +391,8 @@ jobs:
           dmg="QuoteMem-${VERSION}-macos-arm64.dmg"
           sh packaging/macos/build_dmg.sh "$RUNNER_TEMP/app/QuoteMem.app" "$RUNNER_TEMP/out/$dmg"
           cd "$RUNNER_TEMP/out"
-          shasum -a 256 "$dmg" > SHA256SUMS-macos-arm64
-          echo "sums=$(shasum -a 256 SHA256SUMS-macos-arm64 | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+          echo "sha256=$(shasum -a 256 < "$dmg" | cut -c 1-64)" >> "$GITHUB_OUTPUT"
+          echo "size=$(wc -c < "$dmg")" >> "$GITHUB_OUTPUT"
           ls -l
       - name: Test the app from the mounted disk image
         env:
@@ -406,12 +412,53 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  finalize:
+    # Both bundles embed the package files. Their own checksums can only be added afterwards.
+    needs: [build, bundle-windows, bundle-macos-arm64]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      sums: ${{ steps.package.outputs.sums }}
+      existing: ${{ steps.package.outputs.existing }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-${{ github.ref_name }}
+          path: dist
+      - name: Bind the tested desktop files to the npm archive
+        id: package
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+          SUMS: ${{ needs.build.outputs.sums }}
+          WINDOWS_SHA256: ${{ needs.bundle-windows.outputs.sha256 }}
+          WINDOWS_SIZE: ${{ needs.bundle-windows.outputs.size }}
+          MACOS_SHA256: ${{ needs.bundle-macos-arm64.outputs.sha256 }}
+          MACOS_SIZE: ${{ needs.bundle-macos-arm64.outputs.size }}
+        run: |
+          cd dist
+          printf '%s  SHA256SUMS\n' "$SUMS" | sha256sum --check --strict
+          sha256sum --check --strict SHA256SUMS
+          cd ..
+          python3 -I .github/release/desktop.py
+          echo "sums=$(sha256sum dist/SHA256SUMS | cut -c 1-64)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packages-${{ github.ref_name }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 30
+
   publish-pypi:
     # PyPI Trusted Publishing: PyPI trusts this workflow file (release.yml) in
     # this repository, running in the `pypi` environment. The desktop bundle
     # jobs gate it too: they are the release's first run of the wheel on
     # Windows and macOS. publish-npm runs after it, so they gate npm as well.
-    needs: [build, strict, verify, verify-ci, validate-server-json, bundle-windows, bundle-macos-arm64]
+    needs: [build, strict, verify, verify-ci, validate-server-json, finalize]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment:
@@ -506,7 +553,7 @@ jobs:
     # repository. No checkout: the tarball's own package.json is the manifest.
     # It runs after publish-pypi: the npm package starts the service with
     # `uvx --from quotemem==X.Y.Z`, so that version is on PyPI first.
-    needs: [build, verify, verify-ci, validate-server-json, publish-pypi]
+    needs: [build, finalize, verify, verify-ci, validate-server-json, publish-pypi]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment:
@@ -517,7 +564,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: release-${{ github.ref_name }}
+          name: packages-${{ github.ref_name }}
           path: dist
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -533,14 +580,14 @@ jobs:
       - name: Publish the built tarball
         env:
           VERSION: ${{ needs.build.outputs.version }}
-          SUMS: ${{ needs.build.outputs.sums }}
+          SUMS: ${{ needs.finalize.outputs.sums }}
+          EXISTING: ${{ needs.finalize.outputs.existing }}
         run: |
           tarball="dist/quotemem-${VERSION}.tgz"
           test -f "$tarball"
           cd dist
-          [ -n "$SUMS" ] || { echo "::error::the build job gave no digest of SHA256SUMS"; exit 1; }
           printf '%s  SHA256SUMS\n' "$SUMS" | sha256sum --check --strict
-          sha256sum --check SHA256SUMS
+          grep -F "  quotemem-${VERSION}.tgz" SHA256SUMS | sha256sum --check --strict
           cd ..
           local_integrity="sha512-$(openssl dgst -sha512 -binary "$tarball" | base64 -w0)"
           published="$(npm view "quotemem@${VERSION}" dist.integrity 2>/dev/null || true)"
@@ -552,11 +599,15 @@ jobs:
             echo "::error::quotemem@${VERSION} is already published with a different tarball."
             exit 1
           fi
+          if [ "$EXISTING" != false ]; then
+            echo "::error::Cannot confirm the previously published package."
+            exit 1
+          fi
           # The leading ./ matters: without it npm reads dist/... as a GitHub repository.
           npm publish "./${tarball}" --access public
 
   github-release:
-    needs: [build, publish-pypi, publish-npm, bundle-windows, bundle-macos-arm64]
+    needs: [build, finalize, publish-pypi, publish-npm, bundle-windows, bundle-macos-arm64]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -564,7 +615,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: release-${{ github.ref_name }}
+          name: packages-${{ github.ref_name }}
           path: dist
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -579,93 +630,68 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ needs.build.outputs.version }}
-          SUMS: ${{ needs.build.outputs.sums }}
-          WINDOWS_SUMS: ${{ needs.bundle-windows.outputs.sums }}
-          MACOS_SUMS: ${{ needs.bundle-macos-arm64.outputs.sums }}
+          SUMS: ${{ needs.finalize.outputs.sums }}
         run: |
-          cd dist
-          [ -n "$SUMS" ] || { echo "::error::the build job gave no digest of SHA256SUMS"; exit 1; }
-          printf '%s  SHA256SUMS\n' "$SUMS" | sha256sum --check --strict
-          sha256sum --check SHA256SUMS
-          cd ../bundles
-          [ -n "$WINDOWS_SUMS" ] || { echo "::error::the Windows bundle job gave no digest of its SHA256SUMS"; exit 1; }
-          printf '%s  SHA256SUMS-windows-x64\n' "$WINDOWS_SUMS" | sha256sum --check --strict
-          sha256sum --check SHA256SUMS-windows-x64
-          [ -n "$MACOS_SUMS" ] || { echo "::error::the macOS bundle job gave no digest of its SHA256SUMS"; exit 1; }
-          printf '%s  SHA256SUMS-macos-arm64\n' "$MACOS_SUMS" | sha256sum --check --strict
-          sha256sum --check SHA256SUMS-macos-arm64
-          cd ..
-          files=("dist/quotemem-${VERSION}-py3-none-any.whl" "dist/quotemem-${VERSION}.tar.gz" "dist/quotemem-${VERSION}.tgz")
-          binaries=("QuoteMem-${VERSION}-windows-x64.zip" "QuoteMem-${VERSION}-macos-arm64.dmg")
-          # The attached SHA256SUMS lists the package files (the build's SHA256SUMS, which the
-          # publish jobs checked) and the desktop binaries.
-          mkdir release
-          cp dist/SHA256SUMS release/SHA256SUMS
-          # Rerun rule: a binary is not rebuilt byte for byte, so one the release already has is
-          # kept, with the line the published SHA256SUMS gives it; only a missing one is attached.
+          (cd dist && printf '%s  SHA256SUMS\n' "$SUMS" | sha256sum --check --strict)
           published=""
           if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
             published="$(gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name')"
-            if grep -qx SHA256SUMS <<< "$published"; then
-              gh release download "$GITHUB_REF_NAME" --pattern SHA256SUMS --output published-SHA256SUMS
-            fi
           fi
-          for binary in "${binaries[@]}"; do
-            if grep -qxF "$binary" <<< "$published"; then
-              line="$(grep -E "^[0-9a-f]{64}  ${binary}\$" published-SHA256SUMS 2>/dev/null || true)"
-              if [ -z "$line" ]; then
-                # An earlier attempt attached the binary and stopped before SHA256SUMS. A rerun
-                # of the failed job uses the same bundle artifacts, so the attached file is this
-                # run's own: its line is kept. Any other file must be deleted by hand.
-                line="$(grep -hE "^[0-9a-f]{64}  ${binary}\$" bundles/SHA256SUMS-*)"
-                mkdir -p attached
-                gh release download "$GITHUB_REF_NAME" --pattern "$binary" --dir attached --clobber
-                if [ "$(cd attached && sha256sum "$binary")" != "$line" ]; then
-                  echo "::error::${binary} is attached, the published SHA256SUMS has no line for it, and it is not this run's file; delete that asset from the release by hand, then rerun"
-                  exit 1
-                fi
-              fi
-              echo "${binary} is already attached; the published file is kept"
+          # Only add missing files. A rerun must recover the exact binaries pinned by npm.
+          mkdir release
+          files=()
+          mapfile -t names < <(cut -c 67- dist/SHA256SUMS)
+          for name in "${names[@]}" SHA256SUMS; do
+            if grep -qxF "$name" <<< "$published"; then
+              gh release download "$GITHUB_REF_NAME" --pattern "$name" --dir release
             else
-              line="$(grep -hE "^[0-9a-f]{64}  ${binary}\$" bundles/SHA256SUMS-*)"
-              files+=("bundles/${binary}")
+              file="dist/$name"
+              if [ ! -f "$file" ]; then file="bundles/$name"; fi
+              cp "$file" release/
+              files+=("release/$name")
             fi
-            printf '%s\n' "$line" >> release/SHA256SUMS
           done
-          files+=(release/SHA256SUMS)
-          cat release/SHA256SUMS
-          ls -l "${files[@]}"
-          notes="**QuoteMem ${VERSION} starts with an empty data folder. You can move that folder, correct who a memory is about and explore Parallel City by touch.**
+          cmp dist/SHA256SUMS release/SHA256SUMS
+          (cd release && sha256sum --check --strict SHA256SUMS) || {
+            echo "::error::The files differ. Rerun the failed job with its original artifacts."
+            exit 1
+          }
+          notes="**QuoteMem ${VERSION} can update itself when memory is idle.**
 
           ## Updating to ${VERSION}
 
-          From 0.6.7 or earlier, [start with an empty folder](https://github.com/QuoteMem/QuoteMem/blob/v${VERSION}/docs/service.md#start-fresh). Quit connected agents and stop the service. Keep your old folder untouched and open it with the release that made it. You can import conversations again from the original chat files. Earlier forget decisions do not carry over, so review what you import.
+          On 0.6.9 or earlier, [update once by hand][1].
+          Keep your [data folder][2] from 0.6.1 onward.
+          Update the plugins in your tools too, then restart the tools.
 
-          **Update plugins separately.** For a global npm installation, run \`npm install -g quotemem@${VERSION}\`. Update marketplace plugins where you installed them. Gemini CLI, OpenClaw and DSH keep their own copies too. Restart the OpenClaw gateway if you use it. Restart the service and start a new session. See [Update QuoteMem](https://github.com/QuoteMem/QuoteMem/blob/v${VERSION}/docs/agents.md#update-quotemem).
+          From 0.7.0, QuoteMem checks the public version daily without sending personal data.
+          To turn off automatic updates, open Settings and choose Service.
 
-          ## What’s new since 0.6.7
+          [1]: https://github.com/QuoteMem/QuoteMem/blob/v${VERSION}/docs/agents.md#update-quotemem
+          [2]: https://github.com/QuoteMem/QuoteMem/blob/v${VERSION}/docs/service.md#start-fresh
 
-          - **Large stores.** QuoteMem can check a shared message once for several memories. Confirmed selections resume after a restart.
-          - **[Move a data folder](https://github.com/QuoteMem/QuoteMem/blob/v${VERSION}/docs/service.md#move-a-data-folder).** Stop the service and move the whole folder. Start the same release at the new path to check the store.
-          - **[Correct who a memory is about](https://github.com/QuoteMem/QuoteMem/blob/v${VERSION}/docs/cli.md#correct-who-a-memory-is-about).** Merge duplicate cards or split a card that mixes up two people. Preview the change first.
-          - **Parallel City.** Walk, run and drive by touch. Jump onto cars and ride along. Cars can push each other in a collision.
-          - **Search.** See answers from different speakers when each answers a different part of your question in the same exchange.
-          - **Forgetting.** Check the reply for parts of your request QuoteMem may have missed and sentences it did not check.
-          - **Privacy.** QuoteMem recognizes more passwords in tables and fields split across lines.
-          - **Recovery.** A save interrupted by a forget can resume even after a second restart.
+          ## What’s new since 0.6.9
+
+          - **Automatic updates.** QuoteMem fetches and verifies a new version in the background and changes over while nothing uses it. If the new version does not start, the previous one goes on with your data.
+          - **[Update when you want](https://github.com/QuoteMem/QuoteMem/blob/v${VERSION}/docs/cli.md#check-for-updates).** Run \`quotemem update\` to update now or \`quotemem update --check\` to look. Both also work with automatic updates off.
+          - **Desktop apps.** The Mac and Windows apps replace themselves too. Where that is not possible, QuoteMem shows the direct download.
+          - **[Your memories stay](https://github.com/QuoteMem/QuoteMem/blob/v${VERSION}/docs/service.md#start-fresh).** QuoteMem opens folders from 0.6.1 onward with your memories and forget decisions. After it has started with a folder, keep using the new version there.
+          - **Gemini CLI and OpenCode 2.** Both can keep their copy of the plugin current.
 
           [Full changelog](https://github.com/QuoteMem/QuoteMem/blob/v${VERSION}/CHANGELOG.md)
 
           ## Downloads
 
-          Install the Python package with \`pip install quotemem==${VERSION}\` or the global npm package with \`npm install -g quotemem@${VERSION}\`. Desktop users can open \`README.txt\` in \`QuoteMem-${VERSION}-windows-x64.zip\` or \`QuoteMem-${VERSION}-macos-arm64.dmg\`. Both Mac apps are signed ad hoc and lack Apple notarization. See the [first-opening steps](https://github.com/QuoteMem/QuoteMem/blob/v${VERSION}/docs/desktop.md#mac) if macOS blocks them. See \`SHA256SUMS\` for checksums. Of the attachments, the wheel, the sdist and the .tgz are the files published to PyPI and npm."
+          Install the Python package with \`pip install quotemem==${VERSION}\` or the global npm package with \`npm install -g quotemem@${VERSION}\`. Desktop users can open \`README.txt\` in \`QuoteMem-${VERSION}-windows-x64.zip\` or \`QuoteMem-${VERSION}-macos-arm64.dmg\`. Both Mac apps are signed ad hoc and lack Apple notarization. See the [first-opening steps](https://github.com/QuoteMem/QuoteMem/blob/v${VERSION}/docs/desktop.md#mac) if macOS blocks them. See \`SHA256SUMS\` for checksums. Of the attachments, the wheel, the sdist and the .tgz are the files published to PyPI and npm. Gemini CLI installs the \`*.quotemem-${VERSION}.zip\` files itself."
           # Only the highest vX.Y.Z tag becomes Latest, so a backport or a rerun of an old tag does not.
           highest="$(gh api --paginate "repos/${GH_REPO}/git/matching-refs/tags/v" --jq '.[].ref | ltrimstr("refs/tags/")' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)"
           latest=false
           if [ "$highest" = "$GITHUB_REF_NAME" ]; then latest=true; fi
           echo "highest release tag: ${highest}; ${GITHUB_REF_NAME} latest=${latest}"
           if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" "${files[@]}" --clobber
+            if ((${#files[@]})); then
+              gh release upload "$GITHUB_REF_NAME" "${files[@]}"
+            fi
             gh release edit "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --draft=false --latest="$latest"
           else
             gh release create "$GITHUB_REF_NAME" "${files[@]}" --verify-tag --title "$GITHUB_REF_NAME" --notes "$notes" --latest="$latest"

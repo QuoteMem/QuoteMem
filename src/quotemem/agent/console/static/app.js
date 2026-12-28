@@ -422,6 +422,10 @@
   }
   QM.loadUsers = loadUsers;
 
+  function opening(phase) {
+    return phase === "opening" || phase === "upgrading";
+  }
+
   /* Service state, shared by the banner, the rail and the overview: what stops it now, before
      what an earlier answer said of it. `help` is the first cause's: where a person learns more
      of it ("faults") or changes it ("caps"). */
@@ -432,7 +436,7 @@
     }
     if (!doc) { return { kind: "unknown" }; }
     var phase = doc.phase;
-    if (phase === "probing" || phase === "opening") {
+    if (phase === "probing" || opening(phase)) {
       var why = null;
       var probe = doc.probe || {};
       if (probe.ok === false && probe.code) {
@@ -443,8 +447,7 @@
               ? t("state.look_at", { settings: probe.settings.join(", ")
                 + (probe.pattern ? " = " + probe.pattern : "") }) : "") });
       } else {
-        why = (doc.opening_text && doc.opening_text[QM.i18n.lang]) ||
-          t(phase === "probing" ? "state.probing" : "state.opening");
+        why = (doc.opening_text && doc.opening_text[QM.i18n.lang]) || t("state." + phase);
       }
       return { kind: "starting", reasons: [why] };
     }
@@ -509,15 +512,11 @@
     if (state.overviewError && state.overviewError.status !== 401) {
       // The service can exit before reporting why the store did not open.
       var lostOpening = state.overviewError.code === "network_error" &&
-        state.overview && state.overview.phase === "opening";
+        state.overview && opening(state.overview.phase);
       slot.appendChild(el("div.banner.banner-danger", { role: "status" },
         el("div.banner-icon", icon("alert")),
         el("div.banner-body", el("div.banner-title", { text: t("state." + s.kind) }),
-          el("div.banner-line", { text: lostOpening ? t("state.opening_lost") : s.reasons[0] }),
-          state.overviewError.code === "schema_mismatch" ? el("a", {
-            href: "https://github.com/QuoteMem/QuoteMem/blob/main/docs/service.md#start-fresh",
-            target: "_blank", rel: "noopener noreferrer", text: t("state.start_fresh")
-          }) : null)));
+          el("div.banner-line", { text: lostOpening ? t("state.opening_lost") : s.reasons[0] }))));
       return;
     }
     var moved = state.overview && state.overview.store && state.overview.store.moved;
@@ -550,6 +549,13 @@
   var lastOverview = 0, lastActivity = -Infinity, lastTimes = -Infinity;
   var inflight = { overview: false, activity: false };
 
+  function updateNotice(doc) {
+    var update = doc.update;
+    if (update && update.notice && update.updated) {
+      QM.toast("ok", QM.t("update.changed", update.updated), QM.t("update.stop"));
+    }
+  }
+
   function refreshOverview() {
     if (inflight.overview) { return Promise.resolve(); }
     var requested = state.revision;
@@ -560,6 +566,7 @@
         var wasStarting = state.starting || QM.serviceState(state.overview).kind === "starting";
         state.overview = doc;
         state.overviewError = null;
+        updateNotice(doc);
         if (doc.settings) { settingsAt(doc.settings.revision); }
         var kind = QM.serviceState(doc).kind;
         if (kind !== "starting") { state.starting = false; }
@@ -735,6 +742,7 @@
     }).then(function () {
       if (state.ended) { return; }
       showApp();
+      updateNotice(state.overview);
       renderRail();
       document.getElementById("user-select").addEventListener("change", function (e) { setUser(e.target.value); });
       document.getElementById("theme-toggle").addEventListener("click", function () {

@@ -4,6 +4,53 @@ All notable changes to QuoteMem are listed here. Dates are UTC.
 
 ## Unreleased
 
+## 0.7.0 - 2026-12-28
+
+**QuoteMem keeps itself up to date. New versions open the memories you
+already have.**
+
+### Automatic updates
+
+- QuoteMem looks for a new version once a day, fetches it in the
+  background and changes over while nothing uses it. Tools on the same
+  computer share one update. Your memories and forget decisions stay.
+- Automatic updates are on by default. Turn them off in
+  **Settings → Service** or with `QUOTEMEM_AUTO_UPDATE=off`. The check
+  asks only for the public version information and sends nothing about you.
+- `quotemem update` updates now. `quotemem update --check` only looks.
+  Both also work with automatic updates off.
+- If a new version does not start, the previous one goes on with your
+  data. QuoteMem tries once more after a day, and again when you ask.
+- The Mac and Windows apps replace themselves in their own folder and
+  verify the download first. Where the app may not be replaced, QuoteMem
+  shows the direct download.
+- **From 0.6.9 or earlier, update by hand one last time.** Those versions
+  have no updater. See [Update QuoteMem](docs/agents.md#update-quotemem).
+
+### Your data folder
+
+- This version opens folders made by 0.6.1 and later. It converts a copy
+  and checks it before the change. After the new version has started with
+  a folder, keep using the new version there.
+- An interrupted conversion continues or can be undone.
+  `quotemem format` shows the state of a folder.
+- Finish an interrupted rebuild with the version that started it.
+
+### Installing
+
+- Gemini CLI can install the extension from GitHub and keep it current.
+- OpenCode 2 can keep the plugin current through an npm range.
+- A notice of a prompt now comes before the recalled memories.
+
+### Saving turns
+
+- A turn is sent soon after another tool or a virus scanner held one of
+  QuoteMem's files. It could wait for your next message before.
+- On Windows, a privacy choice or key held by another program for a moment
+  no longer counts as missing.
+- On Windows, the memory service is no longer stopped right after a start
+  because a virus scanner held its start record.
+
 ## 0.6.9 - 2026-12-27
 
 **Start with a new data folder. You can move it, correct who a memory

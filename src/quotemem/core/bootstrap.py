@@ -989,6 +989,7 @@ def open_initialized_workspace(
     row_progress: RowProgress | None = None,
     answered: ProviderAnswer | None = None,
     on_move: Callable[[bool, bool], None] | None = None,
+    release_databases: Callable[[], None] | None = None,
 ) -> Iterator[InitializedWorkspace]:
     """Initialize a workspace and complete proven privacy recovery before yielding.
 
@@ -1011,6 +1012,7 @@ def open_initialized_workspace(
         answered: Makes the one provider call of the opening and returns its answer. A service
             asks again while the provider is away; None asks once and fails with it.
         on_move: Report a change of account or an older copy at the checked location.
+        release_databases: Release the service's database handles before rollback.
         resources: Optional caller-retained bootstrap resources for explicit
             shutdown retry, including initialization failures before the yield.
 
@@ -1028,8 +1030,8 @@ def open_initialized_workspace(
     from quotemem.core.platform_files import validate_private_path
     from quotemem.ingestion.nomination import NominationPolicyV1
     from quotemem.store.offline import probe_workspace_layout, remove_unfinished_start
-    from quotemem.store.records_scrub import remove_compaction_leftovers
     from quotemem.store.schemas import schema_fingerprint
+    from quotemem.store.upgrade import prepare_opening, upgrade
 
     # Boot steps 1-12 in order (`BOOT_STEPS`), then the recovery steps 13-17.
     def report(step: str) -> None:
@@ -1058,9 +1060,8 @@ def open_initialized_workspace(
             ensure_private_directory(root)
             if stack.enter_context(owner) is not owner or owner.root != root:
                 raise QuoteMemError("workspace_binding_mismatch", "Storage owner root differs")
-        # Under the owner, before any database opens: a stopped `quotemem compact` may have
-        # left a new copy of a database file, which no later forget reaches.
-        remove_compaction_leftovers(root)
+        # An interrupted upgrade and a stopped compaction share the private staging names.
+        change = prepare_opening(root, service=on_move is not None, rows=row_progress)
         report("workspace_keyring")
         # 3. Load workspace.json and the keyring.
         stored, keyring = _configuration(root, config)
@@ -1072,6 +1073,15 @@ def open_initialized_workspace(
         # 4. Probe owner storage.
         if owner is not None:
             owner.probe_storage()
+        if location is not None and change is None:
+            change = upgrade(
+                root, stored, location,
+                owner.validate if owner else lambda: validate_private_path(root, directory=True),
+                report, row_progress,
+            )
+            if change is not None:
+                stack.callback(change.rollback, release_databases)
+        if owner is not None:
             owner.prepare_databases()
         report("layout_probe")
         # 5. The offline layout and schema-fingerprint probe, before HB opens.
@@ -1222,6 +1232,8 @@ def open_initialized_workspace(
             assert runtime.log is not None
             runtime.log.flush()
             location.commit(runtime.register_move, epoch, on_move)
+            if change is not None:
+                change.accept()
 
         yield InitializedWorkspace(
             runtime, writer, keyring, providers, projection, drift, deviation,

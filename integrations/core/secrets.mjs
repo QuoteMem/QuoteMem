@@ -39,7 +39,7 @@ import { createHmac, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { checkParents, removeFile } from './files.mjs';
+import { checkParents, readOwn, removeFile } from './files.mjs';
 import { ownerKey } from './capture.mjs';
 import { namesIn, stateFolders } from './folders.mjs';
 import {
@@ -68,12 +68,8 @@ function contextFiles(settings, records = [readJson(secretsFile(settings))]) {
 
 function permission(settings) {
   if (!settings?.stateDir || !onThisComputer(settings.url)) return null;
-  try {
-    const record = JSON.parse(fs.readFileSync(secretsFile(settings), 'utf8'));
-    return record?.kept === true ? record : null;
-  } catch {
-    return null;
-  }
+  const record = readJson(secretsFile(settings));
+  return record?.kept === true ? record : null;
 }
 
 /** Whether the service of this owner keeps privacy data, as its last answer said. */
@@ -344,14 +340,18 @@ function* keptOwners({ stateDir, url, store }) {
   }
 }
 
-/** This state folder's salt for forgotten value digests (64 hex), made once. */
+/**
+ * This state folder's salt for forgotten value digests (64 hex), made once.
+ * @throws {Error} when the salt is there and cannot be read: a new one would make
+ *   the digests of the old one useless.
+ */
 export function valueSalt(settings) {
   const file = path.join(settings.stateDir, 'secrets.key');
   try {
-    const known = fs.readFileSync(file, 'utf8').trim();
+    const known = readOwn(file, 'utf8').trim();
     if (/^[0-9a-f]{64}$/.test(known)) return known;
-  } catch {
-    // made below
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
   }
   const made = randomBytes(32).toString('hex');
   writeFileAtomic(file, `${made}\n`);
@@ -520,7 +520,7 @@ export function writeWords(settings, file, data) {
 function rewriteText(file, mask) {
   let text;
   try {
-    text = fs.readFileSync(file, 'utf8');
+    text = readOwn(file, 'utf8');
   } catch (error) {
     if (error.code === 'ENOENT') return false;
     throw error;

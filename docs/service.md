@@ -4,34 +4,31 @@ This page covers installing the Python package, running `quotemem serve` and its
 
 ## Start fresh
 
-**From 0.6.7 or earlier, start 0.6.9 with an empty data folder.**
-Leave the old folder untouched. To read it again, use the release that
-made it at its original path. You can import past conversations from the
-original chat files. **Earlier forget decisions do not carry over.**
-Review the conversations and date range before confirming an import.
+**Updating? Keep your data folder.** [Update by hand once more](agents.md#update-quotemem)
+if you have 0.6.9 or earlier. QuoteMem 0.7.0 opens folders from every published
+release from 0.6.1 through 0.6.9 (0.6.1, 0.6.2, 0.6.4, 0.6.5, 0.6.6, 0.6.7
+and 0.6.9). Leave the folder in place. Start the new version there before
+moving it or running offline commands. You do not need to import chats again.
 
-1. Quit connected agents and stop the old service. Leave the old folder
-   where it is. Check [Configuration](configuration.md) for its location.
-2. Choose a new, empty folder outside the old one. For plugins or the
-   desktop app, set `QUOTEMEM_DATA_DIR` in `~/.quotemem/service.env` to
-   its absolute path before starting the new release. If you use the
-   Python package directly, pass `--data-dir` with the new path to both
-   `quotemem serve` and `quotemem import`. Check any [custom service URL
-   or token file](cli.md#reaching-the-service) too.
-3. [Update QuoteMem and your plugins](agents.md#update-quotemem).
-   Start the new service. If you see `schema_mismatch` or `binding_mismatch`,
-   check that you selected the new folder and the right release.
-4. Check your models, spending caps and privacy settings. Choices saved in
-   the old folder stay there. Settings in `service.env` still apply to
-   the desktop app and plugins.
-5. To [import past conversations](#import-past-conversations), choose the
-   chats you want from your tools or [your own files](chat-file.md).
-   Messages you previously asked QuoteMem to forget may still be in them.
+To check a stopped folder first, run `quotemem format --data-dir DIR --json`
+with the new Python package. It reads the format and estimates the space
+needed (`needs_bytes`) and available (`free_bytes`). A result of `older`
+means startup can upgrade the folder. Free space if needed and let startup
+finish. QuoteMem checks a working copy before replacing the database.
+Once the new service is serving, use the new version with this folder.
 
-To read the old store, stop the new service first. Point the old release
-back to its original folder before you start it. Both releases use the same
-`service.env` for plugins and the desktop app. Stop the old service and
-select the new folder again before you return to 0.6.9.
+For `newer` or `unknown`, leave the folder intact. Check the path and
+the release that last used it. Use that release to open it. A journal
+is separate and [needs its own release](cli.md#export-and-rebuild).
+
+**To start over by choice**, quit connected apps and stop the service.
+Select a new, empty folder outside the original. For plugins or the app,
+put its absolute path in `QUOTEMEM_DATA_DIR` in `~/.quotemem/service.env`.
+For Python, pass `--data-dir` to both `serve` and `import`. Check the
+[service address](cli.md#reaching-the-service), models, caps and privacy
+settings. Review [chats before importing them](#import-past-conversations).
+Original chat files can still contain messages you asked QuoteMem to forget.
+The empty folder has no record of those requests.
 
 ## Move a data folder
 
@@ -159,11 +156,9 @@ quotemem serve   # http://127.0.0.1:28765; the bearer token goes to <data-dir>/t
   provider's own `provider_code` when its reply gives one (such as
   `Arrearage` or `invalid_api_key`) and a `hint`.
 - To check the folder before contacting any provider, run
-  `quotemem check --store-only --data-dir <folder>`. If this release cannot
-  use the stored format, it stops with `schema_mismatch` and leaves the folder
-  unchanged. [Start with an empty folder](#start-fresh) or open the original
-  with the release that made it. Waiting plugin messages stay with the original
-  store. They are not sent to the empty one.
+  `quotemem check --store-only --data-dir <folder>`. For `schema_mismatch`,
+  [check the format](#start-fresh) before trying again. Waiting plugin
+  messages stay with the original store.
   If startup fails without a reason, the npm commands `start` and `open`
   can check the folder offline with the installed service, as `doctor` does.
 - `QUOTEMEM_CHAT_REASONING=off` (the default) asks for no thinking from the

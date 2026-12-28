@@ -112,6 +112,7 @@ class WorkspaceBindingV1(StrictModel):
     tenant_digest: Integrity
     embedding_dimension: Literal[1024, 2048]
     schema_fingerprint: Integrity
+    store_form: PositiveInt | None = Field(default=None, exclude_if=lambda value: value is None)
     created_at: Timestamp
 
 

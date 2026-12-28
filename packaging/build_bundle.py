@@ -1,6 +1,6 @@
 """Assemble the desktop bundle: QuoteMem with its own Python and Node, nothing to install first.
 
-The bundle holds the release's own wheel and npm tarball, unchanged, next to two upstream
+The bundle holds the wheel and npm files before desktop.json is added, next to two upstream
 runtimes that run from any folder: a python-build-standalone CPython with the wheel's
 hash-locked dependencies installed into it, and the official Node. On Windows the tree is the
 unzipped folder (packaging/windows) and the release zip holds it as it is; on macOS it is
@@ -34,8 +34,8 @@ Commands (Python 3.12 or later, standard library only; run with -I):
         (--require-hashes, wheels but for SOURCE_ONLY), trimmed (no pip, tkinter, idlelib, test
         suites, console-script launchers or .pyc: Python writes those on first use), checked
         for paths too long for Windows or, on macOS, for Mach-O files without arm64 code or with
-        a library missing, and, on the platform it is built for, started once. On Windows the two
-        launchers are compiled there (.NET Framework 4's csc.exe). --cross installs on another
+        a library missing, and, on the platform it is built for, started once. On Windows the
+        launchers are compiled with .NET Framework 4's csc.exe. --cross installs on another
         platform what uv picks for the bundle's (to check a macOS tree on Linux); such a tree is
         not run. On macOS the photo3d helper is compiled into the tree with the platform's macOS
         target (swiftc of Xcode or its command line tools) and asked once for its capability.
@@ -56,7 +56,6 @@ import hashlib
 import io
 import json
 import os
-import plistlib
 import re
 import shutil
 import struct
@@ -73,12 +72,25 @@ from pathlib import Path
 from typing import Protocol, cast
 
 HERE = Path(__file__).resolve().parent
+# The isolated build and the updater use the same standard-library checks.
+sys.path.insert(0, str(HERE.parent / "src"))
+from quotemem.agent.desktop.bundle import (  # noqa: E402
+    RUNTIMES,
+    BundleError,
+    audit_macos,
+    check_app,
+    check_runs,
+    read_macho,
+    settings_app,
+)
+
+sys.path.remove(str(HERE.parent / "src"))
 OUTPUT_TAIL = 6000
 INPUTS = HERE / "inputs.txt"
 LOCKS = HERE / "locks"
 LAUNCHER = HERE / "windows" / "launch.pyw"
 README = HERE / "windows" / "README.txt"
-# The programs at the top of the Windows folder, built from one C# file: name, title, defines.
+# The programs at the top of the Windows folder: name, title, defines.
 LAUNCHER_SOURCE = HERE / "windows" / "QuoteMem.cs"
 EXES = (("QuoteMem.exe", "QuoteMem", ()),
         ("QuoteMem Settings.exe", "QuoteMem Settings", ("SETTINGS",)),
@@ -88,8 +100,6 @@ EXE_ICON = "python/Lib/site-packages/quotemem/agent/tray/icons/tray-running.ico"
 # The folder every file of the Windows zip is in.
 ZIP_FOLDER = "QuoteMem"
 MACOS = HERE / "macos"
-# Made next to QuoteMem.app; it opens the setup page again (packaging/macos/Settings.sh).
-SETTINGS_APP = "QuoteMem Settings.app"
 # The helper that makes a 3D model of a place from photos (RealityKit Object Capture), one Swift
 # file compiled into the macOS tree, beside python/ (the interpreter's parents[2]).
 PHOTO3D_SOURCE = MACOS / "photo3d" / "main.swift"
@@ -115,10 +125,6 @@ LICENSE_PREFIXES =("LICENSE", "LICENCE", "COPYING", "NOTICE", "AUTHORS")
 LICENSE_FALLBACKS = HERE / "licenses"
 
 
-class BundleError(Exception):
-    """A failed check; the message says what and where."""
-
-
 @dataclass(frozen=True)
 class Platform:
     name: str
@@ -132,14 +138,11 @@ class Platform:
     python_licenses: str  # the folder of the runtime's own licence file, relative to the tree
     trim_runtime: tuple[str, ...]  # glob patterns, relative to the tree's python/ folder
     keep_bin: str | None  # in python/bin, only names matching this are kept (None: no bin)
-    import_check: tuple[str, ...]
     path_limit: int | None  # see PATH_LIMIT; None where paths are not limited
     # The macOS release every wheel is picked for (uv's MACOSX_DEPLOYMENT_TARGET), on every
     # build machine; None where wheel tags carry no OS release. The app asks for no newer one.
     macos_target: str | None = None
 
-
-IMPORT_COMMON = ("quotemem", "numpy", "cryptography", "sqlalchemy", "pandas", "uvicorn")
 
 PLATFORMS = {
     "windows-x64": Platform(
@@ -147,14 +150,13 @@ PLATFORMS = {
         host="win32",
         triple="x86_64-pc-windows-msvc",
         root="",
-        python="python/python.exe",
+        python=RUNTIMES["windows-x64"][0],
         site_packages="python/Lib/site-packages",
         lib="python/Lib",
-        node="node/node.exe",
+        node=RUNTIMES["windows-x64"][1],
         python_licenses="python",
         trim_runtime=TRIM_RUNTIME,
         keep_bin=None,
-        import_check=(*IMPORT_COMMON, "win32api", "pythoncom"),
         path_limit=PATH_LIMIT,
     ),
     # QuoteMem.app: the tree is the app's Contents/Resources (packaging/macos).
@@ -163,10 +165,10 @@ PLATFORMS = {
         host="darwin",
         triple="aarch64-apple-darwin",
         root="Contents/Resources",
-        python="python/bin/python3",
+        python=RUNTIMES["macos-arm64"][0],
         site_packages="python/lib/python3.12/site-packages",
         lib="python/lib/python3.12",
-        node="node/bin/node",
+        node=RUNTIMES["macos-arm64"][1],
         python_licenses="python/lib/python3.12",
         # Tcl/Tk, the C headers and man pages, and libpython (python3.12 is linked statically;
         # nothing in the tree loads the library: macho_problems checks every reference).
@@ -174,7 +176,6 @@ PLATFORMS = {
                       "lib/tcl*", "lib/tk*", "lib/libtcl*", "lib/libtk*", "lib/libpython*",
                       "lib/python3.12/lib-dynload/_tkinter.*"),
         keep_bin=r"python(3(\.\d+)?)?",
-        import_check=IMPORT_COMMON,
         path_limit=None,
         # Node 24 asks for 13.5 itself; every locked wheel has an arm64 file for an older macOS.
         macos_target="13.5",
@@ -561,36 +562,6 @@ def long_paths(out: Path, platform: Platform, cache_tag: str,
     return sorted(found, key=lambda line: (-int(line.split()[0]), line))
 
 
-def check_app(out: Path, version: str) -> None:
-    package = json.loads((out / "app" / "package.json").read_text("utf-8"))
-    if package.get("name") != "quotemem" or package.get("version") != version:
-        raise BundleError(f"app/package.json is {package.get('name')} {package.get('version')}, "
-                          f"want quotemem {version}")
-    if not (out / "app" / "integrations" / "cli" / "quotemem.mjs").is_file():
-        raise BundleError("app/integrations/cli/quotemem.mjs is missing")
-
-
-def check_runs(out: Path, platform: Platform, version: str) -> None:
-    """Start the bundled Python and Node once (no .pyc written, no network)."""
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("PYTHON", "QUOTEMEM_"))}
-    code = ("import importlib, sys; [importlib.import_module(m) for m in sys.argv[1:]]; "
-            "import quotemem; print(quotemem.__version__)")
-    python = subprocess.run([str(out / platform.python), "-I", "-B", "-X", "utf8", "-c", code,
-                             *platform.import_check], capture_output=True, env=env, check=False)
-    said = python.stdout.decode("utf-8", errors="replace").strip()
-    if python.returncode != 0 or said != version:
-        raise BundleError(f"the bundled Python said {said!r} (exit {python.returncode}): "
-                          + python.stderr.decode("utf-8", errors="replace")[-OUTPUT_TAIL:])
-    node = subprocess.run([str(out / platform.node),
-                           str(out / "app" / "integrations" / "cli" / "quotemem.mjs"),
-                           "--version"], capture_output=True, env=env, check=False)
-    said = node.stdout.decode("utf-8", errors="replace").strip()
-    if node.returncode != 0 or said.split()[-1:] != [version]:
-        raise BundleError(f"the bundled Node CLI said {said!r} (exit {node.returncode}): "
-                          + node.stderr.decode("utf-8", errors="replace")[-OUTPUT_TAIL:])
-    _say(f"the bundled Python and Node both report {version}")
-
-
 # --- the Windows launchers, the README and the zip ------------------------------------------
 
 def write_readme(out: Path) -> None:
@@ -626,11 +597,12 @@ def launcher_commands(csc: Path, out: Path, work: Path) -> list[list[str]]:
     commands: list[list[str]] = []
     for name, _, defines in EXES:
         info = work / f"{Path(name).stem.replace(' ', '-')}-info.cs"
+        helper = [str(HERE / "windows" / "Swap.cs")] if name == "QuoteMem.exe" else []
         commands.append([
             str(csc), "/nologo", "/noconfig", "/target:winexe", "/platform:anycpu", "/optimize+",
             "/codepage:65001", "/r:System.dll", f"/win32icon:{out / EXE_ICON}",
             f"/out:{out / name}", *(f"/define:{d}" for d in defines),
-            str(LAUNCHER_SOURCE), str(info)])
+            *helper, str(LAUNCHER_SOURCE), str(info)])
     return commands
 
 
@@ -690,88 +662,11 @@ def zip_time(env: dict[str, str] | None = None) -> tuple[int, int, int, int, int
                (1980, 1, 1, 0, 0, 0))
 # --- macOS: Mach-O check and the app bundle -------------------------------------------------
 
-MH_MAGIC_64 = b"\xcf\xfa\xed\xfe"  # a 64-bit Mach-O file, little-endian
-FAT_MAGICS = {b"\xca\xfe\xba\xbe": 20, b"\xca\xfe\xba\xbf": 32}  # universal: size of an arch entry
-CPU_ARM64 = 0x0100000C
-LC_LOAD_DYLIB, LC_LOAD_WEAK_DYLIB, LC_REEXPORT_DYLIB = 0xC, 0x80000018, 0x8000001F
-LC_LAZY_LOAD_DYLIB, LC_LOAD_UPWARD_DYLIB = 0x20, 0x80000023
-LC_RPATH, LC_CODE_SIGNATURE = 0x8000001C, 0x1D
-LC_BUILD_VERSION, LC_VERSION_MIN_MACOSX = 0x32, 0x24
-PLATFORM_MACOS = 1
 # The oldest macOS the app claims, whatever its files ask for (python-build-standalone's floor).
 MACOS_FLOOR = (11, 0, 0)
 SYSTEM_PREFIXES = ("/usr/lib/", "/System/")
 # Suffixes of Windows programs and libraries (a wheel for the wrong platform would carry them).
 WINDOWS_CODE = (".exe", ".dll", ".pyd")
-
-
-@dataclass(frozen=True)
-class MachO:
-    arm64: bool
-    minos: tuple[int, int, int] | None
-    signed: bool
-    dylibs: tuple[tuple[str, bool], ...]  # (name, weak)
-    rpaths: tuple[str, ...]
-
-
-def _cstring(data: bytes, start: int) -> str:
-    end = data.find(b"\0", start)
-    return data[start:end if end >= 0 else len(data)].decode("utf-8", errors="replace")
-
-
-def read_macho(path: Path) -> MachO | None:
-    """The arm64 image of a Mach-O file (thin or universal), or None for any other file. A file
-    with no arm64 image is returned with arm64=False."""
-    with path.open("rb") as stream:
-        magic = stream.read(4)
-        offset = 0
-        if magic in FAT_MAGICS or magic[::-1] in FAT_MAGICS:
-            order = "big" if magic in FAT_MAGICS else "little"
-            count = int.from_bytes(stream.read(4), order)
-            if not 0 < count < 32:  # Java class files share the magic
-                return None
-            size = FAT_MAGICS[magic if order == "big" else magic[::-1]]
-            arches = [stream.read(size) for _ in range(count)]
-            arm = [a for a in arches if int.from_bytes(a[:4], order) == CPU_ARM64]
-            if not arm:
-                return MachO(False, None, False, (), ())
-            offset = int.from_bytes(arm[0][8:16] if size == 32 else arm[0][8:12], order)
-            stream.seek(offset)
-            magic = stream.read(4)
-            if magic != MH_MAGIC_64:
-                raise BundleError(f"{path} has an invalid arm64 slice")
-        if magic in (b"\xfe\xed\xfa\xce", b"\xce\xfa\xed\xfe", b"\xfe\xed\xfa\xcf"):
-            return MachO(False, None, False, (), ())
-        if magic != MH_MAGIC_64:
-            return None
-        header = magic + stream.read(28)
-        cputype, _, _, ncmds, sizeofcmds = struct.unpack_from("<iIIII", header, 4)
-        data = stream.read(sizeofcmds)
-    minos: tuple[int, int, int] | None = None
-    signed = False
-    dylibs: list[tuple[str, bool]] = []
-    rpaths: list[str] = []
-    at = 0
-    for _ in range(ncmds):
-        cmd, cmdsize = struct.unpack_from("<II", data, at)
-        if cmd in (LC_LOAD_DYLIB, LC_LOAD_WEAK_DYLIB, LC_REEXPORT_DYLIB, LC_LAZY_LOAD_DYLIB,
-                   LC_LOAD_UPWARD_DYLIB):
-            name_at = struct.unpack_from("<I", data, at + 8)[0]
-            dylibs.append((_cstring(data[:at + cmdsize], at + name_at), cmd == LC_LOAD_WEAK_DYLIB))
-        elif cmd == LC_RPATH:
-            path_at = struct.unpack_from("<I", data, at + 8)[0]
-            rpaths.append(_cstring(data[:at + cmdsize], at + path_at))
-        elif cmd == LC_CODE_SIGNATURE:
-            signed = True
-        elif cmd == LC_BUILD_VERSION:
-            platform, version = struct.unpack_from("<II", data, at + 8)
-            if platform == PLATFORM_MACOS:
-                minos = (version >> 16, (version >> 8) & 0xFF, version & 0xFF)
-        elif cmd == LC_VERSION_MIN_MACOSX:
-            version = struct.unpack_from("<I", data, at + 8)[0]
-            minos = (version >> 16, (version >> 8) & 0xFF, version & 0xFF)
-        at += cmdsize
-    return MachO(cputype == CPU_ARM64, minos, signed, tuple(dylibs), tuple(rpaths))
 
 
 def _resolve(name: str, image: Path, rpaths: Sequence[str], executable_dir: Path) -> bool:
@@ -914,45 +809,6 @@ def write_icns(png: Path, target: Path) -> None:
     target.write_bytes(b"icns" + struct.pack(">I", 8 + len(element)) + element)
 
 
-def settings_app(app: Path) -> Path:
-    """QuoteMem Settings.app, made next to QuoteMem.app; the disk image holds both."""
-    return app.with_name(SETTINGS_APP)
-
-
-def audit_macos(app: Path) -> None:
-    """Check the complete apps, including helpers outside the Python and Node tree."""
-    for bundle in (app, settings_app(app)):
-        contents = bundle / "Contents"
-        info = plistlib.loads((contents / "Info.plist").read_bytes())
-        priority = info.get("LSArchitecturePriority")
-        if not isinstance(priority, list) or priority[:1] != ["arm64"]:
-            raise BundleError(f"{bundle.name}: LSArchitecturePriority must start with arm64")
-        if info.get("LSRequiresNativeExecution", True) is not True:
-            raise BundleError(f"{bundle.name}: conflicting LSRequiresNativeExecution")
-        launcher = contents / "MacOS" / bundle.stem
-        if info.get("CFBundleExecutable") != launcher.name or not os.access(launcher, os.X_OK):
-            raise BundleError(f"{bundle.name}: missing or mismatched launcher")
-        images: set[Path] = set()
-        for path in sorted(bundle.rglob("*")):
-            if path.is_symlink():
-                if not path.exists() or not path.resolve().is_relative_to(bundle.resolve()):
-                    raise BundleError(f"{path} does not resolve inside the app")
-                continue
-            if not path.is_file():
-                continue
-            image = read_macho(path)
-            if image is not None:
-                if not image.arm64:
-                    raise BundleError(f"{path} has no arm64 code")
-                images.add(path.resolve())
-        if bundle == app:
-            platform = platform_of("macos-arm64")
-            for runtime in (platform.python, platform.node):
-                if (app / platform.root / runtime).resolve() not in images:
-                    raise BundleError(f"{runtime} is not an arm64 Mach-O file")
-        _say(f"{bundle.name}: arm64 first, {len(images)} Mach-O files, all include arm64")
-
-
 def _app_frame(contents: Path, template: Path, script: Path, executable: str, version: str,
                minimum: tuple[int, int, int]) -> None:
     """An app's Info.plist (from ``template``), PkgInfo, launcher script and icon."""
@@ -1026,6 +882,9 @@ def build(*, platform: Platform, dist: Path, out: Path, inputs_dir: Path, entrie
         raise BundleError(f"quotemem {version} is not installed in the bundled Python")
     if platform.host == "win32" and sys.platform == "win32" and not cross:
         build_launchers(tree, version, out.with_name(out.name + "-csc"), run)
+        files = {p.relative_to(tree).as_posix(): sha256_of(p)
+                 for p in tree.rglob("*") if p.is_file()}
+        (tree / "files.json").write_text(json.dumps(files, sort_keys=True), "utf-8")
     elif platform.host == "win32":
         _say(f"launchers not compiled: this is {sys.platform}, they need {platform.host}")
     if platform.path_limit is not None:
@@ -1049,11 +908,12 @@ def build(*, platform: Platform, dist: Path, out: Path, inputs_dir: Path, entrie
             raise BundleError(f"{len(problems)} problems with macOS code: "
                               + "; ".join(problems[:5]))
         make_app(out, version, report.minimum)
-        audit_macos(out)
+        audit_macos(out, version)
         _say(f"{report.files} Mach-O files, all arm64; macOS "
              f"{'.'.join(map(str, report.minimum))} or later; {len(report.unsigned)} unsigned")
     if check and native:
-        check_runs(tree, platform, version)
+        check_runs(tree, platform.name, version)
+        _say(f"the bundled Python and Node both report {version}")
         if platform.host == "darwin":
             check_photo3d(tree)
     elif check:

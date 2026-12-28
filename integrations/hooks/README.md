@@ -102,6 +102,18 @@ forget. `BeforeModel` can [mask forgotten details](https://github.com/QuoteMem/Q
 in the outgoing history. `AfterAgent` saves the turn. `PreCompress` lets
 the plugin show a memory again after compaction. `SessionEnd` queues the rest.
 
+From QuoteMem 0.7.0, install from GitHub so Gemini can update the
+extension automatically. To switch from a local copy, first run
+`gemini extensions uninstall quotemem`.
+
+```bash
+gemini extensions install https://github.com/QuoteMem/QuoteMem --auto-update
+```
+
+For a local install, `quotemem install gemini` prints the folder path.
+After updating the npm package or checkout, run
+`gemini extensions update quotemem` to refresh Gemini's copy.
+
 ```bash
 gemini extensions install /path/to/QuoteMem/integrations/gemini-cli
 # or, to follow a checkout: gemini extensions link /path/to/QuoteMem/integrations/gemini-cli

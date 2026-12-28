@@ -67,12 +67,11 @@ One plugin directory serves both OpenCode lines:
    session, and ask what it remembers.
 
 With the npm package installed (`npm install -g quotemem`),
-`quotemem install opencode` prints both blocks with the installed package's
-absolute paths, ready to merge. It does not edit `opencode.jsonc`, because
-that file keeps your comments.
-
-The plugin entry must be the directory, not a file: OpenCode 2.x skips a
-configured single file, and the plugin imports its own `core/` folder.
+`quotemem install opencode` prints both blocks to merge by hand. It keeps the
+installed MCP path. For 2.x it prints a [package range](https://opencode.ai/docs/plugins)
+such as `quotemem@0.x` so OpenCode can refresh its own plugin. Replace the old
+entry once. Do not load both copies. A local plugin entry still works and
+must name the directory, including its `core/` folder.
 
 To turn the plugin off, remove the entry, or set `QUOTEMEM_CAPTURE_EVERY=off`,
 `QUOTEMEM_RECALL=off` and `QUOTEMEM_FORGET=off` one by one. `opencode --pure`

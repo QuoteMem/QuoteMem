@@ -716,6 +716,19 @@ class WorkspaceOwner:
                 raise OwnershipError("Database path preparation failed") from error
             raise
 
+    def release_databases(self) -> None:
+        """After a failed upgrade, release file handles while retaining the owner lock."""
+        # Closing the last SQLite connection can already have removed the log and index.
+        self._prepared = False
+        for name in tuple(self._files):
+            if name != LOCK_NAME and name not in DATABASES:
+                os.close(self._files.pop(name).fd)
+        self.validate()
+        for name in DATABASES:
+            if name in self._files:
+                os.close(self._files.pop(name).fd)
+        self.validate()
+
     def purge(self, runtime: HBRuntime) -> None:
         """Close the borrowed runtime and terminally delete this bench workspace.
 

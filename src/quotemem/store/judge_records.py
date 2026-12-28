@@ -50,7 +50,6 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from quotemem.core.admission import CanonicalRunAdmission, admission_identity, judgment_family
 from quotemem.core.controls import ControlRowV1
-from quotemem.core.entities import PositionKey
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.identity import (
     ArtifactId,
@@ -83,7 +82,6 @@ from quotemem.core.provider_diagnostics import access_refused_sends
 from quotemem.core.query import ScopeV1
 from quotemem.core.request_budget import RequestBudget, current_budget, request_budget
 from quotemem.core.resolution import PickV1
-from quotemem.core.review_rounds import RoundNo
 from quotemem.ingestion.authorization import check_add_grant
 from quotemem.ingestion.judge import JudgmentV1, ReusableOutputV1, ReviewMemberV1
 from quotemem.ingestion.judge_batch import JudgeReplyV1, plan_of
@@ -128,14 +126,13 @@ class EarlierReviewV1:
     member input, so a stopped owner that runs the round again finds it.
 
     Attributes:
-        member_input_digest: The input the child was admitted with: the only
-            input the position is reviewed with in that round.
+        member_input_digest: The admitted input, or None for a superseded admission.
         result_ref: The child's ``result_index:judge`` once it settled.
         picks: The slots its accepted verdict re-picked, each named by the
             candidate its snapshot issued under the chosen handle.
     """
 
-    member_input_digest: str
+    member_input_digest: str | None
     result_ref: str | None
     picks: tuple[PickV1, ...]
 
@@ -393,36 +390,19 @@ class WriterJudgeRecords:
                           ArtifactId(result_ref),
                           result.borrowed_from is not None if borrowed is None else borrowed)
 
-    def earlier(self, position_key: PositionKey, round_no: RoundNo) -> EarlierReviewV1 | None:
-        """The owner's earlier review of a position in one round, or None.
-
-        Read without a member input: the child family names the owner, the
-        position and the round only. A stopped owner compares its rebuilt input
-        with the recorded one before it reviews the position in that round again.
-
-        Raises:
-            QuoteMemError: ``lease_lost`` without the owner Run; ``binding_mismatch``
-                for a child of another owner or a snapshot of another kind.
-        """
-        from quotemem.store.indexed import IndexedReader
-
+    def earlier(
+        self, member: ReviewMemberV1, bindings: Sequence[InferenceBindingV1],
+    ) -> EarlierReviewV1 | None:
+        """Carry a superseded admission to the next round without its verdict or picks."""
         writer = self._writer
-        owner = writer.get_row("run", self._owner.run_id)
-        if owner is None:
-            raise QuoteMemError("lease_lost", "The judge owner no longer exists")
-        family = judgment_family(
-            principal_id=owner["principal_id"],
-            scope=ScopeV1(scope_kind=owner["scope_kind"], scope_id=owner["scope_id"]),
-            owner_run_id=owner["object_id"], position_key=position_key, round_no=round_no,
-        )
-        reader = IndexedReader(writer.runtime.workspace, writer.entities,
-                               tenant_id=writer.tenant_id)
-        run = reader.latest_run("evaluate", family)
-        if run is None or run["input_ref"] is None:
+        prior = self._prior(member, bindings)
+        if prior is None:
             return None
-        if run["parent_run_id"] != owner["object_id"]:
-            raise QuoteMemError("binding_mismatch", "A judge child family changed its owner")
-        selected = self._input(run)
+        run, selected, binding = prior
+        if binding is None:
+            return EarlierReviewV1(None, None, ())
+        if selected is None:
+            return None
         picks: tuple[PickV1, ...] = ()
         result_ref: str | None = run["result_ref"]
         # A privacy erase deletes the snapshot and the result of a review that
@@ -456,12 +436,19 @@ class WriterJudgeRecords:
         The review child (vote 1) of the member's position and round names its binding in
         its admission. An owner that stopped after admitting it resumes the member under
         that binding, whatever stage a later release would route a new member to. Without
-        such a child the caller routes the member.
+        a compatible child the caller routes the member.
 
         Raises:
             QuoteMemError: ``lease_lost`` without the owner Run; ``binding_mismatch`` for a
-                child of another owner or one admitted under none of ``bindings``.
+                child of another owner or an unexpected binding of the same revision.
         """
+        prior = self._prior(member, bindings)
+        return None if prior is None else prior[2]
+
+    def _prior(
+        self, member: ReviewMemberV1, bindings: Sequence[InferenceBindingV1],
+    ) -> tuple[dict[str, Any], JudgmentRunInputV1 | None, InferenceBindingV1 | None] | None:
+        """Find the occupied round, its attached input and its compatible binding."""
         from quotemem.store.indexed import IndexedReader
 
         writer = self._writer
@@ -483,20 +470,26 @@ class WriterJudgeRecords:
         if run["parent_run_id"] != owner["object_id"]:
             raise QuoteMemError("binding_mismatch", "A judge child family changed its owner")
         if run["input_ref"] is not None:
-            recorded = integrity_digest(self._input(run).binding)
-            found = [binding for binding in bindings if integrity_digest(binding) == recorded]
-        else:
-            # Admitted before its input was attached: the admission digest binds the binding.
-            found = [binding for binding in bindings if admission_identity(
+            selected = self._input(run)
+            revision = selected.binding.schema_revision
+            current = self._binding.schema_revision
+            if revision is not None and current is not None and revision < current:
+                return run, selected, None
+            if selected.binding not in bindings:
+                raise QuoteMemError("binding_mismatch",
+                                    "A judge child family changed its admission")
+            return run, selected, selected.binding
+        # An unattached admission has made no send. Resume only an exact match.
+        for binding in bindings:
+            if admission_identity(
                 judgment_admission(owner, JudgmentAdmissionSeedV1(
                     owner_run_id=self._owner.run_id, position_key=member.position_key,
                     round=round_no, member_input_digest=ContentBindingDigest(member.input.digest),
                     binding=binding, vote=1,
                 )), writer.bind_content,
-            )[1] == run["admission_digest"]]
-        if not found:
-            raise QuoteMemError("binding_mismatch", "A judge child family changed its admission")
-        return found[0]
+            )[1] == run["admission_digest"]:
+                return run, None, binding
+        return run, None, None
 
     def recorded(self, member: ReviewMemberV1) -> JudgmentV1 | None:
         """Return the child's judgment; an undecided exhaustion is decided first.

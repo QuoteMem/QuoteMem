@@ -74,7 +74,7 @@ import { fileURLToPath } from 'node:url';
 import { createHmac, randomUUID } from 'node:crypto';
 
 import { namesIn, stateFolders } from './folders.mjs';
-import { fileBusy, removeDirectory, removeFile } from './files.mjs';
+import { fileBusy, readOwn, removeDirectory, removeFile } from './files.mjs';
 import { ownerKey, sha16 } from './capture.mjs';
 import { CAPTURE_BUSY_MAX_WAIT_MS, FLUSHER_MAX_WAIT_MS, publicSettings } from './config.mjs';
 import {
@@ -147,6 +147,9 @@ export const PROBE_EVERY_MS = 30_000;
 const PROBE_TIMEOUT_MS = 3000;
 // How often a flusher that waits for the service looks whether a hook reached it.
 const CONTACT_CHECK_MS = 1000;
+// A start that met a file another process held is tried again after 1, 2, 4 and 8 s.
+const START_AGAIN_MS = 1000;
+const START_TRIES = 4;
 // The backoff step of a batch that was passed over (backoffMs): its longest wait.
 const PASSED_BACKOFF = 8;
 // While the flusher waits only to read saved batches again, it looks this
@@ -557,11 +560,13 @@ export class DiskQueue {
    *   started when chats of this owner hold unsent turns (`idle` 'pending')
    *   and no flusher waits for them yet, even with nothing to send.
    *   `launch` (tests): spawnDetached's `platform` and `powershell`.
+   *   `tries`: how often this start met a file or a gate another process held.
    * @returns {boolean} whether a flusher was started.
    */
-  startFlusher({ env = process.env, execPath = process.execPath, sync = false, idle = false, launch = {} } = {}) {
+  startFlusher({ env = process.env, execPath = process.execPath, sync = false, idle = false, launch = {}, tries = 0 } = {}) {
     const serviceDir = lifecycleDir(env);
     const runtime = bundledRuntime()?.python;
+    let handle = null;
     try {
       if (paused(serviceDir, runtime, { env, release: SERVICE_RELEASE })) return false;
       // One start at a time; an exit handler starts one anyway (the other dies with the process).
@@ -584,7 +589,7 @@ export class DiskQueue {
       // starts, whatever the queue holds (it sends that first). This process
       // takes idle.lock for it first and hands it over (handLock, adoptLock),
       // so two hooks at once start one.
-      const handle = idle === 'pending' && this.settings.idleFlushMs > 0 && this.settings.captureEvery > 0
+      handle = idle === 'pending' && this.settings.idleFlushMs > 0 && this.settings.captureEvery > 0
         ? tryLock(this.idleLockFile, { staleMs: IDLE_LOCK_STALE_MS }) : null;
       if (!handle) {
         const entries = this.entries();
@@ -648,7 +653,17 @@ export class DiskQueue {
         .finally(() => { this.launching = null; });
       return true;
     } catch (error) {
+      releaseLock(handle);
       this.log.warnOnce('flusher-spawn', { code: errKind(error) });
+      // Another process held a file or the gate for longer than a hook may wait: a host that
+      // stays open tries again, else the next hook does.
+      if (!sync && !this.startLater && fileBusy(error) && tries < START_TRIES) {
+        this.startLater = setTimeout(() => {
+          this.startLater = null;
+          this.startFlusher({ env, execPath, idle, launch, tries: tries + 1 });
+        }, START_AGAIN_MS * 2 ** tries);
+        this.startLater.unref?.();
+      }
       return false;
     }
   }
@@ -1219,7 +1234,7 @@ function recordedCredential(settings, stateDir) {
     const file = path.join(stateDir, 'state.key');
     const stat = fs.lstatSync(file);
     if (stat.isFile() && stat.size === 32) {
-      return ownerCredential(settings, fs.readFileSync(file));
+      return ownerCredential(settings, readOwn(file));
     }
   } catch {
     return null;

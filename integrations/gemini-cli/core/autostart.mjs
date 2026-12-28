@@ -10,7 +10,6 @@
 //   ~/.quotemem/service.env   the service's settings (mode 0600; keys stay here)
 //   ~/.quotemem/service.lock  the one started instance: pid, start time, URL
 //   ~/.quotemem/service.log   its output (the previous start's in service.log.1)
-//   ~/.quotemem/service.lock.replacing  the older instance last replaced (replaceOlder)
 //   <data-dir>/service.json   where the running service listens (it writes it)
 //
 // Where the plugins look for the service (serviceUrl), unless QUOTEMEM_URL
@@ -57,13 +56,18 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
 
-import { removeFile } from './files.mjs';
-import { lifecycleGate, paused, resumeAfterInstall, resumeLifecycle } from './lifecycle.mjs';
+import { failedBefore, inClone, isVersion, newer, readUpdate } from './release.mjs';
+import { scheduleUpdate } from './schedule.mjs';
+export { scheduleUpdate };
+import { readOwn, removeFile } from './files.mjs';
+import {
+  lifecycleGate, paused, resumeAfterInstall, resumeLifecycle, stopRequested,
+} from './lifecycle.mjs';
 import { lockOwned, readJson, releaseLock, tryLock, writeFileAtomic } from './lock.mjs';
 import { DIRECT_START_FILE, alive, bootTime, homeDir, hostName, ownerGone, powershellEnv, powershellPath, processIdentity, recordOutlived, spawnDetached, timeLeft, windowsStartLimit } from './proc.mjs';
 
 /** The service release these plugins start; check_package.mjs keeps it equal to package.json. */
-export const SERVICE_RELEASE = '0.6.9';
+export const SERVICE_RELEASE = '0.7.0';
 /** Where `quotemem serve` listens unless told otherwise (the service's DEFAULT_PORT). */
 export const DEFAULT_PORT = 28765;
 /** The service URL when nothing else names one. */
@@ -218,7 +222,7 @@ export function settingsFile(file) {
   let bytes;
   try {
     stat = fs.statSync(file);
-    if (stat.isFile() && stat.size <= MAX_ENV_BYTES) bytes = fs.readFileSync(file);
+    if (stat.isFile() && stat.size <= MAX_ENV_BYTES) bytes = readOwn(file);
   } catch (error) {
     if (['ENOENT', 'ENOTDIR'].includes(error.code)) return null;
     throw refuse(`cannot be opened (${error.code ?? 'error'})`);
@@ -413,7 +417,7 @@ export function recordedAddress(
     const stat = fs.lstatSync(file);
     if (!stat.isFile() || stat.size > MAX_RECORD_BYTES) return null;
     if (process.platform !== 'win32' && ((stat.mode & 0o077) !== 0 || (typeof process.getuid === 'function' && stat.uid !== process.getuid()))) return null;
-    record = JSON.parse(fs.readFileSync(file, 'utf8'));
+    record = JSON.parse(readOwn(file, 'utf8'));
   } catch {
     return null;
   }
@@ -637,7 +641,7 @@ export function recordedRuntime(env = process.env, { dir = servicePaths(env).dir
     const stat = fs.lstatSync(file);
     if (!stat.isFile() || stat.size > MAX_RUNTIME_BYTES) return null;
     if (platform !== 'win32' && ((stat.mode & 0o022) !== 0 || (typeof process.getuid === 'function' && stat.uid !== process.getuid()))) return null;
-    record = JSON.parse(fs.readFileSync(file, 'utf8'));
+    record = JSON.parse(readOwn(file, 'utf8'));
   } catch {
     return null;
   }
@@ -651,11 +655,13 @@ export function recordedRuntime(env = process.env, { dir = servicePaths(env).dir
  * plugins of the same release installed another way start the app's
  * service. Rewritten only when it changed. Returns the file.
  */
-export function writeRuntimeRecord(runtime, env = process.env) {
+export function writeRuntimeRecord(runtime, env = process.env, release = SERVICE_RELEASE) {
   const file = path.join(servicePaths(env).dir, RUNTIME_FILE);
-  const text = `${JSON.stringify({ release: SERVICE_RELEASE, python: runtime.python, node: runtime.node ?? null, cli: runtime.cli ?? null })}\n`;
+  const text = JSON.stringify({
+    release, python: runtime.python, node: runtime.node ?? null, cli: runtime.cli ?? null,
+  }) + '\n';
   try {
-    if (fs.readFileSync(file, 'utf8') === text) return file;
+    if (readOwn(file, 'utf8') === text) return file;
   } catch {
     // none yet
   }
@@ -859,10 +865,18 @@ function storeStamp(dataDir) {
   }
 }
 
-function lastFailure(paths, env, record, dataDir) {
+// The previous log and the launcher must agree, including in a long-lived MCP server.
+export function selectedRelease(dir, update = readUpdate(dir)) {
+  if (inClone || !isVersion(update.active)) return SERVICE_RELEASE;
+  return newer(update.active, SERVICE_RELEASE) || failedBefore(dir, update, SERVICE_RELEASE)
+    ? update.active : SERVICE_RELEASE;
+}
+
+function lastFailure(paths, env, record, dataDir, release) {
+  release ??= selectedRelease(paths.dir, readUpdate(paths.dir));
   const failure = logFailure(paths, env);
   if (failure?.code === 'schema_mismatch' && record?.storeStamp
-      && (record.release !== SERVICE_RELEASE
+      && (record.release !== release
         || record.storeStamp !== storeStamp(dataDir ?? serviceDataDir(env)))) return null;
   return failure;
 }
@@ -875,6 +889,14 @@ export function storeRefusal(local, env = process.env) {
   if (running || !record?.storeStamp) return null;
   const failure = lastFailure(paths, env, record, local.dataDir);
   return failure?.code === 'schema_mismatch' ? failure.reason : null;
+}
+
+// Keep launcher diagnostics private. Only the trial that wrote the log may use it.
+export function trialFailure(env, nonce) {
+  const paths = servicePaths(env);
+  if (!nonce || readJson(paths.lock)?.nonce !== nonce) return null;
+  const failure = logFailure(paths, env);
+  return failure && (failure.code ?? 'launch');
 }
 
 function logFailure(paths, env) {
@@ -937,7 +959,6 @@ const NOTES = {
   older: 'The QuoteMem memory service the agents started on this computer cannot show it holds your token, so the agents send it nothing and have no memory; what you say is kept on this computer until it can. If it is from an older release, restart it once with the current release: run `npx quotemem stop` (the agents then start the current one; if automatic start is off, start it as you usually do). Otherwise `npx quotemem doctor` shows who holds the port.',
   'older-hand': 'The program on the port of the QuoteMem memory service on this computer was not started by the agents and cannot show it holds your token, so the agents send it nothing and have no memory; what you say is kept on this computer until it can. If it is a QuoteMem service you started yourself from an older release, stop it (in its terminal or service manager; `npx quotemem stop` cannot, as no agent started it) and start the current release, for example with `uvx quotemem@latest serve`. Otherwise `npx quotemem doctor` shows who holds the port.',
   listener: 'Another program holds the port of the QuoteMem memory service on this computer and cannot show it holds your token, so the agents send it nothing and have no memory; what you say is kept on this computer until the service is back. Run `npx quotemem doctor` to see what holds the port (two people signed in at once need a port each).',
-  restarting: 'After an upgrade, the QuoteMem memory service is being restarted with the current release, so memory is off for now. It is back once the new service has started, usually within a minute or two (the first start of a new release can take a few minutes); what you say meanwhile is kept and saved then.',
   'no-setup': 'Open QuoteMem Settings to set up the memory service in the desktop app, or run `npx quotemem setup` for the command-line installation.',
   'no-uvx': 'uvx is not on PATH. Open the QuoteMem desktop app to start with its bundled runtime, or install uv (https://docs.astral.sh/uv/) for a command-line installation.',
   'other-url': 'Another agent tool already started the QuoteMem memory service on this computer, at a different address than this tool uses (QUOTEMEM_URL). Use the same QUOTEMEM_URL in every tool, or leave it unset everywhere.',
@@ -1121,29 +1142,57 @@ let proof = null;
  */
 export function ensureService(settings, {
   env = process.env, log, spawnFn = spawnDetached, platform = process.platform, bundleFrom = HERE, retryAfterCrash = false,
+  change = null,
 } = {}) {
   const local = settings?.localService;
   if (!local) return { state: 'remote' };
   const options = { env, release: SERVICE_RELEASE };
-  if (paused(local.dir, null, options)) return { state: 'paused' };
-  if (!retryAfterCrash && memo && memo.key === `${local.dir}|${settings.url}` && Date.now() - memo.at < MEMO_MS) return memo.result;
+  const update = readUpdate(local.dir);
+  if (paused(local.dir, null, options)) {
+    if (!change && update.state === 'switching') scheduleUpdate(settings, env);
+    return { state: 'paused' };
+  }
+  if (!change && update.state === 'switching') {
+    scheduleUpdate(settings, env);
+    return { state: 'starting' };
+  }
+  const key = [local.dir, settings.url, selectedRelease(local.dir, update)].join('|');
+  if (!change && !retryAfterCrash && memo?.key === key && Date.now() - memo.at < MEMO_MS) {
+    return memo.result;
+  }
   let handle;
   let result;
   try {
     handle = lifecycleGate(local.dir);
     if (!handle) return { state: paused(local.dir, null, options) ? 'paused' : 'starting' };
-    resumeAfterInstall(local.dir, env, SERVICE_RELEASE);
-    result = startService(settings, local, { env, log, spawnFn, platform, bundleFrom, retryAfterCrash });
+    if (change) {
+      // The epoch is checked with the gate held, through the actual spawn.
+      const control = readJson(path.join(local.dir, 'lifecycle.json'));
+      if (control?.paused || stopRequested(local.dir) || (control?.epoch ?? '') !== change.epoch) {
+        return { state: 'paused' };
+      }
+    } else {
+      resumeAfterInstall(local.dir, env, SERVICE_RELEASE);
+    }
+    // A long-lived MCP server can outlast several service releases.
+    const current = readUpdate(local.dir);
+    if (!change && current.state === 'switching') return { state: 'starting' };
+    const release = selectedRelease(local.dir, current);
+    result = startService(settings, local, {
+      env, log, spawnFn, platform, bundleFrom, retryAfterCrash,
+      release: change?.version ?? release, change,
+    });
   } catch (error) {
     log?.warnOnce?.('lifecycle', { code: error?.code });
-    return { state: 'failed' };
+    return change ? { state: 'failed', code: error?.code } : { state: 'failed' };
   } finally {
     releaseLock(handle);
   }
+  if (!change && result.state === 'started') scheduleUpdate(settings, env);
   if (result.note) log?.warnOnce?.('autostart', { code: result.state });
   if (result.reason) log?.warnOnce?.('autostart-reason');
-  if (result.state !== 'paused' && result.state !== 'schema_mismatch') {
-    memo = { key: `${local.dir}|${settings.url}`, at: Date.now(), result };
+  if (!change && result.state !== 'paused' && result.state !== 'schema_mismatch') {
+    memo = { key, at: Date.now(), result };
   }
   return result;
 }
@@ -1154,13 +1203,19 @@ export function resetAutostartMemo() {
   proof = null;
 }
 
-function startService(settings, local, { env, log, spawnFn, platform, bundleFrom, retryAfterCrash }) {
+function startService(settings, local, options) {
+  const { env, log, spawnFn, platform, bundleFrom, retryAfterCrash, release, change } = options;
   if (local.enabled === false) return { state: 'disabled' };
   const paths = pathsIn(local.dir);
   const serviceEnv = readEnvFile(paths.envFile);
   if (!serviceConfigured(serviceEnv)) return { state: 'no-setup', note: local.problem ?? NOTES['no-setup'] };
   const runEnv = namingFile(startEnvironment(env, serviceEnv, settings?.userId), paths.envFile);
-  const launcher = serviceLauncher(runEnv, { dir: paths.dir, platform, from: bundleFrom, extra: wantsTrayExtra(runEnv, platform) ? 'tray' : null });
+  const launcher = change?.runtime
+    ? { kind: 'runtime', command: change.runtime.python, args: [...BUNDLED_PYTHON_ARGS] }
+    : serviceLauncher(runEnv, {
+      release, dir: paths.dir, platform, from: bundleFrom,
+      extra: wantsTrayExtra(runEnv, platform) ? 'tray' : null,
+    });
   if (!launcher) return { state: 'no-uvx', note: NOTES['no-uvx'] };
   if (paused(paths.dir, launcher.kind === 'uvx' ? null : launcher.command, { env, release: SERVICE_RELEASE })) return { state: 'paused' };
 
@@ -1184,7 +1239,7 @@ function startService(settings, local, { env, log, spawnFn, platform, bundleFrom
           const line = commandLineOf(current.record.pid);
           if (line !== null && !isServiceCommand(line)) {
             removeLock(paths.lock, current.record.nonce);
-            return startService(settings, local, { env, log, spawnFn, platform, bundleFrom, retryAfterCrash });
+            return startService(settings, local, options);
           }
         }
         // One lock serves every port: an instance for another address is not this tool's.
@@ -1201,13 +1256,19 @@ function startService(settings, local, { env, log, spawnFn, platform, bundleFrom
     // The next start rotates the log that says it. A person who starts the service is
     // told what that start says.
     if (!retryAfterCrash) {
-      const last = lastFailure(paths, env, current.record, dataDirOf(runEnv, paths.dir));
+      const last = lastFailure(paths, env, current.record, dataDirOf(runEnv, paths.dir), release);
       if (last?.code === 'schema_mismatch' && current.record.storeStamp) {
         return { state: 'schema_mismatch', reason: last.reason };
       }
       failure = last?.reason;
     }
-    if (!retryAfterCrash && age >= 0 && age < RESTART_BACKOFF_MS) return { state: 'backoff', pid: current.record.pid, ...(failure ? { reason: failure } : {}) };
+    if (!retryAfterCrash && age >= 0 && age < RESTART_BACKOFF_MS
+        && !newer(release, current.record.release)) {
+      return {
+        state: 'backoff', pid: current.record.pid, ...(failure ? { reason: failure } : {}),
+        ...(change ? { retryMs: RESTART_BACKOFF_MS - age } : {}),
+      };
+    }
   }
 
   let handle;
@@ -1216,13 +1277,14 @@ function startService(settings, local, { env, log, spawnFn, platform, bundleFrom
     handle = tryLock(paths.lock, { ignoreHost: true });
   } catch (error) {
     log?.warnOnce?.('autostart-lock', { code: error?.code });
-    return { state: 'failed' };
+    return change ? { state: 'failed', code: error?.code } : { state: 'failed' };
   }
   if (!handle) return { state: 'starting' };
 
   // A service the tool followed (it is gone now) is started again on the
-  // default address, as replaceOlder does: an address QuoteMem chose is not kept.
-  const startUrl = settings.urlSource === 'recorded' || settings.urlSource === 'started' ? DEFAULT_URL : settings.url;
+  // default address: an address QuoteMem chose is not kept.
+  const followed = settings.urlSource === 'recorded' || settings.urlSource === 'started';
+  const startUrl = followed && !change ? DEFAULT_URL : settings.url;
   const args = [...launcher.args, ...serveCommand(startUrl === settings.url ? local : { ...local, host: '127.0.0.1', port: DEFAULT_PORT })];
   const uvx = launcher.kind === 'uvx';
   let fd = null;
@@ -1236,6 +1298,12 @@ function startService(settings, local, { env, log, spawnFn, platform, bundleFrom
       + (uvx ? 'The first start downloads the service and its dependencies through uvx and may take a few minutes; the agents use memory once it answers.\n' : ''));
     fs.closeSync(fd);
     fd = null;
+    runEnv.QUOTEMEM_LAUNCH_NONCE = handle.nonce;
+    delete runEnv.QUOTEMEM_UPDATE_TRIAL;
+    if (change?.beforeLaunch) {
+      change.beforeLaunch(handle.nonce);
+      runEnv.QUOTEMEM_UPDATE_TRIAL = '1';
+    }
     child = spawnFn(launcher.command, args, { cwd: paths.dir, env: launchEnvironment(launcher, runEnv), logFile: paths.log, label: 'quotemem serve', log, mark: path.join(paths.dir, DIRECT_START_FILE) });
     child.on?.('error', (error) => log?.warnOnce?.('autostart-spawn', { code: error?.code }));
     // Started with no pid known (Windows: PowerShell stopped before telling
@@ -1248,11 +1316,11 @@ function startService(settings, local, { env, log, spawnFn, platform, bundleFrom
       child = null;
       return { state: 'starting' };
     }
-    // Windows can hold the starter's lock for over a second. Wait under the lifecycle
-    // gate for the handoff to the child, without starting a second process.
+    // The handoff to the child, under the lifecycle gate: Windows can hold the starter's lock
+    // for seconds, and a service without its record would be stopped again.
     writeFileAtomic(paths.lock, JSON.stringify({
       host: hostName(), boot: bootTime(), pid, nonce: handle.nonce,
-      startedAt: Date.now(), url: startUrl, release: SERVICE_RELEASE, runtime: launcher.kind, log: paths.log,
+      startedAt: Date.now(), url: startUrl, release, runtime: launcher.kind, log: paths.log,
       storeStamp: storeStamp(dataDirOf(runEnv, paths.dir)),
       ...(uvx ? {} : { runtimeCommand: launcher.command }),
       ...(pid === null ? {} : processIdentity(pid)),
@@ -1266,7 +1334,7 @@ function startService(settings, local, { env, log, spawnFn, platform, bundleFrom
     if (child && Number.isInteger(child.pid)) abort(child.pid);
     removeLock(paths.lock, handle.nonce);
     log?.warnOnce?.('autostart-spawn', { code: error?.code });
-    return { state: 'failed' };
+    return change ? { state: 'failed', code: error?.code } : { state: 'failed' };
   } finally {
     if (fd !== null) try { fs.closeSync(fd); } catch { /* closed */ }
   }
@@ -1301,10 +1369,14 @@ function groupAlive(pid) {
  */
 export async function stopService(env = process.env, {
   waitMs = 15_000, runtime = bundledRuntime()?.python, release = SERVICE_RELEASE, deadline,
+  nonce,
 } = {}) {
   const paths = servicePaths(env);
   const state = serviceState(env, { checkCommand: false });
   if (!state.record) return { stopped: false, message: 'no started memory service is recorded (it was not started by a plugin, or it already stopped)' };
+  if (nonce && state.record.nonce !== nonce) {
+    return { stopped: false, message: 'The service changed.' };
+  }
   const pid = state.record.pid;
   if (!state.running) {
     removeLock(paths.lock, state.record.nonce);
@@ -1367,10 +1439,6 @@ async function stopProcess(pid, waitMs, since = null, shutdownDeadline = Infinit
   return !alive(pid);
 }
 
-// How long a replacement of one recorded instance is not asked for again
-// (a stop that failed is tried again after it).
-const REPLACE_AGAIN_MS = 10 * 60_000;
-
 /**
  * For a listener that does not answer the listener check (listener.mjs):
  * `older` when service.lock records a running service these plugins
@@ -1397,72 +1465,7 @@ function recordedHere(settings) {
   }
 }
 
-/**
- * The listener at the service URL does not answer the listener check
- * (listener.mjs): when it may be the service these plugins started from an
- * older release (service.lock records this URL, a release other than
- * SERVICE_RELEASE and a running pid), stop that instance in the background
- * and start the current release, once per instance. Quick: it never waits.
- * No token goes to the listener meanwhile; the next call finds the
- * current service, which proves itself.
- * @returns {{state: 'restarting'|'older'|'older-hand', pid?: number}}
- *   `older`: a running instance is recorded for this URL, but it cannot be
- *   replaced (automatic start is off, or it is the current release): `npx
- *   quotemem stop` stops it. `older-hand`: none is recorded (the user started
- *   the service another way): the user must stop it.
- */
-export function replaceOlder(settings, { env = process.env, log, spawnFn = spawnDetached, now = Date.now() } = {}) {
-  const local = settings?.localService;
-  const record = recordedHere(settings);
-  if (!record) return { state: 'older-hand' };
-  if (!local?.autostart) return { state: 'older' };
-  const paths = pathsIn(local.dir);
-  if (paused(paths.dir, null, { env, release: SERVICE_RELEASE })) return { state: 'older' };
-  if (!Number.isInteger(record.pid) || !Number.isFinite(record.startedAt)) return { state: 'older' };
-  if (record.release === SERVICE_RELEASE) return { state: 'older' };
-  const mark = `${paths.lock}.replacing`;
-  const marked = readJson(mark);
-  if (marked?.nonce === record.nonce && now >= marked.at && now - marked.at < REPLACE_AGAIN_MS) return { state: 'restarting', pid: record.pid };
-  if (!/^(node|bun)(\.exe)?$/i.test(path.basename(process.execPath))) return { state: 'older' };
-  try {
-    writeFileAtomic(mark, JSON.stringify({ nonce: record.nonce, pid: record.pid, at: now }), { flush: false });
-    // A URL QuoteMem chose (not QUOTEMEM_URL) restarts on the default address.
-    const restart = settings.urlSource && settings.urlSource !== 'env' ? DEFAULT_URL : settings.url;
-    const child = spawnFn(process.execPath, [fileURLToPath(import.meta.url), '--replace', paths.lock, String(record.nonce), String(record.pid), restart], { env, cwd: paths.dir, label: 'quotemem replace', log, mark: path.join(paths.dir, DIRECT_START_FILE) });
-    child.on?.('error', () => {});
-  } catch {
-    return { state: 'older' };
-  }
-  log?.warnOnce?.('autostart-replace');
-  return { state: 'restarting', pid: record.pid };
-}
-
-// The background replacement: stop the recorded instance (only the one asked
-// about, and only when its command line is the service's), then start the
-// current release for `url`.
-async function replaceRecorded(lock, nonce, pid, url) {
-  const dir = path.dirname(lock);
-  if (paused(dir, null, { release: SERVICE_RELEASE })) return;
-  const record = readJson(lock);
-  if (!record || record.nonce !== nonce || record.pid !== pid) return;
-  const line = commandLineOf(pid);
-  if (line === null || !isServiceCommand(line)) return;
-  if (!(await stopProcess(pid, 15_000, record.since ?? record.startedAt))) return;
-  removeLock(lock, nonce);
-  const env = process.env;
-  const local = localService(env, url);
-  if (local && path.resolve(local.dir) === path.resolve(path.dirname(lock))) ensureService({ url, localService: local, userId: env.QUOTEMEM_USER_ID || null }, { env });
-}
-
 // `node autostart.mjs --check-lock <lock> <nonce> <pid>`: the background check (Windows).
 if (process.argv[2] === '--check-lock' && process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   dropReusedLock(process.argv[3], process.argv[4], Number(process.argv[5]));
-}
-// `node autostart.mjs --replace <lock> <nonce> <pid> <url>`: replaceOlder's background step.
-if (process.argv[2] === '--replace' && process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const [, , , lock, nonce, pid, url] = process.argv;
-  replaceRecorded(lock, nonce, Number(pid), url).catch((error) => {
-    if (error.path) console.error(`Could not update ${error.path} (${error.code}).`);
-    process.exitCode = 1;
-  });
 }

@@ -13,7 +13,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import {
-  checkParents, fileBusy, removeFile, sleepMs, whileBusy, writableFolder,
+  checkParents, fileBusy, readOwn, removeFile, sleepMs, whileBusy, writableFolder,
 } from './files.mjs';
 import { ownerGone, ownerRecord, processIdentity } from './proc.mjs';
 
@@ -178,9 +178,32 @@ export function createPrivateRecord(file, data) {
   flushFolder(dir);
 }
 
+// Windows can refuse for seconds to replace a file that it still lets be read and written (a
+// virus scanner looks at it). The new text goes in with one write, with spaces up to the old
+// length, so that a reader never sees the end of the old text after it. False when it cannot.
+function writeOver(file, text, busyMs) {
+  try {
+    if (!fs.lstatSync(file).isFile()) return false;
+    const fd = whileBusy(() => fs.openSync(file, 'r+'), { busyMs });
+    try {
+      const bytes = Buffer.from(text);
+      const rest = Math.max(0, fs.fstatSync(fd).size - bytes.length);
+      writeAll(fd, Buffer.concat([bytes, Buffer.alloc(rest, ' ')]), fs.writeSync);
+      if (rest) fs.ftruncateSync(fd, bytes.length);
+    } finally {
+      fs.closeSync(fd);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Flush a complete file before publishing its name. A rename alone can survive
- * a Windows stop with zeroed bytes. Only transient marks opt out of the flush.
+ * a Windows stop with zeroed bytes. Only transient marks opt out of the flush;
+ * where Windows does not let one be replaced, it is written in place, for which
+ * a file still held is tried for `busyMs`.
  * Files are private unless the caller supplies the exact mode to retain.
  */
 export function writeFileAtomic(file, text, { busyMs, mode, flush = true } = {}) {
@@ -195,9 +218,10 @@ export function writeFileAtomic(file, text, { busyMs, mode, flush = true } = {})
     } finally {
       fs.closeSync(fd);
     }
-    renameOver(tmp, file, { busyMs });
+    renameOver(tmp, file);
   } catch (error) {
     try { removeFile(tmp); } catch { /* none */ }
+    if (!flush && process.platform === 'win32' && fileBusy(error) && writeOver(file, text, busyMs)) return;
     if (error.path === tmp) error.path = file;
     throw error;
   }
@@ -211,7 +235,7 @@ const STATE_KEY_WAIT_MS = STATE_KEY_STALE_MS + 1000;
 
 function readStateKey(file) {
   try {
-    return whileBusy(() => fs.readFileSync(file));
+    return readOwn(file);
   } catch (error) {
     if (error?.code === 'ENOENT') return null;
     throw error;
@@ -288,7 +312,7 @@ function replaceStateKey(file) {
 export function readJson(file, { busyThrows = false } = {}) {
   let text;
   try {
-    text = whileBusy(() => fs.readFileSync(file, 'utf8'));
+    text = readOwn(file, 'utf8');
   } catch (error) {
     if (busyThrows && fileBusy(error)) throw error;
     return null;

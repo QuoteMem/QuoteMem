@@ -3,7 +3,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { removeDirectory, removeFile, writableFolder } from './files.mjs';
+import { fileBusy, removeDirectory, removeFile, writableFolder } from './files.mjs';
 import { noRoom } from './format.mjs';
 import { sameService } from './listener.mjs';
 import { readJson, writeFileAtomic } from './lock.mjs';
@@ -12,15 +12,21 @@ import { homeDir, hostName, ownerGone, ownerRecord } from './proc.mjs';
 const GATEWAYS = 'gateways';
 const USER_SCOPE = 'user-scope.json';
 const USER_SCOPE_KEEP_MS = 7 * 86_400_000;
-const FOLDER_PARTS = ['queue', 'sessions', 'owners', 'workers', 'quotemem.log', GATEWAYS];
-const holdsState = (dir) => FOLDER_PARTS.some((part) => fs.existsSync(path.join(dir, part)));
+const FOLDER_PARTS = ['queue', 'sessions', 'owners', 'workers', 'idle', 'quotemem.log', GATEWAYS];
 
-export function namesIn(dir) {
-  try { return fs.readdirSync(dir); } catch { return []; }
+export function namesIn(dir, { strict = false } = {}) {
+  try { return fs.readdirSync(dir); } catch (error) {
+    if (strict && error.code !== 'ENOENT') throw error;
+    return [];
+  }
 }
 
-/** List an external state folder without keeping its contents in the home folder. */
-export function listStateFolder(env, dir) {
+/**
+ * List an external state folder without keeping its contents in the home folder.
+ * @param {{busyThrows?: boolean}} options - `busyThrows`: a file another process holds then
+ *   throws, so false says that the folder cannot be listed.
+ */
+export function listStateFolder(env, dir, { busyThrows = false } = {}) {
   try {
     const resolved = path.resolve(dir);
     const root = path.join(homeDir(env ?? {}), '.quotemem');
@@ -31,36 +37,48 @@ export function listStateFolder(env, dir) {
     const file = path.join(root, 'folders', `${key}.json`);
     if (!fs.existsSync(file)) writeFileAtomic(file, JSON.stringify({ version: 1, dir: resolved }));
     return true;
-  } catch {
+  } catch (error) {
+    if (busyThrows && fileBusy(error)) throw error;
     return false;
   }
 }
 
 /** The standard plugin folders and state folders hooks have explicitly listed. */
-export function stateFolders(own, env) {
+export function stateFolders(own, env, { strict = false } = {}) {
   const dirs = new Set([own]);
   const add = (dir) => {
-    if (holdsState(dir)) dirs.add(path.resolve(dir));
+    if (strict && !fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory()) return;
+    const exists = (file) => strict
+      ? fs.lstatSync(file, { throwIfNoEntry: false }) : fs.existsSync(file);
+    if (FOLDER_PARTS.some((part) => exists(path.join(dir, part)))) dirs.add(path.resolve(dir));
   };
   const named = String(env?.QUOTEMEM_STATE_DIR ?? '').trim();
   if (named) dirs.add(path.resolve(named));
   const home = homeDir(env ?? {});
   const root = path.join(home, '.quotemem');
-  for (const name of namesIn(root)) add(path.join(root, name));
+  for (const name of namesIn(root, { strict })) add(path.join(root, name));
   const codex = String(env?.CODEX_HOME ?? '').trim();
   add(path.join(codex ? path.resolve(codex) : path.join(home, '.codex'), 'quotemem'));
   const claude = String(env?.CLAUDE_CONFIG_DIR ?? '').trim();
   const bases = new Set([path.join(home, '.claude'), ...(claude ? [path.resolve(claude)] : [])]);
   for (const base of bases) {
     const data = path.join(base, 'plugins', 'data');
-    for (const name of namesIn(data)) add(path.join(data, name, 'state'));
+    for (const name of namesIn(data, { strict })) {
+      const plugin = path.join(data, name);
+      if (!strict || fs.statSync(plugin, { throwIfNoEntry: false })?.isDirectory()) {
+        add(path.join(plugin, 'state'));
+      }
+    }
   }
   const listed = path.join(root, 'folders');
-  for (const name of namesIn(listed)) {
+  for (const name of namesIn(listed, { strict })) {
     if (name.length !== 21 || !name.endsWith('.json')
         || ![...name.slice(0, 16)].every((character) => '0123456789abcdef'.includes(character))) continue;
-    const dir = readJson(path.join(listed, name))?.dir;
+    const file = path.join(listed, name);
+    if (strict && !fs.lstatSync(file).isFile()) throw new Error('Invalid state folder record');
+    const dir = readJson(file)?.dir;
     if (typeof dir === 'string' && path.isAbsolute(dir)) add(dir);
+    else if (strict) throw new Error('Unreadable state folder record');
   }
   // Count each queue once. Keep the original paths for callers that refuse to remove
   // files through a link.

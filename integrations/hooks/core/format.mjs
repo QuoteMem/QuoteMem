@@ -818,13 +818,10 @@ export const UNKEPT_HEADER = '[QuoteMem: not saved]';
 export const SETUP_HEADER = '[QuoteMem: memory service not running]';
 /** The header of the note for a service that runs but gets no token: it does not prove it holds the token. */
 export const MEMORY_OFF_HEADER = '[QuoteMem: memory is off]';
-/** The header of the note for an older service the plugins are replacing. */
-const RESTARTING_HEADER = '[QuoteMem: memory service restarting]';
-
 /** The header of the setup note for an autostart state (autostart.mjs setupNote). */
 export function setupHeader(state) {
   if (state === 'older' || state === 'older-hand' || state === 'listener') return MEMORY_OFF_HEADER;
-  return state === 'restarting' ? RESTARTING_HEADER : SETUP_HEADER;
+  return SETUP_HEADER;
 }
 
 /**
@@ -1008,6 +1005,23 @@ export function chatForgetText(items, { keepsTranscript = false } = {}) {
   return incomplete ? [note, incomplete, ...unread] : [note, ...unread];
 }
 
+/** A context's notes, and the one recall block that ends it ('' without one). */
+function splitRecall(text) {
+  const at = text.indexOf(RECALL_HEADER);
+  return at >= 0 ? [text.slice(0, at), text.slice(at)] : [text, ''];
+}
+
+/**
+ * `notices` joined to a prompt's context: after a forget note, which stays
+ * first, else before the context, and always before the recall block.
+ */
+export function withNotices(text, notices) {
+  const [notes, recall] = splitRecall(text ?? '');
+  const own = notes.trim();
+  const parts = own.startsWith(FORGET_HEADER) ? [own, ...notices, recall] : [...notices, own, recall];
+  return parts.filter(Boolean).join('\n\n') || null;
+}
+
 /**
  * Context for the model cut to `maxChars` without cutting inside a block.
  * The text is notes (each starting with a `[QuoteMem: …]` header), then at
@@ -1021,9 +1035,9 @@ export function chatForgetText(items, { keepsTranscript = false } = {}) {
 export function fitContext(text, maxChars) {
   if (!text) return null;
   if (text.length <= maxChars) return text;
-  const at = text.indexOf(RECALL_HEADER);
-  const recall = at >= 0 ? text.slice(at).trim() : '';
-  const notes = (at >= 0 ? text.slice(0, at) : text).split(/(?=^\[QuoteMem: )/m).map((note) => note.trim()).filter(Boolean);
+  const [before, block] = splitRecall(text);
+  const recall = block.trim();
+  const notes = before.split(/(?=^\[QuoteMem: )/m).map((note) => note.trim()).filter(Boolean);
   const kept = recall && recall.length <= maxChars ? [recall] : [];
   let used = kept.length > 0 ? recall.length : -1;
   for (let i = notes.length - 1; i >= 0; i -= 1) {

@@ -50,7 +50,7 @@ export { CURSOR_CLI_CONTEXT_VERSION, CURSOR_CONTEXT_VERSION, cursorCliVersion, c
 export { CONVERSATION_MAX_BYTES, conversationTurns, cursorStampTime, lastAssistantReply, lastAssistantText, promptHead, readConversation, replyFromLines, replyFromSteps, turnReply, turnsFromLines } from './transcript.mjs';
 export {
   DEFAULT_PORT, SERVICE_RELEASE, capLog, dataDirOf, ensureService, isLoopbackUrl, localService,
-  readEnvFile, readServiceEnv, olderState, refused, replaceOlder, serviceEnvironment, servicePaths,
+  readEnvFile, readServiceEnv, olderState, refused, serviceEnvironment, servicePaths,
   serviceState, setupNote, stopService,
 } from './autostart.mjs';
 export { hookToolServer } from './tool-server.mjs';

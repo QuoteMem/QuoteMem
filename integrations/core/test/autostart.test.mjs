@@ -14,7 +14,7 @@ import { pathToFileURL } from 'node:url';
 
 import {
   CORE, DOWN_URL, HIT, ended, freePort, memoryLog, ownProcesses, sleep, stopChild, stopOwn,
-  shortHome, tempDir, waitFor,
+  sendersEnded, shortHome, tempDir, waitFor,
 } from './helpers.mjs';
 
 const auto = await import(pathToFileURL(path.join(CORE, 'autostart.mjs')).href);
@@ -999,7 +999,19 @@ test('plugins report an incompatible store and leave the waiting queue alone', a
     });
     assert.ok(hook.stdout.includes(STORE_REASON), hook.stdout + hook.stderr);
   }
+  // Each hook started a sender, which asks for the service too.
+  await sendersEnded(env);
   assert.equal(starts(box).length, 1);
+  // A stale refusal by an older copy cannot defer a start of the newer release.
+  const older = { ...record, release: '0.6.8', startedAt: Date.now() };
+  fs.writeFileSync(paths.lock, JSON.stringify(older), { mode: 0o600 });
+  assert.equal(auto.storeRefusal(settings.localService, env), null);
+  auto.resetAutostartMemo();
+  assert.equal(auto.ensureService(settings, {
+    env, spawnFn: () => ({ pid: freePid() }),
+  }).state, 'started');
+  fs.writeFileSync(paths.lock, JSON.stringify(record), { mode: 0o600 });
+  auto.resetAutostartMemo();
   fs.renameSync(db, db + '-old');
   fs.writeFileSync(db, 'new');
   assert.equal(auto.startFailure(env), null);
@@ -1219,45 +1231,13 @@ function killTree(child) {
   else try { process.kill(-child.pid, 'SIGKILL'); } catch { stopChild(child); }
 }
 
-test('after an upgrade, an older service the plugins started is replaced once; it gets no token and no content meanwhile', async () => {
-  const seen = path.join(root, `seen-up-${Date.now()}.jsonl`);
-  const box = sandbox({ serviceEnv: { STUB_SEEN: seen, STUB_HOLD: 1 } });
-  const port = await freePort();
-  const env = envOf(box, port);
-  const old = await olderService(box, port, seen, '0.3.1');
-  // The first call after the upgrade: no token and no memory data are sent; the old one is replaced in the background.
-  const first = await caller(env);
-  assert.equal(first.error, 'ELISTENER', JSON.stringify(first));
-  assert.equal(first.autostart, 'restarting');
-  const again = await caller(env);
-  assert.ok(again.error, `no request goes before the current service answers: ${JSON.stringify(again)}`);
-  await releaseStub(box, port);
-  const answer = await caller(env);
-  assert.equal(answer.status, 200, JSON.stringify(answer));
-  await waitFor(() => ended(old), LAUNCH_MS, 'the older service to stop');
-  const toOld = seenBy(seen, 'old');
-  assert.ok(toOld.length >= 1 && toOld.every((r) => ['/agent/listener', '/health'].includes(r.url) && !r.auth && r.body === 0), JSON.stringify(toOld));
-  const recorded = starts(box);
-  assert.deepEqual(recorded.at(-1).args, ['--from', `quotemem==${auto.SERVICE_RELEASE}`, 'quotemem', 'serve', '--port', String(port)]);
-  // The starter records the release in service.lock once its start has
-  // returned (on Windows once PowerShell has exited): the new service may
-  // answer a moment before that.
-  const lockFile = path.join(box.home, '.quotemem', 'service.lock');
-  const lockRelease = () => { try { return JSON.parse(fs.readFileSync(lockFile, 'utf8')).release; } catch { return undefined; } };
-  await waitFor(() => lockRelease() !== undefined, LAUNCH_MS, 'the starter to record the release in service.lock');
-  assert.equal(lockRelease(), auto.SERVICE_RELEASE);
-  // One replacement per recorded instance.
-  assert.equal(recorded.length, 2, JSON.stringify(recorded));
-  await auto.stopService({ HOME: box.home, USERPROFILE: box.home });
-});
-
 test('an older service the plugins cannot replace: no token and no memory data are sent, the prompt does not wait, the user is told once per session', async () => {
   const seen = path.join(root, `seen-old-${Date.now()}.jsonl`);
   const box = sandbox();
   const port = await freePort();
   const env = envOf(box, port);
-  // Started by hand (no lock), and one recorded with the current release itself: a restart would change nothing.
-  for (const release of [null, auto.SERVICE_RELEASE]) {
+  // No lock, a recorded old release and a current one all need proof.
+  for (const release of [null, '0.3.1', auto.SERVICE_RELEASE]) {
     const old = await olderService(box, port, seen, release);
     const saved = { PATH: process.env.PATH, HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
     Object.assign(process.env, { PATH: env.PATH, HOME: box.home, USERPROFILE: box.home });

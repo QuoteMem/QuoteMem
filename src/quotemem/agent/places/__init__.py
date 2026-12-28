@@ -8,7 +8,6 @@ import shutil
 import sys
 import threading
 import time
-from collections.abc import Callable
 from contextlib import ExitStack, suppress
 from enum import StrEnum
 from functools import partial
@@ -94,19 +93,6 @@ def failure_code(error: Exception) -> str:
 
 def _is_digest(name: str) -> bool:
     return len(name) == 64 and all(c in "0123456789abcdef" for c in name)
-
-
-def retry_sharing(operation: Callable[[], object]) -> None:
-    """Give a Windows reader or scanner a moment to release a handle before giving up."""
-    for delay in (0.025, 0.05, 0.1, 0.2, 0.4):
-        try:
-            operation()
-            return
-        except OSError as error:
-            if getattr(error, "winerror", None) not in (5, 32, 33):
-                raise
-            time.sleep(delay)
-    operation()
 
 
 class Place:
@@ -242,7 +228,7 @@ class Place:
         for path in (retired, self.stage):
             if path.exists():
                 fs.validate_private_path(path, directory=True)
-                retry_sharing(partial(shutil.rmtree, path))
+                fs.retry_sharing(partial(shutil.rmtree, path))
 
     def _clean(self, *, keep: Path | None = None) -> None:
         """Unpublish by rename before deleting the first file."""
@@ -257,8 +243,8 @@ class Place:
                 path.unlink()
             else:
                 fs.validate_private_path(path, directory=True)
-                retry_sharing(partial(path.rename, retired))
-                retry_sharing(partial(shutil.rmtree, retired))
+                fs.retry_sharing(partial(path.rename, retired))
+                fs.retry_sharing(partial(shutil.rmtree, retired))
 
     def _transfer(self, local: Path | None) -> None:
         self._discard_staging()
@@ -286,7 +272,7 @@ class Place:
             from .local import write_pin
 
             write_pin(self.stage, self.pack)
-        retry_sharing(partial(self.stage.rename, self.ready))
+        fs.retry_sharing(partial(self.stage.rename, self.ready))
         self._clean(keep=self.ready)
         self.status.unlink(missing_ok=True)
 
@@ -343,8 +329,8 @@ class Place:
                             clear_replies(self.folder.parent)
                     elif active and self._ready():
                         # Cancellation raced the final publication rename.
-                        retry_sharing(partial(self.ready.rename, self.folder / ".retired"))
-                        retry_sharing(partial(shutil.rmtree, self.folder / ".retired"))
+                        fs.retry_sharing(partial(self.ready.rename, self.folder / ".retired"))
+                        fs.retry_sharing(partial(shutil.rmtree, self.folder / ".retired"))
                     return self._row(State.READY if self._recover() else State.ABSENT)
                 if action != Action.INSTALL or (not self.pack.url and local is None):
                     raise PlaceRefusal(Failure.REFUSED)
@@ -356,7 +342,7 @@ class Place:
                     except (FileNotFoundError, PlaceRefusal):
                         # The current generation is incomplete. Keep old generations
                         # until the replacement has passed all of its checks.
-                        retry_sharing(partial(self.ready.rename, self.folder / ".retired"))
+                        fs.retry_sharing(partial(self.ready.rename, self.folder / ".retired"))
                     else:
                         self._clean(keep=self.ready)
                         return current

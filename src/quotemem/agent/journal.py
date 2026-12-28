@@ -147,34 +147,16 @@ def running_release() -> str:
 
 
 def require_release(header: JournalHeaderV1) -> None:
-    """Refuse a journal another QuoteMem release wrote, before anything is written.
-
-    Every journal version (1, 2 and 3) records the release that wrote it in ``aml_version``,
-    so the release decides alone, by exact equality with `running_release`. A rebuild replays
-    a journal through the running code, so one of another release would carry that release's
-    records (such as its session ids) into this one's store. When both have the same store
-    contract, this release opens the folder the journal came from, or one the release that
-    wrote it rebuilds from it. Earlier releases hide what was kept (``kept_secrets``) in a
-    rebuild that does not say ``--privacy-data keep``.
+    """Only the writer knows how to replay its journal, including withheld ordinals.
 
     Raises:
         QuoteMemError: ``schema_invalid`` naming the release that wrote the journal.
     """
-    running, wrote = running_release(), header.aml_version
-    if wrote != running:
-        kept = (f" The old folder kept privacy data: to keep it, add `--privacy-data keep` to the "
-                f"rebuild. Without it, QuoteMem {wrote} may leave that data out."
-                if header.kept_secrets else "")
-        raise QuoteMemError("schema_invalid", (
-            f"This journal was written by QuoteMem {wrote}, and this is QuoteMem {running}. "
-            "A rebuild replays a journal of the same release only. Leave the journal as it is. "
-            f"If QuoteMem {running} opens the folders of {wrote} (see `Start fresh` in "
-            f"docs/service.md), start it on the folder the journal came from. If that folder is "
-            f"gone, rebuild the journal with QuoteMem {wrote} into a new folder and start "
-            f"QuoteMem {running} on that one.{kept} If QuoteMem {running} does not open them, "
-            "it starts with a new, empty folder: pass `--data-dir <new data dir>`. Then bring "
-            "your agent histories back with `quotemem import <host>`. What you asked QuoteMem "
-            "to forget is not carried over: ask again after the import."))
+    if header.aml_version != running_release():
+        keep = " with `--privacy-data keep` to retain privacy data" if header.kept_secrets else ""
+        raise QuoteMemError(
+            "schema_invalid",
+            f"Use QuoteMem {header.aml_version} to rebuild this journal{keep}.")
 
 
 class _Record(StrictModel):

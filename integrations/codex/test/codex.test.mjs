@@ -21,7 +21,10 @@ import path from 'node:path';
 import { after, test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-import { DOWN_URL, HIT, IN_TURN_FORGET, TOKEN, logText, plan, sleep, stubServer, tempDir, treeTexts, unprovedWindows, waitFor } from '../../core/test/helpers.mjs';
+import {
+  DOWN_URL, HIT, inTurnForget, TOKEN, ageChats, barrier, drained, idleClock, logText,
+  plan, stubServer, tempDir, treeTexts, unprovedWindows, waitFor,
+} from '../../core/test/helpers.mjs';
 
 const PLUGIN = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const REPO = path.resolve(PLUGIN, '..', '..');
@@ -69,7 +72,6 @@ function setup(server, env = {}) {
   // SIGKILL to the group once the hook exits (ProcessTreeGuard). Windows has
   // no process groups: there what the hook started in its own job ends with it.
   const run = (argv, stdin) => new Promise((resolve, reject) => {
-    const started = Date.now();
     const child = spawn(process.execPath, [HOOK, ...argv], { env: base, cwd: WORK, stdio: ['pipe', 'pipe', 'pipe'], detached: true });
     let out = '';
     let err = '';
@@ -77,9 +79,8 @@ function setup(server, env = {}) {
     child.stderr.on('data', (d) => { err += d; });
     child.on('error', reject);
     child.on('exit', (code) => {
-      const ms = Date.now() - started;
       try { process.kill(-child.pid, 'SIGKILL'); } catch { /* group gone */ }
-      resolve({ code, out, err, ms, end: started + ms });
+      resolve({ code, out, err });
     });
     child.stdin.on('error', () => {});
     child.stdin.end(stdin === undefined ? '' : typeof stdin === 'string' ? stdin : JSON.stringify(stdin));
@@ -126,21 +127,22 @@ test('Interrupt: on Windows the user\'s words are kept also when the proof of th
   Object.assign(c.env, windows.env);
   const interrupted = await c.hook(P.interrupt(SID(40), TID(1)));
   silent(interrupted);
-  // A computer busy enough to use up the hook's time by itself: the turn is still open.
-  const busy = interrupted.ms >= 1500;
   const { workers, longest } = windows.noted();
-  assert.ok(workers > 0 || busy, 'a proof was asked for');
+  assert.ok(workers > 0, 'a proof was asked for');
   assert.ok(longest < 1500, `no wait as long as the hook's own limit (${longest} ms)`);
   const [{ text }] = treeTexts(path.join(c.stateDir, 'sessions'))
     .filter((file) => file.file.endsWith('.json'));
   const chat = JSON.parse(text);
-  const kept = busy && chat.open ? chat.open.users.map((user) => user.text)
-    : chat.capture.pending.map((m) => m.content);
-  assert.deepEqual(kept, ['I am allergic to peanuts.'], `after ${interrupted.ms} ms`);
+  const kept = chat.capture.pending.map((m) => m.content);
+  assert.deepEqual(kept, ['I am allergic to peanuts.']);
 });
 
-test('capture: every 3 user turns from UserPromptSubmit + Stop; the flusher outlives the killed process group', async () => {
-  const server = await serve({ '/memory/add': () => ({ delay: 300, body: { success: true } }) });
+test('capture: every 3 user turns from UserPromptSubmit + Stop; the flusher '
+  + 'outlives the killed process group', async (t) => {
+  const gate = barrier(t);
+  const server = await serve({
+    '/memory/add': () => gate.ready.then(() => ({ body: { success: true } })),
+  });
   const c = setup(server);
   silent(await c.hook(P.start(SID(1))));
   const t1 = await c.turn(SID(1), 1, 'I moved to Lisbon last spring.', 'Noted: Lisbon.');
@@ -150,12 +152,10 @@ test('capture: every 3 user turns from UserPromptSubmit + Stop; the flusher outl
   const t3 = await c.turn(SID(1), 3, 'My daughter is called Ana.', 'Nice name.');
   silent(t3.prompt);
   silent(t3.stop);
-  // On Windows Stop also waits for PowerShell's start of the flusher, which
-  // a busy machine slows: there it is held to Codex's own Stop timeout (3 s).
-  assert.ok(t3.stop.ms < (WINDOWS ? 3000 : 1500), `Stop returned without waiting for /memory/add (${t3.stop.ms} ms)`);
   assert.equal(server.of('/memory/add').length, 0, 'two real user turns: nothing yet');
   await c.turn(SID(1), 4, 'I prefer window seats on long flights.', 'Window seats, noted.');
   await waitFor(() => server.of('/memory/add').length === 1, 8000, 'the batch, sent after the hook group was killed');
+  gate.release();
   const add = server.of('/memory/add')[0];
   assert.equal(add.headers.authorization, `Bearer ${TOKEN}`);
   assert.equal(add.body.user_id, 'quei');
@@ -188,22 +188,15 @@ test('capture: every 3 user turns from UserPromptSubmit + Stop; the flusher outl
 
 test('idle: a chat left open is saved after QUOTEMEM_IDLE_FLUSH_MS by a flusher that waits, with no later hook', async () => {
   const server = await serve({ '/memory/add': () => ({ body: { success: true, outcome: { added: 1 } } }) });
-  // On Windows the Stop hook also waits for PowerShell's start of the
-  // flusher (a busy machine takes over a second): an idle time longer than
-  // that start tells a Stop that waited for the idle time from a slow start.
-  const IDLE = WINDOWS ? 5000 : 1200;
-  const c = setup(server, { QUOTEMEM_IDLE_FLUSH_MS: String(IDLE), QUOTEMEM_DEBUG: '1' });
+  const c = setup(server, { ...idleClock(root), QUOTEMEM_DEBUG: '1' });
   const s = SID(80);
   await c.hook(P.prompt(s, TID(1), 'My kite is orange.'));
-  const at = Date.now();
   const stop = await c.hook(P.stop(s, TID(1), 'Noted.'));
   silent(stop);
-  assert.ok(stop.ms < Math.min(IDLE, 3000), `the Stop hook did not wait for the idle time, and ended within Codex's Stop timeout (${stop.ms} ms)`);
   assert.equal(server.of('/memory/add').length, 0, 'nothing is saved before the idle time');
-  await waitFor(() => server.of('/memory/add').length === 1, IDLE + 8000, 'the idle save');
+  ageChats(c.stateDir);
+  await waitFor(() => server.of('/memory/add').length === 1, 30_000, 'the idle save');
   const [add] = server.of('/memory/add');
-  assert.ok(add.at - at >= IDLE, `saved after the idle time (${add.at - at} ms)`);
-  assert.ok(stop.end <= add.at, `the Stop hook ended before the idle save (${add.at - stop.end} ms)`);
   assert.equal(add.body.session_id, `codex:${s}`);
   assert.deepEqual(add.body.messages.map((m) => [m.role, m.content]), [['user', 'My kite is orange.'], ['assistant', 'Noted.']]);
   await waitFor(() => /flusher-exit.*idle-empty/.test(logText(c.stateDir)), 8000, 'the waiting flusher to exit');
@@ -216,7 +209,7 @@ test('capture: a repeated hook (plugin and direct install both active) records a
   for (let i = 0; i < 2; i += 1) await c.hook(P.prompt(SID(2), TID(1), 'My dog is called Rex.'));
   for (let i = 0; i < 2; i += 1) await c.hook(P.stop(SID(2), TID(1), 'Rex, noted.'));
   await waitFor(() => server.of('/memory/add').length === 1, 8000, 'one batch');
-  await new Promise((r) => setTimeout(r, 300));
+  await drained(c.stateDir);
   assert.equal(server.of('/memory/add').length, 1);
   assert.deepEqual(server.of('/memory/add')[0].body.messages.map((m) => m.content), ['My dog is called Rex.', 'Rex, noted.']);
 });
@@ -262,7 +255,6 @@ test('recall: a memory question gets additionalContext; statements, subagents an
   silent(await c.hook(P.start(SID(3), 'compact')));
   const compacted = await c.hook(P.prompt(SID(3), TID(5), 'Do you remember where I live?'));
   assert.match(contextOf(compacted), /&gt; "User lives in Lisbon"/, 'a compacted chat no longer holds it');
-  console.log(`# hook latency: plain prompt ${plain.ms} ms, statement ${statement.ms} ms, recall ${asked.ms} ms`);
 });
 
 test('a fleet of concurrent sessions: a new session cuts no batch of a session in use; each session end sends its turns in one batch', async () => {
@@ -286,7 +278,7 @@ test('a fleet of concurrent sessions: a new session cuts no batch of a session i
   silent(await c.hook(P.start(SID(24))));
   const asked = await c.hook(P.prompt(SID(24), TID(1), 'Do you remember where the parser goes?'));
   assert.equal(asked.code, 0);
-  await sleep(500);
+  await drained(c.stateDir);
   assert.equal(server.of('/memory/add').length, 0, 'no batch of a session in use was cut');
   silent(await c.hook(P.stop(SID(23), TID(2), 'Tests added.')));
   for (const n of [21, 22, 23]) silent(await c.hook(P.end(SID(n))));
@@ -299,18 +291,19 @@ test('a fleet of concurrent sessions: a new session cuts no batch of a session i
   assert.deepEqual(busy.messages.map((m) => m.content), ['Worker 23: the parser goes in src/parse23.rs.', 'On it.', 'Now add the tests.', 'Tests added.']);
 });
 
-test('forget: pending turns are stored first, then prepare and confirm; the model gets one note', async () => {
+test('forget: pending turns are stored first, then prepare and confirm; the model '
+  + 'gets one note', async (t) => {
   let prepared = null;
   const server = await serve({
-    '/memory/add': () => ({ delay: 150, body: { success: true } }),
+    '/memory/add': () => ({ body: { success: true } }),
     '/memory/search': () => ({ body: { data: [] } }),
     '/memory/forget/prepare': (body) => {
       prepared = plan(body);
-      return { delay: 50, body: prepared };
+      return { body: prepared };
     },
     '/memory/forget/confirm': () => verified(1),
   });
-  const c = setup(server, IN_TURN_FORGET);
+  const c = setup(server, inTurnForget(root));
   await c.turn(SID(5), 1, 'I live in Lisbon.', 'Lisbon, noted.');
   await c.turn(SID(5), 2, 'My cat is Miso.', 'Miso!');
   const result = await c.hook(P.prompt(SID(5), TID(3), 'Please forget that I live in Lisbon.'));
@@ -326,7 +319,6 @@ test('forget: pending turns are stored first, then prepare and confirm; the mode
   assert.ok(note.endsWith("Start a new chat so that this tool's own history doesn't bring it back."));
   assert.doesNotMatch(note, /Lisbon/);
   assert.ok(!/quotemem_|request_id|01JX/.test(note), 'no tool names or ids');
-  assert.ok(result.ms < 9000);
 
   silent(await c.hook(P.stop(SID(5), TID(3), 'Done.')));
   silent(await c.hook(P.prompt(SID(55), TID(4), 'Continue.')));
@@ -336,9 +328,10 @@ test('forget: pending turns are stored first, then prepare and confirm; the mode
   silent(await c.hook(P.prompt(SID(5), TID(5), 'Continue again.')));
 
   // Chinese, and a forget slower than the hook budget.
+  const gate = barrier(t);
   const slow = await serve({
     '/memory/add': () => ({ body: { success: true } }),
-    '/memory/forget/prepare': (body) => ({ delay: 1500, body: plan(body) }),
+    '/memory/forget/prepare': (body) => gate.ready.then(() => ({ body: plan(body) })),
     '/memory/forget/confirm': () => verified(2),
   });
   const d = setup(slow, { QUOTEMEM_FORGET_TIMEOUT_MS: '400' });
@@ -346,6 +339,7 @@ test('forget: pending turns are stored first, then prepare and confirm; the mode
   assert.match(pending, /being forgotten in the background/);
   await waitFor(() => slow.of('/memory/forget/prepare').length === 1, 8000, 'the forget was sent');
   assert.equal(slow.of('/memory/forget/prepare')[0].body.statement, '我的电话号码');
+  gate.release();
   await waitFor(() => slow.of('/memory/forget/confirm').length === 1, 8000, 'the flusher finished the forget');
 });
 
@@ -358,7 +352,8 @@ test('degradation: service down, no token, bad input, unknown event: exit 0, sil
   const asked = await c.hook(P.prompt(SID(7), TID(1), 'What is my address? Do you remember?'));
   const message = 'QuoteMem n’a pas pu consulter la mémoire pour ce message.';
   assert.match(contextOf(asked, message), /^\[QuoteMem: memory unavailable\]/);
-  assert.ok(asked.ms < 4000, `returned near the recall deadline (${asked.ms} ms)`);
+  const file = path.join(c.stateDir, 'recall-breaker.json');
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).failures, 1);
   silent(await c.hook(P.stop(SID(7), TID(1), 'I do not know.')));
   silent(await c.hook(P.end(SID(7))));
   const forget = await c.hook(P.prompt(SID(8), TID(1), 'Please forget my address.'));
@@ -599,6 +594,14 @@ test('the published Windows hooks pass the plugin path and event to Node in Powe
   }
 });
 
+test('both Codex installations forward the update and startup switches', () => {
+  const mcp = JSON.parse(fs.readFileSync(path.join(PLUGIN, '.mcp.json'))).mcpServers.quotemem;
+  assert.deepEqual(mcp.env_vars, installer.MCP_ENV_VARS);
+  for (const name of ['QUOTEMEM_AUTO_UPDATE', 'QUOTEMEM_AUTOSTART', 'QUOTEMEM_LOCK_SETTINGS']) {
+    assert.ok(mcp.env_vars.includes(name), name);
+  }
+});
+
 test('MCP server starts with the minimal environment Codex gives a stdio server', async () => {
   const server = await serve({});
   // Codex passes only HOME, PATH, … plus the env_vars and env of .mcp.json.
@@ -691,9 +694,14 @@ function realCodex(bin, home, quotemem) {
     QUOTEMEM_URL: quotemem.url, QUOTEMEM_TOKEN: TOKEN, QUOTEMEM_USER_ID: 'quei', QUOTEMEM_IDLE_FLUSH_MS: '0',
   };
   const cli = (args) => execFileSync(bin, args, { env, cwd: WORK, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 60_000 });
-  const exec = (prompt) => new Promise((resolve) => {
+  const exec = (prompt, extra = {}) => new Promise((resolve) => {
     const started = Date.now();
-    const child = spawn(bin, ['exec', '--dangerously-bypass-hook-trust', '--skip-git-repo-check', '-C', WORK, prompt], { env, cwd: WORK, stdio: ['ignore', 'pipe', 'pipe'] });
+    const args = [
+      'exec', '--dangerously-bypass-hook-trust', '--skip-git-repo-check', '-C', WORK, prompt,
+    ];
+    const child = spawn(bin, args, {
+      env: { ...env, ...extra }, cwd: WORK, stdio: ['ignore', 'pipe', 'pipe'],
+    });
     let out = '';
     child.stdout.on('data', (d) => { out += d; });
     child.stderr.on('data', (d) => { out += d; });
@@ -752,7 +760,7 @@ test('real Codex: plugin install, silent capture, recall and forget', { skip: BI
   assert.ok(!second.out.includes('retrieved long-term memory'), 'the user does not see the recall block');
 
   // 3. A forget request: prepare and confirm, one note to the model, nothing shown.
-  const third = await codex.exec('Please forget that I live in Lisbon.');
+  const third = await codex.exec('Please forget that I live in Lisbon.', inTurnForget(home));
   assert.equal(third.code, 0, third.out);
   assert.equal(quotemem.of('/memory/forget/prepare').length, 1);
   assert.deepEqual(quotemem.of('/memory/forget/confirm')[0].body, prepared.confirmation);

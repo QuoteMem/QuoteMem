@@ -27,15 +27,15 @@
 import { isUtf8 } from 'node:buffer';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 
 import { checkParents, removeFile } from './core/files.mjs';
+import { installedPath, isCommand, loadEntry } from './core/entry.mjs';
 import { writeFileAtomic } from './core/lock.mjs';
 import { homeDir } from './core/proc.mjs';
 import { inlineStrings, statements } from './toml.mjs';
 
-export const HOOK_PATH = fileURLToPath(new URL('./hook.mjs', import.meta.url));
-export const SERVER_PATH = fileURLToPath(new URL('./server.mjs', import.meta.url));
+export const HOOK_PATH = installedPath(import.meta.url, new URL('./hook.mjs', import.meta.url));
+export const SERVER_PATH = installedPath(import.meta.url, new URL('./server.mjs', import.meta.url));
 export const EVENTS = { SessionStart: 3, UserPromptSubmit: 15, Stop: 3, Interrupt: 2, SessionEnd: 3 };
 // What Codex forwards from its environment to the MCP server (it starts stdio
 // servers with a minimal one): the same settings the hooks read, including
@@ -43,7 +43,9 @@ export const EVENTS = { SessionStart: 3, UserPromptSubmit: 15, Stop: 3, Interrup
 // setup needs it.
 export const MCP_ENV_VARS = [
   'QUOTEMEM_URL', 'QUOTEMEM_TOKEN_FILE', 'QUOTEMEM_DATA_DIR', 'XDG_DATA_HOME', 'QUOTEMEM_HTTP_AUTH_MODE',
-  'QUOTEMEM_USER_ID', 'QUOTEMEM_TIMEOUT_MS', 'QUOTEMEM_CAPTURE_EVERY', 'QUOTEMEM_TOKEN', 'QUOTEMEM_HTTP_AUTH_SECRET',
+  'QUOTEMEM_USER_ID', 'QUOTEMEM_TIMEOUT_MS', 'QUOTEMEM_CAPTURE_EVERY',
+  'QUOTEMEM_AUTO_UPDATE', 'QUOTEMEM_AUTOSTART', 'QUOTEMEM_LOCK_SETTINGS',
+  'QUOTEMEM_TOKEN', 'QUOTEMEM_HTTP_AUTH_SECRET',
 ];
 const BEGIN = '# >>> quotemem (managed by integrations/codex/install.mjs; keep your own settings outside these lines)';
 const END = '# <<< quotemem';
@@ -470,7 +472,7 @@ function argValue(argv, name) {
   return i >= 0 && i + 1 < argv.length ? argv[i + 1] : null;
 }
 
-if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url))) {
+if (isCommand(import.meta.url) && !await loadEntry('codex/install.mjs', import.meta.url)) {
   const argv = process.argv.slice(2);
   if (argv.includes('--help') || argv.includes('-h')) {
     console.log('usage: node integrations/codex/install.mjs [--write] [--uninstall] [--notify] [--codex-home DIR] [--node PATH]');

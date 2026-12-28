@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { removeDirectory, removeFile, sleepMs } from './files.mjs';
+import { readOwn, removeDirectory, removeFile, sleepMs } from './files.mjs';
 
 // Windows passes every inheritable handle of a process to each process it
 // starts, whatever the new process's stdio is (Node's spawn always asks for
@@ -255,7 +255,7 @@ export function removeLaunchFile(file, { rm, wait, directory = false } = {}) {
 
 function readPid(file) {
   try {
-    const pid = Number.parseInt(fs.readFileSync(file, 'ascii').trim(), 10);
+    const pid = Number.parseInt(readOwn(file, 'ascii').trim(), 10);
     return Number.isInteger(pid) && pid > 0 ? pid : null;
   } catch {
     return null;
@@ -266,7 +266,7 @@ function readPid(file) {
 // cmd of WMI can still make the claim).
 function readLine(file, index, fallback) {
   try {
-    return fs.readFileSync(file, 'ascii').split(/\r?\n/)[index]?.trim() || fallback;
+    return readOwn(file, 'ascii').split(/\r?\n/)[index]?.trim() || fallback;
   } catch {
     return fallback;
   }
@@ -475,6 +475,10 @@ export function spawnDetachedAsync(command, args = [], options = {}) {
         if (self !== null) { try { process.kill(self); } catch { /* gone */ } }
         child.kill();
       }, HOOK_LAUNCH_TIMEOUT_MS);
+      if (options.wait === false) {
+        child.unref();
+        timer.unref();
+      }
       child.on('error', (error) => { clearTimeout(timer); resolve({ ran: false, why: error?.code ?? 'it could not run' }); });
       child.on('exit', (status) => { clearTimeout(timer); resolve({ ran: true, why: `it exited ${status}` }); });
     });
@@ -483,6 +487,7 @@ export function spawnDetachedAsync(command, args = [], options = {}) {
     while (readPid(launch.pidFile) === null && !fs.existsSync(launch.started) && Date.now() < end) await new Promise((resolve) => setTimeout(resolve, 25));
     return finishLaunch(launch, command, args, options, outcome.why);
   })();
+  if (options.wait === false) return task;
   pending.add(task);
   task.then(() => pending.delete(task), () => pending.delete(task));
   return task;

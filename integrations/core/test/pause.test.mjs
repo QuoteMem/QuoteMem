@@ -12,9 +12,12 @@ import { ensureService, resumeService, SERVICE_RELEASE } from '../autostart.mjs'
 import { buildJobs } from '../capture.mjs';
 import { DiskQueue, runFlusher, STOPPED_CAPTURE_AGE_MS, STOPPED_CAPTURE_BYTES } from '../diskqueue.mjs';
 import { checkHistoryAhead, requestHistory } from '../history.mjs';
+import { KEPT_FILE } from '../history-kept.mjs';
 import { HookMemory } from '../hooks.mjs';
-import { beginWorker, lifecycleDir, pauseEpoch, shutdownLifecycle } from '../lifecycle.mjs';
-import { writeFileAtomic } from '../lock.mjs';
+import {
+  beginWorker, lifecycleDir, lifecycleGate, pauseEpoch, shutdownLifecycle, watchWorker,
+} from '../lifecycle.mjs';
+import { releaseLock, writeFileAtomic } from '../lock.mjs';
 import {
   HANG_MS, TOKEN, heldStarts, memoryLog, stubServer, tempDir, testSettings, waitFor,
 } from './helpers.mjs';
@@ -53,6 +56,35 @@ test('stop is shared, captured turns stay on disk, and notices are once per chat
   assert.equal(ensureService(w.settings, { env: w.env }).state, 'paused');
   await w.stop();
   assert.match(await w.memory.captureNotice('first'), /memory is stopped/);
+});
+
+test('only one native hook announces an update and no model gets it', async () => {
+  const w = await workspace();
+  const dir = path.join(w.home, '.quotemem');
+  fs.mkdirSync(dir, { recursive: true });
+  const report = (to) => fs.writeFileSync(path.join(dir, 'update.json'), JSON.stringify({
+    updated: { from: '0.6.9', to, at: 1700000000000 },
+  }));
+  const start = { session_id: 'first', hook_event_name: 'SessionStart' };
+  report('0.7.0');
+  assert.equal(await w.memory.captureNotice('first'), null);
+  const messages = await Promise.all([
+    claudeHook('SessionStart', start, w.env),
+    codexHook('SessionStart', start, { env: w.env }),
+    runHook({ host: 'gemini', input: start, env: w.env }),
+  ]);
+  const notes = messages.map((s) => JSON.parse(s || '{}')).filter((obj) => obj.systemMessage);
+  assert.equal(notes.length, 1);
+  assert.match(notes[0].systemMessage, /QuoteMem was updated from 0.6.9 to 0.7.0.*Settings/);
+  assert.equal(notes[0].hookSpecificOutput?.additionalContext, undefined);
+  assert.equal(await w.memory.captureNotice('second', { direct: true }), null);
+  report('0.7.1');
+  fs.writeFileSync(path.join(dir, 'updated-0.7.1.seen'), '');
+  assert.equal(await w.memory.captureNotice('third', { direct: true }), null);
+  report('0.7.2');
+  assert.match(await w.memory.captureNotice('fourth', { direct: true }), /0.7.2/);
+  report('0.07.3');
+  assert.equal(await w.memory.captureNotice('fifth', { direct: true }), null);
 });
 
 test('native hooks post a localized stopped message once in each chat', async (t) => {
@@ -136,7 +168,7 @@ test('context-only hooks ask the agent to relay the message in the user’s lang
 });
 
 test('stopping drains the in-process OpenCode worker without closing OpenCode', async (t) => {
-  const service = await stubServer({ '/memory/add': () => ({ delay: 5000, body: { success: true } }) });
+  const service = await stubServer({ '/memory/add': () => new Promise(() => {}) });
   t.after(() => service.close());
   const w = await workspace({ url: service.url });
   const adapter = createAdapter({}, w.env, { runtime: null, watchExit: false });
@@ -178,7 +210,9 @@ test('legacy stops, newer releases, upgraded ZIPs and removed bundles expire; un
   assert.ok(w.epoch());
   assert.equal(w.epoch('99.0.0'), null);
   // ZIP extraction can preserve the archive's mtime. Replacing a file still changes ctime.
-  await new Promise((resolve) => setTimeout(resolve, 15));
+  const record = JSON.parse(fs.readFileSync(file, 'utf8'));
+  record.stop.at -= 60_000;
+  writeFileAtomic(file, JSON.stringify(record));
   fs.writeFileSync(path.join(bundle, 'bundle.json'), '{}');
   fs.utimesSync(path.join(bundle, 'bundle.json'), new Date(0), new Date(0));
   assert.equal(w.epoch(), null);
@@ -194,6 +228,50 @@ test('legacy stops, newer releases, upgraded ZIPs and removed bundles expire; un
   await w.stop({ retire: true });
   assert.ok(w.epoch('99.0.0'));
   assert.equal(beginWorker(w.dir, w.settings.stateDir, w.env, 'test worker', '99.0.0'), null);
+});
+
+test('a worker\'s start waits for the gate another start holds, and says when it stays held', async (t) => {
+  const w = await workspace();
+  const begin = () => beginWorker(w.dir, w.settings.stateDir, w.env, 'test worker', SERVICE_RELEASE);
+  const gate = lifecycleGate(w.dir);
+  assert.throws(begin, { code: 'EBUSY' });
+  t.mock.method(Atomics, 'wait', () => { releaseLock(gate); return 'timed-out'; });
+  assert.ok(begin()?.id);
+});
+
+test('a sender whose start met a held gate is started once the gate is free, with no further turn', async (t) => {
+  const service = await stubServer({ '/memory/add': () => ({ body: { success: true } }) });
+  t.after(() => service.close());
+  const w = await workspace({ url: service.url });
+  await w.memory.prompt({ session: 'gate', text: 'My canoe is yellow.' });
+  const gate = lifecycleGate(w.dir);
+  await w.memory.reply({ session: 'gate', text: 'A yellow canoe.', completed: true });
+  assert.equal(w.memory.flush(), false);
+  assert.equal(service.of('/memory/add').length, 0);
+  releaseLock(gate);
+  await waitFor(() => service.of('/memory/add').length === 1, HANG_MS, 'the queued turn');
+});
+
+test('a worker goes on while the stop record cannot be read, and ends once it names a stop', async (t) => {
+  const w = await workspace();
+  const file = path.join(w.dir, 'lifecycle.json');
+  fs.mkdirSync(w.dir, { recursive: true });
+  writeFileAtomic(file, JSON.stringify({ epoch: 'now' }));
+  let ended = false;
+  let looks = 0;
+  const done = watchWorker(w.dir, { epoch: 'now', program: 'test worker', stateDir: w.settings.stateDir, env: w.env }, () => { ended = true; });
+  t.after(done);
+  const read = fs.readFileSync;
+  const held = t.mock.method(fs, 'readFileSync', (name, ...rest) => {
+    if (name !== file) return read(name, ...rest);
+    looks += 1;
+    throw Object.assign(new Error('held'), { code: 'EPERM' });
+  });
+  await waitFor(() => looks > 1, HANG_MS, 'two looks');
+  assert.equal(ended, false);
+  held.mock.restore();
+  writeFileAtomic(file, JSON.stringify({ epoch: 'later' }));
+  await waitFor(() => ended, HANG_MS, 'the stop');
 });
 
 test('a same-version replacement of the wheel or npm launcher resumes on the next saved turn', async (t) => {
@@ -279,7 +357,8 @@ test('a check made at prompt time answers the next model request without another
   checkHistoryAhead(w.settings, async () => session);
   await waitFor(() => seen.length === 1);
   assert.deepEqual(seen[0], ['Nimbus is my cat', 'Nimbus, noted.']);
-  await new Promise((resolve) => setTimeout(resolve, 200));
+  await waitFor(() => fs.existsSync(path.join(w.settings.stateDir, KEPT_FILE)),
+    HANG_MS, 'the prepared answer');
   // Settled before any timer or socket can run: the answer was already there.
   let settled = false;
   const first = requestHistory(w.settings, turn).then((value) => { settled = true; return value; });
@@ -301,7 +380,6 @@ test('a check made at prompt time answers the next model request without another
   // A message the earlier check never saw sends the whole request to the service.
   checkHistoryAhead(w.settings, async () => session);
   await waitFor(() => seen.length === 3);
-  await new Promise((resolve) => setTimeout(resolve, 200));
   const grown = [...session, { info: { role: 'assistant' }, parts: [{ type: 'text', text: 'Nimbus sleeps.' }] }, turn[2]];
   const later = await requestHistory(w.settings, grown);
   assert.equal(later[2].parts[0].text, '██████ sleeps.');
@@ -342,7 +420,7 @@ test('a check made ahead that fails or is still running leaves the request check
   checkHistoryAhead(w.settings, async () => messages);
   await waitFor(() => seen.length === 2);
   const pending = requestHistory(w.settings, messages);
-  setTimeout(release, 30);
+  release();
   assert.equal((await pending)[0].content, '██████');
   assert.equal(seen.length, 2);
 });

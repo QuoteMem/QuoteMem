@@ -306,7 +306,7 @@
      `settingRow` draws every one from the item its owner reports (`Snapshot.item` of
      core/settings.py): the value in force, where it comes from, what it takes, when a change
      acts and what it does to what is stored, and what locks it. The page adds only the words:
-     `settings.<name>` and, after a dot, `line` or `is.<value>` (what it does), `value.<value>`
+     `settings.<name>` and, after a dot, `line` and/or `is.<value>` (what it does), `value.<value>`
      (a value's name), `to.<value>` or `change` (what a change does, instead of the common
      words), `now.<value>` or `now` (said after the change, with the item's note where it has
      one), `ask` (the question before a value to confirm). */
@@ -350,7 +350,9 @@
   function settingRow(item, shown) {
     return el("div.setting-row", { "data-setting": item.name },
       el("div.setting-text", el("div.setting-name", { text: t("settings." + item.name) }),
-        el("div.setting-desc", { text: own(item, "is." + item.value) || own(item, "line") || "" }),
+        el("div.setting-desc", {
+          text: sentences([own(item, "is." + item.value), own(item, "line")]),
+        }),
         item.note && own(item, item.note) ? el("div.setting-desc.is-note", { text: own(item, item.note) }) : null,
         el("div.setting-more", { text: sentences([sourceText(item), item.locked_by ? null : effectText(item)]) }),
         item.locked_by ? el("div.setting-more.is-locked", icon("lock", "icon-sm"), el("span", { text: t("settings.locked", { by: item.locked_by }) })) : null),
@@ -508,11 +510,47 @@
     return [settingRow(item), QM.keptRows ? QM.keptRows(item) : null];
   }
 
+  function updateFacts(doc) {
+    var report = doc.update;
+    if (!report) { return []; }
+    var auto = itemOf(doc, "auto_update").value;
+    var blocked = auto === "off" ? "off" : report.blocked;
+    if (auto === "on" && blocked === "off") { blocked = "paused"; }
+    var lines = [];
+    if (blocked) { lines.push(t("update." + blocked)); }
+    if (!blocked || report.state === "failed") {
+      lines.push(t("update." + (report.state || "unknown")));
+      if (report.preparing) { lines.push(t("update.stop")); }
+    }
+    var rows = [
+      fact("update.latest", report.latest),
+      fact("update.checked", report.checked_at ? QM.absTime(report.checked_at) : null),
+      fact("update.status", sentences(lines)),
+    ];
+    if (report.updated && report.notes) {
+      rows.push(el("div.set-fact", el("dt", { text: t("update.notes") }),
+        el("dd", el("a", { href: report.notes, target: "_blank", rel: "noopener noreferrer",
+          text: t("update.changed", report.updated) }))));
+    }
+    if (report.download && blocked === "permission") {
+      rows.push(el("div.set-fact", el("dt", { text: t("update.download") }),
+        el("dd", el("a", { href: report.download, target: "_blank", rel: "noopener noreferrer",
+          text: "QuoteMem " + report.latest }))));
+      rows.push(fact("update.replace", sentences([
+        t("update.quit"), t("update." + report.platform), t("update.verify"),
+      ])));
+    } else if (blocked !== "permission") {
+      rows.push(fact("update.look", "quotemem update --check", true),
+        fact("update.install", "quotemem update", true));
+    }
+    return rows;
+  }
+
   function serviceRows(doc) {
     var info = doc.console || {};
     var store = doc.store || {};
     return [el("dl.set-facts",
-      fact("settings.version", doc.version),
+      fact("settings.version", doc.version), updateFacts(doc),
       fact("settings.uptime", typeof doc.started_at_ms === "number" ? QM.duration(QM.now() - doc.started_at_ms) : null),
       fact("settings.url", info.url, true),
       fact("settings.pid", info.pid),
@@ -812,7 +850,8 @@
 
   function render(force) {
     var doc = QM.state.overview;
-    var sig = JSON.stringify([doc && doc.console, doc && doc.tray, doc && doc.spend, doc && doc.settings, doc && doc.version]);
+    var sig = JSON.stringify([doc && doc.console, doc && doc.tray, doc && doc.spend,
+      doc && doc.settings, doc && doc.update, doc && doc.version]);
     if (!force && sig === lastSig) { return; }
     // A setting turned elsewhere is drawn at once, and so is what the day used; anything else
     // waits until nobody is in the page.
@@ -836,6 +875,10 @@
       group("service", "database", "settings.service", serviceRows(doc).concat(reportRow())),
       group("erase", "trash", "settings.erase", eraseRows(), t("settings.erase_line")),
     ].filter(Boolean);
+    if (doc.update && doc.update.download && itemOf(doc, "auto_update").value !== "off") {
+      var service = groups.findIndex(function (g) { return g.id === "set-service"; });
+      groups.unshift(groups.splice(service, 1)[0]);
+    }
     root.appendChild(el("div.settings", groupList(groups), el("div.set-main", groups)));
     drawn = {};
     fields().forEach(function (node) { drawn[node.getAttribute("data-keep")] = look(node); });

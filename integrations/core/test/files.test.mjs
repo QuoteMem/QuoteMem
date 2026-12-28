@@ -21,6 +21,26 @@ test('atomic saves keep the old file if flushing the replacement fails', (t) => 
   assert.deepEqual(fs.readdirSync(dir), ['settings']);
 });
 
+test('Windows: a mark that cannot be replaced is written in place; a saved file keeps its old text', (t) => {
+  const dir = tempDir();
+  const file = path.join(dir, 'mark');
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+  Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
+  t.after(() => Object.defineProperty(process, 'platform', platform));
+  fs.writeFileSync(file, JSON.stringify({ old: 'x'.repeat(200) }));
+  t.mock.method(fs, 'renameSync', () => {
+    throw Object.assign(new Error('held'), { code: 'EPERM' });
+  });
+  for (const text of ['{"at":1}', JSON.stringify({ at: 'é'.repeat(300) })]) {
+    writeFileAtomic(file, text, { flush: false });
+    assert.equal(fs.readFileSync(file, 'utf8'), text);
+    assert.throws(() => writeFileAtomic(file, 'new'), { code: 'EPERM' });
+    assert.equal(fs.readFileSync(file, 'utf8'), text);
+  }
+  assert.throws(() => writeFileAtomic(path.join(dir, 'none'), 'new', { flush: false }), { code: 'EPERM' });
+  assert.deepEqual(fs.readdirSync(dir), ['mark']);
+});
+
 test('atomic saves succeed when the folder cannot be flushed after rename', (t) => {
   const file = path.join(tempDir(), 'settings');
   const { fsyncSync } = fs;

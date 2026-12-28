@@ -10,7 +10,14 @@
 // running (`quotemem serve`).
 const path = require('node:path');
 
-module.exports = {
+let active;
+try {
+  active = require('../core/entry.mjs').requireEntry('dsh/index.cjs');
+} catch {
+  // The host's CommonJS loader cannot load ES modules.
+}
+
+module.exports = active ?? {
   name: 'quotemem',
   kind: 'DSH bundle: automatic memory plugin, stdio MCP bridge to a QuoteMem service, and a skill',
   patch: path.join(__dirname, 'cordis.patch.yml'),

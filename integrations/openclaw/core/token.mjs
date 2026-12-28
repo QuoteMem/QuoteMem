@@ -29,7 +29,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { isLoopbackUrl, localService, readEnvFile, serviceDataDir } from './autostart.mjs';
-import { writableFolder } from './files.mjs';
+import { readOwn, writableFolder } from './files.mjs';
 import { pinnedUrl } from './listener.mjs';
 import { createPrivateRecord } from './lock.mjs';
 import { homeDir } from './proc.mjs';
@@ -49,7 +49,7 @@ export function readTokenFile(file) {
   try {
     const stat = fs.statSync(file);
     if (!stat.isFile() || stat.size > MAX_TOKEN_FILE_BYTES) return '';
-    return fs.readFileSync(file, 'utf8').trim();
+    return readOwn(file, 'utf8').trim();
   } catch {
     return '';
   }
@@ -137,6 +137,12 @@ export function storePath(name) {
   } catch { return name; }
 }
 
+/** The local service with its data folder named as `destination` names it. */
+export function localStore(env, url) {
+  const local = localService(env, url);
+  return local && { ...local, dataDir: storePath(local.dataDir) };
+}
+
 const digest = text => createHash('sha256').update(text).digest('hex');
 
 function record(file) {
@@ -145,7 +151,7 @@ function record(file) {
   if (process.platform !== 'win32' && (st.uid !== process.getuid() || (st.mode & 0o077))) {
     return null;
   }
-  return JSON.parse(fs.readFileSync(file, 'utf8'));
+  return JSON.parse(readOwn(file, 'utf8'));
 }
 
 // A queue may already hold turns before the first start creates workspace.json.

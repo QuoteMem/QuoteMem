@@ -1,6 +1,6 @@
 # Use with your agents
 
-[Updating from 0.6.7 or earlier? Start with an empty data folder.](#update-quotemem)
+[On 0.6.9 or earlier? Update by hand once more.](#update-quotemem)
 
 One npm package, `quotemem`, carries the agent adapters, the MCP server
 and the command. The plugins share a local service. That service uses the
@@ -106,7 +106,7 @@ Quick start (to run a clone instead, follow "From a clone" below):
 3. When an agent first needs memory, its plugin starts the service in
    the background. It uses the [desktop app](desktop.md)'s Python if the
    releases match. Otherwise it runs
-   `uvx --from quotemem==<plugin version> quotemem serve` with
+   `uvx --from quotemem==<selected version> quotemem serve` with
    [uv](https://docs.astral.sh/uv/). The first download can take a few
    minutes. Check `~/.quotemem/service.log` for progress. Turns can go on
    without memory until the service answers.
@@ -143,51 +143,79 @@ only for a service URL on this computer (`QUOTEMEM_URL` unset, or
 
 ### Update QuoteMem
 
-**From 0.6.7 or earlier, [start 0.6.9 with an empty data folder](service.md#start-fresh).**
-Keep the old folder untouched and use the release that made it to open it.
-You can import conversations from the original chat files. Review them first
-because earlier forget decisions do not carry over.
+**On 0.6.9 or earlier, update by hand once more.** Let imports and forget
+requests finish. Quit the connected tools. Keep the
+[existing data folder](service.md#start-fresh) from 0.6.1 onward in place.
 
-Quit connected agents and run `quotemem stop`. Set `QUOTEMEM_DATA_DIR` in
-`~/.quotemem/service.env` to the full path of the new, empty folder.
-Check any custom service URL or token file. If you switch releases later,
-stop the service and select the matching folder first. Both releases
-use the same settings file.
-
-For a global npm installation, continue with these commands.
+For a global npm installation, run the following commands.
 
 ```bash
 npm install -g quotemem@latest
 quotemem start
-quotemem doctor
+quotemem status
 ```
 
-The service that runs keeps its release until it is stopped. `quotemem status`,
-`quotemem doctor` and `quotemem start` say when it is not the release of the
-command. The [desktop app](desktop.md) is replaced by its new download.
+Without a global install, run `npx quotemem@latest start` and
+`npx quotemem@latest status`. The new start stops the older managed service
+normally and waits for the new one to answer. Check the version in
+`status`. If the old managed service is still running, stop it with
+`npx quotemem@latest stop`, then start again. If you run `quotemem serve`
+yourself, stop it, update the Python package and start it again. For the
+[desktop app](desktop.md), replace the app once.
 
-A tool that installed the plugin from the marketplace keeps its own copy.
-Update it there, then start a new session:
+**From 0.7.0**, QuoteMem checks the public npm version daily. The check
+sends no identifier, usage counts or memory content. QuoteMem prepares
+a newer release in the background and switches when memory is idle.
+Automatic updates wait until the latest release is at least 24 hours old
+and skip deprecated releases. In **Settings → Service**, see the last
+check and release notes or turn off **Automatic updates**. You can also
+run `quotemem settings set auto_update off`. The [npm commands](cli.md#check-for-updates)
+still let you check and update by hand with the switch off.
+
+Automatic updates leave a stopped service alone. Update by hand if you
+disabled automatic starts, started the service yourself or use a Git
+checkout. For a remote service, update it on the computer that runs it.
+
+**Update the plugin inside each tool too.** An old plugin can use a newer
+running service but can still start its old version. QuoteMem's switch
+controls its own updater. Tools manage their installed files separately.
+
+- In [Claude Code](https://code.claude.com/docs/en/plugins/install), open
+  `/plugin`, choose **Marketplaces**, select **quotemem** and turn on
+  auto-update. Only you can enable it. The manual commands are below.
+- For a [Codex marketplace install](https://developers.openai.com/plugins/build/plugins),
+  upgrade by hand. Restart Codex and review the hooks in `/hooks`.
+- For [OpenCode 2](https://opencode.ai/docs/plugins), run
+  `quotemem install opencode`. Replace the existing plugin entry with
+  the printed npm range (for example `quotemem@0.x`) so OpenCode can
+  refresh it. Keep the MCP command. A local folder also works if you
+  update it yourself. Use the folder for OpenCode 1.
+- From QuoteMem 0.7.0, install the [Gemini CLI](https://geminicli.com/docs/extensions/reference/)
+  extension from GitHub for automatic updates. To switch from a local
+  copy, run `gemini extensions uninstall quotemem` first.
+
+  ```bash
+  gemini extensions install https://github.com/QuoteMem/QuoteMem --auto-update
+  ```
+
+  To keep a local copy, update your npm package or checkout first.
+  Then run `gemini extensions update quotemem`. Local folders do not
+  support `--auto-update`.
 
 ```bash
-# Claude Code
 claude plugin marketplace update quotemem
 claude plugin update quotemem@quotemem
-# Codex: run /hooks afterwards and trust the hooks again
 codex plugin marketplace upgrade quotemem
-```
-
-Gemini CLI, OpenClaw and DSH copied the plugin too:
-
-```bash
-gemini extensions update quotemem
 dsh plugin --profile quotemem add quotemem@latest
-# OpenClaw: the install command that `quotemem install openclaw` prints, with --force
+# For OpenClaw with a global npm install
 openclaw plugins install "$(npm root -g)/quotemem/integrations/openclaw" --force
 openclaw gateway restart
 ```
 
-The other tools run the plugin from the `quotemem` package itself.
+Run only the commands for your tools. Restart tools and MCP servers
+that already loaded the plugin. OpenClaw and DSH can load a newer
+module at registration only if their loader can `require` ES modules.
+Otherwise they use the copy you installed.
 
 ### Resuming after a pause on the same version
 
@@ -368,7 +396,7 @@ installed, the first one on `PATH` answers; `npx quotemem` always runs the npm o
 | Claude Code | `claude plugin marketplace add QuoteMem/QuoteMem --sparse .claude-plugin integrations`, then `claude plugin install quotemem@quotemem` | seamless |
 | Codex CLI | `codex plugin marketplace add QuoteMem/QuoteMem --sparse .agents --sparse integrations/codex`, then `codex plugin add quotemem@quotemem`. Without the plugin system, use `quotemem install codex --write`. | seamless after you trust the hooks with `/hooks`. Repeat after updates. |
 | OpenCode 1.x, 2.x | `quotemem install opencode` prints the block to merge into `opencode.jsonc` | seamless |
-| Gemini CLI | `quotemem install gemini` prints the `gemini extensions install` command | seamless |
+| Gemini CLI | `quotemem install gemini` prints the GitHub and local install commands | seamless |
 | Cline (VS Code) | `quotemem install cline --write`, then turn on Enable Hooks | seamless |
 | goose | `quotemem install goose --write`, then set `GOOSE_MOIM_MESSAGE_FILE` as it prints | seamless |
 | OpenClaw | `quotemem install openclaw` prints the `openclaw plugins install` command | seamless for the owner. [Separate channel senders](../integrations/hooks/README.md#openclaw) need multi-user mode. |

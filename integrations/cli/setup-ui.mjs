@@ -47,7 +47,27 @@ const auto = await core('autostart.mjs');
 const { resolveSettings } = await core('config.mjs');
 const { powershellEnv, powershellPath } = await core('proc.mjs');
 
+const { newer, readUpdate } = await core('release.mjs');
 const ASSETS = path.join(here, 'setup-ui');
+const downloads = JSON.parse(fs.readFileSync(path.join(ASSETS, 'desktop-assets.json'), 'utf8'));
+
+export function desktopUpdate(env, release, platform = process.platform, arch = process.arch) {
+  const report = readUpdate(auto.servicePaths(env).dir);
+  const asset = downloads[`${platform}-${arch}`];
+  if (!asset) return null;
+  if (newer(report.latest, release)
+      && ['available', 'ready', 'switching'].includes(report.state)) {
+    if (report.blocked === 'permission') {
+      return { version: report.latest, url: asset.replaceAll('{version}', report.latest) };
+    }
+    if (!report.blocked) return { version: report.latest };
+  }
+  const change = report.updated;
+  if (change && change.to === release && newer(release, change.from)) {
+    return { from: change.from, version: release };
+  }
+  return null;
+}
 const STATIC = {
   '/': ['index.html', 'text/html; charset=utf-8'],
   '/setup.js': ['setup.js', 'text/javascript; charset=utf-8'],
@@ -193,6 +213,7 @@ export function pageState(env, { release, node = nodePath(), autostart = {} } = 
   const reasoning = Object.entries(REASONING).find(([, value]) => value === (saved.QUOTEMEM_CHAT_REASONING || CHAT_REASONING.none))?.[0] ?? 'default';
   return {
     version: release,
+    update: desktopUpdate(env, release),
     platform: process.platform,
     envFile: paths.envFile,
     configured: auto.serviceConfigured(previous),

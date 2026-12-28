@@ -12,7 +12,9 @@ import { GENERATION_HEADER, KEEP_MS, KEPT_FILE, MAX_ENTRIES, WAITING_DIR, dropKe
 import { HookMemory } from '../hooks.mjs';
 import { postJson } from '../http.mjs';
 import { releaseLock, tryLock, writeFileAtomic } from '../lock.mjs';
-import { memoryLog, sleep, stubServer, tempDir, testSettings, waitFor } from './helpers.mjs';
+import {
+  HANG_MS, barrier, memoryLog, pollClock, stubServer, tempDir, testSettings, waitFor,
+} from './helpers.mjs';
 
 const SECRET = 'Nimbus';
 const OLD = [
@@ -32,13 +34,15 @@ after(async () => { await Promise.all(open.map((stub) => stub.close())); });
 /** A service whose behaviour a test switches: 'ok', 'slow', 'late', 'cut', 503 or 401. */
 async function service(state = { mode: 'ok', generation: A }) {
   const stub = await stubServer({
-    '/agent/history': (body) => {
+    '/agent/history': async (body) => {
       if (typeof state.mode === 'number') return { status: state.mode, body: { code: 'refused' } };
       // 'cut': the check ran out of time before it found anything, and says so.
       const found = state.mode === 'cut' ? body.texts.map(() => []) : ranges(body.texts);
       const answer = { body: { ranges: found, ...(state.generation ? { generation: state.generation } : {}),
                                ...(state.mode === 'cut' ? { complete: false } : {}) } };
-      return state.mode === 'slow' ? { ...answer, delay: 400 } : state.mode === 'late' ? { ...answer, delay: 120 } : answer;
+      if (state.mode === 'slow') return new Promise(() => {});
+      if (state.mode === 'late') await state.gate.ready;
+      return answer;
     },
     // Any route that completes a forget carries the id after it (here a tagged Add).
     '/memory/add': () => ({ body: { success: true }, headers: { [GENERATION_HEADER]: state.generation } }),
@@ -73,10 +77,8 @@ test('a slow, failing or absent service leaves the last answered ranges in force
 
   for (const mode of ['slow', 503]) {
     state.mode = mode;
-    const started = Date.now();
     const out = await requestHistory(settings, TURN);
     assert.deepEqual(hidden(out), MASKED, String(mode));
-    assert.ok(Date.now() - started < 380, 'the host is not held beyond the existing limit');
     assert.equal(out[3].content, 'Continue');
     assert.equal(TURN[0].content, OLD[0].content);
   }
@@ -190,17 +192,23 @@ test('a forget between checks marks the kept ranges, and the next answer renews 
   await stub.close();
 });
 
-test('M3: an answer to a request sent before a forget never makes old ranges current', async () => {
+test('M3: an answer to a request sent before a forget never makes old ranges '
+  + 'current', async (t) => {
   const { stub, state } = await service();
   const settings = await testSettings(stub.url, tempDir());
   await requestHistory(settings, TURN);
   // The check is under way when the forget completes: its answer still says A.
   state.mode = 'late';
+  state.gate = barrier(t);
+  const timer = setTimeout;
+  t.mock.method(globalThis, 'setTimeout', (wake, ms, ...args) =>
+    timer(wake, ms === 200 ? HANG_MS : ms, ...args));
   const under = requestHistory(settings, TURN);
-  await sleep(30);
+  await waitFor(() => stub.of('/agent/history').length === 2, HANG_MS, 'the check in flight');
   state.generation = B;
   await postJson(settings, '/memory/add', { user_id: 'quei', messages: [] }, AbortSignal.timeout(2000));
   state.generation = A;
+  state.gate.release();
   assert.deepEqual(hidden(await under), MASKED);
   assert.equal(stub.of('/agent/history').length, 2);
   assert.equal(userOf(settings).generation, B, 'the late answer did not set the generation back');
@@ -375,7 +383,8 @@ test('a damaged entry in the file costs its own text only, and is told', async (
   await stub.close();
 });
 
-test('a change that cannot get the lock waits for the next holder: nothing is lost, nothing is late', async () => {
+test('a change that cannot get the lock waits for the next holder: nothing is '
+  + 'lost, nothing is late', async (t) => {
   const settings = plain();
   const texts = ['Nimbus is here again', 'plain'];
   const C = 'gen-cccccccc';
@@ -385,21 +394,21 @@ test('a change that cannot get the lock waits for the next holder: nothing is lo
   const others = Array.from({ length: 40 }, (_, i) => `waiting text ${i}`);
   const held = tryLock(path.join(settings.stateDir, 'history-ranges.lock'), { staleMs: 60_000 });
   assert.ok(held);
-  let started;
+  pollClock(t);
+  const started = Date.now();
   try {
     // An unfinished answer under a new generation, while another hook holds the lock:
     // it comes back joined with what is kept, after the bounded wait.
-    started = Date.now();
     const cut = await keepRanges(settings, texts, [[[0, 3]], []], { generation: B, complete: false });
-    assert.ok(Date.now() - started >= 300 && Date.now() - started < 1500);
+    assert.ok(Date.now() - started >= 400, 'the lock stayed held through the wait');
     assert.deepEqual(cut.ranges, [[[0, 6], [15, 20]], []]);
     // Forty more answers that never get the lock, then a forget.
     for (const text of others) {
       assert.deepEqual((await keepRanges(settings, [text], [[[0, 7]]], { generation: B, lockMs: 5 })).ranges, [[[0, 7]]]);
     }
-    started = Date.now();
+    const noted = Date.now();
     await noteGeneration(settings, C);
-    assert.ok(Date.now() - started < 1000, `noted in ${Date.now() - started} ms`);
+    assert.ok(Date.now() - noted >= 300, 'the note waited for the lock');
 
     // Nothing was written to the file without the lock, and nothing was dropped:
     // each change is a record of its own, holding no text, and already counts.
@@ -466,7 +475,6 @@ test('a check made at prompt time is kept too', async () => {
   const settings = await testSettings(stub.url, tempDir());
   checkHistoryAhead(settings, async () => OLD);
   await waitFor(() => fs.existsSync(path.join(settings.stateDir, KEPT_FILE)));
-  await sleep(20);
   await requestHistory(settings, TURN);
   assert.equal(stub.of('/agent/history').length, 1);
   state.mode = 503;

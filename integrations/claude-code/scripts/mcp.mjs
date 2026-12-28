@@ -8,15 +8,19 @@
 import { randomBytes } from 'node:crypto';
 
 import { MCP_PREFIX, applyOptions } from './env.mjs';
+import { loadEntry } from '../core/entry.mjs';
 
-const env = applyOptions(process.env, MCP_PREFIX);
-for (const key of Object.keys(process.env)) {
-  if (!(key in env)) delete process.env[key];
-}
-Object.assign(process.env, env);
-// Explicit tool calls get their own session id per server process.
-if (!process.env.QUOTEMEM_SESSION_ID) {
-  process.env.QUOTEMEM_SESSION_ID = `claude-code-mcp-${Date.now()}-${randomBytes(4).toString('hex')}`;
-}
+if (!await loadEntry('claude-code/scripts/mcp.mjs', import.meta.url)) {
+  const env = applyOptions(process.env, MCP_PREFIX);
+  for (const key of Object.keys(process.env)) {
+    if (!(key in env)) delete process.env[key];
+  }
+  Object.assign(process.env, env);
+  // Explicit tool calls get their own session id per server process.
+  if (!process.env.QUOTEMEM_SESSION_ID) {
+    const nonce = randomBytes(4).toString('hex');
+    process.env.QUOTEMEM_SESSION_ID = `claude-code-mcp-${Date.now()}-${nonce}`;
+  }
 
-await import('../server.mjs');
+  await import('../server.mjs');
+}

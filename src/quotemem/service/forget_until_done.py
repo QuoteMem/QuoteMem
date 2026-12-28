@@ -534,7 +534,7 @@ class ForgetSeries:
         lifetime = self.lifetime
         assert lifetime is not None
         try:
-            with self.unfinished(key), lifetime.admission(), background():
+            with self.unfinished(key), lifetime.admission(background=True), background():
                 if key.rsplit(":", 1)[1].startswith(_REVIEW):
                     with request_budget(RequestBudget(DEFAULT_REQUEST_TIMEOUT_SECONDS)):
                         self._review(key)

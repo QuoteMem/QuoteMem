@@ -69,6 +69,7 @@ from quotemem.store.records_scrub import (
     COMPACT_SUFFIX,
     COMPACTED_NAME,
     COMPACTING_NAME,
+    checkpoint_before_replace,
     remove_compaction_leftovers,
 )
 
@@ -162,15 +163,8 @@ def _rewrite(workspace: Path, name: str, temp: Path) -> CompactedFile | None:
             os.fsync(descriptor)
         finally:
             os.close(descriptor)
-        with closing(_open_database(database)) as connection:
-            busy, frames, moved = connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
-            if busy or frames > 0 and moved != frames:
-                raise QuoteMemError("workspace_locked", "The store's log could not be emptied")
+        checkpoint_before_replace(database)
         for suffix in ("-wal", "-shm"):
-            log = workspace / (name + suffix)
-            if _size(log) > 0 and suffix == "-wal":
-                raise QuoteMemError("workspace_locked", "The store's log filled again")
-            log.unlink(missing_ok=True)
             (workspace / (name + COMPACT_SUFFIX + suffix)).unlink(missing_ok=True)
         validate_private_path(new)
         os.replace(new, database)
@@ -242,6 +236,8 @@ def compact_store(data_dir: Path, environment: Mapping[str, str]) -> list[Compac
             ``workspace_unsafe`` when a new file would not be private to this user or a
             file a stopped compaction left cannot be removed.
     """
+    from quotemem.store.upgrade import prepare_opening
+
     workspace = data_dir.expanduser() / "workspace"
     if not (workspace / "memory.db").is_file():
         raise no_store(data_dir)
@@ -251,7 +247,7 @@ def compact_store(data_dir: Path, environment: Mapping[str, str]) -> list[Compac
     # the service's are, also under an elevated token.
     own_new_files()
     with exclusive_owner(workspace):
-        remove_compaction_leftovers(workspace)
+        prepare_opening(workspace)
         _mark(workspace, now_ms())
         try:
             for name in DATABASES:

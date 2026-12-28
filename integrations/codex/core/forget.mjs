@@ -18,7 +18,7 @@ import { createCipheriv, createDecipheriv, createHmac, randomBytes } from 'node:
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { removeFile } from './files.mjs';
+import { readOwn, removeFile } from './files.mjs';
 import { MAX_ID_CHARS } from './config.mjs';
 import { SESSION_KEEP_MS, ownerKey, sha16 } from './capture.mjs';
 import { NOTHING_WHY, hitMemory } from './format.mjs';
@@ -125,7 +125,7 @@ export function pruneForgotten(env, owner, now = Date.now()) {
         continue;
       }
       const text = JSON.stringify({ version: 1, items: items.map(({ at }) => ({ at })) });
-      if (fs.readFileSync(file, 'utf8') !== text) writeFileAtomic(file, text);
+      if (readOwn(file, 'utf8') !== text) writeFileAtomic(file, text);
     } catch {
       // A busy or read-only folder is retried by the next hook.
     } finally {

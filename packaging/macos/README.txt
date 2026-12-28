@@ -40,19 +40,16 @@ path before opening QuoteMem again. Use the same release before and after the mo
 https://github.com/QuoteMem/QuoteMem/blob/main/docs/service.md#move-a-data-folder
 
 Upgrade
-From 0.6.7 or earlier, start 0.6.9 with an empty data folder. Keep the old folder
-untouched and open it with the release that made it. You can import conversations
-from the original chat files. Review them first because earlier forget decisions
-do not carry over.
+On 0.6.9 or earlier, replace the app once by hand. Quit connected apps.
+Control-click the QuoteMem icon in the menu bar and choose Stop memory service.
+Close QuoteMem Settings. Replace QuoteMem and QuoteMem Settings in Applications
+with the new ones, then open QuoteMem.
+
+Keep your data folder where it is. QuoteMem 0.7.0 opens folders from 0.6.1 onward.
+It checks the public version number daily and updates when memory is idle.
+The check sends no personal data. To turn it off, open Settings in the memory
+console, choose Service and turn off Automatic updates.
 https://github.com/QuoteMem/QuoteMem/blob/main/docs/service.md#start-fresh
-1. Quit the connected apps. Control-click the QuoteMem icon in the menu bar and choose
-   Stop memory service.
-2. In ~/.quotemem/service.env, set QUOTEMEM_DATA_DIR to the full path of a new,
-   empty folder outside the old one. Keep the old download in case you need it.
-3. Replace QuoteMem and QuoteMem Settings in Applications with the new ones, then open
-   QuoteMem.
-Both releases use the same service.env. Before switching releases, stop the service
-and set QUOTEMEM_DATA_DIR to the matching folder.
 
 Uninstall
 1. Open QuoteMem Settings, click "Uninstall QuoteMem…" at the bottom of the page, then click

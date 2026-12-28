@@ -629,6 +629,7 @@ EGRESS: Final[Mapping[str, Egress]] = {
     "/memory/neighbourhood": _NEIGHBOURHOOD,
     "/health": _METADATA,
     "/agent/ready": _METADATA,
+    "/agent/update": _METADATA,
     "/agent/listener": Egress(Disclosure.METADATA, issued=(Issued("proof"),)),
     "/agent/status": _STATUS,
     "/agent/history": _METADATA,

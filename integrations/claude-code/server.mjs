@@ -45,13 +45,14 @@ async function loadCore() {
     try {
       const names = [
         'autostart.mjs', 'token.mjs', 'forget.mjs', 'hooks.mjs', 'http.mjs', 'recent.mjs',
-        'secrets.mjs', 'config.mjs', 'lifecycle.mjs', 'format.mjs', 'send.mjs', 'log.mjs', 'folders.mjs'
+        'secrets.mjs', 'config.mjs', 'lifecycle.mjs', 'format.mjs', 'send.mjs', 'log.mjs',
+        'folders.mjs', 'entry.mjs',
       ];
       const [autostart, token, forget, hooks, http, recent, secrets,
-        config, lifecycle, format, send, logging, folders] = await Promise.all(
+        config, lifecycle, format, send, logging, folders, entry] = await Promise.all(
         names.map((name) => import(new URL(dir + name, import.meta.url).href)));
       return { autostart, token, forget, hooks, http, recent, secrets,
-        config, lifecycle, format, send, logging, folders };
+        config, lifecycle, format, send, logging, folders, entry };
     } catch {
       // not here
     }
@@ -59,9 +60,10 @@ async function loadCore() {
   return null;
 }
 const core = await loadCore();
+const delegated = await core?.entry.loadEntry('dsh/server.mjs', import.meta.url);
 
 const SERVER_NAME = 'quotemem';
-const SERVER_VERSION = '0.6.9';
+const SERVER_VERSION = '0.7.0';
 const PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 
 const MAX_ID_CHARS = 1024;
@@ -97,7 +99,7 @@ QUOTEMEM_HTTP_AUTH_MODE, QUOTEMEM_USER_ID (default: the name \`quotemem setup\`
 saved, else your OS user name), QUOTEMEM_TIMEOUT_MS and QUOTEMEM_AUTO=1 (an
 adapter saves the conversation; quotemem_add is hidden).
 `;
-const cliArgs = process.argv.slice(2);
+const cliArgs = delegated ? [] : process.argv.slice(2);
 if (cliArgs.includes('--help') || cliArgs.includes('-h')) {
   process.stdout.write(USAGE);
   process.exit(0);
@@ -217,10 +219,10 @@ function readSettings() {
   };
 }
 
-const host = core?.config.hostEnv(process.env);
+const host = delegated ? null : core?.config.hostEnv(process.env);
 if (host?.notes.length) logger.warnOnce('settings');
 const pluginEnv = host?.env ?? process.env;
-const settings = readSettings();
+const settings = delegated ? {} : readSettings();
 if (settings.fileProblem) log('settings-file');
 if (settings.urlProblem) log('url');
 
@@ -470,14 +472,10 @@ async function call(method, path, body, signal, { auth = true, check = false, st
         // Nothing listens: no request is sent (it may start the service).
         if (verdict.refused) throw unreachable(verdict.refused, { start });
         if (!verdict.ok) {
-          // An older service these plugins started is replaced by the current release.
-          const replaced = verdict.kind !== 'older' || !start ? null
-            : settings.localService
-              ? core.autostart.replaceOlder(settings, { log: logger }).state
-              : 'older-hand';
+          const older = verdict.kind === 'older' && start && core.autostart.olderState(settings);
           logger.warn('listener', { code: verdict.kind });
-          const failure = new ToolError(replaced === 'restarting' ? STARTING : replaced === 'older' ? OLDER
-            : replaced === 'older-hand' ? OLDER_HAND : verdict.kind === 'foreign' ? LISTENER : UNAVAILABLE);
+          const failure = new ToolError(older === 'older' ? OLDER : older === 'older-hand'
+            ? OLDER_HAND : verdict.kind === 'foreign' ? LISTENER : UNAVAILABLE);
           failure.code = 'unreachable';
           failure.listener = verdict.kind;
           throw failure;
@@ -1563,6 +1561,7 @@ async function callTool(params, id) {
       throw new ToolError(`QuoteMem acts only on this user's own memory, so ${named.join(', ')} is not accepted. Call the tool again without it.`);
     }
     followService();
+    core?.autostart.scheduleUpdate(settings, pluginEnv);
     const value = await tool.run(args, controller.signal);
     const told = left.size > 0 ? { ...value, left_out: LEFT_OUT } : value;
     return { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify(told, null, 2) }], isError: false } };
@@ -1589,6 +1588,7 @@ async function handle(message) {
   if (isNotification) return null;
   switch (method) {
     case 'initialize': {
+      core?.autostart.scheduleUpdate(settings, pluginEnv);
       const requested = params?.protocolVersion;
       clientTool = mcpClientTool(params?.clientInfo?.name);
       return {
@@ -1661,10 +1661,12 @@ async function dispatch(line) {
   if (reply) send(reply);
 }
 
-const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
-input.on('line', (line) => {
-  dispatch(line).catch(() => log('internal'));
-});
-input.on('close', () => {
-  for (const controller of inflight.values()) controller.abort(new Error('stdin closed'));
-});
+if (!delegated) {
+  const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
+  input.on('line', (line) => {
+    dispatch(line).catch(() => log('internal'));
+  });
+  input.on('close', () => {
+    for (const controller of inflight.values()) controller.abort(new Error('stdin closed'));
+  });
+}

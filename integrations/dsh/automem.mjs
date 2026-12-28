@@ -34,6 +34,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { homeDir } from '../core/proc.mjs';
+import { requireEntry } from '../core/entry.mjs';
 
 import {
   FORGET_TOOL_WAIT_MS,
@@ -246,6 +247,9 @@ function bounded(promise, ms, signals, fallback) {
 }
 
 export function apply(ctx, config) {
+  // Cordis can also load the module directly from the installed patch.
+  const active = requireEntry('dsh/automem.mjs');
+  if (active?.apply && active.apply !== apply) return active.apply(ctx, config);
   const profileDir = profileDirOf(ctx);
   const env = { ...process.env };
   const settings = resolveSettings(config ?? {}, env, { profileDir });

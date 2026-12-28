@@ -54,6 +54,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import IO, Final, Literal, cast
 
+from quotemem.agent import update_view
 from quotemem.agent.tray.browser import file_browser_argv, open_app_window
 from quotemem.agent.tray.session import gui_session
 from quotemem.agent.tray.strings import SEPARATOR, STRINGS, Language, text, ui_language
@@ -627,6 +628,8 @@ class TrayController:
     def _menu(self, item: object) -> None:
         if item == "open":
             self._open()
+        elif item == "update":
+            self._open("settings")
         elif item == "cloud_open":
             self._open("cloud")
         elif item == "cloud_sync":
@@ -706,6 +709,18 @@ class TrayController:
             line = SEPARATOR.join(("QuoteMem", opening))
         items = cloud_menu(self._language, cloud, int(time.time() * 1000),
                            can_sync=self._sync_now is not None) if cloud_items else []
+        if state != "stopping":
+            report = update_view.status()
+            if report.get("download"):
+                offer = text(self._language, "update", version=report["latest"])
+            elif report.get("preparing"):
+                offer = text(self._language, "preparing", version=report["preparing"])
+            elif report.get("updated"):
+                offer = text(self._language, "updated", **report["updated"])
+            else:
+                offer = None
+            if offer:
+                items.append({"id": "update", "label": offer})
         return {"op": "set", "state": state, "tooltip": line,
                 "icon": str(icon_file(state, platform=self._platform)),
                 "menu": menu(self._language, line, items)}

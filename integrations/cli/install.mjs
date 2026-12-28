@@ -21,13 +21,13 @@
 // file QUOTEMEM_TOKEN_FILE names (core/token.mjs).
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 
 import { writeFileAtomic } from '../core/lock.mjs';
+import { installedPath } from '../core/entry.mjs';
 import { removeDirectory, writableFolder } from '../core/files.mjs';
 import {
-  DEFAULT_URL, EARLIER_DEFAULT_PORT, isEarlierDefaultUrl, setAddress,
+  DEFAULT_URL, EARLIER_DEFAULT_PORT, SERVICE_RELEASE, isEarlierDefaultUrl, setAddress,
 } from '../core/autostart.mjs';
 import { homeDir } from '../core/proc.mjs';
 import { sameService } from '../core/listener.mjs';
@@ -43,7 +43,7 @@ import { stateFolders } from '../core/folders.mjs';
 import { HOOK_TIMEOUT_S } from '../hooks/hosts.mjs';
 import { MANAGED } from './service.mjs';
 
-const here = path.dirname(fileURLToPath(import.meta.url));
+const here = path.dirname(installedPath(import.meta.url));
 export const PACKAGE_DIR = path.resolve(here, '..', '..');
 const integration = (...parts) => path.join(PACKAGE_DIR, 'integrations', ...parts);
 const HOOK_RUNNER = integration('hooks', 'quotemem-hook.mjs');
@@ -562,6 +562,8 @@ const TOOLS = {
           'Claude Code installs plugins from a marketplace. Run:',
           `  claude plugin marketplace add ${REPO} --sparse .claude-plugin integrations`,
           '  claude plugin install quotemem@quotemem',
+          'For automatic plugin updates, open /plugin in Claude Code, choose Marketplaces,',
+          'select quotemem and turn on auto-update. Only you can turn it on.',
           'Claude Code asks for the URL, token and memory owner when the plugin is enabled;',
           'leave them empty to use QUOTEMEM_URL, the service\'s token file and QUOTEMEM_USER_ID.',
           'Nothing is written by this command.',
@@ -606,6 +608,10 @@ const TOOLS = {
       const lines = [...result.lines];
       if (remove) lines.push('', 'The plugin, when Codex installed it, is removed there:', '  codex plugin remove quotemem@quotemem', '  codex plugin marketplace remove quotemem');
       else lines.push('', `Or install the plugin instead: codex plugin marketplace add ${REPO} --sparse .agents --sparse integrations/codex`, '  then: codex plugin add quotemem@quotemem (and trust its hooks with /hooks)');
+      if (!remove) lines.push(
+        'For a marketplace install, update by hand: codex plugin marketplace upgrade quotemem',
+        'Restart Codex and review the hooks in /hooks.',
+      );
       return { ...result, lines, installed: result.ok && write && !remove, record: result.file };
     },
   },
@@ -621,12 +627,18 @@ const TOOLS = {
         plugin: [dir],
         mcp: { quotemem: { type: 'local', command: [node, mcp], enabled: true } },
       };
-      const v2 = { plugins: [dir], mcp: { servers: { quotemem: { type: 'local', command: [node, mcp] } } } };
+      const v2 = {
+        plugins: [`quotemem@${SERVICE_RELEASE.split('.')[0]}.x`],
+        mcp: { servers: { quotemem: { type: 'local', command: [node, mcp] } } },
+      };
       return {
         lines: [
           'Merge the block for your OpenCode line (`opencode --version`) into',
           '~/.config/opencode/opencode.jsonc, then restart OpenCode.',
           'OpenCode keeps comments in that file, so this command does not edit it.',
+          'OpenCode 2 follows the npm range for automatic plugin updates.',
+          'Replace an existing plugin entry instead of adding a second one.',
+          'To keep a local copy, use the directory in the 1.x plugin list instead.',
           '', '--- OpenCode 1.x (opencode-ai)', JSON.stringify(v1, null, 2),
           '', '--- OpenCode 2.x (@opencode/cli)', JSON.stringify(v2, null, 2),
         ],
@@ -676,8 +688,12 @@ const TOOLS = {
     plan() {
       return {
         lines: [
-          'Gemini CLI copies an extension folder. Run:',
+          'From QuoteMem 0.7.0, install from GitHub for automatic extension updates.',
+          'To switch from a local copy, first run: gemini extensions uninstall quotemem',
+          `  gemini extensions install https://github.com/${REPO} --auto-update`,
+          'Or install a local copy and update it by hand:',
           `  gemini extensions install ${commandPath(integration('gemini-cli'))}`,
+          'After updating that folder, run: gemini extensions update quotemem',
           'Gemini asks for the URL, token and user id. Leave all three empty: ~/.quotemem/env and the',
           'service on this computer are used. Gemini then lists them as missing settings; none is missing.',
           'Nothing is written by this command.',

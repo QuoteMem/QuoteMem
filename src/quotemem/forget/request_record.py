@@ -625,6 +625,7 @@ class ForgetRequestV1(_Frozen):
         unseen: Sentences no reading reached, by place.
         stays: Words the list asks for and leaves, each with a memory that needs them. What the
             store itself left when it carried the list out is in ``changed``.
+        reshown: The question replaced a previous offer. Only its own lines can be picked.
         awaited: A request that ended and is carried out once more when these messages are read.
     """
 
@@ -662,6 +663,7 @@ class ForgetRequestV1(_Frozen):
                         Field(exclude_if=_absent)] = ()
     question: QuestionV1 | None = Field(default=None, exclude_if=_absent)
     answer: AnswerV1 | None = Field(default=None, exclude_if=_absent)
+    reshown: bool = Field(default=False, exclude_if=lambda value: not value)
     awaited: AwaitedV1 | None = Field(default=None, exclude_if=_absent)
     state: RecordState = READ
     taken: Annotated[tuple[_Number, ...], BeforeValidator(_array),

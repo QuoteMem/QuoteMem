@@ -22,7 +22,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
+import { bundleId, transientPath } from '../core/desktop-update.mjs';
+export { transientPath };
 import { removeFile } from '../core/files.mjs';
+import { removeReleases } from '../core/release.mjs';
 import { writeFileAtomic } from '../core/lock.mjs';
 import { removeConnected } from './install.mjs';
 import { stopSucceeded } from './service.mjs';
@@ -91,22 +94,6 @@ export function desktopLauncher({ env = process.env, platform = process.platform
     return isFile(bin) ? bin : null;
   }
   return null;
-}
-
-/**
- * Whether `file` is in a place that goes away: Windows runs a program opened
- * inside a zip from a copy in the temp folder; macOS runs an app opened from
- * the disk image (/Volumes) or one it has not moved yet from a random
- * read-only copy (App Translocation). Paths written into other apps' files
- * or a sign-in entry would break there.
- */
-export function transientPath(file, { env = process.env, platform = process.platform } = {}) {
-  if (!file) return false;
-  if (platform === 'darwin') return file.includes('/AppTranslocation/') || file.startsWith('/Volumes/');
-  if (platform !== 'win32') return false;
-  const lower = file.toLowerCase();
-  const temps = [env.TEMP, env.TMP, env.LOCALAPPDATA && path.win32.join(env.LOCALAPPDATA, 'Temp')].filter(Boolean);
-  return temps.some((dir) => lower.startsWith(`${dir.toLowerCase().replace(/[\\/]+$/, '')}\\`));
 }
 
 // ------------------------------------------------------------------ Windows
@@ -304,12 +291,14 @@ Uninstalls the desktop app this runs from, as the Uninstall button of
 QuoteMem Settings does, without asking: it turns
 the start at sign-in off, takes QuoteMem out of the apps and agents it
 connected (\`quotemem install --remove --all --write\`), stops the
-memory service it started and deletes its runtime record. On macOS it also
+memory service it started and deletes its runtime record. It clears downloaded
+releases even when you run this from npm. On macOS it also
 moves QuoteMem and QuoteMem Settings to the Trash. The start at sign-in and service of
 another QuoteMem copy are kept. Memories and settings stay. --json prints
 the report as JSON; --summary prints a short Chinese and English summary
 for a dialog (the details go to stderr).
-Exits 0 when done, 1 when a step failed (nothing is moved to the Trash), and
+Exits 0 when done, 1 when a step failed (nothing is moved to the Trash),
+2 when run outside the desktop app, and
 ${APPS_LEFT} when an app could not be moved (Finder then shows it to drag).
 `;
 
@@ -329,16 +318,6 @@ const exists = (file) => {
     return error.code !== 'ENOENT';
   }
 };
-
-/** The CFBundleIdentifier of the app bundle `app` (its XML Info.plist), else null. */
-function bundleId(app) {
-  try {
-    const text = fs.readFileSync(path.join(app, 'Contents', 'Info.plist'), 'utf8');
-    return /<key>CFBundleIdentifier<\/key>\s*<string>([^<]*)<\/string>/.exec(text)?.[1] ?? null;
-  } catch {
-    return null;
-  }
-}
 
 /**
  * The desktop app `quotemem uninstall` and the setup page would uninstall,
@@ -432,8 +411,8 @@ export function revealBundles(files, { run = execFileSync } = {}) {
  * when all of them succeeded are QuoteMem Settings.app and QuoteMem.app
  * moved to the Trash; an app whose folder this user cannot change, or whose
  * move fails, stays and Finder shows it. An app no longer where it was
- * counts as moved, whatever the move answered. ~/.quotemem and the data
- * folder are never touched.
+ * counts as moved, whatever the move answered. Downloaded releases are cleared.
+ * Settings and the data folder stay.
  * @returns {Promise<{code: number, steps: {step: string, ok: boolean, kept: string|null,
  *   lines: string[]}[], trashed: string[], left: {path: string, why: string}[],
  *   notes: string[], settingsDir: string, dataDir: string}>} - step:
@@ -463,7 +442,7 @@ export async function uninstallDesktop(target, {
   };
 }
 
-function removeDesktop(target, { env, trash, reveal, registry, ownPython, service }) {
+async function removeDesktop(target, { env, trash, reveal, registry, ownPython, service }) {
   const { platform } = target;
   const steps = [];
   const step = (name, ok, lines, kept = null) => steps.push({ step: name, ok, kept, lines });
@@ -495,6 +474,11 @@ function removeDesktop(target, { env, trash, reveal, registry, ownPython, servic
   }
 
   if (stopped && !steps.some((item) => !item.ok)) {
+    try {
+      await removeReleases(servicePaths(env).dir);
+    } catch {
+      step('apps', false, ['Could not remove downloaded releases. Close QuoteMem and retry.']);
+    }
     const folders = new Set([path.join(homeDir(env), '.quotemem')]);
     if (env.QUOTEMEM_STATE_DIR) folders.add(path.resolve(env.QUOTEMEM_STATE_DIR));
     for (const folder of folders) {
@@ -637,6 +621,12 @@ export async function cmdUninstall(argv, { env = process.env, out = process.stdo
   }
   const target = uninstallTarget({ env, platform, node });
   if (!target) {
+    try {
+      await removeReleases(servicePaths(env).dir);
+    } catch {
+      err.write('Could not remove downloaded releases. Close QuoteMem and retry.\n');
+      return 1;
+    }
     err.write(NPM_UNINSTALL);
     return 2;
   }

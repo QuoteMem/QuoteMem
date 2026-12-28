@@ -17,7 +17,7 @@ const REQUIRE = new RegExp(String.raw`\brequire\s*\(\s*${RELATIVE}\s*\)`, 'g');
 // new URL('./x.mjs', import.meta.url): a worker or another file the script starts.
 const URL_OF = new RegExp(String.raw`\bnew URL\(\s*${RELATIVE}\s*,\s*import\.meta\.url\s*\)`, 'g');
 // `here`, the script's own folder, as the CLI scripts define it.
-const HERE = /\bconst here = path\.dirname\(fileURLToPath\(import\.meta\.url\)\)/;
+const HERE = /\bconst here = path\.dirname\((fileURLToPath|installedPath)\(import\.meta\.url\)\)/;
 const LITERAL = String.raw`'[^'\n]*'|"[^"\n]*"`;
 const SEGMENTS = String.raw`((?:\s*,\s*(?:${LITERAL}))*)`;
 // import(pathToFileURL(path.join(here, '..', 'core', 'http.mjs')).href)

@@ -44,16 +44,18 @@ import {
   SESSION_KEEP_MS, cutBatch, cutMark, newCaptureState, ownerKey,
   keyedHash, messageHash, recordTurn, sha16, timeOf,
 } from './capture.mjs';
-import { replaceOlder, SERVICE_RELEASE, setupNote, storeRefusal } from './autostart.mjs';
+import {
+  olderState, scheduleUpdate, SERVICE_RELEASE, setupNote, storeRefusal,
+} from './autostart.mjs';
 import { clientId, publicSettings, resolveSettings } from './config.mjs';
 import {
   DiskQueue, IDLE_LOCK_STALE_MS, forgetKeepMs, runFlusher, wakeQueues,
 } from './diskqueue.mjs';
 import {
-  AUTOMATIC_SAVE, FORGET_HEADER, NOTHING_WHY, RECALL_HEADER, chatForgetNote, forgetChoiceNote,
+  AUTOMATIC_SAVE, NOTHING_WHY, RECALL_HEADER, chatForgetNote, forgetChoiceNote,
   forgetEndedNote, forgetNote,
   forgetReadingNote, forgetUnreadNote, forgetUnsureNote, forgetWaitingNote, noRoom, plainForgetDone,
-  setupHeader, unavailableNote, undoneNote, unkeptNote, waitingNote,
+  setupHeader, unavailableNote, undoneNote, unkeptNote, waitingNote, withNotices,
 } from './format.mjs';
 import { CHOICE_TTL_MS, forgetBody, forgetReadBody, openContext, pruneForgotten, readForgetRequests, readRequestId, sealContext, sealTyped, typedRead } from './forget.mjs';
 import { isCommand, isMemoryRelated, isTrivial } from './gate.mjs';
@@ -75,6 +77,7 @@ import {
 } from './secrets.mjs';
 import { serviceToken } from './token.mjs';
 import { promptHead, readConversation, turnReply } from './transcript.mjs';
+import { takeUpdateNotice } from './update-notice.mjs';
 
 const SESSION_LOCK_STALE_MS = 15_000;
 const RESERVE_BYTES = 256 * 1024;
@@ -200,7 +203,7 @@ const PROMPT_MARGIN_MS = 2000;
 export const LISTENER_NOTE_MS = 300;
 // The setup states of a listener that answered the check without proving
 // the token (http.mjs listenerRefusal): the user is told why memory is off.
-const LISTENER_STATES = new Set(['listener', 'older', 'older-hand', 'restarting']);
+const LISTENER_STATES = new Set(['listener', 'older', 'older-hand']);
 
 /**
  * The longest a prompt may wait for a queued forget within a hook time
@@ -365,6 +368,7 @@ function receipt(result, earlier = false) {
  * @param {string} options.host - prefix of session ids sent to the service, e.g. `claude-code`.
  * @param {string} [options.label] - names the plugin in truncation markers.
  * @param {object} [options.env] - environment of the background flusher (default process.env).
+ * @param {string|null} [options.runtime] - the detached runtime for an embedded host.
  * @param {boolean} [options.keepsTranscript] - the host can replay a chat to the model.
  * @param {boolean} [options.overlap] - turns may overlap (Cursor).
  * @param {boolean} [options.reliableEnd] - false for a host whose chats can
@@ -383,7 +387,8 @@ function receipt(result, earlier = false) {
 export class HookMemory {
   constructor({ settings, log, host, label, env = process.env, overlap = false, reliableEnd = true,
     forgetWaitMs = FORGET_WAIT_MS, idleWait = false, listFolder = false, keepsTranscript = false,
-    mcpInstructions = false }) {
+    mcpInstructions = false, runtime }) {
+    this.updater = { hook: true, runtime };
     this.settings = settings;
     this.mcpInstructions = mcpInstructions;
     this.idleWait = idleWait;
@@ -694,10 +699,11 @@ export class HookMemory {
     const epoch = this.capturePause();
     const loss = this.queue.captureLoss();
     const left = leftOut(this.settings);
-    if (!epoch && !loss && !left) return null;
     const language = direct ? this.captureLanguage() : null;
     const words = language && CAPTURE_NOTICES[language];
-    if (direct && language !== 'en' && !words) return null;
+    const updated = direct ? takeUpdateNotice(this.env, words) : null;
+    if (!epoch && !loss && !left) return updated;
+    if (direct && language !== 'en' && !words) return updated;
     try {
       return await this.update(this.sessionId(session), (state) => {
         const notes = [];
@@ -714,13 +720,14 @@ export class HookMemory {
           notes.push(words?.loss ?? 'The QuoteMem queue reached its retention limit and dropped older turn batches.');
         }
         if (left && takeLeftOut(this.settings)) notes.push(words?.left_out ?? LEFT_OUT_MESSAGE);
+        if (updated) notes.push(updated);
         if (notes.length === 0) return null;
         const message = notes.join(' ');
         return direct ? message : `Tell the user once, in their language: ${message}`;
       });
     } catch (error) {
       this.log.warnOnce('notice', { code: errKind(error) });
-      return null;
+      return updated;
     }
   }
 
@@ -820,9 +827,7 @@ export class HookMemory {
     const refusal = reason
       ? await this.setupNoteOnce(this.sessionId(session), 'schema_mismatch', reason) : null;
     const notices = [stopped, refusal, hint, unchecked].filter(Boolean);
-    const context = notices.length === 0 ? result.context : (
-      result.context?.startsWith(FORGET_HEADER) ? [result.context, ...notices] : [...notices, result.context]
-    ).filter(Boolean).join('\n\n');
+    const context = notices.length === 0 ? result.context : withNotices(result.context, notices);
     const answer = {
       ...result, context, ...(history ? { notice: history } : {}),
       ...(receipts.length ? { receipts } : {}),
@@ -833,6 +838,7 @@ export class HookMemory {
 
   async promptTurn({ session, turn = null, text, time, started = Date.now(),
     receipts = [], delivery, onHistoryNotice }) {
+    scheduleUpdate(this.settings, this.env, this.updater);
     const none = { context: null, kind: null };
     let earlier = null;
     // The note for a turn that an error stops, and its kind, by how far the turn came: until
@@ -1683,7 +1689,7 @@ export class HookMemory {
         try { writeFileAtomic(this.breakerFile, JSON.stringify(breaker), { flush: false }); } catch { /* best effort */ }
       }
       if (verdict.ok || verdict.refused || (verdict.kind !== 'older' && verdict.kind !== 'foreign')) return null;
-      const state = verdict.kind === 'older' ? replaceOlder(this.settings, { log: this.settings.autostartLog }).state : 'listener';
+      const state = verdict.kind === 'older' ? olderState(this.settings) : 'listener';
       return await this.setupNoteOnce(sessionId, state);
     } catch {
       return null;
@@ -1739,6 +1745,7 @@ export class HookMemory {
    *   and the service carries out a request to forget in it when it is stored.
    */
   async reply({ session, turn = null, text = null, secret = false, time, completed = true, exact = false, transcript = null, wrote = [] }) {
+    scheduleUpdate(this.settings, this.env, this.updater);
     await refreshPrivacy(this.settings);
     const sessionId = this.sessionId(session);
     const at = Date.now();
@@ -2010,6 +2017,7 @@ export class HookMemory {
 
   /** The session ended: queue what is left and start the flusher. */
   async end({ session }) {
+    scheduleUpdate(this.settings, this.env, this.updater);
     try {
       const sessionId = this.sessionId(session);
       await this.update(sessionId, (state) => { this.enqueue(this.closeSession(state)); });
@@ -2107,6 +2115,7 @@ export class HookMemory {
    * @returns {Promise<number>} sessions whose turns were queued.
    */
   async sessionStarted({ session = null } = {}) {
+    scheduleUpdate(this.settings, this.env, this.updater);
     try {
       this.queue.cleanLegacy();
       const sessionId = session ? this.sessionId(session) : null;

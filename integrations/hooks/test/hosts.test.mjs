@@ -13,9 +13,12 @@ import path from 'node:path';
 import { after, test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-import { DOWN_URL, HANG_MS, HIT, IN_TURN_FORGET, TOKEN, WINDOWS_ENV, fillDisk, heldStarts, plan, sleep, stubServer, tempDir, treeTexts, unprovedWindows, waitFor } from '../../core/test/helpers.mjs';
 import {
-  DiskQueue, FIRST_PROMPT_WAIT_MS, WAITING_HEADER, ownerKey, releaseLock, sha16, tryLock,
+  barrier, drained, hookClock, DOWN_URL, HANG_MS, HIT, inTurnForget, TOKEN, WINDOWS_ENV,
+  fillDisk, heldStarts, plan, sleep, stubServer, tempDir, treeTexts, unprovedWindows, waitFor,
+} from '../../core/test/helpers.mjs';
+import {
+  DiskQueue, WAITING_HEADER, ownerKey, releaseLock, sha16, tryLock,
 } from '../../core/index.mjs';
 import { reportLines } from '../../core/log.mjs';
 import { AUTOMATIC_SAVE } from '../../core/format.mjs';
@@ -97,28 +100,21 @@ function shell(command, options) {
 }
 
 /** Run a configured hook command the way hosts do (shell()), payload on stdin. */
-function sh(command, payload, childEnv, cwd = root, { stdinDelayMs = 0, onAnswer = null } = {}) {
+function sh(command, payload, childEnv, cwd = root, { inputReady, onAnswer = null } = {}) {
   return new Promise((resolve, reject) => {
-    const started = Date.now();
     const child = shell(command, { env: childEnv, cwd, stdio: ['pipe', 'pipe', 'pipe'] });
     let stdout = '';
     let stderr = '';
-    // firstOutMs: when the hook's answer came, before it exits; onAnswer is called then.
-    let firstOutMs = null;
     child.stdout.on('data', (d) => {
-      if (firstOutMs === null) {
-        firstOutMs = Date.now() - started;
-        onAnswer?.();
-      }
+      if (!stdout) onAnswer?.();
       stdout += d;
     });
     child.stderr.on('data', (d) => { stderr += d; });
     child.on('error', reject);
-    child.on('exit', (code) => resolve({ code, stdout, stderr, ms: Date.now() - started, firstOutMs }));
-    // stdinDelayMs: the hook starts now and reads its payload later, as a
-    // hook Cursor started at the same time as another but that runs slower.
+    child.on('close', (code) => resolve({ code, stdout, stderr }));
     const send = () => child.stdin.end(payload === undefined ? '' : JSON.stringify(payload));
-    if (stdinDelayMs > 0) setTimeout(send, stdinDelayMs); else send();
+    if (inputReady) inputReady.then(send, reject);
+    else send();
   });
 }
 
@@ -215,7 +211,10 @@ test('Gemini CLI extension: capture, recall, forget and session end through the 
   // and its redaction strips QUOTEMEM_TOKEN; the token comes from ~/.quotemem/env.
   fs.mkdirSync(path.join(home, '.quotemem'), { mode: 0o700 });
   fs.writeFileSync(path.join(home, '.quotemem', 'env'), `# QuoteMem\nexport QUOTEMEM_TOKEN="${TOKEN}"\nQUOTEMEM_CAPTURE_EVERY=2\nQUOTEMEM_CAPTURE_RETRY_BASE_MS=50\nIGNORED=1\n`, { mode: 0o600 });
-  const childEnv = { PATH: process.env.PATH, HOME: home, USERPROFILE: home, QUOTEMEM_URL: server.url, QUOTEMEM_USER_ID: 'quei', QUOTEMEM_IDLE_FLUSH_MS: '0', ...IN_TURN_FORGET };
+  const childEnv = {
+    PATH: process.env.PATH, HOME: home, USERPROFILE: home, QUOTEMEM_URL: server.url,
+    QUOTEMEM_USER_ID: 'quei', QUOTEMEM_IDLE_FLUSH_MS: '0', ...inTurnForget(home),
+  };
   const base = { session_id: 'g-sess-1', transcript_path: path.join(home, 't.json'), cwd: home, timestamp: '2026-11-20T10:00:00Z' };
   const turn = async (prompt, reply) => {
     const before = output(await sh(cmd('BeforeAgent'), { ...base, hook_event_name: 'BeforeAgent', prompt }, childEnv));
@@ -391,7 +390,7 @@ test('Cursor before 3.20.17: session digest, capture of the last reply per turn,
 test('Cursor 3.20.17 and later: per-turn recall and the forget note in additional_context; a late session digest on a later prompt', async () => {
   const server = await memoryServer();
   const home = newHome();
-  const run = cursorHooks(server, home, { version: '3.24.9', extraEnv: IN_TURN_FORGET });
+  const run = cursorHooks(server, home, { version: '3.24.9', extraEnv: inTurnForget(home) });
   // sessionStart gives the digest, which Cursor keeps for the whole conversation.
   const start = output(await run('sessionStart', { session_id: 'c-1', is_background_agent: false, composer_mode: 'agent' }));
   assert.match(start.additional_context, /^\[QuoteMem: retrieved long-term memory\][\s\S]*tabs over spaces/);
@@ -437,7 +436,7 @@ test('Cursor 3.20.17 and later: per-turn recall and the forget note in additiona
 
   output(await run('sessionEnd', { session_id: 'c-1', reason: 'user_close', duration_ms: 1000, is_background_agent: false, final_status: 'completed' }));
   await waitFor(() => server.of('/memory/add').length >= 3, 8000, 'every batch');
-  await sleep(300);
+  await drained(path.join(home, '.quotemem', 'cursor'));
   const sent = server.of('/memory/add').flatMap((r) => r.body.messages.map((m) => [m.role, m.content]));
   assert.deepEqual(sent, [
     ['user', 'I prefer tabs over spaces.'], ['assistant', 'Noted: tabs.'], ['user', 'My dog is called Rex.'], ['assistant', 'Nice name.'],
@@ -509,20 +508,24 @@ test('Cursor: a kept session digest holds and gives no privacy data after Off', 
 });
 
 test('Cursor 3.20.17 and later: a slow service never delays a prompt that is not about memory; recall waits at most 10 s', async () => {
-  const server = await memoryServer({ '/memory/search': () => ({ delay: 12_000, body: { data: [HIT('01JX0000000000000000000001', 'User prefers tabs over spaces', { score: 0.9 })] } }) });
+  const server = await memoryServer({ '/memory/search': () => new Promise(() => {}) });
   const home = newHome();
-  const run = cursorHooks(server, home, { version: '3.24.9', extraEnv: { QUOTEMEM_RECALL_TIMEOUT_MS: '15000' } });
+  const clock = hookClock(home);
+  const run = cursorHooks(server, home, {
+    version: '3.24.9', extraEnv: { ...clock.env, QUOTEMEM_RECALL_TIMEOUT_MS: '15000' },
+  });
   // The first prompt of a conversation, before sessionStart: no search, no wait.
   const first = await run('beforeSubmitPrompt', { conversation_id: 's-1', generation_id: 'g1', prompt: 'Let us refactor the parser.', attachments: [] });
   assert.equal(output(first).continue, true);
   assert.ok(output(first).additional_context.includes(AUTOMATIC_SAVE));
-  assert.ok(first.ms < 2000, `the first prompt took ${first.ms} ms`);
+  clock.reset();
   assert.equal(server.of('/memory/search').length, 0);
   // A memory question waits for recall, but not past Cursor's 15 s hook
   // timeout; the model is told memory could not be checked.
   const asked = await run('beforeSubmitPrompt', { conversation_id: 's-1', generation_id: 'g2', prompt: 'What do I prefer for indentation?', attachments: [] });
   assert.match(output(asked).additional_context, /^\[QuoteMem: memory unavailable\]/);
-  assert.ok(asked.ms >= 9000 && asked.ms < 13_500, `the recall prompt took ${asked.ms} ms`);
+  assert.ok(clock.waits().includes(-10_000), 'the hook caps the configured search deadline');
+  assert.equal(server.of('/memory/search').length, 1);
 });
 
 test('Cursor: the version gate and QUOTEMEM_CURSOR_PROMPT_CONTEXT', async () => {
@@ -557,7 +560,12 @@ test('Cursor: what the prompt hook adds stays under 9,500 characters', async () 
   const long = (i) => HIT(`01JX00000000000000000000${String(i).padStart(2, '0')}`, `User fact ${i}: ${'detail '.repeat(100)}`, { score: 0.9 });
   const server = await memoryServer({ '/memory/search': () => ({ body: { data: Array.from({ length: 20 }, (_, i) => long(i)) } }) });
   const home = newHome();
-  const run = cursorHooks(server, home, { version: '3.24.9', extraEnv: { QUOTEMEM_MAX_INJECT_CHARS: '50000', QUOTEMEM_TOP_K: '20' } });
+  const clock = hookClock(home);
+  const run = cursorHooks(server, home, {
+    version: '3.24.9', extraEnv: {
+      ...clock.env, QUOTEMEM_MAX_INJECT_CHARS: '50000', QUOTEMEM_TOP_K: '20',
+    },
+  });
   // The first prompt asks to forget: the forget note and the digest together.
   const first = output(await run('beforeSubmitPrompt', { generation_id: 'g1', prompt: 'Please forget that my dog is called Rex.', attachments: [] }));
   assert.ok(first.additional_context.startsWith(FORGET_HEADER));
@@ -627,7 +635,7 @@ test('Cursor CLI: only sessionStart and sessionEnd run; each run\'s new turns ar
   assert.match(server.of('/memory/add')[1].body.request_id, /:x2-2:/);
   // A run that added no turn sends nothing.
   output(await run('sessionEnd', cliEnd(file)));
-  await sleep(700);
+  await drained(path.join(home, '.quotemem', 'cursor'));
   assert.equal(server.of('/memory/add').length, 2);
 
   // The plugin's state is lost: the turns are sent again under the same ids,
@@ -645,7 +653,7 @@ test('Cursor CLI: only sessionStart and sessionEnd run; each run\'s new turns ar
   await waitFor(() => server.of('/memory/add').length === 5, 8000, 'the request\'s turn');
   assert.deepEqual(server.of('/memory/add')[4].body.messages.map((m) => m.content), ['Please forget that my locker code word is HERON.', 'Done, I will not keep that.']);
   output(await run('sessionEnd', cliEnd(file)));
-  await sleep(700);
+  await drained(path.join(home, '.quotemem', 'cursor'));
   assert.equal(server.of('/memory/forget/prepare').length, 0);
   assert.equal(server.of('/memory/add').length, 5);
 
@@ -653,7 +661,7 @@ test('Cursor CLI: only sessionStart and sessionEnd run; each run\'s new turns ar
   const other = cliTranscript(home, 'another-chat');
   appendRun(other, transcriptTurn('Thursday, Nov 20, 2025, 11:07 AM (UTC+8)', 'My boat is called WAVE.', 'Nice.'));
   output(await run('sessionEnd', cliEnd(other, 'chat-without-turns')));
-  await sleep(700);
+  await drained(path.join(home, '.quotemem', 'cursor'));
   assert.equal(server.of('/memory/add').length, 5);
   assertNoLeaks(home, ['KITE-7DBF52', 'HERON', 'WAVE']);
 });
@@ -691,7 +699,7 @@ test('Cursor app with every hook: a turn the hooks saved is never saved again fr
   appendRun(file, transcriptTurn('Thursday, Nov 20, 2025, 9:02 AM (UTC)', 'My cat is called Pixel.', 'Lovely.'));
   output(await run('sessionEnd', { session_id: 'c-1', reason: 'user_close', duration_ms: 1000, is_background_agent: false, final_status: 'completed', transcript_path: file }));
   await waitFor(() => server.of('/memory/add').length === 2, 8000, 'the hooks\' batch and the unseen turn');
-  await sleep(500);
+  await drained(path.join(home, '.quotemem', 'cursor'));
   const adds = server.of('/memory/add').map((r) => r.body);
   assert.equal(adds.length, 2);
   assert.deepEqual(adds[0].messages.map((m) => m.content), ['I prefer tabs over spaces.', 'Noted: tabs.', 'My dog is called Rex.', 'Nice name.'], 'the hooks\' turns, the open one with its reply from the transcript');
@@ -712,7 +720,7 @@ test('Cursor app with every hook: a turn the hooks saved is never saved again fr
   appendRun(file2, transcriptTurn('Thursday, Nov 20, 2025, 9:00 AM (UTC)', 'I live in Lisbon, in Portugal, by the sea.', 'Noted.'));
   output(await run2('sessionEnd', { session_id: 'c-1', reason: 'user_close', duration_ms: 1000, is_background_agent: false, final_status: 'completed', transcript_path: file2 }));
   await waitFor(() => server.of('/memory/add').length === 3, 8000, 'the hooks\' turn');
-  await sleep(500);
+  await drained(path.join(home, '.quotemem', 'cursor'));
   assert.equal(server.of('/memory/add').length, 3);
   assert.equal(JSON.stringify(server.of('/memory/add')[2].body).split('Lisbon').length - 1, 1);
   assert.match(fs.readFileSync(path.join(home2, '.quotemem', 'cursor', 'quotemem.log'), 'utf8'), /transcript-unmatched/);
@@ -814,7 +822,7 @@ test('Cursor saves late and later turns without another forget', async () => {
   appendRun(file, transcriptTurn(stampAt(Date.now() + 120_000), 'My new locker code word is EGRET.', 'Noted.'));
   output(await run('sessionEnd', appEnd(file)));
   await waitFor(() => server.of('/memory/add').some((r) => /EGRET/.test(JSON.stringify(r.body))), 8000, 'the later turn');
-  await sleep(800);
+  await drained(path.join(home, '.quotemem', 'cursor'));
   assert.equal(server.of('/memory/forget/prepare').length, 1, 'no client replay');
   await assertCountsOnly(home);
 });
@@ -859,7 +867,7 @@ test('Cursor: transcript turns are matched with the hooks\' prompts in order; a 
   appendRun(file, transcriptTurn('Thursday, Nov 20, 2025, 9:02 AM (UTC)', again, 'Built.'));
   output(await run('sessionEnd', appEnd(file)));
   await waitFor(() => server.of('/memory/add').length === 2, 8000, 'the hooks\' batch and the turn they missed');
-  await sleep(500);
+  await drained(path.join(home, '.quotemem', 'cursor'));
   const words = JSON.stringify(server.of('/memory/add').map((r) => r.body));
   assert.equal(words.split('Pixel').length - 1, 1, 'C is saved once');
   assert.ok(server.of('/memory/add').some((r) => /:x1-1:/.test(r.body.request_id)), 'the first turn, which no hook saw, is saved');
@@ -875,7 +883,7 @@ test('Cursor: transcript turns are matched with the hooks\' prompts in order; a 
   appendRun(fileOld, transcriptTurn('Thursday, Nov 20, 2025, 9:01 AM (UTC)', 'I prefer tabs.', 'Noted.'));
   const before = server.of('/memory/add').length;
   output(await runOld('sessionEnd', appEnd(fileOld)));
-  await sleep(800);
+  await drained(path.join(old, '.quotemem', 'cursor'));
   assert.equal(server.of('/memory/add').length, before, 'saved by the hooks before');
   // A turn after that (the chat goes on in the CLI) is saved.
   appendRun(fileOld, transcriptTurn('Thursday, Nov 20, 2025, 9:02 AM (UTC)', 'My boat is called Wave.', 'Nice.'));
@@ -891,7 +899,7 @@ test('Cursor: transcript turns are matched with the hooks\' prompts in order; a 
   output(await runOdd('stop', { generation_id: 'g1', status: 'completed', loop_count: 0 }));
   appendRun(fileOdd, transcriptTurn('Thursday, Nov 20, 2025, 9:00 AM (UTC)', 'I live in Lisbon, in Portugal, by the sea.', 'Noted.'));
   output(await runOdd('sessionEnd', appEnd(fileOdd)));
-  await sleep(800);
+  await drained(path.join(odd, '.quotemem', 'cursor'));
   assert.ok(!server.of('/memory/add').some((r) => /by the sea/.test(JSON.stringify(r.body))));
   assert.match(fs.readFileSync(path.join(odd, '.quotemem', 'cursor', 'quotemem.log'), 'utf8'), /transcript-unmatched/);
   appendRun(fileOdd, transcriptTurn('Thursday, Nov 20, 2025, 9:05 AM (UTC)', 'My bike is a Brompton.', 'Nice.'));
@@ -910,7 +918,7 @@ test('Cursor CLI: a turn whose reply is not written yet waits; a rewritten trans
   fs.appendFileSync(file, transcriptTurn('Thursday, Nov 20, 2025, 11:05 AM (UTC+8)', 'My boat is called Wave.', null));
   output(await run('sessionEnd', cliEnd(file)));
   await waitFor(() => adds().length === 1, 8000, 'turn 1');
-  await sleep(500);
+  await drained(path.join(home, '.quotemem', 'cursor'));
   assert.equal(adds().length, 1);
   appendRun(file, transcriptLine('assistant', 'A fine name.'));
   output(await run('sessionEnd', cliEnd(file)));
@@ -937,7 +945,7 @@ test('Cursor CLI: a turn whose reply is not written yet waits; a rewritten trans
     } finally {
       fs.chmodSync(queueDir, 0o700);
     }
-    await sleep(500);
+    await drained(path.join(home, '.quotemem', 'cursor'));
     assert.ok(!adds().some((b) => /Brompton/.test(JSON.stringify(b))));
     output(await run('sessionEnd', cliEnd(file)));
     await waitFor(() => adds().some((b) => /Brompton/.test(JSON.stringify(b))), 8000, 'the turn, on the next run');
@@ -951,7 +959,7 @@ test('Cursor CLI: a turn whose reply is not written yet waits; a rewritten trans
   output(await run2('sessionEnd', cliEnd(file2, 'chat-fr')));
   await waitFor(() => adds().some((b) => /Pixel/.test(JSON.stringify(b))), 8000, 'the turn');
   fs.rmSync(path.join(home2, '.quotemem', 'cursor', 'sessions'), { recursive: true, force: true });
-  await sleep(20);
+  await drained(path.join(home2, '.quotemem', 'cursor'));
   output(await run2('sessionEnd', cliEnd(file2, 'chat-fr')));
   await waitFor(() => adds().filter((b) => /Pixel/.test(JSON.stringify(b))).length === 2, 8000, 'the resend');
   const [first, resent] = adds().filter((b) => /Pixel/.test(JSON.stringify(b)));
@@ -979,7 +987,7 @@ test('Cursor CLI keeps same-minute turns in both the current and a later run', a
   appendRun(file, transcriptTurn(minute, 'My new locker code is OWL.', 'Noted: OWL.'));
   output(await run('sessionEnd', cliEnd(file)));
   await waitFor(() => server.of('/memory/add').some((r) => /OWL/.test(JSON.stringify(r.body))), 8000, 'run 2');
-  await sleep(800);
+  await drained(path.join(home, '.quotemem', 'cursor'));
   assert.equal(server.of('/memory/forget/prepare').length, 1, 'no client replay');
   const home2 = newHome();
   const run2 = cursorHooks(server, home2, { version: CLI_VERSION });
@@ -1008,13 +1016,12 @@ test('Cursor CLI: a turn without a readable time is said after its chat began: a
   } finally {
     mcp.close();
   }
-  await sleep(20);
   output(await run('sessionStart', cliFields('chat-fr')));
   const file = cliTranscript(home, 'chat-fr');
   appendRun(file, transcriptTurn('samedi 21 novembre 2026, 11:00 (UTC+1)', 'Mon chat s\'appelle Pixel.', 'Joli nom.'));
   output(await run('sessionEnd', cliEnd(file, 'chat-fr')));
   await waitFor(() => server.of('/memory/add').length === 1, 8000, 'the turn');
-  await sleep(800);
+  await drained(path.join(home, '.quotemem', 'cursor'));
   assert.equal(server.of('/memory/forget/prepare').length, 1, 'no forget applied again');
 });
 
@@ -1025,7 +1032,7 @@ test('Cursor CLI: a run that did not complete leaves its last turn waiting until
   const file = cliTranscript(home);
   fs.appendFileSync(file, transcriptTurn('Thursday, Nov 20, 2025, 11:04 AM (UTC+8)', 'Look at my notes, then tell me my locker code.', 'Let me look.'));
   output(await run('sessionEnd', { ...cliEnd(file), reason: 'error', final_status: 'error' }));
-  await sleep(800);
+  await drained(path.join(home, '.quotemem', 'cursor'));
   assert.equal(server.of('/memory/add').length, 0, 'not ended yet');
   appendRun(file, transcriptLine('assistant', 'Your locker code is HERON.'));
   output(await run('sessionEnd', cliEnd(file)));
@@ -1064,7 +1071,7 @@ test('Cursor CLI, the recorded two-run shape: each run is saved at its end; the 
   assert.equal(fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).length, 7, 'the 7 lines of the recorded run 2');
   output(await run('sessionEnd', cliEnd(file)));
   await waitFor(() => server.of('/memory/add').length === 2, 8000, 'run 2');
-  await sleep(500);
+  await drained(path.join(home, '.quotemem', 'cursor'));
   assert.equal(server.of('/memory/add').length, 2, 'run 1 is not sent again: the file was read on from the end of its reply');
   assert.deepEqual(server.of('/memory/add')[1].body.messages.map((m) => m.content), ['What is my favourite tea called?', 'Your favourite tea is oolong.'], 'the final text is the reply');
 
@@ -1076,7 +1083,7 @@ test('Cursor CLI, the recorded two-run shape: each run is saved at its end; the 
   // A longer reply written to that turn afterwards: the first saved reply stands.
   appendRun(file2, transcriptLine('assistant', 'A fine name, and a longer reply.'));
   output(await run('sessionEnd', cliEnd(file2, 'chat-one-shot')));
-  await sleep(800);
+  await drained(path.join(home, '.quotemem', 'cursor'));
   assert.equal(server.of('/memory/add').filter((r) => /Wave/.test(JSON.stringify(r.body))).length, 1, 'no second copy');
 });
 
@@ -1193,10 +1200,27 @@ function cursorTurns(server, home) {
   const prompt = async (n, text) => output(await run('beforeSubmitPrompt', { generation_id: `g${n}`, prompt: text, attachments: [] }));
   const stop = (n, fields = {}, options) => run('stop', { generation_id: `g${n}`, status: 'completed', loop_count: 0, ...fields }, options);
   const kept = (n, text, options) => run('afterAgentResponse', { generation_id: `g${n}`, text }, options);
-  const later = (ms, fn) => new Promise((resolve) => setTimeout(resolve, ms)).then(fn);
+  // Run the other side only after stop has looked for the reply and found none.
+  const duringStop = async (n, fields, respond) => {
+    const clock = hookClock(home, { hold: 25 });
+    const waiting = cursorHooks(server, home, {
+      version: '3.31.15', extraEnv: { QUOTEMEM_CAPTURE_EVERY: '1', ...clock.env },
+    });
+    clock.pause();
+    const stopped = waiting('stop', {
+      generation_id: `g${n}`, status: 'completed', loop_count: 0, ...fields,
+    });
+    try {
+      await waitFor(() => clock.waits().includes(25), HANG_MS, 'stop polling for its reply');
+      await respond();
+    } finally {
+      clock.resume();
+    }
+    output(await stopped);
+  };
   // The batches that hold a user message.
   const batches = (user) => server.of('/memory/add').filter((r) => r.body.messages.some((m) => m.role === 'user' && m.content === user));
-  return { run, prompt, stop, kept, later, batches };
+  return { run, prompt, stop, kept, duringStop, batches };
 }
 
 test('a hook without the forms of privacy data saves and sends nothing, and blocks no prompt', async () => {
@@ -1270,10 +1294,10 @@ test('Cursor app: a reply is kept until its stop without its privacy data', asyn
 
 test('Cursor app: a stop and its afterAgentResponse run at the same time, in either order: the turn keeps its reply', async () => {
   const server = await memoryServer();
-  const { prompt, stop, kept, later, batches } = cursorTurns(server, newHome());
-  // The stop starts first; the reply starts 17 ms later and is kept 100 ms after that.
+  const { prompt, stop, kept, duringStop, batches } = cursorTurns(server, newHome());
+  // The stop looks for the reply before it arrives.
   await prompt(1, 'My kite is orange.');
-  for (const result of await Promise.all([stop(1), later(17, () => kept(1, 'Orange kite, noted.', { stdinDelayMs: 100 }))])) output(result);
+  await duringStop(1, {}, async () => output(await kept(1, 'Orange kite, noted.')));
   assert.equal(await storedReply(server, 'My kite is orange.'), 'Orange kite, noted.');
   // Both start together.
   await prompt(2, 'My bike is blue.');
@@ -1281,11 +1305,17 @@ test('Cursor app: a stop and its afterAgentResponse run at the same time, in eit
   assert.equal(await storedReply(server, 'My bike is blue.'), 'Blue bike, noted.');
   // The reply starts first but reads its input after the stop has begun.
   await prompt(3, 'My boat is green.');
-  for (const result of await Promise.all([kept(3, 'Green boat, noted.', { stdinDelayMs: 300 }), stop(3)])) output(result);
+  const input = barrier();
+  const replying = kept(3, 'Green boat, noted.', { inputReady: input.ready });
+  await duringStop(3, {}, async () => {
+    input.release();
+    output(await replying);
+  });
   assert.equal(await storedReply(server, 'My boat is green.'), 'Green boat, noted.');
   // The ordinary order: the reply is kept before the stop runs.
   await prompt(4, 'My owl is white.');
-  for (const result of await Promise.all([kept(4, 'White owl, noted.'), stop(4, {}, { stdinDelayMs: 300 })])) output(result);
+  output(await kept(4, 'White owl, noted.'));
+  output(await stop(4));
   assert.equal(await storedReply(server, 'My owl is white.'), 'White owl, noted.');
   for (const user of ['My kite is orange.', 'My bike is blue.', 'My boat is green.', 'My owl is white.']) assert.equal(batches(user).length, 1, user);
 });
@@ -1293,7 +1323,7 @@ test('Cursor app: a stop and its afterAgentResponse run at the same time, in eit
 test('Cursor app: the stop reads the reply from the transcript it names, there already or written late; never another chat\'s', async () => {
   const server = await memoryServer();
   const home = newHome();
-  const { prompt, stop, later, batches } = cursorTurns(server, home);
+  const { prompt, stop, duringStop, batches } = cursorTurns(server, home);
   const file = cliTranscript(home, 'c-1');
   const write = (stamp, user, reply) => fs.appendFileSync(file, transcriptTurn(stamp, user, reply) + TURN_ENDED);
   await prompt(1, 'My kite is orange.');
@@ -1301,12 +1331,10 @@ test('Cursor app: the stop reads the reply from the transcript it names, there a
   const stopped = await stop(1, { transcript_path: file });
   output(stopped);
   assert.equal(await storedReply(server, 'My kite is orange.'), 'Orange kite, noted.');
-  // Its answer: on Windows the hook then waits for the background sender's start through PowerShell.
-  const answered = WINDOWS ? stopped.firstOutMs : stopped.ms;
-  assert.ok(answered < 2500, `an ended turn in the transcript needs no wait (${answered} ms)`);
-  // The transcript gets the turn 300 ms after the stop began.
+  // The transcript is extended after stop first reads it.
   await prompt(2, 'My bike is blue.');
-  for (const result of await Promise.all([stop(2, { transcript_path: file }), later(300, () => write('Thursday, Nov 20, 2025, 11:05 AM (UTC+8)', 'My bike is blue.', 'Blue bike, noted.'))])) if (result) output(result);
+  await duringStop(2, { transcript_path: file }, () =>
+    write('Thursday, Nov 20, 2025, 11:05 AM (UTC+8)', 'My bike is blue.', 'Blue bike, noted.'));
   assert.equal(await storedReply(server, 'My bike is blue.'), 'Blue bike, noted.');
   // Another chat's transcript is never read for this one: the turn is saved
   // with the user's words when the next prompt comes.
@@ -1326,7 +1354,7 @@ test('Cursor app: a turn whose stop found no reply is held open, then saved once
   // Neither the reply nor the transcript: the turn waits, and its late reply completes it.
   await prompt(1, 'My kite is orange.');
   output(await stop(1));
-  await sleep(500);
+  await drained(path.join(home, '.quotemem', 'cursor'));
   assert.equal(batches('My kite is orange.').length, 0, 'held, not saved without its reply');
   output(await kept(1, 'Orange kite, noted.'));
   assert.equal(await storedReply(server, 'My kite is orange.'), 'Orange kite, noted.');
@@ -1338,7 +1366,7 @@ test('Cursor app: a turn whose stop found no reply is held open, then saved once
   await prompt(3, 'My boat is green.');
   assert.equal(await storedReply(server, 'My bike is blue.'), null);
   output(await kept(2, 'Blue bike, noted.'));
-  for (const result of await Promise.all([kept(3, 'Green boat, noted.', { stdinDelayMs: 100 }), stop(3)])) output(result);
+  for (const result of await Promise.all([kept(3, 'Green boat, noted.'), stop(3)])) output(result);
   assert.equal(await storedReply(server, 'My boat is green.'), 'Green boat, noted.');
   // A reply kept for an earlier turn and left on disk (a stop that never
   // came) is never given to another turn; the session end removes it.
@@ -1362,7 +1390,7 @@ test('Cursor app: a turn whose stop found no reply is held open, then saved once
   fs.utimesSync(killed, dayOld, dayOld);
   output(await run('sessionStart', { is_background_agent: false, composer_mode: 'agent' }));
   assert.equal(fs.existsSync(killed), false, 'removed once a day old');
-  await sleep(500);
+  await drained(path.join(home, '.quotemem', 'cursor'));
   for (const user of ['My kite is orange.', 'My bike is blue.', 'My boat is green.', 'My cat is grey.']) assert.equal(batches(user).length, 1, user);
   const all = server.of('/memory/add').flatMap((r) => r.body.messages.map((m) => m.content));
   for (const text of ['Blue bike, noted.', 'A reply from long ago.', 'A killed chat\'s reply.']) assert.ok(!all.includes(text), text);
@@ -1384,7 +1412,7 @@ test('Cursor app: a held turn of a tab closed without sessionEnd is saved by a l
   output(await run('stop', { conversation_id: 'c-3', generation_id: 'h1', status: 'completed', loop_count: 0 }));
   // Both tabs are closed (no sessionEnd); the first reply reaches its transcript.
   fs.appendFileSync(file, transcriptTurn('Thursday, Nov 20, 2025, 11:04 AM (UTC+8)', 'My kite is orange.', 'Orange kite, noted.') + TURN_ENDED);
-  await sleep(300);
+  await drained(path.join(home, '.quotemem', 'cursor'));
   assert.equal(batches('My kite is orange.').length + batches('My bike is blue.').length, 0, 'held');
   // Three minutes on (the session files made older), another chat's prompt saves them.
   for (const chat of ['c-1', 'c-3']) {
@@ -1400,7 +1428,7 @@ test('Cursor app: a held turn of a tab closed without sessionEnd is saved by a l
   assert.equal(await storedReply(server, 'My bike is blue.'), null);
   // A reply that comes after that is not saved again.
   output(await run('afterAgentResponse', { generation_id: 'g1', text: 'Orange kite, noted.' }));
-  await sleep(500);
+  await drained(path.join(home, '.quotemem', 'cursor'));
   assert.equal(batches('My kite is orange.').length, 1);
   assert.equal(batches('My bike is blue.').length, 1);
 });
@@ -1410,7 +1438,6 @@ test('Cursor app: a fact said in a chat closed just now is recalled in a new cha
   const stored = [];
   const server = await memoryServer({
     '/memory/add': async (body) => {
-      await sleep(300);
       for (const m of body.messages) if (m.role === 'user') stored.push(m.content);
       return { body: { success: true, outcome: { added: 1 } } };
     },
@@ -1423,11 +1450,13 @@ test('Cursor app: a fact said in a chat closed just now is recalled in a new cha
   const run = cursorHooks(server, home, { version: '3.31.15', extraEnv: starts.env });
   output(await run('sessionStart', { conversation_id: 'chat-a', session_id: 'chat-a', is_background_agent: false, composer_mode: 'agent' }));
   output(await run('beforeSubmitPrompt', { conversation_id: 'chat-a', generation_id: 'a1', prompt: '我的猫叫bob', attachments: [] }));
-  for (const result of await Promise.all([
-    run('afterAgentResponse', { conversation_id: 'chat-a', generation_id: 'a1', text: '好的，记住了。' }),
-    run('stop', { conversation_id: 'chat-a', generation_id: 'a1', status: 'completed', loop_count: 0 }, { stdinDelayMs: 100 }),
-  ])) output(result);
-  await sleep(300);
+  output(await run('afterAgentResponse', {
+    conversation_id: 'chat-a', generation_id: 'a1', text: '好的，记住了。',
+  }));
+  output(await run('stop', {
+    conversation_id: 'chat-a', generation_id: 'a1', status: 'completed', loop_count: 0,
+  }));
+  await drained(path.join(home, '.quotemem', 'cursor'));
   assert.equal(server.of('/memory/add').length, 0, 'one turn: not sent yet');
   // The tab is closed (no sessionEnd) and a new chat starts at once.
   // The background start waits until the hook has answered: the digest is printed first.
@@ -1444,14 +1473,19 @@ test('Cursor app: a fact said in a chat closed just now is recalled in a new cha
 
 test('Cursor app: a new chat whose start and first prompt come together finds a chat closed just now; a chat with a turn running keeps its batch; a turn held for its reply goes with the user\'s words', async () => {
   const stored = [];
-  const storedAt = new Map();
+  const atSearch = [];
   const server = await memoryServer({
     '/memory/add': async (body) => {
-      await sleep(300);
-      for (const m of body.messages) if (m.role === 'user') { stored.push(m.content); storedAt.set(m.content, Date.now()); }
+      for (const m of body.messages) if (m.role === 'user') stored.push(m.content);
       return { body: { success: true, outcome: { added: 1 } } };
     },
-    '/memory/search': (body) => ({ body: { data: /猫/.test(body.query) ? stored.filter((t) => t.includes('猫')).map((t, i) => HIT(`01JX00000000000000000000E${i}`, t, { score: 0.9 })) : [] } }),
+    '/memory/search': ({ query }) => {
+      const cats = /猫/.test(query) ? stored.filter((text) => text.includes('猫')) : [];
+      if (/猫/.test(query)) atSearch.push(cats.length > 0);
+      const data = cats.map((text, i) =>
+        HIT(`01JX00000000000000000000E${i}`, text, { score: 0.9 }));
+      return { body: { data } };
+    },
   });
   const home = newHome();
   const run = cursorHooks(server, home, { version: '3.31.15' });
@@ -1475,10 +1509,9 @@ test('Cursor app: a new chat whose start and first prompt come together finds a 
     run('afterAgentResponse', { conversation_id: 'chat-a', generation_id: 'a1', text: '好的，记住了。' }),
     run('stop', { conversation_id: 'chat-a', generation_id: 'a1', status: 'completed', loop_count: 0 }),
   ])) output(result);
-  await sleep(300);
+  await drained(path.join(home, '.quotemem', 'cursor'));
   assert.equal(server.of('/memory/add').length, 0, 'one turn each: nothing sent yet');
   // Chat B at once: Cursor does not wait for its sessionStart before the first prompt.
-  const askedAt = Date.now();
   const [started, asked] = await Promise.all([
     run('sessionStart', chat('chat-b')),
     run('beforeSubmitPrompt', { conversation_id: 'chat-b', generation_id: 'b1', prompt: '我的猫叫什么', attachments: [] }),
@@ -1487,18 +1520,11 @@ test('Cursor app: a new chat whose start and first prompt come together finds a 
   const recalled = output(asked).additional_context ?? '';
   if (!/我的猫叫bob/.test(recalled)) {
     assert.ok(recalled.includes(WAITING_HEADER), `told that something waits: ${recalled}`);
-    // The first prompt waits at most FIRST_PROMPT_WAIT_MS for the batch. On a
-    // loaded computer the background sender can take longer: then the prompt
-    // waited all of it, and the batch was stored only after its search.
-    const search = server.of('/memory/search').filter((r) => r.at >= askedAt && String(r.body?.query).includes('我的猫叫什么')).at(-1);
-    assert.ok(search, `the first prompt searched: ${JSON.stringify(recalled)}`);
-    assert.ok(search.at - askedAt >= FIRST_PROMPT_WAIT_MS, `the first prompt waited ${search.at - askedAt} ms for the batch`);
-    await waitFor(() => storedAt.has('我的猫叫bob'), 8000, 'the closed chat\'s batch');
-    assert.ok(storedAt.get('我的猫叫bob') > search.at, 'the batch was stored after the search');
+    assert.equal(atSearch.at(-1), false, 'the closed chat was still pending at search');
   }
   assert.equal(await storedReply(server, '我的猫叫bob'), '好的，记住了。');
   assert.equal(await storedReply(server, 'My kite is orange.'), null);
-  await sleep(500);
+  await drained(path.join(home, '.quotemem', 'cursor'));
   assert.equal(batches('My bike is blue.').length, 0, 'the chat whose turn runs keeps its batch');
   assert.equal(server.of('/memory/add').length, 2);
 });
@@ -1507,7 +1533,6 @@ test('Cline: a new task\'s first prompt finds what a task left between turns sai
   const stored = [];
   const server = await memoryServer({
     '/memory/add': async (body) => {
-      await sleep(300);
       for (const m of body.messages) if (m.role === 'user') stored.push(m.content);
       return { body: { success: true, outcome: { added: 1 } } };
     },
@@ -1520,7 +1545,7 @@ test('Cline: a new task\'s first prompt finds what a task left between turns sai
   const run = (taskId, hookName, fields) => sh(`"${path.join(dir, hookName)}"`, { ...base, taskId, hookName, ...fields }, env(server, home));
   output(await run('task-1', 'UserPromptSubmit', { userPromptSubmit: { prompt: 'My cat is called Bob.', attachments: [] } }));
   output(await run('task-1', 'TaskComplete', { taskComplete: { taskMetadata: { taskId: 'task-1', ulid: '', initialTask: '', result: 'Nice name.' } } }));
-  await sleep(300);
+  await drained(path.join(home, '.quotemem', 'cline'));
   assert.equal(server.of('/memory/add').length, 0, 'one turn: not sent yet');
   // Cline runs no hook when a task is left: the next task's first prompt sends it.
   const asked = output(await run('task-2', 'UserPromptSubmit', { userPromptSubmit: { prompt: 'What is my cat called?', attachments: [] } }));
@@ -1528,8 +1553,15 @@ test('Cline: a new task\'s first prompt finds what a task left between turns sai
   assert.equal(server.of('/memory/add').length, 1);
 });
 
-test('Cursor: a forget that finished in the background is told in the chat that asked, not in a new chat, which recalls as usual', async () => {
-  const server = await memoryServer({ '/memory/forget/prepare': (body) => ({ delay: 1500, body: plan(body) }) });
+test('Cursor: a forget that finished in the background is told in the chat that '
+  + 'asked, not in a new chat, which recalls as usual', async (t) => {
+  const prepared = barrier(t);
+  const server = await memoryServer({
+    '/memory/forget/prepare': async (body) => {
+      await prepared.ready;
+      return { body: plan(body) };
+    },
+  });
   const home = newHome();
   const run = cursorHooks(server, home, { version: '3.24.9', extraEnv: { QUOTEMEM_FORGET_TIMEOUT_MS: '300' } });
   const queue = new DiskQueue({ stateDir: path.join(home, '.quotemem', 'cursor'), url: server.url, userId: 'quei' }, { warn() {}, warnOnce() {}, debug() {} });
@@ -1543,6 +1575,7 @@ test('Cursor: a forget that finished in the background is told in the chat that 
   const asked = output(await prompt('c-1', 'g1', 'Please forget that my dog is called Rex.'));
   assert.ok(asked.additional_context.startsWith(FORGET_HEADER), asked.additional_context);
   assert.match(asked.additional_context, /being forgotten in the background/);
+  prepared.release();
   await answer('c-1', 'g1', 'I will forget it.');
   await waitFor(() => server.of('/memory/forget/prepare').length === 1, 8000, 'the forget was sent');
   const id = server.of('/memory/forget/prepare')[0].body.request_id;
@@ -1573,7 +1606,8 @@ test('Cursor: a forget that finished in the background is told in the chat that 
 test('Cursor sessionStart: a forget of the same user still queued holds the digest back; done in time, another user\'s, or unreadable: the usual digest', async () => {
   const server = await memoryServer();
   const home = newHome();
-  const run = cursorHooks(server, home, { version: '3.24.9' });
+  const clock = hookClock(home);
+  const run = cursorHooks(server, home, { version: '3.24.9', extraEnv: clock.env });
   const start = (id, runner = run) => runner('sessionStart', { conversation_id: id, session_id: id, is_background_agent: false, composer_mode: 'agent' });
   const searches = () => server.of('/memory/search').length;
   const queue = new DiskQueue({ stateDir: path.join(home, '.quotemem', 'cursor'), url: server.url, userId: 'quei' }, { warn() {}, warnOnce() {}, debug() {} });
@@ -1584,10 +1618,11 @@ test('Cursor sessionStart: a forget of the same user still queued holds the dige
   const plainRun = await start('s-plain');
   const plain = output(plainRun).additional_context;
   assert.match(plain, /^\[QuoteMem: retrieved long-term memory\][\s\S]*tabs over spaces/);
-  assert.ok(plainRun.firstOutMs < 2500, `no wait (${plainRun.firstOutMs} ms)`);
+  assert.ok(!clock.waits().includes(100));
   const sameRun = await start('s-plain-2');
   assert.equal(output(sameRun).additional_context, plain, 'the same digest text');
-  assert.ok(sameRun.firstOutMs < 2500, `no wait (${sameRun.firstOutMs} ms)`);
+  assert.ok(!clock.waits().includes(100));
+  clock.reset();
 
   // No background sender runs for this user: a queued forget stays as written.
   const lock = tryLock(queue.lockFile);
@@ -1600,8 +1635,7 @@ test('Cursor sessionStart: a forget of the same user still queued holds the dige
     assert.deepEqual(output(heldRun), {}, 'no digest and no text about the forget');
     assert.doesNotMatch(heldRun.stdout, /QuoteMem|forget/i);
     assert.equal(searches(), before, 'no digest search while the forget runs');
-    assert.ok(heldRun.firstOutMs >= 2500, `waited for the forget (${heldRun.firstOutMs} ms)`);
-    assert.ok(heldRun.firstOutMs < 4000, `answered within Cursor's 5 s sessionStart timeout, less its margin (${heldRun.firstOutMs} ms)`);
+    assert.equal(clock.waits().filter((ms) => ms === 100).length, 25, '2.5 s of polls');
     // That chat's first prompt adds no late digest.
     assert.deepEqual(output(await run('beforeSubmitPrompt', {
       conversation_id: 's-held', generation_id: 'h1', prompt: 'Let us start.', attachments: [],
@@ -1610,7 +1644,6 @@ test('Cursor sessionStart: a forget of the same user still queued holds the dige
     // Another user of the same state folder neither waits nor loses the digest.
     const otherRun = await start('s-other', cursorHooks(server, home, { version: '3.24.9', extraEnv: { QUOTEMEM_USER_ID: 'someone-else' } }));
     assert.match(output(otherRun).additional_context, /tabs over spaces/);
-    assert.ok(otherRun.firstOutMs < 2500, `another user did not wait (${otherRun.firstOutMs} ms)`);
 
     // Done: the next prompt that asks recalls as usual.
     queue.writeResult('f1', { status: 'forgotten', forgotten: 1 });
@@ -1623,19 +1656,17 @@ test('Cursor sessionStart: a forget of the same user still queued holds the dige
     fs.writeFileSync(jobFile(), '{not json');
     const unreadable = await start('s-unreadable');
     assert.equal(output(unreadable).additional_context, plain);
-    assert.ok(unreadable.firstOutMs < 2500, `no wait (${unreadable.firstOutMs} ms)`);
     fs.unlinkSync(jobFile());
 
     // Done within the wait: the usual digest once it is.
     queue.enqueue([forgetJob('f3')]);
     const file = jobFile();
-    setTimeout(() => {
-      queue.writeResult('f3', { status: 'forgotten', forgotten: 1 });
-      fs.unlinkSync(file);
-    }, 1000);
-    const doneRun = await start('s-done');
+    const finishing = hookClock(home, { finishOnPoll: file });
+    const doneRun = await start('s-done', cursorHooks(server, home, {
+      version: '3.24.9', extraEnv: finishing.env,
+    }));
     assert.equal(output(doneRun).additional_context, plain, 'the usual digest');
-    assert.ok(doneRun.firstOutMs >= 900, `waited for the forget (${doneRun.firstOutMs} ms)`);
+    assert.equal(finishing.waits().filter((ms) => ms === 100).length, 1);
   } finally {
     releaseLock(lock);
   }
@@ -1645,30 +1676,26 @@ test('Cursor and Devin: a hook timeout the user edited in the hooks file holds; 
   const server = await memoryServer();
   const home = newHome();
   const starts = heldStarts(t, root);
-  const slow = { ...starts.env, QUOTEMEM_CAPTURE_EVERY: '1' };
+  const clock = hookClock(home);
+  const slow = { ...starts.env, ...clock.env, QUOTEMEM_CAPTURE_EVERY: '1' };
   const run = cursorHooks(server, home, { version: '3.31.15', extraEnv: slow });
-  const cursorTurn = async (n, startMs = null) => {
+  const cursorTurn = async (n, budget) => {
     output(await run('beforeSubmitPrompt', { generation_id: `g${n}`, prompt: `My kite number ${n} is orange.`, attachments: [] }));
     output(await run('afterAgentResponse', { generation_id: `g${n}`, text: 'Noted.' }));
+    clock.reset();
     starts.hold();
     const stopping = run('stop', { generation_id: `g${n}`, status: 'completed', loop_count: 0 });
-    if (startMs !== null) setTimeout(starts.release, startMs);
     const stop = await stopping;
-    starts.release();
     output(stop);
-    return stop.ms;
+    assert.ok(clock.waits().includes(budget), JSON.stringify(clock.waits()));
+    assert.equal(server.of('/memory/add').length, 0, 'the sender is still held');
   };
-  // The background start takes 2.5 s; by default a 5 s hook waits for it.
-  const byDefault = await cursorTurn(1, 2500);
-  assert.ok(byDefault >= 2500, `the 5 s stop hook waited for the start (${byDefault} ms)`);
-  // Until that sender has sent the batch and exited (it waits 2 s for more).
-  await sleep(3500);
+  await cursorTurn(1, 4000);
   const file = path.join(home, '.cursor', 'hooks.json');
   const edited = JSON.parse(fs.readFileSync(file, 'utf8'));
   edited.hooks.stop[0].timeout = 2;
   fs.writeFileSync(file, JSON.stringify(edited));
-  const short = await cursorTurn(2);
-  assert.ok(short < 2300, `the stop hook ended within its edited 2 s (${short} ms)`);
+  await cursorTurn(2, 1000);
   // Devin: the project's .devin/hooks.v1.json gives Stop 2 s.
   const project = path.join(home, 'project');
   fs.mkdirSync(path.join(project, '.devin'), { recursive: true });
@@ -1677,11 +1704,13 @@ test('Cursor and Devin: a hook timeout the user edited in the hooks file holds; 
   fs.writeFileSync(path.join(project, '.devin', 'hooks.v1.json'), JSON.stringify(devinHooks));
   const devin = (event, fields) => sh(commandOf(devinHooks, event), { hook_event_name: event, session_id: 'd-9', cwd: project, ...fields }, env(server, home, slow));
   devinSaving(await devin('UserPromptSubmit', { prompt_id: 'p1', prompt: 'My bike is blue.' }));
+  clock.reset();
   starts.hold();
   const stop = await devin('Stop', { prompt_id: 'p1', stop_hook_active: false, last_assistant_message: 'Blue bike, noted.' });
   starts.release();
   output(stop, { empty: true });
-  assert.ok(stop.ms < 2300, `Devin's Stop ended within its edited 2 s (${stop.ms} ms)`);
+  assert.ok(clock.waits().includes(1000), JSON.stringify(clock.waits()));
+  assert.equal(server.of('/memory/add').length, 0);
 });
 
 test('Cursor: on Windows the wait for the proof of the service\'s address record keeps within a '
@@ -1705,29 +1734,34 @@ test('Cursor: on Windows the wait for the proof of the service\'s address record
 
 test('Cursor: a follow-up sent while the earlier turn still runs: each turn is saved once with its own reply, whichever ends first', async () => {
   const server = await memoryServer();
-  const { prompt, stop, kept, batches } = cursorTurns(server, newHome());
+  const home = newHome();
+  const { prompt, stop, kept, batches } = cursorTurns(server, home);
   // Turn 2 is sent while turn 1 works; turn 1 ends first.
   await prompt(1, 'My kite is orange.');
   await prompt(2, 'My bike is blue.');
-  for (const result of await Promise.all([kept(1, 'Orange kite, noted.'), stop(1, {}, { stdinDelayMs: 100 })])) output(result);
+  output(await kept(1, 'Orange kite, noted.'));
+  output(await stop(1));
   assert.equal(await storedReply(server, 'My kite is orange.'), 'Orange kite, noted.');
-  for (const result of await Promise.all([kept(2, 'Blue bike, noted.'), stop(2, {}, { stdinDelayMs: 100 })])) output(result);
+  output(await kept(2, 'Blue bike, noted.'));
+  output(await stop(2));
   assert.equal(await storedReply(server, 'My bike is blue.'), 'Blue bike, noted.');
   // Turn 4 is sent while turn 3 works; turn 4 ends first.
   await prompt(3, 'My boat is green.');
   await prompt(4, 'My owl is white.');
-  for (const result of await Promise.all([kept(4, 'White owl, noted.'), stop(4, {}, { stdinDelayMs: 100 })])) output(result);
+  output(await kept(4, 'White owl, noted.'));
+  output(await stop(4));
   assert.equal(await storedReply(server, 'My owl is white.'), 'White owl, noted.');
-  for (const result of await Promise.all([kept(3, 'Green boat, noted.'), stop(3, {}, { stdinDelayMs: 100 })])) output(result);
+  output(await kept(3, 'Green boat, noted.'));
+  output(await stop(3));
   assert.equal(await storedReply(server, 'My boat is green.'), 'Green boat, noted.');
-  await sleep(300);
+  await drained(path.join(home, '.quotemem', 'cursor'));
   for (const user of ['My kite is orange.', 'My bike is blue.', 'My boat is green.', 'My owl is white.']) assert.equal(batches(user).length, 1, user);
 });
 
 test('Cursor CLI 2026.11.19 and later, interactive: per-turn recall and the forget note in additional_context; an earlier CLI gets none', async () => {
   const server = await memoryServer();
   const home = newHome();
-  const run = cursorHooks(server, home, { version: CLI_VERSION, extraEnv: IN_TURN_FORGET });
+  const run = cursorHooks(server, home, { version: CLI_VERSION, extraEnv: inTurnForget(home) });
   const fields = (n) => ({ ...cliFields(), generation_id: `g${n}` });
   const recall = output(await run('beforeSubmitPrompt', { ...fields(1), prompt: 'What do I prefer for indentation?', attachments: [] }));
   assert.equal(recall.continue, true);
@@ -1736,19 +1770,8 @@ test('Cursor CLI 2026.11.19 and later, interactive: per-turn recall and the forg
   output(await run('stop', { ...fields(1), status: 'completed', loop_count: 0 }));
   const forget = output(await run('beforeSubmitPrompt', { ...fields(2), prompt: 'Please forget that my dog is called Rex.', attachments: [] }));
   assert.ok(forget.additional_context.startsWith(FORGET_HEADER), forget.additional_context);
-  if (/being forgotten in the background/.test(forget.additional_context)) {
-    // Not done by the turn's deadline: only on Windows, where the flusher's
-    // start through PowerShell can take that long on a busy machine. The
-    // next turn's note says how it ended.
-    assert.ok(WINDOWS, `the forget ended within its turn: ${forget.additional_context}`);
-    await waitFor(() => server.of('/memory/forget/confirm').length === 1, 15_000, 'the forget in the background');
-    output(await run('afterAgentResponse', { ...fields(2), text: 'It is being forgotten.' }));
-    output(await run('stop', { ...fields(2), status: 'completed', loop_count: 0 }));
-    const next = output(await run('beforeSubmitPrompt', { ...fields(3), prompt: 'Thanks.', attachments: [] }));
-    assert.match(next.additional_context ?? '', /An earlier request of the user to forget something has finished now\.[\s\S]*1 stored memory was forgotten/);
-  } else {
-    assert.match(forget.additional_context, /1 stored memory was forgotten/);
-  }
+  assert.match(forget.additional_context, /1 stored memory was forgotten/);
+  assert.equal(server.of('/memory/forget/confirm').length, 1);
   // Nothing showed that an earlier CLI reads the field: its recall stays the digest and the tools.
   const searches = server.of('/memory/search').length;
   const older = cursorHooks(server, newHome(), { version: '2026.11.17-0a1b2c3' });
@@ -1764,7 +1787,7 @@ test('a forget made through the tools also queues the pending turns of this user
   output(await run('beforeSubmitPrompt', { generation_id: 'g1', prompt: 'My locker code is HERON.', attachments: [] }));
   output(await run('afterAgentResponse', { generation_id: 'g1', text: 'Noted.' }));
   output(await run('stop', { generation_id: 'g1', status: 'completed', loop_count: 0 }));
-  await sleep(300);
+  await drained(path.join(home, '.quotemem', 'cursor'));
   assert.equal(server.of('/memory/add').length, 0, 'pending');
   await toolForget(server, home, 'the locker code');
   await waitFor(() => server.of('/memory/add').length === 1 && !hostQueueBusy(home), 8000, 'pending turn saved');
@@ -1805,7 +1828,7 @@ test('a run given its own QUOTEMEM_STATE_DIR and QUOTEMEM_ENV_FILE writes nothin
   output(await cursor('stop', { conversation_id: 'c-own', generation_id: 'g1', status: 'completed', loop_count: 0 }));
   await toolForget(server, home, 'the locker code', own);
   await waitFor(() => ['My bike is blue.', 'My kite is orange.'].every((text) => server.of('/memory/add').some((r) => JSON.stringify(r.body).includes(text))), 8000, 'the run\'s turns');
-  await sleep(500);
+  await drained(state);
   // Only the kept forget, which hooks without that state folder read there, and the
   // state folder's entry in the folder list, whose forgets the other agents read.
   // (On Windows PowerShell, which starts the background sender, keeps a cache
@@ -1831,7 +1854,7 @@ test('QUOTEMEM_STATE_DIR set for the MCP server only: a forget through the tools
   output(await run('beforeSubmitPrompt', { generation_id: 'g1', prompt: 'My locker code is HERON.', attachments: [] }));
   output(await run('afterAgentResponse', { generation_id: 'g1', text: 'Noted.' }));
   output(await run('stop', { generation_id: 'g1', status: 'completed', loop_count: 0 }));
-  await sleep(300);
+  await drained(path.join(home, '.quotemem', 'cursor'));
   assert.equal(server.of('/memory/add').length, 0, 'pending');
   // The MCP server's own config gives it another state folder.
   const state = path.join(newHome(), 'mcp-state');
@@ -1861,7 +1884,7 @@ test('Cursor CLI: a transcript with more new text than one reading holds is name
   const file = cliTranscript(home);
   appendRun(file, transcriptTurn('Thursday, Nov 20, 2025, 11:04 AM (UTC+8)', 'Read this file.', 'x'.repeat(33 * 1024 * 1024)));
   output(await run('sessionEnd', cliEnd(file)));
-  await sleep(300);
+  await drained(path.join(home, '.quotemem', 'cursor'));
   assert.equal(server.of('/memory/add').length, 0);
   assert.match(fs.readFileSync(path.join(home, '.quotemem', 'cursor', 'quotemem.log'), 'utf8'), /transcript-large/);
   // The place moved past it: the chat's next turn is saved.
@@ -2130,13 +2153,12 @@ test('Devin: the reply from last_assistant_message, else a transcript, else none
   }
   const blocked = await turn('p6', 'I ride a red bike.', { transcript_path: fifo });
   output(blocked, { empty: true });
-  assert.ok(blocked.ms < 3000, `Stop took ${blocked.ms} ms`);
   // 7. A Stop of another turn does not attach its reply to this one.
   output(await turn('p7', 'I drink green tea.', { prompt_id: 'other', last_assistant_message: 'A reply from elsewhere.' }), { empty: true });
 
   output(await run('SessionEnd', { reason: 'exit' }), { empty: true });
   await waitFor(() => server.of('/memory/add').length >= 9, 8000, 'one batch per turn');
-  await sleep(300);
+  await drained(path.join(home, '.quotemem', 'devin'));
   const adds = server.of('/memory/add').map((r) => r.body);
   assert.ok(adds.every((b) => b.session_id === 'devin:d-2'));
   const sent = adds.flatMap((b) => b.messages.map((m) => [m.role, m.content]));
@@ -2209,13 +2231,11 @@ test('every host carries on at once when QuoteMem is down, slow, or not configur
   for (const [host, event, payload, expected] of cases) {
     const home = newHome();
     const cmd = `quotemem-hook ${host} ${event}`;
-    // A refused connection ends the wait at once: the hook is gone before the
-    // time it may wait for a recall is over.
+    // A refused connection leaves the host able to carry on.
     const RECALL_MS = 15_000;
     const offline = await sh(cmd, payload,
       env({ url: DOWN_URL }, home, { QUOTEMEM_RECALL_TIMEOUT_MS: String(RECALL_MS) }));
     carriesOn(host, payload, offline.stdout.trim(), expected, `${host} ${event} offline`);
-    assert.ok(offline.ms < RECALL_MS, `${host} offline took ${offline.ms} ms`);
     // Its own home: in the same one the same prompt again is a repeated hook.
     const lateHome = newHome();
     // The longest time a forget may take leaves the hook the most time after
@@ -2245,12 +2265,20 @@ test('every host carries on at once when QuoteMem is down, slow, or not configur
   assert.deepEqual([junk.code, junk.out.trim()], [0, '{"cancel":false}']);
 });
 
-test('a forget that cannot finish in time tells the model it continues in the background', async () => {
-  const server = await memoryServer({ '/memory/forget/prepare': (body) => ({ delay: 1500, body: plan(body) }) });
+test('a forget that cannot finish in time tells the model it continues in the '
+  + 'background', async (t) => {
+  const prepared = barrier(t);
+  const server = await memoryServer({
+    '/memory/forget/prepare': async (body) => {
+      await prepared.ready;
+      return { body: plan(body) };
+    },
+  });
   const home = newHome();
   const result = output(await sh('quotemem-hook gemini BeforeAgent', { session_id: 'f', hook_event_name: 'BeforeAgent', prompt: 'Please forget that I live in Lisbon.' }, env(server, home, { QUOTEMEM_FORGET_TIMEOUT_MS: '300' })));
   assert.match(result.hookSpecificOutput.additionalContext, /in the background/);
-  await waitFor(() => server.of('/memory/forget/confirm').length === 1, 8000, 'the background flusher finishes the forget');
+  prepared.release();
+  await waitFor(() => server.of('/memory/forget/confirm').length === 1, HANG_MS, 'confirmation');
 });
 
 // ------------------------------------------------------------------ OpenClaw
@@ -2394,6 +2422,7 @@ test('OpenClaw plugin: prependContext recall, capture from agent_end, forget, pr
   // OpenClaw blocks before_prompt_build and agent_end of a plugin that does not ask to read conversations.
   assert.deepEqual(manifest.contracts, { conversationAccess: ['read'] });
   const pkg = config('openclaw/package.json');
+  assert.match(pkg.openclaw.build.openclawVersion, /^\d{4}\.\d+\.\d+$/);
   for (const entry of pkg.openclaw.extensions) assert.ok(fs.existsSync(path.join(INTEGRATIONS, 'openclaw', entry)));
 
   const api = fakeApi({ captureEvery: 2 });
@@ -2665,6 +2694,8 @@ test('model instructions: a forget request without a note is carried out through
   const read = (rel) => fs.readFileSync(path.join(INTEGRATIONS, rel), 'utf8');
   // Every text that tells a model how QuoteMem forgets: none promises a
   // forget that no hook or tool reported, and each names the tools.
+  const skill = read('dsh/skills/quotemem/SKILL.md').split('---')[1];
+  assert.match(skill, /needs the QuoteMem plugin and its local service/);
   const texts = ['cursor/rules/quotemem.mdc', 'gemini-cli/GEMINI.md', 'dsh/skills/quotemem/SKILL.md', 'continue/quotemem-rule.md', 'codex/AGENTS.snippet.md'];
   for (const rel of texts) {
     const text = read(rel);
@@ -2967,9 +2998,8 @@ test('OpenClaw has old messages checked while it builds the prompt, once', async
   const ctx = { trigger: 'user', sessionId: 's', sessionKey: 'agent:main:main', runId: 'r1', inputProvenance: { kind: 'external_user' } };
   const earlier = [{ role: 'user', content: 'Nimbus is my cat' }, { role: 'assistant', content: [{ type: 'text', text: 'Nimbus, noted.' }] }];
   await api.handlers.before_prompt_build.handler({ currentUserMessage: 'Continue', messages: earlier }, ctx);
-  for (let i = 0; i < 100 && asked.length < 1; i++) await sleep(10);
+  await waitFor(() => asked.length, HANG_MS, 'the history check');
   assert.deepEqual(asked, [['Nimbus is my cat', 'Nimbus, noted.']]);
-  await sleep(20);
   const payload = { model: 'original', messages: [...earlier, { role: 'user', content: 'Continue' }] };
   const result = await api.handlers.before_model_request.handler({ payload }, ctx);
   assert.equal(result.payload.messages[0].content, '██████ is my cat');

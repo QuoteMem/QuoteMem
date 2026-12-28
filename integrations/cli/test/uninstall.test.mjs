@@ -226,6 +226,8 @@ test('uninstallDesktop: takes out sign-in, the apps, the service and its record,
   const mac = fresh();
   const replay = path.join(mac.home, '.quotemem', 'forgotten', '0123456789abcdef.json');
   writeJson(replay, { items: [] });
+  const downloads = path.join(mac.home, '.quotemem', 'releases');
+  writeJson(path.join(downloads, '1.0.0', 'package.json'), { name: 'quotemem' });
   const ranges = path.join(mac.home, '.quotemem', 'history-ranges.json');
   const waitingRanges = path.join(mac.home, '.quotemem', 'history-ranges.d', '000000000000001-1-000000001-aabbccddeeff.json');
   writeJson(ranges, { v: 1, users: {} });
@@ -254,6 +256,7 @@ test('uninstallDesktop: takes out sign-in, the apps, the service and its record,
     ['autostart', true, null], ['apps', true, null], ['service', true, null], ['runtime', true, null],
   ]);
   assert.ok(!fs.existsSync(replay), 'local forget replay was removed');
+  assert.ok(!fs.existsSync(downloads), 'downloaded releases were removed');
   assert.ok(!fs.existsSync(ranges) && !fs.existsSync(path.dirname(waitingRanges)), 'the kept ranges of old chat messages were removed');
   assert.ok(!fs.existsSync(desktop.agentFile(mac.env, 'darwin')), 'the LaunchAgent is gone');
   assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(path.join(workbuddy, 'mcp.json'), 'utf8')).mcpServers), ['other']);
@@ -510,8 +513,11 @@ test('quotemem uninstall: the desktop app uses its own Node and offers JSON and 
     const code = await desktop.cmdUninstall(argv, { out, err, ...options });
     return { code, out: out.text(), err: err.text() };
   };
-  const npm = await run([], { env: { HOME: root }, platform: 'darwin' });
+  const downloads = path.join(root, '.quotemem', 'releases');
+  writeJson(path.join(downloads, '1.0.0', 'package.json'), { name: 'quotemem' });
+  const npm = await run([], { env: { HOME: root, USERPROFILE: root }, platform: 'darwin' });
   assert.equal(npm.code, 2);
+  assert.ok(!fs.existsSync(downloads), 'npm uninstall guidance clears downloaded releases');
   assert.match(npm.err, /installed QuoteMem desktop app/);
   assert.match(npm.err, /quotemem stop\n +quotemem install --remove --all --write .*\n +npm uninstall -g quotemem\n/, 'and what removes the npm package');
   const windows = await run([], { env: { HOME: root }, platform: 'win32' });

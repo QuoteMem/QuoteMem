@@ -71,7 +71,8 @@ ERROR_CODES: Final = frozenset({
     "scope_denied", "scope_quarantined", "secret_rejected", "service_stopping", "service_unhealthy",
     "service_unreachable", "settings_changed", "settings_locked", "settings_not_saved",
     "shape_log_unwritable", "spend_cap_reached", "stale_evidence", "start",
-    "stopping", "storage_conflict", "storage_failed", "storage_full", "store_unavailable",
+    "stopping", "storage_conflict", "storage_failed", "storage_full",
+    "store_file_busy", "store_unavailable",
     "subject_not_found",
     "subject_type_refused", "superseded_in_add", "supplemented", "support_budget_exceeded",
     "target_changed", "tenant_mismatch", "texture_failed", "thinking_refused", "timeout",
@@ -112,20 +113,21 @@ def in_words(error: Exception) -> str:
 
 
 class OtherRelease(QuoteMemError):
-    """A stored schema belongs to another release."""
+    """A store this operation cannot open."""
 
     message = (
-        "Another release of QuoteMem made this folder. Nothing in it was changed. "
-        "Open it with the release that made it, or start this release with a new, empty "
-        "folder using `--data-dir <new data dir>`. Waiting plugin messages stay with the "
-        "old store. They will not go to the new folder. Before using `quotemem import`, "
-        "review your chats. If you asked QuoteMem to forget something, ask again after the "
-        "import. "
-        "https://github.com/QuoteMem/QuoteMem/blob/main/docs/service.md#start-fresh"
+        "QuoteMem does not recognize this store's format. "
+        "Open it with the version that made it or restore a sound copy."
+    )
+    older = (
+        "Start this version of QuoteMem on the folder to upgrade it before trying again."
+    )
+    newer = (
+        "This store was made by a newer version of QuoteMem. Update QuoteMem to open it."
     )
 
-    def __init__(self) -> None:
-        super().__init__("schema_mismatch", self.message)
+    def __init__(self, message: str | None = None) -> None:
+        super().__init__("schema_mismatch", self.message if message is None else message)
 
 
 class RecoveryInProgress(QuoteMemError):

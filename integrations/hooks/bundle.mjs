@@ -19,6 +19,7 @@ const integrations = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 
 export const BUNDLES = {
   'gemini-cli': {
     'quotemem-hook.mjs': 'hooks/quotemem-hook.mjs',
+    'runner.mjs': 'hooks/runner.mjs',
     'hosts.mjs': 'hooks/hosts.mjs',
     'env.mjs': 'hooks/env.mjs',
     'mcp.mjs': 'hooks/mcp.mjs',

@@ -187,14 +187,14 @@ def read_offline(data_dir: Path) -> Iterator[_OfflinePages]:
             by a crash (start the service once to recover it); ``index_rebuilding``
             while a forget or erasure of the user is unfinished.
     """
-    from quotemem.agent.settings import AGENT_JOB_ID, no_store
+    from quotemem.agent.export import require_store_release
     from quotemem.core.existing_job import open_existing_job
+    from quotemem.providers.config import AGENT_JOB_ID
     from quotemem.providers.keyring import LocalKeyring
     from quotemem.service.ownership import OwnershipError, WorkspaceOwner
 
     workspace = data_dir.expanduser() / "workspace"
-    if not (workspace / "memory.db").is_file():
-        raise no_store(data_dir)
+    require_store_release(data_dir)
     selected = workspace.resolve(strict=True)
     with ExitStack() as stack:
         try:

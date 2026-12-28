@@ -7,6 +7,7 @@ from enum import Enum
 
 from quotemem.core.controls import ControlRowV1, WorkspaceBindingV1
 from quotemem.core.errors import OtherRelease, QuoteMemError
+from quotemem.store.forms import NEWEST
 from quotemem.store.schemas import schema_fingerprint
 
 
@@ -43,6 +44,8 @@ def layout_for_binding(
         or value.tenant_digest != hashlib.sha256(tenant_id.encode()).hexdigest()
         or value.embedding_dimension != dimension):
         raise QuoteMemError("workspace_binding_mismatch", "Stored workspace identity differs")
-    if value.schema_fingerprint == schema_fingerprint(dimension):
+    if value.store_form is not None and value.store_form > NEWEST:
+        raise OtherRelease(OtherRelease.newer)
+    if value.store_form == NEWEST and value.schema_fingerprint == schema_fingerprint(dimension):
         return StorageLayout.NORMALIZED
     raise OtherRelease()

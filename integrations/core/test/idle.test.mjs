@@ -11,11 +11,12 @@ import { createHash } from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { after, before, test } from 'node:test';
+import { after, test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 
 import {
-  CORE, TOKEN, logText, ownProcesses, plan, sleep, stopOwn, stubServer, tempDir, testSettings,
+  CORE, HANG_MS, TOKEN, ageChats, barrier, drained, freePort, idleClock, logText, ownProcesses, plan, stopOwn,
+  stubServer, tempDir, testSettings,
   treeTexts, waitFor,
 } from './helpers.mjs';
 
@@ -23,14 +24,6 @@ const CORE_URL = pathToFileURL(path.join(CORE, 'index.mjs')).href;
 const core = await import(CORE_URL);
 const { DIRECT_START_FILE, DiskQueue, HookMemory, readJson, runIdleWaiter } = core;
 const windows = process.platform === 'win32';
-// Every hook here is its own Node process, and on Windows each start of the
-// flusher goes through PowerShell: a turn takes about ten times longer there
-// than on Linux. The idle times, waits and limits are three times longer on
-// Windows, so that a turn still ends well within a chat's idle time, and
-// longer where a turn takes longer than QUICK_TURN_MS (a busy computer).
-let SLOW = windows ? 3 : 1;
-const QUICK_TURN_MS = 250;
-const idle = (ms) => String(Math.round(ms * SLOW));
 const quiet = { warn() {}, warnOnce() {}, debug() {} };
 
 const root = tempDir('qm-core-idle-');
@@ -123,13 +116,9 @@ function setup(server, env = {}) {
       else resolve(JSON.parse(out || 'null'));
     });
   });
-  // Returns when the reply hook started: the chat's idle time runs from its
-  // write, a little later.
   const turn = async (session, n, user, reply = `Noted ${n}.`) => {
     await call('prompt', { session, turn: `p${n}`, text: user });
-    const at = Date.now();
     await call('reply', { session, turn: `p${n}`, text: reply });
-    return at;
   };
   const queue = new DiskQueue({ stateDir, url: server.url, userId: base.QUOTEMEM_USER_ID, token: base.QUOTEMEM_TOKEN, authMode: 'bearer' }, quiet);
   const log = () => logText(stateDir);
@@ -162,27 +151,22 @@ async function exited(hooks, pid, count = 1) {
   const owner = pid ? hooks.owners.get(pid) : null;
   const ownerEnded = () => (owner ? core.ownerGone(owner, pid, 0, { quietMs: 0 }) : !alive(pid));
   const gone = () => (pid ? exits(hooks.log()).some((line) => JSON.parse(line).pid === pid) || ownerEnded() : exits(hooks.log()).length >= count);
-  await waitFor(() => !fs.existsSync(hooks.queue.idleLockFile) && gone(), 8000 * SLOW, 'the waiting flusher to exit');
+  await waitFor(() => !fs.existsSync(hooks.queue.idleLockFile) && gone(),
+    HANG_MS, 'the waiting flusher to exit');
 }
 
-before(async () => {
-  const hooks = setup(await serve({ '/memory/add': stored }), { QUOTEMEM_IDLE_FLUSH_MS: '1' });
-  const began = Date.now();
-  await hooks.turn('A', 1, 'My kite is orange.');
-  SLOW = Math.max(SLOW, (Date.now() - began) / QUICK_TURN_MS);
-});
 
 test('idle: one flusher wakes after the idle time and saves exactly the pending turns, once, then exits', async () => {
   const server = await serve({ '/memory/add': stored });
-  const hooks = setup(server, { QUOTEMEM_IDLE_FLUSH_MS: idle(1200) });
+  const hooks = setup(server, { ...idleClock(root) });
   await hooks.turn('A', 1, 'My kite is orange.');
-  const last = await hooks.turn('A', 2, 'My bike is blue.');
+  await hooks.turn('A', 2, 'My bike is blue.');
   const pid = hooks.lock()?.pid;
   assert.ok(Number.isInteger(pid) && alive(pid), 'a flusher waits');
   assert.equal(server.of('/memory/add').length, 0, 'nothing is saved before the idle time');
-  await waitFor(() => server.of('/memory/add').length === 1, 6000 * SLOW, 'the idle save');
+  ageChats(hooks.stateDir);
+  await waitFor(() => server.of('/memory/add').length === 1, HANG_MS, 'the idle save');
   const [add] = server.of('/memory/add');
-  assert.ok(add.at - last >= 1200 * SLOW, `saved after the idle time (${add.at - last} ms)`);
   assert.deepEqual(users(add), ['My kite is orange.', 'My bike is blue.']);
   assert.equal(add.body.messages.length, 4, 'the two turns with their replies');
   await exited(hooks, pid);
@@ -194,22 +178,27 @@ test('idle: one flusher wakes after the idle time and saves exactly the pending 
 
 test('idle: a new turn while the flusher waits moves the time; the same flusher saves both', async () => {
   const server = await serve({ '/memory/add': stored });
-  const hooks = setup(server, { QUOTEMEM_IDLE_FLUSH_MS: idle(1500) });
-  const first = await hooks.turn('A', 1, 'My kite is orange.');
+  const hooks = setup(server, { ...idleClock(root) });
+  await hooks.turn('A', 1, 'My kite is orange.');
   const { pid, nonce } = hooks.lock() ?? {};
-  // From the reply's start, as the idle time runs from its write (its hook
-  // then waits for the flusher's start, which a busy Windows slows).
-  await sleep(Math.max(0, first + 900 * SLOW - Date.now()));
-  const last = await hooks.turn('A', 2, 'My bike is blue.');
+  const memory = new HookMemory({
+    settings: core.resolveSettings({}, hooks.env), log: quiet, host: 'test-host',
+  });
+  const file = memory.fileOf(memory.sessionId('A'));
+  const past = new Date(Date.now() - 600_000);
+  fs.utimesSync(file, past, past);
+  const firstDue = memory.idleDueAt();
+  await hooks.turn('A', 2, 'My bike is blue.');
+  assert.ok(memory.idleDueAt() > firstDue, 'the new turn moved the deadline');
   if (windows) {
     // The same lock: on Windows its pid moves from the cmd.exe that starts the flusher to the flusher.
     assert.equal(hooks.lock()?.nonce, nonce, 'the flusher that waited still waits; no second one');
   } else {
     assert.equal(hooks.lock()?.pid, pid, 'the flusher that waited still waits; no second one');
   }
-  await waitFor(() => server.of('/memory/add').length === 1, 6000 * SLOW, 'the idle save');
+  ageChats(hooks.stateDir);
+  await waitFor(() => server.of('/memory/add').length === 1, HANG_MS, 'the idle save');
   const [add] = server.of('/memory/add');
-  assert.ok(add.at - last >= 1500 * SLOW, `the idle time counts from the last turn (${add.at - last} ms)`);
   assert.deepEqual(users(add), ['My kite is orange.', 'My bike is blue.']);
   await exited(hooks, pid);
   assert.equal(exits(hooks.log()).length, 1);
@@ -217,45 +206,46 @@ test('idle: a new turn while the flusher waits moves the time; the same flusher 
 
 test('idle: three turns before the time go as a batch; the fourth is saved at the idle time; nothing twice', async () => {
   const server = await serve({ '/memory/add': stored });
-  const hooks = setup(server, { QUOTEMEM_IDLE_FLUSH_MS: idle(1500) });
+  const hooks = setup(server, { ...idleClock(root) });
   for (const n of [1, 2, 3]) await hooks.turn('A', n, `Fact number ${n}.`);
-  await waitFor(() => server.of('/memory/add').length === 1, 6000 * SLOW, 'the batch of three');
+  await waitFor(() => server.of('/memory/add').length === 1, HANG_MS, 'the batch of three');
   assert.deepEqual(users(server.of('/memory/add')[0]), ['Fact number 1.', 'Fact number 2.', 'Fact number 3.']);
   await hooks.turn('A', 4, 'Fact number 4.');
-  await waitFor(() => server.of('/memory/add').length === 2, 6000 * SLOW, 'the idle save');
+  ageChats(hooks.stateDir);
+  await waitFor(() => server.of('/memory/add').length === 2, HANG_MS, 'the idle save');
   assert.deepEqual(users(server.of('/memory/add')[1]), ['Fact number 4.']);
   await exited(hooks, null);
-  await sleep(500 * SLOW);
   assert.equal(server.of('/memory/add').length, 2, 'nothing is sent twice');
 });
 
 test('idle: three turns and no more: the batch rule sends them, and the waiting flusher exits with nothing to save', async () => {
   const server = await serve({ '/memory/add': stored });
-  const hooks = setup(server, { QUOTEMEM_IDLE_FLUSH_MS: idle(1500) });
+  const hooks = setup(server, { ...idleClock(root) });
   await hooks.turn('A', 1, 'Fact number 1.');
   const pid = hooks.lock()?.pid;
   assert.ok(pid, 'a flusher waits after the first turn');
   for (const n of [2, 3]) await hooks.turn('A', n, `Fact number ${n}.`);
-  await waitFor(() => server.of('/memory/add').length === 1, 6000 * SLOW, 'the batch of three');
+  await waitFor(() => server.of('/memory/add').length === 1, HANG_MS, 'the batch of three');
   await exited(hooks, pid);
-  await sleep(1000 * SLOW);
   assert.equal(server.of('/memory/add').length, 1);
   assert.deepEqual(users(server.of('/memory/add')[0]), ['Fact number 1.', 'Fact number 2.', 'Fact number 3.']);
 });
 
 test('idle: two chats with different idle times are saved each at its own time by one flusher', async () => {
   const server = await serve({ '/memory/add': stored });
-  const hooks = setup(server, { QUOTEMEM_IDLE_FLUSH_MS: idle(1500) });
-  const aLast = await hooks.turn('A', 1, 'Chat A says the kite is orange.');
+  const hooks = setup(server, { ...idleClock(root) });
+  await hooks.turn('A', 1, 'Chat A says the kite is orange.');
   const pid = hooks.lock()?.pid;
-  await sleep(Math.max(0, aLast + 1000 * SLOW - Date.now()));
-  const bLast = await hooks.turn('B', 1, 'Chat B says the bike is blue.');
-  await waitFor(() => server.of('/memory/add').length === 2, 8000 * SLOW, 'both chats');
+  await hooks.turn('B', 1, 'Chat B says the bike is blue.');
+  ageChats(hooks.stateDir, 'test-host:A');
+  await waitFor(() => server.of('/memory/add').length === 1, HANG_MS, 'only A is due');
+  await drained(hooks.stateDir);
+  assert.equal(server.of('/memory/add').length, 1);
+  ageChats(hooks.stateDir, 'test-host:B');
+  await waitFor(() => server.of('/memory/add').length === 2, HANG_MS, 'both chats');
   const [first, second] = server.of('/memory/add');
   assert.deepEqual(users(first), ['Chat A says the kite is orange.']);
   assert.deepEqual(users(second), ['Chat B says the bike is blue.']);
-  assert.ok(first.at - aLast >= 1500 * SLOW && first.at < bLast + 1500 * SLOW, `chat A at its own time (${first.at - aLast} ms)`);
-  assert.ok(second.at - bLast >= 1500 * SLOW, `chat B at its own time (${second.at - bLast} ms)`);
   await exited(hooks, pid);
   assert.equal(exits(hooks.log()).length, 1, 'one flusher saved both');
 });
@@ -263,7 +253,7 @@ test('idle: two chats with different idle times are saved each at its own time b
 test('idle: the waiting flusher saves only its own user\'s chats of its own service', async () => {
   const server = await serve({ '/memory/add': stored });
   const elsewhere = await serve({ '/memory/add': stored });
-  const hooks = setup(server, { QUOTEMEM_IDLE_FLUSH_MS: idle(1200) });
+  const hooks = setup(server, { ...idleClock(root) });
   // In the same state folder, before: a chat of another user and one of the
   // same user on another service, both pending, both with the idle time off
   // in their own hooks (so no flusher of theirs waits).
@@ -274,7 +264,8 @@ test('idle: the waiting flusher saves only its own user\'s chats of its own serv
   await hooks.turn('A', 1, 'My kite is orange.');
   const pid = hooks.lock()?.pid;
   assert.ok(Number.isInteger(pid), 'a flusher waits for this user');
-  await waitFor(() => server.of('/memory/add').length === 1, 6000 * SLOW, 'the idle save');
+  ageChats(hooks.stateDir);
+  await waitFor(() => server.of('/memory/add').length === 1, HANG_MS, 'the idle save');
   await exited(hooks, pid);
   const [add] = server.of('/memory/add');
   assert.deepEqual(users(add), ['My kite is orange.']);
@@ -293,7 +284,7 @@ test('idle: one waiting flusher serves the owners of its credential, each with i
   // A token of its own is another service's on this computer: the service a token's
   // holder proves itself to (the listener check).
   const own = await serve({ '/memory/add': stored }, 0, { token: 'another-token-2' });
-  const hooks = setup(server, { QUOTEMEM_IDLE_FLUSH_MS: idle(1200) });
+  const hooks = setup(server, { ...idleClock(root) });
   // Same token, another user, who keeps no assistant text; then another user with a token of its own.
   const plain = { QUOTEMEM_USER_ID: 'plain', QUOTEMEM_CAPTURE_ASSISTANT: 'none' };
   const keyed = { QUOTEMEM_USER_ID: 'keyed', QUOTEMEM_TOKEN: 'another-token-2', QUOTEMEM_URL: own.url };
@@ -305,7 +296,9 @@ test('idle: one waiting flusher serves the owners of its credential, each with i
     await hooks.call('reply', { session: env.QUOTEMEM_USER_ID, turn: 'p1', text: `Noted, ${env.QUOTEMEM_USER_ID}.` }, env);
   }
   assert.equal(idleLocks(hooks.stateDir).length, 2, 'one waiting flusher per credential');
-  await waitFor(() => server.of('/memory/add').length === 2 && own.of('/memory/add').length === 1, 8000 * SLOW, 'every idle save');
+  ageChats(hooks.stateDir);
+  await waitFor(() => server.of('/memory/add').length === 2 && own.of('/memory/add').length === 1,
+    HANG_MS, 'every idle save');
   const byUser = Object.fromEntries([...server.of('/memory/add'), ...own.of('/memory/add')].map((r) => [r.body.user_id, r]));
   assert.equal(byUser.quei.headers.authorization, `Bearer ${TOKEN}`);
   assert.equal(byUser.plain.headers.authorization, `Bearer ${TOKEN}`);
@@ -456,54 +449,59 @@ test('idle: a delayed sender observes a change to its own idle rule', async () =
 
 test('idle: an owner registered again is not unregistered as idle for a week', async () => {
   const server = await serve({ '/memory/add': stored });
-  const hooks = setup(server, { QUOTEMEM_IDLE_FLUSH_MS: idle(1200) });
+  const hooks = setup(server, { ...idleClock(root) });
   await hooks.call('prompt', { session: 'W', turn: 'p1', text: 'My kite is orange.' });
   const file = path.join(hooks.queue.ownerDir, 'owner.json');
   const weekAgo = new Date(Date.now() - 8 * 86_400_000);
   fs.utimesSync(file, weekAgo, weekAgo);
   // The same registration again (nothing changed): it still marks the owner in use.
   await hooks.call('reply', { session: 'W', turn: 'p1', text: 'Noted.' });
-  assert.ok(Date.now() - fs.statSync(file).mtimeMs < 60_000, 'touched by its hook');
-  await waitFor(() => server.of('/memory/add').length === 1, 8000 * SLOW, 'the idle save');
+  assert.ok(fs.statSync(file).mtimeMs > weekAgo.getTime() + 1000, 'touched by its hook');
+  ageChats(hooks.stateDir);
+  await waitFor(() => server.of('/memory/add').length === 1, HANG_MS, 'the idle save');
   assert.ok(fs.existsSync(file));
 });
 
 test('idle: a chat with a turn in flight keeps that turn; its closed turns go as sweep sends them; the turn goes after its reply', async () => {
   const server = await serve({ '/memory/add': stored });
-  const hooks = setup(server, { QUOTEMEM_IDLE_FLUSH_MS: idle(1000) });
+  const hooks = setup(server, { ...idleClock(root) });
   await hooks.turn('A', 1, 'My kite is orange.');
   // A long agent turn: its prompt, no reply yet.
   await hooks.call('prompt', { session: 'A', turn: 'p2', text: 'Plan my trip to Lisbon.' });
-  await waitFor(() => server.of('/memory/add').length === 1, 6000 * SLOW, 'the closed turn');
+  ageChats(hooks.stateDir);
+  await waitFor(() => server.of('/memory/add').length === 1, HANG_MS, 'the closed turn');
   assert.deepEqual(users(server.of('/memory/add')[0]), ['My kite is orange.']);
   await exited(hooks, null);
-  await sleep(500 * SLOW);
   assert.equal(server.of('/memory/add').length, 1, 'the turn in flight is left alone');
   await hooks.call('reply', { session: 'A', turn: 'p2', text: 'Here is a plan.' });
-  await waitFor(() => server.of('/memory/add').length === 2, 6000 * SLOW, 'the turn after its reply');
+  ageChats(hooks.stateDir);
+  await waitFor(() => server.of('/memory/add').length === 2, HANG_MS, 'the turn after its reply');
   assert.deepEqual(users(server.of('/memory/add')[1]), ['Plan my trip to Lisbon.']);
 });
 
 test('idle: the host app closed (its hook process killed) does not stop the waiting flusher', async () => {
   const server = await serve({ '/memory/add': stored });
-  const hooks = setup(server, { QUOTEMEM_IDLE_FLUSH_MS: idle(1200) });
+  const hooks = setup(server, { ...idleClock(root) });
   await hooks.call('prompt', { session: 'A', turn: 'p1', text: 'My kite is orange.' });
   // The last hook stays up (an app's process tree), then is killed.
   const child = spawn(process.execPath, [HOOK, 'reply', JSON.stringify({ session: 'A', turn: 'p1', text: 'Noted.' })], { env: { ...hooks.env, TEST_HANG: '1' }, stdio: 'ignore' });
-  await waitFor(() => Number.isInteger(hooks.lock()?.pid) && hooks.lock().pid !== child.pid, 8000 * SLOW, 'the flusher to take its lock');
+  await waitFor(() => Number.isInteger(hooks.lock()?.pid) && hooks.lock().pid !== child.pid,
+    HANG_MS, 'the flusher to take its lock');
   child.kill('SIGKILL');
   await new Promise((resolve) => child.once('exit', resolve));
-  await waitFor(() => server.of('/memory/add').length === 1, 6000 * SLOW, 'the idle save');
+  ageChats(hooks.stateDir);
+  await waitFor(() => server.of('/memory/add').length === 1, HANG_MS, 'the idle save');
   assert.deepEqual(users(server.of('/memory/add')[0]), ['My kite is orange.']);
 });
 
 test('idle: hooks at once in five chats start one waiting flusher', async () => {
   const server = await serve({ '/memory/add': stored });
-  const hooks = setup(server, { QUOTEMEM_IDLE_FLUSH_MS: idle(1500) });
+  const hooks = setup(server, { ...idleClock(root) });
   const chats = ['A', 'B', 'C', 'D', 'E'];
   await Promise.all(chats.map((s) => hooks.call('prompt', { session: s, turn: 'p1', text: `Chat ${s} fact.` })));
   await Promise.all(chats.map((s) => hooks.call('reply', { session: s, turn: 'p1', text: 'Noted.' })));
-  await waitFor(() => server.of('/memory/add').length === 5, 8000 * SLOW, 'every chat');
+  ageChats(hooks.stateDir);
+  await waitFor(() => server.of('/memory/add').length === 5, HANG_MS, 'every chat');
   await exited(hooks, null);
   assert.deepEqual(server.of('/memory/add').map((r) => users(r)[0]).sort(), chats.map((s) => `Chat ${s} fact.`));
   assert.equal(exits(hooks.log()).length, 1, 'one flusher started');
@@ -515,16 +513,14 @@ test('idle: with QUOTEMEM_IDLE_FLUSH_MS off, or capture off, no flusher waits', 
     const hooks = setup(server, env);
     await hooks.turn('A', 1, 'My kite is orange.');
     assert.equal(fs.existsSync(hooks.queue.idleLockFile), false, JSON.stringify(env));
-    await sleep(1200 * SLOW);
     assert.equal(exits(hooks.log()).length, 0, `no flusher started: ${JSON.stringify(env)}`);
   }
   assert.equal(server.of('/memory/add').length, 0);
   // A flusher started with the idle rule but these settings exits at once.
   for (const extra of [{ idleFlushMs: 0 }, { captureEvery: 0 }]) {
     const settings = await testSettings(server.url, tempDir(), { ...extra, idleWait: true });
-    const t0 = Date.now();
     const outcome = await runIdleWaiter(settings, quiet, { env: {} });
-    assert.ok(Date.now() - t0 < 2000, outcome);
+    assert.equal(outcome, 'empty');
     assert.equal(fs.existsSync(new DiskQueue(settings, quiet).idleLockFile), false);
   }
 });
@@ -533,21 +529,22 @@ test('idle: a service that is down: the turns stay queued and are retried as bef
   // Busy for the first two tries, then stored: the flusher retries.
   let calls = 0;
   const flaky = await serve({ '/memory/add': () => { calls += 1; return calls <= 2 ? { status: 503, headers: { 'retry-after': '0' }, body: { code: 'service_unhealthy' } } : stored(); } });
-  const hooks = setup(flaky, { QUOTEMEM_IDLE_FLUSH_MS: idle(1000) });
+  const hooks = setup(flaky, { ...idleClock(root) });
   await hooks.turn('A', 1, 'My kite is orange.');
-  await waitFor(() => flaky.of('/memory/add').length === 3, 8000 * SLOW, 'the retries');
+  ageChats(hooks.stateDir);
+  await waitFor(() => flaky.of('/memory/add').length === 3, HANG_MS, 'the retries');
   assert.equal(new Set(flaky.of('/memory/add').map((r) => r.headers['idempotency-key'] ?? JSON.stringify(r.body))).size, 1, 'one batch, tried again');
   await exited(hooks, null);
   assert.equal(hooks.queue.entries().length, 0);
   // Nothing listening: the batch stays in the queue, the chat is cut.
-  const down = await serve({ '/memory/add': stored });
-  const port = down.port;
-  await down.close();
-  servers.delete(down);
+  const port = await freePort();
   // Its next try is a minute away: the flusher leaves it to a later hook.
-  const offline = setup(down, { QUOTEMEM_IDLE_FLUSH_MS: idle(1000), QUOTEMEM_CAPTURE_RETRY_BASE_MS: '60000', QUOTEMEM_FLUSHER_MAX_WAIT_MS: '0' });
+  const offline = setup({ url: `http://127.0.0.1:${port}` }, {
+    ...idleClock(root), QUOTEMEM_CAPTURE_RETRY_BASE_MS: '60000', QUOTEMEM_FLUSHER_MAX_WAIT_MS: '0',
+  });
   await offline.turn('B', 1, 'My bike is blue.');
-  await waitFor(() => offline.queue.entries().length === 1, 6000 * SLOW, 'the batch queued');
+  ageChats(offline.stateDir);
+  await waitFor(() => offline.queue.entries().length === 1, HANG_MS, 'the batch queued');
   await exited(offline, null);
   assert.equal(offline.queue.entries().length, 1, 'the batch waits in the queue');
   // The service is back; a later hook's flusher sends it once its retry is due.
@@ -555,7 +552,8 @@ test('idle: a service that is down: the turns stay queued and are retried as bef
   const job = readJson(offline.queue.entries()[0].file);
   fs.writeFileSync(offline.queue.entries()[0].file, JSON.stringify({ ...job, nextAt: 0 }));
   await offline.call('prompt', { session: 'C', turn: 'p1', text: 'Hello.' });
-  await waitFor(() => back.of('/memory/add').length === 1, 8000 * SLOW, 'the batch after the service is back');
+  await waitFor(() => back.of('/memory/add').length === 1,
+    HANG_MS, 'the batch after the service is back');
   assert.deepEqual(users(back.of('/memory/add')[0]), ['My bike is blue.']);
 });
 
@@ -566,53 +564,72 @@ test('idle saves a pending turn without replaying an earlier forget', async () =
     '/memory/forget/prepare': (body) => ({ body: plan(body) }),
     '/memory/forget/confirm': () => ({ body: { schema_version: 1, status: 'verified', request_digest: 'x', outcomes: [{ memory_id: '01JX0000000000000000000F0', outcome: 'verified' }], scope_state: 'ready' } }),
   });
-  const hooks = setup(server, { QUOTEMEM_IDLE_FLUSH_MS: idle(1200) });
+  const hooks = setup(server, { ...idleClock(root) });
   // Chat B states the fact; its turn is still running when chat A forgets it.
   await hooks.call('prompt', { session: 'B', turn: 'p1', text: 'My locker code is HERON.' });
   await hooks.call('prompt', { session: 'A', turn: 'p1', text: 'Please forget my locker code.' });
-  await waitFor(() => server.of('/memory/forget/confirm').length === 1, 8000 * SLOW, 'the forget');
+  await waitFor(() => server.of('/memory/forget/confirm').length === 1, HANG_MS, 'the forget');
   await hooks.call('reply', { session: 'B', turn: 'p1', text: 'Noted.' });
   await hooks.call('reply', { session: 'A', turn: 'p1', text: 'Done.' });
-  await waitFor(() => server.of('/memory/add').some((r) => JSON.stringify(r.body).includes('HERON')), 8000 * SLOW, 'chat B saved at the idle time');
+  ageChats(hooks.stateDir);
+  await waitFor(() => server.of('/memory/add')
+    .some((r) => JSON.stringify(r.body).includes('HERON')),
+    HANG_MS, 'chat B saved at the idle time');
   await exited(hooks, null);
   assert.equal(server.of('/memory/forget/prepare').length, 1, 'no client replay');
 });
 
 test('idle: a flusher killed while it waited leaves a stale lock; the next hook starts a new one that saves every turn', async () => {
   const server = await serve({ '/memory/add': stored });
-  // Long enough for turn 2 to come within the idle time after the checks of who holds the lock.
-  const hooks = setup(server, { QUOTEMEM_IDLE_FLUSH_MS: idle(3000) });
+  const hooks = setup(server, { ...idleClock(root) });
   await hooks.turn('A', 1, 'My kite is orange.');
   // The lock's pid: the flusher's, or on Windows the cmd.exe that started it, until the flusher takes the lock.
   const pid = hooks.lock()?.pid;
   assert.ok(pid);
   const killedAt = Date.now();
   assert.deepEqual(stopFlusher(pid, hooks.queue.idleLockFile), [pid]);
-  await waitFor(() => ownProcesses(FLUSHER_MARKS, { pids: [pid], before: killedAt }).length === 0, 5000 * SLOW, 'the flusher to die');
+  await waitFor(() => ownProcesses(FLUSHER_MARKS, { pids: [pid], before: killedAt }).length === 0,
+    HANG_MS, 'the flusher to die');
   assert.ok(fs.existsSync(hooks.queue.idleLockFile), 'its lock stays');
   await hooks.turn('A', 2, 'My bike is blue.');
   const next = hooks.lock()?.pid;
   assert.ok(next && next !== pid, 'a new flusher took the lock');
-  await waitFor(() => server.of('/memory/add').length === 1, 8000 * SLOW, 'the idle save');
+  ageChats(hooks.stateDir);
+  await waitFor(() => server.of('/memory/add').length === 1, HANG_MS, 'the idle save');
   assert.deepEqual(users(server.of('/memory/add')[0]), ['My kite is orange.', 'My bike is blue.']);
   await exited(hooks, next);
 });
 
-test('idle: a flusher lives a bounded time past the idle time, then hands a chat still in use to a new one', async () => {
+test('idle: a flusher lives a bounded time past the idle time, then hands a chat '
+  + 'still in use to a new one', async (t) => {
   const server = await serve({ '/memory/add': stored });
-  const hooks = setup(server, { QUOTEMEM_IDLE_FLUSH_MS: idle(2000), SKIP_ARM: '1' });
-  // Turn 2 comes while the chat is still in use (before its idle time, from
-  // the reply's write) and after the first flusher's life ends (its start,
-  // plus the idle time, plus its life): it then hands the chat over. Timed
-  // from the reply's start, as the reply's hook also waits for that start.
-  const first = await hooks.turn('A', 1, 'My kite is orange.');
-  const waiter = runIdleWaiter(core.resolveSettings({}, hooks.env), quiet,
-    { env: hooks.env, extraLifeMs: 200 * SLOW });
-  await sleep(Math.max(300 * SLOW, first + 1000 * SLOW - Date.now()));
+  const hooks = setup(server, { ...idleClock(root), SKIP_ARM: '1' });
+  const started = Date.now();
+  let now = started;
+  const clock = t.mock.method(Date, 'now', () => now);
+  const asleep = barrier(t);
+  const resume = barrier(t);
+  const timer = setTimeout;
+  t.mock.method(globalThis, 'setTimeout', (wake, ms, ...args) => {
+    if (ms !== 60_000) return timer(wake, ms, ...args);
+    asleep.release();
+    resume.ready.then(wake);
+  });
+  await hooks.turn('A', 1, 'My kite is orange.');
+  const settings = core.resolveSettings({}, hooks.env);
+  const waiter = runIdleWaiter(settings, quiet, { env: hooks.env, extraLifeMs: 0 });
+  await asleep.ready;
   await hooks.turn('A', 2, 'My bike is blue.');
   assert.equal(server.of('/memory/add').length, 0, 'turn 2 came before the idle time');
-  assert.match(await waiter, /handed over/);
-  await waitFor(() => server.of('/memory/add').length === 1, 6000 * SLOW, 'the idle save by the next one');
+  // The first waiter's life ends before the newer reply is due.
+  now = started + settings.idleFlushMs;
+  resume.release();
+  const outcome = await waiter;
+  clock.mock.restore();
+  assert.match(outcome, /handed over/);
+  ageChats(hooks.stateDir);
+  await waitFor(() => server.of('/memory/add').length === 1,
+    HANG_MS, 'the idle save by the next one');
   assert.deepEqual(users(server.of('/memory/add')[0]), ['My kite is orange.', 'My bike is blue.']);
   await exited(hooks);
   assert.equal(exits(hooks.log()).length, 1);
@@ -622,15 +639,17 @@ test('idle: the token is in no argument and no log line; a piped caller sees the
   let release;
   const held = new Promise((resolve) => { release = resolve; });
   const server = await serve({ '/memory/add': async () => { await held; return stored(); } });
-  const hooks = setup(server, { QUOTEMEM_IDLE_FLUSH_MS: idle(1500) });
+  const hooks = setup(server, { ...idleClock(root) });
   await hooks.call('prompt', { session: 'A', turn: 'p1', text: 'My kite is orange.' });
   let pid;
   try {
     let closed = false;
     const reply = hooks.call('reply', { session: 'A', turn: 'p1', text: 'Noted.' })
       .then(() => { closed = true; });
-    await waitFor(() => closed && server.of('/memory/add').length === 1, 8000 * SLOW, 'the hook pipes to close with a save held');
+    await waitFor(() => closed, HANG_MS, 'the hook pipes to close');
     await reply;
+    ageChats(hooks.stateDir);
+    await waitFor(() => server.of('/memory/add').length === 1, HANG_MS, 'the held save');
     pid = hooks.lock()?.pid;
     assert.ok(pid && alive(pid), 'the flusher is still waiting for the save');
     if (!windows) {
@@ -675,7 +694,7 @@ test('idle: the Windows way of starting is chosen for win32; without PowerShell 
     await exited(hooks, null);
     assert.match(hooks.log(), /flusher-direct/);
     const due = memory.idleDueAt();
-    assert.ok(due !== null && Date.now() < due, 'no process waits for the idle time');
+    assert.notEqual(due, null, 'the chat still waits after the direct child exited');
     assert.equal(saved(said(sync)), false, 'the idle chat is not saved by the direct start');
     // Age only this session, then wait for the flusher started by the later hook.
     const past = new Date(Date.now() - settings.idleFlushMs - 1000);

@@ -112,6 +112,7 @@ from quotemem.store.entities import register_schemas
 from quotemem.store.failures import constraint_violation
 from quotemem.store.finalize_ticket import FinalizeLeaseTicket
 from quotemem.store.forget_values import values_key
+from quotemem.store.forms import NEWEST
 from quotemem.store.guard_add import valid_ranges, within_mask
 from quotemem.store.hb_runtime import HBRuntime
 from quotemem.store.indexed import MAX_PAGE_SIZE
@@ -4301,13 +4302,14 @@ class Writer:
                 "tenant_digest": hashlib.sha256(self.tenant_id.encode()).hexdigest(),
                 "embedding_dimension": self.dimension,
                 "schema_fingerprint": schema_fingerprint,
+                "store_form": NEWEST,
                 "created_at": now,
             }
             existing = self.get_control("binding:workspace")
             rows: list[RowWrite] = []
             if existing is not None:
                 for field, value in binding.items():
-                    if field != "created_at" and existing["value"][field] != value:
+                    if field != "created_at" and existing["value"].get(field) != value:
                         raise QuoteMemError(
                             "workspace_binding_mismatch", "Immutable workspace binding differs"
                         )

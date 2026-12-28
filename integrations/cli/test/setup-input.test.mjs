@@ -15,7 +15,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const here = path.dirname(fileURLToPath(import.meta.url));
 const { checkFailure, cmdSetup, prompter, setupInGitBash } = await import(pathToFileURL(path.join(here, '..', 'service.mjs')).href);
 
-const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
+const send = (input, text) => new Promise((done) => input.write(text, done));
 
 /** A writable that keeps what it was given; `isTTY` as asked. */
 function collect(isTTY) {
@@ -43,10 +43,7 @@ test('a key shows one * per character; Backspace and Ctrl-U take them back; the 
   const ask = prompter(input, output, collect(true));
   assert.deepEqual(input.modes, [true], 'raw mode, so the terminal echoes nothing itself');
   const answer = ask.ask('key: ', { secret: true });
-  for (const ch of 'sk-abc') {
-    input.write(ch);
-    await sleep(2);
-  }
+  for (const ch of 'sk-abc') await send(input, ch);
   input.write('\x7f\x7f');
   input.write('de');
   input.write('\r');
@@ -73,8 +70,7 @@ test('a paste shows one * per character and the paste brackets and arrow keys ar
 
   // A plain answer is echoed as typed; an arrow key (split across writes) does nothing.
   const plain = ask.ask('url: ');
-  input.write('ab\x1b[');
-  await sleep(5);
+  await send(input, 'ab\x1b[');
   input.write('Dc\x1bOA\r');
   assert.equal(await plain, 'abc');
   assert.match(output.text, /url: abc\n$/);
@@ -85,8 +81,7 @@ test('Enter is \\r, \\n or \\r\\n; answers typed ahead wait for their question',
   const input = terminal();
   const output = collect(true);
   const ask = prompter(input, output, null);
-  input.write('1\r\n2\n');
-  await sleep(5);
+  await send(input, '1\r\n2\n');
   assert.equal(output.text, '', 'nothing is echoed before its question');
   assert.equal(await ask.ask('a: '), '1');
   assert.equal(await ask.ask('b: '), '2');
@@ -219,12 +214,7 @@ test('setup again: Enter at every question keeps what is saved', async () => {
     const input = terminal();
     const output = collect(true);
     const done = cmdSetup({ 'no-check': true }, { env: { HOME: home, USERPROFILE: home, PATH: process.env.PATH }, input, output, echo: output, release: '0' });
-    let code = null;
-    done.then((value) => { code = value; }, () => { code = 'rejected'; });
-    for (let turn = 0; turn < 40 && code === null; turn += 1) {
-      await sleep(20);
-      input.write('\r');
-    }
+    await send(input, '\r'.repeat(40));
     assert.equal(await done, 0, output.text);
     assert.match(output.text, /choose \[4\]: /);
     const saved = fs.readFileSync(file, 'utf8');
@@ -245,10 +235,7 @@ test('setup: Ctrl-C at the key cancels, saves nothing and gives the terminal bac
     let code;
     try {
       const done = cmdSetup({ 'no-check': true }, { env: { HOME: home, USERPROFILE: home, PATH: process.env.PATH }, input, output, echo: output, release: '0' });
-      for (const step of ['\r', '\r', 'sk-cancel', '\x03']) {
-        await sleep(20);
-        input.write(step);
-      }
+      for (const step of ['\r', '\r', 'sk-cancel', '\x03']) await send(input, step);
       code = await done;
     } finally {
       process.stderr.write = write;

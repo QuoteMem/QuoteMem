@@ -514,12 +514,20 @@ class ValueSweeps:
         return taken
 
     # Running ---------------------------------------------------------------------------
-    def due(self) -> list[SweepRow]:
+    def _open(self) -> list[SweepRow]:
         registry = self._registry()
-        if registry is None:
-            return []
+        return [] if registry is None else registry.sweeps(states=OPEN_STATES)
+
+    def busy(self) -> bool:
+        """Count planned steps too. The worker can wake between the check and the stop."""
+        if self._open():
+            return True
+        with self._lock:
+            return bool(self._running)
+
+    def due(self) -> list[SweepRow]:
         now = self.clock_ms()
-        return [row for row in registry.sweeps(states=OPEN_STATES) if row.next_ms <= now]
+        return [row for row in self._open() if row.next_ms <= now]
 
     def resume(self) -> bool:
         """Resolve every planned sweep whose forget does not run now (an earlier run's, or

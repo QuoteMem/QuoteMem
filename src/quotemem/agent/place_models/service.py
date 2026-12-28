@@ -150,6 +150,13 @@ class PlaceModels:
         self._install_state: EngineState | None = None
 
     # Engine -----------------------------------------------------------------------------
+    def busy(self) -> bool:
+        """Whether an engine download or build is outstanding."""
+        if self._install is not None and self._install.is_alive():
+            return True
+        return self.vault.exists() and any(
+            body.get("state") in ACTIVE_STATES for _, body in self.vault.jobs())
+
     def engine_state(self) -> EngineState:
         return self._install_state or self.engine().state()
 

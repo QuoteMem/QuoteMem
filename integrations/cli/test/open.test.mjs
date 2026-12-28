@@ -158,6 +158,19 @@ test('start, also used by desktop opening and sign-in, clears a pause when the s
 });
 
 
+// A command spends its quiet interval only between readiness checks.
+function openingClock(t, pollMs = 20) {
+  let now = 0;
+  const timer = setTimeout;
+  t.mock.method(performance, 'now', () => now);
+  t.mock.method(globalThis, 'setTimeout', (wake, ms, ...args) => {
+    if (ms !== pollMs) return timer(wake, ms, ...args);
+    now += ms;
+    assert.ok(now < 120_000, 'opening did not stop polling');
+    return timer(wake, 0, ...args);
+  });
+}
+
 function opening(step, count) {
   return {
     service: 'quotemem', phase: 'opening', opening_step: step, opening_count: count,
@@ -166,14 +179,17 @@ function opening(step, count) {
   };
 }
 
-test('start and open follow step and row changes beyond one quiet interval', async () => {
+test('start and open follow step and row changes beyond one quiet interval', async (t) => {
+  openingClock(t, 80);
   for (const command of ['start', 'open']) {
     let asks = 0;
     const server = await service({ ready: () => asks >= 12 });
     server.handlers['/agent/status'] = () => {
       asks += 1;
-      const step = asks < 5 ? 'writer_epoch' : 'catalog_repair';
-      return { body: opening(step, Math.max(0, asks - 8) * 128) };
+      const body = asks < 8
+        ? { ...opening('upgrade_copy', asks), phase: 'upgrading' }
+        : opening('catalog_repair', (asks - 8) * 128);
+      return { body };
     };
     const env = envFor(server, freshHome(), { QUOTEMEM_LANG: 'zh-CN' });
     const out = sink();
@@ -190,11 +206,13 @@ test('start and open follow step and row changes beyond one quiet interval', asy
       }), out: out.text() };
     assert.equal(result.code, 0, command);
     assert.match(result.out, /zh catalog_repair/);
+    assert.ok(news.some((line) => line.includes('upgrade_copy')));
     assert.equal(news.at(-1), 'zh catalog_repair 512');
   }
 });
 
-test('elapsed time alone does not keep an opening step alive', async () => {
+test('elapsed time alone does not keep an opening step alive', async (t) => {
+  openingClock(t);
   const server = await service({ ready: () => false });
   server.handlers['/agent/status'] = () => ({ body: opening('catalog_repair', 12) });
   const run = await openWith(envFor(server, freshHome()), { readyWaitMs: 200 });
@@ -214,7 +232,8 @@ test('status reports the current opening count in the selected language', async 
   }
 });
 
-test('losing the opening service never starts a replacement', async () => {
+test('losing the opening service never starts a replacement', async (t) => {
+  openingClock(t, 30);
   for (const command of ['start', 'open']) {
     const server = await service({ ready: () => false });
     server.handlers['/agent/status'] = () => ({ body: opening('catalog_repair', 128) });
@@ -234,32 +253,35 @@ test('losing the opening service never starts a replacement', async () => {
   }
 });
 
-test('start and open wait past their limit while the service downloads the local model', async () => {
+test('start and open wait past their limit while the service downloads the local '
+  + 'model', async (t) => {
+  openingClock(t, 50);
   const home = freshHome();
   const file = path.join(home, '.quotemem-models', 'download.json');
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  let received = 0;
-  const news = setInterval(() => { received += 1; fs.writeFileSync(file, JSON.stringify({ received })); }, 50);
-  try {
-    for (const run of [
-      (env) => open.cmdStart(env, { release: VERSION, out: sink(), err: sink(), bundle: null, waitMs: 500, pollMs: 50 }),
-      async (env) => (await openWith(env, { readyWaitMs: 500, pollMs: 50 })).code,
-    ]) {
-      const from = Date.now();
-      const server = await service({ ready: () => Date.now() - from > 1500 });
-      assert.equal(await run(envFor(server, home)), 0);
-      assert.ok(Date.now() - from > 1500);
-    }
-  } finally {
-    clearInterval(news);
+  const options = { release: VERSION, out: sink(), err: sink(), bundle: null, pollMs: 50 };
+  for (const run of [
+    (env) => open.cmdStart(env, { ...options, waitMs: 500 }),
+    async (env) => (await openWith(env, { readyWaitMs: 500, pollMs: 50 })).code,
+  ]) {
+    let reports = 0;
+    const server = await service({ ready: () => {
+      const received = ++reports;
+      fs.writeFileSync(file, JSON.stringify({ received }));
+      fs.utimesSync(file, received, received);
+      return received === 31;
+    } });
+    assert.equal(await run(envFor(server, home)), 0);
+    assert.equal(reports, 31, 'progress lasts three quiet intervals');
   }
   const slow = await service({ ready: () => false });
-  const from = Date.now();
-  assert.equal(await open.cmdStart(envFor(slow, home), { release: VERSION, out: sink(), err: sink(), bundle: null, waitMs: 500, pollMs: 50 }), 1);
-  assert.ok(Date.now() - from < 5000, 'without news the limit holds');
+  assert.equal(await open.cmdStart(envFor(slow, home), { ...options, waitMs: 500 }), 1);
+  assert.equal(slow.of('/agent/ready').length, 11, 'one quiet interval without progress');
 });
 
-test('a report of start and open carries a code and the address, the log file, the seconds and the service\'s reason, nothing else', async () => {
+test('a report of start and open carries a code and the address, the log file, '
+  + 'the seconds and the service\'s reason, nothing else', async (t) => {
+  openingClock(t);
   const secret = 'test-provider-placeholder';
   const home = freshHome();
   fs.appendFileSync(path.join(home, '.quotemem', 'service.env'), `QUOTEMEM_EMBED_API_KEY=${secret}\n`);
@@ -329,7 +351,9 @@ test('a service that is starting: one progress line, then the console once it se
   assert.equal(run.launched.length, 1);
 });
 
-test('start and open say which model a service that does not serve waits for, and start says it at once', async () => {
+test('start and open say which model a service that does not serve waits for, and '
+  + 'start says it at once', async (t) => {
+  openingClock(t);
   const probe = { attempts: 1, ok: false, role: 'chat', code: 'http_401', hint: 'The chat provider refused the key; check QUOTEMEM_CHAT_API_KEY', at_ms: 1 };
   const server = await service({ ready: () => false });
   server.handlers['/agent/status'] = () => ({ body: { phase: 'probing', probe } });
@@ -350,7 +374,9 @@ test('start and open say which model a service that does not serve waits for, an
   assert.doesNotMatch((await openWith(envFor(server, home), { readyWaitMs: 150 })).err, /It says why/);
 });
 
-test('a service that does not serve within the wait: no code is asked, nothing is opened', async () => {
+test('a service that does not serve within the wait: no code is asked, nothing is '
+  + 'opened', async (t) => {
+  openingClock(t);
   const server = await service({ ready: () => false });
   const run = await openWith(envFor(server, freshHome()), { readyWaitMs: 150 });
   assert.equal(run.code, 1);
@@ -456,19 +482,20 @@ test('macOS and Windows: the default browser is given the link itself, as on Lin
 
 test('another program on the port: says so at once, starts nothing and opens nothing', async () => {
   // A development server that answers every request with a page.
+  const requests = [];
   const squatter = http.createServer((req, res) => {
+    requests.push(req.url);
     res.writeHead(200, { 'content-type': 'text/html' });
     res.end('<!doctype html><title>dev server</title>');
   });
   await listen(squatter);
   try {
     const home = freshHome();
-    const started = Date.now();
     const run = await openWith({ HOME: home, USERPROFILE: home, QUOTEMEM_URL: `http://127.0.0.1:${squatter.address().port}`, QUOTEMEM_TOKEN: TOKEN }, {
       readyWaitMs: 20_000, autostart: () => { throw new Error('must not start'); },
     });
     assert.equal(run.code, 1);
-    assert.ok(Date.now() - started < 10_000, 'no wait for a start nobody began');
+  assert.deepEqual(requests, ['/agent/ready', '/agent/listener']);
     assert.doesNotMatch(run.out, /Starting the memory service/);
     assert.match(run.err, /is not shown to be this user's QuoteMem service|does not answer the check/);
     assert.deepEqual(run.launched, []);

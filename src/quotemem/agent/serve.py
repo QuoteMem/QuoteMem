@@ -57,6 +57,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import ipaddress
+import json
 import os
 import signal
 import sqlite3
@@ -112,7 +113,6 @@ from quotemem.agent.routing import (
 )
 from quotemem.agent.secret_registry import store_key
 from quotemem.agent.settings import (
-    AGENT_JOB_ID,
     ROUTED_KEYS,
     RoutedEnvironment,
     bind_store,
@@ -142,7 +142,7 @@ from quotemem.api.interactive_search import InteractiveSearch, SearchProfile
 from quotemem.cloud.service import CloudService
 from quotemem.core import service_log
 from quotemem.core.bootstrap import ProviderAnswer
-from quotemem.core.errors import QuoteMemError, in_words
+from quotemem.core.errors import OtherRelease, QuoteMemError, in_words
 from quotemem.core.extraction_policy import AddMode, ReviewMode
 from quotemem.core.failure_reason import failure_reason
 from quotemem.core.model_identity import DEFAULT_CHAT_PATTERN, LOOPBACK_HOSTS
@@ -152,6 +152,7 @@ from quotemem.core.platform_files import (
     exclusive_owner,
     local_path,
     own_new_files,
+    replace_private,
     storage_path,
     validate_private_path,
 )
@@ -175,7 +176,12 @@ from quotemem.core.terminal import notice
 from quotemem.ingestion.early_check import EarlyCheckSettings
 from quotemem.ingestion.early_parts import FUSE_FILE
 from quotemem.providers.adapters import ProviderError
-from quotemem.providers.config import DEFAULT_ADD_MODE, ProviderConfig, load_credentials
+from quotemem.providers.config import (
+    AGENT_JOB_ID,
+    DEFAULT_ADD_MODE,
+    ProviderConfig,
+    load_credentials,
+)
 from quotemem.providers.contracts import EmbeddingResult
 from quotemem.providers.factory import create_providers
 from quotemem.service.heap_policy import limit_malloc_arenas
@@ -333,6 +339,7 @@ class AgentService:
     share of the spend guard."""
     cloud: CloudService | None = None
     """The cloud copy (``quotemem.cloud``); its scheduler starts once the store is attached."""
+    trial: bool = False
 
     def core_environment(self) -> RoutedEnvironment:
         """The core's environment: the placeholder keys and the current chat model."""
@@ -380,7 +387,8 @@ def compose(options: AgentServeOptions, environment: Mapping[str, str],
     closed = closings()
     start = started(options, environment)
     # Before anything is written: a start that cannot serve leaves no new folder.
-    remembered, served = _remembered(start, environment, options.data_dir)
+    remembered, served = _remembered(
+        start, environment, options.data_dir, resuming=settings is not None)
     settings = settings or remembered
     models = served.of(settings.now())
     early_search = start.on("early_search")
@@ -456,6 +464,9 @@ def compose(options: AgentServeOptions, environment: Mapping[str, str],
         self_identity=config.self_identity, settings=settings, privacy=privacy,
     )
     gateway.main_user = None if options.multi_user else main_user
+    if options.host in LOOPBACK_HOSTS:
+        gateway.launch_nonce = environment.get("QUOTEMEM_LAUNCH_NONCE") or None
+        gateway.stop_for_update = request_stop
     # The store's commits check the marks of forgotten kept values; a store that kept
     # privacy data refuses to store an Add without them (``core.forgotten_values``). Until the
     # folder keeps privacy data there are no marks, and the checks find nothing.
@@ -545,13 +556,15 @@ def compose(options: AgentServeOptions, environment: Mapping[str, str],
         blocked=blocked)
     gateway.removal.stopping = lambda: state.phase == STOPPING
     store.taking_out = gateway.removal.busy
+    trial = environment.get("QUOTEMEM_UPDATE_TRIAL") == "1"
     return AgentService(options, workspace, config, routes, credentials, state, gateway,
                         store, settings, privacy, of_start(start, FORGET_SETTINGS),
-                        early_search, check, cloud)
+                        early_search, check, cloud, trial=trial)
 
 
 def _remembered(start: Start, environment: Mapping[str, str],
-                data_dir: Path, *, probing: bool = False) -> tuple[Settings, ServiceModels]:
+                data_dir: Path, *, probing: bool = False,
+                resuming: bool = False) -> tuple[Settings, ServiceModels]:
     """The settings of a start with what the folder remembers, which counts for the models as for
     the rest, and what they resolve to. Writes nothing; a folder that others may open is closed
     to them before anything in it is read (``validate_private_path``)."""
@@ -559,7 +572,7 @@ def _remembered(start: Start, environment: Mapping[str, str],
 
     folder = storage_path(data_dir.expanduser())
     try:
-        check_store_release(folder)
+        check_store_release(folder, resuming=resuming)
     except QuoteMemError as error:
         # Provider checks also run alongside the service.
         if not probing or error.code != "workspace_locked":
@@ -1110,6 +1123,7 @@ def agent_front(
         service.store.attach(runtime.lifetime, main_user=service.gateway.main_user)
         # Before any request or cloud copy.
         housekeeping.recover()
+        runtime.accept_location()
         housekeeping.start()
         threading.Thread(
             target=service.gateway.finish_deletions, name="quotemem-user-deletions", daemon=True,
@@ -1350,6 +1364,7 @@ async def _serve_bound(
         return await serve_bench(
             runtime, host=service.options.host, port=port, wrap_app=opened,
             listener=listener, on_failure=lambda error: explain_failure(error, service.state),
+            on_serving=lambda: record_trial(service),
             before_drain=halt, before_close=leave,
         )
     finally:
@@ -1358,6 +1373,19 @@ async def _serve_bound(
         for nonce in recorded:
             with contextlib.suppress(OSError):
                 remove_address(service.options.data_dir.expanduser().resolve(), nonce)
+
+
+def record_trial(service: AgentService) -> None:
+    """Leave proof of activation if the updater went away during startup."""
+    from quotemem import __version__
+
+    nonce = service.gateway.launch_nonce
+    if service.trial and nonce:
+        receipt = json.dumps({"nonce": nonce, "version": __version__}).encode("utf-8")
+        try:
+            replace_private(Path.home() / ".quotemem" / "update-served.json", receipt)
+        except (OSError, QuoteMemError, RuntimeError) as error:
+            service_log.fault(Place.ADDRESS_RECORD, error)
 
 
 def record_service_address(service: AgentService, port: int) -> str | None:
@@ -1477,6 +1505,8 @@ def explain_failure(error: BaseException, state: AgentState | None = None) -> No
     if _store_locked(error):
         error = QuoteMemError("workspace_locked", STORE_IN_USE)
     if isinstance(error, QuoteMemError) and (hint := describe_upgrade(error.code)) is not None:
+        if isinstance(error, OtherRelease):
+            hint["upgrade"] = in_words(error)
         if error.code == "schema_mismatch" and state is not None:
             state.opening_refusal = {"code": error.code, "message": hint["upgrade"]}
         if error.code == "workspace_moved":

@@ -777,7 +777,7 @@ def end_abandoned_reviews(
     """End the judge children a completed owner left unfinished, before its release.
 
     A completed owner holds every position's final disposition, and one owner
-    runs its reviews serially, so a judge child still running is a review a
+    runs its reviews serially, so a queued or running judge child is a review a
     stopped invocation began and a later one abandoned: every send was refused
     for the key, or the invocation stopped before the reply, and the resumed
     owner settled or carried the member without it (its rebuilt input no
@@ -818,7 +818,8 @@ def end_abandoned_reviews(
                 child, status="failed", failure_code="input_abandoned", updated_at=now,
                 finished_at=now,
             ))) for child in children if child["run_kind"] == "evaluate"
-                and child["status"] == "running" and is_judgment_target(str(child["target_id"])))
+                and child["status"] in {"queued", "running"}
+                and is_judgment_target(str(child["target_id"])))
             after = children[-1]["object_id"]
         for start in range(0, len(rows), MAX_TX_ROWS):
             _, plan = writer.plan_rows(rows[start:start + MAX_TX_ROWS], effect)

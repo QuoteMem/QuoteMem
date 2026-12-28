@@ -22,6 +22,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { wakeQueues } from '../core/diskqueue.mjs';
+import { newer } from '../core/release.mjs';
 import { downloadWait } from './local-model.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -431,9 +432,10 @@ export const NOT_SET_UP = 3;
 
 export const START_USAGE = `usage: quotemem start
 
-Starts the QuoteMem memory service on this computer when it is not running,
-and waits while the service makes progress opening the store or downloading
-the local embedding model. The QuoteMem desktop app runs
+Starts the QuoteMem memory service on this computer. A command-line installation
+can replace an older service that QuoteMem started. A service without an idle
+check restarts immediately. The command waits while the service opens the store
+or downloads the local embedding model. The QuoteMem desktop app runs
 it when you sign in. Exit code: 0 once the service serves, ${NOT_SET_UP} when QuoteMem
 is not set up yet (run \`quotemem setup\`), 1 when it could not be started.
 `;
@@ -482,6 +484,17 @@ export async function cmdStart(env = process.env, {
     if (!auto.resumeService(full, runtime)) return fail('paused', 'this copy is uninstalled or QuoteMem is still being stopped');
   } catch (error) {
     return fail('record', `could not record the app's start in ${auto.servicePaths(full).dir} (${error?.code ?? 'error'})`);
+  }
+  if (!autostart) {
+    const { running, record } = auto.serviceState(full, { checkCommand: false });
+    if (running && newer(auto.SERVICE_RELEASE, record?.release)) {
+      const { runUpdate } = await core('update.mjs');
+      try {
+        await runUpdate({ start: true, env: full });
+      } catch {
+        return fail('failed', 'could not finish the update. Run `quotemem doctor`');
+      }
+    }
   }
   const wait = consoleWait();
   try {
@@ -585,13 +598,6 @@ export async function cmdOpen(env = process.env, {
     try {
       answer = await postJson(settings, '/agent/console/code', { show_tray: true }, AbortSignal.timeout(CODE_TIMEOUT_MS));
     } catch (error) {
-      // An older service the plugins started is being replaced: wait for the new one.
-      if (error?.autostart === 'restarting' && !wait.over()) {
-        await pause(pollMs);
-        problem = await wait.ready();
-        if (problem) return fail(...problem);
-        continue;
-      }
       return fail(error?.code === 'ELISTENER' ? 'port' : 'unreachable', error?.code === 'ELISTENER' ? error.message : `could not reach the memory service at ${settings.url} (${error?.code ?? error?.name ?? 'error'})`);
     }
     if (answer.status === 503 && !wait.over()) {

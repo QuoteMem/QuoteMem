@@ -1,15 +1,16 @@
 # Commands and the memory list
 
-Every command explains itself with `--help`. The npm command `quotemem` (or
-`npx quotemem`) runs all of them. The Python command does not have the first
-three rows. For those it exits 2 and prints
-`` that is a plugin command: run `npx quotemem <command>` ``.
+Use `--help` for each command. The npm command `quotemem` (or `npx quotemem`)
+runs all of them. The first four rows require the npm command.
+For plugin commands, use `npx quotemem <command>` if `quotemem` on your
+path is the Python executable.
 
 | Command | What it does |
 |---|---|
 | `setup` | Set the models, the keys, the review and the memory name ([Quick start](agents.md)) |
 | `start`, `stop`, `status`, `doctor`, `autostart`, `uninstall` | The service in the background and its setup ([Quick start](agents.md)) |
 | `install`, `mcp`, `hook` | Connect a tool, or take QuoteMem out of it ([Install matrix](agents.md#install-matrix)) |
+| `update` | [Check for updates](#check-for-updates) or switch versions |
 | `open` | [Open the memory console](#open-the-memory-console) |
 | `memories` | [See what is remembered](#see-what-is-remembered) |
 | `forget` | [Review and confirm a forget](#review-and-confirm-a-forget) |
@@ -20,12 +21,40 @@ three rows. For those it exits 2 and prints
 | `cloud` | [Keep a cloud copy](#keep-a-cloud-copy) |
 | `serve`, `check` | Run the service; check its settings and models ([Run the memory service](service.md#quickstart-quotemem-serve)) |
 | `export`, `rebuild` | [Export and rebuild](#export-and-rebuild) |
+| `format` | [Check a stopped folder](service.md#start-fresh) without changing it |
 | `compact` | Clear the stopped store's free pages ([What stays in the store's files](forgetting.md#what-stays-in-the-stores-files)) |
 | `remove-kept` | [Remove hidden privacy data for good](#remove-hidden-privacy-data-for-good) |
 | `delete-user --user-id ID` | [Erase a user](architecture.md#export-rebuild-and-deleting-a-user) |
 | `repair --user-id ID` | [Inspect](service.md#messages-that-wait) with `--inspect` or resume. |
 | `report` | [Report a problem](service.md#report-a-problem) |
 | `bench` | [Benchmarks](benchmarks.md) |
+
+## Check for updates
+
+On 0.6.9 or earlier, [update once by hand](agents.md#update-quotemem).
+From 0.7.0, the npm CLI can ask the shared updater directly.
+
+```bash
+quotemem update --check
+quotemem update
+```
+
+The first command only checks. The second requests the update now without
+the usual 24-hour wait after publication. Add `--json` to either for the
+last check, versions, state and any reason the update is blocked. Run
+`quotemem status` to check the running service.
+
+If a new version does not start, the previous one goes on with your data.
+QuoteMem tries that version once more after a day. `quotemem update`
+tries it again at any time.
+
+Daily checks ask for the public version number without sending personal
+data. Turn off automatic checks and updates with
+`quotemem settings set auto_update off`. Turn them back on with
+`quotemem settings set auto_update on`. The console has the same switch
+under **Settings → Service**. Both update commands still work with the switch
+off. They leave it off. If you stopped the service, run `quotemem start`
+before updating.
 
 ## Review and confirm a forget
 
@@ -521,9 +550,11 @@ the copy was made can come back. Check the restored memories.
 ```console
 $ quotemem settings
 privacy data: off (the default)
+automatic updates: on (the default)
 main user: Ana (QUOTEMEM_USER_ID in /home/ana/.quotemem/service.env)
 ...
 chat calls a day at most: no cap (the default)
+$ quotemem settings set auto_update off
 $ quotemem settings set privacy_data keep
 $ quotemem settings set daily_chat_calls 500
 $ quotemem settings clear daily_chat_calls

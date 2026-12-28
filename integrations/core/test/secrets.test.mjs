@@ -14,7 +14,8 @@ import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import {
-  CORE, DOWN_URL, memoryLog, onAnotherComputer, stubServer, tempDir, testSettings, treeTexts,
+  CORE, DOWN_URL, HANG_MS, memoryLog, onAnotherComputer, stubServer, tempDir, testSettings,
+  treeTexts, waitFor,
 } from './helpers.mjs';
 
 const core = await import(pathToFileURL(path.join(CORE, 'index.mjs')).href);
@@ -393,6 +394,39 @@ test('the person is told once per service that privacy data was left out, in the
   const here2 = await testSettings(DOWN_URL, state);
   core.redactFor(here2, 'dana@example.org');
   assert.equal(await new core.HookMemory({ settings: here2, log: memoryLog(), host: 'test', env: { HOME: state } }).captureNotice('a'), null);
+});
+
+test('a salt that cannot be read is never replaced', async (t) => {
+  const settings = await testSettings(DOWN_URL, tempDir());
+  kept(settings);
+  const salt = core.valueSalt(settings);
+  const file = path.join(settings.stateDir, 'secrets.key');
+  const { readFileSync } = fs;
+  const held = t.mock.method(fs, 'readFileSync', (name, ...rest) => {
+    if (name === file) throw Object.assign(new Error('held'), { code: 'EBUSY' });
+    return readFileSync(name, ...rest);
+  });
+  assert.throws(() => core.valueSalt(settings), { code: 'EBUSY' });
+  assert.deepEqual(core.declaredHeaders(settings), { [core.SECRETS_HEADER]: 'kept' });
+  held.mock.restore();
+  assert.equal(core.valueSalt(settings), salt);
+});
+
+test('Windows: a saved choice held for a moment is still the choice', {
+  skip: process.platform === 'win32' ? false : 'other systems do not refuse such a read',
+}, async (t) => {
+  const settings = await testSettings(DOWN_URL, tempDir());
+  kept(settings);
+  const { readFileSync } = fs;
+  let refused = 0;
+  t.mock.method(fs, 'readFileSync', (name, ...rest) => {
+    if (name === core.secretsFile(settings) && refused++ < 3) {
+      throw Object.assign(new Error('held'), { code: 'EBUSY' });
+    }
+    return readFileSync(name, ...rest);
+  });
+  assert.equal(core.keepsSecrets(settings), true);
+  assert.equal(refused, 4);
 });
 
 test('a forgotten value is masked in the owner\'s sessions and unsent queue items', async () => {
@@ -848,6 +882,12 @@ test('Off still revokes Keep when the clean marker cannot replace a directory', 
   assert.deepEqual(valuesIn(settings.stateDir), []);
 });
 
+// Another program can hold the saved choice longer than one answer waits: the next answer saves it.
+const registered = (settings) => waitFor(() => {
+  hear(settings, true);
+  return core.readJson(core.secretsFile(settings))?.contextFiles?.includes(settings.contextFile);
+}, HANG_MS, 'the choice to be saved');
+
 for (const locked of [true, false]) {
   const state = locked ? 'times out' : 'succeeds';
   test('a second goose path is private when registration ' + state, async () => {
@@ -859,11 +899,12 @@ for (const locked of [true, false]) {
     const other = { ...first, userId: 'other', contextFile: undefined };
     const raw = 'Écrivez à dana@example.org';
     const clean = 'Écrivez à [redacted email]';
-    hear(first, true);
+    await registered(first);
     const lock = locked && core.tryLock(core.secretsFile(first) + '.lock');
     assert.ok(!locked || lock);
     try {
-      hear(next, true);
+      if (locked) hear(next, true);
+      else await registered(next);
     } finally {
       core.releaseLock(lock);
     }
@@ -877,7 +918,7 @@ for (const locked of [true, false]) {
       assert.equal(fs.readFileSync(owner.contextFile, 'utf8'), clean);
     }
     assert.equal(written, locked ? clean : raw);
-    hear(next, true);
+    await registered(next);
     core.writeContext(next, raw);
     assert.equal(fs.readFileSync(next.contextFile, 'utf8'), raw);
   });
@@ -1262,11 +1303,11 @@ test('Off cleans a message that never left; one the service may have stays', asy
   // The service took the request and gave no answer.
   const slow = await stubServer({
     '/agent/status': () => ({ body: {}, headers: { 'x-quotemem-secrets': 'kept' } }),
-    '/memory/add': () => ({ delay: 5000, body: {} }),
+    '/memory/add': () => ({ drop: true }),
   });
   t.after(() => slow.close());
   const settings = await testSettings(slow.url, tempDir(), {
-    flusherMaxWaitMs: 0, captureTimeoutMs: 300,
+    flusherMaxWaitMs: 0,
   });
   hear(settings, true);
   ownerMemory(settings).queue.enqueue(keptBatch(settings, 'one'));
@@ -1321,7 +1362,12 @@ test('a request says that it may have left only once a connection was open', asy
     method: 'POST', body: '{}', ...options,
   }).then(() => null, (error) => error.sent === true);
   assert.equal(await failed(DOWN_URL), false);
-  const slow = await stubServer({ '/x': () => ({ delay: 5000 }) });
+  const controller = new AbortController();
+  const slow = await stubServer({ '/x': () => {
+    controller.abort();
+    return new Promise(() => {});
+  } });
   t.after(() => slow.close());
-  assert.equal(await failed(`${slow.url}/x`, { signal: AbortSignal.timeout(300) }), true);
+  assert.equal(await failed(`${slow.url}/x`, { signal: controller.signal }), true);
+  assert.equal(slow.of('/x').length, 1);
 });

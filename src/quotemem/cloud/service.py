@@ -372,6 +372,18 @@ class CloudService:
     def wake(self) -> None:
         self._wake.set()
 
+    def halt_if_idle(self, pause: Callable[[], bool]) -> bool:
+        """Reserve a stop between copies if the store can pause at the same time."""
+        if not self.lock.acquire(blocking=False):
+            return False
+        try:
+            if self._running is not None or self._queued or self._queued_after or not pause():
+                return False
+            self.halt()
+            return True
+        finally:
+            self.lock.release()
+
     def halt(self) -> None:
         """Cancel any run at its next piece and start none, without waiting: the stop
         signal's step, so the drain never waits for the folder (`stop` joins the thread)."""
@@ -650,6 +662,8 @@ class CloudService:
         assert state is not None
         runner = Runner(self, target, kind)
         with self.lock:
+            if self._stop.is_set():
+                return
             # Read together with the request this run answers, so it began after it
             # (`cloud.cli` compares the two).
             started = self.clock_ms()
@@ -985,6 +999,8 @@ class CloudService:
         keep = state.turning_off.get("keep_copy") is True
         kept = True
         with self.lock:
+            if self._stop.is_set():
+                return
             self._running = {"kind": "turn_off", "phase": "purge", "done_bytes": 0,
                              "total_bytes": 0, "started_at_ms": self.clock_ms(),
                              "queued": False}

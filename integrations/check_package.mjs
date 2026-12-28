@@ -20,7 +20,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { removeTree } from './core/files.mjs';
-import { check as checkCore, coreFiles } from './core/sync.mjs';
+import { TARGETS, check as checkCore, coreFiles } from './core/sync.mjs';
 import { check as checkBundles } from './hooks/bundle.mjs';
 import { npm, packList, unshippedModules } from './check_imports.mjs';
 import { checkServerJson, serverSources } from './check_server_json.mjs';
@@ -78,6 +78,8 @@ const patch = pkg.dsh?.bundle?.patch;
 ok(typeof patch === 'string' && fs.existsSync(path.join(root, patch)), 'dsh.bundle.patch does not resolve');
 ok(pkg.main && fs.existsSync(path.join(root, pkg.main)), 'main does not exist');
 ok(pkg.exports?.['.'] === `./${pkg.main}`, 'exports["."] must be main (DSH requires the package by name)');
+ok(pkg.exports?.['./server'] === pkg.exports?.['./opencode'],
+  'OpenCode 2 loads the published plugin through ./server');
 for (const sub of ['./dsh', './core', './opencode', './openclaw', './package.json']) {
   const target = pkg.exports?.[sub];
   ok(typeof target === 'string' && fs.existsSync(path.join(root, target)), `exports["${sub}"] is missing or does not exist`);
@@ -146,9 +148,14 @@ if (process.argv.includes('--pack') || process.argv.includes('--install')) {
   const packed = new Set(packInfo.files.map((f) => f.path));
   const required = [
     'package.json', 'README.md', 'LICENSE', 'NOTICE', 'plugin.json', 'mcp.json',
+    'integrations/cli/setup-ui/desktop-assets.json',
     ...Object.values(pkg.bin ?? {}), pkg.main, patch.replace(/^\.\//, ''),
     ...Object.values(pkg.exports ?? {}).map((target) => target.replace(/^\.\//, '')),
-    ...coreFiles().map((name) => `integrations/core/${name}`),
+    ...['core', ...TARGETS].flatMap((dir) =>
+      coreFiles().map((name) => `integrations/${dir}/${name}`)),
+    'integrations/codex/runner.mjs', 'integrations/hooks/runner.mjs',
+    'integrations/gemini-cli/runner.mjs', 'integrations/claude-code/scripts/mcp.mjs',
+    'integrations/gemini-cli/quotemem-hook.mjs', 'integrations/openclaw/mcp.mjs',
     'integrations/cli/install.mjs', 'integrations/cli/service.mjs', 'integrations/cli/open.mjs', 'integrations/cli/setup-ui.mjs', 'integrations/cli/setup-ui/index.html', 'integrations/cli/setup-ui/setup.js', 'integrations/cli/setup-ui/setup.css', 'integrations/cli/desktop.mjs', 'integrations/cli/import-offer.mjs', 'integrations/dsh/automem.mjs', 'integrations/dsh/skills/quotemem/SKILL.md',
     'integrations/hooks/hosts.mjs', 'integrations/hooks/env.mjs', 'integrations/hooks/mcp.mjs', 'integrations/hooks/core/index.mjs',
     'integrations/claude-code/scripts/hook.mjs', 'integrations/claude-code/core/index.mjs', 'integrations/claude-code/server.mjs',

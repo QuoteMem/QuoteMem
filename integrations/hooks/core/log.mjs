@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import util from 'node:util';
 
+import { readOwn } from './files.mjs';
 import { releaseLock, waitLock, writeFileAtomic } from './lock.mjs';
 
 const MAX_LOG_BYTES = 256 * 1024;
@@ -170,7 +171,7 @@ function appendLine(file, { row, text }) {
   const stat = fs.lstatSync(file, { throwIfNoEntry: false });
   if (stat && (!stat.isFile() || stat.nlink !== 1)) return;
   const whole = row.level === 'fault' && stat?.size <= MAX_LOG_BYTES
-    ? counted(fs.readFileSync(file, 'utf8'), row) : null;
+    ? counted(readOwn(file, 'utf8'), row) : null;
   if (whole && Buffer.byteLength(whole) <= MAX_LOG_BYTES) {
     writeFileAtomic(file, whole, { flush: false });
     return;
@@ -229,7 +230,7 @@ function linesOf(file) {
   try {
     const stat = fs.lstatSync(file);
     if (!stat.isFile() || stat.size > MAX_LOG_BYTES) return [];
-    return fs.readFileSync(file, 'utf8').split('\n').map(checked).filter(Boolean);
+    return readOwn(file, 'utf8').split('\n').map(checked).filter(Boolean);
   } catch {
     return []; // A host may have no log.
   }

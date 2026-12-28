@@ -229,6 +229,7 @@ from contextlib import ExitStack
 from dataclasses import asdict, dataclass, field, replace
 from functools import partial
 from importlib.metadata import PackageNotFoundError, version
+from time import monotonic
 from typing import TYPE_CHECKING, Any, Final, Literal, NoReturn, cast
 
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError, ValidationInfo, field_validator
@@ -240,6 +241,7 @@ from quotemem.adapters.http.models import AFTER_WRITE_SCOPE, ARRIVED_SCOPE, pars
 from quotemem.agent import privacy_projection, secret_reads
 from quotemem.agent.address import address_proof
 from quotemem.agent.console.clients import (
+    ACTIVE_MS,
     CONSOLE_SCOPE,
     IMPORT_SCOPE,
     TRACKED_ROUTES,
@@ -314,7 +316,8 @@ if TYPE_CHECKING:
     )
     from quotemem.cloud.service import CloudService
 
-type Phase = Literal["probing", "opening", "serving", "stopping"]
+type Phase = Literal["probing", "upgrading", "opening", "serving", "stopping"]
+UPGRADING: Phase = "upgrading"
 OPENING: Phase = "opening"
 STOPPING: Phase = "stopping"
 
@@ -399,8 +402,9 @@ _USER_ROUTES = LOGGED_ROUTES - {"/health", "/agent/status", SETTINGS_ROUTE, *_ST
 _MARKED_ROUTES = frozenset({
     "/memory/add", "/memory/search", FORGET_PREPARE, FORGET_CONFIRM, "/agent/status"})
 """The routes whose successful answers say that the service keeps secrets."""
-_ADMIN_ROUTES = frozenset({"/agent/admin/delete-user", "/agent/admin/repair"})
-"""The operator routes: they name the user they act on, in every mode."""
+_UPDATE = "/agent/update"
+_ADMIN_ROUTES = frozenset({"/agent/admin/delete-user", "/agent/admin/repair", _UPDATE})
+"""Operator routes are independent of the caller's default user."""
 _FORGET_ROUTES = frozenset({"/memory/forget/prepare", "/memory/forget",
                             "/memory/forget/statement/prepare", "/memory/forget/statement"})
 _FORGET_PREPARES = frozenset({"/memory/forget/prepare", "/memory/forget/statement/prepare"})
@@ -634,11 +638,15 @@ class AgentState:
     @property
     def starting(self) -> bool:
         """Whether the providers are still checked or the store is still being opened."""
-        return self.phase in ("probing", OPENING)
+        return self.phase in ("probing", UPGRADING, OPENING)
 
     def opening_step(self, step: str) -> None:
         """Record a fixed bootstrap step name without any store details."""
         with self._lock:
+            if self.phase in (OPENING, UPGRADING):
+                phase = UPGRADING if step.startswith("upgrade_") else OPENING
+                if self.phase != phase:
+                    self.phase, self.phase_since_ms = phase, self.clock_ms()
             self._opening_step, self._step_since_ms = step, self.clock_ms()
             self._opening_count = 0
 
@@ -648,7 +656,7 @@ class AgentState:
             self._opening_count += rows
 
     def _progress(self, *, private: bool = False) -> dict[str, object]:
-        if self.phase != OPENING:
+        if self.phase not in (OPENING, UPGRADING):
             return {}
         now = self.clock_ms()
         elapsed = max(0, now - self.phase_since_ms)
@@ -1673,6 +1681,12 @@ class AgentGateway:
         self.spend = spend
         self.inner: ASGIApp | None = None
         self.address_nonce: str | None = None
+        self.launch_nonce: str | None = None
+        self.stop_for_update: Callable[[], None] | None = None
+        self._requests = 0
+        self._received = 0
+        self._console_active_until = 0.0
+        self._updating = False
         self.cloud: CloudService | None = None
         self.disk: DiskState | None = None
         """Whether the disk refuses what is new (``agent.disk_state``); set by the service."""
@@ -1838,11 +1852,15 @@ class AgentGateway:
         fault = None if self.disk is None else self.disk.fault()
         return details if fault is None else {**details, "disk": fault}
 
-    async def status_document(self) -> dict[str, object]:
-        """The ``/agent/status`` document (the console's ``overview`` starts from it)."""
+    async def _settle_adds(self) -> None:
         self.state.adds_settled(await self._completed(self.state.background_adds()))
         self.state.adds_settled(self.state.followups_refused())
+
+    async def status_document(self) -> dict[str, object]:
+        """The ``/agent/status`` document (the console's ``overview`` starts from it)."""
+        await self._settle_adds()
         document = self.state.snapshot()
+        document["managed"] = self.launch_nonce is not None
         # The main user (one-user mode), else the user of requests that name none.
         if self.settings is not None:
             document["settings"] = self.settings.now().report()
@@ -2596,6 +2614,81 @@ class AgentGateway:
         await _respond(send, 200, {"proof": listener_proof(
             self.credentials.secret, plain_address(server[0]), server[1], challenge)}, headers)
 
+    def _busy(self) -> bool:
+        """Read work that a request can leave behind after its answer."""
+        if self.removal is not None:
+            removal = self.removal.status()
+            # A failed removal retries on the service thread.
+            if removal["blocked"] or removal["state"] in ("looking", "removing", "failed"):
+                return True
+        if self.console is not None:
+            build = self.console.builds.status()
+            if build and build["state"] == "running":
+                return True
+        return (self.imports is not None and self.imports.busy()
+                or self.sweeps is not None and self.sweeps.busy()
+                or self.place_models is not None and self.place_models.busy()
+                or self.store is None or not self.store.open or self.store.pending_work())
+
+    async def _reserve_update(self, receive: Receive) -> bool | None:
+        """Close admission only for the sole request. None means the updater left."""
+        store = self.store
+        if self._requests != 1 or self.state.phase != "serving" or store is None:
+            return False
+        if monotonic() <= self._console_active_until:
+            return False
+        received = self._received
+        # After the complete request body the next ASGI event is a disconnect.
+        closed = asyncio.ensure_future(receive())
+        try:
+            await self._settle_adds()
+            busy = await asyncio.to_thread(self._busy)
+        finally:
+            closed.cancel()
+            await asyncio.gather(closed, return_exceptions=True)
+        if not closed.cancelled():
+            return None
+        if busy:
+            return False
+        # No yield between checking arrivals and closing admission on this event loop.
+        if (received != self._received or self.state.phase != "serving"
+                or self.state.adds_in_flight or self.state.background_adds()
+                or self.state.followups_running()):
+            return False
+        if self.cloud is not None:
+            if not self.cloud.halt_if_idle(store.pause_if_idle):
+                return False
+        elif not store.pause_if_idle():
+            return False
+        self._updating = True
+        self.state.enter(STOPPING)
+        return True
+
+    async def _update(self, scope: Scope, receive: Receive, send: Send) -> None:
+        """The launcher may stop its own service between jobs."""
+        stop = self.stop_for_update
+        if not _over_loopback(scope):
+            await _respond(send, 404, {"code": "not_found", "message": "Not found"})
+        elif scope["method"] != "POST":
+            await _respond(send, 405, {"code": "method_not_allowed",
+                                       "message": "Method not allowed"})
+        elif not self.authenticated(scope):
+            await _respond(send, 401, {"code": "authentication_failed",
+                                       "message": "Authentication failed"})
+        elif (request := await _asked(receive, send, MAX_ADMIN_BODY)) is not None:
+            if not self.launch_nonce or stop is None or request != {"nonce": self.launch_nonce}:
+                await _respond(send, 409, {"code": "operation_conflict",
+                                           "message": "This is a different service"})
+                return
+            idle = await self._reserve_update(receive)
+            if idle is None:
+                return
+            try:
+                await _respond(send, 200, {"idle": idle})
+            finally:
+                if idle:
+                    stop()
+
     async def _cloud(self, scope: Scope, receive: Receive, send: Send, action: str,
                      method: str) -> None:
         """``/agent/cloud/<action>``: one cloud copy action (``quotemem.cloud.routes``)."""
@@ -2914,9 +3007,26 @@ class AgentGateway:
             if inner is not None:
                 await inner(scope, receive, send)
             return
-        code = await answered(self._entered, scope, receive, send, settling=self.settling)
+        code = await self.answer(self._entered, scope, receive, send)
         if self.disk is not None:
             self.disk.answered(code)
+
+    async def answer(self, app: ASGIApp, scope: Scope, receive: Receive, send: Send, *,
+                     named: bool = True) -> str | None:
+        """Count every request through its last byte, including the phone's console."""
+        if self._updating:
+            await stopping(send)
+            return "service_stopping"
+        self._requests += 1
+        self._received += 1
+        try:
+            code = await answered(app, scope, receive, send, settling=self.settling, named=named)
+            path = cast(str, scope["path"])
+            if code is None and (path in CONSOLE_PATHS or path.startswith("/console/")):
+                self._console_active_until = monotonic() + ACTIVE_MS / 1000
+            return code
+        finally:
+            self._requests -= 1
 
     def settling(self) -> bool:
         """Whether the service is still opening or already stopping: its 503 is expected."""
@@ -2953,6 +3063,9 @@ class AgentGateway:
             return
         if path == LISTENER_ROUTE and method == "GET":
             await self._listener(scope, send)
+            return
+        if path == _UPDATE:
+            await self._update(scope, receive, send)
             return
         console = self.console
         if console is not None and (path in CONSOLE_PATHS or path.startswith("/console/")):
@@ -3144,7 +3257,7 @@ class AgentGateway:
         if inner is None:
             startup = self.state.startup()
             # A busy delivery keeps its place and its request id in the sender's queue.
-            busy = startup["phase"] == OPENING and path in {
+            busy = startup["phase"] in (OPENING, UPGRADING) and path in {
                 "/memory/add", "/memory/forget/read", FORGET_PREPARE, FORGET_CONFIRM,
             }
             await _respond(send, 503, {

@@ -15,8 +15,8 @@
 // answers with a wrong proof or refuses the check, and a service from
 // before the check (QuoteMem 0.3.2 or older answers the
 // route with 503 while it starts and 422 once it serves). The caller decides what to tell
-// the user; the plugins replace an older service that they started
-// themselves (autostart.mjs replaceOlder). No owner of a socket is read
+// the user; only a proved listener can take part in a change of release.
+// No owner of a socket is read
 // here: that takes seconds on macOS and Windows, and cannot be read there
 // for another user's program. `quotemem doctor` reads it to explain a
 // refusal (portOwnerAsync).

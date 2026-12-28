@@ -88,3 +88,33 @@ start it for the tag in one of two ways:
 
 Every Release job can be rerun safely. A version that a registry already holds
 with the same files is skipped.
+
+### Automatic updates
+
+Publish the same version on PyPI and npm. The npm tarball must contain the
+complete plugins and command without an install step. Test that the service
+opens the previous version's store, serves its plugins and reports upgrade
+progress. Verify that the service answers `--version` and the read-only
+`format --data-dir DIR --json` check. Keep the original store until acceptance.
+Test `format --undo --data-dir DIR --json` after an interrupted upgrade and
+check that an accepted store cannot be undone. Record the last published
+plugins' requests for the contract test. Include each desktop file's size
+and SHA-256 in `desktop.json` in the final npm package.
+
+Start downloads under the configured HTTPS registry's base path. It can
+redirect up to three times over HTTPS. Keep credentials out of URLs.
+Use regular ustar files with short ASCII names. Publish a SHA-512
+integrity value. Keep the archive within 16 MiB compressed,
+64 MiB expanded, 2,048 files and 4 MiB per file. A proxy or custom CA file
+requires curl.
+
+A failed trial keeps the previous release active and the prepared package
+available. A daily check can try the version once more after at least a day.
+After two failed trials, only `quotemem update` can try it. Every failure
+counts, also one by hand. A version that serves clears its record. Until
+then, plugins that carry it start the active release.
+
+To stop a bad version, deprecate it on npm with
+`npm deprecate quotemem@X.Y.Z "Do not install this release"` and yank it on
+PyPI. Publish the fix with a higher version. Deprecation does not roll back
+computers that have already switched.

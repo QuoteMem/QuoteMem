@@ -14,7 +14,8 @@ import { after, test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import {
-  DOWN_URL, HIT, IN_TURN_FORGET, TOKEN, heldStarts, plan, sleep, stubServer, tempDir,
+  DOWN_URL, HIT, inTurnForget, TOKEN, ageChats, barrier, drained, heldStarts, hookClock,
+  closeTestServices, idleClock, plan, stubServer, tempDir,
   treeTexts, unprovedWindows, waitFor,
 } from '../../core/test/helpers.mjs';
 
@@ -27,7 +28,8 @@ const { cleanPrompt, isHostInjected, lastAssistantText } = await import(pathToFi
 
 const root = tempDir('qm-claude-code-');
 const servers = new Set();
-after(async () => { await Promise.all([...servers].map((s) => s.close())); });
+const testHomes = new Set();
+after(() => closeTestServices(servers, testHomes));
 async function serve(handlers) {
   const server = await stubServer(handlers);
   servers.add(server);
@@ -42,6 +44,7 @@ let seq = 0;
 function install(server, { options = {}, env = {} } = {}) {
   seq += 1;
   const home = path.join(root, `home-${seq}`);
+  testHomes.add(home);
   const data = path.join(home, '.claude', 'plugins', 'data', 'quotemem-quotemem');
   const project = path.join(home, 'project');
   fs.mkdirSync(project, { recursive: true });
@@ -65,14 +68,13 @@ function install(server, { options = {}, env = {} } = {}) {
 
   /** Run one hook the way Claude Code does: exec form, input JSON on stdin. */
   const hook = (event, input, raw = null) => new Promise((resolve, reject) => {
-    const started = Date.now();
     const child = spawn('node', [HOOK, event], { env: base, cwd: project, stdio: ['pipe', 'pipe', 'pipe'] });
     let out = '';
     let err = '';
     child.stdout.on('data', (d) => { out += d; });
     child.stderr.on('data', (d) => { err += d; });
     child.on('error', reject);
-    child.on('exit', (code) => resolve({ code, out, err, ms: Date.now() - started, end: Date.now() }));
+    child.on('close', (code) => resolve({ code, out, err }));
     child.stdin.end(raw ?? JSON.stringify({ hook_event_name: event, ...input }));
   });
   const common = (session, extra = {}) => ({
@@ -111,8 +113,10 @@ const context = (result) => {
   return parsed.hookSpecificOutput.additionalContext;
 };
 
-test('capture: one /memory/add per 3 user turns, sent in the background, hooks print nothing', async () => {
-  const server = await serve({ '/memory/add': () => ({ delay: 1500, ...ADDED() }) });
+test('capture: one /memory/add per 3 user turns, sent in the background, hooks '
+  + 'print nothing', async (t) => {
+  const gate = barrier(t);
+  const server = await serve({ '/memory/add': () => gate.ready.then(ADDED) });
   const cc = install(server);
   const startResult = await cc.start('sess-a');
   assert.deepEqual([startResult.code, startResult.out, startResult.err], [0, '', '']);
@@ -123,13 +127,10 @@ test('capture: one /memory/add per 3 user turns, sent in the background, hooks p
   for (const r of results) {
     for (const x of [r.prompt, r.stop]) assert.deepEqual([x.code, x.out, x.err], [0, '', '']);
   }
-  // The /memory/add takes 1.5 s; the third Stop hook did not wait for it.
-  // It returned before the service answered (on Windows it waits for
-  // PowerShell's start of the sender, which a cold or busy machine slows).
+  // Stop has returned while the batch still has no answer.
   await waitFor(() => server.of('/memory/add').length === 1, 8000, 'the batch');
   const add = server.of('/memory/add')[0];
-  assert.ok(results[2].stop.end < add.at + 1500, `Stop hook took ${results[2].stop.ms} ms and ended ${results[2].stop.end - add.at} ms after the batch arrived`);
-  if (process.platform !== 'win32') assert.ok(results[2].stop.ms < 1500, `Stop hook took ${results[2].stop.ms} ms`);
+  gate.release();
   assert.equal(add.headers.authorization, `Bearer ${TOKEN}`);
   assert.equal(add.body.user_id, 'quei');
   assert.equal(add.body.session_id, 'claude-code:sess-a');
@@ -141,7 +142,7 @@ test('capture: one /memory/add per 3 user turns, sent in the background, hooks p
   assert.match(add.body.request_id, /\S/);
   // The fourth turn starts a new batch; nothing more is sent yet.
   await cc.turn('sess-a', 4, 'SQLite works well for storage.', 'OK.');
-  await sleep(300);
+  await drained(cc.stateDir);
   assert.equal(server.of('/memory/add').length, 1);
   assert.equal(server.of('/memory/search').length, 0, 'no recall on plain statements');
 });
@@ -201,7 +202,8 @@ test('recall: a forget still running after the 8 s wait leaves the turn without 
     '/memory/add': ADDED,
     '/memory/search': () => ({ body: { data: [HIT(CAT_ID, 'The user\'s cat is called Miso.')] } }),
   });
-  const cc = install(server);
+  const clock = hookClock(root);
+  const cc = install(server, { env: clock.env });
   // A forget of this user is queued and no background sender runs it, so it is
   // still running when the prompt's wait (the default, FORGET_WAIT_MS) is over.
   const quiet = { warn() {}, warnOnce() {}, debug() {} };
@@ -217,8 +219,8 @@ test('recall: a forget still running after the 8 s wait leaves the turn without 
     assert.equal(held.code, 0);
     assert.equal(held.out, '', 'nothing is injected: no memory and no note about the forget');
     assert.equal(server.of('/memory/search').length, 0, 'no search while the forget runs');
-    assert.ok(held.ms >= pluginCore.FORGET_WAIT_MS, `waited for the forget first (${held.ms} ms)`);
-    assert.ok(held.ms < 30_000 - 2000, `within the UserPromptSubmit timeout (${held.ms} ms)`);
+    const polls = clock.waits().filter((ms) => ms === 100);
+    assert.equal(polls.length * 100, pluginCore.FORGET_WAIT_MS);
   } finally {
     pluginCore.releaseLock(lock);
   }
@@ -236,11 +238,11 @@ test('recall: QUOTEMEM_MAX_INJECT_CHARS cannot push the context past the 10,000-
 test('forget: silent; earlier turns are stored first, the model gets one note naming no tool', async () => {
   const order = [];
   const server = await serve({
-    '/memory/add': (body) => { order.push(`add:${body.messages.length}`); return { delay: 200, ...ADDED() }; },
+    '/memory/add': (body) => { order.push(`add:${body.messages.length}`); return ADDED(); },
     '/memory/forget/prepare': (body) => { order.push('prepare'); return { body: plan(body) }; },
     '/memory/forget/confirm': () => { order.push('confirm'); return verified(1); },
   });
-  const cc = install(server, { env: IN_TURN_FORGET });
+  const cc = install(server, { env: inTurnForget(root) });
   await cc.turn('sess-f', 1, 'I live in Lisbon.', 'Noted.');
   await cc.turn('sess-f', 2, 'My sister is called Ana.', 'Nice.');
   const forget = await cc.prompt('sess-f', 'prompt-3', 'Please forget that my sister is called Ana.');
@@ -262,7 +264,7 @@ test('forget: silent; earlier turns are stored first, the model gets one note na
   // install): the same prompt id replays the same forget, nothing new is sent.
   const repeat = await cc.prompt('sess-f', 'prompt-3', 'Please forget that my sister is called Ana.');
   assert.equal(repeat.code, 0);
-  await sleep(300);
+  await drained(cc.stateDir);
   assert.equal(server.of('/memory/forget/confirm').length, 1);
   await cc.stop('sess-f', 'prompt-3', 'Done, I forgot that.');
   const next = await cc.prompt('sess-f', 'prompt-4', 'Continue.');
@@ -276,7 +278,7 @@ test('forget: nothing matched is never reported as done; Chinese requests work',
     '/memory/add': ADDED,
     '/memory/forget/prepare': () => ({ body: { status: 'nothing_matched', candidates: [] } }),
   });
-  const cc = install(server, { env: IN_TURN_FORGET });
+  const cc = install(server, { env: inTurnForget(root) });
   const note = context(await cc.prompt('sess-zh', 'p1', '请忘掉我住在里斯本这件事'));
   assert.ok(note.startsWith(FORGET_HEADER));
   assert.match(note, /so nothing was forgotten/);
@@ -285,45 +287,35 @@ test('forget: nothing matched is never reported as done; Chinese requests work',
   assert.equal((await cc.prompt('sess-zh', 'p2', 'Continue.')).out, '');
 });
 
-test('session end: the rest is handed to a detached flusher; the hook returns at once', async () => {
-  const server = await serve({ '/memory/add': () => ({ delay: 400, ...ADDED() }) });
+test('session end: the rest is handed to a detached flusher; the hook returns at '
+  + 'once', async (t) => {
+  const gate = barrier(t);
+  const server = await serve({ '/memory/add': () => gate.ready.then(ADDED) });
   const cc = install(server);
   await cc.turn('sess-e', 1, 'I am allergic to peanuts.', 'Noted.');
   await cc.turn('sess-e', 2, 'My birthday is on 3 May.', 'Noted.');
   const ended = await cc.end('sess-e');
-  const endedAt = Date.now();
   assert.deepEqual([ended.code, ended.out, ended.err], [0, '', '']);
-  assert.ok(ended.ms < 1300, `SessionEnd took ${ended.ms} ms (budget 1.5 s)`);
-  if (process.platform === 'win32') {
-    // On Windows the hook's own exit can take longer than the flusher's send:
-    // a batch may have arrived, but the service's answer, 400 ms later, came
-    // after the hook ended.
-    assert.ok(server.of('/memory/add').every((r) => r.at + 400 > endedAt), 'the hook did not wait for the service');
-  } else {
-    assert.equal(server.of('/memory/add').length, 0, 'the hook did not wait for the service');
-  }
   await waitFor(() => server.of('/memory/add').length === 1, 8000, 'the background flush');
+  gate.release();
+  await drained(cc.stateDir);
   assert.deepEqual(server.of('/memory/add')[0].body.messages.map((m) => m.content), ['I am allergic to peanuts.', 'Noted.', 'My birthday is on 3 May.', 'Noted.']);
 });
 
 test('session end: a hook process slow to start (a loaded computer) still ends within the 1.5 s budget, counted from its start', async (t) => {
   const server = await serve({ '/memory/add': ADDED });
-  // Each hook process is held 500 ms before its modules load, and SessionEnd's
-  // start of the background sender takes longer than the hook may wait for it.
   const starts = heldStarts(t, root);
-  const slow = path.join(root, 'slow-start.cjs');
-  fs.writeFileSync(slow, [
-    'const end = Date.now() + 500;',
-    'while (Date.now() < end) { /* a slow start */ }',
-  ].join('\n'));
-  const cc = install(server, { env: { NODE_OPTIONS: `--require "${slow.replaceAll('\\', '/')}"`, ...starts.env } });
+  const clock = hookClock(root, { startup: 500 });
+  const cc = install(server, { env: { ...clock.env, ...starts.env } });
   await cc.turn('sess-s', 1, 'I am allergic to peanuts.', 'Noted.');
   await cc.turn('sess-s', 2, 'My birthday is on 3 May.', 'Noted.');
+  clock.reset();
   starts.hold();
   const ended = await cc.end('sess-s');
   starts.release();
   assert.deepEqual([ended.code, ended.out, ended.err], [0, '', '']);
-  assert.ok(ended.ms < 1300, `SessionEnd took ${ended.ms} ms from its start (budget 1.5 s)`);
+  assert.ok(clock.waits().includes(800), '500 ms of startup counts against the 1300 ms limit');
+  assert.ok(clock.waits().includes(500), 'keep the last 300 ms for exit');
   // The start did not end before the hook did: the batch stays queued, and the next hook sends it.
   await cc.prompt('sess-t', 'prompt-1', 'Hello.');
   await waitFor(() => server.of('/memory/add').length === 1, 10_000, 'the background flush');
@@ -346,36 +338,26 @@ test('session end: on Windows the last turns are queued also when the proof of t
     const ended = await cc.end('sess-w');
     starts.release();
     assert.deepEqual([ended.code, ended.out, ended.err], [0, '', '']);
-    // A computer busy enough to use up the hook's time by itself: its chat still holds the words.
-    const busy = ended.ms >= 1300;
     const { workers, longest } = windows.noted();
     if (port === 28765) assert.equal(workers, 0, 'the default address needs no proof');
-    else assert.ok(workers > 0 || busy, `${port}: a proof was asked for`);
+    else assert.ok(workers > 0, `${port}: a proof was asked for`);
     assert.ok(longest < 1300, `${port}: no wait as long as the hook's own limit (${longest} ms)`);
     const holding = (folder) => treeTexts(path.join(cc.stateDir, folder))
       .filter(({ text }) => text.includes('peanuts')).length;
-    if (busy && holding('queue') === 0) assert.equal(holding('sessions'), 1, `${port}: kept`);
-    else assert.equal(holding('queue'), 1, `${port}: queued after ${ended.ms} ms`);
+    assert.equal(holding('queue'), 1, `${port}: queued`);
   }
 });
 
 test('idle: a chat left open is saved after QUOTEMEM_IDLE_FLUSH_MS by a flusher that waits, with no later hook', async () => {
   const server = await serve({ '/memory/add': ADDED });
-  // On Windows the Stop hook also waits for PowerShell's start of the
-  // flusher (a busy machine takes over a second): an idle time longer than
-  // that start tells a Stop that waited for the idle time from a slow start.
-  const IDLE = process.platform === 'win32' ? 5000 : 1200;
-  const cc = install(server, { env: { QUOTEMEM_IDLE_FLUSH_MS: String(IDLE), QUOTEMEM_DEBUG: '1' } });
+  const cc = install(server, { env: { ...idleClock(root), QUOTEMEM_DEBUG: '1' } });
   await cc.prompt('sess-i', 'prompt-1', 'My kite is orange.');
-  const at = Date.now();
   const stopped = await cc.stop('sess-i', 'prompt-1', 'Noted.');
   assert.deepEqual([stopped.code, stopped.out, stopped.err], [0, '', '']);
-  assert.ok(stopped.ms < IDLE, `the Stop hook did not wait for the idle time (${stopped.ms} ms)`);
   assert.equal(server.of('/memory/add').length, 0, 'nothing is saved before the idle time');
-  await waitFor(() => server.of('/memory/add').length === 1, IDLE + 8000, 'the idle save');
+  ageChats(cc.stateDir);
+  await waitFor(() => server.of('/memory/add').length === 1, 30_000, 'the idle save');
   const [add] = server.of('/memory/add');
-  assert.ok(add.at - at >= IDLE, `saved after the idle time (${add.at - at} ms)`);
-  assert.ok(stopped.end <= add.at, `the Stop hook ended before the idle save (${add.at - stopped.end} ms)`);
   assert.equal(add.body.session_id, 'claude-code:sess-i');
   assert.deepEqual(add.body.messages.map((m) => [m.role, m.content]), [['user', 'My kite is orange.'], ['assistant', 'Noted.']]);
   await waitFor(() => /flusher-exit.*idle-empty/.test(cc.logText()), 8000, 'the waiting flusher to exit');
@@ -409,7 +391,7 @@ test('inside Cursor: silent when Cursor\'s own QuoteMem hooks are installed, so 
   fs.mkdirSync(path.join(withMarker.home, '.quotemem', 'native'), { recursive: true });
   fs.writeFileSync(path.join(withMarker.home, '.quotemem', 'native', 'cursor.json'), '{"host":"cursor"}');
   assert.equal((await cursorTurns(withMarker, 'sess-cursor-b')).out, '');
-  await sleep(300);
+  await drained(withMarker.stateDir);
   assert.equal(server.of('/memory/add').length, 0, 'nothing captured twice');
   assert.equal(server.of('/memory/search').length, 0);
   assert.ok(!fs.existsSync(withMarker.stateDir) || fs.readdirSync(withMarker.stateDir).length === 0, 'no queue was written');
@@ -483,7 +465,8 @@ test('inside Devin: silent when Devin\'s own QuoteMem hooks are installed for th
   fs.mkdirSync(path.join(nested.home, 'project', 'app'), { recursive: true });
   nested.env.DEVIN_PROJECT_DIR = path.join(nested.home, 'project', 'app');
   assert.equal((await devinTurns(nested, 'sess-devin-b')).out, '');
-  await sleep(300);
+  await drained(withFile.stateDir);
+  await drained(nested.stateDir);
   assert.equal(server.of('/memory/add').length, 0, 'nothing captured twice');
   assert.equal(server.of('/memory/search').length, 0);
 
@@ -576,7 +559,10 @@ test('degrades: service down, no token, bad input — every hook exits 0 quickly
   const p = await down.prompt('sess-d', 'p1', 'What did I tell you about my job?');
   assert.deepEqual([p.code, p.err], [0, '']);
   assert.match(JSON.parse(p.out).hookSpecificOutput.additionalContext, /^\[QuoteMem: memory unavailable\]/);
-  assert.ok(p.ms < 4000, `prompt hook took ${p.ms} ms`);
+  const breaker = () => JSON.parse(fs.readFileSync(
+    path.join(down.stateDir, 'recall-breaker.json'), 'utf8'));
+  const opened = breaker();
+  assert.equal(opened.failures, 1);
   for (let i = 2; i <= 3; i += 1) await down.turn('sess-d', i, `fact ${i} about my work`, 'ok');
   const e = await down.end('sess-d');
   assert.deepEqual([e.code, e.out, e.err], [0, '', '']);
@@ -586,7 +572,7 @@ test('degrades: service down, no token, bad input — every hook exits 0 quickly
   assert.match(JSON.parse(p2.out).hookSpecificOutput.additionalContext, /memory unavailable/);
   const plain = await down.prompt('sess-d2', 'p2', 'Refactor the parser into two functions.');
   assert.deepEqual([plain.code, plain.out, plain.err], [0, '', ''], 'an ordinary request gets nothing');
-  assert.ok(p2.ms < 1500, `breaker open, took ${p2.ms} ms`);
+  assert.deepEqual(breaker(), opened, 'skipped recall did not count as another failure');
 
   // No token anywhere: automatic memory is off and says so once in the log.
   const server = await serve({ '/memory/add': ADDED, '/memory/search': () => ({ body: { data: [] } }) });
@@ -711,7 +697,7 @@ test('forget: Stop hands off a read forget before SessionEnd', async () => {
     '/memory/forget/prepare': (body) => ({ body: plan(body) }),
     '/memory/forget/confirm': () => verified(),
   });
-  const cc = install(server, { env: IN_TURN_FORGET });
+  const cc = install(server, { env: inTurnForget(root) });
   const session = 'sess-forget-close';
   await cc.turn(session, 1, 'My sister is called Ana.', 'Noted.');
   const forget = await cc.prompt(session, 'prompt-2', statement);

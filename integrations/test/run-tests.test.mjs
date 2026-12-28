@@ -13,6 +13,23 @@ import { TEST_ROOTS, testFiles } from '../run_tests.mjs';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const slash = (file) => file.split(path.sep).join('/');
 
+test('plugin tests judge order instead of short elapsed times', () => {
+  const clock = String.raw`(?:Date|performance)\.now\(\)\s*-\s*\w+`;
+  const duration = String.raw`\b(?:elapsed|took|ms|\w+Ms)`;
+  const limit = new RegExp(String.raw`(?:${clock}|${duration})\s*<=?\s*([\d_]+)`, 'g');
+  const found = [];
+  for (const name of testFiles().map(slash)) {
+    if (!/^integrations\/[^/]+\/test\//.test(name)) continue;
+    const source = fs.readFileSync(path.join(root, name), 'utf8');
+    for (const [check] of source.matchAll(/\bassert(?:\.\w+)?\s*\((?:(?!=>)[^;])+/g)) {
+      for (const [text, ms] of check.matchAll(limit)) {
+        if (Number(ms.replaceAll('_', '')) < 30_000) found.push(name + ' ' + text);
+      }
+    }
+  }
+  assert.deepEqual(found, [], 'wait for an event or use a controlled clock');
+});
+
 // A script name that Node's own default takes for a test file.
 const TEST_NAME = /(^|[.\-_])test\.[cm]?js$|^test-.*\.[cm]?js$/;
 

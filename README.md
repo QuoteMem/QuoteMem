@@ -23,7 +23,7 @@
   Open a memory to see the words it came from.
 </p>
 
-[Updating from 0.6.7 or earlier? Start with an empty data folder.](#quick-start)
+[On 0.6.9 or earlier? Update by hand once more.](#quick-start)
 
 ```bash
 npm install -g quotemem
@@ -217,11 +217,16 @@ Run `quotemem open`, or click the QuoteMem icon in the taskbar or menu bar.
 
 ## Quick start
 
-**From 0.6.7 or earlier, [start 0.6.9 with an empty data folder](https://github.com/QuoteMem/QuoteMem/blob/main/docs/service.md#start-fresh).**
-Leave your old folder untouched. You can still open it with the release
-that made it. You can import past conversations from the original chat
-files. Review them first because earlier forget decisions do not carry over.
-[Update the service and plugins](https://github.com/QuoteMem/QuoteMem/blob/main/docs/agents.md#update-quotemem).
+**On 0.6.9 or earlier?** [Update once by hand][update]. Keep your memory
+folder where it is. QuoteMem 0.7.0 [opens folders from 0.6.1 onward][folders].
+
+After that, QuoteMem checks the public version number daily and updates
+when memory is idle. The check sends no personal data. To turn it off,
+open **Settings → Service → Automatic updates**. Each AI tool can also
+keep [its own plugin copy][update].
+
+[update]: https://github.com/QuoteMem/QuoteMem/blob/main/docs/agents.md#update-quotemem
+[folders]: https://github.com/QuoteMem/QuoteMem/blob/main/docs/service.md#start-fresh
 
 You need Node.js 20.3 or later and [uv](https://docs.astral.sh/uv/) on
 your `PATH`.

@@ -12,18 +12,22 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { hostEnv } from './env.js';
+import { loadEntry } from './core/entry.mjs';
 
-const here = path.dirname(fileURLToPath(import.meta.url));
-const { env, notes } = hostEnv(process.env);
-for (const [name, value] of Object.entries(env)) {
-  if (name.startsWith('QUOTEMEM_') && (process.env[name] === undefined || process.env[name] === '')) process.env[name] = value;
-}
-for (const note of notes) process.stderr.write(`[quotemem-mcp] ${note}\n`);
-if (process.env.QUOTEMEM_AUTO === undefined) process.env.QUOTEMEM_AUTO = '1';
+if (!await loadEntry('opencode/mcp.js', import.meta.url)) {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const { env, notes } = hostEnv(process.env);
+  for (const [name, value] of Object.entries(env)) {
+    if (name.startsWith('QUOTEMEM_') && !process.env[name]) process.env[name] = value;
+  }
+  for (const note of notes) process.stderr.write(`[quotemem-mcp] ${note}\n`);
+  if (process.env.QUOTEMEM_AUTO === undefined) process.env.QUOTEMEM_AUTO = '1';
 
-const server = [path.join(here, 'server.mjs'), path.join(here, '..', 'dsh', 'server.mjs')].find((file) => fs.existsSync(file));
-if (!server) {
-  process.stderr.write('[quotemem-mcp] server.mjs not found next to the launcher\n');
-  process.exit(1);
+  const scripts = [path.join(here, 'server.mjs'), path.join(here, '..', 'dsh', 'server.mjs')];
+  const server = scripts.find((file) => fs.existsSync(file));
+  if (!server) {
+    process.stderr.write('[quotemem-mcp] server.mjs not found next to the launcher\n');
+    process.exit(1);
+  }
+  await import(pathToFileURL(server).href);
 }
-await import(pathToFileURL(server).href);

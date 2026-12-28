@@ -51,6 +51,12 @@ static class QuoteMemLauncher
 
     static int Main(string[] args)
     {
+#if !SETTINGS && !UNINSTALL
+        // Only the updater's private copy exchanges directories.
+        if (AppDomain.CurrentDomain.FriendlyName == "Swap.exe"
+            && Path.GetFileName(typeof(QuoteMemLauncher).Assembly.Location) == "Swap.exe")
+            return Swap.Run(args);
+#endif
         string root = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\');
         string pythonw = Path.Combine(root, "python", "pythonw.exe");
         string script = Path.Combine(root, "launch.pyw");

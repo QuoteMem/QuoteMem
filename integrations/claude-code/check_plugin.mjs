@@ -84,7 +84,9 @@ for (const file of ['scripts/hook.mjs', 'scripts/adapter.mjs', 'scripts/mcp.mjs'
   for (const match of source.matchAll(/(?:from\s+|import\()\s*['"]([^'"]+)['"]/g)) {
     const spec = match[1];
     if (spec.startsWith('node:')) continue;
-    ok(spec.startsWith('./') || spec === '../core/index.mjs' || spec === '../server.mjs', `${file} imports ${spec}, outside the plugin`);
+    const shipped = ['../core/index.mjs', '../core/entry.mjs', '../server.mjs'];
+    ok(spec.startsWith('./') || shipped.includes(spec),
+      `${file} imports ${spec}, outside the plugin`);
     if (spec.startsWith('.')) ok(existsSync(resolve(here, dirname(file), spec)), `${file} imports ${spec}, which does not exist`);
   }
 }

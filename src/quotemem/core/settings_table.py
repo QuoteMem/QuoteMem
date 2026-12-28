@@ -424,6 +424,11 @@ _SETTINGS: Final = (
             values=_words(KEEP, OFF), default=OFF, variables=("QUOTEMEM_PRIVACY_DATA",),
             flag="--privacy-data", kind="switch", earlier="shown",
             confirm=KEEP, kept_in=PRIVACY_FILE),
+    Setting(name="auto_update", label="automatic updates", group="person", kind="switch",
+            kept_in=SETTINGS_FILE, values=SWITCH, default=ON,
+            variables=("QUOTEMEM_AUTO_UPDATE",),
+            doc="Check the public version number daily and update the service, desktop app "
+                "and plugins when idle. The check sends no personal data."),
     Setting(name="user_id", label="main user", group="person", earlier="shown",
             doc="The main user: every request that names no dataset uses it, and with several "
                 "users those that name none.",
@@ -751,11 +756,12 @@ INTERNAL: Final = frozenset({
     FILE_VARIABLE,
     *(PREFIX + name for name in (
         "ACCEPTANCE_REPORT", "AUTH_MODE", "CHECK_FROM", "CHECK_PID", "CHECK_UNTIL", "CLIENT",
-        "CODEX_BIN", "FLUSHER_SETTINGS", "IDLE_LOCK", "LAUNCH", "LAUNCHER", "PHOTO3D_HELPER",
+        "CODEX_BIN", "FLUSHER_SETTINGS", "IDLE_LOCK", "LAUNCH", "LAUNCHER", "LAUNCH_NONCE",
+        "PHOTO3D_HELPER",
         "PLUGIN_OPTION_TOKEN", "PLUGIN_OPTION_URL", "PLUGIN_OPTION_USER_ID", "SECRET",
         "SESSION_DIGEST", "SETUP_WINPTY", "STARTED_DIRECTLY", "START_PID",
         "STOP_PID", "STOP_SINCE", "TEST_LAUNCH_HOLD", "TOKEN_PATH",
-        "UNINSTALL_PID", "UNINSTALL_ROOT", "WORKER_EPOCH", "WORKER_ID")),
+        "UNINSTALL_PID", "UNINSTALL_ROOT", "UPDATE_TRIAL", "WORKER_EPOCH", "WORKER_ID")),
 })
 """What our own programs hand each other, and what only their tests set."""
 _KNOWN: Final = frozenset({*OTHERS, *INTERNAL, *(

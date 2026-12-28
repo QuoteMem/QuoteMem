@@ -44,7 +44,6 @@ from . import (
     failure_code,
     postpass,
     private_file,
-    retry_sharing,
     try_lock,
 )
 from .archive import MAX_BYTES, Pack, PlaceRefusal, asset, places_directory
@@ -397,7 +396,7 @@ def clear_replies(folder: Path) -> None:
     """Removing a square also removes the saved map replies, which show the area around it."""
     with suppress(FileNotFoundError):
         for reply in (folder / CACHE).iterdir():
-            retry_sharing(partial(reply.unlink, missing_ok=True))
+            fs.retry_sharing(partial(reply.unlink, missing_ok=True))
 
 
 def _confirm(operators: tuple[Operator, ...], yes: bool) -> None:
@@ -548,7 +547,7 @@ class _Request:
             with private_file(pending) as output:
                 output.write(raw)
                 output.truncate()
-            retry_sharing(lambda: pending.replace(path))
+            fs.retry_sharing(lambda: pending.replace(path))
         finally:
             pending.unlink(missing_ok=True)
 
@@ -787,7 +786,7 @@ def _discard(folder: Path) -> None:
     stage = folder / STAGING
     if stage.exists():
         fs.validate_private_path(stage, directory=True)
-        retry_sharing(lambda: shutil.rmtree(stage))
+        fs.retry_sharing(lambda: shutil.rmtree(stage))
     (folder / ".local.zip").unlink(missing_ok=True)
     (folder / CACHE_TEMP).unlink(missing_ok=True)
 
@@ -969,7 +968,7 @@ class Builds:
                                 state=State.READY, phase=BuildPhase.READY, place=name, sparse=sparse
                             )
 
-                retry_sharing(publish)
+                fs.retry_sharing(publish)
             except Exception as error:
                 with self._gate:
                     if self._running() and self._state:

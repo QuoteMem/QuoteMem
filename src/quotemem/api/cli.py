@@ -86,7 +86,7 @@ from quotemem.service.runtime import (
 # command only points at them.
 PLUGIN_COMMANDS = frozenset({
     "install", "mcp", "hook", "doctor", "setup", "start", "status", "stop", "autostart",
-    "uninstall",
+    "uninstall", "update",
 })
 OPENING_SECONDS = 60.0
 """After how long the log says where a start is that still opens its store."""
@@ -223,6 +223,7 @@ async def serve_bench(
     runtime: BenchRuntime, *, host: str, port: int,
     wrap_app: Callable[[ASGIApp], ASGIApp] | None = None,
     on_failure: Callable[[BaseException], None] | None = None,
+    on_serving: Callable[[], None] | None = None,
     listener: UvicornListener | None = None,
     before_drain: Callable[[bool], Awaitable[None]] | None = None,
     before_close: Callable[[], Awaitable[None]] | None = None,
@@ -233,6 +234,7 @@ async def serve_bench(
     binds (the agent profile's ``AgentGateway``); None serves the application itself.
     ``on_failure`` sees a startup or serving failure after its line in the log (the
     agent profile explains a store it cannot open); it must not raise.
+    ``on_serving`` records a successful activation. It must not raise.
 
     ``listener`` is a listener the caller already started on ``port`` whose
     application is the front ``wrap_app`` returns (the agent profile keeps its port
@@ -309,6 +311,8 @@ async def serve_bench(
                 if not say(json.dumps({"status": "serving", "port": listener.port})):
                     failed = True
                     stop.set()
+                elif on_serving is not None:
+                    on_serving()
                 waiters = [asyncio.create_task(stop.wait()),
                            asyncio.create_task(_listener_stopped(listener)),
                            asyncio.create_task(_runtime_failed(runtime))]

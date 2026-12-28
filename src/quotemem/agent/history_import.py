@@ -1704,6 +1704,14 @@ class HistoryImports:
         return {"now_ms": now, "sources": sources}
 
     # The runner ------------------------------------------------------------------------------
+    def busy(self) -> bool:
+        """A job can still send or settle an Add, even after a pause or cancellation."""
+        return self.store.read(lambda db: db.execute(
+            "SELECT 1 FROM import_job WHERE state='running' OR "
+            "(state IN ('paused','cancelled') AND EXISTS (SELECT 1 FROM import_item "
+            "WHERE import_item.job_id=import_job.job_id AND state='sent')) LIMIT 1"
+        ).fetchone() is not None)
+
     def _next(self) -> tuple[str, str, str, bool, dict[str, object]] | None:
         """The next Add: ``(job, host, user, keep, item)``. First an Add a stopped job had
         sent, read back so its turns are known stored; then the oldest running job's, a job

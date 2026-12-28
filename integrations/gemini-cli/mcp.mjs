@@ -12,22 +12,26 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { hostEnv } from './env.mjs';
+import { loadEntry } from './core/entry.mjs';
 
-const here = path.dirname(fileURLToPath(import.meta.url));
-const { env } = hostEnv(process.env);
-for (const [name, value] of Object.entries(env)) {
-  if (name.startsWith('QUOTEMEM_') && process.env[name] === undefined) process.env[name] = value;
-}
-if (process.env.QUOTEMEM_AUTO === undefined) process.env.QUOTEMEM_AUTO = '1';
+if (!await loadEntry('hooks/mcp.mjs', import.meta.url)) {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const { env } = hostEnv(process.env);
+  for (const [name, value] of Object.entries(env)) {
+    if (name.startsWith('QUOTEMEM_') && process.env[name] === undefined) process.env[name] = value;
+  }
+  if (process.env.QUOTEMEM_AUTO === undefined) process.env.QUOTEMEM_AUTO = '1';
 
-const server = [path.join(here, 'server.mjs'), path.join(here, '..', 'dsh', 'server.mjs')].find((file) => fs.existsSync(file));
-if (!server) {
-  process.stderr.write('[quotemem-mcp] server.mjs not found next to the launcher\n');
-  process.exit(1);
+  const scripts = [path.join(here, 'server.mjs'), path.join(here, '..', 'dsh', 'server.mjs')];
+  const server = scripts.find((file) => fs.existsSync(file));
+  if (!server) {
+    process.stderr.write('[quotemem-mcp] server.mjs not found next to the launcher\n');
+    process.exit(1);
+  }
+  // Cursor print mode can deliver the first evidence of a chat at its end.
+  const target = pathToFileURL(server);
+  target.searchParams.set('transcript', '1');
+  // Only the hook knows whether this chat is captured, including on shared channels.
+  target.searchParams.set('saving', 'hook');
+  await import(target.href);
 }
-// Cursor print mode can deliver the first evidence of a chat at its end.
-const target = pathToFileURL(server);
-target.searchParams.set('transcript', '1');
-// Only the hook knows whether this chat is captured, including on shared channels.
-target.searchParams.set('saving', 'hook');
-await import(target.href);

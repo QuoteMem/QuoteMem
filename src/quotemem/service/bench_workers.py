@@ -206,6 +206,7 @@ class BenchWorkPool:
         self._scopes: deque[str] = deque()
         self._started = False
         self._sealed = False
+        self._updating = False
         self._failed = False
         self._failure_reason: FailureReason | None = None
 
@@ -371,7 +372,7 @@ class BenchWorkPool:
     def submit(self, work: BenchWork, *, urgent: bool = False) -> bool:
         """Coalesce one durable owner, promoting a waited-on owner without duplicating it.
 
-        False means the bounded descriptor queue is full. It does not discard
+        False means the bounded descriptor queue is full or paused. It does not discard
         durable work or establish milestone completion. ``urgent`` marks an
         owner a request waits on; only urgent owners use reserved workers.
         """
@@ -383,9 +384,21 @@ class BenchWorkPool:
         service_log.work_waited(owner.asked)
         return True
 
+    def pause_if_idle(self) -> bool:
+        """Leave later messages for the next service, only if no worker owns one."""
+        with self._condition:
+            if not self._started or self._sealed or self._failed or (
+                self._active or self._queued or self._continuations or self._paused
+            ):
+                return False
+            self._updating = True
+            return True
+
     def _admit(self, work: BenchWork, urgent: bool, asked: service_log.LogId,
                ) -> _OwnedWork | None:
         with self._condition:
+            if self._updating:
+                return None
             if not self._started or self._sealed or self._failed:
                 raise QuoteMemError(
                     "service_unhealthy",

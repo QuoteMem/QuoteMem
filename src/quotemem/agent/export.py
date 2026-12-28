@@ -56,7 +56,7 @@ import os
 import sqlite3
 import struct
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from functools import cache
 from pathlib import Path
@@ -102,12 +102,9 @@ from quotemem.api.subject_reads import message_key
 from quotemem.core.clock import computer_ms, now_ms
 from quotemem.core.controls import AddReviewV1, CounterV1, ForgetSeriesV1, OwedAddV1
 from quotemem.core.entities import USER, EndedV1, SourceRole, is_sealed_statement
-from quotemem.core.errors import OtherRelease, QuoteMemError
+from quotemem.core.errors import QuoteMemError
 from quotemem.core.forgotten_names import bearer_of
-from quotemem.core.judge_output import JUDGE_BATCH_V8_SCHEMA_REVISION
 from quotemem.core.platform_files import (
-    OWNER_LOCK_NAME,
-    exclusive_owner,
     open_private_file,
     sqlite_uri,
     validate_private_path,
@@ -115,17 +112,16 @@ from quotemem.core.platform_files import (
 from quotemem.core.query import ScopeV1
 from quotemem.core.run_inputs import MESSAGE_ROLE_TOOL, PrivacyPosition
 from quotemem.core.source_participants import SourceMetadataVersion
-from quotemem.core.storage_faults import damage_in, damaged, is_damage
+from quotemem.core.storage_faults import damage_in
 from quotemem.identity.records import PersonDecisionV1
 from quotemem.ingestion.late_message import carry_price
-from quotemem.providers.config import AGENT_JOB_ID
 from quotemem.providers.keyring import LocalKeyring
+from quotemem.store import forms
 from quotemem.store.add_review import HeldReview, positions, review_key, review_of, tool_of
 from quotemem.store.domain import PENDING_RUN_STATUSES
 from quotemem.store.forget_values import opened_forms, opened_values, values_key
 from quotemem.store.owed_adds import opened_request, retry_families
 from quotemem.store.readable_effect import remaining
-from quotemem.store.schemas import schema_fingerprint
 from quotemem.store.session_labels import session_labels
 from quotemem.store.withheld_bytes import WithheldSeal, restore
 
@@ -1142,61 +1138,49 @@ class StoreContent:
     merges: MergeRequests = field(default_factory=dict[tuple[str, str, str, str], str], repr=False)
 
 
-STORE_BINDING: Final = "binding:workspace"
+def check_store_release(data_dir: Path, *, resuming: bool = False) -> None:
+    """Check an existing store and upgrade space before setup, logging or provider calls."""
+    from quotemem.agent.rebuild import require_complete, require_prepared
 
-
-def _same_release(connection: sqlite3.Connection, *, starting: bool = False) -> None:
-    """The workspace and its job each pin a schema. An interrupted start may lack either."""
-    job = f"job:{AGENT_JOB_ID}"
-    try:
-        rows = dict(connection.execute(
-            f'SELECT "key", "value" FROM "{CONTROL_TABLE}" NOT INDEXED '
-            'WHERE "key" IN (?, ?) LIMIT 2',
-            (STORE_BINDING, job)))
-    except sqlite3.OperationalError as error:
-        if error.sqlite_errorcode != sqlite3.SQLITE_ERROR:
-            raise
-        rows = {}
-    value = _json(rows.get(STORE_BINDING))
-    if value is None and starting:
-        return
-    fields = cast(dict[str, Any], value) if isinstance(value, dict) else {}
-    dimension = fields.get("embedding_dimension")
-    if dimension not in (1024, 2048) or fields.get("schema_fingerprint") != schema_fingerprint(
-            cast(int, dimension)):
-        raise OtherRelease()
-    match _json(rows.get(job)):
-        case {"provider_bindings": {"judge": {"schema_revision": int(revision)}}}:
-            if revision != JUDGE_BATCH_V8_SCHEMA_REVISION:
-                raise OtherRelease()
-        case _:
-            pass
-
-
-def check_store_release(data_dir: Path) -> None:
-    """Check an existing store before setup, logging or provider calls."""
     folder = data_dir.expanduser()
+    if os.path.lexists(folder):
+        validate_private_path(folder, directory=True)
     database = folder / "workspace" / "memory.db"
     if not os.path.isfile(database) or not database.stat().st_size:
+        if not resuming:
+            require_complete(folder)
         return
-    from quotemem.agent.rebuild import require_prepared
-
-    validate_private_path(folder, directory=True)
     require_prepared(folder)
-    with _reading(folder, starting=True):
-        pass
+    workspace = database.parent
+    with forms.reading(workspace, starting=True) as connection:
+        forms.require_form(connection, starting=True)
+        if resuming and forms.identify(connection)[1] == "older":
+            raise QuoteMemError(
+                "operation_conflict", "Finish this rebuild with the version that started it.")
+        if not resuming:
+            forms.check_space(workspace, connection)
+            require_complete(folder)
 
 
 def require_store_release(data_dir: Path) -> None:
-    """Refuse a data directory whose store another release made (`read_store`), before a
-    rebuild or a compaction writes anything.
+    """Require a stopped store in the current form before an offline command.
 
     Raises:
         QuoteMemError: ``reference_missing`` when it holds no store, ``workspace_locked``
-            while a service owns it, ``schema_mismatch`` for a store of another release.
+            while a service owns it, ``schema_mismatch`` for another form.
     """
     with _reading(data_dir):
         pass
+
+
+def check_stopped_store(data_dir: Path) -> None:
+    """Check a local command's store unless a running service owns it."""
+    if (data_dir / "workspace" / "memory.db").is_file():
+        try:
+            require_store_release(data_dir)
+        except QuoteMemError as error:
+            if error.code != "workspace_locked":
+                raise
 
 
 def require_exportable(data_dir: Path) -> None:
@@ -1221,43 +1205,22 @@ def store_change_seq(data_dir: Path) -> int | None:
 
 
 @contextmanager
-def _reading(data_dir: Path, *, starting: bool = False) -> Iterator[sqlite3.Connection]:
-    """A read-only connection to a store of this release that no service owns.
+def _reading(data_dir: Path) -> Iterator[sqlite3.Connection]:
+    """A read-only connection to a stopped store in the current form.
 
     Raises:
         QuoteMemError: As `require_store_release`, ``workspace_unsafe`` for a database file that
             this user may not open, and ``parity_mismatch`` when a read finds it damaged.
     """
+    from quotemem.agent.rebuild import require_complete
+
     workspace = data_dir.expanduser() / "workspace"
-    database = workspace / "memory.db"
-    if not database.is_file():
+    if not (workspace / "memory.db").is_file():
         raise no_store(data_dir)
-    # A copy without the lock still identifies its release. It cannot authorize an export.
-    has_lock = os.path.lexists(workspace / OWNER_LOCK_NAME)
-    if not has_lock:
-        validate_private_path(workspace, directory=True)
-    with exclusive_owner(workspace) if has_lock else nullcontext():
-        validate_private_path(database)
-        wal = workspace / "memory.db-wal"
-        if wal.exists():
-            validate_private_path(wal)
-        logged = wal.is_file() and wal.stat().st_size > 0
-        uri = sqlite_uri(database, "mode=ro" if logged else "immutable=1", private_wal=logged)
-        with closing(sqlite3.connect(uri, uri=True)) as connection:
-            try:
-                if logged:
-                    # SQLite keeps this read-only connection's WAL index in memory.
-                    connection.execute("PRAGMA locking_mode = EXCLUSIVE")
-                connection.execute("PRAGMA query_only = ON")
-                _same_release(connection, starting=starting)
-                if not has_lock and (logged or not starting):
-                    raise QuoteMemError("reference_missing", "The store has no owner lock")
-                yield connection
-            except sqlite3.DatabaseError as error:
-                # The caller reads other database files too, as the registry of kept values.
-                if is_damage(error) and (found := damage_in(connection)) is not None:
-                    raise damaged(database.name, found) from error
-                raise
+    with forms.reading(workspace) as connection:
+        forms.require_form(connection)
+        require_complete(workspace.parent)
+        yield connection
 
 
 @contextmanager
@@ -1330,7 +1293,7 @@ def rebuilt_users(data_dir: Path) -> dict[str, str]:
     uri = sqlite_uri(database, "mode=ro" if logged else "immutable=1")
     with closing(sqlite3.connect(uri, uri=True)) as connection:
         connection.execute("PRAGMA query_only = ON")
-        _same_release(connection)
+        forms.require_form(connection)
         return _users(connection)
 
 
@@ -1342,9 +1305,9 @@ def listed_texts(data_dir: Path, memory_ids: Iterable[str],
     Raises:
         QuoteMemError: As `read_store`.
     """
-    rules = Privacy.of_folder(data_dir, position=position)
     texts: dict[str, str] = {}
     with _reading(data_dir) as connection:
+        rules = Privacy.of_folder(data_dir, position=position)
         users, private = _users(connection), _masked(rules)
         for memory_id in memory_ids:
             row = connection.execute(
@@ -1386,8 +1349,8 @@ def read_store(data_dir: Path, environment: Mapping[str, str] | None = None, *,
             (`_settled`); the settings' refusals (``Privacy.of_folder``).
     """
     workspace = data_dir.expanduser() / "workspace"
-    rules = Privacy.of_folder(data_dir, environment, position=position)
     with _settled(data_dir) as connection:
+        rules = Privacy.of_folder(data_dir, environment, position=position)
         seal = cache(lambda: WithheldSeal(LocalKeyring.load(workspace / "tenant.key").digest))
         skips = ExportSkips(waiting_adds=_waiting(connection, seal))
         erased: set[str] = set()

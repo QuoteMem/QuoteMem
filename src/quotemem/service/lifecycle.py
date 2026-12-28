@@ -49,6 +49,7 @@ class ServiceLifetime:
             "unavailable", "activating", "running", "stopping", "failed", "closed"
         ] = "unavailable"
         self._active = 0
+        self._updating = False
 
     def _verify(self) -> None:
         try:
@@ -93,7 +94,7 @@ class ServiceLifetime:
             self._release()
 
     @contextmanager
-    def admission(self) -> Iterator[None]:
+    def admission(self, *, background: bool = False) -> Iterator[None]:
         """Reserve in-flight ownership before checking readiness and doing work.
 
         Work admitted before withdrawal may finish. A verifier failure that does not
@@ -105,7 +106,7 @@ class ServiceLifetime:
             Exception: The original verifier or user-work exception.
         """
         with self._condition:
-            if self._state != "running":
+            if self._state != "running" or (background and self._updating):
                 raise ServiceUnavailable("Service is not accepting work")
             self._active += 1
         try:
@@ -128,6 +129,14 @@ class ServiceLifetime:
                     return self._state == "running"
         except Exception:
             return False
+
+    def pause_if_idle(self, pause: Callable[[], bool]) -> bool:
+        """Keep new background work out while the stop makes its last store reads."""
+        with self._condition:
+            if self._state != "running" or self._active or self._updating or not pause():
+                return False
+            self._updating = True
+            return True
 
     def stopping(self) -> bool:
         """Whether readiness has been withdrawn for good, so work in flight is being cut."""

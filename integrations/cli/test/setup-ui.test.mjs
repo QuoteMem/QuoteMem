@@ -19,7 +19,9 @@ import vm from 'node:vm';
 import { nodePath } from '../../codex/install.mjs';
 import * as auto from '../../core/autostart.mjs';
 import { listenerProof } from '../../core/listener.mjs';
-import { WINDOWS_ENV, listen, stopChild, tempDir, waitFor } from '../../core/test/helpers.mjs';
+import {
+  HANG_MS, WINDOWS_ENV, barrier, listen, stopChild, tempDir, waitFor,
+} from '../../core/test/helpers.mjs';
 
 const INTEGRATIONS = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const CLI = path.join(INTEGRATIONS, 'cli', 'quotemem.mjs');
@@ -36,7 +38,10 @@ delete process.env.CODEBUDDY_CONFIG_DIR;
 for (const name of Object.keys(process.env)) if (/^(QUOTEMEM_(CHAT|EMBED)_|DASHSCOPE_API_KEY$|QUOTEMEM_REVIEW$)/.test(name)) delete process.env[name];
 
 const { WORKBUDDY_RULE, workbuddyRuleFile } = await import('../install.mjs');
-const { NO_WINDOW, checkOutcome, cmdSetupUi, formValues, pageState, runCheck, saveSetup, startSetupServer } = await import('../setup-ui.mjs');
+const {
+  NO_WINDOW, checkOutcome, cmdSetupUi, desktopUpdate, formValues, pageState,
+  runCheck, saveSetup, startSetupServer,
+} = await import('../setup-ui.mjs');
 const desktop = await import('../desktop.mjs');
 
 // Not secret-shaped (no sk- prefix): the public-tree leak check would flag it.
@@ -57,6 +62,30 @@ function quotemem(args, env) {
     child.on('exit', (code) => resolve({ code, out, err }));
   });
 }
+
+test('desktop updates use the release asset for this computer and no address from disk', () => {
+  const home = tempDir('qm-desktop-offer-');
+  const env = { HOME: home, USERPROFILE: home };
+  const folder = path.join(home, '.quotemem');
+  fs.mkdirSync(folder);
+  const offer = (latest) => fs.writeFileSync(path.join(folder, 'update.json'), JSON.stringify({
+    latest, state: 'available', blocked: 'permission', url: 'https://example.test/other',
+  }));
+  offer('0.7.0');
+  const base = 'https://github.com/QuoteMem/QuoteMem/releases/download/v0.7.0/QuoteMem-0.7.0-';
+  assert.equal(desktopUpdate(env, '0.6.9', 'win32', 'x64').url, base + 'windows-x64.zip');
+  assert.equal(desktopUpdate(env, '0.6.9', 'darwin', 'arm64').url, base + 'macos-arm64.dmg');
+  assert.equal(desktopUpdate(env, '0.6.9', 'darwin', 'x64'), null);
+  assert.equal(desktopUpdate(env, '0.7.0', 'win32', 'x64'), null);
+  const file = path.join(folder, 'update.json');
+  fs.writeFileSync(file, JSON.stringify({ state: 'ready', latest: '0.7.0' }));
+  assert.deepEqual(desktopUpdate(env, '0.6.9', 'win32', 'x64'), { version: '0.7.0' });
+  fs.writeFileSync(file, JSON.stringify({ updated: { from: '0.6.9', to: '0.7.0' } }));
+  assert.deepEqual(desktopUpdate(env, '0.7.0', 'darwin', 'arm64'),
+    { version: '0.7.0', from: '0.6.9' });
+  offer('../other');
+  assert.equal(desktopUpdate(env, '0.6.9', 'win32', 'x64'), null);
+});
 
 test('formValues: a preset takes one key for both models; an empty key keeps the saved one; problems name the field', () => {
   const fast = formValues({ preset: 'fast', key: KEY }, {});
@@ -288,21 +317,42 @@ test('the page stops on Close and after the idle time; closing without saving su
 
 // ------------------------------------------------------------- autostart
 
-test('a check that outlasts the idle time keeps the page, also when the page reloads meanwhile; idle time counts from its answer', async () => {
-  let begin;
-  const begun = new Promise((resolve) => { begin = resolve; });
+test('a check that outlasts the idle time keeps the page, also when the page '
+  + 'reloads meanwhile; idle time counts from its answer', async (t) => {
+  const begun = barrier(t);
+  const answerGate = barrier(t);
+  const timer = setTimeout;
+  const cancel = clearTimeout;
+  let expire;
+  const idle = { unref() {} };
+  t.mock.method(globalThis, 'setTimeout', (wake, ms, ...args) => {
+    if (ms !== 1500) return timer(wake, ms, ...args);
+    expire = wake;
+    return idle;
+  });
+  t.mock.method(globalThis, 'clearTimeout', (id) => {
+    if (id === idle) expire = null;
+    else cancel(id);
+  });
   const page = await startSetupServer({
     release: 'test', autostart: { launcher: null }, idleMs: 1500,
-    check: async () => { begin(); await new Promise((resolve) => { setTimeout(resolve, 3500); }); return { ok: true }; },
+    check: async () => {
+      begun.release();
+      await answerGate.ready;
+      return { ok: true };
+    },
   });
   let stopped = false;
   void page.done.then(() => { stopped = true; });
   page.session = (await call(page, '/api/state')).json().session;
   const answer = call(page, '/api/check', { body: { form: { preset: 'fast', key: KEY } } });
-  await begun;
+  await begun.ready;
   assert.equal((await call(page, '/api/state')).status, 200);
+  assert.equal(expire, null, 'reloading cannot arm idle expiry during a check');
+  answerGate.release();
   assert.deepEqual((await answer).json(), { ok: true }, 'a local model may download for longer than the idle time');
   assert.equal(stopped, false);
+  expire();
   assert.deepEqual(await page.done, { saved: false, uninstalled: false }, 'idle time counts again after the answer');
 });
 
@@ -320,16 +370,35 @@ const running = (pid) => {
 };
 const started = (nested) => waitFor(() => fs.existsSync(nested.file) && fs.readFileSync(nested.file, 'utf8') !== '', 20_000, 'the nested process');
 
-test('a key check ends at its limit with every process it started, and nothing else', async () => {
+// Run the checker's periodic download check at a chosen instant.
+function checkClock(t) {
+  const interval = setInterval;
+  let now = 0;
+  let tick;
+  t.mock.method(performance, 'now', () => now);
+  t.mock.method(globalThis, 'setInterval', (wake, ms, ...args) => {
+    if (ms !== 1000) return interval(wake, ms, ...args);
+    tick = wake;
+    return interval(wake, HANG_MS);
+  });
+  return (ms) => {
+    now += ms;
+    tick();
+  };
+}
+
+test('a key check ends at its limit with every process it started, and nothing else', async (t) => {
   const nested = nestedCheck('limit');
   const bystander = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 120000)'], { stdio: 'ignore' });
   try {
-    const before = Date.now();
-    const result = await runCheck({}, { env: { ...process.env }, timeoutMs: 4000, launcher: nested.launcher });
-    const took = Date.now() - before;
-    assert.deepEqual([result.ok, result.kind, result.what], [false, 'other', 'timeout']);
-    assert.ok(took >= 3900 && took < 8000, `answered after ${took} ms`);
+    const advance = checkClock(t);
+    const pending = runCheck({}, {
+      env: { ...process.env }, timeoutMs: 4000, launcher: nested.launcher,
+    });
     await started(nested);
+    advance(4001);
+    const result = await pending;
+    assert.deepEqual([result.ok, result.kind, result.what], [false, 'other', 'timeout']);
     await waitFor(() => !running(nested.pid()), 40_000, 'the end of the nested process');
     assert.equal(running(bystander.pid), true, 'a process this check did not start keeps running');
   } finally {
@@ -337,18 +406,34 @@ test('a key check ends at its limit with every process it started, and nothing e
   }
 });
 
-test('a key check outlives its limit while it downloads the local model', async () => {
+test('a key check outlives its limit while it downloads the local model', async (t) => {
   const home = path.join(root, 'downloading');
   const file = path.join(home, '.quotemem-models', 'download.json');
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  const script = `const fs = require('node:fs'); let n = 0; const news = setInterval(() => fs.writeFileSync(${JSON.stringify(file)}, String(n += 1)), 100);`
-    + ' setTimeout(() => { clearInterval(news); console.log(JSON.stringify({ ok: true })); }, 6000);';
-  const from = Date.now();
-  const result = await runCheck({ QUOTEMEM_EMBED_PROVIDER: 'local' }, {
-    env: { ...process.env, HOME: home, USERPROFILE: home }, timeoutMs: 3000, launcher: { kind: 'runtime', command: process.execPath, args: ['-e', script] },
+  const advance = checkClock(t);
+  const release = path.join(home, 'release');
+  const script = `
+    const fs = require('node:fs');
+    const waiting = setInterval(() => {
+      if (!fs.existsSync(${JSON.stringify(release)})) return;
+      clearInterval(waiting);
+      console.log(JSON.stringify({ ok: true }));
+    }, 20);
+  `;
+  const pending = runCheck({ QUOTEMEM_EMBED_PROVIDER: 'local' }, {
+    env: { ...process.env, HOME: home, USERPROFILE: home }, timeoutMs: 3000,
+    launcher: { kind: 'runtime', command: process.execPath, args: ['-e', script] },
   });
-  assert.deepEqual(result, { ok: true });
-  assert.ok(Date.now() - from >= 5900);
+  try {
+    for (const received of [1, 2, 3]) {
+      fs.writeFileSync(file, JSON.stringify({ received }));
+      fs.utimesSync(file, received, received);
+      advance(2000);
+    }
+  } finally {
+    fs.writeFileSync(release, '');
+  }
+  assert.deepEqual(await pending, { ok: true });
 });
 
 test('a key check that ended answers although a process it started keeps the output open', async () => {

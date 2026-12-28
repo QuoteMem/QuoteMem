@@ -1,12 +1,15 @@
 {
   "name": "quotemem-openclaw",
-  "version": "0.6.9",
+  "version": "0.7.0",
   "private": true,
   "description": "QuoteMem long-term memory for OpenClaw: silent capture, recall and forget.",
   "type": "module",
   "main": "index.mjs",
   "openclaw": {
     "extensions": ["./index.mjs"],
+    "build": {
+      "openclawVersion": "2026.12.21"
+    },
     "compat": {
       "pluginApi": ">=2026.3.24-beta.2"
     }

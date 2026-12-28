@@ -6,6 +6,7 @@
 //   quotemem open                       the memory console (memories, agents) in a window
 //   quotemem start                      start the memory service and wait until it serves
 //   quotemem status | stop              the memory service on this computer
+//   quotemem update [--check] [--json]  look for a release and optionally install it
 //   quotemem autostart | uninstall      the desktop app's sign-in item; uninstall the Mac app
 //   quotemem install <tool> [--write]   set up one agent (dry run by default)
 //   quotemem mcp                        the QuoteMem MCP server (stdio)
@@ -34,13 +35,18 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { removeDirectory, removeFile, writableFolder } from '../core/files.mjs';
-import { BUNDLE_FILE, DEFAULT_PORT, bundledRuntime, recordedRuntime, resumeService } from '../core/autostart.mjs';
+import { loadEntry } from '../core/entry.mjs';
+import {
+  BUNDLE_FILE, DEFAULT_PORT, bundledRuntime, recordedRuntime, resumeService, selectedRelease,
+  servicePaths,
+} from '../core/autostart.mjs';
 import { nodePath } from '../codex/install.mjs';
 import { nativeMarkers } from '../core/native.mjs';
 import { homeDir } from '../core/proc.mjs';
+import { readUpdate, removeReleases } from '../core/release.mjs';
 import {
   CLI_CLIENT, cmdSetup, cmdStatus, cmdStop, doctorLines, runServiceCommand, setupInGitBash, startLines, usedLines,
-  pluginQueue, serviceHelp, waitingLines, waitReason,
+  pluginQueue, serviceHelp, updateLine, waitingLines, waitReason,
 } from './service.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -61,15 +67,18 @@ const HOOKS = {
 const HOOK_ALIASES = { claude: 'claude-code', 'gemini-cli': 'gemini', windsurf: 'devin' };
 
 /** Commands of the Python service, handed to `uvx quotemem` unchanged. */
-const SERVICE_COMMANDS = ['serve', 'check', 'report', 'memories', 'import', 'export', 'rebuild', 'delete-user', 'repair', 'bench', 'cloud', 'forget', 'compact', 'phone', 'place', 'settings', 'remove-kept'];
+const SERVICE_COMMANDS = [
+  'serve', 'check', 'report', 'memories', 'import', 'export', 'rebuild', 'format',
+  'delete-user', 'repair', 'bench', 'cloud', 'forget', 'compact', 'phone', 'place',
+  'settings', 'remove-kept',
+];
 /** Where `quotemem serve` listens unless told otherwise (the service's DEFAULT_PORT). */
 const SERVICE_PORT = String(DEFAULT_PORT);
 /** How long a SIGINT may take to reach the service on its own before it is passed on. */
 const SIGINT_GRACE_MS = 500;
 
-/** The service release matching this package; `bench` also needs the bench extra. */
-function serviceSpec(command) {
-  return `quotemem${command === 'bench' ? '[bench]' : ''}==${VERSION}`;
+function serviceSpec(command, release) {
+  return `quotemem${command === 'bench' ? '[bench]' : ''}==${release}`;
 }
 
 const USAGE = `quotemem ${VERSION}: auditable long-term memory for agents
@@ -87,11 +96,12 @@ starts by itself whenever an agent needs it, and keeps running for all of them.
   quotemem start                      start the memory service now and wait until
                                       it serves (the desktop app does at sign-in)
   quotemem status                     is the memory service running? pid, URL, log
+  quotemem update [--check] [--json]  update QuoteMem or just check for a new version
   quotemem stop                       stop plugin workers and the memory service
                                       (use quotemem start to resume)
   quotemem autostart on|off|status    start the desktop app when you sign in
-  quotemem uninstall                  remove the desktop app and stop its background programs
-                                      (with the npm package: says how to remove that)
+  quotemem uninstall                  remove downloaded releases and the desktop app
+                                      (with npm, also show how to remove the package)
 
 plugin commands:
   quotemem install <tool> [--write]   set up one agent; a dry run unless --write
@@ -109,6 +119,7 @@ service commands (run as \`uvx quotemem <command> ...\` with the settings of
   quotemem serve [options]            run the memory service on 127.0.0.1:${SERVICE_PORT} by hand
                                       (data: ~/.local/share/quotemem)
   quotemem check                      check its configuration and probe the model providers
+  quotemem format [--data-dir DIR] [--json] [--undo]  inspect or undo a pending upgrade
   quotemem report [--out FILE]        write a file about what the service did and what
                                       failed, to attach to a GitHub issue yourself: no
                                       memories, names, keys or paths. An issue is public
@@ -191,6 +202,14 @@ const STOP_USAGE = `usage: quotemem stop
 Stops the plugins' background programs and the memory service. No agent starts
 it again until \`quotemem start\`.
 `;
+const UPDATE_USAGE = `usage: quotemem update [--check] [--json]
+
+Look for a newer release and switch to it when the memory service is idle.
+You can check and update with automatic updates off. The setting stays off.
+An older managed service without an idle check restarts immediately.
+  --check   only look for a new version
+  --json    print the update state as JSON
+`;
 const DOCTOR_USAGE = `usage: quotemem doctor
        quotemem doctor --compact
        quotemem doctor --delete-album NAME --yes
@@ -212,6 +231,30 @@ function usageOnly(command, argv, usage, known = () => false) {
   return word === undefined ? null : misused(command, `unknown option ${word}`);
 }
 
+async function cmdUpdate(argv) {
+  const { flags, rest, problem } = parseArgs(argv, {
+    flags: ['check', 'json'], values: [], either: [],
+  });
+  if (flags.help) return usageOnly('update', argv, UPDATE_USAGE);
+  if (problem || rest.length) return misused('update', problem ?? 'it takes no other words');
+  const { runUpdate } = await import('../core/update.mjs');
+  let state;
+  let code = 0;
+  try {
+    state = await runUpdate({ check: Boolean(flags.check) });
+    if (state.state === 'failed' && !flags.check) code = 1;
+  } catch (error) {
+    // Registry and launcher errors can contain credentials.
+    state = readUpdate(servicePaths().dir);
+    process.stderr.write(error?.code === 'network'
+      ? 'Could not check for updates. Try again later.\n'
+      : 'QuoteMem could not finish the update. Run `quotemem doctor`.\n');
+    code = 1;
+  }
+  process.stdout.write(`${flags.json ? JSON.stringify(state) : updateLine(state)}\n`);
+  return code;
+}
+
 async function cmdInstall(argv) {
   const { flags, rest, problem } = parseArgs(argv, INSTALL_OPTIONS);
   const { install, toolList, toolOf, detectApps, removeConnected } = await import('./install.mjs');
@@ -231,6 +274,7 @@ async function cmdInstall(argv) {
   if (flags.remove && flags.all && !flags.help) {
     const result = removeConnected({ write: Boolean(flags.write) });
     (result.ok ? process.stdout : process.stderr).write(`${result.lines.join('\n')}\n`);
+    if (result.ok && flags.write) await removeReleases(servicePaths().dir);
     return result.ok ? 0 : 1;
   }
   if (flags.help || rest.length === 0) {
@@ -240,8 +284,9 @@ async function cmdInstall(argv) {
       '       quotemem install --remove --all [--write]   take out every entry this QuoteMem wrote',
       '',
       'Prints what it would do; --write writes the files. The token is never written.',
-      '--remove takes out what this QuoteMem wrote for the tool and nothing else. For a tool',
-      'that installs the plugin itself, it says how to remove it there.',
+      '--remove takes out the entries this QuoteMem wrote for the tool. If the tool installed',
+      'the plugin itself, it says how to remove it there. --remove --write also clears the',
+      'downloaded releases shared by all tools. Your memories and settings stay.',
       'Options: --project DIR (Devin, Continue; default .), --codex-home DIR (Codex),',
       '         --dir DIR (Cline hooks folder), --node PATH (default: this node),',
       '         --import-history[=1m|3m|all|FROM..TO] (Claude Code, Codex, Cursor: also import',
@@ -265,6 +310,7 @@ async function cmdInstall(argv) {
   });
   (result.ok ? process.stdout : process.stderr).write(`${result.lines.join('\n')}\n`);
   if (!result.ok) return 1;
+  if (flags.write && flags.remove) await removeReleases(servicePaths().dir);
   if (flags.write && !flags.remove) {
     if (result.installed && !resumeService(process.env, bundledRuntime())) {
       process.stderr.write('QuoteMem is being stopped or this desktop copy was removed. Run the install again from a working copy.\n');
@@ -354,10 +400,8 @@ async function pluginUser() {
 }
 
 async function cmdService(command, argv) {
-  // Pinned to this package's version, so a cached older service is not
-  // reused; the settings of ~/.quotemem/service.env (from `quotemem setup`)
-  // are added to the environment, and a command that calls the service gets
-  // the plugins' URL and token (clientEnvironment in service.mjs).
+  // Only serve starts a service. Other commands use this package's Python release.
+  // clientEnvironment supplies the URL and token for calls to the service.
   // A preview of `quotemem import <tool>` reads for the plugins' user too.
   const { serviceEnvProblem } = await import(pathToFileURL(integration('core', 'autostart.mjs')).href);
   // A report must come out whatever is wrong here.
@@ -375,9 +419,13 @@ async function cmdService(command, argv) {
     }
     argv = [...argv, '--user', userId];
   }
-  const { child, launcher } = await runServiceCommand(command, argv, { release: VERSION });
+  const release = command === 'serve' ? selectedRelease(servicePaths().dir) : VERSION;
+  const { child, launcher } = await runServiceCommand(command, argv, { release });
   if (!child) {
-    process.stderr.write(`quotemem: \`quotemem ${command}\` runs the Python service through uvx, which is not on PATH; install uv (https://docs.astral.sh/uv/) or run \`pipx run --spec '${serviceSpec(command)}' quotemem ${command}\`\n`);
+    const spec = serviceSpec(command, release);
+    process.stderr.write(`quotemem: \`quotemem ${command}\` runs the Python service through uvx, `
+      + 'which is not on PATH; install uv (https://docs.astral.sh/uv/) or run '
+      + `\`pipx run --spec '${spec}' quotemem ${command}\`\n`);
     return 127;
   }
   const alive = () => child.exitCode === null && child.signalCode === null;
@@ -449,7 +497,7 @@ async function cmdDoctor(args) {
   const { envFilePath, hostEnv, parseEnvFile } = await import(pathToFileURL(integration('hooks', 'env.mjs')).href);
   const { resolveSettings } = await import(pathToFileURL(integration('core', 'config.mjs')).href);
   const { serviceTokenFile } = await import(pathToFileURL(integration('core', 'token.mjs')).href);
-  const { readServiceEnv, servicePaths } = await import(pathToFileURL(integration('core', 'autostart.mjs')).href);
+  const { readServiceEnv } = await import(pathToFileURL(integration('core', 'autostart.mjs')).href);
   const { env, problem: fileProblem } = hostEnv(process.env);
   const settings = resolveSettings({}, env, { client: CLI_CLIENT, version: VERSION });
   if (args.includes('--delete-album')) return deleteAlbum(settings.localService, args);
@@ -716,6 +764,7 @@ function adapterVersions() {
 async function main() {
   const [command, ...argv] = process.argv.slice(2);
   switch (command) {
+    case 'update': return cmdUpdate(argv);
     case 'install': return cmdInstall(argv);
     case 'mcp': return cmdMcp(argv).then(() => null);
     case 'hook': return cmdHook(argv);
@@ -780,6 +829,8 @@ function refusedFile(error) {
   return 1;
 }
 
-const code = await main().catch(refusedFile);
-// The MCP server and the hook programs keep running and exit on their own.
-if (code !== null) process.exitCode = code;
+if (!await loadEntry('cli/quotemem.mjs', import.meta.url)) {
+  const code = await main().catch(refusedFile);
+  // The MCP server and the hook programs keep running and exit on their own.
+  if (code !== null) process.exitCode = code;
+}

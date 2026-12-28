@@ -46,6 +46,9 @@
       cache: "no-store",
       headers: { "Accept": "application/json" },
     };
+    if (route === "overview" && typeof document !== "undefined" && !document.hidden) {
+      init.headers["x-quotemem-notices"] = "1";
+    }
     if (signal) { init.signal = signal; }
     if (key && route !== "session") { init.headers["x-quotemem-console"] = key; }
     if (method === "POST") {

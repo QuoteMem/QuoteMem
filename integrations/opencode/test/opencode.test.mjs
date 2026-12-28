@@ -18,8 +18,8 @@ import { after, test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import {
-  DOWN_URL, HIT, IN_TURN_FORGET, TOKEN, WINDOWS_ENV, logText, plan, sleep, stubServer,
-  tempDir, waitFor,
+  DOWN_URL, HIT, IN_TURN_FORGET, TOKEN, WINDOWS_ENV, barrier, deadline, logText, plan,
+  ageChats, closeTestServices, pollClock, stubServer, tempDir, waitFor,
 } from '../../core/test/helpers.mjs';
 
 const HERE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -31,10 +31,11 @@ const root = tempDir('qm-opencode-');
 const home = path.join(root, 'home');
 fs.mkdirSync(home, { recursive: true });
 const servers = new Set();
+const homes = new Set([home]);
 const cleanups = [];
 after(async () => {
   for (const cleanup of cleanups) await cleanup().catch(() => {});
-  await Promise.all([...servers].map((s) => s.close()));
+  await closeTestServices(servers, homes);
 });
 
 async function serve(handlers) {
@@ -106,9 +107,8 @@ async function v1(e, { client, runtime = process.execPath, options = {}, process
       { id: `prt_u${seq}`, sessionID, messageID: message.id, type: 'text', text },
       ...synthetic.map((s, i) => ({ id: `prt_s${seq}_${i}`, sessionID, messageID: message.id, type: 'text', text: s, synthetic: true })),
     ];
-    const started = Date.now();
     await hooks['chat.message']?.({ sessionID, agent: 'build', model, messageID: undefined, variant: undefined }, { message, parts });
-    return { message, parts, ms: Date.now() - started };
+    return { message, parts };
   }
 
   // One loop step: the transforms OpenCode runs before the model call.
@@ -271,24 +271,31 @@ test('1.x: slash commands, subagents and aborted turns', async () => {
   assert.deepEqual(server.of('/memory/add')[1].body.messages.map((m) => m.content), ['I prefer tabs.', 'Tabs.']);
 });
 
-test('1.x: silent forget runs after the pending turns are stored, then one note', async () => {
+test('1.x: silent forget runs after the pending turns are stored, then one note', async (t) => {
+  const save = barrier(t);
   let prepared = null;
   const server = await serve({
-    '/memory/add': () => ({ delay: 150, body: { success: true } }),
+    '/memory/add': async () => {
+      await save.ready;
+      return ok();
+    },
     '/memory/search': () => ({ body: { data: [] } }),
     '/memory/forget/prepare': (body) => {
       prepared = plan(body);
-      return { delay: 30, body: prepared };
+      return { body: prepared };
     },
     '/memory/forget/confirm': () => verified(1),
   });
   const host = await v1(env(server.url, IN_TURN_FORGET));
   await host.turn('ses_F', 'I live in Lisbon.', 'Lisbon, noted.');
   await host.turn('ses_F', 'My cat is Miso.', 'Miso!');
-  const u = await host.user('ses_F', 'Please forget that I live in Lisbon.');
+  const asking = host.user('ses_F', 'Please forget that I live in Lisbon.');
+  await waitFor(() => server.of('/memory/add').length, WAIT_MS, 'the early save');
+  assert.equal(server.of('/memory/forget/prepare').length, 0);
+  save.release();
+  const u = await asking;
   assert.deepEqual(server.requests.map((r) => r.route), ['/memory/add', '/memory/forget/prepare', '/memory/forget/confirm'],
     'pending turns first, then prepare and confirm; no recall on a forget turn');
-  assert.ok(server.of('/memory/forget/prepare')[0].at >= server.of('/memory/add')[0].at + 140, 'prepare waited for /memory/add');
   const prepare = server.of('/memory/forget/prepare')[0].body;
   assert.equal(prepare.statement, 'I live in Lisbon');
   assert.equal(prepare.user_id, 'quei');
@@ -312,7 +319,9 @@ test('1.x: silent forget runs after the pending turns are stored, then one note'
 });
 
 test('1.x: the explicit forget tool waits until pending turns are stored', async () => {
-  const server = await serve({ '/memory/add': () => ({ delay: 100, body: { success: true } }), '/memory/search': () => ({ body: { data: [] } }) });
+  const server = await serve({
+    '/memory/add': ok, '/memory/search': () => ({ body: { data: [] } }),
+  });
   const host = await v1(env(server.url));
   await host.turn('ses_T', 'My bike is red.', 'Red bike.');
   await host.turn('ses_T', 'My car is blue.', 'Blue car.');
@@ -323,7 +332,8 @@ test('1.x: the explicit forget tool waits until pending turns are stored', async
   assert.equal(server.of('/memory/add').length, 1, 'other tools do not flush');
 });
 
-test('1.x: the explicit forget prepare is refused while the earlier turns are still being saved', async () => {
+test('1.x: the explicit forget prepare is refused while the earlier turns are '
+  + 'still being saved', async (t) => {
   // The service cannot store the turns in time: prepare run now could miss
   // them for good (the service's in-chat check may not read the user's
   // words), so OpenCode fails that tool call with a short reason.
@@ -331,39 +341,40 @@ test('1.x: the explicit forget prepare is refused while the earlier turns are st
   const host = await v1(env(busy.url), { overrides: { forgetToolWaitMs: 300 } });
   const { hooks } = host;
   await host.turn('ses_H', 'My locker code changed last week.', 'Noted.');
-  const started = Date.now();
+  const waits = pollClock(t, 50);
   await assert.rejects(
     hooks['tool.execute.before']({ tool: 'quotemem_quotemem_forget_prepare', sessionID: 'ses_H', callID: 'call_h' }, { args: { statement: 'my locker code' } }),
     (error) => /still being saved/.test(error.message) && !/quotemem_|request|token/i.test(error.message),
   );
-  assert.ok(Date.now() - started >= 250, 'it waited first');
+  assert.deepEqual(waits, Array(6).fill(50));
   // Confirm and other tools are never refused.
   await hooks['tool.execute.before']({ tool: 'quotemem_quotemem_forget_confirm', sessionID: 'ses_H', callID: 'call_c' }, { args: {} });
   await hooks['tool.execute.before']({ tool: 'bash', sessionID: 'ses_H', callID: 'call_b' }, { args: {} });
 });
 
-test('1.x: QuoteMem down, slow or misconfigured never blocks or breaks OpenCode', async () => {
+test('1.x: QuoteMem down, slow or misconfigured never blocks or breaks OpenCode', async (t) => {
   // Nothing listens on this port.
-  const dead = await serve({});
-  const deadUrl = dead.url;
-  await dead.close();
-  servers.delete(dead);
-  const e = env(deadUrl);
+  const e = env(DOWN_URL);
   const down = await v1(e);
-  const u = await down.user('ses_D', 'Do you remember my cat?');
-  assert.ok(u.ms < 2500, `a down service costs at most the deadline (${u.ms} ms)`);
+  await down.user('ses_D', 'Do you remember my cat?');
+  const breaker = () => JSON.parse(fs.readFileSync(
+    path.join(e.QUOTEMEM_STATE_DIR, 'recall-breaker.json'), 'utf8'));
+  const paused = breaker();
+  assert.equal(paused.failures, 1);
   const again = await down.user('ses_D', 'What is my cat called?');
-  assert.ok(again.ms < 300, `the breaker skips the next search (${again.ms} ms)`);
+  assert.deepEqual(breaker(), paused, 'the breaker skips the second failure');
   await down.step('ses_D', again);
   await down.assistant('ses_D', again, 'I do not know.');
   await down.turn('ses_D', 'My cat is Miso.', 'Miso.');
   await down.hooks.dispose();
   assert.ok(!logOf(e).includes(TOKEN));
 
-  const slow = await serve({ '/memory/search': () => ({ delay: 3000, body: { data: [] } }), '/memory/add': ok });
-  const s = await v1(env(slow.url, { QUOTEMEM_RECALL_TIMEOUT_MS: '300' }));
-  const t = await s.user('ses_L', 'Do you remember my cat?');
-  assert.ok(t.ms < 1500, `a slow search is cut at its deadline (${t.ms} ms)`);
+  const slow = await serve({ '/memory/search': deadline(t, 957), '/memory/add': ok });
+  const s = await v1(env(slow.url, { QUOTEMEM_RECALL_TIMEOUT_MS: '957' }));
+  const late = await s.user('ses_L', 'Do you remember my cat?');
+  assert.equal(slow.of('/memory/search').length, 1);
+  const note = injected((await s.step('ses_L', late)).messages);
+  assert.match(note[0].text, /memory unavailable/);
 
   // Hooks never throw, whatever OpenCode passes.
   for (const [name, fn] of Object.entries(s.hooks)) {
@@ -440,11 +451,21 @@ test('1.x: a stop signal without dispose still hands the rest to the background 
   assert.equal(proc2.listenerCount('exit'), 0, 'dispose stops watching');
 });
 
-test('1.x: a partial batch is queued once the session has been idle', async () => {
+test('1.x: a partial batch is queued once the session has been idle', async (t) => {
   const server = await serve({ '/memory/add': ok, '/memory/search': () => ({ body: { data: [] } }) });
-  const host = await v1(env(server.url, { QUOTEMEM_IDLE_FLUSH_MS: '300' }));
+  const e = env(server.url, { QUOTEMEM_IDLE_FLUSH_MS: '3600000' });
+  let sweep;
+  const timer = setTimeout;
+  t.mock.method(globalThis, 'setTimeout', (wake, ms, ...args) => {
+    if (ms !== 3_600_250) return timer(wake, ms, ...args);
+    sweep = wake;
+    return {};
+  });
+  const host = await v1(e);
   await host.turn('ses_Y', 'I am vegetarian.', 'Noted.');
   assert.equal(server.of('/memory/add').length, 0);
+  ageChats(e.QUOTEMEM_STATE_DIR);
+  sweep();
   await waitFor(() => server.of('/memory/add').length === 1, WAIT_MS, 'the idle batch');
   assert.deepEqual(server.of('/memory/add')[0].body.messages.map((m) => m.content), ['I am vegetarian.', 'Noted.']);
 });
@@ -472,7 +493,8 @@ test('1.x: without node or bun the batches are sent from inside OpenCode', async
   const u = await other.user('ses_R', 'I collect stamps.');
   await other.assistant('ses_R', u, null);
   await other.hooks.dispose();
-  await sleep(300);
+  assert.ok(fs.readdirSync(path.join(e.QUOTEMEM_STATE_DIR, 'queue'))
+    .some((file) => /^\d+.*\.json$/.test(file)));
   assert.equal(server.of('/memory/add').length, 1, 'unloaded without a sender: the batch waits on disk');
   assert.match(logOf(e), /left-queued/);
   await v1(e, { runtime: null });
@@ -546,10 +568,9 @@ async function v2(e, { runtime = process.execPath, refuse = [], noEvents = false
     n += 1;
     const event = { sessionID, messageID: `msg_${sessionID}_${n}`, prompt: { text }, metadata: undefined, delivery: 'steer' };
     const before = JSON.stringify(event.prompt);
-    const started = Date.now();
     await hooks.get('prompt')?.(event);
     assert.equal(JSON.stringify(event.prompt), before, 'the prompt is never edited');
-    return { messageID: event.messageID, ms: Date.now() - started };
+    return { messageID: event.messageID };
   }
 
   async function request(sessionID) {
@@ -620,7 +641,7 @@ test('2.x: prompt, context and events give capture, recall and forget', async ()
   assert.deepEqual([...host.hooks.keys()].sort(), ['context', 'prompt']);
   const a = await host.turn('ses_V', 'I live in Porto.', 'Porto, noted.');
   assert.equal(a.system.length, 1, 'no block on a statement');
-  const b = await host.prompt('ses_V', 'Where do I live?');
+  await host.prompt('ses_V', 'Where do I live?');
   assert.equal(server.of('/memory/search').length, 1);
   const first = await host.request('ses_V');
   const second = await host.request('ses_V');
@@ -632,7 +653,6 @@ test('2.x: prompt, context and events give capture, recall and forget', async ()
   }
   await host.finish('ses_V', 'You live in Porto.');
   assert.equal((await host.request('ses_V')).length, 1, 'cleared when the turn ends');
-  assert.ok(b.ms < 2500);
   // An interrupted turn keeps the user's words only.
   await host.turn('ses_V', 'My dog is Rex.', 'Rex is a', { outcome: 'interrupted' });
   await waitFor(() => server.of('/memory/add').length === 1, WAIT_MS, 'the batch');
@@ -645,7 +665,7 @@ test('2.x: prompt, context and events give capture, recall and forget', async ()
 
   // Silent forget.
   await host.turn('ses_V', 'My bike is green.', 'Green.');
-  const f = await host.prompt('ses_V', 'Forget that my bike is green.');
+  await host.prompt('ses_V', 'Forget that my bike is green.');
   const forgetRoutes = ['/memory/add', '/memory/forget/prepare', '/memory/forget/confirm'];
   if (process.platform === 'win32') {
     // On a loaded Windows machine the start of the background sender (through
@@ -665,7 +685,6 @@ test('2.x: prompt, context and events give capture, recall and forget', async ()
     assert.match(note[1].text, /Done: 1 stored memory was forgotten/);
   }
   assert.equal(server.of('/memory/forget/prepare')[0].body.statement, 'my bike is green');
-  assert.ok(f.ms < 8000);
   await host.finish('ses_V', 'Done.');
 
   // Cleanup (OpenCode unloads the plugin) queues the rest.
@@ -733,6 +752,7 @@ test('helpers: runtime choice and reply extraction', () => {
 test('settings from ~/.quotemem/env reach the plugin and the MCP launcher', async () => {
   const server = await serve({ '/memory/add': ok, '/memory/search': () => ({ body: { data: [] } }) });
   const fileHome = path.join(root, `home-${++dirSeq}`);
+  homes.add(fileHome);
   fs.mkdirSync(path.join(fileHome, '.quotemem'), { recursive: true });
   const envFile = path.join(fileHome, '.quotemem', 'env');
   fs.writeFileSync(envFile, `# QuoteMem\nexport QUOTEMEM_URL=${server.url}\nQUOTEMEM_TOKEN="${TOKEN}"\nQUOTEMEM_USER_ID=quei\nOTHER=ignored\n`, { mode: 0o600 });

@@ -692,6 +692,7 @@ class BenchRuntime:
                     owner=self._owner, resources=self._bootstrap_resources,
                     progress=self.opening_progress, row_progress=self.opening_rows,
                     answered=self.opening_answer, on_move=self.on_move,
+                    release_databases=self._owner.release_databases if self.on_move else None,
                     async_client_factory=self._async_client_factory,
                 ))
             self._workspace = ready
@@ -953,8 +954,6 @@ class BenchRuntime:
                     add_items=True,
                 ),
             )
-            if ready.accept_location is not None:
-                ready.accept_location()
             return app
         except BaseException:
             self._lifetime.stop_accepting()
@@ -963,6 +962,13 @@ class BenchRuntime:
             # Bootstrap resolves credentials into its provider owner. Do not keep
             # a second environment mapping in this long-lived resource owner.
             self._environment = {}
+
+    def accept_location(self) -> None:
+        """Commit the checked location before the gateway admits requests or background work."""
+        if self._workspace is None:
+            raise QuoteMemError("service_unhealthy", "The store has not opened")
+        if self._workspace.accept_location is not None:
+            self._workspace.accept_location()
 
     def warm_searches(self) -> None:
         """Build what the first Search of the most recently active users reads.

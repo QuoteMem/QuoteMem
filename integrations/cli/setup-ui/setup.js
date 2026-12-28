@@ -8,6 +8,17 @@
 const TEXT = {
   en: {
     title: 'setup',
+    win32: 'Quit connected apps and stop memory from the tray. Close Settings. '
+      + 'Extract the zip to a separate folder and run QuoteMem.exe. '
+      + 'Check sign-in and connected apps.',
+    darwin: 'Quit connected apps and stop memory from the menu bar. Close Settings. '
+      + 'Open the disk image, replace both apps in Applications and open QuoteMem.',
+    download: 'Download QuoteMem {version}',
+    preparing: 'QuoteMem {version} is available.',
+    updated: 'QuoteMem was updated from {from} to {version}.',
+    stopUpdates: 'Turn off Automatic updates under Service in the console settings.',
+    permission: 'QuoteMem cannot replace this app. '
+      + 'Install it in a writable folder or ask your administrator.',
     intro: 'QuoteMem gives your AI apps a long-term memory that stays on this computer. Choose the models, connect your apps, and save.',
     models: 'Models',
     presetFast: 'Fast (recommended): DeepSeek V4.1 Flash with thinking off, Qwen3.7 embeddings. Saves memories in seconds.',
@@ -109,7 +120,7 @@ const TEXT = {
     'service-no-uvx': 'uv is missing, and QuoteMem needs it here. Install uv (https://docs.astral.sh/uv/), or use the QuoteMem desktop app.',
     'service-other-url': 'Another app already started the service at a different address. Use the same QUOTEMEM_URL everywhere, or none.',
     'service-schema_mismatch': 'This data folder belongs to another release. '
-      + 'QuoteMem left it unchanged. Start with an empty data folder.',
+      + 'QuoteMem left it unchanged. Check the folder and the version that last opened it.',
     'service-failed': 'The log may say why: {log}',
     'service-slow': 'No startup progress for {seconds} seconds. See {log}.',
     'service-unreachable': 'The service at {url} does not answer. Wait a minute, then try again.',
@@ -149,6 +160,13 @@ const TEXT = {
   },
   zh: {
     title: '设置',
+    win32: '退出已连接的应用，从托盘停止记忆服务。关闭设置，解压到另一个文件夹，运行 QuoteMem.exe，检查登录时启动和已连接的应用。',
+    darwin: '退出已连接的应用，从菜单栏停止记忆服务。关闭设置，打开磁盘映像，将两个应用都替换到“应用程序”，再打开 QuoteMem。',
+    download: '下载 QuoteMem {version}',
+    preparing: '有新版本 QuoteMem {version} 可用。',
+    updated: 'QuoteMem 已从 {from} 更新到 {version}。',
+    stopUpdates: '如需关闭，请在控制台设置的服务一栏关闭自动更新。',
+    permission: 'QuoteMem 无法替换这个应用。请安装到可写的文件夹，或联系管理员。',
     intro: 'QuoteMem 为你的 AI 应用提供长期记忆，记忆只保存在这台电脑上。选好模型、连接应用，然后保存。',
     models: '模型',
     presetFast: '快速（推荐）：DeepSeek V4.1 Flash（不思考）+ Qwen3.7 向量模型，几秒内存好记忆。',
@@ -248,7 +266,7 @@ const TEXT = {
     'service-no-uvx': '这里需要 uv，但没有找到。请安装 uv（https://docs.astral.sh/uv/），或使用 QuoteMem 桌面应用。',
     'service-other-url': '另一个应用已经用不同的地址启动了服务。请在所有应用中使用同一个 QUOTEMEM_URL，或都不设置。',
     'service-schema_mismatch': '这个数据文件夹由另一个版本创建。QuoteMem 没有改动其中的内容。'
-      + '请用空的数据文件夹启动。',
+      + '请检查文件夹以及上次打开它的版本。',
     'service-failed': '原因可能在日志里：{log}',
     'service-slow': '启动已持续 {seconds} 秒没有新进展。请查看 {log}。',
     'service-unreachable': '{url} 上的服务没有响应。请等一分钟再试。',
@@ -356,6 +374,19 @@ function translate() {
     $('key').placeholder = state.saved.hasKey ? t('keySaved') : '';
     $('chatKey').placeholder = state.saved.hasKey ? t('keySaved') : '';
     $('embedKey').placeholder = state.saved.hasEmbedKey ? t('keySaved') : '';
+    if (state.update) {
+      $('update').hidden = false;
+      const link = $('download');
+      link.hidden = !state.update.url;
+      if (state.update.url) {
+        link.href = state.update.url;
+        link.textContent = t('download', state.update);
+        $('replace').textContent = t('permission') + ' ' + t(state.platform);
+      } else {
+        const message = t(state.update.from ? 'updated' : 'preparing', state.update);
+        $('replace').textContent = message + ' ' + t('stopUpdates');
+      }
+    }
     renderApps();
     renderAutostart();
     renderUninstall();

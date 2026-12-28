@@ -1,9 +1,8 @@
 # QuoteMem documentation
 
-**From 0.6.7 or earlier, [start 0.6.9 with an empty folder](service.md#start-fresh).**
-Keep the old folder untouched and use the release that made it to open it.
-You can import conversations from the original chat files. Review them first
-because earlier forget decisions do not carry over.
+On 0.6.9 or earlier, [update by hand once more](agents.md#update-quotemem).
+Keep your [existing folder](service.md#start-fresh) from 0.6.1 onward.
+From 0.7.0, automatic updates are on by default.
 
 QuoteMem is an auditable long-term memory service for conversational agents.
 QuoteMem tries to store memories in English. If it cannot verify a

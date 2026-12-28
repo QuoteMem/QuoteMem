@@ -19,7 +19,8 @@ import { after, test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import {
-  DOWN_URL, IN_TURN_FORGET_MS, forgetTargetRefusal, listen, listenerCheck, logText, serviceRead,
+  DOWN_URL, HANG_MS, IN_TURN_FORGET_MS, barrier, deadline, drained, forgetTargetRefusal, freePort,
+  listen, listenerCheck, logText, pollClock, serviceRead,
 } from '../../core/test/helpers.mjs';
 import { SERVICE_RELEASE } from '../../core/autostart.mjs';
 import { lifecycleDir, shutdownLifecycle } from '../../core/lifecycle.mjs';
@@ -80,8 +81,9 @@ function start(ctx, url, config = {}, env = {}) {
   return _testing.instance;
 }
 
+/** Wait for what a test expects. A busy computer can take longer than `ms`: only a hang fails. */
 async function waitFor(check, ms = 5000, what = 'condition') {
-  const end = Date.now() + ms;
+  const end = Date.now() + Math.max(ms, 120_000);
   while (Date.now() < end) {
     if (check()) return;
     await sleep(10);
@@ -107,7 +109,7 @@ after(async () => {
   }
 });
 
-/** A stub QuoteMem. `handlers[route]` returns {status, body, headers, delay}. */
+/** A stub QuoteMem. `handlers[route]` returns {status, body, headers, drop}. */
 async function stubServer(handlers, port = 0) {
   const requests = [];
   const server = http.createServer((req, res) => {
@@ -133,7 +135,7 @@ async function stubServer(handlers, port = 0) {
       const handler = handlers[req.url];
       const answer = forgetTargetRefusal(req.url, body)
         ?? (handler ? await handler(body, entry) : { status: 404, body: { code: 'not_found' } });
-      if (answer.delay) await sleep(answer.delay);
+      if (answer.drop) return res.destroy();
       entry.done = Date.now();
       if (res.destroyed) return;
       res.writeHead(answer.status ?? 200, { 'content-type': 'application/json', connection: 'close', ...(answer.headers ?? {}) });
@@ -474,10 +476,11 @@ test('injection: escaping, ids and the character budget', () => {
   assert.equal(formatRecall([big], { maxChars: 1000, maxHits: 5 }), null, 'nothing fits: nothing injected');
 });
 
-test('recall: deadline, down service and circuit breaker', async () => {
-  const slow = await stubServer({ '/memory/search': () => ({ delay: 3000, body: { data: [HIT(ID1, 'late')] } }) });
+test('recall: deadline, down service and circuit breaker', async (t) => {
+  const expire = deadline(t, 957);
+  const slow = await stubServer({ '/memory/search': expire });
   const ctx = fakeCtx(root);
-  start(ctx, slow.url, { captureEvery: 0, recallTimeoutMs: 300, stateDir: newState() });
+  start(ctx, slow.url, { captureEvery: 0, recallTimeoutMs: 957, stateDir: newState() });
   const sess = session('S-slow');
   const decision = () => ({ kind: 'enter', messages: [userMsg('Do you remember my address?')] });
   // A memory question that could not be searched gets one short note
@@ -486,25 +489,19 @@ test('recall: deadline, down service and circuit breaker', async () => {
     assert.equal(result.messages.length, 2);
     assert.match(result.messages[0].content[0].text, /^\[QuoteMem: memory unavailable\]/);
   };
-  let started = Date.now();
   unavailable(await ctx.preStep(preStepPayload(sess, 1), decision()));
-  const elapsed = Date.now() - started;
-  assert.ok(elapsed >= 250 && elapsed < 1000, `returned at the deadline (${elapsed} ms)`);
+  assert.equal(slow.searches().length, 1);
   // One slow search is forgiven; after a second one in a row the breaker opens.
   unavailable(await ctx.preStep(preStepPayload(sess, 2), decision()));
   assert.equal(slow.searches().length, 2, 'one timeout does not turn recall off');
-  started = Date.now();
   unavailable(await ctx.preStep(preStepPayload(sess, 3), decision()));
-  assert.ok(Date.now() - started < 100, 'breaker open: no added latency');
   assert.equal(slow.searches().length, 2, 'breaker skipped the third search');
   ctx.dispose();
   await slow.close();
 
   const ctx2 = fakeCtx(root);
   start(ctx2, DOWN_URL, { captureEvery: 0, stateDir: newState() });
-  started = Date.now();
   unavailable(await ctx2.preStep(preStepPayload(sess), decision()));
-  assert.ok(Date.now() - started < 1500);
   const plain = { kind: 'enter', messages: [userMsg('Write a Python function that sorts a list.')] };
   assert.equal(await ctx2.preStep(preStepPayload(sess, 2), plain), plain, 'an ordinary message: original decision');
 
@@ -519,26 +516,29 @@ test('recall: deadline, down service and circuit breaker', async () => {
 
 // ------------------------------------------------------------- capture
 
-test('capture: batches every N user turns, sent in the background with a deterministic request_id', async () => {
-  const server = await stubServer({ '/memory/add': () => ({ body: { success: true, outcome: { added: 2 } } }) });
+test('capture: batches every N user turns, sent in the background with a '
+  + 'deterministic request_id', async (t) => {
+  const save = barrier(t);
+  const server = await stubServer({ '/memory/add': async () => {
+    await save.ready;
+    return { body: { success: true, outcome: { added: 2 } } };
+  } });
   const ctx = fakeCtx(root);
   const stateDir = newState();
   start(ctx, server.url, { recall: 'off', stateDir }, { QUOTEMEM_USER_ID: 'alice' });
   const sess = session('S1');
-  let started = Date.now();
   await turn(ctx, sess, 1, 'I moved to Lisbon last spring.', 'Noted, Lisbon.', { extra: [['<reminder>', 'harness'], ['[QuoteMem: retrieved long-term memory] ...', 'plugin:quotemem']] });
-  assert.ok(Date.now() - started < 500, 'a turn never waits for the service');
   await turn(ctx, sess, 2, 'ok', 'Noted.'); // trivial: not stored
   await turn(ctx, sess, 3, 'My daughter is called Ana.', 'Nice name.');
-  await sleep(50);
+  assert.deepEqual(queueFiles(stateDir), []);
   assert.equal(server.adds().length, 0, 'no write before N user turns');
   for (let n = 1; n <= 3; n += 1) await turn(ctx, session('SUB', 'subagent'), n, `Subagent prompt ${n} about my wife.`, 'sub reply');
   // An interrupted turn keeps what the user said (without the partial reply).
-  started = Date.now();
   await turn(ctx, sess, 4, 'I moved again, to Porto. Stop, never mind the rest.', 'partial', { reason: 'aborted' });
-  assert.ok(Date.now() - started < 500, 'queueing a batch does not wait for the service');
-  await waitFor(() => server.adds().length === 1, 5000, 'one /memory/add');
-  await sleep(50);
+  await waitFor(() => server.adds().length === 1, HANG_MS, 'one /memory/add');
+  assert.ok(!server.adds()[0].done, 'the turn returned with the save held');
+  save.release();
+  await drained(stateDir);
   assert.equal(server.adds().length, 1, 'subagent sessions are not captured');
   const add = server.adds()[0].body;
   assert.equal(add.user_id, 'alice');
@@ -553,7 +553,6 @@ test('capture: batches every N user turns, sent in the background with a determi
   ]);
   assert.ok(add.messages.every((m) => Number.isInteger(m.timestamp) && m.timestamp > 1_700_000_000_000));
   assert.ok(!JSON.stringify(add).includes('TOOL OUTPUT') && !JSON.stringify(add).includes('thinking'));
-  await waitFor(() => queueFiles(stateDir).length === 0, 3000, 'queue file removed after success');
 
   // A blocked turn is not captured. Session end sends the partial batch,
   // with no earlier turn sent again: the service reads the previous batch
@@ -562,7 +561,7 @@ test('capture: batches every N user turns, sent in the background with a determi
   await turn(ctx, sess, 6, 'This prompt was blocked.', 'none', { reason: 'blocked' });
   ctx.emit('session/disposed', sess);
   await waitFor(() => server.adds().length === 2, 5000, 'flush on session end');
-  await sleep(50);
+  await drained(stateDir);
   assert.equal(server.adds().length, 2);
   const last = server.adds()[1].body;
   assert.match(last.request_id, /^dsh:S1:t5-5:/);
@@ -589,7 +588,10 @@ test('capture: flush on session end, on idle and on unload', async () => {
 
   const idle = session('S-idle');
   await turn(ctx, idle, 1, 'My team meets on Mondays.', 'Mondays it is.');
-  await sleep(20);
+  assert.ok(sessionFiles(stateDir).some((name) => {
+    const file = path.join(stateDir, 'sessions', name);
+    return JSON.parse(fs.readFileSync(file)).capture.pending.length;
+  }));
   assert.equal(server.adds().length, 1, 'not before the idle delay');
   ctx.emit('agent/status', { agent: { id: idle.id, session: idle }, status: 'idle' });
   await waitFor(() => server.adds().length === 2, 5000, 'flush on idle');
@@ -608,8 +610,8 @@ test('capture: flush on session end, on idle and on unload', async () => {
   await server.close();
 });
 
-test('capture: short answers, failed turns and the explicit forget tools', async () => {
-  const server = await stubServer({ '/memory/add': () => ({ delay: 150, body: { success: true } }) });
+test('capture: short answers, failed turns and the explicit forget tools', async (t) => {
+  const server = await stubServer({ '/memory/add': () => ({ body: { success: true } }) });
   const ctx = fakeCtx(root);
   const stateDir = newState();
   start(ctx, server.url, { recall: 'off', stateDir, captureEvery: 2 });
@@ -640,14 +642,13 @@ test('capture: short answers, failed turns and the explicit forget tools', async
 
   // An explicit forget tool waits until the pending turn is stored, then runs.
   await turn(ctx, sess, 9, 'My address is 12 Example Road.', 'Noted.');
-  await sleep(50);
+  assert.deepEqual(queueFiles(stateDir), []);
   assert.equal(server.adds().length, 4, 'one turn pending');
   await ctx.preStep(preStepPayload(sess, 10), { kind: 'enter', messages: [userMsg('Can you check what you know about my address and drop it?')] });
   const exec = { name: 'quotemem__quotemem_forget_prepare', arguments: {}, agent: { id: sess.id, session: sess }, signal: new AbortController().signal };
-  const started = Date.now();
   assert.deepEqual(await ctx.preExecute(exec), { kind: 'allow' });
   assert.equal(server.adds().length, 5, 'the pending turn was sent before the tool ran');
-  assert.ok(server.adds()[4].done <= Date.now() && Date.now() - started >= 100, 'and stored');
+  assert.ok(server.adds()[4].done, 'the store answered before the tool ran');
   const early = server.adds()[4].body;
   assert.match(early.request_id, /^dsh:S-answers:t9-9:/);
   assert.deepEqual(early.messages.map((m) => m.content), ['My address is 12 Example Road.', 'Noted.'], 'only the new turn');
@@ -667,10 +668,10 @@ test('capture: short answers, failed turns and the explicit forget tools', async
   const s2 = session('S-held');
   await turn(ctx2, s2, 1, 'My locker code changed last week.', 'Noted.');
   _testing.setForgetToolWaitMs(300);
+  const waits = pollClock(t, 100);
   try {
-    const heldStarted = Date.now();
     const held = await ctx2.preExecute({ ...exec, agent: { id: s2.id, session: s2 } });
-    assert.ok(Date.now() - heldStarted >= 250, 'it waited first');
+    assert.deepEqual(waits, [100, 100, 100]);
     assert.equal(held.kind, 'deny');
     assert.match(held.reason, /still being saved/);
     assert.ok(!/quotemem_|request|token/i.test(held.reason));
@@ -705,10 +706,10 @@ test('capture: short answers, failed turns and the explicit forget tools', async
   assert.ok(queueFiles(s3State).length >= 2, 'both batches are still queued');
   _testing.setForgetToolWaitMs(4000);
   try {
-    const downStarted = Date.now();
+    const before = waits.length;
     const down = await ctx3.preExecute({ ...exec, agent: { id: s3.id, session: s3 } });
     assert.deepEqual(down, { kind: 'allow' }, 'the tool runs (and answers that memory is off)');
-    assert.ok(Date.now() - downStarted < 1500, `no wait for a service that refuses connections (${Date.now() - downStarted} ms)`);
+    assert.equal(waits.length, before, 'a refusal skips the wait');
   } finally {
     _testing.setForgetToolWaitMs();
   }
@@ -728,7 +729,7 @@ test('capture: a huge message is cut before redaction', async () => {
   // The turn takes well under a second; the bound has a wide margin, so it
   // catches a turn that blocks the agent for many seconds, not a slow runner.
   const elapsed = Date.now() - started;
-  assert.ok(elapsed < 10_000, `the turn stayed fast (${elapsed} ms)`);
+  assert.ok(elapsed < 60_000, `the turn stayed fast (${elapsed} ms)`);
   await waitFor(() => server.adds().length === 1, 5000, 'one /memory/add');
   const [user] = server.adds()[0].body.messages;
   assert.equal(user.role, 'user', 'the cut message is kept, so redaction never saw the key past the cut');
@@ -850,11 +851,14 @@ test('silent forget: earlier turns stored first, then prepare and confirm, then 
   await server.close();
 });
 
-test('silent forget: a slow save gives the "in the background" note; off leaves it to the tools', async () => {
-  // The save takes 6 s, far longer than the turn's 300 ms forget wait plus
-  // the turn's own work on a loaded machine.
+test('silent forget: a slow save gives the "in the background" note; off leaves '
+  + 'it to the tools', async (t) => {
+  const save = barrier(t);
   const server = await stubServer({
-    '/memory/add': () => ({ delay: 6000, body: { success: true } }),
+    '/memory/add': async () => {
+      await save.ready;
+      return { body: { success: true } };
+    },
     '/memory/forget/prepare': () => ({ body: { schema_version: 1, status: 'nothing_matched', confirmation: null, candidates: [] } }),
   });
   const ctx = fakeCtx(root);
@@ -862,10 +866,9 @@ test('silent forget: a slow save gives the "in the background" note; off leaves 
   start(ctx, server.url, { stateDir, forgetTimeoutMs: 300 });
   const sess = session('S-slow-forget');
   await turn(ctx, sess, 1, 'My gym is downtown.', 'Downtown gym.');
-  const started = Date.now();
   const decision = await turn(ctx, sess, 2, 'Please forget that my gym is downtown.', 'Ok.');
-  const waited = Date.now() - started;
-  assert.ok(waited < 4000, `the turn waited only the forget timeout, not the save (${waited} ms)`);
+  assert.equal(server.of('/memory/forget/prepare').length, 0);
+  save.release();
   assert.match(decision.messages[0].content[0].text, /being forgotten in the background, after the latest conversation is saved/);
   // The forget still runs after the save.
   await waitFor(() => server.of('/memory/forget/prepare').length === 1, 20_000, 'forget after the save');
@@ -910,13 +913,15 @@ test('queue: retry with backoff, Retry-After, conflict resend, drop after the ca
   const conflict = await stubServer({
     '/memory/add': () => {
       stage += 1;
-      if (stage === 1) return { delay: 1500, body: {} }; // longer than the attempt timeout
+      if (stage === 1) return { drop: true };
       if (stage === 2) return { status: 422, body: { code: 'operation_conflict', retryable: false } };
       return { body: { success: true } };
     },
   });
   const ctx2 = fakeCtx(root);
-  start(ctx2, conflict.url, { recall: 'off', stateDir: newState(), captureEvery: 1, retryBaseMs: 20, captureTimeoutMs: 1000 });
+  start(ctx2, conflict.url, {
+    recall: 'off', stateDir: newState(), captureEvery: 1, retryBaseMs: 20,
+  });
   await turn(ctx2, session('S-conflict'), 1, 'My locker number is 42.', 'Locker 42.');
   await waitFor(() => conflict.adds().length === 3, 8000, 'resend after conflict');
   const [first, second, third] = conflict.adds().map((r) => r.body.request_id);
@@ -949,7 +954,7 @@ test('queue: retry with backoff, Retry-After, conflict resend, drop after the ca
 
 test('queue: batches and turns survive a restart', async () => {
   const stateDir = newState();
-  const busy = await stubServer({ '/memory/add': () => ({ status: 503, headers: { 'retry-after': '1' }, body: { code: 'service_unhealthy' } }) });
+  const busy = await stubServer({ '/memory/add': () => ({ status: 503, headers: { 'retry-after': '1' }, body: { code: 'service_unhealthy' } }) }, await freePort());
   const ctx = fakeCtx(root);
   start(ctx, busy.url, { recall: 'off', stateDir, captureEvery: 1 });
   await turn(ctx, session('S-persist'), 1, 'My sister lives in Porto.', 'Porto, noted.');

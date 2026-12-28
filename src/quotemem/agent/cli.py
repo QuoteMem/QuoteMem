@@ -106,6 +106,17 @@ def add_agent_commands(
                        help="Check the stored schema without contacting providers")
     for command in (serve, check):
         _add_start_flags(command)
+    inspect = operations.add_parser(
+        "format", help="Show the store format and upgrade space or undo a pending upgrade",
+    )
+    inspect.add_argument(
+        "--data-dir", type=path_word, default=None,
+        help="The store directory (default: $QUOTEMEM_DATA_DIR or ~/.local/share/quotemem)",
+    )
+    inspect.add_argument("--undo", action="store_true",
+                         help="Restore the saved store before an upgrade is accepted")
+    inspect.add_argument("--json", action="store_true", help="Print the result as JSON")
+    inspect.set_defaults(agent_command="format")
     export = operations.add_parser(
         "export", help="Write the store's source journal (stop the service first)",
     )
@@ -494,6 +505,28 @@ def _phone(options: argparse.Namespace) -> int:
     return int(action in (PhoneAction.ON, PhoneAction.PAIR))
 
 
+def _format(options: argparse.Namespace) -> int:
+    from quotemem.agent.settings import default_data_dir
+    from quotemem.store.forms import report
+
+    folder = cast(Path | None, options.data_dir) or default_data_dir(os.environ)
+    if options.undo:
+        from quotemem.store.upgrade import undo
+
+        result = undo(folder)
+    else:
+        result = report(folder)
+    if options.json:
+        notice(result)
+    else:
+        print(f"Store format {result['form']} ({result['state']}). "
+              f"This version writes format {result['newest']}. "
+              f"Upgrade needs {result['needs_bytes']} bytes, {result['free_bytes']} free.")
+        if result["undo"]:
+            print("An upgrade is pending. Use --undo to restore the earlier store.")
+    return 0 if result["state"] in {"current", "older", "empty"} else 2
+
+
 def _export(options: argparse.Namespace) -> int:
     from quotemem.agent.export import export_store
     from quotemem.agent.journal_key import passphrase_from
@@ -525,7 +558,6 @@ def _compact(options: argparse.Namespace) -> int:
     from quotemem.agent.settings import default_data_dir
 
     data_dir = cast(Path | None, options.data_dir) or default_data_dir(os.environ)
-    # The old release still opens its store: nothing of it changes.
     require_store_release(data_dir)
     done = compact_store(data_dir.expanduser(), os.environ)
     notice({"status": "compacted", "files": [
@@ -631,6 +663,8 @@ def run_agent_command(options: argparse.Namespace) -> int | None:
             options.data_dir = storage_path(data_dir)
         if options.agent_command == PLACE_COMMAND:
             return _place(options)
+        if options.agent_command == "format":
+            return _format(options)
         if options.agent_command == "export":
             return _export(options)
         if options.agent_command == "rebuild":

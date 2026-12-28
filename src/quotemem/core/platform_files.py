@@ -22,7 +22,8 @@ import shlex
 import stat
 import struct
 import threading
-from collections.abc import Iterator, Sequence
+import time
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager, suppress
 from functools import cache
 from importlib import import_module
@@ -831,6 +832,41 @@ def read_private(path: Path) -> bytes:
     """Read an owner-only regular file without following links."""
     with os.fdopen(open_private_file(path, os.O_RDONLY), "rb") as stream:
         return stream.read()
+
+
+_SHARING_DELAYS: Final = (0.025, 0.05, 0.1, 0.2, 0.4)
+
+
+def _windows_busy(error: OSError) -> bool:
+    # Only Windows reports winerror. A POSIX permission denial is final.
+    return getattr(error, "winerror", None) in (5, 32, 33)
+
+
+def retry_sharing(
+    operation: Callable[[], object], *, delays: tuple[float, ...] = _SHARING_DELAYS,
+) -> None:
+    """Give a Windows reader or scanner time to release a handle."""
+    for delay in delays:
+        try:
+            operation()
+            return
+        except OSError as error:
+            if not _windows_busy(error):
+                raise
+            time.sleep(delay)
+    operation()
+
+
+def retry_store_file(operation: Callable[[], None]) -> None:
+    """Retry a single store rename or deletion for about three seconds."""
+    try:
+        retry_sharing(operation, delays=(*_SHARING_DELAYS, 0.8, 1.6))
+    except OSError as error:
+        if not _windows_busy(error):
+            raise
+        raise QuoteMemError(
+            "store_file_busy", "Windows refused access to a store file. Try again shortly."
+        ) from None
 
 
 class NotFlushed(OSError):

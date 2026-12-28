@@ -35,21 +35,24 @@ test('a download is told while its file is fresh, and nothing else is taken for 
   }
 });
 
-test('a wait goes on while the download has news, and counts anew after the last', async () => {
+test('a wait goes on while the download has news, and counts anew after the last', (t) => {
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
   const home = downloading(NEWS, { age: 9 });
   const wait = downloadWait(home.env, 200);
   assert.equal(wait.over(), false);
   assert.equal(wait.over(1000), true, 'asked for a later moment');
-  const from = Date.now();
   for (let i = 1; i <= 8; i += 1) {
-    await new Promise((resolve) => { setTimeout(resolve, 60); });
+    now += 60;
     home.write({ ...NEWS, received: 5 + i }, 9 - i);
     assert.equal(wait.over(), false, `news ${i}`);
   }
-  assert.ok(Date.now() - from > 400, 'far longer than one wait');
+  assert.equal(now, 480);
   home.end();
   assert.equal(wait.over(), false, 'the time after the download is a whole wait');
-  await new Promise((resolve) => { setTimeout(resolve, 230); });
+  now += 200;
+  assert.equal(wait.over(), false);
+  now += 1;
   assert.equal(wait.over(), true);
 });
 

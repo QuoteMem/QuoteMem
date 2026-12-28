@@ -61,6 +61,11 @@ test('every route the adapters and the MCP server call is served', { skip }, () 
     for (const m of fs.readFileSync(file, 'utf8').matchAll(/['"`](\/(?:memory|agent)\/[a-z/-]+|\/health)['"`]/g)) routes.add(m[1]);
   }
   assert.ok(routes.has('/memory/add') && routes.has('/memory/search'), [...routes].join(', '));
-  const missing = [...routes].filter((route) => !quoted(route));
+  // The service names some families of routes by their prefix and their action.
+  const served = (route) => {
+    const at = route.lastIndexOf('/') + 1;
+    return quoted(route) || (at > '/agent/'.length && quoted(route.slice(0, at)) && quoted(route.slice(at)));
+  };
+  const missing = [...routes].filter((route) => !served(route));
   assert.deepEqual(missing, [], `routes the plugins call that the service does not name: ${missing.join(', ')}`);
 });

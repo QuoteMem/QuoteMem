@@ -1,0 +1,4 @@
+{
+  "win32-x64": "https://github.com/QuoteMem/QuoteMem/releases/download/v{version}/QuoteMem-{version}-windows-x64.zip",
+  "darwin-arm64": "https://github.com/QuoteMem/QuoteMem/releases/download/v{version}/QuoteMem-{version}-macos-arm64.dmg"
+}

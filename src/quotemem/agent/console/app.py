@@ -127,6 +127,7 @@ from pydantic import ValidationError
 from starlette.types import Message, Receive, Scope, Send
 
 from quotemem.adapters.http.models import AFTER_WRITE_SCOPE
+from quotemem.agent import update_view
 from quotemem.agent.chat_folder import PART_BODY
 from quotemem.agent.client import head_revision
 from quotemem.agent.console import list_pages, peer, versioned
@@ -172,7 +173,7 @@ from quotemem.agent.places.local import BUILD, Builds, install, lookup, recover_
 from quotemem.agent.privacy_projection import owner, provider_read
 from quotemem.agent.removal_routes import ACTIONS as REMOVAL_ACTIONS
 from quotemem.agent.removal_routes import answer as removal_answer
-from quotemem.agent.request_line import answered, entrance
+from quotemem.agent.request_line import entrance
 from quotemem.agent.users import dataset_name
 from quotemem.cloud.routes import ACTIONS as CLOUD_ACTIONS
 from quotemem.core import service_log, terminal
@@ -709,8 +710,7 @@ class ConsoleApp:
         async def entered(scope: Scope, receive: Receive, send: Send) -> None:
             await self._phone_request(scope, receive, send, auth)
 
-        await answered(entered, scope, receive, send, settling=self.gateway.settling,
-                       named=False)
+        await self.gateway.answer(entered, scope, receive, send, named=False)
 
     async def _phone_request(self, scope: Scope, receive: Receive, send: Send,
                              auth: PhoneAuth) -> None:
@@ -1157,6 +1157,8 @@ class ConsoleApp:
             document["console"] = {name: facts.get(name) for name in INFO_FIELDS}
             document["clients"] = await asyncio.to_thread(self.tracker.summary)
             document["tray"] = await self._tray_call(None)
+            document["update"] = await asyncio.to_thread(
+                update_view.status, notify=_header(scope, b"x-quotemem-notices") == [b"1"])
             await self._answer(send, 200, document)
         elif route == "clients":
             clients = await asyncio.to_thread(self.tracker.clients)

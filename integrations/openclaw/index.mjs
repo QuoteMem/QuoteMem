@@ -19,6 +19,7 @@ import path from 'node:path';
 
 import { FORGET_WAIT_MS, HookMemory, SERVICE_RELEASE, fileSink, homeDir, makeLog, resolveSettings, sha16 } from './core/index.mjs';
 import { registerUserScope } from './core/folders.mjs';
+import { requireEntry } from './core/entry.mjs';
 import { checkedGet } from './core/http.mjs';
 import { hostEnv } from './env.mjs';
 
@@ -310,7 +311,7 @@ export function registerQuoteMem(api, { env = process.env } = {}) {
 }
 
 // OpenClaw loads this entry synchronously, including its imports.
-export default {
+export default requireEntry('openclaw/index.mjs')?.default ?? {
   id: 'quotemem',
   name: 'QuoteMem',
   description: 'Auditable long-term memory: silent capture, recall with source quotes, and forget on request.',

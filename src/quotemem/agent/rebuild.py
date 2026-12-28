@@ -114,11 +114,13 @@ from pathlib import Path
 from typing import Any, Final, Literal, cast
 
 import httpx
-from pydantic import ConfigDict, Field, ValidationError
+from pydantic import ConfigDict, Field, TypeAdapter, ValidationError
 
 from quotemem.agent.admin import AgentStore
 from quotemem.agent.export import (
     ExportResult,
+    check_stopped_store,
+    check_store_release,
     export_store,
     hidden_forgets,
     listed_texts,
@@ -252,8 +254,8 @@ class RebuildMadeV1(StrictModel):
     source_store: str | None = None
 
 
-class RebuildStateV1(StrictModel):
-    """``<new>/rebuild/state.json``: where an unfinished rebuild resumes."""
+class _Checkpoint(StrictModel):
+    """The progress record shared by all rebuilds."""
 
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
     format: Literal["quotemem-rebuild-state"] = STATE_FORMAT
@@ -261,13 +263,21 @@ class RebuildStateV1(StrictModel):
     journal_sha256: str
     total: int = Field(ge=0)
     next: int = Field(ge=0)
-    next_person: int = Field(default=0, ge=0, exclude_if=lambda value: not value)
     complete: bool = False
-    missed_people: list[MissedPersonV1] = Field(default_factory=list[MissedPersonV1],
-                                                exclude_if=lambda value: not value)
     started_at_ms: int
     updated_at_ms: int
+
+
+class RebuildStateV1(_Checkpoint):
+    """``<new>/rebuild/state.json``: where an unfinished rebuild resumes."""
+
     made: RebuildMadeV1
+    next_person: int = Field(default=0, ge=0, exclude_if=lambda value: not value)
+    missed_people: list[MissedPersonV1] = Field(default_factory=list[MissedPersonV1],
+                                                exclude_if=lambda value: not value)
+
+
+_STATE: Final[TypeAdapter[RebuildStateV1 | _Checkpoint]] = TypeAdapter(RebuildStateV1 | _Checkpoint)
 
 
 @dataclass(frozen=True)
@@ -403,17 +413,37 @@ def _write_state(target: Path, state: RebuildStateV1) -> None:
     os.replace(staged, path)
 
 
-def _read_state(target: Path) -> RebuildStateV1 | None:
+def _checkpoint(target: Path) -> _Checkpoint | None:
     path = _rebuild_dir(target) / "state.json"
     if not (path.exists() or path.is_symlink()):
         return None
     descriptor = open_private_file(path, os.O_RDONLY)
     with os.fdopen(descriptor, "rb") as stream:
         try:
-            return RebuildStateV1.model_validate_json(stream.read())
+            state = _STATE.validate_json(stream.read())
         except ValidationError:
-            raise QuoteMemError("schema_mismatch", "--to holds an unfinished rebuild of another "
-                                "release. Start again with a new --to") from None
+            raise QuoteMemError("operation_conflict", "The rebuild state is unreadable.") from None
+    if state.complete and state.next != state.total:
+        raise QuoteMemError("operation_conflict", "The rebuild state is inconsistent.")
+    return state
+
+
+def _target_state(target: Path) -> RebuildStateV1 | None:
+    """Only a current store with a recorded plan can continue a rebuild."""
+    state = _checkpoint(target)
+    if state is None:
+        return None
+    if not isinstance(state, RebuildStateV1):
+        if state.complete:
+            raise QuoteMemError("operation_conflict", "This rebuild has already completed.")
+        raise _unfinished(target, resumable=True)
+    try:
+        check_store_release(target, resuming=True)
+    except QuoteMemError as error:
+        if error.code != "workspace_locked":
+            raise
+        raise QuoteMemError("workspace_locked", TARGET_IN_USE) from None
+    return state
 
 
 def _copy(target: Path) -> list[Path]:
@@ -432,17 +462,26 @@ def drop_copy(target: Path) -> bool:
 
 
 def _unfinished(folder: Path, *, resumable: bool) -> QuoteMemError:
-    advice = (": run the same `quotemem rebuild` command again, then start the service"
-              if resumable else " and cannot go on there: run it with a new --to")
+    advice = ("Run the same `quotemem rebuild` command with the version that started it."
+              if resumable else "Run it with a new --to.")
     return QuoteMemError(
-        "operation_conflict", f"The rebuild into {folder} is not finished{advice}. "
-        f"To use what is there as it is, delete {_rebuild_dir(folder)} first")
+        "operation_conflict", f"The rebuild into {folder} is not finished. {advice}")
 
 
 def require_prepared(folder: Path) -> None:
     """A database found before the rebuild commits its state belongs to another store."""
-    if _preparing(folder).exists() and _read_state(folder) is None:
+    if _preparing(folder).exists() and not (_rebuild_dir(folder) / "state.json").is_file():
         raise _unfinished(folder, resumable=False)
+
+
+def require_complete(folder: Path) -> None:
+    """Keep a partial replay private until its writer finishes the forget pass."""
+    state = _checkpoint(folder)
+    if state is None:
+        if _copy(folder):
+            raise _unfinished(folder, resumable=_found_in(folder)[1] is None)
+    elif not state.complete:
+        raise _unfinished(folder, resumable=True)
 
 
 def settle(folder: Path) -> None:
@@ -453,12 +492,7 @@ def settle(folder: Path) -> None:
     """
     if not _copy(folder):
         return
-    try:
-        state = _read_state(folder)
-    except QuoteMemError:
-        state = None
-    if state is None or not state.complete:
-        raise _unfinished(folder, resumable=state is not None or _found_in(folder)[1] is None)
+    require_complete(folder)
     drop_copy(folder)
 
 
@@ -740,6 +774,8 @@ def _is_of(source: Path, state: RebuildStateV1) -> bool:
     """Whether the rebuild in ``state`` is one of the folder or the journal ``source``. One that
     is not there any more cannot be asked, and a rebuild needs it no more."""
     if source.is_dir():
+        check_stopped_store(source)
+        refuse_unfinished(source)
         return state.made.source_store is not None and (
             stored_identity(source / "workspace") == state.made.source_store)
     return not source.exists() or read_journal(source).sha256 == state.journal_sha256
@@ -834,8 +870,7 @@ def prepare(
     source, target = options.source.expanduser(), options.target.expanduser()
     if _same_place(source, target):
         raise QuoteMemError("operation_conflict", "--to must be a new directory outside --from")
-    refuse_unfinished(source)
-    state = _read_state(target) if target.is_dir() else None
+    state = _target_state(target) if target.is_dir() else None
     journal_path = _rebuild_dir(target) / "journal.jsonl"
     if state is not None:
         if not _is_of(source, state):
@@ -869,6 +904,7 @@ def prepare(
         opened = _open(copied, keys)
     else:
         require_exportable(folder)
+        refuse_unfinished(folder)
     config = made_with(options, environment, None if copied is None else copied.header.store)
     main_user = None if folder is None else saved_main_user(folder)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -1369,7 +1405,7 @@ def run_rebuild(
         progress: Called after each record (tests).
     """
     source, target = options.source.expanduser(), options.target.expanduser()
-    ended = _read_state(target) if target.is_dir() and not options.dry_run else None
+    ended = _target_state(target) if target.is_dir() and not options.dry_run else None
     if ended is not None and ended.complete and _is_of(source, ended) and drop_copy(target):
         # It ended after its last record and before it could say so.
         return _rebuilt(options, ended)
@@ -1437,8 +1473,9 @@ def missed_people(folder: Path, url: str, environment: Mapping[str, str]) -> Non
     """Report the last rebuild's unmatched decisions with current names in every dataset."""
     from quotemem.agent.memories import list_memories
 
-    state = _read_state(folder)
-    if state and state.missed_people:
+    check_stopped_store(folder)
+    state = _checkpoint(folder)
+    if isinstance(state, RebuildStateV1) and state.missed_people:
         decisions = _unmatched(folder, state, lambda user: list_memories(
             folder, url=url, user_id=user, status="all", limit=None, environment=environment)[0])
         notice({"people_unmatched": len(decisions), "decisions": decisions})

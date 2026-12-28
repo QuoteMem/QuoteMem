@@ -978,6 +978,7 @@ class OwnerRounds:
         # The targeted mode reviews a member its gate leaves out under the lean binding.
         gate = targeted_gate(owner.policy)
         lean = None if gate is None else lean_judge_binding(owner.policy)
+        bindings = (binding,) if lean is None else (binding, lean)
         lean_records = None if lean is None else WriterJudgeRecords(cast(Any, owner), binding=lean)
         if gate is not None and lean is not None:
             gate = recorded_gate(gate, records, binding, lean)
@@ -1003,7 +1004,7 @@ class OwnerRounds:
                 break
             found = {
                 member.position_key: earlier for member in prepared.review
-                if (earlier := records.earlier(member.position_key, result.round)) is not None
+                if (earlier := records.earlier(member, bindings)) is not None
                 and earlier.member_input_digest != member.input.digest
             }
             if result.resumed is not None:

@@ -15,6 +15,8 @@ import { removeFile } from './files.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const integrations = path.dirname(here);
+const assets = path.join(integrations, '..', 'src', 'quotemem', 'agent', 'desktop-assets.json');
+const setupAssets = path.join(integrations, 'cli', 'setup-ui', 'desktop-assets.json');
 
 /** Adapter folders that ship a copy, relative to integrations/. */
 export const TARGETS = ['claude-code/core', 'codex/core', 'hooks/core', 'gemini-cli/core', 'openclaw/core', 'opencode/core'];
@@ -32,6 +34,10 @@ export function coreFiles() {
 /** The differences between the core and its copies: ["dsh/core/http.mjs differs", …]. */
 export function check() {
   const problems = [];
+  if (!fs.existsSync(setupAssets)
+      || !fs.readFileSync(assets).equals(fs.readFileSync(setupAssets))) {
+    problems.push('desktop downloads differ from the service');
+  }
   const files = coreFiles();
   for (const target of TARGETS) {
     const dir = path.join(integrations, target);
@@ -53,6 +59,7 @@ export function check() {
 }
 
 function write() {
+  fs.copyFileSync(assets, setupAssets);
   const files = coreFiles();
   for (const target of TARGETS) {
     const dir = path.join(integrations, target);

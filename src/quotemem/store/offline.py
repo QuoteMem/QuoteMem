@@ -59,6 +59,7 @@ from quotemem.store.hb_runtime import (
 from quotemem.store.layout import StorageLayout, layout_for_binding
 from quotemem.store.metadata import StrictModel
 from quotemem.store.normalization import NORMALIZED_SCHEMA_SPECS
+from quotemem.store.opening import RowProgress
 
 if TYPE_CHECKING:
     from quotemem.store.withheld_bytes import WithheldSeal
@@ -145,7 +146,7 @@ def _readonly_connection(path: Path, _dialect: Any, _record: Any,
 
 
 def _database(path: Path, manager: Any, validate: Callable[[], None], *,
-              immutable: bool = True) -> Any:
+              immutable: bool = True, progress: RowProgress | None = None) -> Any:
     from heavenbase.database import Database, DBEngine
     from heavenbase.database.dialect.registry import BootstrapDialectCatalog
 
@@ -169,8 +170,18 @@ def _database(path: Path, manager: Any, validate: Callable[[], None], *,
         validate()
         _readonly_connection(path, dialect, record, args, kwargs, immutable=immutable)
 
+    def count(connection: sqlite3.Connection, _record: Any) -> None:
+        def advanced() -> int:
+            if progress is not None:
+                progress(1)
+            return 0
+
+        connection.set_progress_handler(advanced, 100_000)
+
     try:
         event.listen(database.engine, "do_connect", connect)
+        if progress is not None:
+            event.listen(database.engine, "connect", count)
     except BaseException:
         database.dispose()
         raise
@@ -539,7 +550,7 @@ def _read_layout(
 
 def _check_whole(database: Any, descriptor: int, name: str,
                  read: Callable[[Any, Any], list[dict[str, Any]]], *,
-                 unreadable: Remedy | None) -> None:
+                 unreadable: Remedy | None, progress: RowProgress | None = None) -> None:
     """Refuse a database file whose pages, rows and index entries do not agree.
 
     A read finds rows through an index. An entry that leads to another row, or to none, gives
@@ -552,7 +563,8 @@ def _check_whole(database: Any, descriptor: int, name: str,
     ``unreadable`` is what helps when SQLite cannot open the file at all.
     """
     while os.read(descriptor, _READ_BYTES):
-        pass
+        if progress is not None:
+            progress(1)
     try:
         [found] = read(database, text("PRAGMA integrity_check(1)"))
     except Exception as error:
@@ -605,18 +617,19 @@ def probe_workspace_layout(
     root: Path, *, workspace_id: str, db_uuid: str, tenant_id: str,
     dimension: int, validate_owner: Callable[[], None],
     check_location: Callable[[str], None] | None = None,
+    candidate: Path | None = None, progress: RowProgress | None = None,
 ) -> StorageLayout:
     """Read the closed binding before runtime construction under a held owner.
 
     Use HB's Database owner in ordinary read-only SQLite mode, including an
     existing WAL. Unlike the offline deletion path, this startup read does not
-    assert the main files are complete or enable SQLite's immutable shortcut.
+    assume the main files are complete. A closed upgrade candidate has no WAL.
     A new workspace, whose ``memory.db`` is absent or empty, selects normalized storage.
     """
     from heavenbase.utils.config.manager import ConfigManager
 
     validate_owner()
-    path = root / "memory.db"
+    path = root / "memory.db" if candidate is None else candidate
     with ExitStack() as stack:
         if not path.exists() and not path.is_symlink():
             if any((root / ("memory.db" + suffix)).exists()
@@ -642,7 +655,8 @@ def probe_workspace_layout(
             raise damaged(path.name, "it is cut short")
         manager = ConfigManager(root=str(root), setup=False)
         reader_privacy(manager)
-        database = _database(path, manager, validate, immutable=False)
+        database = _database(path, manager, validate, immutable=candidate is not None,
+                             progress=progress)
         stack.callback(database.dispose)
 
         def read(database: Any, statement: Any) -> list[dict[str, Any]]:
@@ -653,7 +667,7 @@ def probe_workspace_layout(
             finally:
                 response.close()
 
-        _check_whole(database, descriptor, path.name, read, unreadable=None)
+        _check_whole(database, descriptor, "memory.db", read, unreadable=None, progress=progress)
         layout = _read_layout(
             database, workspace_id=workspace_id, db_uuid=db_uuid, tenant_id=tenant_id,
             dimension=dimension, read=read,
@@ -667,7 +681,8 @@ def probe_workspace_layout(
             validate()
             validate_private_file(system_descriptor, system_path)
 
-        system = _database(system_path, manager, validate_system, immutable=False)
+        closed = candidate is not None and not (root / "hb-system.db-wal").exists()
+        system = _database(system_path, manager, validate_system, immutable=closed)
         stack.callback(system.dispose)
         # A rebuild reads only memory.db.
         _check_whole(system, system_descriptor, system_path.name, read, unreadable="rebuild")

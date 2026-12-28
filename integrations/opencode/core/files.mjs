@@ -34,6 +34,12 @@ export function whileBusy(op, {
   }
 }
 
+/**
+ * Read one of QuoteMem's own files: fs.readFileSync, tried again while Windows reports the file
+ * busy. A file held for a moment is not missing or damaged.
+ */
+export const readOwn = (file, encoding) => whileBusy(() => fs.readFileSync(file, encoding));
+
 export function sleepMs(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }

@@ -126,12 +126,8 @@ listening:
   `http.mjs` and the MCP server run `checkListener` (`listener.mjs`): the
   program on the port must prove it holds the token (`GET /agent/listener`);
   otherwise the request is not sent: `http.mjs` fails with `ELISTENER`, and
-  the MCP server answers `unreachable`. When it does not answer the check
-  (a service from 0.3.2 or older) and `service.lock` records an instance of
-  another release at this URL, `replaceOlder` stops that instance in a
-  detached `node autostart.mjs --replace` and starts the current release,
-  once per instance (`~/.quotemem/service.lock.replacing`); the hooks never
-  wait for it. Otherwise the first prompt of a session (`listenerNote`, or
+  the MCP server answers `unreachable`. A listener that cannot prove the token is never
+  stopped by an update. The first prompt of a session (`listenerNote`, or
   the first memory question) gets one note saying what to do: `npx quotemem
   stop` for an instance service.lock records, else stop the service the user
   started (`olderState`). Queued batches and forgets refused this way keep

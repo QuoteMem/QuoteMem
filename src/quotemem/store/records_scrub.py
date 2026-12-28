@@ -64,10 +64,14 @@ from __future__ import annotations
 import itertools
 import json
 import os
+import sqlite3
+import stat
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import closing, suppress
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, cast
 
@@ -86,7 +90,12 @@ from quotemem.core.controls import (
 )
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.forget_remainder import FORGET_REASONS
-from quotemem.core.platform_files import open_private_file
+from quotemem.core.platform_files import (
+    open_private_file,
+    retry_store_file,
+    sqlite_uri,
+    validate_private_path,
+)
 from quotemem.core.query import QUERY_NOT_KEPT, QueryBundleV1
 from quotemem.core.semantic import ScopeKind
 from quotemem.store.catalog_proof import DATABASES
@@ -276,23 +285,50 @@ def compacted_at(root: Path) -> int | None:
     return found if type(found) is int else None
 
 
-def remove_compaction_leftovers(root: Path) -> list[str]:
-    """Remove what a stopped ``quotemem compact`` left in the workspace folder ``root``: each
-    file of `COMPACTION_LEFTOVERS`, the marker last. The caller holds the store's exclusive
-    owner, so no compaction is running; the service's start calls it before any database
-    opens, and so does the next compaction.
+def checkpoint_before_replace(database: Path) -> None:
+    """No WAL from a previous lifetime may be replayed on the replacement."""
+    for suffix in ("", "-wal", "-shm"):
+        path = database.with_name(database.name + suffix)
+        if os.path.lexists(path):
+            validate_private_path(path)
+    with closing(sqlite3.connect(sqlite_uri(database, "mode=rw"), uri=True)) as db:
+        busy, frames, _ = db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        if busy or frames > 0:
+            raise QuoteMemError("workspace_locked", "The store's log could not be emptied")
+    for suffix in ("-wal", "-shm"):
+        path = database.with_name(database.name + suffix)
+        with suppress(FileNotFoundError):
+            retry_store_file(partial(_unlink_leftover, path, emptied_wal=suffix == "-wal"))
+
+
+def _unlink_leftover(path: Path, *, emptied_wal: bool = False) -> None:
+    info = path.lstat()
+    # Windows also reports access denied for a directory in a file's place.
+    if stat.S_ISDIR(info.st_mode):
+        raise IsADirectoryError(path)
+    if emptied_wal and info.st_size:
+        raise QuoteMemError("workspace_locked", "The store's log filled again")
+    path.unlink()
+
+
+def remove_compaction_leftovers(root: Path, *, keep: tuple[str, ...] = ()) -> list[str]:
+    """Remove staging files under the exclusive owner, with the marker last.
+
+    A pending upgrade keeps only its verified snapshot and receipt.
 
     Returns:
         The names removed.
 
     Raises:
-        QuoteMemError: ``workspace_unsafe`` when one of them cannot be removed; the store
-            then does not open.
+        QuoteMemError: ``store_file_busy`` if Windows keeps a file open or
+            ``workspace_unsafe`` for another failure to remove a leftover.
     """
     removed: list[str] = []
     for name in COMPACTION_LEFTOVERS:
+        if name in keep:
+            continue
         try:
-            (root / name).unlink()
+            retry_store_file(partial(_unlink_leftover, root / name))
         except FileNotFoundError:
             continue
         except OSError as error:

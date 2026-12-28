@@ -16,6 +16,12 @@ from quotemem.core.settings_table import start_value
 type Language = Literal["en", "zh"]
 
 OPENING_STEPS: Final = {
+    "upgrade_copy": ("Copying the store for the upgrade", "正在复制记忆库以升级"),
+    "upgrade_check": ("Checking the original store", "正在检查原记忆库"),
+    "upgrade_rewrite": ("Rewriting the store", "正在重写记忆库"),
+    "upgrade_form": ("Upgrading the store format", "正在升级记忆库格式"),
+    "upgrade_verify": ("Checking the upgraded store", "正在检查升级后的记忆库"),
+    "upgrade_replace": ("Switching to the upgraded store", "正在切换到升级后的记忆库"),
     "credentials": ("Checking credentials", "正在检查凭据"),
     "storage_owner": ("Taking the storage lock", "正在获取存储锁"),
     "workspace_keyring": ("Opening the keyring", "正在打开密钥环"),
@@ -46,6 +52,8 @@ def opening_text(step: str, elapsed_ms: int, count: int) -> dict[str, str]:
     """Describe the current step and total opening time for every client."""
     en, zh = OPENING_STEPS.get(step, ("Opening the store", "正在打开记忆库"))
     seconds = elapsed_ms // 1000
+    if step.startswith("upgrade_"):
+        return {"en": f"{en} · {seconds} s", "zh": f"{zh} · {seconds} 秒"}
     return {
         "en": f"{en} · {count:,} rows · {seconds} s" if count else f"{en} · {seconds} s",
         "zh": f"{zh} · {count:,} 行 · {seconds} 秒" if count else f"{zh} · {seconds} 秒",
@@ -56,6 +64,9 @@ STRINGS: Final[Mapping[Language, Mapping[str, str]]] = {
     "en": {
         "open": "Open QuoteMem",
         "folder": "Open data folder",
+        "preparing": "QuoteMem {version} is available. Update settings…",
+        "updated": "QuoteMem was updated from {from} to {to}. Turn off updates in Settings…",
+        "update": "Download QuoteMem {version} and see how to replace the app…",
         "stop": "Stop memory service",
         "hide": "Hide this icon",
         "state.starting": "starting",
@@ -114,6 +125,9 @@ STRINGS: Final[Mapping[Language, Mapping[str, str]]] = {
     "zh": {
         "open": "打开 QuoteMem",
         "folder": "打开数据文件夹",
+        "preparing": "有新版本 QuoteMem {version} 可用。更新设置…",
+        "updated": "QuoteMem 已从 {from} 更新到 {to}。可在设置中关闭自动更新…",
+        "update": "下载 QuoteMem {version} 并查看替换步骤…",
         "stop": "停止记忆服务",
         "hide": "隐藏此图标",
         "state.starting": "正在启动",

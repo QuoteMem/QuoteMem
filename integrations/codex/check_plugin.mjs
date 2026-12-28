@@ -42,7 +42,10 @@ ok(TARGETS.includes('codex/core'), 'integrations/core/sync.mjs TARGETS must incl
 for (const problem of checkCore().filter((p) => p.startsWith('codex/'))) problems.push(problem);
 ok(existsSync(join(here, 'server.mjs')) && readFileSync(join(here, 'server.mjs')).equals(readFileSync(SERVER_SOURCE)),
   'server.mjs differs from integrations/dsh/server.mjs; run with --write');
-ok(!/from '\.\.\//.test(readFileSync(join(here, 'hook.mjs'), 'utf8')), 'hook.mjs must import only from its own folder');
+for (const file of ['hook.mjs', 'runner.mjs']) {
+  ok(!/from '\.\.\//.test(readFileSync(join(here, file), 'utf8')),
+    `${file} must import only from its own folder`);
+}
 
 // Manifests.
 const plugin = readJson(join(here, '.codex-plugin', 'plugin.json'));

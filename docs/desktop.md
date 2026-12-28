@@ -1,16 +1,20 @@
 # The desktop app
 
-**From 0.6.7 or earlier, [start 0.6.9 with an empty data folder](service.md#start-fresh).**
-Keep the old folder untouched and use the release that made it to open it.
-You can import conversations from the original chat files. Review them first
-because earlier forget decisions do not carry over.
+**On 0.6.9 or earlier, replace the app once by hand.** Quit connected apps
+and stop memory from the QuoteMem icon. Follow the replacement steps for
+[Windows](#windows) or [Mac](#mac). Keep the [data folder](service.md#start-fresh)
+where it is. QuoteMem 0.7.0 opens folders from 0.6.1 onward.
 
-Quit connected apps. Choose **Stop memory service** from the QuoteMem icon's
-menu. Before opening the new app, set `QUOTEMEM_DATA_DIR` in
-`~/.quotemem/service.env` to the full path of a new, empty folder outside
-the [old data folder](#where-things-are). Both releases use the same
-settings file. Whenever you switch releases, stop the service and set
-`QUOTEMEM_DATA_DIR` to the matching folder first.
+From 0.7.0 the app checks the public version number daily and updates
+when memory is idle. The check sends no personal data. The setup page
+and tray menu show progress. In the memory console, open **Settings →
+Service** to see release notes or turn off **Automatic updates**.
+If QuoteMem cannot write to the app folder, use the download for your
+computer or ask your administrator. If space is low, free space first.
+
+The package in the npm registry has one extra file compared with the
+source, `desktop.json`. It lists the size and SHA-256 digest of each
+desktop download. The app checks both before replacing its files.
 
 The desktop app is for people who use an AI app such as WorkBuddy, Claude
 Desktop, Cherry Studio or Cursor, and have no Python, Node or terminal. It
@@ -72,13 +76,17 @@ Apple notarization. See the first-opening instructions below.
 6. 卸载：Windows 双击 `Uninstall QuoteMem.exe`（或在 QuoteMem Settings 页面底部点
    “卸载 QuoteMem…”），再删除文件夹；Mac 打开 QuoteMem Settings，点页面底部的
    “卸载 QuoteMem…”并确认，QuoteMem 和 QuoteMem Settings 会移到废纸篓。记忆和设置会保留。
-7. 从 0.6.7 或更早版本升级到 0.6.9 时，[请从空的数据文件夹开始](service.md#start-fresh)。
-   保留旧文件夹，不要改动。用创建它的版本仍可打开。先退出接入的应用，在 QuoteMem
-   图标的菜单里选“停止记忆服务”。在 `~/.quotemem/service.env` 里把
-   `QUOTEMEM_DATA_DIR` 设为新空文件夹的完整路径，再打开新版本。可以从原始聊天文件
-   重新导入以前的对话。之前的遗忘请求不会一起导入，请先核对要导入的内容。
-   两个版本共用同一个设置文件。每次切换版本前，先停止服务，把
-   `QUOTEMEM_DATA_DIR` 改为对应版本的数据文件夹路径。
+7. 使用 0.6.9 或更早版本时，请再手动更新一次。退出已连接的应用，在 QuoteMem
+   图标的菜单里选“停止记忆服务”。Windows 用户把新版本解压到另一个程序文件夹，
+   打开 QuoteMem.exe，核对登录启动和应用连接。Mac 用户用新磁盘映像中的两个应用
+   替换“应用程序”中的旧版，再打开 QuoteMem。[数据文件夹](service.md#start-fresh)
+   留在原处。0.7.0 可直接打开从 0.6.1 起各发布版本的数据文件夹。
+   从 0.7.0 起，应用每天查询公开版本号，空闲时自动更新。查询不发送个人数据。
+   设置页面和托盘菜单会显示进度。在记忆控制台的“设置”里打开“服务”，
+   可以查看版本说明或关闭“自动更新”。如果没有写入权限，请用页面提供的链接
+   下载适合本机的版本，或联系管理员。空间不足时请先腾出空间。
+   npm 软件包比源码多一个 `desktop.json` 文件。应用用它核对下载文件的大小和
+   SHA-256 摘要。
 8. 要[移动数据文件夹](service.md#move-a-data-folder)，先退出已连接的应用，
    停止记忆服务。把整个数据文件夹移到新位置，在 `~/.quotemem/service.env`
    中把 `QUOTEMEM_DATA_DIR` 设为新的完整路径，再打开 QuoteMem。移动前后使用同一版本。
@@ -130,7 +138,7 @@ In the `QuoteMem` folder:
 administrator rights are needed.
 
 **Replace the Windows app.** Right-click the QuoteMem icon and choose
-**Stop memory service**. Follow the folder instructions above.
+**Stop memory service**. Close QuoteMem Settings.
 Extract the new ZIP to a separate folder and open its
 `QuoteMem.exe`. Check your sign-in and connected apps in Settings.
 
@@ -189,7 +197,7 @@ asks about it as it did for QuoteMem. Dismiss that dialog with **Done** or
 **Cancel**, then click **Open Anyway** separately for QuoteMem Settings.
 
 **Replace the Mac app.** Control-click the menu bar icon and choose
-**Stop memory service**. Follow the folder instructions above.
+**Stop memory service**. Close QuoteMem Settings.
 Open the new disk image and replace the apps in
 Applications before opening QuoteMem.
 

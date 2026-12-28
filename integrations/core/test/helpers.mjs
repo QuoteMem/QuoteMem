@@ -13,6 +13,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 export { tempDir } from './profile.mjs';
 import { blockedPort } from '../config.mjs';
+import { stateFolders } from '../folders.mjs';
+import { lifecycleDir, shutdownLifecycle, workerRecords } from '../lifecycle.mjs';
 
 export const CORE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const { listenerProof, plainAddress } = await import(pathToFileURL(path.join(CORE, 'listener.mjs')).href);
@@ -78,9 +80,169 @@ export const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // A limit that only ends a hang: no computer is this slow, and no passing test waits for it.
 export const HANG_MS = 120_000;
 
+/** Stop the senders registered by these test homes while the stubs can still answer. */
+export async function closeTestServices(servers, homes) {
+  try {
+    const results = await Promise.all([...homes].map(async (home) => {
+      const env = { HOME: home, USERPROFILE: home };
+      const dir = lifecycleDir(env);
+      if (!fs.existsSync(dir)) return;
+      return shutdownLifecycle(dir, { env, waitMs: HANG_MS }, (error) => ({ error }));
+    }));
+    for (const result of results) {
+      if (result?.error) throw new Error(result.error);
+    }
+  } finally {
+    await Promise.all([...servers].map((server) => server.close()));
+  }
+}
+
+/** Wait until the background senders that hooks with this environment started have ended. */
+export async function sendersEnded(env) {
+  const dir = lifecycleDir(env);
+  await waitFor(() => stateFolders(dir, env).every((folder) => workerRecords(folder).length === 0),
+    HANG_MS, 'the background senders to end');
+}
+
+/** Advance only the selected sleeps. Other timers and HTTP still run normally. */
+export function pollClock(t, ...steps) {
+  const start = Date.now();
+  const waits = [];
+  const timer = setTimeout;
+  let now = start;
+  t.mock.method(Date, 'now', () => now);
+  t.mock.method(globalThis, 'setTimeout', (wake, ms, ...args) => {
+    if (steps.length && !steps.includes(ms)) return timer(wake, ms, ...args);
+    waits.push(ms);
+    now += ms;
+    if (now - start > HANG_MS) throw new Error('polling without an end');
+    return timer(wake, 0, ...args);
+  });
+  return waits;
+}
+
+/** A reply the test releases after the operation under test returns. */
+export function barrier(t) {
+  let release;
+  const ready = new Promise((resolve) => { release = resolve; });
+  t?.after(release);
+  return { ready, release };
+}
+
+/** Fire the configured request deadline only once the stub has the request. */
+export function deadline(t, limit) {
+  const timeout = AbortSignal.timeout;
+  let pending;
+  t.mock.method(AbortSignal, 'timeout', (ms) => {
+    if (ms !== limit) return timeout(ms);
+    const controller = new AbortController();
+    pending = controller;
+    return controller.signal;
+  });
+  return () => {
+    const next = pending;
+    pending = null;
+    if (!next) throw new Error('no deadline armed');
+    next.abort(new DOMException('Deadline reached', 'TimeoutError'));
+    return new Promise(() => {});
+  };
+}
+
+/** Wait for all published jobs, including any duplicate, to leave the queue. */
+export async function drained(stateDir) {
+  const dir = path.join(stateDir, 'queue');
+  await waitFor(() => !fs.existsSync(dir)
+    || !fs.readdirSync(dir).some((name) => /^\d+.*\.json$/.test(name)), HANG_MS, 'queue drain');
+}
+
+/** Keep sessions young until the test ages them. Wake the flusher to recheck their mtimes. */
+export function idleClock(dir) {
+  const file = path.join(dir, `idle-${randomUUID()}.cjs`);
+  fs.writeFileSync(file, `
+    if (process.env.QUOTEMEM_FLUSHER_SETTINGS) {
+      const timer = setTimeout;
+      const end = Date.now() + ${HANG_MS};
+      global.setTimeout = (wake, ms, ...args) => {
+        if (ms !== 60_000) return timer(wake, ms, ...args);
+        if (Date.now() >= end) throw new Error('idle wait did not end');
+        return timer(wake, 50, ...args);
+      };
+    }
+  `);
+  return {
+    NODE_OPTIONS: `--require "${file.replaceAll('\\', '/')}"`,
+    QUOTEMEM_IDLE_FLUSH_MS: '3600000',
+  };
+}
+
+export function ageChats(stateDir, session) {
+  const dir = path.join(stateDir, 'sessions');
+  const old = new Date(Date.now() - 3_601_000);
+  let found = false;
+  for (const name of fs.readdirSync(dir)) {
+    if (!name.endsWith('.json')) continue;
+    const file = path.join(dir, name);
+    if (session && JSON.parse(fs.readFileSync(file, 'utf8')).sessionId !== session) continue;
+    fs.utimesSync(file, old, old);
+    found = true;
+  }
+  if (!found) throw new Error('no chat to age');
+}
+
+/** A child hook clock. Only fired timers advance it. Record the budgets the hook requests. */
+export function hookClock(dir, {
+  startup = 0, finishOnPoll = null, hold = null, waitForSender = false,
+} = {}) {
+  const file = path.join(dir, `clock-${randomUUID()}`);
+  const preload = file + '.cjs';
+  fs.writeFileSync(file, '');
+  fs.writeFileSync(preload, `
+    const fs = require('node:fs');
+    const note = (ms) => fs.appendFileSync(${JSON.stringify(file)}, ms + '\\n');
+    const origin = Math.floor(performance.timeOrigin);
+    Object.defineProperty(performance, 'timeOrigin', { value: origin });
+    let now = origin + ${startup};
+    Date.now = () => now;
+    const timer = setTimeout;
+    const finish = ${JSON.stringify(finishOnPoll)};
+    const hold = ${JSON.stringify(hold)};
+    const gate = ${JSON.stringify(file + '.hold')};
+    global.setTimeout = (wake, ms, ...args) => {
+      note(ms);
+      // Let the real sender publish its result without aging the turn at each queue poll.
+      if (${waitForSender} && ms === 50 && performance.now() < ${HANG_MS}) {
+        return timer(wake, ms, ...args);
+      }
+      const end = now + ms;
+      return timer(function fire() {
+        if (ms === hold && fs.existsSync(gate)) return timer(fire, 10);
+        now = Math.max(now, end);
+        if (finish && ms === 100) fs.rmSync(finish, { force: true });
+        wake(...args);
+      }, ms === 100 ? 0 : ms);
+    };
+    const timeout = AbortSignal.timeout;
+    AbortSignal.timeout = (ms) => { note(-ms); return timeout(ms); };
+    delete process.env.NODE_OPTIONS;
+  `);
+  return {
+    env: { NODE_OPTIONS: `--require "${preload.replaceAll('\\', '/')}"` },
+    waits: () => fs.readFileSync(file, 'utf8').trim().split('\n').map(Number),
+    reset: () => fs.writeFileSync(file, ''),
+    pause: () => fs.writeFileSync(file + '.hold', ''),
+    resume: () => fs.rmSync(file + '.hold', { force: true }),
+  };
+}
+
+
 // A service that is down: a port below those a server on port 0 gets. The port of a
 // server just closed is free for any other test's server.
 export const DOWN_URL = 'http://127.0.0.1:2';
+
+/** A hook that reads the completed forget in the same turn. */
+export function inTurnForget(dir) {
+  return hookClock(dir, { waitForSender: true }).env;
+}
 
 // The forget wait of a turn whose forget outcome a test reads in that turn.
 // A prompt that asks to forget waits for the background sender, which on
@@ -126,7 +288,11 @@ function own(marker, { pids = null, before = null, stop = false, tree = false } 
     return run.stdout.split(/\r?\n/).map((line) => Number.parseInt(line, 10)).filter(Number.isInteger);
   }
   // POSIX keeps a pid for long before it is given again; the command line decides.
-  const run = spawnSync('ps', ['-ww', '-eo', 'pid=,args='], { encoding: 'utf8', timeout: 20_000 });
+  const select = wanted ? ['-p', wanted.join(',')] : ['-U', String(process.getuid())];
+  const run = spawnSync('ps', ['-ww', ...select, '-o', 'pid=,args='], {
+    encoding: 'utf8', timeout: HANG_MS,
+  });
+  if (wanted && run.status === 1 && !run.stdout && !run.stderr) return [];
   if (run.status !== 0) throw new Error(`could not list processes (${run.error?.code ?? run.status})`);
   const out = [];
   for (const line of run.stdout.split('\n')) {
@@ -171,8 +337,9 @@ export function stopChild(child, signal = 'SIGKILL') {
   if (!ended(child)) try { child.kill(signal); } catch { /* gone */ }
 }
 
+/** Wait for what a test expects. A busy computer can take longer than `ms`: only a hang fails. */
 export async function waitFor(check, ms = 5000, what = 'condition') {
-  const end = Date.now() + ms;
+  const end = Date.now() + Math.max(ms, HANG_MS);
   while (Date.now() < end) {
     if (await check()) return;
     await sleep(15);
@@ -207,12 +374,17 @@ export function unprovedWindows(dir) {
   fs.writeFileSync(preload, `
     const workers = require('node:worker_threads');
     const { appendFileSync } = require('node:fs');
-    const { wait } = Atomics;
+    let now = Math.floor(performance.timeOrigin);
+    Date.now = () => now;
     const note = (word) => appendFileSync(${JSON.stringify(file)}, word + '\\n');
     Object.defineProperty(process, 'platform', { value: 'win32' });
     workers.Worker = class { constructor() { note('worker'); } on() {} unref() {} terminate() {} };
     require('node:module').syncBuiltinESMExports();
-    Atomics.wait = (state, index, value, ms) => { note(ms); return wait(state, index, value, ms); };
+    Atomics.wait = (state, index, value, ms) => {
+      note(ms);
+      now += ms;
+      return 'timed-out';
+    };
   `);
   const record = (home, port) => {
     const dataDir = path.join(home, 'service');
@@ -392,6 +564,7 @@ export async function stubServer(handlers = {}, port = 0, { token = TOKEN } = {}
         ?? (handler ? await handler(body, entry) : { status: 404, body: { code: 'not_found' } });
       if (answer.delay) await sleep(answer.delay);
       inflight -= 1;
+      if (answer.drop) return res.destroy();
       if (res.destroyed) return;
       // A listener check (a test's own handler) keeps the connection, as the real service.
       res.writeHead(answer.status ?? 200, { 'content-type': 'application/json', ...(req.url === '/agent/listener' ? {} : { connection: 'close' }), ...(answer.headers ?? {}) });

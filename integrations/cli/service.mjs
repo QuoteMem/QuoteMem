@@ -15,10 +15,14 @@ import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { writeFileAtomic } from '../core/lock.mjs';
+import { installedPath } from '../core/entry.mjs';
 import {
   isLoopbackUrl, plainHttpUrl, recordedAddress, serviceDataDir, serviceEnvProblem, uvFailure,
 } from '../core/autostart.mjs';
 import { homeDir } from '../core/proc.mjs';
+import { newer, readUpdate } from '../core/release.mjs';
+import { control } from '../core/changeover.mjs';
+import { updatesOn } from '../core/update.mjs';
 import {
   MAX_ID_CHARS as MAX_USER_CHARS, blockedPort, datasetName, flag, hostEnv, limitedUser,
   resolveSettings,
@@ -312,7 +316,7 @@ export function setupInGitBash(argv, {
   if (terminal.error || terminal.status === null) return unavailable();
   if (terminal.status !== 0) return null;
 
-  const cli = fileURLToPath(new URL('./quotemem.mjs', import.meta.url));
+  const cli = installedPath(import.meta.url, new URL('./quotemem.mjs', import.meta.url));
   const setup = run('winpty.exe', [process.execPath, cli, 'setup', ...argv], {
     env: { ...env, [bridge]: '1' }, stdio: 'inherit',
   });
@@ -778,7 +782,8 @@ export async function runServiceCommand(command, argv, { env = process.env, stdi
   }
   const explain = stdio === 'inherit' && launcher.kind === 'uvx'
     && (command === 'check' || command === 'report');
-  const child = spawn(launcher.command, [...launcher.args, command, ...argv], {
+  const offline = command === 'format' && launcher.kind === 'uvx' ? ['--offline'] : [];
+  const child = spawn(launcher.command, [...offline, ...launcher.args, command, ...argv], {
     stdio: explain ? ['inherit', 'inherit', 'pipe'] : stdio,
     env: launchEnvironment(launcher, runEnv),
   });
@@ -1346,6 +1351,36 @@ export function pluginQueue(settings, env, status) {
   return [queuedLine(settings.stateDir, env), pending].filter(Boolean).join(' ');
 }
 
+/** The same local update report for update, status and doctor. */
+export function updateLine({ active, latest, state, blocked, failed }, env = process.env) {
+  const { localService: local, problem } = resolveSettings({}, env);
+  const off = local && !updatesOn(hostEnv(env).env, local.dataDir);
+  const paused = local && control(local.dir).paused;
+  const reason = {
+    off: paused ? 'The service is stopped. Run `quotemem start` when ready.'
+      : local && !local.enabled ? 'Enable automatic start before updating.'
+      : problem ? 'Check the settings with `quotemem doctor`.'
+      : off ? null : 'The last check paused. Run `quotemem update` to try again.',
+    permission: 'This installation cannot be replaced here.',
+    'no-uv': 'Install uv to update.',
+    'by-hand': 'Start the service through QuoteMem to update.',
+    remote: 'Update on the service computer.',
+    disk: 'Free disk space to update.',
+    clone: 'Update the source checkout by hand.',
+  }[blocked];
+  const target = latest ? `QuoteMem ${latest}` : 'The update';
+  const report = {
+    current: latest ? `The latest release is ${latest}.` : 'No update information yet.',
+    available: `${target} is available.`,
+    ready: off || blocked ? `${target} is ready. Run \`quotemem update\` when idle.`
+      : `${target} is ready and waiting for the service to be idle.`,
+    switching: latest ? `Switching to QuoteMem ${latest}.` : 'Switching releases.',
+    failed: failed?.version ? `Update to ${failed.version} failed.` : 'Update failed.',
+  }[state];
+  return [active && `QuoteMem ${active} is active.`, report, reason,
+    off && 'Automatic updates are off.'].filter(Boolean).join(' ');
+}
+
 /** `quotemem status`: whether the service runs, where, and its log. */
 export async function cmdStatus(env = process.env, { release, probe }) {
   const auto = await core('autostart.mjs');
@@ -1364,11 +1399,12 @@ export async function cmdStatus(env = process.env, { release, probe }) {
   const said = health.status > 0 ? await serviceSays(settings, env) : {};
   // Any other answer is this user's service only by its own word: another program can hold the port.
   const own = !answering && said.status?.service === 'quotemem' ? said.status : null;
-  const opening = own?.phase === 'probing' || own?.phase === 'opening';
+  const opening = ['probing', 'opening', 'upgrading'].includes(own?.phase);
   const status = !settings.url ? 'invalid address' : answering ? 'running'
     : opening ? 'starting (not ready yet)' : own ? 'answers, but is not ready'
       : state.running ? 'starting (not answering yet)' : 'not running';
   lines.push(`memory service: ${status}`);
+  lines.push(updateLine(readUpdate(paths.dir), env));
   const progress = openingProgress(own, env);
   if (progress?.line) lines.push(progress.line);
   const response = health.status ? ` (/health ${health.status})` : '';
@@ -1415,9 +1451,10 @@ export function waitingLines(status) {
 
 /** What to do when the running service (serviceState) is of another release than this QuoteMem, or null. */
 export function otherRelease({ running, record }, release) {
-  return running && record?.release && record.release !== release
-    ? `the service that runs is release ${record.release}, and this QuoteMem is ${release}. Run \`quotemem stop\`, then \`quotemem start\`, to use ${release}`
-    : null;
+  if (!running || !record?.release || record.release === release) return null;
+  const note = `the service runs release ${record.release} and this QuoteMem is ${release}`;
+  return newer(release, record.release)
+    ? `${note}. Run \`quotemem update\` to check for updates` : note;
 }
 
 /**
@@ -1442,7 +1479,9 @@ export function waitsFor(status) {
 
 /** The authenticated service's opening position and its two display lines. */
 export function openingProgress(status, env) {
-  if (status?.service !== 'quotemem' || status.phase !== 'opening') return null;
+  if (status?.service !== 'quotemem' || !['opening', 'upgrading'].includes(status.phase)) {
+    return null;
+  }
   const step = plainCode(status.opening_step);
   if (!step) return null;
   const count = Number.isSafeInteger(status.opening_count) ? status.opening_count : 0;
@@ -1582,7 +1621,7 @@ export async function doctorLines(env, settings) {
   const auto = await core('autostart.mjs');
   const { pauseEpoch, STOPPED_MESSAGE } = await core('lifecycle.mjs');
   const paths = auto.servicePaths(env);
-  const out = [];
+  const out = [[null, updateLine(readUpdate(paths.dir), env)]];
   let stat = null;
   try { stat = fs.statSync(paths.envFile); } catch { /* none */ }
   const problem = serviceEnvProblem(env);

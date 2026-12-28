@@ -171,7 +171,8 @@ REFUSAL_KINDS: Final[tuple[str, ...]] = get_args(core_schema.ErrorType)
 METHODS: Final = ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS")
 SERVICE_ROUTES: Final = (
     "/agent/admin/delete-user", "/agent/admin/repair", "/agent/console/code", "/agent/history",
-    "/agent/listener", "/agent/ready", "/agent/settings", "/agent/status", "/health",
+    "/agent/listener", "/agent/ready", "/agent/settings", "/agent/status", "/agent/update",
+    "/health",
     "/memory/add", "/memory/add-held", "/memory/add-results", "/memory/add-review",
     "/memory/forget/confirm",
     "/memory/forget/prepare", "/memory/forget/read", "/memory/graph", "/memory/graph/mark",
