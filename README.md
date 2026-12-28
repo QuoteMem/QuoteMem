@@ -191,7 +191,7 @@ every one of them can recall.
 
 Run `quotemem open`, or click the QuoteMem icon in the taskbar or menu bar.
 
-<p align="center"><img src="https://raw.githubusercontent.com/QuoteMem/QuoteMem/main/docs/images/console.png" width="900" alt="QuoteMem console overview"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/QuoteMem/QuoteMem/main/site/assets/console-overview.webp" width="900" alt="QuoteMem console overview"></p>
 
 - **See which agents are active** and what each one did recently.
 - **Inspect memories.** Read their quotes and history. Add, correct or
