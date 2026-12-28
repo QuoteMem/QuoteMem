@@ -14,7 +14,7 @@ import { after, test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import {
-  DOWN_URL, TOKEN, freePort, listen, stubServer, tempDir,
+  DOWN_URL, TOKEN, freePort, listen, stopMemory, stubServer, tempDir,
 } from '../../core/test/helpers.mjs';
 
 const INTEGRATIONS = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -148,9 +148,9 @@ test('start, also used by desktop opening and sign-in, clears a pause when the s
   const server = await service();
   const home = freshHome();
   const env = envFor(server, home);
-  const { lifecycleDir, shutdownLifecycle, pauseEpoch } = await import('../../core/lifecycle.mjs');
+  const { lifecycleDir, pauseEpoch } = await import('../../core/lifecycle.mjs');
   const dir = lifecycleDir(env);
-  await shutdownLifecycle(dir, { release: VERSION, env }, (error) => assert.equal(error, null));
+  await stopMemory(dir, { release: VERSION, env });
   assert.ok(pauseEpoch(dir, { release: VERSION, env }));
   const code = await open.cmdStart(env, { release: VERSION, out: sink(), err: sink(), bundle: null });
   assert.equal(code, 0);

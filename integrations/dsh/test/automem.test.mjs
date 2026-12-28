@@ -20,10 +20,10 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import {
   DOWN_URL, HANG_MS, IN_TURN_FORGET_MS, barrier, deadline, drained, forgetTargetRefusal, freePort,
-  listen, listenerCheck, logText, pollClock, serviceRead,
+  listen, listenerCheck, logText, pollClock, serviceRead, stopMemory,
 } from '../../core/test/helpers.mjs';
 import { SERVICE_RELEASE } from '../../core/autostart.mjs';
-import { lifecycleDir, shutdownLifecycle } from '../../core/lifecycle.mjs';
+import { lifecycleDir } from '../../core/lifecycle.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const TOKEN = 'qm-test-token-7c1e9a';
@@ -215,7 +215,7 @@ function preStepPayload(sess, turnNo = 1, step = 1) {
 test('DSH reports the pause through plugin context once per conversation', async () => {
   const home = newState();
   const env = { HOME: home, USERPROFILE: home };
-  await shutdownLifecycle(lifecycleDir(env), { release: SERVICE_RELEASE, env }, (error) => assert.equal(error, null));
+  await stopMemory(lifecycleDir(env), { release: SERVICE_RELEASE, env });
   const ctx = fakeCtx();
   start(ctx, 'http://127.0.0.1:29939', { stateDir: newState(), recall: 'off', forget: 'off' }, env);
   const sess = session('stopped');

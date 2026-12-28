@@ -15,7 +15,7 @@ import { DAY } from '../schedule.mjs';
 import { next, stubRegistry } from './registry-stub.mjs';
 import { runUpdate, updatesOn } from '../update.mjs';
 import {
-  CORE, HANG_MS, TOKEN, WINDOWS_ENV, freePort, stubServer, tempDir, waitFor,
+  CORE, HANG_MS, TOKEN, WINDOWS_ENV, formerOwner, freePort, stubServer, tempDir, waitFor,
 } from './helpers.mjs';
 
 const skip = process.platform === 'win32' && 'The executable stub needs a POSIX shebang.';
@@ -313,7 +313,11 @@ test('a live reader pins a third release until the process exits', () => {
   pinRelease(dir, versions[2]);
   collectReleases(dir, versions.slice(0, 2));
   assert.deepEqual(fs.readdirSync(root).sort(), versions.slice(0, 3).sort());
-  fs.unlinkSync(path.join(dir, 'release-users', versions[2], String(process.pid)));
+  const readers = path.join(dir, 'release-users', versions[2]);
+  fs.unlinkSync(path.join(readers, String(process.pid)));
+  // A killed reader leaves its record, and a later program can get its pid.
+  fs.writeFileSync(path.join(readers, String(process.ppid)),
+    JSON.stringify(formerOwner(process.ppid)), { mode: 0o600 });
   collectReleases(dir, versions.slice(0, 2));
   assert.deepEqual(fs.readdirSync(root).sort(), versions.slice(0, 2).sort());
 });

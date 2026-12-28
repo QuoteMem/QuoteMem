@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -15,11 +18,13 @@ import { checkHistoryAhead, requestHistory } from '../history.mjs';
 import { KEPT_FILE } from '../history-kept.mjs';
 import { HookMemory } from '../hooks.mjs';
 import {
-  beginWorker, lifecycleDir, lifecycleGate, pauseEpoch, shutdownLifecycle, watchWorker,
+  beginWorker, lifecycleDir, lifecycleGate, pauseEpoch, watchWorker,
 } from '../lifecycle.mjs';
 import { releaseLock, writeFileAtomic } from '../lock.mjs';
+import { ownerRecord, processIdentity } from '../proc.mjs';
 import {
-  HANG_MS, TOKEN, heldStarts, memoryLog, stubServer, tempDir, testSettings, waitFor,
+  HANG_MS, TOKEN, ended, formerOwner, heldStarts, memoryLog, stopChild, stopMemory, stubServer,
+  tempDir, testSettings, waitFor,
 } from './helpers.mjs';
 
 const command = process.platform === 'win32' ? 'quotemem.exe' : 'quotemem';
@@ -38,7 +43,7 @@ async function workspace({ lang = 'en_US', url = 'http://127.0.0.1:29939', ...ov
   return {
     home, bin, dir, env, log, settings,
     memory: new HookMemory({ settings, log, host: 'test', env }),
-    stop: (extra = {}) => shutdownLifecycle(dir, { env, release: SERVICE_RELEASE, ...extra }, (error) => { assert.equal(error, null); }),
+    stop: (extra = {}) => stopMemory(dir, { env, release: SERVICE_RELEASE, ...extra }),
     epoch: (release = SERVICE_RELEASE) => pauseEpoch(dir, { env, release }),
   };
 }
@@ -56,6 +61,21 @@ test('stop is shared, captured turns stay on disk, and notices are once per chat
   assert.equal(ensureService(w.settings, { env: w.env }).state, 'paused');
   await w.stop();
   assert.match(await w.memory.captureNotice('first'), /memory is stopped/);
+});
+
+test('a stop waits for a live sender, not for a later program with the pid of a finished one', async (t) => {
+  const w = await workspace();
+  const other = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  t.after(() => stopChild(other));
+  await once(other, 'spawn');
+  const file = path.join(w.settings.stateDir, 'workers', `${randomUUID()}.json`);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const live = { ...ownerRecord({ at: Date.now() - 3_600_000, program: 'Sender' }), pid: other.pid };
+  fs.writeFileSync(file, JSON.stringify({ ...live, ...processIdentity(other.pid) }));
+  await assert.rejects(w.stop({ waitMs: 0 }), new RegExp(`Sender \\(PID ${other.pid}\\) did not stop`));
+  fs.writeFileSync(file, JSON.stringify(formerOwner(other.pid, { program: 'Sender' })));
+  await w.stop({ waitMs: HANG_MS });
+  assert.equal(ended(other), false);
 });
 
 test('only one native hook announces an update and no model gets it', async () => {

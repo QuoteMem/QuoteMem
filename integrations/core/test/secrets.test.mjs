@@ -605,6 +605,13 @@ const keptBatch = (settings, session) => core.buildJobs(
 );
 const batches = (settings) => new core.DiskQueue(settings, memoryLog()).entries()
   .map((entry) => core.readJson(entry.file));
+// Another program can hold the choice or the lock of the file longer than one prompt waits.
+// The words are then hidden, and the next prompt writes them.
+const keepAndWrite = (settings, text) => waitFor(() => {
+  hear(settings, true);
+  core.writeContext(settings, text);
+  return fs.readFileSync(settings.contextFile, 'utf8') === text;
+}, HANG_MS, 'the context to hold what was said');
 // The files of a state folder that hold a value of SAID.
 const valuesIn = (dir) => treeTexts(dir)
   .filter(({ text }) => /hunter2210|ghp_|dana@example|1234 5678/.test(text))
@@ -766,8 +773,7 @@ test('Off heard by one agent cleans what the others of this computer kept for th
     return settings;
   };
   const goose = await agent(here, { contextFile: path.join(home, '.quotemem', 'goose', 'moim.md') }, '.quotemem', 'goose');
-  core.writeContext(goose, SAID);
-  assert.equal(fs.readFileSync(goose.contextFile, 'utf8'), SAID);
+  await keepAndWrite(goose, SAID);
   const sender = await agent(here, { userId: 'wilma' }, '.quotemem', 'goose');
   const claude = await agent(here, {}, '.claude', 'plugins', 'data', 'quotemem-quotemem', 'state');
   const elsewhere = await agent('http://127.0.0.1:10', {}, '.codex', 'quotemem');
@@ -790,8 +796,7 @@ test('Off cleans every file goose read its context from under Keep, whoever hear
   const goose = async (url, name, file = 'moim.md') => {
     const contextFile = path.join(home, `${name}-${file}`);
     const settings = await testSettings(url, folder(name), { contextFile });
-    hear(settings, true);
-    core.writeContext(settings, SAID);
+    await keepAndWrite(settings, SAID);
     return settings;
   };
   const files = () => fs.readdirSync(home).filter((name) => name.endsWith('.md'))
@@ -848,8 +853,7 @@ test('Off retries a failed context write without holding up other files or owner
     contextFile: path.join(home, 'moim.md'),
   });
   const other = await testSettings(url, path.join(home, '.quotemem', 'other'));
-  hear(goose, true);
-  core.writeContext(goose, SAID);
+  await keepAndWrite(goose, SAID);
   await openTurn(ownerMemory(goose), 'one');
   hear(other, true);
   await openTurn(ownerMemory(other), 'other');
@@ -908,9 +912,9 @@ for (const locked of [true, false]) {
     } finally {
       core.releaseLock(lock);
     }
-    core.writeContext(first, raw);
-    core.writeContext(next, raw);
-    assert.equal(fs.readFileSync(first.contextFile, 'utf8'), raw);
+    await keepAndWrite(first, raw);
+    if (locked) core.writeContext(next, raw);
+    else await keepAndWrite(next, raw);
     const written = fs.readFileSync(next.contextFile, 'utf8');
     hear(other, false);
     hear(other, false);
@@ -918,9 +922,7 @@ for (const locked of [true, false]) {
       assert.equal(fs.readFileSync(owner.contextFile, 'utf8'), clean);
     }
     assert.equal(written, locked ? clean : raw);
-    await registered(next);
-    core.writeContext(next, raw);
-    assert.equal(fs.readFileSync(next.contextFile, 'utf8'), raw);
+    await keepAndWrite(next, raw);
   });
 }
 
@@ -935,8 +937,7 @@ for (const who of ['owner', 'neighbor', 'another service', 'updating owner']) {
     const off = unrelated ? await testSettings('http://127.0.0.1:34', dir)
       : who === 'neighbor' ? { ...first, userId: 'other', contextFile: undefined } : first;
     if (who === 'updating owner') {
-      hear(first, true);
-      core.writeContext(first, SAID);
+      await keepAndWrite(first, SAID);
     }
     let interrupted = false;
     const { renameSync } = fs;
@@ -951,18 +952,16 @@ for (const who of ['owner', 'neighbor', 'another service', 'updating owner']) {
     race.mock.restore();
     assert.equal(interrupted, true);
     const raw = 'Correo de trabajo: dana@example.org';
-    core.writeContext(next, raw);
     assert.equal(core.keepsSecrets(next), unrelated);
     assert.equal(fs.existsSync(core.secretsFile(next)), unrelated);
+    if (unrelated) await keepAndWrite(next, raw);
+    else core.writeContext(next, raw);
     assert.equal(fs.readFileSync(next.contextFile, 'utf8'),
       unrelated ? raw : 'Correo de trabajo: [redacted email]');
     if (who === 'updating owner') {
       assert.equal(fs.readFileSync(first.contextFile, 'utf8'), HIDDEN);
     }
-    hear(next, true);
-    assert.equal(core.keepsSecrets(next), true);
-    core.writeContext(next, raw);
-    assert.equal(fs.readFileSync(next.contextFile, 'utf8'), raw);
+    await keepAndWrite(next, raw);
   });
 }
 
@@ -977,8 +976,7 @@ for (const timing of ['after', 'another service', 'new grant']) {
     const unrelated = timing === 'another service';
     const other = unrelated ? await testSettings('http://127.0.0.1:38', dir)
       : { ...first, userId: 'other', contextFile: undefined };
-    hear(first, true);
-    core.writeContext(first, SAID);
+    await keepAndWrite(first, SAID);
     const { linkSync } = fs;
     let interrupted = false;
     const race = t.mock.method(fs, 'linkSync', (from, to) => {
@@ -991,12 +989,11 @@ for (const timing of ['after', 'another service', 'new grant']) {
     hear(next, true);
     race.mock.restore();
     assert.ok(interrupted);
-    core.writeContext(next, SAID);
+    if (unrelated) await keepAndWrite(next, SAID);
+    else core.writeContext(next, SAID);
     assert.equal(fs.readFileSync(next.contextFile, 'utf8'), unrelated ? SAID : HIDDEN);
     assert.equal(fs.readFileSync(first.contextFile, 'utf8'), unrelated ? SAID : HIDDEN);
-    hear(next, true);
-    core.writeContext(next, SAID);
-    assert.equal(fs.readFileSync(next.contextFile, 'utf8'), SAID);
+    await keepAndWrite(next, SAID);
   });
 }
 
@@ -1011,8 +1008,7 @@ for (const known of [true, false]) {
     const next = { ...first, contextFile: path.join(dir, 'dos.md') };
     const other = { ...first, userId: 'other', contextFile: undefined };
     if (known) {
-      hear(first, true);
-      core.writeContext(first, SAID);
+      await keepAndWrite(first, SAID);
     }
     const { linkSync } = fs;
     let interrupted = false;
@@ -1033,9 +1029,7 @@ for (const known of [true, false]) {
     else hear(other, false);
     assert.equal(core.keepsSecrets(next), false);
     assert.equal(fs.readFileSync(next.contextFile, 'utf8'), HIDDEN);
-    hear(next, true);
-    core.writeContext(next, SAID);
-    assert.equal(fs.readFileSync(next.contextFile, 'utf8'), SAID);
+    await keepAndWrite(next, SAID);
   });
 }
 
@@ -1046,8 +1040,7 @@ test('Off stands when the file Keep prepared cannot be removed at once', async (
   });
   const next = { ...first, contextFile: path.join(dir, 'dos.md') };
   const other = { ...first, userId: 'other', contextFile: undefined };
-  hear(first, true);
-  core.writeContext(first, SAID);
+  await keepAndWrite(first, SAID);
   const { renameSync, unlinkSync } = fs;
   let source;
   let failed = false;
@@ -1161,8 +1154,7 @@ test('an earlier cleanup cannot retire a newer failed revocation', async (t) => 
   });
   const next = { ...first, contextFile: path.join(dir, 'next.md') };
   const other = { ...first, userId: 'other', contextFile: undefined };
-  hear(first, true);
-  core.writeContext(first, SAID);
+  await keepAndWrite(first, SAID);
   const { renameSync } = fs;
   let busy = false;
   let failed = 0;
@@ -1218,10 +1210,8 @@ test('repeated revocations retain both busy paths in one pending receipt', async
   });
   for (const contextFile of [...files, ...files]) {
     const current = { ...first, contextFile };
-    hear(current, true);
-    assert.ok(core.keepsSecrets(current));
     busy = false;
-    core.writeContext(current, SAID);
+    await keepAndWrite(current, SAID);
     busy = true;
     hear(other, false);
     assert.equal(core.keepsSecrets(current), false);
@@ -1241,8 +1231,7 @@ test('an unreadable receipt folder cannot cancel revocation or its next retry', 
     contextFile: path.join(dir, 'premier.md'),
   });
   const other = { ...first, userId: 'other', contextFile: undefined };
-  hear(first, true);
-  core.writeContext(first, SAID);
+  await keepAndWrite(first, SAID);
   const folder = path.dirname(core.secretsFile(first));
   const { readdirSync, renameSync } = fs;
   const busy = t.mock.method(fs, 'renameSync', (from, to) => {

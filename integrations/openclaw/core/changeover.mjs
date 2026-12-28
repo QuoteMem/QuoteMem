@@ -250,7 +250,7 @@ function uncertainOwner(trial, { running, record }) {
   // A clock step can look like a reboot while the trial still owns the store.
   return !running && trial.nonce && record?.nonce === trial.nonce && !sameBoot(trial)
     && Number.isInteger(record.pid)
-    && !ownerGone({ ...record, boot: null }, record.pid, 0, { ignoreHost: true });
+    && !ownerGone({ ...record, boot: null }, record.pid, 0, { ignoreHost: true, quietMs: 0 });
 }
 
 // A structured local failure takes precedence over a process exit or timeout.

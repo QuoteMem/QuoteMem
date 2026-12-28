@@ -18,7 +18,7 @@ import { lifecycleDir, shutdownLifecycle, workerRecords } from '../lifecycle.mjs
 
 export const CORE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const { listenerProof, plainAddress } = await import(pathToFileURL(path.join(CORE, 'listener.mjs')).href);
-const { bootTime, powershellEnv, powershellPath } = await import(pathToFileURL(path.join(CORE, 'proc.mjs')).href);
+const { bootTime, ownerRecord, powershellEnv, powershellPath } = await import(pathToFileURL(path.join(CORE, 'proc.mjs')).href);
 
 export const TOKEN = 'qm-core-test-token-5d2b';
 
@@ -80,18 +80,32 @@ export const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // A limit that only ends a hang: no computer is this slow, and no passing test waits for it.
 export const HANG_MS = 120_000;
 
+// The programs behind the pids in a message (Windows): a CI log is all that is left of them.
+function programsIn(message) {
+  const pids = [...message.matchAll(/PID (\d+)/g)].map((match) => `ProcessId=${match[1]}`);
+  if (process.platform !== 'win32' || !pids.length) return '';
+  const script = `Get-CimInstance Win32_Process -Filter '${pids.join(' OR ')}' | ForEach-Object {
+    '' + $_.ProcessId + ' since ' + $_.CreationDate.ToString('o') + ': ' + $_.CommandLine }`;
+  const run = spawnSync(powershellPath(), ['-NoProfile', '-NonInteractive', '-Command', script], {
+    env: powershellEnv(process.env), encoding: 'utf8', windowsHide: true, timeout: 60_000,
+  });
+  return `\n${run.stdout}`;
+}
+
+/** Stop memory as `quotemem stop` does. shutdownLifecycle turns what its callback throws into a result. */
+export async function stopMemory(dir, options) {
+  const { error } = await shutdownLifecycle(dir, options, (reason) => ({ error: reason }));
+  if (error) throw new Error(error + programsIn(error));
+}
+
 /** Stop the senders registered by these test homes while the stubs can still answer. */
 export async function closeTestServices(servers, homes) {
   try {
-    const results = await Promise.all([...homes].map(async (home) => {
+    await Promise.all([...homes].map(async (home) => {
       const env = { HOME: home, USERPROFILE: home };
       const dir = lifecycleDir(env);
-      if (!fs.existsSync(dir)) return;
-      return shutdownLifecycle(dir, { env, waitMs: HANG_MS }, (error) => ({ error }));
+      if (fs.existsSync(dir)) await stopMemory(dir, { env, waitMs: HANG_MS });
     }));
-    for (const result of results) {
-      if (result?.error) throw new Error(result.error);
-    }
   } finally {
     await Promise.all([...servers].map((server) => server.close()));
   }
@@ -100,7 +114,8 @@ export async function closeTestServices(servers, homes) {
 /** Wait until the background senders that hooks with this environment started have ended. */
 export async function sendersEnded(env) {
   const dir = lifecycleDir(env);
-  await waitFor(() => stateFolders(dir, env).every((folder) => workerRecords(folder).length === 0),
+  const ended = (folder) => workerRecords(folder, { quietMs: 20_000 }).length === 0;
+  await waitFor(() => stateFolders(dir, env).every(ended),
     HANG_MS, 'the background senders to end');
 }
 
@@ -319,6 +334,12 @@ export const ownProcesses = (marker, options = {}) => own(marker, { ...options, 
 
 /** Stop the processes ownProcesses finds (each one alone, or with `tree` its tree too); their pids. */
 export const stopOwn = (marker, options = {}) => own(marker, { ...options, stop: true });
+
+/** What a program left on disk that had this pid before the process that has it now. */
+export function formerOwner(pid, extra = {}) {
+  const past = Date.now() - 3_600_000;
+  return { ...ownerRecord({ at: past, ...extra }), pid, since: past, ticks: 1, started: past };
+}
 
 /** Whether a ChildProcess of this process has ended: by its handle, so a reused pid cannot answer. */
 export function ended(child) {

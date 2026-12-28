@@ -12,7 +12,8 @@ import { afterEach, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import {
-  TOKEN, memoryLog, onAnotherComputer, plan, stopChild, stubServer as createStub, tempDir, waitFor,
+  TOKEN, memoryLog, onAnotherComputer, plan, stopChild, stopMemory, stubServer as createStub,
+  tempDir, waitFor,
 } from '../../core/test/helpers.mjs';
 import { DiskQueue, buildJobs, ownerKey, recentWords, resolveSettings } from '../../core/index.mjs';
 import { LEFT_OUT_MESSAGE, keepsSecrets, noteSecrets } from '../../core/secrets.mjs';
@@ -99,9 +100,9 @@ function speak(child) {
 test('an MCP-only host gets the stopped status and an explicit unsaved Add result', async () => {
   const home = tempDir('qm-mcp-pause-');
   const env = { ...process.env, HOME: home, USERPROFILE: home, QUOTEMEM_URL: DOWN_URL, QUOTEMEM_TOKEN: TOKEN, QUOTEMEM_AUTO: '0' };
-  const { lifecycleDir, shutdownLifecycle } = await import('../../core/lifecycle.mjs');
+  const { lifecycleDir } = await import('../../core/lifecycle.mjs');
   const { SERVICE_RELEASE } = await import('../../core/autostart.mjs');
-  await shutdownLifecycle(lifecycleDir(env), { release: SERVICE_RELEASE, env }, (error) => assert.equal(error, null));
+  await stopMemory(lifecycleDir(env), { release: SERVICE_RELEASE, env });
   const mcp = startServerIn(home, env);
   mcp.send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '1' } } });
   await mcp.reply(1);

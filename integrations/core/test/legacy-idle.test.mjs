@@ -10,7 +10,7 @@ import { listStateFolder } from '../folders.mjs';
 import { legacyIdle, retirementStatus } from '../legacy-idle.mjs';
 import { ownerRecord } from '../proc.mjs';
 import { QUIET } from '../schedule.mjs';
-import { TOKEN, stubServer, tempDir } from './helpers.mjs';
+import { TOKEN, formerOwner, stubServer, tempDir } from './helpers.mjs';
 
 function put(file, data = '') {
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -244,6 +244,10 @@ test('all folders count, including a queue that another plugin registered', asyn
     assert.ok(fs.existsSync(file));
     fs.unlinkSync(file);
   }
+  // The pid of a finished sender now belongs to the program that started this one.
+  const left = put(path.join(external, 'workers', randomUUID() + '.json'), formerOwner(process.ppid));
+  assert.equal(await idle(), true);
+  fs.unlinkSync(left);
   put(path.join(stateDir, 'queue'), 'not a directory');
   assert.equal(await idle(), false);
 });

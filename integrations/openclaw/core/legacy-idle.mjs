@@ -79,7 +79,7 @@ function unlocked(file) {
 }
 
 function folderQuiet(folder, now) {
-  if (workerRecords(folder, { strict: true, now }).length) return false;
+  if (workerRecords(folder, { strict: true, now, quietMs: 0 }).length) return false;
   const queue = path.join(folder, 'queue');
   for (const name of entries(queue)) {
     if (name.endsWith('.json')) return false;

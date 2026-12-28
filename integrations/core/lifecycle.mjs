@@ -19,6 +19,10 @@ const WAIT_MS = 15_000;
 // bounded WMI call still in flight when that helper is told to stop.
 const LAUNCH_MS = 35_000;
 const POLL_MS = 200;
+// A finished sender leaves its record, and Windows soon gives its pid to another program.
+// Only that program's start time tells them apart, and each answer takes a PowerShell start.
+const REUSED_MS = 5000;
+const ASK_MS = 2000;
 // How long the start of a worker waits for another one's.
 const GATE_MS = 500;
 const workerId = (id) => typeof id === 'string' && id.length === 36
@@ -133,7 +137,9 @@ export function cancelWorkerLaunch(dir, id) {
 }
 
 /** Active senders and pending launches. Strict readers defer on an incomplete record. */
-export function workerRecords(dir, { prune = false, strict = false, now = Date.now() } = {}) {
+export function workerRecords(dir, {
+  prune = false, strict = false, now = Date.now(), quietMs = null,
+} = {}) {
   let files;
   try { files = fs.readdirSync(workersDir(dir)); } catch (error) {
     if (error?.code === 'ENOENT') return [];
@@ -152,7 +158,7 @@ export function workerRecords(dir, { prune = false, strict = false, now = Date.n
     }
     if (!record) continue;
     const live = kind === 'launch' ? now - record.at < LAUNCH_MS
-      : !ownerGone(record, record.pid, record.at, { ignoreHost: true });
+      : !ownerGone(record, record.pid, record.at, { ignoreHost: true, quietMs });
     if (live) workers.push({ program: record.program, pid: record.pid });
     else if (prune) removeFile(file);
   }
@@ -219,8 +225,12 @@ function bundledWindowsProcesses(bundle, timeout, includeService) {
 }
 
 async function waitForWorkers(dir, env, bundle, deadline, includeService = false) {
+  let asked = -Infinity;
   for (;;) {
-    const active = stateFolders(dir, env).flatMap((folder) => workerRecords(folder));
+    const ask = performance.now() - asked >= ASK_MS;
+    const active = stateFolders(dir, env).flatMap((folder) =>
+      workerRecords(folder, { quietMs: ask ? REUSED_MS : null }));
+    if (ask) asked = performance.now();
     if (!active.length) {
       const timeout = Math.min(10_000, Math.floor(deadline - performance.now()));
       try { active.push(...bundledWindowsProcesses(bundle, timeout, includeService)); }

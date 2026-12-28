@@ -41,6 +41,8 @@ already have.**
 - Gemini CLI can install the extension from GitHub and keep it current.
 - OpenCode 2 can keep the plugin current through an npm range.
 - A notice of a prompt now comes before the recalled memories.
+- On Windows, `quotemem stop` and an uninstall no longer take another
+  program for a background sender that has already finished.
 
 ### Saving turns
 

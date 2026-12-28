@@ -256,7 +256,7 @@ function inUse(dir, version) {
     const pid = record?.pid ?? Number(name);
     if (!Number.isSafeInteger(pid) || pid <= 0) continue;
     const owner = { ...record, boot: null };
-    if (!ownerGone(owner, pid, stat.mtimeMs, { ignoreHost: true })) return true;
+    if (!ownerGone(owner, pid, stat.mtimeMs, { ignoreHost: true, quietMs: 0 })) return true;
   }
   return false;
 }
