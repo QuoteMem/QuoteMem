@@ -9,7 +9,7 @@ import { runHook } from '../../hooks/quotemem-hook.mjs';
 import { appendPluginReport } from '../../cli/service.mjs';
 import { releaseLock, tryLock } from '../lock.mjs';
 import { fileSink, makeLog, reportLines } from '../log.mjs';
-import { tempDir } from './helpers.mjs';
+import { alone, tempDir } from './helpers.mjs';
 
 test('a flood keeps the preceding fault and counts repeats without free text', (t) => {
   const dir = tempDir();
@@ -58,7 +58,8 @@ test('a hook reports a blocked port without recording the address', async (t) =>
   // The process id of a row can be any number, also that of the port.
   const rows = reportLines([path.join(home, '.quotemem', 'gemini-cli')])
     .map((line) => ({ ...JSON.parse(line), pid: 0 }));
-  assert.doesNotMatch(JSON.stringify(rows), /memory\.example|10080/);
+  assert.doesNotMatch(JSON.stringify(rows), /memory\.example/);
+  assert.doesNotMatch(JSON.stringify(rows), alone('10080'));
   const problems = rows.filter((row) => row.event === 'problem');
   assert.deepEqual(problems.map((row) => row.code), ['bad-port']);
 });

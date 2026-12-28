@@ -724,8 +724,10 @@ function pidReused(data, pid, mtimeMs, quietMs) {
   // This process's own pid, in a file written well before it started (a
   // lock handed to it was written just after its start, while it loaded).
   if (pid === process.pid) return Number.isFinite(data?.since) && processIdentity().since > data.since + OWN_SLACK_MS;
-  if (process.platform === 'win32' && Number.isFinite(data?.since) && Number.isFinite(quietMs) && Date.now() - mtimeMs >= quietMs) {
-    return windowsOwnerGone(pid, data.since);
+  if (process.platform === 'win32' && Number.isFinite(data?.since) && Number.isFinite(quietMs)) {
+    // A file's time is finer than this clock, so a file just written can look newer than now.
+    const quiet = Math.max(0, Date.now() - mtimeMs);
+    return quiet >= quietMs && windowsOwnerGone(pid, data.since);
   }
   return false;
 }

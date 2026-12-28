@@ -335,6 +335,9 @@ export const ownProcesses = (marker, options = {}) => own(marker, { ...options, 
 /** Stop the processes ownProcesses finds (each one alone, or with `tree` its tree too); their pids. */
 export const stopOwn = (marker, options = {}) => own(marker, { ...options, stop: true });
 
+/** Finds a short value by itself: a random id or a time beside it can hold the same digits. */
+export const alone = (value) => new RegExp(`(?<![0-9a-f])${value}(?![0-9a-f])`);
+
 /** What a program left on disk that had this pid before the process that has it now. */
 export function formerOwner(pid, extra = {}) {
   const past = Date.now() - 3_600_000;

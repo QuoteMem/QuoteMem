@@ -14,7 +14,7 @@ import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import {
-  CORE, DOWN_URL, HANG_MS, memoryLog, onAnotherComputer, stubServer, tempDir, testSettings,
+  CORE, DOWN_URL, HANG_MS, alone, memoryLog, onAnotherComputer, stubServer, tempDir, testSettings,
   treeTexts, waitFor,
 } from './helpers.mjs';
 
@@ -120,7 +120,7 @@ test('a request to forget of a few words beside a secret reaches the service', a
     // The service on this computer finds by the typed words what it stored; nothing else has them.
     assert.equal(service.of('/memory/forget/read')[0].body.text, said);
     assert.equal(service.of('/memory/forget/prepare')[0].body.statement, hidden);
-    assert.doesNotMatch(JSON.stringify(service.requests.filter(({ route }) => route !== '/memory/forget/read')), /1234/);
+    assert.doesNotMatch(JSON.stringify(service.requests.filter(({ route }) => route !== '/memory/forget/read')), alone('1234'));
     const next = await memory.prompt({ session: 's', turn: 'b', text: 'Thanks.' });
     assert.ok(next.receipts.some((item) => item.earlier && item.status === 'nothing'));
     assert.equal(forgetBody(settings, 's', 't', said).statement, hidden);

@@ -11,7 +11,7 @@ import { after, test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 
 import {
-  CORE, DOWN_URL, HANG_MS, HIT, TOKEN, fillDisk, freePort, heldStarts, logText, memoryLog,
+  CORE, DOWN_URL, HANG_MS, HIT, TOKEN, alone, fillDisk, freePort, heldStarts, logText, memoryLog,
   onAnotherComputer, plan, barrier, drained, stubServer, tempDir, testSettings, treeTexts,
   closeTestServices, waitFor,
 } from './helpers.mjs';
@@ -2779,6 +2779,7 @@ test('a question the service has ended is not told as open while nobody reads th
 
 test('the message after a question is read as typed, for it may ask for something of its own', async () => {
   const [said, hidden] = ['Forget that my number is +1 202 555 0143.', 'my number is [redacted phone]'];
+  const number = /555\W?0143/;
   const server = await asksVenue(() => endedBy('other', readOf([[hidden, 'k-number']])), {
     '/memory/forget/prepare': (body) => ({ body: plan(body) }),
     '/memory/forget/confirm': () => verified(1),
@@ -2790,8 +2791,8 @@ test('the message after a question is read as typed, for it may ask for somethin
   assert.deepEqual([reads(server).at(-1).text, reads(server).at(-1).choose_ref], [said, 'the-question']);
   // Nothing else holds the value: no other request, no file and no note.
   assert.equal(server.of('/memory/forget/prepare')[0].body.statement, hidden);
-  assert.doesNotMatch(JSON.stringify(server.requests.filter(({ route }) => route !== '/memory/forget/read')) + context, /0143/);
-  assert.ok(!treeTexts(hooks.stateDir).some(({ text }) => text.includes('0143')));
+  assert.doesNotMatch(JSON.stringify(server.requests.filter(({ route }) => route !== '/memory/forget/read')) + context, number);
+  assert.ok(!treeTexts(hooks.stateDir).some(({ text }) => number.test(text)));
 });
 
 test('the message after a question goes with the one before it', async () => {
@@ -2986,8 +2987,7 @@ const readsAlone = (first = null) => {
 const UNREAD = { status: 503, body: { code: 'provider_unavailable' } };
 const QUICK = { QUOTEMEM_CAPTURE_RETRY_BASE_MS: '50' };
 const routes = (server) => server.requests.map(({ route }) => route.replace('/memory/', '')).filter((route) => route !== 'search');
-// The value by itself: an id or a time in a request can hold the same four digits.
-const VALUE_ALONE = /(?<![0-9a-f])1234(?![0-9a-f])/;
+const VALUE_ALONE = alone('1234');
 const holdsNoValue = (server, hooks) => {
   // The service on this computer reads the message as typed, to find what it stored.
   const others = server.requests.filter(({ route }) => route !== '/memory/forget/read');

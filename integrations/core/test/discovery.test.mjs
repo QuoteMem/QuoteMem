@@ -316,8 +316,11 @@ test('a live reader pins a third release until the process exits', () => {
   const readers = path.join(dir, 'release-users', versions[2]);
   fs.unlinkSync(path.join(readers, String(process.pid)));
   // A killed reader leaves its record, and a later program can get its pid.
-  fs.writeFileSync(path.join(readers, String(process.ppid)),
-    JSON.stringify(formerOwner(process.ppid)), { mode: 0o600 });
+  const left = path.join(readers, String(process.ppid));
+  fs.writeFileSync(left, JSON.stringify(formerOwner(process.ppid)), { mode: 0o600 });
+  // The record's time can be a little ahead of the clock.
+  const ahead = new Date(Date.now() + 5000);
+  fs.utimesSync(left, ahead, ahead);
   collectReleases(dir, versions.slice(0, 2));
   assert.deepEqual(fs.readdirSync(root).sort(), versions.slice(0, 2).sort());
 });
