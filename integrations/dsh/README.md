@@ -43,15 +43,21 @@ later runs it without a separate install. The plugin is tested
 against a stub service and a simulated DSH context
 (`node --test integrations/dsh/test/*.test.mjs`; the shell expands the glob), and was tried in a real DSH 0.2.2-rc.5.
 
+For a new profile, [choose a chat app first](#2-start-dsh-with-memory).
+
 ```console
 dsh plugin --profile quotemem add quotemem
 ```
+
+DSH’s pnpm may install the previous version if a release is too new.
+To get this release, run `dsh plugin --profile quotemem add quotemem@0.7.1`
+and check the version with `dsh plugin --profile quotemem list`.
 
 Or install it from a packed tarball of a clone (`npm pack` in the clone's root
 writes `quotemem-<version>.tgz`):
 
 ```console
-dsh plugin --profile quotemem add file:/path/to/quotemem-0.7.0.tgz
+dsh plugin --profile quotemem add file:/path/to/quotemem-0.7.1.tgz
 ```
 
 ### 1. Set up the memory service, once
@@ -88,7 +94,7 @@ judge. Use `--review` to skip this question. Setup saves your choice as
 
 After setup, the plugin starts the service when DSH first needs memory.
 It can use the desktop app's Python from the same release. Otherwise it
-runs `uvx --from quotemem==0.7.0 quotemem serve` with
+runs `uvx --from quotemem==0.7.1 quotemem serve` with
 [uv](https://docs.astral.sh/uv/). The default address is 127.0.0.1:28765.
 The service keeps its data in `~/.local/share/quotemem` by default and
 creates a token there on its first start, which the plugin reads.
@@ -98,6 +104,9 @@ your own provider keys; none are included. To run the service yourself
 instead, start `uvx quotemem serve`; the plugin then starts nothing.
 
 ### 2. Start DSH with memory
+
+For a new profile, run `dsh --profile quotemem --from-default-profile web`
+once **before** adding the plugin to get web chat (this replaces an existing profile).
 
 ```bash
 export QUOTEMEM_USER_ID=alice                   # optional; default: the setup name, else your OS user
@@ -388,9 +397,7 @@ configuration then contains it.
 
 To keep DSH's state out of your home directory, set `DSH_HOME` and
 `DSH_AGENTS_HOME` to private folders and disable telemetry with
-`DSH_TELEMETRY_DISABLED=1` before these commands. On the day a version is
-published, DSH's pnpm may refuse it as too new; pin it, for example
-`dsh plugin --profile quotemem add quotemem@0.7.0`.
+`DSH_TELEMETRY_DISABLED=1` before these commands.
 
 ## Other MCP clients
 

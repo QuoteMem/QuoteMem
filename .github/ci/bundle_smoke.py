@@ -23,7 +23,7 @@ there), so no real profile, app configuration or sign-in entry is read or change
 6. `quotemem stop` exits 0 and no program of the bundle is left running.
 7. On Windows, when the folder has the launchers: QuoteMem.exe, "QuoteMem Settings.exe" and
    "Uninstall QuoteMem.exe" are GUI programs (no console window), and `QuoteMem.exe --start`
-   and `--stop` do steps 4 and 6.
+   and `--stop` do steps 4 and 6 both directly and through a symbolic link.
 
 It prints one line per check and exits 1 at the first failure.
 """
@@ -376,6 +376,13 @@ def smoke(tree: Path, work: Path, port: int) -> None:
                       f"{name} is a GUI program (no console window)")
             start_and_stop(bundle, env, home, port, [exe, "--start"], [exe, "--stop"],
                            "QuoteMem.exe")
+            # A portable install can share its links folder with unrelated files.
+            with tempfile.TemporaryDirectory(dir=work) as links:
+                link = Path(links) / exe.name
+                link.symlink_to(exe.resolve())
+                (link.parent / "launch.pyw").write_text("raise SystemExit(1)\n", encoding="utf-8")
+                start_and_stop(bundle, env, home, port, [link, "--start"], [link, "--stop"],
+                               "QuoteMem.exe through a symbolic link")
     finally:
         stub.shutdown()
 

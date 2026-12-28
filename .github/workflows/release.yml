@@ -656,7 +656,7 @@ jobs:
             echo "::error::The files differ. Rerun the failed job with its original artifacts."
             exit 1
           }
-          notes="**QuoteMem ${VERSION} can update itself when memory is idle.**
+          notes="**QuoteMem ${VERSION} opens through Windows symbolic links and gives clearer help with local models.**
 
           ## Updating to ${VERSION}
 
@@ -670,13 +670,11 @@ jobs:
           [1]: https://github.com/QuoteMem/QuoteMem/blob/v${VERSION}/docs/agents.md#update-quotemem
           [2]: https://github.com/QuoteMem/QuoteMem/blob/v${VERSION}/docs/service.md#start-fresh
 
-          ## What’s new since 0.6.9
+          ## What’s new since 0.7.0
 
-          - **Automatic updates.** QuoteMem fetches and verifies a new version in the background and changes over while nothing uses it. If the new version does not start, the previous one goes on with your data.
-          - **[Update when you want](https://github.com/QuoteMem/QuoteMem/blob/v${VERSION}/docs/cli.md#check-for-updates).** Run \`quotemem update\` to update now or \`quotemem update --check\` to look. Both also work with automatic updates off.
-          - **Desktop apps.** The Mac and Windows apps replace themselves too. Where that is not possible, QuoteMem shows the direct download.
-          - **[Your memories stay](https://github.com/QuoteMem/QuoteMem/blob/v${VERSION}/docs/service.md#start-fresh).** QuoteMem opens folders from 0.6.1 onward with your memories and forget decisions. After it has started with a folder, keep using the new version there.
-          - **Gemini CLI and OpenCode 2.** Both can keep their copy of the plugin current.
+          - **Windows.** Starting QuoteMem through a link like the one winget creates no longer asks you to unzip it first.
+          - **Local models.** A slow model may still be loading. QuoteMem suggests trying again and tells you what to check if the service cannot find the model.
+          - **[DeepSeek Harness](https://github.com/QuoteMem/QuoteMem/blob/v${VERSION}/integrations/dsh/README.md#quick-install).** The guide shows how to install a specific version and check which one you got.
 
           [Full changelog](https://github.com/QuoteMem/QuoteMem/blob/v${VERSION}/CHANGELOG.md)
 

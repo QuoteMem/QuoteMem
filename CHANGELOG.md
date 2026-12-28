@@ -4,6 +4,16 @@ All notable changes to QuoteMem are listed here. Dates are UTC.
 
 ## Unreleased
 
+## 0.7.1 - 2026-12-28
+
+- On Windows, QuoteMem opens through a symbolic link such as the one
+  winget creates. You no longer get a message asking you to unzip it first.
+- If a local model is slow to answer, QuoteMem tells you it may still be
+  loading. If the service returns 404, check the address and make sure
+  the model is installed there.
+- The [DSH guide](integrations/dsh/README.md#quick-install) shows how to
+  get the latest release when pnpm installs the previous one.
+
 ## 0.7.0 - 2026-12-28
 
 **QuoteMem keeps itself up to date. New versions open the memories you

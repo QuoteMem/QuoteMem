@@ -24,6 +24,7 @@ using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Text;
 using System.Threading;
+using Microsoft.Win32.SafeHandles;
 
 static class QuoteMemLauncher
 {
@@ -35,6 +36,9 @@ static class QuoteMemLauncher
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     static extern bool GetUserObjectInformationW(IntPtr handle, int index, StringBuilder info, int length, out int needed);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern int GetFinalPathNameByHandleW(SafeFileHandle file, StringBuilder path, int length, int flags);
 
     const uint IconError = 0x10;
     const int ObjectName = 2;  // UOI_NAME
@@ -57,7 +61,7 @@ static class QuoteMemLauncher
             && Path.GetFileName(typeof(QuoteMemLauncher).Assembly.Location) == "Swap.exe")
             return Swap.Run(args);
 #endif
-        string root = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\');
+        string root = Root();
         string pythonw = Path.Combine(root, "python", "pythonw.exe");
         string script = Path.Combine(root, "launch.pyw");
         if (!File.Exists(pythonw) || !File.Exists(script))
@@ -119,6 +123,32 @@ static class QuoteMemLauncher
         {
             Tell("QuoteMem 无法启动 / QuoteMem could not start:\n" + pythonw + "\n" + error.Message);
             return 1;
+        }
+    }
+
+    // The folder with launch.pyw. A program started through a symbolic link (winget makes one for
+    // a portable program) is told the link's folder; the files are next to the link's target.
+    static string Root()
+    {
+        string beside = AppDomain.CurrentDomain.BaseDirectory;
+        try
+        {
+            using (FileStream self = new FileStream(
+                typeof(QuoteMemLauncher).Assembly.Location, FileMode.Open, FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete))
+            {
+                StringBuilder path = new StringBuilder(32768);
+                int length = GetFinalPathNameByHandleW(self.SafeFileHandle, path, path.Capacity, 0);
+                if (length <= 0 || length >= path.Capacity) return beside;
+                string file = path.ToString();
+                if (file.StartsWith(@"\\?\UNC\", StringComparison.Ordinal)) file = @"\\" + file.Substring(8);
+                else if (file.StartsWith(@"\\?\", StringComparison.Ordinal)) file = file.Substring(4);
+                return Path.GetDirectoryName(file) ?? beside;
+            }
+        }
+        catch (Exception)
+        {
+            return beside;
         }
     }
 

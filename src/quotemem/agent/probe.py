@@ -134,20 +134,22 @@ def _failed(part: Part, code: str, hint: str, provider_code: str | None = None) 
     return ProbeResult(False, role, code, hint, provider_code, judge=part == "judge")
 
 
-def _refused(part: Part, response: httpx.Response, structured: str, key: str) -> ProbeResult:
-    provider_code = _provider_code(response, key)
-    code, hint = _status_hint(part, response.status_code, structured)
+def _refused(part: Part, response: httpx.Response, structured: str,
+             endpoint: ChatEndpoint | EmbeddingEndpoint) -> ProbeResult:
+    provider_code = _provider_code(response, endpoint.api_key)
+    here = on_this_computer(endpoint.base_url)
+    code, hint = _status_hint(part, response.status_code, structured, here=here)
     if provider_code == "Arrearage":
         hint = f"The {part} provider's account is overdue (Arrearage); top it up"
     elif provider_code == "AccessDenied":
         hint = f"Activate the {part} model and check that your account or API key can use it"
-    elif provider_code == "model_not_found":
+    elif provider_code == "model_not_found" and not (here and response.status_code == 404):
         hint = f"The provider does not recognize {_SETTINGS[part]}_MODEL. Check the model name"
-    return _failed(part, code, hint, provider_code)
+    return replace(_failed(part, code, hint, provider_code), here=here)
 
 
 def _status_hint(part: Part, status: int, structured: str, *,
-                 managed: bool = False) -> tuple[str, str]:
+                 here: bool, managed: bool = False) -> tuple[str, str]:
     prefix = _SETTINGS[part]
     if managed:
         prefix = "QUOTEMEM_HOST"
@@ -159,6 +161,9 @@ def _status_hint(part: Part, status: int, structured: str, *,
         return "http_403", f"Check that your account or API key can use {prefix}_MODEL"
     if status == 404:
         suffix = "/embeddings" if part == "embedding" else "/chat/completions"
+        if here:
+            return "http_404", (f"Check {prefix}_BASE_URL (it ends before {suffix}). "
+                                f"Make sure the model named by {prefix}_MODEL is installed there")
         return "http_404", (f"Check {prefix}_BASE_URL (it ends before {suffix}). "
                             f"If the address is right, check {prefix}_MODEL")
     if status == 407:
@@ -238,6 +243,9 @@ def _unreached(part: Part, address: str, error: httpx.HTTPError, hint: str = "",
     setting = "QUOTEMEM_HOST_BASE_URL" if managed else f"{_SETTINGS[part]}_BASE_URL"
     if cause := _CONNECTION_HINTS.get(result.told or ""):
         return replace(result, hint=cause.format(setting=setting))
+    if result.here and isinstance(error, httpx.ReadTimeout):
+        return replace(result, hint="The model on this computer may still be loading. "
+                       f"Try again shortly. If it still does not answer, check {setting}")
     extra = "" if result.here else ", the network and any proxy settings"
     return replace(result, hint=f"Check {setting}{extra}")
 
@@ -267,7 +275,7 @@ def probe_embedding(client: httpx.Client, routes: ProviderRoutes) -> ProbeResult
     except httpx.HTTPError as error:
         return _embedding_unreached(routes, error)
     if not response.is_success:
-        return _refused("embedding", response, "", routes.embedding.api_key)
+        return _refused("embedding", response, "", routes.embedding)
     try:
         raw = cast(dict[str, Any], response.json())
         vector = cast(object, cast(list[Any], raw["data"])[0]["embedding"])
@@ -327,9 +335,11 @@ def probe_chat(client: httpx.Client, routes: ProviderRoutes, *, judge: bool = Fa
                           managed=endpoint.managed)
     if not response.is_success:
         if endpoint.managed:
-            code, hint = _status_hint("chat", response.status_code, structured, managed=True)
-            return ProbeResult(False, "chat", code, hint)
-        return _refused(part, response, structured, endpoint.api_key)
+            here = on_this_computer(endpoint.base_url)
+            code, hint = _status_hint("chat", response.status_code, structured, here=here,
+                                      managed=True)
+            return ProbeResult(False, "chat", code, hint, here=here)
+        return _refused(part, response, structured, endpoint)
     try:
         raw = cast(dict[str, Any], response.json())
         content = cast(str, cast(list[Any], raw["choices"])[0]["message"]["content"])
@@ -362,7 +372,7 @@ def probe_providers(client: httpx.Client, routes: ProviderRoutes) -> ProbeResult
                                f"Embedding calibration failed. {error}. Choose an embedding "
                                "model that supports English and Chinese.")
         except httpx.HTTPStatusError as error:
-            refused = _refused("embedding", error.response, "", routes.embedding.api_key)
+            refused = _refused("embedding", error.response, "", routes.embedding)
             return refused if refused.code != "http_400" else replace(
                 refused, hint="Check the provider and batch limit for embedding calibration")
         except httpx.HTTPError as error:

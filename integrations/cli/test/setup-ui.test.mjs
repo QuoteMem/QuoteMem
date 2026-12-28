@@ -1049,7 +1049,8 @@ test('specific provider remedies follow the language on check and start', async 
   for (const [told, code, en, zh] of [
     ['model_pattern', 'model_mismatch', /pattern.*build-/, /正则.*build-/],
     ['unknown_model', 'http_404', /model name/, /模型名称/],
-    ['not_found', 'http_404', /address/, /地址/],
+    ['not_found', 'http_404', /address.*installed/, /地址.*安装/],
+    ['program_slow', 'ReadTimeout', /loading.*Try again/, /加载.*再试/],
     ['lookup_failed', 'ConnectError', /host name/, /主机名/],
     ['connection_refused', 'ConnectError', /port/, /端口/],
     ['vector_too_long', 'dimension_mismatch', /shorter/, /更短/],
