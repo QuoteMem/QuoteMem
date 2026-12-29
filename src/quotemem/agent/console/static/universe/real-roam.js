@@ -9,7 +9,7 @@ import "./prefs.js";
 import * as THREE from "./three.js";
 import { memoryDate } from "./i18n.js";
 import { createAreaMap } from "./real-map.js";
-import { walkInput } from "./real-input.js";
+import { placeOf, walkInput } from "./real-input.js";
 
 const moves = new Set(["KeyW", "KeyA", "KeyS", "KeyD", "ArrowUp", "ArrowLeft", "ArrowDown", "ArrowRight"]);
 const MIN_PITCH = 0.04, MAX_PITCH = 1.12;
@@ -420,21 +420,22 @@ export function createRoam(container, stage, world, t, enter, leave, mode, settl
   }
   function down(ev) {
     if (ev.key === "Tab") { pointed = null; }
-    if (!active || ev.isComposing || ev.ctrlKey || ev.altKey || ev.metaKey ||
+    if (!active || ev.ctrlKey || ev.altKey || ev.metaKey ||
         ev.target.isContentEditable || ev.target.closest?.("input, textarea, select, [role=textbox], [role=dialog]")) { return; }
-    if (ev.code === "Space" || ev.key === " ") {
+    const place = placeOf(ev);
+    if (place === "Space") {
       if (ev.target.closest?.("button") && ev.target !== pointed) { return; }
       if (!ev.repeat && !hud.engaged) { input.leap(); }
     }
-    else if (map && ev.code === "KeyM") { if (!ev.repeat) { map.toggle(); } }
-    else if (ev.key === "Escape" || ev.code === "KeyE") {
+    else if (map && place === "KeyM") { if (!ev.repeat) { map.toggle(); } }
+    else if (place === "Escape" || place === "KeyE") {
       if (!ev.repeat) {
-        if (ev.key === "Escape") { exit(true); }
+        if (place === "Escape") { exit(true); }
         else { hud.use(); }
       }
     }
-    else if (moves.has(ev.code)) { input.keys.add(ev.code); }
-    else if (ev.key === "Shift") { input.keys.add(ev.code); return; }
+    else if (moves.has(place)) { input.press(ev); }
+    else if (ev.key === "Shift") { input.press(ev); return; }
     else { return; }
     ev.preventDefault();
     ev.stopPropagation();
@@ -492,7 +493,7 @@ export function createRoam(container, stage, world, t, enter, leave, mode, settl
     if (ev.target !== pointed) { pointed = null; }
   }, opt);
   window.addEventListener("keydown", down, opt);
-  window.addEventListener("keyup", (ev) => input.keys.delete(ev.code), opt);
+  window.addEventListener("keyup", input.lift, opt);
   for (const event of ["blur", "resize", "orientationchange"]) {
     window.addEventListener(event, clear, { signal: events.signal });
   }

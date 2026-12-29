@@ -50,7 +50,12 @@ heavenbase-0.1.2.3-py3-none-any.whl with SHA-256
 QuoteMem modifies heavenbase/database/engine.py and heavenbase/utils/files.py
 to support long Windows paths in SQLite and file URIs, and
 heavenbase/workspace/catalog/audit.py to read and report a Catalog audit page
-by page. The dist-info folder holds only the metadata headers and the licence. The copyright and
+by page. In heavenbase/backends/sql/base.py it consumes private query results
+directly. In heavenbase/backends/sql/strategies/sparse_gram.py it reads only
+indexed fields when checking postings. The cursor in heavenbase/database/response.py
+reads mappings directly. In heavenbase/utils/serialize.py plain JSON without
+possible type tags needs no further decoding.
+The dist-info folder holds only the metadata headers and the licence. The copyright and
 permission notice are in
 src/quotemem/_vendor/heavenbase-0.1.2.3.dist-info/licenses/LICENSE.
 

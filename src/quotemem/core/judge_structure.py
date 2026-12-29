@@ -1001,6 +1001,12 @@ def settle_tombstone(verdict: str, *, bounded: bool) -> str:
     return "other" if bounded and verdict in ("restates", "told_again") else verdict
 
 
+def recurring_schedule(text: str | None) -> str | None:
+    """Return the recurring time phrase in a statement or time field."""
+    match = _RECURRENCE.search(text) if text else None
+    return match.group() if match else None
+
+
 def habit_episode(statement: str, time_text: str | None, tombstone: str, *,
                   tombstone_time_text: str | None, tombstone_ended: bool) -> bool:
     """Whether a member places a tombstone's recurring habit in a bounded past period (rule 8).
@@ -1034,15 +1040,14 @@ def habit_episode(statement: str, time_text: str | None, tombstone: str, *,
         return False
     if _PERIOD.search(time_text) is None and _PAST_SPAN.search(time_text) is None:
         return False
-    schedule = _RECURRENCE.search(tombstone) or (
-        _RECURRENCE.search(tombstone_time_text) if tombstone_time_text else None)
-    if schedule is None or _RECURRENCE.search(statement) or _RECURRENCE.search(time_text):
+    schedule = recurring_schedule(tombstone) or recurring_schedule(tombstone_time_text)
+    if not schedule or recurring_schedule(statement) or recurring_schedule(time_text):
         return False
     words, said = _tokens(statement), _tokens(tombstone)
     if (_negations(words) or _negations(said) or _CONTINUING & set(words)
             or _PAST_MARKERS & set(said)):
         return False
-    habit = _topic(tombstone) - _content(_tokens(schedule.group(0)))
+    habit = _topic(tombstone) - _content(_tokens(schedule))
     return bool(habit & _topic(statement))
 
 

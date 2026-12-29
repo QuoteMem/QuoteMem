@@ -103,8 +103,9 @@ token only to the chat gateway. Omit it for a gateway without authentication.
 The service's own listener token is separate.
 
 Any of these `QUOTEMEM_HOST_*` settings selects this mode, even an empty
-variable. Unset them all to leave host mode. Supply both the loopback
-URL (`127.0.0.1`, `::1` or `localhost`) and the exact chat alias. The judge uses
+variable. If either required setting is missing, the error lists the
+variables that selected host mode. Unset them all to leave it. Supply both
+the loopback URL (`127.0.0.1`, `::1` or `localhost`) and the exact chat alias. The judge uses
 the same connection. QuoteMem ignores other chat and judge connection settings,
 provider credentials and proxy variables. Change providers by restarting from
 the host. The usual structured output and reasoning options apply. If the
@@ -631,6 +632,8 @@ form of a reply). They are given, chosen and saved together: a choice in the con
 part, and a start whose variables name other models than the last start replaces all of it.
 
 The console hides recognized credentials in model names, addresses and reply patterns.
+It also hides a key that fills a path component or query value if the settings
+still hold that key, even in a model choice the start overrode.
 Leaving a hidden field alone keeps its original value. To change it, enter the full new
 value. A key in a model name can go only to an address you gave that key for.
 
@@ -667,6 +670,13 @@ not, so a cap set at noon knows the morning. When a cap is reached, new messages
 next day, or until you raise or lift the cap: the plugins ask again about every minute. A start
 on such a day still checks its models with a few calls, so that Search can serve; they are
 counted. `none` lifts a cap that the start gives, until a start gives another one.
+
+If QuoteMem cannot read the day's totals in `spend.json`, it treats each
+cap as reached. Search and startup checks still work. Status shows
+`totals_incomplete` and counts only the work since this start. QuoteMem
+leaves the file alone until the next UTC day. Leave the service running
+through midnight so it can start a new record on the next call. Restarting
+with an unreadable record pauses capped work again.
 
 If an extraction finishes while a request or name check is still running,
 QuoteMem saves the reply after a second of waiting. A restart can reuse
@@ -747,16 +757,20 @@ such as `["password", "hunter2210"]`.
 These forms need at least eight characters starting with an English letter. They
 need three digits in a row, or two if there is a capital letter. A numbered label
 such as `password2` stays readable.
+A value of that form or a quoted password can come first in a sentence
+such as "Meadow719 is my password." In "I changed my password from
+Puddle62 to Maple729" both values are hidden.
 A password between tags can be a plain word. With a quoted name such as `"db_password"`,
 a plain word needs at least eight characters and must not repeat the label.
 A password column in a table applies to the rows of the same width below it. With a line
 of dashes below the headings, even a plain word in that column counts. Without it, a
 value needs the same mix of letters and digits as in a pair. An unquoted field name
-in brackets such as `[password]` stays readable. A separator inside a quoted cell
-or a cell that runs over two lines can prevent a match.
+in brackets such as `[password]` stays readable. A CSV cell in double quotes can
+contain commas, spaces and doubled quotes. A row must fit on one line.
 
 In a setting, a reference such as `${DB_PASSWORD}` or a call such as
 `password = vault.read("db")` gives no password, even at the end of a sentence.
+A call can contain another call, as in `password = config.read(load())`.
 A quoted literal does. In `password: str = "orchid"` the password is `orchid`.
 A full stop after a password on its own line stays visible. Inside a quoted value,
 a pair or a tag the stop belongs to the value. A password can end in `!` or `?`.
@@ -780,7 +794,8 @@ number with its leading 1 (`1-800-555-0199`), or an 11-digit mainland China mobi
 a bare run of digits, or a group of a longer run of groups such as a card number, is not one.
 With only a space between, a number right behind another is recognized when it begins with
 `+` or an area code in parentheses. Two numbers in the form `212-555-0123 415-555-0189`
-also count, with dots or hyphens between the groups of digits.
+also count, with dots or hyphens between the groups of digits. Either can
+have a leading-zero area code followed by seven or eight digits.
 A Search query has recognized secrets, email addresses and phone numbers hidden before the service
 runs it or stores it, and so has a request to forget. Only a value that your messages or
 memories saved earlier still hold stays in the request while the forget runs, so that it can
@@ -794,8 +809,8 @@ message can be read like the message:
   privacy data before hides the value in such a memory.
 - Words that say a value in another way. "dana at mail dot example dot org" and a number
   told in two pieces stay in the message.
-- The other value of a sentence that holds two: of "I changed my password from … to …" only the
-  new one is replaced, and of "the password is not …, it is …" neither.
+- The old password in a change when it is a plain word. A correction such
+  as "the password is not …, it is …" can leave both values visible.
 - A value in an unusual format, and what stands in a photo.
 
 Keep such values out of the chats you save.
@@ -805,11 +820,12 @@ can write the address itself. The memory is then stored with `[redacted email]` 
 its statement, keywords, descriptions and names; nobody is called by an address. The setting
 counts that was in force when the message arrived, also after a restart, a change of the
 setting and a rebuild: a message that arrived under `keep` gets its memory as the model wrote
-it. These stay as the model wrote them:
+it. A password in quotation marks in the reply or an earlier memory the model
+saw can identify even an ordinary word. These stay as the model wrote them:
 
-- A word after "password is" that no message gives as the password, with a label or in single
-  letters: "the password is rejected" says none. So a password that is an ordinary word stays
-  readable when a message tells it only in a riddle.
+- A word after "password is" without that evidence or a message giving the password
+  with a label or in single letters. "The password is rejected" gives no password.
+  An unquoted answer to a riddle can stay readable.
 - A value that the quoted message still shows, like the Wi-Fi password above, also a number
   that the model writes without its spaces.
 - What the rule does not recognize. In a sentence without its label, a password that is an
@@ -850,6 +866,7 @@ new preview. To remove stored values, choose one of these options.
 
 A plugin masks saved turns and recent messages. When it learns that the
 local service has switched to Off, it cleans the messages it still holds.
+A late reply to an earlier plugin request cannot turn Keep back on.
 A batch that may have reached the service stays as sent until it answers.
 A plugin checks each message alone. Only the service can recognize a label
 in one message and its value in the next. With Privacy data off, the plugin also

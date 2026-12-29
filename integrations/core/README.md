@@ -404,10 +404,11 @@ it queues those turns exactly as `sweep()` does, and sends them. A turn
 written meanwhile moves the time. The flusher checks each owner's current
 idle settings when it wakes. It exits when no chats or retries are waiting.
 An hour past the idle interval, it hands a busy chat to a new flusher
-when it would next sleep. An active send can finish first. Separate
-version folders can keep the previous sender in use. One flusher waits per
-service and credential (token and auth mode) in a state folder, for all its
-owners (each OpenClaw channel sender is one): it holds
+when it would next sleep. An active send can finish first. When a hook
+starts a sender from a new installation, the old waiter leaves that
+owner to it at the next wake. The queue still has one sender at a time.
+Each installation waits once per service and credential in a state folder
+for all its owners (each OpenClaw channel sender is one). It holds
 `idle/<hash>.lock`, which the hook takes for it before the start, so hooks
 at once start one. It saves each owner's chats with that owner's own
 settings, read from `owners/<owner>/owner.json`, which only the hooks write
@@ -480,7 +481,9 @@ on; the adapter decides what counts as a subagent.
 
 Before saving words, `HookMemory` asks the local service for its privacy
 setting (`/agent/status`). If it gets no answer, it uses the last setting
-it saw, or Off if it has never seen one.
+it saw, or Off if it has never seen one. The hook lists its state
+folder before the first request. Another plugin that hears Off can then
+cancel a pending Keep response, even the first one in a new folder.
 
 With privacy data off, `redactText` masks recognized values in captured turns.
 It replaces passwords, keys and tokens, ID and card numbers with
@@ -518,7 +521,8 @@ A service on this computer that keeps privacy data
 (`redactFor`) what it captures, keeps, recalls and sends to forget, no longer
 holds recent messages back for a credential, and sends
 `x-quotemem-secrets: kept` with `x-quotemem-value-salt` on its requests. An
-answer without the header cancels pending Keep writes and moves the
+answer without the header cancels Keep requests already in flight,
+including the first one from a new owner. It moves the
 permission to a separate cleanup file. The plugin redacts new writes
 immediately. It checks the other owners of this service on every Off
 response. A busy file stays listed for another attempt, even if its writer
@@ -843,12 +847,16 @@ computer where the agent ran. `npx quotemem start` wakes senders for
 the current user and store. Run `npx quotemem doctor` to see which jobs
 still need their original sender, credentials or settings.
 
+A prompt check and the jobs it creates share one queue position. Earlier messages
+go first, then the forgets in the order the service gave them.
+
 | Path | Content |
 |---|---|
-| `queue/<stamp>-<pid>-<seq>-<owner>-<key>.json` | One job (a batch, a forget or a check for forget requests), written atomically and sorted by name |
+| `queue/<order>-0-000000-<owner>-<key>.json` | One job in delivery order |
+| `owners/<owner>/delivery` | Last delivery number and most recent removal. |
 | `owners/<owner>/state.json` | When this owner's writes are paused after a refused token; when a batch was last stored; when the service last read a request to forget in a batch it stored (`chatForgetAt`) |
 | `owners/<owner>/flusher.lock` | This owner's one running flusher (host, boot time, pid), refreshed every 10 s |
-| `idle/<hash>.lock` | The one flusher that waits for the idle chats of one service and credential (host, boot time, pid), refreshed at each wake |
+| `idle/<hash>.lock` | Waiter for an installation, service and credential |
 | `owners/<owner>/owner.json` | An owner whose idle chats that flusher saves: its user, its settings without the token, and a hash of its credential |
 | `state.key` | A random key of the state folder (0600): hashes of a token kept in the folder, and of a message that holds privacy data, are HMACs under it |
 | `forgotten/<owner>.time.json` | Latest forget time for recent recall. No request text. |
@@ -891,6 +899,11 @@ it finds with another.
   owner (default 10,000). The oldest go first. Batches being sent or already
   accepted and forget jobs do not count. While stopped, hooks also trim
   unsent batches to 64 MiB and 30 days and note any loss for the next notice.
+- The sender records the start of a retry delay and the computer's uptime.
+  Setting the clock back on the same computer does not extend the wait.
+  Where available, the system boot identifier also distinguishes a clock
+  adjustment from a restart. A gateway retires its own advice at process
+  exit even when it receives no shutdown event.
 - A stale lock is broken by renaming it aside. A lock is stale when its owner
   is gone (another boot, a dead pid, a pid that a later process got), or
   when a file from another host has not been written for hours. A lock
@@ -967,6 +980,9 @@ it finds with another.
   answers `202 {"status":"pending"}` once the batch is durably saved and
   completes it by itself; an older one ignores the header and answers `200`
   when the batch is stored, as before.
+- A 429 also counts as saved when `X-QuoteMem-Accepted-Messages` matches
+  the entire nonblank batch. A partial or missing count leaves the batch
+  in place for another attempt with the same ID.
 - An acknowledged batch stays in the queue, marked `accepted`. The flusher
   sends the identical request again (same request id, same body) to read its
   state: after the service's Retry-After when the `202` carries one, else

@@ -237,7 +237,12 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from quotemem.adapters.http.auth import HTTPCredentials
 from quotemem.adapters.http.errors import public_error
-from quotemem.adapters.http.models import AFTER_WRITE_SCOPE, ARRIVED_SCOPE, parse_add_body
+from quotemem.adapters.http.models import (
+    AFTER_WRITE_SCOPE,
+    ARRIVED_SCOPE,
+    parse_add_body,
+    sole_prompt,
+)
 from quotemem.agent import privacy_projection, secret_reads
 from quotemem.agent.address import address_proof
 from quotemem.agent.console.clients import (
@@ -1207,8 +1212,8 @@ async def _respond(
 
 
 _DEFERRED: Final[Mapping[str, str]] = {
-    REFUSAL_CODE: "The daily provider spend cap is reached. This can be done after the reset, or "
-                  "once the cap is raised",
+    REFUSAL_CODE: "The daily provider cap is reached. Check today's totals in Settings. "
+                  "This can be done after the reset or when the cap allows it",
     "provider_unavailable": "The model provider refuses every request for now",
 }
 """The message of an answer that says when what refused the request ends, by its code."""
@@ -2898,6 +2903,33 @@ class AgentGateway:
         store = self.store
         return store if store is not None and self.inner is not None and store.open else None
 
+    async def _watch(self, scope: Scope) -> dict[str, object]:
+        """A local hook can record an earlier write for its next prompt."""
+        store = self._open_store()
+        if (store is not None and secret_reads.header(scope, b"x-quotemem-watch") == b"1"
+                and _from_this_computer(scope) and now_ms() > (shown := computer_ms())):
+            try:
+                proof = await asyncio.to_thread(store.note_order, shown)
+            except QuoteMemError:
+                return {}
+            if proof is not None and proof[0] > shown:
+                return {"after_write": proof}
+        return {}
+
+    def _after_write(self, body: bytes, header: bytes) -> int | None:
+        """Check the original Add before another tool's deliveries are removed."""
+        store = self._open_store()
+        if store is None or len(header) > 256:
+            return None
+        try:
+            proof = json.loads(header)
+            prompt = sole_prompt(parse_add_body(body))
+        except (ValueError, QuoteMemError):
+            return None
+        if prompt is None or prompt.timestamp is None:
+            return None
+        return store.witnessed_write(proof, prompt.timestamp)
+
     async def _mark(self, user_id: str) -> tuple[int, int, int] | None:
         """The user's forget mark (``AgentStore.forget_mark``); None when unknown."""
         store = self._open_store()
@@ -3210,7 +3242,7 @@ class AgentGateway:
                 # A host starting its tool server needs only the privacy header.
                 # Avoid queuing the history check behind a full store inventory.
                 if secret_reads.header(scope, b"x-quotemem-status") == b"headers":
-                    await _respond(send, 200, {})
+                    await _respond(send, 200, await self._watch(scope))
                 else:
                     await _respond(send, 200, await self.status_document())
             else:
@@ -3353,11 +3385,14 @@ class AgentGateway:
         scope = {**scope, "path": path, "raw_path": path.encode("ascii")}
         # Normalized off the event loop, a user's Adds still reach the store in the order
         # they were received (`_Arrivals`).
+        watch = (secret_reads.header(scope, b"x-quotemem-after-write")
+                 if complete and path == "/add" and AFTER_WRITE_SCOPE not in scope else None)
         arrival = (self._arrivals.arrive(_user_of(body, self.default_user_id))
                    if complete and path == "/add" and (
-                       rules.by_value or declared or self._arrivals.last) else None)
+                       rules.by_value or declared or watch or self._arrivals.last) else None)
         shielded = False
         admission: Admission | None = None
+        received: Sequence[tuple[str, str]] = ()
         utterances = self.utterances
         sent = body
         try:
@@ -3366,6 +3401,10 @@ class AgentGateway:
                 if path == "/add" and rules.by_value:
                     rules = await self._first_rules(body, rules)
                 try:
+                    if watch and not imported and _from_this_computer(scope):
+                        bound = await asyncio.to_thread(self._after_write, body, watch)
+                        if bound is not None:
+                            scope[AFTER_WRITE_SCOPE] = bound
                     if rules.by_value or declared or path in _HIDDEN_QUERIES:
                         body, received = await asyncio.to_thread(
                             self._normalized, path, body, record, rules, imported=imported)
@@ -3472,7 +3511,10 @@ class AgentGateway:
                 answered = cast(int, message["status"])
                 # A plugin may discard its only copy on receipt. Include replays:
                 # the previous reply may have failed at the flush itself.
-                if (self.store is not None and answered in (200, 202)
+                # The Writer can confirm all turns while completion still needs a retry.
+                saved = path == "/add" and answered == 429 and _accepted_retry(
+                    message, admission, received)
+                if (self.store is not None and (saved or answered in (200, 202))
                         and (path == "/add" or path in _FORGET_CONFIRMS)):
                     await _finished(asyncio.to_thread(self.store.flush_log))
                 status.append(answered)
@@ -3481,7 +3523,7 @@ class AgentGateway:
                 # before it leaves, so a client never holds an answer they lack.
                 settled = True
                 await _finished(self._answered(admission, utterances, sources, request,
-                                               record, scope, answered))
+                                               record, scope, 202 if saved else answered))
             await send(message)
 
         # A resend of an Add acknowledged 202 is already counted in flight.
@@ -4333,6 +4375,23 @@ def _forget_note(status: int, body: bytes) -> bytes | None:
     else:
         progress = b"The request is incomplete. Some matches may remain."
     return progress + b" Prepare the same request again to see what remains before confirming."
+
+
+def _accepted_retry(message: Message, admission: Admission | None,
+                    received: Sequence[tuple[str, str]]) -> bool:
+    """Count nonblank messages from every tool once the Writer confirms this Add."""
+    headers = cast(list[tuple[bytes, bytes]], message.get("headers", []))
+    name = b"x-quotemem-accepted-messages"
+    for index, (key, value) in enumerate(headers):
+        if key.lower() != name:
+            continue
+        nonblank = {i for i, (_, text) in enumerate(received) if text.strip()}
+        forwarded = nonblank if admission is None else nonblank.intersection(admission.kept)
+        if not forwarded or value != str(len(forwarded)).encode():
+            return False
+        headers[index] = key, str(len(nonblank)).encode()
+        return True
+    return False
 
 
 def _adapt(

@@ -634,11 +634,7 @@ class AdmittedFact:
         names.update(row.name for entry in context.catalog.entries if entry.entity_id in existing
                      for row in entry.names)
         written = tuple(sorted(name for name in names if exact_name_spans(name, self.statement)))
-        rest = _prose(self.statement, written)
-        if not rest or any(unicodedata.name(c, "").startswith("LATIN ") for c in rest):
-            return None
-        # An imported speaker can be known only by a display label. Protect it
-        # in an already needed translation without declaring it a person's name.
+        # An imported speaker's display label is a name for this translation only.
         primary = self.anchors[0]
         if (primary.kind == "new" and primary.entity_type == "person" and not primary.name
                 and primary.descriptor not in written and len(self.spans) == 1
@@ -651,7 +647,11 @@ class AdmittedFact:
                         and speaker_label(who.speaker) == primary.descriptor
                         and source.rendered_bytes(
                             span.evidence_id, span.byte_start, span.byte_end) is not None):
-                    return tuple(sorted((*written, primary.descriptor)))
+                    written = tuple(sorted((*written, primary.descriptor)))
+                    break
+        rest = _prose(self.statement, written)
+        if not rest or any(unicodedata.name(c, "").startswith("LATIN ") for c in rest):
+            return None
         return written
 
     def translated(self, text: str, names: Sequence[str]) -> AdmittedFact | None:

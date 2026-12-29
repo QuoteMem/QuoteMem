@@ -42,7 +42,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Final, Literal
 
-from quotemem.core.statement import canonical_statement, token_seq
+from quotemem.core.statement import CARDINALS, canonical_statement, token_seq
 
 Aspect = Literal["colour", "breed", "age", "workplace", "place"]
 """What a detail request asks: the colour or the breed of a thing of the user's, the age of a
@@ -397,17 +397,12 @@ def _thing_words(thing: str | None) -> tuple[tuple[str, ...], tuple[str, ...]]:
     return (), ()
 
 
-_EN_NUMBERS: Final = ("zero", "one", "two", "three", "four", "five", "six", "seven", "eight",
-                      "nine", "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen",
-                      "sixteen", "seventeen", "eighteen", "nineteen")
-_EN_TENS: Final = ("", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty",
-                   "ninety")
 _ZH_DIGITS: Final = "零一二三四五六七八九"
 
 
-_EN_NUMBER: Final = (r"(?:\d{1,3}|(?:twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)"
-                     r"(?:-(?:one|two|three|four|five|six|seven|eight|nine))?|"
-                     + "|".join(sorted(_EN_NUMBERS[1:], key=len, reverse=True)) + ")")
+_EN_NUMBER: Final = (r"(?:\d{1,3}|"
+                     + "|".join(sorted((k for k, v in CARDINALS.items() if v),
+                                       key=len, reverse=True)) + ")")
 _UNIT: Final = r"(?:year|month|week)s?"
 _EN_AGES: Final = (
     re.compile(rf"(?<![\w-])(?P<number>{_EN_NUMBER})[- ](?P<unit>{_UNIT})[- ]old(?![\w-])",
@@ -428,7 +423,8 @@ _EN_ORDINALS: Final = ("first", "second", "third", "fourth", "fifth", "sixth", "
                        "nineteenth", "twentieth")
 _AGE_LIKE: Final = re.compile(
     r"\d|(?<![A-Za-z])(?:" + "|".join(sorted(
-        (*_EN_NUMBERS, *_EN_TENS[2:], *_EN_ORDINALS, "half", "dozen", "yrs?", "y/o", "yo",
+        (*(word for word in CARDINALS if "-" not in word), *_EN_ORDINALS,
+         "half", "dozen", "yrs?", "y/o", "yo",
          "teens?", "toddler", "newborn"), key=len, reverse=True))
     + r"|(?:twent|thirt|fort|fift|sixt|sevent|eight|ninet)ieth)(?![A-Za-z])"
     r"|[零二两三四五六七八九十百半]|岁|个月|周大|满月|生日|属[鼠牛虎兔龙蛇马羊猴鸡狗猪]",
@@ -449,11 +445,8 @@ def _number(text: str) -> int | None:
     folded = text.casefold()
     if folded.isdigit():
         return int(folded)
-    if folded in _EN_NUMBERS:
-        return _EN_NUMBERS.index(folded)
-    tens, _, ones = folded.partition("-")
-    if tens in _EN_TENS[2:] and (not ones or ones in _EN_NUMBERS[1:10]):
-        return _EN_TENS.index(tens) * 10 + (_EN_NUMBERS.index(ones) if ones else 0)
+    if folded in CARDINALS:
+        return CARDINALS[folded]
     if text and all(char in _ZH_DIGITS + "两十" for char in text):
         value = text.replace("两", "二")
         if "十" not in value:
@@ -472,8 +465,10 @@ def choice_number(word: str) -> int | None:
         word = word.removeprefix("#")
     if len(word) == 1 and word.isdecimal():
         return int(word)
+    if (value := CARDINALS.get(word)) is not None and 1 <= value <= 5:
+        return value
     return next((n for n in range(1, 6)
-                 if word in (_EN_NUMBERS[n], _EN_ORDINALS[n - 1], _ZH_DIGITS[n])), None)
+                 if word in (_EN_ORDINALS[n - 1], _ZH_DIGITS[n])), None)
 
 
 def _age_matches(text: str) -> list[tuple[int, int, int, bool]]:

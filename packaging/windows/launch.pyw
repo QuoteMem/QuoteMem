@@ -58,6 +58,7 @@ import sys
 import time
 import traceback
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO, cast
@@ -78,7 +79,11 @@ ENDED_BY_SIGNAL = 128
 # Bound repeated crashes of the client, independently of how long a live start takes.
 START_ATTEMPTS = 3
 POLL_S = 0.5
-COMMANDS = ("launch", "signin", "setup", "open", "start", "stop", "remove", "uninstall")
+COMMANDS = {
+    "launch": "启动 QuoteMem", "signin": "登录时启动 QuoteMem", "setup": "打开设置页面",
+    "open": "打开控制台", "start": "启动记忆服务", "stop": "停止记忆服务",
+    "remove": "卸载 QuoteMem", "uninstall": "卸载 QuoteMem",
+}
 # Other spellings of a command.
 ALIASES = {"autostart": "signin"}
 # Apps whose entry `quotemem install <tool> --write` rewrites for a moved QuoteMem folder.
@@ -87,7 +92,7 @@ LOG_MAX_BYTES = 256 * 1024
 # FILE_GENERIC_WRITE without FILE_WRITE_DATA: the handle only appends (append_only_fd).
 APPEND_ONLY = 0x120116 & ~0x2
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-USAGE = ("usage: QuoteMem.exe [--setup | --open | --start | --stop | signin | --remove | "
+USAGE = ("用法 / usage: QuoteMem.exe [--setup | --open | --start | --stop | signin | --remove | "
          "--uninstall]")
 
 Node = Callable[[Sequence[str]], int]
@@ -262,6 +267,7 @@ def take_over(layout: Layout, read_run: ReadRun, node: Node) -> list[str]:
             code = node(["stop", f"--runtime={python}"])
             if code != 0:
                 raise RuntimeError(
+                    "旧版 QuoteMem 仍在运行。请关闭 QuoteMem 和已连接的助手窗口，然后重试。\n\n"
                     f"The older QuoteMem at {folder} is still open. "
                     "Close QuoteMem and its connected agent windows, then try again."
                 )
@@ -313,7 +319,8 @@ def said(log: Path) -> str:
 
 
 def failure_text(step: str, code: int, log: Path) -> str:
-    return (f"QuoteMem 未能完成“{step}”（退出码 {code}）。详情见：\n"
+    action = COMMANDS[step.partition(" ")[0]]
+    return (f"QuoteMem 未能{action}（退出码 {code}）。详情见：\n"
             f"QuoteMem could not {step} (exit code {code}). Details:\n{log}{said(log)}")
 
 
@@ -540,8 +547,8 @@ def has_desktop() -> bool:
 
 def message_box(log: Path) -> Tell:
     def tell(text: str, error: bool) -> None:
-        with appending(log) as out:
-            out.write(f"-- {'error' if error else 'note'}: {text}\n".encode())
+        with suppress(OSError):
+            note(log, f"{'error' if error else 'note'}: {text}")
         if has_desktop():
             import ctypes  # noqa: PLC0415 - Windows only
 
@@ -571,18 +578,25 @@ def question_box(log: Path) -> Ask:
 
 def main(argv: Sequence[str]) -> int:
     layout = Layout(root=Path(__file__).resolve().parent, home=Path.home())
-    layout.data.mkdir(parents=True, exist_ok=True)
     log = layout.data / "launch.log"
     _cut(log)
     tell = message_box(log)
-    with appending(log) as out:
-        out.write(f"\n== {time.strftime('%Y-%m-%d %H:%M:%S')} QuoteMem.exe {' '.join(argv)} "
-                  f"({layout.root})\n".encode())
     try:
         command = parse_args(argv)
     except ValueError as exc:
         tell(str(exc), True)
         return 2
+    try:
+        layout.data.mkdir(parents=True, exist_ok=True)
+        with appending(log) as out:
+            out.write(f"\n== {time.strftime('%Y-%m-%d %H:%M:%S')} QuoteMem.exe {' '.join(argv)} "
+                      f"({layout.root})\n".encode())
+    except OSError:
+        if command != "signin":
+            tell("无法写入启动日志。请检查文件夹的写入权限和剩余磁盘空间。\n\n"
+                 "QuoteMem cannot write the launch log. Check folder permissions and free "
+                 f"disk space.\n{log}", True)
+        return COULD_NOT
     if not layout.node.is_file() or not layout.cli.is_file():
         tell("QuoteMem 文件夹不完整，请重新解压整个压缩包。\n"
              f"The QuoteMem folder is incomplete; unzip the whole download again.\n{layout.root}",
@@ -594,7 +608,7 @@ def main(argv: Sequence[str]) -> int:
             uninstall=lambda: run_node(layout, ["uninstall", "--json"], capture=True),
         )
     except Exception:  # noqa: BLE001 - pythonw has nowhere else to report it
-        with appending(log) as out:
+        with suppress(OSError), appending(log) as out:
             out.write(traceback.format_exc().encode())
         tell(failure_text(command, COULD_NOT, log), True)
         return COULD_NOT

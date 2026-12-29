@@ -103,8 +103,8 @@ IS_SET: Final = "set"
 """What stands for the value of a key or a token, and in the log for a text somebody wrote."""
 _PART: Final = re.compile(r"([/\\])")
 """What stands between the parts of a path or an address."""
-_INSIDE: Final = r"[^\s/\\]"
-"""A character of such a part."""
+_INSIDE: Final = r"[^\s/\\?#&]"
+"""A character inside a path component or query field."""
 _RANDOM: Final = re.compile(r"(?=[a-z]*[0-9])(?=[0-9]*[a-z])[a-z0-9]{24,}", re.IGNORECASE)
 """Letters and digits without a break, as many as the service's own token has at least. No prose
 stands in a setting, so fewer of them count here than in a message."""
@@ -116,7 +116,7 @@ def without_keys(text: str, *keys: str) -> str:
     """``text`` with a mark in place of each of ``keys`` that stands in it as a word or as a
     part of a path or an address. A short key inside another word is that word."""
     known = sorted({re.escape(key) for key in keys if key}, key=len, reverse=True)
-    return re.sub(f"(?<!{_INSIDE})(?:{'|'.join(known)})(?!{_INSIDE})", MARKS["secret"],
+    return re.sub(f"(?:(?<!{_INSIDE})|(?<==))(?:{'|'.join(known)})(?!{_INSIDE})", MARKS["secret"],
                   text) if known else text
 
 
@@ -222,13 +222,22 @@ class Snapshot:
             return IS_SET
         return self.marked(value) if setting.free else value
 
+    def secret_values(self) -> set[str]:
+        """Keys to protect in displayed and forwarded fields, including other model choices."""
+        keys = {held.value for name, held in self.values.items() if TABLE[name].secret}
+        if models := self.values.get(MODELS):
+            for choice in (models.start_value, models.replaced, models.set_aside, models.last_run):
+                if choice:
+                    keys.update(part for name, part in parts_of(choice).items()
+                                if name in PARTS and TABLE[name].secret)
+        return keys
+
     def marked(self, text: str) -> str:
         """``text`` with a mark in place of each credential in it, for a key can stand in the
         line of another setting: a key of these settings, what the rule of privacy data takes
         for one, or a long random word. Each part of a path or an address is read on its own,
         for a long path is no random word."""
-        text = without_keys(text, *(held.value for name, held in self.values.items()
-                                    if TABLE[name].secret))
+        text = without_keys(text, *self.secret_values())
         return "".join(_RANDOM.sub(MARKS["secret"], privacy_rule.hide(part, ("secret",))[0])
                        for part in _PART.split(text))
 

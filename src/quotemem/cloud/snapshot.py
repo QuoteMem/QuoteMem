@@ -22,8 +22,8 @@ store, checkpoints its log or vacuums it.
 Right after the mutex is released the photos are checked against the store and copied. A
 check at a state after the copied one is good enough for a copy (``prune_copy``), so a commit
 between the two leaves no photo out. They come before the store's own pages, because every
-later check moves their links on with the store. When every photo has caught up with
-a newer quiet generation, the copy takes that generation while it is still current.
+later check moves their links on with the store. A newer quiet generation at the end
+of the check is held until the staged photos say which generation they cover.
 """
 
 from __future__ import annotations
@@ -35,7 +35,7 @@ import os
 import shutil
 import sqlite3
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import closing
+from contextlib import ExitStack, closing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, cast
@@ -251,6 +251,20 @@ def staging_bytes(data_dir: Path) -> int:
                                 if (path := data_dir / name).is_file())
 
 
+@dataclass(frozen=True)
+class _Generation:
+    """The main databases and the metadata read at one commit."""
+
+    seq: int
+    time_ms: int
+    marks: dict[str, tuple[int, int, int]]
+    compacted: int | None
+    scrubbed: int
+    changes: dict[str, list[int] | None]
+    bound: dict[str, object]
+    databases: dict[str, sqlite3.Connection]
+
+
 def take(capture: CloudCapture, *, data_dir: Path, staging: Path,
          add_wait_since_ms: int | None, main_user: str | None = None,
          settle_photos: Callable[[], object] | None = None) -> Snapshot | Waiting:
@@ -271,15 +285,11 @@ def take(capture: CloudCapture, *, data_dir: Path, staging: Path,
     """
     writer = capture.writer
     now = capture.clock_ms()
-    held: list[tuple[str, sqlite3.Connection]] = []
     repair_files: list[str] = []
 
-    def pin() -> tuple[dict[str, tuple[int, int, int]], int, int | None, int,
-                       dict[str, list[int] | None], dict[str, object]]:
+    def pin(at: int) -> _Generation:
         """Hold a quiet generation and its metadata together under the Writer mutex."""
-        for _, previous in held:
-            previous.close()
-        held.clear()
+        databases: dict[str, sqlite3.Connection] = {}
         marks = read_marks(writer)
         seq = cast(int, writer.get_counter("commit_seq"))
         compacted = compacted_at(capture.root)
@@ -289,19 +299,27 @@ def take(capture: CloudCapture, *, data_dir: Path, staging: Path,
         for name in MAIN_DATABASES:
             connection = sqlite3.connect(_uri(data_dir / name), uri=True,
                                          isolation_level=None, check_same_thread=False)
-            held.append((name, connection))
+            databases[name] = readers.enter_context(closing(connection))
             connection.execute("BEGIN")
             connection.execute("SELECT count(*) FROM sqlite_schema").fetchone()
-        return marks, seq, compacted, scrubbed, changes, bound
+        return _Generation(seq, at, marks, compacted, scrubbed, changes, bound, databases)
 
-    try:
+    def newer(expected: int | None = None) -> _Generation | None:
+        with writer.mutex:
+            seq = writer.get_counter("commit_seq")
+            if seq <= first.seq or (expected is not None and seq != expected):
+                return None
+            later = capture.clock_ms()
+            return pin(later) if quiet_reason(writer, capture.deleting, now=later) is None else None
+
+    with ExitStack() as readers:
         with writer.mutex:
             reason = quiet_reason(writer, capture.deleting, now=now)
             forced = reason == "add_open" and add_wait_since_ms is not None \
                 and now - add_wait_since_ms >= QUIET_FORCE_SECONDS * 1000
             if reason is not None and not forced:
                 return Waiting(reason)
-            marks, commit_seq, compacted, scrubbed, changes, bound = pin()
+            first = pin(now)
         needed = staging_bytes(data_dir)
         ensure_private_directory(staging)
         if shutil.disk_usage(staging).free < needed:
@@ -325,27 +343,23 @@ def take(capture: CloudCapture, *, data_dir: Path, staging: Path,
         if settle_photos is not None:
             with contextlib.suppress(OSError, RuntimeError, sqlite3.Error, QuoteMemError):
                 settle_photos()
-            changes[PHOTOS] = _file_change(data_dir / PHOTOS)  # The check is no news to copy.
+            first.changes[PHOTOS] = _file_change(data_dir / PHOTOS)
+        # Saves can advance the store again during the album copy. Hold no album lock.
+        checked = newer() if first.changes[PHOTOS] is not None else None
         photos = stage_side(PHOTOS)
         through = None if photos is None else settled_through(photos)
-        if through is not None and through > commit_seq:
-            # A photo can now name a successor absent from the first snapshot. Never
-            # hold a photo read lock across the backup or wait for a quiet generation.
-            with writer.mutex:
-                later = capture.clock_ms()
-                if writer.get_counter("commit_seq") == through and quiet_reason(
-                        writer, capture.deleting, now=later) is None:
-                    copied = changes[PHOTOS]
-                    marks, commit_seq, compacted, scrubbed, changes, bound = pin()
-                    changes[PHOTOS] = copied
-                    now, reason = later, None
-        for name, connection in held:
+        selected = first
+        if through is not None and through > first.seq:
+            if checked is None or checked.seq != through:
+                checked = newer(through)
+            if checked is not None:
+                selected = checked
+                selected.changes[PHOTOS] = first.changes[PHOTOS]
+                reason = None
+        for name, connection in selected.databases.items():
             files.append(_staged_file(name, stage(name, connection)))
             connection.execute("COMMIT")
-    finally:
-        for _, connection in held:
-            with contextlib.suppress(sqlite3.Error):
-                connection.close()
+    scrubbed = selected.scrubbed
     for name in SIDE_DATABASES:
         staged = photos if name == PHOTOS else stage_side(name)
         if staged is None:
@@ -355,7 +369,7 @@ def take(capture: CloudCapture, *, data_dir: Path, staging: Path,
             # then only photos settled at the marks and at or after the change count read with
             # the store stay in it.
             scrubbed += shred_seq(staged)
-            prune_copy(staged, marks, commit_seq, source=data_dir / name)
+            prune_copy(staged, selected.marks, selected.seq, source=data_dir / name)
         files.append(_staged_file(name, staged))
     identity: dict[str, bytes] = {}
     for name in IDENTITY_FILES:
@@ -363,6 +377,7 @@ def take(capture: CloudCapture, *, data_dir: Path, staging: Path,
         if name in REQUIRED_IDENTITY or path.exists():
             identity[name] = _read_private(path)
     assert {item.path for item in files} <= set(COPIED_FILES)
-    return Snapshot(tuple(files), identity, marks, commit_seq, compacted, scrubbed,
-                    fingerprint(commit_seq, changes), reason is None, bound, now,
+    return Snapshot(tuple(files), identity, selected.marks, selected.seq, selected.compacted,
+                    scrubbed, fingerprint(selected.seq, selected.changes), reason is None,
+                    selected.bound, selected.time_ms,
                     tuple(repair_files))

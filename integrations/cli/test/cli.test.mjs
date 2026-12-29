@@ -483,7 +483,9 @@ test('doctor: names a one-user service only where OpenClaw asks for more users',
   await start('sender');
   change(weekAgo);
   assert.equal(await advised(), true, 'a quiet gateway');
-  change(record => ({ ...record, boot: record.boot - 3_600_000 }));
+  change(record => ({
+    ...record, boot: record.boot - 3_600_000, bootSession: 'another-boot',
+  }));
   assert.equal(await advised(), false, 'the same pid on an earlier boot');
 
   const hooks = await start('sender', false);

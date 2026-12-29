@@ -4,6 +4,23 @@ All notable changes to QuoteMem are listed here. Dates are UTC.
 
 ## Unreleased
 
+## 0.7.3 - 2026-12-29
+
+- Forgetting a place name can keep its city when the quotes separate the
+  two. Forgetting one memory also checks earlier messages for the same
+  fact in different words.
+- If a repeated save removes more memories, plugins hide quotes in older
+  receipts that could still show them.
+- Changing models can wake a waiting save or forget check. A large user
+  deletion can stop between batches and continue when QuoteMem restarts.
+- The settings page hides saved keys in model addresses and blocks sending
+  a hidden model value to a new address.
+- The chat import preview recognizes more tables and times. After you
+  confirm, QuoteMem can check for a delayed result for up to a minute
+  without sending the messages again.
+- In Free walk, W, A, S and D work with keyboards that send only letters.
+  Cars can knock over street trees in reverse. New names appear in place.
+
 ## 0.7.2 - 2026-12-29
 
 - The memory tools now start in GitHub Copilot CLI. Before, the plugin

@@ -312,6 +312,7 @@ from quotemem.core.forget_reword import (
     CODE_RUN,
     HAN_CONTRAST,
     MAX_REWORDINGS,
+    NumberedField,
     Projection,
     ValueList,
     aligned_values,
@@ -467,7 +468,7 @@ from quotemem.ingestion.forget_requests import (
     whole_referent,
     without_title,
 )
-from quotemem.ingestion.late_message import withheld_words
+from quotemem.ingestion.late_message import withheld_claim
 from quotemem.ingestion.relearn import asserts, only_names
 from quotemem.providers.auth import PrincipalGrant
 from quotemem.providers.bindings import inference_binding_for_policy, memory_judge_binding
@@ -906,7 +907,7 @@ def places_checked(settled: Sequence[QuoteSpanV1], judged: Sequence[_Judged],
 
 @dataclass(frozen=True)
 class _Phrase:
-    """A complete prepare's statement vector in the workspace's space (one embedding call)."""
+    """A stored or newly embedded statement in the workspace's vector space."""
 
     vector: UnitVector
     raw: tuple[float, ...]
@@ -939,7 +940,9 @@ class _Stone:
     it: "I never told her about the abortion" tells of "the abortion" too."""
     told: tuple[str, ...] = ()
     """What the forget took from the person's messages that its statement does not say in these
-    words (`withheld_words`): a relearn check compares them beside it."""
+    words (`withheld_claim`): a relearn check compares them beside it."""
+    number: NumberedField | None = None
+    """A personal field's whole numeric value as written in every supporting passage."""
 
     @property
     def unit(self) -> UnitVector | None:
@@ -8735,7 +8738,7 @@ class StatementForget(StatementChat, StatementPrepare, StatementRescan, Statemen
         since = None if settled else after
         requests, shown, near, past = self._scan(
             scope, statements, probes, quoted, phrases=phrases, after=since,
-            told_after=told_after, own=own, settled=settled)
+            told_after=told_after, own=own, settled=settled, by_id=not memory_picks)
         held: list[tuple[QuoteSpanV1, str]] = []
         if near:
             near, held = _quoted_apart(near, (
@@ -9043,11 +9046,14 @@ class StatementForget(StatementChat, StatementPrepare, StatementRescan, Statemen
         scripts = {_mostly_own(statement) for statement in statements}
         naming = [*statements, *(text for text in quoted if _mostly_own(text) not in scripts)]
         summaries = {row.memory_id for row in self._summaries(scope)}
+        # A group preview shares one word index across its selected IDs.
+        phrases = [_Phrase(row.unit, row.vector, row.space) for row in rows.values()
+                   if _selection(self._writer, scope) is None and any(row.vector)]
         unjudged: QuoteMemError | None = None
         try:
             _, spans, _, judged, _, left, past = self._complete_picks(
                 scope, statements, rows, summaries, self._pick_sender(), veto=exclusion,
-                memory_picks=False)
+                phrases=phrases, memory_picks=False)
         except QuoteMemError as error:
             if error.code != "provider_unavailable":
                 raise
@@ -9061,7 +9067,7 @@ class StatementForget(StatementChat, StatementPrepare, StatementRescan, Statemen
                               sources=rows.values(), copied=copies)
         if left is None:
             left = self._beyond_the_words(
-                scope, statements, rows, [*quotes, *taken, *named, *echoes], naming)
+                scope, statements, rows, [*quotes, *taken, *named, *echoes], naming, phrases)
         if left is None:
             raise QuoteMemError("provider_unavailable",
                                 "The forget judge could not read what tells the fact") from unjudged
@@ -9077,7 +9083,8 @@ class StatementForget(StatementChat, StatementPrepare, StatementRescan, Statemen
 
     def _beyond_the_words(self, scope: ScopeV1, statements: Sequence[str],
                           rows: Mapping[str, _Candidate], withheld: Sequence[QuoteSpanV1],
-                          values: Sequence[str]) -> list[QuoteSpanV1] | None:
+                          values: Sequence[str], phrases: Sequence[_Phrase],
+                          ) -> list[QuoteSpanV1] | None:
         """The sentences past the bound of what a judge of ``statements`` would read
         (``_scan``), for a forget without the judge. None when one it would read still names
         one of the forgotten ``values`` (``forget_admission.names_value``) once ``withheld``
@@ -9086,7 +9093,8 @@ class StatementForget(StatementChat, StatementPrepare, StatementRescan, Statemen
         quoted = [span for row in rows.values() for span in row.quotes]
         probes = [*statements, *(row.statement for row in rows.values()),
                   *self._quoted(scope, quoted)]
-        _, sentences, *unseen = self._scan(scope, statements, probes, quoted)
+        _, sentences, *unseen = self._scan(
+            scope, statements, probes, quoted, phrases=phrases, by_id=True)
         held: dict[str, list[tuple[int, int]]] = {}
         for span in withheld:
             held.setdefault(span.evidence_id, []).append((span.byte_start, span.byte_end))
@@ -9777,12 +9785,13 @@ class StatementForget(StatementChat, StatementPrepare, StatementRescan, Statemen
             for row in opened_tombstones(writer, rows):
                 run = runs.get(row["forget_run_id"], {})
                 topic = self._only_names(run, row)
+                claim = withheld_claim(writer, scope.scope_id, row, topic=topic)
                 stone = _Stone(
                     row["statement"], tuple(row["embedding"]), row["embedding_space"],
                     row["created_at"], row["entity_id"], scope_id=row["scope_id"],
                     object_id=row["object_id"], tombstone_seq=row["tombstone_seq"],
                     ran=run.get("created_at"), topic=topic,
-                    told=withheld_words(writer, scope.scope_id, row, topic=topic))
+                    told=claim.words, number=claim.number)
                 if stone.statement and (stone.statement not in found
                                         or stone.when > found[stone.statement].when):
                     found[stone.statement] = stone

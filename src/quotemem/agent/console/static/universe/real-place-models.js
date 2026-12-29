@@ -88,7 +88,8 @@ export function jobLine(job, others = []) {
 export const REASONS = ["not_macos", "macos_too_old", "unsupported_hardware", "helper_missing",
   "unsupported_platform", "glibc_too_old", "insufficient_memory", "runtime_missing"];
 export function reasonText(engine) {
-  return engine?.state === "unsupported" && REASONS.includes(engine.reason) ? t("pmodel.reason." + engine.reason) : "";
+  if (engine?.state !== "unsupported" || !REASONS.includes(engine.reason)) { return ""; }
+  return t("pmodel.reason." + engine.reason, { version: engine.min_glibc });
 }
 
 /* How many video frames a build kept (null when it used no video). */

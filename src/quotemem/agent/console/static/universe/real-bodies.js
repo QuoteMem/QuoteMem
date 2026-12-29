@@ -14,7 +14,7 @@ export const VEHICLE = Object.freeze({
 export const WALKER = Object.freeze({
   mass: 72, strength: 112, grip: 10, lift: 0.34, threshold: -6, recovery: 2.6,
 });
-export const WOOD = Object.freeze({ mass: 310, strength: 1450, pivot: true });
+export const WOOD = Object.freeze({ mass: 310, strength: 850, pivot: true }); // a car breaks it from 10 km/h
 
 export function motion(y, vx = 0, vz = 0, vy = 0) {
   return { y, vx, vz, vy, spin: 0, age: 0, rest: 0, left: 0, tilt: 0, grounded: false };

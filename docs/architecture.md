@@ -27,9 +27,9 @@ in [Run the memory service](service.md) and the settings in
   the request in a plugin chat, otherwise the time the forget ran. An
   equal timestamp counts only if the service knows when the forget ran
   and first received the message after that. When the clock goes back, a
-  note typed in the console can also show that the page saw a write after
-  the forget ran. The service verifies that write and keeps the note's
-  original date. A message without a timestamp cannot qualify. The MCP
+  console note or a single prompt from a local chat hook can also show
+  that the client saw a write after the forget ran. The service verifies
+  that write and keeps the original date. A message without a timestamp cannot qualify. The MCP
   tool `quotemem_add` dates its messages with the time of the call.
 - **Add mode**: how a store reads the messages of an Add. It is fixed when the
   store is created. `quotemem serve` creates a new store in the `agent` mode
@@ -306,7 +306,9 @@ Every row QuoteMem writes goes through its own writer.
 a missing or malformed setting stops it with exit code 1. It then binds its
 port and checks every table against its declared schema. It
 audits HeavenBase's catalog, unless the records of a clean stop show that
-nothing changed since. It then finishes any Add, forget or deletion a stop
+nothing changed since. A full audit validates each source and catalog row.
+Its separate keyword check reads the indexed fields to verify every posting.
+It then finishes any Add, forget or deletion a stop
 interrupted, and builds the tombstone index and the read copy. Until the
 store is ready the memory routes answer 503.
 
@@ -456,9 +458,10 @@ letter in the other case. It records the byte range it found. A quote it
 cannot find is dropped, and a fact with no quote left is not stored.
 
 If a statement has no Latin prose outside its names, QuoteMem asks once
-for English. A quoted speaker's display name stays in its original script
-even when it serves only as a description. Import marks still distinguish
-speakers. If the wording changes a protected name or any other admission
+for English. A quoted speaker's display label at the start of the
+statement counts as a name even when it serves only as a description.
+A Latin label alone cannot make the sentence English. Import marks still
+distinguish speakers. If the wording changes a protected name or any other admission
 decision, QuoteMem keeps the original statement.
 
 Each fact is then checked on its own:
@@ -486,10 +489,12 @@ In the `agent` Add mode, names are read as the user writes them:
   make this distinction.
   An assertion like "Anna is my sister" can give Anna her own card even
   if extraction listed only the user and no other person is known.
-  The name must come first. A word after “my sister is” could describe her.
+  The name can come first, or the speaker can give it explicitly, as in
+  "My sister is called Anna." A word after “my sister is” could describe her.
   When the user says "I invited Anna, not my sister Anna", the invitation
   names two people. If a memory identifies the sister, the guest gets a
-  separate card. The statement keeps the exclusion.
+  separate card. A complete quote can restore the exclusion when the
+  extraction kept only the invitation.
 - When extraction omits a speaker's identity, their own first-person words
   and a distinct speaker label can give them a card. An anonymous subject
   can take that label when the action matches the speaker's own words.
@@ -533,7 +538,11 @@ In the `agent` Add mode, names are read as the user writes them:
   another subject or a place, even on a second fact quoting the same words.
   This split costs one extra call at most per extraction and must fit the
   24 answers. In one sentence or a larger batch, the two uses can still
-  share an answer. A fact naming a person includes them as a subject. For
+  share an answer. When the quote identifies one use, a shared answer
+  cannot turn a place already identified there into a companion.
+  An unresolved description like “my friend dp” can identify the friend
+  in a meeting without making every use of “dp” a name for that person.
+  A fact naming a person includes them as a subject. For
   someone the extraction left unresolved, the answer can also identify an
   animal or group. Other answers leave the fact as extracted. An extraction that lists
   no fact at all, although the answer found a person of whom the user tells,
@@ -738,6 +747,11 @@ It returns:
 - for each nearby tombstone, whether the fact restates the forgotten fact;
 - a short reason.
 
+When the reviewer supports a single fact but is unsure whether it leaves
+anything out, QuoteMem can compare it with the user's entire message.
+For a simple self-report, only the subject and verb agreement may change.
+The reviewer's links to other memories still stand, including contradictions.
+
 One sentence can name something the user owns, even in a longer message.
 When the reviewer confirms the named subject and finds the whole statement
 supported and complete, the possessive description identifies the subject.
@@ -753,7 +767,9 @@ Who reviews depends on the review mode:
 
 - `fast`: local rules only, with no model call. A near-identical statement is
   the `same`, and a change the user states outright ("Hangzhou, not Beijing")
-  is an `update`.
+  is an `update`. When the earlier time names a recurring schedule and
+  the change is for one day, both facts stay. For example, a train that
+  leaves later today can still leave at its usual time on other days.
 - `standard` (the default): local rules review the plain cases. The model
   reviews a fact that:
   - has a very close memory, or a very close new fact in the same Add;
@@ -916,9 +932,13 @@ provenance read the stored rows. No read route returns a tombstone.
   the statements together must cover all its parts.
 - checks for a missing detail when every match answers the same part of
   the question. A second statement about the same subject can fill a
-  spare place if it shares the leading clue and answers a different part.
+  spare place if it answers a different part. The statements must share
+  their leading clue or refer only to the same stored person or thing
+  other than the user.
 - groups repeated statements when it recognizes them. A link marking a
-  change or conflict keeps the two accounts distinct. Search also checks
+  change or conflict keeps the two accounts distinct. Search recognizes
+  small English numbers in the same position, such as "two" and "2" or
+  "minus five" and "-5". Search also checks
   for a changed word or numbers that trade places in the same sentence. These additional
   versions fill places left after the other hits.
 - returns each hit as one `<memory untrusted="true">` block. A memory hit has
@@ -949,7 +969,9 @@ it. None is shown:
 - when its message was saved more than 30 minutes earlier;
 - once the user has forgotten something, until a short check by the chat
   model has cleared the message's batch:
-  - for each user message, three calls, each with the user's forgotten
+  - a user message identical to a forgotten statement waits for review
+    without a call,
+  - for each other user message, three calls, each with the user's forgotten
     statements (at most 16), the message, the session's batch before it
     (withheld text masked) and the batch's other messages, all find that the
     model knows every word and that the message touches no forgotten
@@ -1111,6 +1133,13 @@ withheld passages. Another memory that still states the fact stays
 readable and can appear in the reply. An unfinished check or a
 remaining match gives an `incomplete` result.
 
+For a selection by ID, QuoteMem checks each group of citations after
+combining the approved cuts. If a whole group survives, the reply names
+other memories that still cite the same words. Different punctuation at
+the edge of the quote does not separate those words. A later batch can
+remove part or all of a passage that an earlier batch left readable.
+The combined result counts only the pieces that remain.
+
 After the confirm, a background cleanup deletes the model records of finished
 Adds that showed the forgotten words (`artifact` rows: replies, proposals,
 review records and embedding records), keeping their content-free accounting
@@ -1233,7 +1262,8 @@ file of the service the plugins start ([Configuration](configuration.md)).
 
 1. stops taking the user's Adds, so an Add of that user that is still
    waiting is not stored;
-2. forgets every memory of the user;
+2. forgets the user's memories, trying each refused memory once more after
+   the others and reporting any that the store still refuses;
 3. erases every saved message, review record, model reply and vector that
    cites them;
 4. removes the tombstones whose sources are all erased;
@@ -1243,6 +1273,9 @@ file of the service the plugins start ([Configuration](configuration.md)).
    tool records, delivered messages and memory sources;
 7. replaces the registered user id with a keyed fingerprint and checkpoints
    the write-ahead log.
+
+A refusal still leaves the messages due for erasure. If you run the deletion
+again, a memory whose sources are already gone leaves no new tombstone.
 
 The scope id and the session id, request id and time of each erased message
 stay in `workspace/memory.db`. The store uses them to refuse a message from
@@ -1256,10 +1289,11 @@ The store keeps a note of the deletion from before step 1 to the answer. If a
 crash, a stop or a failing disk breaks the deletion off, the service goes on
 with it: within 30 seconds, or right after its next start. Until it has ended,
 the user's Adds are refused (`user_deleting`), and no export or cloud copy is
-made. A stop waits for the step under way, which can cover up to 64 memories
-or 512 messages. A large step can still take minutes. The service releases
-the Writer between transactions within a message step. It aims for 64 row
-changes at a time and keeps a source together with its dependents. The same
+made. A memory step covers up to 64 memories. For messages the service plans
+up to 512 at a time. It releases the Writer between transactions, aiming for
+64 row changes at a time and keeping each source with its dependents. After
+each transaction it clears affected readers and caches before checking for
+a stop. Planning, verification and a single large group can still take time. The same
 fence protects the user's data until the service verifies the whole step.
 If the process ends early, the next start resumes the deletion.
 

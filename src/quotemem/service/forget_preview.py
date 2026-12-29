@@ -71,11 +71,18 @@ from quotemem.core.judge_structure import (
 )
 from quotemem.core.placement import place
 from quotemem.core.privacy import clause_pieces, clause_separator, clause_words
+from quotemem.core.recall import SUMMARY_ONLY_ORIGINS
 from quotemem.core.recall_agent import request_sentences, states_change
 from quotemem.core.run_inputs import MESSAGE_ROLE_ASSISTANT, MESSAGE_ROLE_USER
 from quotemem.core.statement import own_token, statement_digest, token_seq, token_spans
 from quotemem.forget.account import NOTHING, Account, View, carried, close
-from quotemem.forget.footprint import Settled, Support, passages
+from quotemem.forget.footprint import (
+    Settled,
+    Support,
+    intact_support,
+    passages,
+    shared_citations,
+)
 from quotemem.forget.guard import bound_spans, same_statement
 from quotemem.forget.request_record import (
     DONE,
@@ -751,6 +758,8 @@ def selected_sources(
     positive = list(repeats)
     protected: list[QuoteSpanV1] = []
     kept: dict[QuoteSpanV1, list[str]] = {}
+    keepers: dict[QuoteSpanV1, list[str]] = {}
+    visible: dict[QuoteSpanV1, str] = {}
     shared: list[QuoteSpanV1] = []
     for key, head in heads.items():
         if key in edits:
@@ -758,6 +767,8 @@ def selected_sources(
         elif key not in selected:
             for quote in head.quote_spans:
                 kept.setdefault(quote, []).append(head.statement)
+                if head.origin not in SUMMARY_ONLY_ORIGINS:
+                    keepers.setdefault(quote, []).append(key)
     for key, head in heads.items():
         if key not in selected:
             continue
@@ -765,7 +776,7 @@ def selected_sources(
         # What the votes found inside its own quotes divides them from a memory that stays.
         shared.extend(within_sources(repeats, quotes))
         own = list(wrong[key])
-        support = quote_texts(writer, quotes)
+        support = quote_texts(writer, quotes, intact=visible if keepers else None)
         for quote, text in zip(quotes, support, strict=True):
             aligned = bound_spans(head.statement, text, quote)
             own.extend(aligned)
@@ -813,6 +824,12 @@ def selected_sources(
     if by_item is not None:
         for key in selected:
             by_item[key] = within_sources(by_item.get(key, ()), cuts.withheld)
+    if keepers:
+        intact = (quote for key, head in heads.items() if key in selected
+                  for quote in intact_support(head.quote_spans, head.support_groups,
+                                              cuts.withheld, visible=visible))
+        stays = dict.fromkeys((*cuts.stays, *shared_citations(intact, visible, keepers)))
+        cuts = replace(cuts, stays=tuple(stays))
     return replace(cuts, unread=(*cuts.unread, *unread)) if unread else cuts
 
 

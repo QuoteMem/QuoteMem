@@ -8,7 +8,9 @@ import { ensureService, refused, olderState } from './autostart.mjs';
 import { CLIENT_HEADER, datasetName } from './config.mjs';
 import { checkListener, listenerConnection, onThisComputer, requestOn } from './listener.mjs';
 import { GENERATION_HEADER, noteGeneration } from './history-kept.mjs';
-import { declaredHeaders, leaving, noteLeftOut, noteSecrets, SECRETS_HEADER } from './secrets.mjs';
+import {
+  declaredHeaders, leaving, noteLeftOut, privacyRequest, SECRETS_HEADER,
+} from './secrets.mjs';
 import { currentStore, serviceToken } from './token.mjs';
 
 export { checkListener, listenerConnection, listenerProof, onThisComputer, pinnedUrl, requestOn } from './listener.mjs';
@@ -139,22 +141,25 @@ export async function postJson(settings, route, body, signal, headers = {}) {
  *   failure) and the answer's `body` only when it passed; `data`, a 200
  *   answer's JSON.
  */
-export async function checkedGet(settings, route, { timeoutMs = 3000, headersOnly = false } = {}) {
+export async function checkedGet(settings, route, {
+  timeoutMs = 3000, headersOnly = false, watch = false,
+} = {}) {
   const connection = onThisComputer(settings.url) ? listenerConnection(settings.url) : null;
   try {
     const signal = AbortSignal.timeout(timeoutMs);
     const verdict = forStore(settings, await checkListener(settings, { connection, signal }));
     if (!verdict.ok) return { verdict };
     try {
-      const answer = await requestOn(connection, verdict.url + route, {
+      const get = () => requestOn(connection, verdict.url + route, {
         method: 'GET',
         headers: {
           accept: 'application/json', ...clientHeaders(settings), ...authHeaders(settings),
           ...(headersOnly ? { 'x-quotemem-status': 'headers' } : {}),
+          ...(watch && connection ? { 'x-quotemem-watch': '1' } : {}),
         },
         signal,
       });
-      if (route === '/agent/status' && answer.status === 200) noteSecrets(settings, answer.headers[SECRETS_HEADER]);
+      const answer = route === '/agent/status' ? await privacyRequest(settings, get) : await get();
       let data;
       try {
         data = answer.status === 200 ? JSON.parse(answer.body.toString('utf8')) : undefined;
@@ -171,14 +176,20 @@ export async function checkedGet(settings, route, { timeoutMs = 3000, headersOnl
 }
 
 /** A header-only status check never starts the service. */
-export async function statusAnswered(settings) {
+export async function statusAnswered(settings, observe) {
   try {
     if (!settings.token && settings.localService) {
       settings.token = serviceToken(process.env, settings.localService);
     }
     if (settings.token) {
       const timeoutMs = Math.min(settings.recallTimeoutMs ?? 1000, 1000);
-      const reply = await checkedGet(settings, '/agent/status', { headersOnly: true, timeoutMs });
+      const reply = await checkedGet(settings, '/agent/status', {
+        headersOnly: true, timeoutMs, watch: Boolean(observe),
+      });
+      const proof = reply.data?.after_write;
+      if (observe && Array.isArray(proof) && proof.length === 3
+          && Number.isSafeInteger(proof[0]) && Number.isSafeInteger(proof[1])
+          && typeof proof[2] === 'string' && proof[2].length <= 128) observe(proof);
       return reply.status === 200;
     }
   } catch {
@@ -188,8 +199,8 @@ export async function statusAnswered(settings) {
 }
 
 /** Ask the checked local service before keeping words. Silence leaves its last answer in force. */
-export async function refreshPrivacy(settings) {
-  return onThisComputer(settings.url) && statusAnswered(settings);
+export async function refreshPrivacy(settings, observe) {
+  return onThisComputer(settings.url) && statusAnswered(settings, observe);
 }
 
 // The routes whose successful answers say whether the service keeps secrets.
@@ -275,13 +286,15 @@ async function postOnce(sender, route, body, signal, headers, prepared = null) {
     }
     let answer;
     try {
-      answer = await requestOn(connection, base + route, {
+      const post = () => requestOn(connection, base + route, {
         method: 'POST',
         signal,
         body: JSON.stringify(sent),
         headers: { accept: 'application/json', 'content-type': 'application/json', ...clientHeaders(settings), ...said, ...authHeaders(settings) },
         maxBytes: MAX_RESPONSE_BYTES,
       });
+      answer = connection && NOTED_ROUTES.has(route)
+        ? await privacyRequest(settings, post) : await post();
     } catch (error) {
       throw startOnRefusal(settings, error);
     }
@@ -291,10 +304,6 @@ async function postOnce(sender, route, body, signal, headers, prepared = null) {
       data = text ? JSON.parse(text) : null;
     } catch {
       data = null;
-    }
-    // Only a service that passed the listener check says whether it keeps secrets.
-    if (connection && answer.status >= 200 && answer.status < 300 && NOTED_ROUTES.has(route)) {
-      noteSecrets(settings, answer.headers[SECRETS_HEADER]);
     }
     // A completed forget says that ranges kept from earlier checks may be incomplete.
     if (connection && answer.status === 200 && answer.headers[GENERATION_HEADER]) {
@@ -306,6 +315,8 @@ async function postOnce(sender, route, body, signal, headers, prepared = null) {
     if (last) last.request = request;
     return {
       status: answer.status, data, retryAfter: answer.headers['retry-after'],
+      ...(answer.status === 429 && route === '/memory/add'
+        ? { acceptedMessages: answer.headers['x-quotemem-accepted-messages'] } : {}),
       forgets: answer.headers['x-quotemem-forgets'], request,
     };
   } finally {

@@ -243,8 +243,8 @@ from quotemem.service.forget_parts import (
     beside_corrections,
     clauses_apart,
     combined,
-    kept_member,
     lending_lists,
+    list_exceptions,
     list_places,
     may_tell,
     meets,
@@ -388,8 +388,7 @@ class Rows(Protocol):
         ...
 
     def days(self, spans: Sequence[QuoteSpanV1]) -> Mapping[QuoteSpanV1, str]:
-        """The day the message of each span was said on, as YYYY-MM-DD; none where nobody
-        knows it."""
+        """Each known local date, with the time and offset after a space when available."""
         ...
 
     def pool(self, scope: ScopeV1) -> Sequence[CandidateRow]:
@@ -1886,8 +1885,15 @@ class ForgetCore:
                 texts := rows[offer.memory_id].quote_texts) or not says_no_more(
                 " ".join(texts), wanted) or any(says_more_often(text, wanted) for text in texts)]
         parted = {offer.memory_id for offer in offers if offer.details}
-        offers = [piece for offer in offers
-                  for piece in undivided(offer, rows[offer.memory_id], statements)]
+        exceptions = list_exceptions(
+            offers, " ".join(self._phrases(record)), limit_texts(record)[0]
+        ) if len(record.limits) == len(record.named) == 1 else {}
+        # Members named together to stay need their own refusals.
+        survivors = {key: plan.kept for key, plan in exceptions.items() if len(plan.kept) > 1}
+        targets = self._phrases(record) if survivors else ()
+        offers = [piece for offer in offers for piece in undivided(
+            offer, rows[offer.memory_id], targets if offer.memory_id in survivors
+            and set(offer.details) <= survivors[offer.memory_id] else statements)]
         # The request holds together all that these memories list: "apples and pears".
         all_named = parted - {offer.memory_id for offer in offers}
         listed = set[str]() if keeps or proposal.naming else proposal.listed_in(rows)
@@ -2011,6 +2017,9 @@ class ForgetCore:
             any(token_seq(command_body(text) or text) == token_seq(name)
                 for name in rows[mid].names) for text in statements)}
         shown = effects((*units, *beside), names=bare_names_here)
+        separate_parts = {(o.memory_id, place) for o in offers for place in o.separate} if (
+            proposal.kind == _ATTRIBUTE and not proposal.all_of and len(named_whole) == 1
+        ) else set[tuple[str, tuple[int, int]]]()
         # The memory that places a limit need not be the only one that says it: another can tell
         # what must stay in words of its own. So no whole memory goes on two votes.
         whole_ids = {effect_key(u) for u in units if _whole(u)} if keeps else set[str]()
@@ -2251,6 +2260,10 @@ class ForgetCore:
                 if matching & part:
                     part |= matching
             four = {unit.row for unit in units if _whole(unit) and effect_key(unit) in sure}
+            separate = frozenset(
+                u.row for u in units if separate_parts and len(u.details) == 1
+                and (u.row, u.details[0]) in separate_parts
+                and is_refused(ballots.get(effect_key(u), ())))
             found = judge(Facts(
                 record=record, units=voted, statements=statements, rows=rows, take=take,
                 stored=stored,
@@ -2261,7 +2274,7 @@ class ForgetCore:
                 theirs=frozenset(whose), unrelated=proposal.unrelated_in(rows),
                 kind=kind, selects=proposal.selects, limited=limited, only_asked=only_asked,
                 alone=alone, selected=chosen, told=told_whole, all_of=proposal.all_of,
-                protected=protected, once=once,
+                protected=protected | separate, once=once,
                 confirmed=frozenset(four.intersection(proposal.itself))))
             if not (stored.old or any(remainder_key(row) in sure for row in four)):
                 four &= all_named
@@ -2314,19 +2327,14 @@ class ForgetCore:
                     only_asked) else set[str]()
         agreed = {(u.row, u.details[0]) for u in units if len(u.details) == 1
                   and one_mind(ballots.get(effect_key(u), ()), _VOTE_ASKED)}
-        complements: dict[str, Offer] = {}
-        if len(record.limits) == 1 and len(record.named) == 1 and len(agreed) > 1:
-            # A limit can name the sole member left by the voted cuts. Bind that proof
-            # to the exact joint change, never the whole memory or another combination.
-            limit, = limit_texts(record)
-            target = " ".join(self._phrases(record))
-            refused = {(u.row, u.details[0]) for u in units if len(u.details) == 1
-                       and is_refused(ballots.get(effect_key(u), ()))}
-            for offer in offers:
-                if (len(offer.details) > 1 and set(offer.details) == {
-                        place for row, place in agreed if row == offer.memory_id}
-                        and (offer.memory_id, kept_member(offer, target, limit)) in refused):
-                    complements[offer.memory_id] = offer
+        refused = {(u.row, u.details[0]) for u in units if u.row in exceptions
+                   and len(u.details) == 1 and is_refused(ballots.get(effect_key(u), ()))}
+        # Eligible changes omit the protected members. Their votes still bind the list.
+        rest.update(key for key, places in survivors.items()
+                    if any((key, place) in agreed for place in places))
+        complements = {key: plan.change for key, plan in exceptions.items()
+                       if all((key, place) in refused for place in plan.kept)
+                       and set(plan.change.details) == {p for row, p in agreed if row == key}}
         if not only_asked:
             # When the only offered detail is disputed, every vote for
             # the remainder and only part of the whole places the target
@@ -2821,7 +2829,7 @@ class ForgetCore:
         target = " ".join(self._phrases(record))
         if record.limits and len(record.named) <= 1:
             # One target can have nested boundaries. Distinct values must be
-            # named, or form the voted complement of one named list member.
+            # named, or form the voted complement of the named list members.
             cut_words: dict[str, list[Counter[str]]] = {}
             for unit in units:
                 if len(unit.details) == 1 and (unit.row, unit.details[0]) in agreed:

@@ -1,7 +1,7 @@
 // Process facts for files shared between processes: who wrote a file, and
 // whether that writer is gone. And the start of a detached process that
 // holds none of this process's handles (spawnDetached).
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -558,6 +558,27 @@ export function timeLeft() {
 const FOREIGN_STALE_MS = 3 * 3_600_000;
 const BOOT_SLACK_MS = 120_000;
 
+// The estimated boot date moves with the wall clock. A boot identifier does not.
+let session;
+function bootSession() {
+  if (session !== undefined) return session;
+  session = null;
+  try {
+    let id;
+    if (process.platform === 'linux') {
+      id = fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8');
+    } else if (process.platform === 'darwin') {
+      id = spawnSync('/usr/sbin/sysctl', ['-n', 'kern.bootsessionuuid'], {
+        encoding: 'utf8', timeout: 1000, stdio: ['ignore', 'pipe', 'ignore'],
+      }).stdout;
+    }
+    if (id && /^[0-9a-f-]{36}$/i.test(id.trim())) {
+      session = createHash('sha256').update(id.trim()).digest('hex').slice(0, 24);
+    }
+  } catch { /* The process can still check a recorded boot date. */ }
+  return session;
+}
+
 export function bootTime() {
   return Date.now() - os.uptime() * 1000;
 }
@@ -668,7 +689,10 @@ export function recordOutlived(record, pid) {
 
 /** The owner record a shared file carries: host, boot time, pid and the pid's identity. */
 export function ownerRecord(extra = {}) {
-  return { host: hostName(), boot: bootTime(), pid: process.pid, ...processIdentity(), ...extra };
+  return {
+    host: hostName(), boot: bootTime(), bootSession: bootSession(),
+    pid: process.pid, ...processIdentity(), ...extra,
+  };
 }
 
 // Date.now() records the spawn in whole milliseconds. WMI's separate clock
@@ -749,7 +773,12 @@ export function ownerGone(data, pid, mtimeMs, { ignoreHost = false, quietMs = nu
   if (!ignoreHost && typeof data?.host === 'string' && data.host !== hostName()) {
     return Date.now() - mtimeMs > FOREIGN_STALE_MS;
   }
-  if (Number.isFinite(data?.boot) && Math.abs(data.boot - bootTime()) > BOOT_SLACK_MS) return true;
+  const current = data?.bootSession && bootSession();
+  if (current) {
+    if (current !== data.bootSession) return true;
+  } else if (Number.isFinite(data?.boot) && Math.abs(data.boot - bootTime()) > BOOT_SLACK_MS) {
+    return true;
+  }
   if (!alive(pid)) return true;
   return pidReused(data, pid, mtimeMs, quietMs);
 }

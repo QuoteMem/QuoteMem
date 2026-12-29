@@ -720,7 +720,7 @@ export function createRealWorld(stage, { choice = initial, positions = [], peopl
   function foothold({ object, inner, slope }, reduced) {
     return reduced ? null : {
       x: object.position.x / M, y: inner.position.y / M, z: object.position.z / M,
-      yaw: inner.rotation.y, slope,
+      yaw: inner.rotation.y, slope, surface: slope ? city?.floor : null,
     };
   }
 
@@ -1072,7 +1072,8 @@ export function createRealWorld(stage, { choice = initial, positions = [], peopl
       if (stage.reducedMotion || u) { legs.rest(); }
       else { legs.step(elapsed, rig.gait, who.distance - rig.went); }
       rig.went = who.distance;
-      const at = { x: position.x, y: position.y, z: position.z, yaw: rotation.y, slope: rig.slope };
+      const at = { x: position.x, y: position.y, z: position.z, yaw: rotation.y,
+        slope: rig.slope, surface: rig.slope ? city.ground : null };
       rig.person.position.y = u ? Math.max(0, u.y - position.y) : 0;
       rig.shadow.scale.y = rig.shadow.scale.x * (u?.grounded ? 1.9 : 1);
       rig.feet.step(elapsed, legs, u || stage.reducedMotion ? null : at,

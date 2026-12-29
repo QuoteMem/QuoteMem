@@ -178,6 +178,10 @@ shapes against a stub QuoteMem. Each test uses a temporary state folder and
   payload shapes follow `@opencode/plugin` 2.3.2 and OpenCode's source at
   that tag. OpenCode 1.x also calls the 2.x `setup`; without session hooks it
   does nothing there, and `server` serves 1.x.
+- **Command line.** Use OpenCode 2.2.6 or later for `opencode run`.
+  [OpenCode's test][run-test] checks that a prompt with spaces arrives
+  without extra quotation marks. The plugin keeps the words it receives,
+  including quotation marks you typed.
 - **2.x session hooks.** The plugin uses the `prompt` and `context` session
   hooks. A hook that a release does not offer is logged once, and the rest
   keeps working.
@@ -189,3 +193,5 @@ shapes against a stub QuoteMem. Each test uses a temporary state folder and
 - **Steered and queued prompts (2.x).** A message sent while a turn is still
   running closes the earlier turn with the user's words.
 - **Slash commands (2.x)** are captured with their expanded text.
+
+[run-test]: https://github.com/anomalyco/opencode/blob/v2.6.7/packages/cli/test/run/process.test.ts

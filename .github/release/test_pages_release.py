@@ -46,7 +46,8 @@ class ReleaseMetadata(unittest.TestCase):
         self.assertEqual(release_metadata({**RELEASE, "body": None}, REPOSITORY)["summary"], "")
 
     def test_rejects_drafts_prereleases_and_urls_outside_this_repository(self) -> None:
-        for field, value in (("draft", True), ("prerelease", True), ("html_url", "https://example.org")):
+        refused = (("draft", True), ("prerelease", True), ("html_url", "https://example.org"))
+        for field, value in refused:
             with self.subTest(field=field), self.assertRaises(ValueError):
                 release_metadata({**RELEASE, field: value}, REPOSITORY)
 

@@ -203,7 +203,7 @@ function cancelKeep(ticket) {
 }
 
 // Only a new permission or a new path needs to publish a record.
-function hearKeep(settings) {
+function registerKeep(settings) {
   const { url, userId, store, contextFile } = settings;
   const file = secretsFile(settings);
   const seen = readJson(file, { busyThrows: true });
@@ -214,6 +214,13 @@ function hearKeep(settings) {
   const ticket = pendingFile(dir, 'keep');
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   createWhole(ticket, JSON.stringify({ url, userId, store }), { flush: false });
+  return { file, dir, ticket, seen };
+}
+
+function hearKeep(settings, grant) {
+  if (!grant) return;
+  const { url, userId, store } = settings;
+  const { file, dir, ticket, seen } = grant;
   let lock;
   let revoked = false;
   try {
@@ -236,7 +243,6 @@ function hearKeep(settings) {
     }
   } finally {
     releaseLock(lock);
-    cancelKeep(ticket);
   }
   // Off took the ticket but not the prepared file, which Windows can hold for a moment.
   if (revoked && keepsSecrets(settings)) heardOff(settings);
@@ -248,10 +254,18 @@ function hearKeep(settings) {
  * hears it cleans the files of the others too, which may not run for days.
  * Never throws.
  */
-export function noteSecrets(settings, value) {
+export function noteSecrets(settings, value, pending = null) {
   if (!settings?.stateDir || !onThisComputer(settings.url)) return;
   try {
-    if (String(value ?? '').toLowerCase() === 'kept') return hearKeep(settings);
+    if (String(value ?? '').toLowerCase() === 'kept') {
+      const grant = pending ? pending.grant : registerKeep(settings);
+      try {
+        hearKeep(settings, grant);
+      } finally {
+        if (grant && !pending) cancelKeep(grant.ticket);
+      }
+      return;
+    }
     heardOff(settings);
     // Another process can register a new owner between consecutive answers.
     for (const other of keptOwners(settings)) {
@@ -259,6 +273,28 @@ export function noteSecrets(settings, value) {
     }
   } catch {
     // A later answer retries outstanding cleanup.
+  }
+}
+
+// An Off response can withdraw an outstanding grant even before the first answer arrives.
+export async function privacyRequest(settings, send) {
+  if (!settings?.stateDir || !onThisComputer(settings.url)) return send();
+  let grant;
+  try {
+    grant = registerKeep(settings);
+  } catch {
+    // A failed registration cannot grant permission. Off still applies.
+  }
+  try {
+    const answer = await send();
+    if (answer.status >= 200 && answer.status < 300) {
+      noteSecrets(settings, answer.headers[SECRETS_HEADER], { grant });
+    }
+    return answer;
+  } finally {
+    if (grant) {
+      try { cancelKeep(grant.ticket); } catch { /* Off also removes abandoned tickets. */ }
+    }
   }
 }
 

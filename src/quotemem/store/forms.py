@@ -170,7 +170,7 @@ def snapshot(database: Path) -> Iterator[sqlite3.Connection]:
             yield connection
         except sqlite3.DatabaseError as error:
             if is_damage(error) and (found := damage_in(connection)) is not None:
-                raise damaged(database.name, found) from error
+                raise damaged(database, found) from error
             raise
 
 

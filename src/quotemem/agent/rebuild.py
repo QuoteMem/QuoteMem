@@ -1281,8 +1281,8 @@ async def replay(
                 if isinstance(entry, JournalAddV1):
                     service.gateway.privacy = privacy.replaying(entry.privacy_data)
                     with service.store.replaying(entry):
-                        seen = (entry.messages[0].after_write_ms
-                                if len(entry.messages) == 1 else None)
+                        prompts = [m for m in entry.messages if m.role != "assistant"]
+                        seen = prompts[0].after_write_ms if len(prompts) == 1 else None
                         if seen is not None and 0 < seen <= entry.ingested_at_ms:
                             key = (entry.user_id, entry.session_id, entry.request_id)
                             service.gateway.replayed_note = key, seen

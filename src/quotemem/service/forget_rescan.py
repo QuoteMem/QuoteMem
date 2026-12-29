@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, Final, cast
 
 from quotemem.api.bench_search import add_parsed
 from quotemem.core import privacy_epoch
+from quotemem.core.add_read_view import MessageKey
 from quotemem.core.calibration import calibration
 from quotemem.core.controls import ForgetAddPartV1
 from quotemem.core.entities import PositionKey, QuoteSpanV1
@@ -33,7 +34,7 @@ from quotemem.core.forget_pick import (
     pick_targets,
 )
 from quotemem.core.forget_remainder import readable_text
-from quotemem.core.forget_reword import code_forms, shows
+from quotemem.core.forget_reword import NumberedField, code_forms, shows
 from quotemem.core.forget_state import ReplyEchoV1
 from quotemem.core.identity import ContentBindingDigest
 from quotemem.core.privacy import (
@@ -49,10 +50,12 @@ from quotemem.core.query import ScopeV1
 from quotemem.core.readmission import is_readmission
 from quotemem.core.recall_agent import (
     ASKING,
+    FACT_TERMS,
     GENERIC,
     STOP,
     ForgetShadow,
     ParsedRange,
+    asked_terms,
     content_terms,
     forget_shadowed,
     request_sentences,
@@ -397,7 +400,7 @@ class StatementRescan(StatementForgetBase):
         local_value: Callable[[str], bool] | None = None,
         after: int | None = None, told_after: Forgotten | None = None,
         own: tuple[str | None, Sequence[ForgetAddPartV1]] | None = None,
-        settled: Collection[QuoteSpanV1] = (),
+        settled: Collection[QuoteSpanV1] = (), by_id: bool = False,
     ) -> tuple[list[QuoteSpanV1], list[tuple[QuoteSpanV1, str]], list[tuple[QuoteSpanV1, str]],
                list[tuple[QuoteSpanV1, str]]]:
         """The request sentences, the bounded candidates, those past the bound that may restate
@@ -418,16 +421,17 @@ class StatementRescan(StatementForgetBase):
         ``DENSE_FLOOR`` or more to one of them is a candidate too, nearest part first: a fact
         told in another language than the request shares no term with it. Of the
         ``CHAT_SCAN_CHUNKS * MAX_FORGET_CANDIDATES`` places, those by vector take up to half,
-        those by terms the rest, and either takes what the other leaves; they are returned
-        with their text. Past them, one that holds ``RESTATED_SHARE`` of a probe's terms, and
-        two at least or all that a statement has, may restate it. With ``after``, only the
+        those by terms the rest, and either takes what the other leaves. For one selected
+        ID, words have priority and vectors fill up to one spare page. Past those,
+        a sentence holding ``RESTATED_SHARE`` of a probe's terms, and two at least or
+        all that a statement has, may restate it. With ``after``, only the
         parts ingested after that commit are read; with ``told_after``, a sentence the user
         told as their own statement after it, restating it, is no candidate. A local check
         also reads unscored sentences and value matches. It can clear exact quotes of distinct
         third-party facts. Sentences in ``settled`` are excluded.
         """
         wanted = [terms for probe in probes if (terms := content_terms(probe))]
-        asked_terms = set(map(content_terms, statements))
+        statement_terms = set(map(content_terms, statements))
         # Every sentence naming a name the forget's shadow will hold is read, so what that
         # name hides from the interactive Search is what the judge took or never saw, not
         # what it would have kept (a correction naming the old city).
@@ -459,7 +463,18 @@ class StatementRescan(StatementForgetBase):
                 key: _Part.of(part) for key in (row["object_id"] for row in rows)
                 if (part := embedded_original(writer, key)) is not None}
         near: dict[str, float] = {}
-        for batch in batched(rows, SCORED_TOGETHER) if phrases else ():
+        # An ID's extra vote needs the vector of the assertion itself. A part of
+        # a longer message can start or end in the middle of that assertion.
+        candidates = rows
+        if by_id and phrases:
+            def message_key(part: Mapping[str, Any]) -> MessageKey:
+                return MessageKey(part["session_id"], part["request_id"], part["ordinal"])
+
+            split = {message_key(r) for r in rows if r["byte_start"]}
+            candidates = [r for r in rows if (not split or message_key(r) not in split)
+                          and not r["withheld_spans"] and len(cuts(r)) == 1
+                          and len(asked_terms(r["text"])) >= FACT_TERMS]
+        for batch in batched(candidates, SCORED_TOGETHER) if phrases else ():
             units = part_units(writer, self._owner.published_source, batch)
             for space in {phrase.space for phrase in phrases}:
                 floor = calibration(space).cross(DENSE_FLOOR)
@@ -577,7 +592,7 @@ class StatementRescan(StatementForgetBase):
                 if share or local_value is not None and local_value(sentence):
                     found.append((share, share >= RESTATED_SHARE and any(
                         len(both := terms & probe) >= RESTATED_SHARE * len(probe)
-                        and (len(both) >= CHAT_SCAN_SHARED or probe in asked_terms)
+                        and (len(both) >= CHAT_SCAN_SHARED or probe in statement_terms)
                         for probe in wanted), span, sentence))
                 elif row["object_id"] in near:
                     dense.append((near[row["object_id"]], span, sentence))
@@ -586,7 +601,9 @@ class StatementRescan(StatementForgetBase):
         found.sort(key=lambda entry: -entry[0])
         dense.sort(key=lambda entry: -entry[0])
         bound = CHAT_SCAN_CHUNKS * MAX_FORGET_CANDIDATES
-        by_vector = min(len(dense), max(bound // 2, bound - len(found)))
+        spare = max(0, bound - len(found))
+        by_vector = min(len(dense), min(MAX_FORGET_CANDIDATES, spare) if by_id else
+                        max(bound // 2, spare))
         first, rest = found[:bound - by_vector], found[bound - by_vector:]
         return (requests, [entry[-2:] for entry in (*first, *dense[:by_vector])],
                 [entry[-2:] for entry in rest if entry[1]],
@@ -1436,8 +1453,9 @@ class StatementRescan(StatementForgetBase):
         those near by vector alone the nearest are, of ``picks`` tombstones a pick each; without
         ``picks`` each of them is.
 
-        A new fact that the Add judge read as stating a tombstone is always judged against it,
-        however far it lies and whenever it was said, and the votes alone decide: the judge has
+        A different complete field number confirmed by the original words needs no masked
+        vote. Otherwise a new fact the Add judge marked is judged however far it lies and
+        whenever it was said. The votes alone decide: the judge has
         told a denial, another subject and what the user tells anew from it. Where the readers
         would see no word of the tombstone, it is taken for the person to decide. Of the
         tombstones ``by_judge`` nothing else is judged.
@@ -1505,6 +1523,10 @@ class StatementRescan(StatementForgetBase):
                 found[entry.memory_id] = actors(facts[words]).cited(entry), facts[words]
         rest = [item for item in rest
                 if not (isinstance(item[0], _Candidate) and item[0].memory_id in found)]
+        originals = {(part[0].evidence_id, part[0].byte_start): (part[0], text)
+                     for part, text, *_ in rest if not isinstance(part, _Candidate)
+                     and part[0].evidence_id in user and part[1] == text
+                     } if any(stone.number for stone in stones) else {}
         scored: dict[str, list[tuple[float, int]]] = {}
         for words, stone in facts.items():
             vector = stone.unit if words == stone.statement else None
@@ -1557,6 +1579,9 @@ class StatementRescan(StatementForgetBase):
                     cosine(vector, unit) if vector is not None and unit is not None
                     and space == stone.space else -1.0)
                 if score < calibration(stone.space).cross(DENSE_FLOOR):
+                    continue
+                if (words == stone.statement and stone.number
+                        and _another_number(stone.number, rest[position], originals)):
                     continue
                 # Read once, only when a candidate still needs a decision.
                 if pending:
@@ -2348,6 +2373,26 @@ def _kind(words: str) -> frozenset[str]:
     if last < len(spoken) and leads(spoken[last].casefold()):
         last -= 1
     return fact_terms(spoken[last - 1]) if last > first else frozenset()
+
+
+def _another_number(
+    field: NumberedField, entry: _Entry,
+    originals: Mapping[tuple[str, int], tuple[QuoteSpanV1, str]],
+) -> bool:
+    """Check the same numbered field in the complete source and any extracted fact."""
+    item, text, *_ = entry
+    if not isinstance(item, _Candidate):
+        return not _is_cut(entry) and field.distinct(text)
+    if len(item.quotes) != 1:
+        return False
+    quote, = item.quotes
+    source = originals.get((quote.evidence_id, quote.byte_start))
+    if not source:
+        return False
+    span, words = source
+    end = span.byte_start + len(_CLAUSE_END.sub("", words).encode())
+    return (end <= quote.byte_end <= span.byte_end and asserts(words)
+            and field.distinct(words, text))
 
 
 def _read_as(entry: _Entry) -> str:

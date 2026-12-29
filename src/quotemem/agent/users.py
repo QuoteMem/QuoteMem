@@ -225,8 +225,8 @@ def record_main_scope(writer: Writer, main: str | None) -> None:
         service_log.fault(service_log.Place.DATA_FOLDER, error)
 
 
-def offline_user(store: ExistingStore, bind: Callable[[str, object], str], name: str) -> str:
-    """Keep exact registered names. Only the last Writer can establish aliases for the rest."""
+def offline_user(store: ExistingStore, bind: Callable[[str, object], str], name: str) -> str | None:
+    """Resolve an exact name or a proven alias. None means neither could be verified."""
     from quotemem.cloud.snapshot import user_of as registered
     from quotemem.core.identity import scope_id
     from quotemem.core.platform_files import open_regular_file, validate_private_descriptor
@@ -240,11 +240,11 @@ def offline_user(store: ExistingStore, bind: Callable[[str, object], str], name:
             record = file.read(128)
         scope = record.partition(b" ")[0].decode("ascii")
     except (OSError, QuoteMemError, UnicodeError):
-        return name
+        return None
     lease = store.get_control("lease:writer")
     if lease is None or not hmac.compare_digest(
             record, _scope_record(scope, lease["value"]["owner_instance_id"], bind)):
-        return name
+        return None
     check_name(name)
     main = registered(store, scope)
     if main is not None and scope_id("user", main) != scope:

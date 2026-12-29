@@ -184,7 +184,7 @@ _TRIVIAL: Final = re.compile(
     r"哦+|噢+|谢谢(你)?|多谢|收到|明白了?|知道了|行|继续|在吗|你好)[\s.!?,。！？，~～]*$",
     re.IGNORECASE)
 _ROTATED: Final = r":r\d+"
-"""What `HistoryImports._rotate` adds to a planned request id."""
+"""What a new attempt adds to a planned request id after a conflict."""
 _PLACES: Final = re.compile(rf":h(\d+)-(\d+):[0-9a-f]{{16}}(?:{_ROTATED})?$")
 """The first and last turn's place in an import's request id (`request_id`), also a rotated
 one's."""
@@ -691,6 +691,7 @@ class _Known:
     Attributes:
         met: The file and session pairs with a turn in the store or the ledger.
         people: The participant that a speaker of a session is, by the one that the file gives.
+        marked: Returning participants whose exact marked label the session already holds.
         conversations: The source conversation of a session, when established by held turns.
     """
 
@@ -699,6 +700,7 @@ class _Known:
     def __init__(self, held: Held, done: Set[str], sessions: Iterable[Session]) -> None:
         self.met: set[tuple[int, str]] = set()
         self.people: dict[tuple[str, str], str] = {}
+        self.marked: dict[tuple[str, str], str] = {}
         # A participant without a name is named after his first message.
         named = {one.participant for one in held.people.values()} - held.people.keys()
         names: dict[tuple[str, str | None], set[str]] = defaultdict(set)
@@ -721,6 +723,8 @@ class _Known:
                     self.met.add((cast(chat_import.FileTurn, turn).part, sid))
                 if isinstance(turn, chat_import.PersonTurn) and turn.speaker is not None:
                     shown[who := (sid, turn.participant)] = turn.speaker
+                    if turn.marked and names.get((sid, turn.marked)) == {turn.participant}:
+                        self.marked[who] = turn.marked
                     said = votes.setdefault(who, Counter())
                     if one := held.people.get(turn.key):
                         said[one.participant] += 1
@@ -857,7 +861,10 @@ class _Planner:
         sid = _session_id(session)
         for turn in session.turns:
             if isinstance(turn, chat_import.PersonTurn):
-                turn.participant = self.known.people.get((sid, turn.participant), turn.participant)
+                participant = self.known.people.get((sid, turn.participant), turn.participant)
+                if participant == turn.participant and turn.speaker is not None:
+                    turn.speaker = self.known.marked.get((sid, participant), turn.speaker)
+                turn.participant = participant
         start = None if excluded else self.live_from(sid)
         cutoffs = [at for at in (self.held.live_since, start) if isinstance(at, int)]
         keys: list[list[str]] = []
@@ -1368,12 +1375,14 @@ class HistoryImports:
         with _understood() as found, chat_import.refused(), self.chats.reading(
                 request.get("upload_id")) as (upload, files), ChatParts(
                     files, no_header=answers.no_header) as parts:
-            if parts.csv:
-                found["csv"] = True
-            user = self.port.user_of(_named_user(request) or DATASET + chat_import.dataset_for(
-                parts, answers.encoding, files[0].name))
-            life, before = self._life(user), [*map(reading_of, self._readings(user))]
-            look = chat_import.look(parts, answers, before, now_ms=self.clock_ms())
+            try:
+                user = self.port.user_of(_named_user(request) or DATASET + chat_import.dataset_for(
+                    parts, answers.encoding, files[0].name))
+                life, before = self._life(user), [*map(reading_of, self._readings(user))]
+                look = chat_import.look(parts, answers, before, now_ms=self.clock_ms())
+            finally:
+                if parts.csv:
+                    found["csv"] = True
             found |= {"user_id": user, "software": look.software, "chat": look.document()}
             look.check_destination(dataset=bool(dataset_name(user)))
             if look.open:
@@ -1893,10 +1902,8 @@ class HistoryImports:
                     ) -> tuple[int, dict[str, object], dict[str, str], bool]:
         """Read the same Add to completion even after a pause or cancel, and whether the
         service took it before that answer. An erased user ends the job (status 0). A timeout
-        leaves the request id for another try. An Add that is stored is asked again while its
-        answer cannot say what it did (``agent.added`` is null). One that is still being completed
-        is asked again once it has ended (`_ended`), and after a pause when it was started again
-        by that question."""
+        leaves the request id for another try. An Add still being completed is asked again
+        once it has ended (`_ended`), and after a pause if that question started it again."""
         started = self.clock_ms()
         turns = self._turns.pop(cast(str, body.get("request_id")), None)
         headers = {"prefer": "respond-async",
@@ -1907,7 +1914,7 @@ class HistoryImports:
                            for char in self.release) else "")}
         if keep:
             headers["x-quotemem-secrets"] = "kept"
-        polls, stored, ended = 0, cast(int | None, None), False
+        polls, ended = 0, False
         while True:
             status, answer_headers, raw = await self.port.post("/memory/add", body, headers)
             try:
@@ -1916,29 +1923,43 @@ class HistoryImports:
                 document = {}
             if not isinstance(document, dict):
                 document = {}
-            now = self.clock_ms()
-            untold = status == 200 and _untold(cast(dict[str, object], document))
-            stored = (stored or now) if untold else None
-            if status != 202 and (stored is None or now - stored > UNTOLD_LIMIT_MS):
+            if status != 202:
                 return status, cast(dict[str, object], document), answer_headers, polls > 0
             if self._state_of(job_id) is None:
                 return 0, {}, {}, True
-            if stored is None and now - started > POLL_LIMIT_MS:
+            if self.clock_ms() - started > POLL_LIMIT_MS:
                 return 504, {"code": "import_timeout"}, {}, True
             polls += 1
             hint = _retry_after(answer_headers)
             pause = min(60.0, _poll_delay(polls, hint))
-            if untold or ended or hint is not None:
+            if ended or hint is not None:
                 await sleep(pause)
                 ended = False
             else:
                 ended = await self._ended(sleep, pause)
 
     async def _read_result(self, job_id: str, user: str, session: str, request: str,
-                           sleep: Sleep) -> dict[str, object]:
+                           sleep: Sleep, headers: Mapping[str, str] | None = None,
+                           ) -> dict[str, object]:
         """Read a confirmed Add without submitting it again, even when its result is busy."""
         until = self.clock_ms() + UNTOLD_LIMIT_MS
-        for attempt in range(1, MAX_TRIES + 1):
+        remaining = UNTOLD_LIMIT_MS
+        attempt = 0
+        while True:
+            if headers is not None:
+                attempt += 1
+                remaining = min(remaining, until - self.clock_ms())
+                if remaining <= 0 or self._state_of(job_id) != "running":
+                    break
+                hint = _retry_after(headers)
+                if hint is not None and hint * 1000 > remaining:
+                    break
+                # Bound scheduled waits too if the clock moves back.
+                delay = min(remaining / 1000, max(hint or 0, _poll_delay(attempt, None)))
+                remaining -= max(1, int(delay * 1000))
+                await sleep(delay)
+                if self.clock_ms() > until or self._state_of(job_id) != "running":
+                    break
             try:
                 report, headers = await self.port.add_result(user, session, request)
             except Exception as error:  # noqa: BLE001 - the Add is already stored
@@ -1946,14 +1967,6 @@ class HistoryImports:
                 report, headers = None, {}
             if report is not None:
                 return report
-            if attempt == MAX_TRIES or self._state_of(job_id) != "running":
-                break
-            delay = _poll_delay(attempt, _retry_after(headers))
-            if self.clock_ms() + delay * 1000 > until:
-                break
-            await sleep(delay)
-            if self.clock_ms() > until or self._state_of(job_id) != "running":
-                break
         return {}
 
     async def run_once(self, sleep: Sleep) -> bool:
@@ -2009,11 +2022,15 @@ class HistoryImports:
         if status in (429, 503) and item["state"] == "pending" and not taken:
             # Nothing of it is stored: it waits like the others, and a pause or a cancel
             # holds it back.
-            await asyncio.to_thread(self._send_later, job_id, seq)
+            if not await asyncio.to_thread(self._requeue, job_id, user, item):
+                return True
         report = document.get("agent")
         agent = cast(dict[str, object], report) if isinstance(report, dict) else {}
         erased = status == 200 and agent.get("status") == "deleted"
         if status == 200 and not erased:
+            if "added" in agent and agent["added"] is None:
+                agent = await self._read_result(job_id, user, session_id,
+                                                cast(str, item["request_id"]), sleep, headers)
             await asyncio.to_thread(self._settle, job_id, host, user, item, "stored",
                                     {"status": 200, **_counts(agent)}, used,
                                     seconds if first else None)
@@ -2051,7 +2068,7 @@ class HistoryImports:
                 await asyncio.to_thread(self._settle, job_id, host, user, item, "failed",
                                         {"status": status, "code": code}, used)
             else:
-                await asyncio.to_thread(self._rotate, job_id, item)
+                await asyncio.to_thread(self._requeue, job_id, user, item, rotate=True)
         elif status in (401, 403):
             await asyncio.to_thread(self._fail, job_id, f"refused_{status}")
         else:
@@ -2059,13 +2076,24 @@ class HistoryImports:
                                     {"status": status, "code": code}, used)
         return True
 
-    def _rotate(self, job_id: str, item: Mapping[str, object]) -> None:
-        """Give an Add a new request id: its planned id with ``:r<tries>``."""
-        planned = planned_id(cast(str, item["request_id"]))
-        rotated = f"{planned[:MAX_ID_CHARS - 4]}:r{int(cast(int, item['tries'])) + 1}"
-        self.store.transact(lambda db: db.execute(
-            "UPDATE import_item SET request_id=?, state='pending' WHERE job_id=? AND seq=?",
-            (rotated, job_id, item["seq"])))
+    def _requeue(self, job_id: str, user: str, item: Mapping[str, object],
+                 *, rotate: bool = False) -> bool:
+        """Return an unaccepted Add to the queue unless its conversation was forgotten."""
+        request = cast(str, item["request_id"])
+        if rotate:
+            planned = planned_id(request)
+            request = f"{planned[:MAX_ID_CHARS - 4]}:r{cast(int, item['tries']) + 1}"
+        changed = self.store.transact(lambda db: db.execute(
+            "UPDATE import_item SET request_id=?, state='pending' "
+            "WHERE job_id=? AND seq=? AND state='sent'", (request, job_id, item["seq"])).rowcount)
+        if not changed:
+            return False
+        # A cut that passed a sent item cannot miss it again once it is pending.
+        session = cast(str, item["session_id"])
+        if _live_start(self.port, user, session) == "forgotten_conversation":
+            self.forget_conversation(user, lambda: session)
+            return False
+        return True
 
     def _mark_sent(self, job_id: str, seq: int) -> bool:
         """A picked item can be skipped by a conversation cut while it waits."""
@@ -2074,10 +2102,6 @@ class HistoryImports:
             "AND (state='sent' OR (state='pending' AND EXISTS (SELECT 1 FROM import_job "
             "WHERE import_job.job_id=import_item.job_id AND state='running')))",
             (job_id, seq)).rowcount) == 1
-
-    def _send_later(self, job_id: str, seq: int) -> None:
-        self.store.transact(lambda db: db.execute(
-            "UPDATE import_item SET state='pending' WHERE job_id=? AND seq=?", (job_id, seq)))
 
     def _untried(self, job_id: str, seq: int) -> None:
         """Give back the try an answer 429 took."""
@@ -2255,12 +2279,6 @@ def _counts(agent: Mapping[str, object]) -> dict[str, int]:
     added = agent.get("added")
     return {"held": count if type(count) is int else 0,
             "memories": added if type(added) is int else 0}
-
-
-def _untold(answer: Mapping[str, object]) -> bool:
-    """Whether the answer of a stored Add says that what it did cannot be read now."""
-    report = answer.get("agent")
-    return isinstance(report, dict) and "added" in report and report["added"] is None
 
 
 def _session_names(session_id: str) -> list[str]:

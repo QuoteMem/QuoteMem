@@ -321,13 +321,16 @@ function noteMessage(m, kept, out) {
 }
 
 // The jobs of `owners` one state folder's queue holds, as {job, owner, at}: `at` when it was
-// queued, as its file's name says.
+// queued.
 function* jobsIn(dir, owners) {
   for (const name of namesIn(path.join(dir, 'queue')).sort()) {
     const match = JOB_FILE.exec(name);
     if (!match || !owners.has(match[4])) continue;
     const job = readJson(path.join(dir, 'queue', name));
-    yield { job: job && typeof job === 'object' ? job : {}, owner: match[4], at: Number(match[1]) };
+    yield {
+      job: job && typeof job === 'object' ? job : {},
+      owner: match[4], at: job?.queuedAt ?? job?.created,
+    };
   }
 }
 

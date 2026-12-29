@@ -278,6 +278,7 @@ function markForget(readTurnKey, state) {
     (turn) => turn?.users.some((user) => user.forgetTurnKey === readTurnKey),
   );
   if (captured) captured.flushForget = true;
+  return Boolean(captured);
 }
 
 // Whether a session has a turn in flight: open or running, not held for its
@@ -378,7 +379,7 @@ function receipt(result, earlier = false) {
  * @param {boolean} [options.idleWait] - the background flusher keeps the
  *   idle rule (armIdle, runIdleWaiter): for a host whose plugin keeps no
  *   timer of its own (hook processes, OpenClaw).
- * @param {boolean} [options.listFolder] - a prompt lists the state folder in
+ * @param {boolean} [options.listFolder] - the first contact lists the state folder in
  *   ~/.quotemem/folders when it is outside ~/.quotemem (recent.mjs
  *   listStateFolder): the other plugins of this computer then read its
  *   forgets before they give the user's recent messages.
@@ -436,10 +437,22 @@ export class HookMemory {
     pruneForgotten(env, settings);
   }
 
+  // Other plugins must find the pending Keep ticket before this request leaves.
+  refresh(observe) {
+    if (this.listFolder && listStateFolder(this.env, this.settings.stateDir)) {
+      this.listFolder = false;
+    }
+    return refreshPrivacy(this.settings, observe);
+  }
+
   // A waiter reads each owner's settings and the hash of its credential here.
   // The store's own credential may change before the chat goes idle.
   registerOwner() {
-    const record = { version: 2, url: this.settings.url, userId: this.settings.userId, credential: this.queue.credential, settings: publicSettings(this.settings) };
+    const record = {
+      version: 2, url: this.settings.url, userId: this.settings.userId,
+      credential: this.queue.credential, settings: publicSettings(this.settings),
+      waiter: this.queue.waiter,
+    };
     try {
       if (JSON.stringify(readJson(this.queue.ownerFile)) !== JSON.stringify(record)) writeFileAtomic(this.queue.ownerFile, JSON.stringify(record));
       // In use now: a waiting flusher unregisters only an owner untouched for a week.
@@ -572,7 +585,7 @@ export class HookMemory {
     for (const { text, time } of wrote) {
       const stored = this.stored(text.trim());
       if (stored) {
-        turn.users.push({ text: stored, time: timeOf(time ?? at) });
+        turn.users.push({ text: stored, time: timeOf(time ?? at), prompt: state.prompts });
         turn.flushForget = true;
       }
       this.keepLast(state, sessionId, stored);
@@ -647,18 +660,29 @@ export class HookMemory {
     return cutBatch(this.settings, state.capture, state.sessionId);
   }
 
-  // The same before a request to forget said at `saidAt`: what the user said earlier in turns
-  // still in flight goes first too, so the forget finds it. Those turns stay open for the rest.
-  cutBefore(state, saidAt) {
+  // Earlier prompts in open turns go first. Their dates may tie or run backwards.
+  cutBefore(state, prompt) {
     if (this.settings.captureEvery <= 0) return [];
     for (const turn of [...runningOf(state), state.open]) {
-      const users = turn?.users.filter((said) => said.time < saidAt) ?? [];
+      const users = turn?.users.filter((said) => (said.prompt ?? 0) < prompt) ?? [];
       if (users.length === 0) continue;
       turn.users = turn.users.filter((said) => !users.includes(said));
       state.seq += 1;
       recordTurn(this.settings, state.capture, { users, turn: state.seq, completed: false }, { label: this.label });
     }
     return this.cutEarly(state);
+  }
+
+  // A background read may finish after the next prompt. Only its own turn can authorize
+  // a cut. Publish before releasing the session's copy, in the read's queue position.
+  async beforeRead(job, number) {
+    await this.update(job.body.client_session_id, (state) => {
+      if (!markForget(job.body.turn_key, state)) return;
+      // A batch filled while the read waited may already contain a later reply.
+      if (state.seq !== job.before.seq && state.capture.pending.length) return;
+      const earlier = this.cutBefore(state, job.before.prompt);
+      this.queue.enqueue(earlier, { replaces: { number, job } });
+    }, { sweep: true });
   }
 
   enqueue(jobs, delivery) {
@@ -845,13 +869,13 @@ export class HookMemory {
     // the chat's state holds the message, nothing does.
     let stopped = { kind: 'unkept', note: (code) => this.unkept(session, text, code, started + this.settings.recallTimeoutMs) };
     try {
-      let available = await refreshPrivacy(this.settings);
-      if (this.listFolder) {
-        listStateFolder(this.env, this.settings.stateDir);
-        this.listFolder = false;
-      }
-      await this.sweep();
       const sessionId = this.sessionId(session);
+      // A question posted while this prompt waits is for a later message.
+      const snapshot = readJson(this.fileOf(sessionId));
+      const shown = this.settings.forget === 'auto' ? snapshot?.choice : null;
+      let observed;
+      let available = await this.refresh(proof => { observed = proof; });
+      await this.sweep();
       const raw = String(text ?? '');
       const stored = this.stored(raw.trim());
       const saidAt = timeOf(time ?? Date.now());
@@ -882,7 +906,8 @@ export class HookMemory {
         // The first message after a question goes to the service as its reply, however late it
         // comes: the service says when the question is over.
         const choice = this.settings.forget === 'auto' ? state.choice : null;
-        const ref = choice && !choice.used && choice.at <= started ? choice.reference : null;
+        const ref = choice && !choice.used && !shown?.used && choice.reference === shown?.reference
+          && choice.prompt === shown?.prompt ? choice.reference : null;
         if (readEnabled || unsaved || ref) {
           if (readEnabled && !ref) delayedChoice = this.queue.takeChoice(sessionId);
           const body = this.readBody(state, sessionId, raw, ref);
@@ -918,7 +943,16 @@ export class HookMemory {
         // head: tells a transcript's user message apart from an earlier one
         // (openTurn), without keeping the raw text.
         const forgetTurnKey = !delayedChoice && reading?.body.text === stored ? reading.body.turn_key : null;
-        const users = stored ? [{ text: stored, time: saidAt, ...(forgetTurnKey ? { forgetTurnKey } : {}) }] : [];
+        const prompt = state.prompts;
+        // Only an earlier hook can witness a write before this prompt.
+        if (observed) state.afterWrite = observed;
+        const proof = snapshot?.afterWrite;
+        const after = proof && proof[1] <= saidAt && saidAt < proof[0] && proof[1] <= started
+          ? { afterWrite: proof } : {};
+        const users = stored ? [{
+          text: stored, time: saidAt, prompt, ...after,
+          ...(forgetTurnKey ? { forgetTurnKey } : {}),
+        }] : [];
         const head = promptHead(raw);
         if (running) {
           running.said = [...(running.said ?? []), said];
@@ -943,7 +977,11 @@ export class HookMemory {
         const inform = !this.mcpInstructions && !state.recall.savingNoted
           && !this.settings.problem && this.saves(stored)
           && worthStoring(stored, { asked: Boolean(state.capture.question) });
-        return { duplicate: false, inform, firstContext: state.recall.turns === 1 };
+        const prior = forgetTurnKey && this.saves(stored) && (
+          state.capture.pending.length || [state.open, ...runningOf(state)].some(
+            t => t?.users.some(u => (u.prompt ?? 0) < prompt)));
+        return { duplicate: false, inform, firstContext: state.recall.turns === 1,
+          prompt, before: prior ? { prompt, label: this.label, seq: state.seq } : undefined };
       });
       // The turn's Add brings the message to the service, which reads it. No Add holds a mere
       // secret, nor says that it answers a question.
@@ -1039,6 +1077,8 @@ export class HookMemory {
           return earlier ? { context: earlier, kind: 'forget' } : none;
         }
         const { choose_ref: answers, ...own } = reading.body;
+        const offlineReply = answers && !read.over && read.status === 'retry'
+          && (read.transport || read.code === 'recall_paused');
         if (read.status === 'requests') {
           statements = read.requests
             .map(({ statement, requestKey, refersBack, choiceRef }) => ({ statement, refersBack, body: forgetBody(this.settings, sessionId, `${turnKey}:${nonce}`, statement, { requestKey, choiceRef }) }))
@@ -1048,15 +1088,19 @@ export class HookMemory {
           this.flush();
           tell(forgetUnsureNote(), 'unsure');
           return { context: earlier, kind: 'forget' };
-        } else if (unsaved ? ['retry', 'auth'].includes(read.status) : read.status === 'retry' && read.timeout && (read.sent || !answers)) {
+        } else if (offlineReply || (unsaved ? ['retry', 'auth'].includes(read.status)
+          : read.status === 'retry' && read.timeout && (read.sent || !answers))) {
           if (unsaved) {
-            await this.update(sessionId, (state) => this.enqueue(this.cutBefore(state, saidAt)));
+            await this.update(sessionId, (state) =>
+              this.enqueue(this.cutBefore(state, outcome.prompt)));
             await this.queueSessions({ all: true, except: sessionId });
           }
-          await this.queueRead(sessionId, { ...reading, ...(read.over ? { body: own } : {}), saidAt, alone: Boolean(answers) || !this.saves(stored) });
-          // Sent to the service, which is still answering it (not one that
-          // did not answer at all: that turn is "memory unavailable").
-          pendingRead = read.sent === true;
+          await this.queueRead(sessionId, {
+            ...reading, ...(read.over ? { body: own } : {}), saidAt, before: outcome.before,
+            alone: Boolean(answers) || !this.saves(stored),
+          });
+          // An offline answer keeps the question handle. No later message can use it.
+          pendingRead = read.sent === true || Boolean(offlineReply);
         } else {
           if (answers && !read.over && ['retry', 'auth', 'failed'].includes(read.status)) {
             // No Add answers this question: it stays open for the next message.
@@ -1089,7 +1133,7 @@ export class HookMemory {
         try {
           await this.update(sessionId, (state) => {
             mark?.(state);
-            this.enqueue(this.cutBefore(state, saidAt));
+            this.enqueue(this.cutBefore(state, outcome.prompt));
           });
         } catch (error) {
           // Retry only the mark. Earlier jobs may already be in the queue.
@@ -1382,7 +1426,7 @@ export class HookMemory {
       // after an answer is: that answer did not say for sure what it picks.
       const waits = state.choice?.reference === read.reference && !state.choice.used;
       if (state.open?.turn !== turnKey || waits || Date.now() - at >= CHOICE_TTL_MS) return false;
-      state.choice = { reference: read.reference, at: Date.now() };
+      state.choice = { reference: read.reference, prompt: state.prompts, at: Date.now() };
       return true;
     });
     if (!shown) return null;
@@ -1484,7 +1528,11 @@ export class HookMemory {
   // before. `alone`: no Add holds the message.
   readJobs(readings) {
     return readings.filter(({ id }) => !this.queue.result(id) && !this.queue.has(id))
-      .map(({ id, body, typed, saidAt, alone }) => ({ kind: 'forget', read: true, request_id: id, body, ...sealTyped(this.settings, id, typed), saidAt, ...(alone ? { alone } : {}), inChat: true, quiet: true, url: this.settings.url, created: Date.now(), attempts: 0, nextAt: 0 }));
+      .map(({ id, body, typed, saidAt, alone, before }) => ({
+        kind: 'forget', read: true, request_id: id, body, ...sealTyped(this.settings, id, typed),
+        saidAt, before, ...(alone ? { alone } : {}), inChat: true, quiet: true,
+        url: this.settings.url, created: Date.now(), attempts: 0, nextAt: 0,
+      }));
   }
 
   // Keep only the IDs until their notes reach the host.
@@ -1746,11 +1794,13 @@ export class HookMemory {
    */
   async reply({ session, turn = null, text = null, secret = false, time, completed = true, exact = false, transcript = null, wrote = [] }) {
     scheduleUpdate(this.settings, this.env, this.updater);
-    await refreshPrivacy(this.settings);
+    let observed;
+    await this.refresh(proof => { observed = proof; });
     const sessionId = this.sessionId(session);
     const at = Date.now();
     const said = { reply: completed ? text : null, time: time ?? at, completed };
     await this.endTurn('reply', sessionId, wrote, (state) => {
+      if (observed) state.afterWrite = observed;
       // A reply that names a credential, whichever turn it ends (commit).
       if (secret || (typeof text === 'string' && namesSecret(text))) state.secretAt = at;
       // An earlier turn superseded long enough ago is saved first.
@@ -1790,7 +1840,7 @@ export class HookMemory {
    *   `wrote`: what the user wrote while it ran (reply), not told before.
    */
   async hold({ session, turn, transcript = null, wrote = [] }) {
-    if (wrote.length > 0) await refreshPrivacy(this.settings);
+    if (wrote.length > 0) await this.refresh();
     const sessionId = this.sessionId(session);
     const at = Date.now();
     await this.endTurn('hold', sessionId, wrote, (state) => {
@@ -1853,7 +1903,7 @@ export class HookMemory {
    */
   async catchUp({ session, file, completed = false }) {
     try {
-      await refreshPrivacy(this.settings);
+      await this.refresh();
       const sessionId = this.sessionId(session);
       const readings = [];
       const queued = await this.update(sessionId, async (state) => {
@@ -2170,7 +2220,7 @@ export class HookMemory {
       if (!job || typeof job !== 'object' || job.kind === 'forget') continue;
       const ahead = earlier;
       earlier = true;
-      if (Number(entry.name.slice(0, 15)) < since || job.forSession !== sessionId) continue;
+      if ((job.queuedAt ?? job.created) < since || job.forSession !== sessionId) continue;
       if (!ahead && job.accepted && !leansOnReplies(job)) {
         first = { key: entry.key, at: Number(job.acceptedAt) || 0 };
       } else {
@@ -2444,6 +2494,9 @@ export async function runIdleWaiter(settings, log, {
       const sameStore = own.store && own.store === settings.store
         && own.localService?.followsStore && settings.localService?.followsStore;
       if (!sameStore && data.credential !== memory.queue.credential) continue;
+      // Yield this owner only when the sender its hook chose has taken the idle lock.
+      if (data.waiter && data.waiter !== memory.queue.waiter
+          && memory.queue.idleWaiting(data.waiter)) continue;
       if (!(own.idleFlushMs > 0) || !(own.captureEvery > 0)) continue;
       const text = JSON.stringify(own);
       let other = others.get(name);

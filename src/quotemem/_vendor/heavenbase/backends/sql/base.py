@@ -3016,7 +3016,8 @@ class SQLBackend(Backend):
             db, table, side_specs = storage
             stmt = self._construct(entity_id, "scan", lambda: select(*self._select_cols(entity_id, table)).order_by(table.c.object_id))
         with self._read_scope(db):
-            rows = self._decode_side_rows(side_specs, db.orm_execute(stmt, readonly=True).to_dicts())
+            result = db.orm_execute(stmt, readonly=True).cache()
+            rows = self._decode_side_rows(side_specs, list(result))
         rows.sort(key=lambda row: str(row.get("object_id")))
         return rows
 
@@ -3097,7 +3098,9 @@ class SQLBackend(Backend):
                 page = self._construct(entity_id, f"scan_page_after{shape}", lambda: page_select().where(table.c.object_id > bindparam("after_id")))
                 params = {"after_id": after, "page_size": batch_size}
         with self._read_scope(db):
-            return self._decode_side_rows(side_specs, db.orm_execute(page, params, readonly=True).to_dicts(), selection)
+            # The private result is consumed once. Iteration gives each row its own dictionary.
+            result = db.orm_execute(page, params, readonly=True).cache()
+            return self._decode_side_rows(side_specs, list(result), selection)
 
     def get_many(self, entity_id: str, object_ids: Iterable[Any], *, columns: Sequence[str] | None = None) -> List[Optional[Dict[str, Any]]]:
         """Return rows with batched ``WHERE object_id IN (...)`` lookups.
@@ -3144,8 +3147,9 @@ class SQLBackend(Backend):
         rows_by_id: Dict[Any, Dict[str, Any]] = {}
         with self._read_scope(db) if len(batches) == 1 else self._locked_read(db):
             for batch in batches:
-                rows = db.orm_execute(stmt, {"object_ids": list(batch)}, readonly=True).to_dicts()
-                for row in self._decode_side_rows(side_specs, rows, selection):
+                params = {"object_ids": list(batch)}
+                result = db.orm_execute(stmt, params, readonly=True).cache()
+                for row in self._decode_side_rows(side_specs, list(result), selection):
                     rows_by_id[row.get("object_id")] = row
         return [rows_by_id.get(row_id) for row_id in ordered_ids]
 

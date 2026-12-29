@@ -60,6 +60,7 @@ from quotemem.core.privacy_words import (
     CHANGE,
     CHECK_NUMBER_LABELS,
     CODE_LABELS,
+    DETERMINERS,
     ENGLISH,
     KIND_MARK,
     LABELS,
@@ -74,6 +75,7 @@ from quotemem.core.privacy_words import (
     PLACEHOLDERS,
     SCHEME,
     SHAPED_LABELS,
+    SOURCE,
     TAKEN_OUT,
     TARGET,
     TOKEN,
@@ -401,8 +403,10 @@ def _labelled() -> Iterator[Form]:
                     f"{_any_of(words, _EITHER_DASH)}[{_S}]*{_BY_IS}[{_S}]+{value}")
 
 
-_OPEN_QUOTE: Final = "[\"'\u201c\u2018\u300c\u300e\u00ab]"
-_CLOSE_QUOTE: Final = "[\"'\u201d\u2019\u300d\u300f\u00bb]"
+QUOTES: Final = dict(zip("\"'\u201c\u2018\u300c\u300e\u00ab",
+                         "\"'\u201d\u2019\u300d\u300f\u00bb", strict=True))
+_OPEN_QUOTE: Final = "[" + "".join(QUOTES) + "]"
+_CLOSE_QUOTE: Final = "[" + "".join(QUOTES.values()) + "]"
 _QUOTED: Final = (_OPEN_QUOTE + "([^\"'\u201d\u2019\u300d\u300f\u00bb\\r\\n]{1,2048})"
                   + _CLOSE_QUOTE)
 """A value in quotation marks, of a bounded length: a mark that is never closed is not looked
@@ -518,7 +522,8 @@ def _expression_end(*, literal: bool) -> str:
 
 _END_EXPR: Final = _expression_end(literal=False)
 _END_AMBIGUOUS: Final = _expression_end(literal=True)
-_ARGS: Final = r"[^\r\n()]{0,256}"
+_FLAT: Final = r"[^\r\n()]{0,256}"
+_ARGS: Final = rf"{_FLAT}(?:(?<=[A-Za-z_])\({_FLAT}\){_FLAT})?"
 _EXPRESSION: Final = re.compile(
     rf"""(?:{_FIELD})?{_NAME}(?:\([ \t]*(?:["']{_ARGS}|\.\.\.)?\)"""
     rf"""|\[[ \t]*["'][^\r\n\]]{{1,256}}\]){_END_EXPR}"""
@@ -579,10 +584,17 @@ def _linked(language: Language, words: Iterable[str], kind: str, value: str = ""
     yield _told(kind, "stated", words, f"{label}{_CLOSED}{_gap(language, clause=True)}"
                 f"{_separator(language, clause=True)}{value}")
     if language is ENGLISH:
-        yield _told(kind, "stated", words,
-                    f"(?<![{_W}]){_any_of(CHANGE, ' ')}{_gap(language)}[ \t]+{label}"
-                    f"{_gap(language, clause=True, more=(TARGET,))}[ \t]+{_cased(TARGET)}"
-                    f"(?![{_W}]){value}")
+        verb = _any_of(CHANGE, " ")
+        change = f"(?<![{_W}]){verb}{_gap(language)}[ \t]+{label}"
+        target = f"[ \t]+{_cased(TARGET)}(?![{_W}])"
+        yield _told(kind, "stated", words, change + _gap(language, clause=True, more=(TARGET,))
+                    + target + value)
+        if kind == "password":
+            pair = f"(?:{change}|{label}[ \t]+{verb})[ \t]+{_cased(SOURCE)}[ \t]+"
+            yield _told(kind, "stated", words, pair + _FIELD_VALUE.pattern + target)
+            yield _told(kind, "stated", words,
+                        f"{label}[ \t]+{verb}[ \t]+{_cased(SOURCE)}[ \t]+"
+                        f"{_SIGN_IN_FIELD}{{{MIN_DISTINCT},}}{target}{value}")
 
 
 _LINE: Final = r"(?<![^\r\n])"
@@ -596,12 +608,15 @@ _FIELD_WORDS: Final = tuple(dict.fromkeys(
     word for language in (ENGLISH, *LANGUAGES.values()) for word in language.passwords))
 _FIELD_LABEL: Final = _any_of(_FIELD_WORDS, "[ \t]+")
 _SIGN_IN_FIELD: Final = "[A-Za-z0-9!#$%&*+.?@^_~/-]"
-_MIXED_FIELD: Final = (
-    f"(?={_SIGN_IN_FIELD}{{{MIN_DISTINCT}}})"
-    f"(?:(?={_SIGN_IN_FIELD}*[0-9]{{3}})"
-    f"|(?={_SIGN_IN_FIELD}*[A-Z])(?={_SIGN_IN_FIELD}*[0-9]{{2}}))"
-    f"([A-Za-z]{_SIGN_IN_FIELD}*)")
 _NUMBERED: Final = f"{_FIELD_LABEL}[0-9]+"
+
+
+def _mixed_field(sign: str) -> str:
+    return (f"(?={sign}{{{MIN_DISTINCT}}})(?:(?={sign}*[0-9]{{3}})"
+            f"|(?={sign}*[A-Z])(?={sign}*[0-9]{{2}}))([A-Za-z]{sign}*)")
+
+
+_MIXED_FIELD: Final = _mixed_field(_SIGN_IN_FIELD)
 _FIELD_VALUE: Final = re.compile(f"(?!{_NUMBERED}(?!{_SIGN_IN_FIELD})){_MIXED_FIELD}")
 _BARE_FIELD: Final = rf"(?!{_NUMBERED}{_EOL}){_MIXED_FIELD}(?<!\.)"
 _LINE_VALUE: Final = _BARE_FIELD + _EOL
@@ -610,7 +625,12 @@ _EARLIER_FIELD: Final = re.compile(rf"\n{_SPACE}{_LINE_VALUE}\r?\n")
 _AFTER_OWNER: Final = re.compile(rf"{_CONTACT}[ \t]+[^ \t\r\n]+[ \t]+[^ \t\r\n]")
 _AMOUNT: Final = re.compile("[0-9]+")
 _COLUMNS: Final = ("|", "\t", ",")
-_QUOTED_CELL: Final = r""""([^"\r\n]+)"|'([^'\r\n]+)'"""
+_CSV_CELL: Final = re.compile(
+    rf'(?:{_SPACE}"(?:[^"\r\n]|"")*"(?!")(?:[ \t\r]*(?=,)|{_EOL}\r?(?![\s\S]))'
+    r'|[^,"\n]*(?=,|(?![\s\S])))')
+_CSV_SIGNS: Final = _SIGN_IN_FIELD.replace("[", '[ ",')
+_CSV_VALUE: Final = re.compile(f"(?!{_NUMBERED}(?!{_CSV_SIGNS})){_mixed_field(_CSV_SIGNS)}")
+_QUOTED_CELL: Final = r""""((?:[^"\r\n]|"")+)"(?!")|'([^'\r\n]+)'"""
 _CELL: Final = re.compile(
     rf"{_SPACE}(?:{_QUOTED_CELL}|"
     r"""(?!\[[A-Za-z_]+\][ \t\r]*(?![\s\S]))([^ \t\r\n"']+))[ \t\r]*""")
@@ -628,10 +648,22 @@ def _fields() -> Iterator[Form]:
     """
     sign = "[A-Za-z0-9!#$%&*+.?@^_~-]"
     quoted = f"{_mixed(sign)}[A-Za-z0-9]{sign}{{{MIN_DISTINCT - 1},}}"
+    predicates: list[str] = []
     for language in (ENGLISH, *LANGUAGES.values()):
         yield _told("password", "stated", language.passwords,
                     f"{_label(language, language.passwords)}{_SPACE}"
                     f"{_OPEN_QUOTE}({quoted}){_CLOSE_QUOTE}")
+        links = [link for link in (*language.copulas, *language.tenses) if link.isalpha()]
+        if links:
+            gap = _SPACE if language.script == "unspaced" else "[ \t]+"
+            owner = f"(?:{_any_of(DETERMINERS, ' ')}{gap})?" if language is ENGLISH else ""
+            predicates.append(f"{gap}{_any_of(links, ' ')}{gap}{owner}"
+                              f"{_label(language, language.passwords)}")
+
+    # A complete predicate can put the label last.
+    begin = rf"(?:(?<![^\r\n\u3002\uff01]){_SPACE}|(?<=[.!])[ \t]+)"
+    yield _told("password", "stated", _FIELD_WORDS,
+                f"{begin}(?:{_QUOTED}|{_FIELD_VALUE.pattern})(?:{'|'.join(predicates)})!?{_EOL}")
 
     words, label, value = _FIELD_WORDS, _FIELD_LABEL, _FIELD_VALUE.pattern
     heading = rf"""(?<![\s\S]){_SPACE}["']?{label}["']?[ \t\r]*(?![\s\S])"""
@@ -738,7 +770,9 @@ def _contacts() -> Iterator[Form]:
                f"(?![A-Za-z_{_D}-])", ("@",), before=f"(?<![A-Za-z_.+%{_D}-])")
     digit = f"[{_D}]"
     end = rf"(?![A-Za-z_\/:{_D}-]|[ .-]{digit})"
-    local = f"{digit}{{3}}[.-]{digit}{{3}}[.-]{digit}{{4}}"
+    area = f"0{digit}{{2,3}}"
+    local = (f"(?:{digit}{{3}}[.-]{digit}{{3}}[.-]{digit}{{4}}"
+             f"|{area}[.-](?:{digit}{{7,8}}|{digit}{{3,4}}[.-]{digit}{{4}}))")
     yield Form(
         "phone", "phone", "contact",
         f"(?:{local}(?= {local}{end})|"
@@ -746,7 +780,7 @@ def _contacts() -> Iterator[Form]:
         rf"|{digit}{{1,4}}\)?)){{2,5}}"  # international
         rf"|\({digit}{{2,4}}\)[ .-]?{digit}{{3,4}}[ .-]?{digit}{{3,4}}"  # (area) local
         f"|{digit}{{3,4}}[ .-]{digit}{{3,4}}[ .-]{digit}{{3,4}}"  # separated groups
-        f"|0{digit}{{2,3}}[ .-]{digit}{{7,8}}"  # area code
+        f"|{area}[ .-]{digit}{{7,8}}"  # area code
         f"|1[3-9]{digit}{{9}}"  # mainland China mobile
         f"|1[ .-]{digit}{{3}}[ .-]{digit}{{3}}[ .-]{digit}{{4}}"  # North America
         f"){end})", "digits", "digits8",
@@ -1133,10 +1167,25 @@ def _next(read: _Read, text: str, match: re.Match[str]) -> re.Match[str] | None:
         read.behind.match(text, end + 1) if text.startswith(" ", end) else None)
 
 
+def _cells(line: str, separator: str) -> list[str]:
+    """Keep quoted commas inside their cells and preserve the original offsets."""
+    if separator != "," or '"' not in line:
+        return line.split(separator)
+    cells: list[str] = []
+    at = 0
+    while at <= len(line):
+        match = _CSV_CELL.match(line, at)
+        if match is None:
+            return line.split(separator)
+        cells.append(match[0])
+        at = match.end() + 1
+    return cells
+
+
 def _columns(read: _Read, text: str) -> Iterator[_Hit]:
     """A password column in consecutive rows of the same width.
 
-    An unruled row needs a distinctive value. Only simple cells are read. Offsets
+    An unruled row needs a distinctive value. Each row takes one line. Offsets
     refer to the original lines, including any quotes or carriage returns.
     """
     if "\n" not in text:
@@ -1149,7 +1198,7 @@ def _columns(read: _Read, text: str) -> Iterator[_Hit]:
         ruled = False
         for line in text.split("\n"):
             cursor, offset = offset, offset + len(line) + 1
-            cells = line.split(separator)
+            cells = _cells(line, separator)
             if len(cells) != width or len(cells) < 2:
                 columns.clear()
             if len(cells) < 2:
@@ -1176,7 +1225,8 @@ def _columns(read: _Read, text: str) -> Iterator[_Hit]:
                 group = match.lastindex or 0
                 value = match[group]
                 bare = group == 3
-                if not ruled and not (last and bare) and not _FIELD_VALUE.fullmatch(value):
+                shape = _CSV_VALUE if separator == "," and group == 1 else _FIELD_VALUE
+                if not ruled and not (last and bare) and not shape.fullmatch(value):
                     continue
                 if _variable(value, bare=bare) or bare and _EXPRESSION.match(value):
                     continue
@@ -1503,7 +1553,8 @@ def table() -> dict[str, object]:
         "joinedWords": _JOINED_WORDS.pattern,
         "columns": {"separators": list(_COLUMNS), "cell": _CELL.pattern,
                     "lastCell": _LAST_CELL.pattern, "divider": _DIVIDER.pattern,
-                    "value": _FIELD_VALUE.pattern},
+                    "value": _FIELD_VALUE.pattern, "csv": _CSV_CELL.pattern,
+                    "quoted": _CSV_VALUE.pattern},
         "valueChecks": {"variable": _VARIABLE.pattern, "expression": _EXPRESSION.pattern,
                         "field": _EARLIER_FIELD.pattern, "owner": _AFTER_OWNER.pattern,
                         "bareVariable": _BARE_VARIABLE.pattern,

@@ -462,6 +462,8 @@ class ColmapOpenMVS:
                                   "memory_bytes": memory[0] if memory else None}
         reason = _unsupported()
         if reason is not None:
+            if reason == "glibc_too_old":
+                common["min_glibc"] = ".".join(map(str, _MIN_GLIBC))
             return EngineState(state=EngineStatus.UNSUPPORTED, reason=reason, **common)
         files = cast(tuple[Download, Download], artifacts())
         missing = tuple(
@@ -601,25 +603,21 @@ class ColmapOpenMVS:
         images = photos[0].parent
         build = work / "build"
         build.mkdir()
+        threads, environment = _worker_environment(_memory())
         plan = {"pycolmap": str(colmap_dir), "openmvs": str(openmvs_dir), "images": str(images),
                 "names": [photo.name for photo in photos], "single_camera": _one_size(photos),
-                "work": str(build), "threads": _threads(memory),
-                "detail": settings}
+                "work": str(build), "threads": threads, "detail": settings}
         plan_path = work / "plan.json"
         plan_path.write_text(json.dumps(plan), encoding="utf-8")
         progress(Stage.PREPARING, 5.0, None)
-        mesh = self._work(plan_path, progress, cancel, started)
+        mesh = self._work(plan_path, environment, progress, cancel, started)
         progress(Stage.CONVERTING, 92.0, None)
         model = finish_model(mesh, work / "model.glb")
         progress(Stage.CONVERTING, 97.0, None)
         return model
 
-    def _work(self, plan: Path, progress: Progress, cancel: threading.Event,
-              started: float) -> Path:
-        environment = {name: os.environ[name] for name in (
-            "PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL")
-            if name in os.environ}
-        environment["OMP_NUM_THREADS"] = str(_threads(_memory()))
+    def _work(self, plan: Path, environment: dict[str, str], progress: Progress,
+              cancel: threading.Event, started: float) -> Path:
         try:
             process = subprocess.Popen(
                 [sys.executable, "-I", str(_WORKER), str(plan)], stdin=subprocess.PIPE,
@@ -778,10 +776,22 @@ def _clean(lines: Sequence[str], work: Path) -> list[str]:
     return cleaned
 
 
-def _threads(memory: tuple[int, int] | None) -> int:
+def _worker_environment(memory: tuple[int, int] | None) -> tuple[int, dict[str, str]]:
     """At most 8 threads, 4 below 8 GB free: SIFT on the CPU takes about 0.33 GB a thread."""
+    source = os.environ
+    environment = {name: source[name] for name in (
+        "PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL")
+        if name in source}
     cap = 4 if memory is not None and memory[1] < 8 * 1024**3 else 8
-    return max(1, min(cap, (os.cpu_count() or 2) - 1))
+    try:
+        limit = int(source.get("OMP_NUM_THREADS", "").partition(",")[0])
+    except ValueError:
+        limit = 0
+    if limit > 0:
+        cap = min(cap, limit)
+    threads = max(1, min(cap, (os.cpu_count() or 2) - 1))
+    environment["OMP_NUM_THREADS"] = str(threads)
+    return threads, environment
 
 
 def _one_size(photos: Sequence[Path]) -> bool:

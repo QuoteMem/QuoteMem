@@ -718,3 +718,46 @@ test('idle: the Windows way of starting is chosen for win32; without PowerShell 
   await waitFor(() => saved('Started plainly.'), IDLE_MS + 6000, 'the idle save');
   assert.equal(fs.existsSync(path.join(stateDir, DIRECT_START_FILE)), false);
 });
+
+test('idle: a newly installed sender takes the next wake from the old folder', async () => {
+  const server = await serve({ '/memory/add': stored });
+  const settings = await testSettings(server.url, tempDir(), {
+    captureEvery: 3, idleFlushMs: 1000, forget: 'off', recall: 'off',
+  });
+  const previous = new HookMemory({
+    settings, log: quiet, host: 'test', env: {}, idleWait: true,
+  });
+  const text = 'Je prends le train.';
+  await previous.prompt({ session: 'one', turn: 'a', text });
+  await previous.reply({ session: 'one', turn: 'a', text: 'Bien.' });
+  const install = tempDir();
+  for (const name of fs.readdirSync(CORE).filter(name => /\.(mjs|json)$/.test(name))) {
+    fs.copyFileSync(path.join(CORE, name), path.join(install, name));
+  }
+  const next = await import(pathToFileURL(path.join(install, 'index.mjs')).href);
+  const current = new next.HookMemory({
+    settings: { ...settings }, log: quiet, host: 'test', env: {}, idleWait: true,
+  });
+  assert.equal(current.queue.lockFile, previous.queue.lockFile);
+  assert.notEqual(current.queue.idleLockFile, previous.queue.idleLockFile);
+  const file = current.fileOf(current.sessionId('one'));
+  const past = new Date(Date.now() - 10_000);
+  fs.utimesSync(file, past, past);
+  const lock = core.tryLock(current.queue.idleLockFile);
+  assert.ok(lock);
+  try {
+    await runIdleWaiter({ ...settings }, quiet, { env: {} });
+    assert.equal(server.of('/memory/add').length, 0);
+  } finally {
+    core.releaseLock(lock);
+  }
+  await next.runIdleWaiter({ ...settings }, quiet, { env: {} });
+  assert.deepEqual(server.of('/memory/add').map(users), [[text]]);
+  const more = 'Mi casa está en Toledo.';
+  await current.prompt({ session: 'one', turn: 'b', text: more });
+  await current.reply({ session: 'one', turn: 'b', text: 'Vale.' });
+  fs.utimesSync(file, past, past);
+  // If no successor started, the previous sender still drains the chat.
+  await runIdleWaiter({ ...settings }, quiet, { env: {} });
+  assert.deepEqual(server.of('/memory/add').map(users), [[text], [more]]);
+});

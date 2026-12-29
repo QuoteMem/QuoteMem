@@ -153,9 +153,9 @@ def _rewrite(workspace: Path, name: str, temp: Path) -> CompactedFile | None:
             try:
                 connection.execute("REINDEX")
             except sqlite3.IntegrityError as error:
-                raise damaged(name, "two rows have one key", "rebuild") from error
+                raise damaged(database, "two rows have one key", "rebuild") from error
             if (found := damage_in(connection)) is not None:
-                raise damaged(name, found, "rebuild")
+                raise damaged(database, found, "rebuild")
             if journal == "wal":
                 connection.execute("PRAGMA journal_mode = WAL")
         descriptor = open_private_file(new, os.O_RDWR)
@@ -256,7 +256,7 @@ def compact_store(data_dir: Path, environment: Mapping[str, str]) -> list[Compac
                 except sqlite3.DatabaseError as error:
                     if not is_damage(error):
                         raise
-                    raise damaged(name, UNREADABLE, "rebuild") from error
+                    raise damaged(workspace / name, UNREADABLE, "rebuild") from error
                 if compacted is not None:
                     done.append(compacted)
             _record(workspace, now_ms())

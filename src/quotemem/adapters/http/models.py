@@ -145,6 +145,14 @@ AFTER_WRITE_SCOPE: Final = "quotemem.after_write_ms"
 """A write the service has verified a note follows. Never taken from a message field."""
 
 
+def sole_prompt(request: AddRequestV1) -> AddMessageV1 | None:
+    """One personal prompt, possibly accompanied by assistant context."""
+    prompts = [m for m in request.messages if m.role != "assistant"]
+    if len(prompts) != 1 or not prompts[0].may_ask or prompts[0].timestamp is None:
+        return None
+    return prompts[0]
+
+
 def parse_add_body(body: bytes, arrived: PrivacyPosition | None = None,
                    after_write: int | None = None) -> AddRequestV1:
     """Normalize one HTTP Add payload before any application side effect.
@@ -247,11 +255,10 @@ def parse_add_body(body: bytes, arrived: PrivacyPosition | None = None,
         except ValidationError:
             raise QuoteMemError("invalid_request", "Add request fields are invalid") from None
     request = parse_add_request(raw)
-    if after_write is not None and len(cast(list[object], messages)) == 1:
-        note = request.messages[0]
-        if note.may_ask and note.timestamp is not None:
-            note = note.model_copy(update={"after_write_ms": after_write})
-            return request.model_copy(update={"messages": (note,)})
+    if after_write is not None and (note := sole_prompt(request)) is not None:
+        seen = note.model_copy(update={"after_write_ms": after_write})
+        ordered = tuple(seen if m is note else m for m in request.messages)
+        return request.model_copy(update={"messages": ordered})
     return request
 
 

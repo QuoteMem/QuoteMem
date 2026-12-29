@@ -455,8 +455,10 @@ def render(texts: Mapping[str, str], target: str) -> str:
     return json.dumps(message, ensure_ascii=False)
 
 
-def _located(quote: QuoteV1, texts: Mapping[str, str],
-             target: str | None = None) -> tuple[str, int, int] | None:
+def _located(
+    quote: QuoteV1, texts: Mapping[str, str], target: str | None,
+    original: Mapping[str, str] | None,
+) -> tuple[str, int, int] | None:
     """Where a quote stands in its offered text, or None when it is not an exact substring.
     A quote that names no source (`UNSOURCED`) is words of the ``target`` sentence alone. With
     no message before this one, "previous" can only mean a sentence shown here: the one
@@ -475,18 +477,26 @@ def _located(quote: QuoteV1, texts: Mapping[str, str],
     end = start + len(words)
     if start < 0 or shown.find(words, start + 1) >= 0:
         return None
-    # A run of masks needs context and cannot be quoted in part.
-    if (not words.strip(MASK) or words.startswith(MASK) and start and shown[start - 1] == MASK
-            or words.endswith(MASK) and shown.startswith(MASK, end)):
-        return None
+    if MASK in words:
+        # Every mask must come from the guard, with a complete run and a visible anchor.
+        if original is None or not any(
+                c != MASK and unicodedata.category(c)[0] in "LNS" for c in words):
+            return None
+        raw = unicodedata.normalize("NFC", original[key])
+        if (len(raw) != len(shown) or MASK in raw[start:end]
+                or words.startswith(MASK) and start and shown[start - 1] == MASK
+                or words.endswith(MASK) and shown.startswith(MASK, end)):
+            return None
     return key, start, end
 
 
-def _coordinates(quotes: Sequence[QuoteV1], texts: Mapping[str, str],
-                 target: str | None = None) -> str | None:
+def _coordinates(
+    quotes: Sequence[QuoteV1], texts: Mapping[str, str], target: str | None = None,
+    original: Mapping[str, str] | None = None,
+) -> str | None:
     # An empty quote beside one that names words names nothing more.
     worded = [quote for quote in quotes if quote.text] or quotes
-    found = [_located(quote, texts, target) for quote in worded]
+    found = [_located(quote, texts, target, original) for quote in worded]
     if any(place is None for place in found):
         return None
     return json.dumps(sorted({place for place in found if place is not None}))
@@ -504,13 +514,13 @@ def read(reply: ParseReplyV1, texts: Mapping[str, str],
                 "about": "none", "asked": "[]", "scope": "[]", "replacement": "null",
                 "none_reason": reply.none_reason if denied else _UNSURE}
     replacements = [] if reply.replacement is None else [reply.replacement]
+    original = texts
     if any(MASK in quote.text for quote in (*reply.asked, *reply.scope, *replacements)):
-        # The guard preserves positions. Only the values it hid may stand for a quoted mask.
         shown = egress("/chat/completions", dict(texts))
         texts = {key: value for key, value in shown.items() if isinstance(value, str)}
-    asked = _coordinates(reply.asked, texts, target)
-    scope = _coordinates(reply.scope, texts, target)
-    replacement = _coordinates(replacements, texts, target)
+    asked = _coordinates(reply.asked, texts, target, original)
+    scope = _coordinates(reply.scope, texts, target, original)
+    replacement = _coordinates(replacements, texts, target, original)
     if asked is None or scope is None or replacement is None:
         return None
     return {"request": reply.request, "kind": reply.kind, "about": reply.about, "asked": asked,

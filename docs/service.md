@@ -231,8 +231,10 @@ quotemem serve   # http://127.0.0.1:28765; the bearer token goes to <data-dir>/t
   had reached at half speed until the clock catches up. New memories carry that time.
   A new console note keeps the computer's date. It can still refer to a fact
   you saved or tell a forgotten fact again if the page has seen a later
-  write. Refresh the page after the change. Diary entries and imports keep
-  their own dates.
+  write. Refresh the page after the change. A local chat hook can do the
+  same for a save with one user prompt if an earlier hook in that chat saw
+  the write. A reply may accompany the prompt. A batch with several prompts,
+  a transcript, a diary entry or an import uses its own dates.
 - When the memory file is damaged or replaced while the service runs, the
   service writes nothing more to it and answers 503 `service_unhealthy`.
   Stop it, put the right file back and start it again.
@@ -241,8 +243,10 @@ quotemem serve   # http://127.0.0.1:28765; the bearer token goes to <data-dir>/t
   QuoteMem stops before serving memories or discarding the database. It
   names the file and suggests what to do. Put a
   sound copy of the whole data folder in its place. Without one, copy the folder
-  and run `quotemem compact`: it makes the indexes anew from the rows, without a
-  model call, but it cannot mend a row. If the next start ends too,
+  and use the `quotemem compact --data-dir` command in the message. SQLite
+  cannot always tell a damaged row from a damaged index. Compact makes the
+  indexes anew from the rows without a model call. It cannot mend a row.
+  If the next start ends too,
   `quotemem rebuild --from OLD --to NEW` stores the messages that can still be
   read.
 
@@ -276,7 +280,8 @@ curl -s http://127.0.0.1:28765/memory/search \
   With the header `Prefer: respond-async` it answers `202` as soon as the
   turns are durably saved; send the same request again to read the result.
 - On a 429, the service can send `X-QuoteMem-Accepted-Messages` when it
-  confirmed admission. The count covers nonblank messages in this request.
+  confirmed admission. The count covers nonblank messages in this request,
+  including any already saved by another tool. A retry keeps this record.
   It says nothing about how many memories are ready or still kept. Without
   the header, progress is unknown. In either case, wait for `Retry-After`
   and send the same request again with the same request id.
@@ -815,6 +820,11 @@ See [Commands](cli.md) for the npm and Python commands, their options and
 
 ### Messages that wait
 
+While one reader waits, the service can save a finished extraction together
+with the answers it already has about names. After a restart it uses those
+answers for the same input. A call whose answer was never saved may be charged
+again.
+
 A saved message can wait for another reading in two cases.
 
 - **The model provider is out,** or your daily spending cap is reached. Every
@@ -828,8 +838,9 @@ A saved message can wait for another reading in two cases.
   day. If a saved message waits behind a call that times out without a
   result, it can go first after one full call window. When the provider
   answers a check but repeatedly rate-limits that extraction, the first
-  retry after it is set aside is due within a minute. A message set aside
-  keeps its place in time. A forget or a correction said after it still applies.
+  retry after it is set aside is due within a minute. Once the service sees
+  a waiting save, a clock correction no longer stretches its retry delay.
+  A message set aside keeps its place in time. A forget or a correction said after it still applies.
   As with imports, a forgotten fact can still slip through in other words.
 
 When a saved forget is waiting for that message, new memories from its
@@ -890,7 +901,8 @@ things help:
 - Give QuoteMem a folder of its own. Once memories are in a folder, all that is
   in it is closed to other accounts, including unrelated files. QuoteMem never
   closes your home folder, any of its parents or a disk root, even if empty.
-  Use a private subfolder.
+  Use a private subfolder. An empty folder starts a new store and does
+  not move your memories.
 - Start the service as the person who uses it, not as an administrator.
 - Do not give a sandbox account rights to the folder. QuoteMem takes them away.
   Let the sandbox reach the memories through the service's address.
@@ -903,7 +915,7 @@ helps. `path` names the file or folder, and `reason` is one of these:
 
 | `reason` | What is wrong | What to do |
 |---|---|---|
-| `shared` | A shared folder is protected or holds other files. | Name an empty subfolder. |
+| `shared` | The message names a protected folder or unrelated files. | Use a private folder. |
 | `no_access` | Your account lacks rights to it, or an entry on Windows denies some. | Give them back, as below. If the start still refuses a folder with a denial, name another one. |
 | `other_owner` | It belongs to another account. | Take it over, as below, or name another folder. |
 | `link` | It is a link, or a file with a second name. | Put the folder or a copy of the file in its place. For the data folder itself, you can name the folder behind the link with `--data-dir`. |
@@ -984,7 +996,8 @@ check the full user ID. Setup and MCP search recognize the same dataset prefix.
 The 1,024-character limit counts Unicode code points. Case and spaces around
 the prefix make no difference.
 A mixed-script or percent-encoded prefix, a disguised colon or an empty dataset
-name returns 400 `invalid_request`. A prefix written entirely in another script
+name returns 400 `invalid_request`. This includes escapes written with full-width
+digits or interrupted by invisible characters. A prefix entirely in another script
 can still mean your personal memory. In multi-user mode each spelling is a
 separate user ID, including `Dataset: Work` and `dataset:Work`.
 
@@ -1099,8 +1112,10 @@ memories these are. It shows:
   that hold memories or original chats. A dataset with only chats appears
   without a memory count. **Other users, not written by your apps** lists
   users who hold memories under other names, each with a count.
-  While the page is visible, the console checks for changed datasets about
-  every 30 seconds and refreshes their counts.
+  The console checks datasets when you return to the page and about every
+  30 seconds while it stays visible. On the computer it also checks when
+  it sees a save or a change in the number of users or datasets. It asks
+  for new counts only for datasets that changed or need another check.
   In single-user mode, you choose when to open one of these entries.
   With neither group, there is no user list. Add names the user it saves for,
   and for another user that is no dataset it asks you to press Remember
@@ -1312,6 +1327,10 @@ again, up to three times in all. Then the page asks you to reload it.
 
 ### Console settings and routes
 
+The visible desktop console checks the service every five seconds. If a
+request reports a full disk or a read or write failure, the console can
+check again right away. The status shows whether the problem persists.
+
 Under **Settings**, open **Models and providers**. Set the provider, model, address, key and
 prices for Chat, Judge or Embeddings. The Judge can follow **Same as chat**. **Test and save**
 checks the models and saves the change only if the checks pass. The next call uses
@@ -1463,10 +1482,11 @@ table").
     Your car can push another car along. A parked car stays where it
     stops for the rest of the walk. Traffic steers back into its lane.
     A passer-by knocked over gets up and walks on. Your car always stops
-    for the people, pets and things in your memories. A fast hit can
-    break a street tree. Photographed trees stay fixed. Start a new walk
-    to restore the street. With reduced motion, you step up onto a car
-    and anything you hit moves aside without flying through the air.
+    for the people, pets and things in your memories. From about 10 km/h,
+    forward or in reverse, it breaks a street tree. Photographed trees
+    stay fixed. Start a new walk to restore the street. With reduced
+    motion, you step up onto a car and anything you hit moves aside
+    without flying through the air.
 
     A walker plants each foot from heel to toe. In a mapped place, each
     shoe tilts with the street and lands at the height of its own step.
@@ -1909,8 +1929,11 @@ ambiguous matches and pictures with a tag it cannot match. It reports `attachmen
 `attachments_unmatched`. Confirm permission again for a picture tagged
 with a person. Both export and cloud copies leave out hidden attachments.
 
-The cloud copy carries the photos file with only the photos checked against
-the copied store's forgets and changes. Removing or replacing a photo, or a
+The cloud copy carries only photos checked against the copied store's
+forgets and changes. QuoteMem keeps the version checked just before it
+copies the album so that a later save can proceed. If the links change
+again before the copy has a matching version, a photo may have to wait
+for the next copy. Removing or replacing a photo, or a
 photo deleted after a forget, counts as a deletion: the next copy replaces the
 copy in the folder, as after a forget, and older copies are purged.
 
@@ -2147,6 +2170,11 @@ An error message in the console or from a tool has a code of ten
 letters, such as `kqmzrtpwxb`. The line of that request in the log has the same
 code, so copy it into the issue. When a background task fails, the report
 also includes the request that started it if the log still has it and it fits.
+For repeated faults grouped into one line, this is the request on that line.
+
+An empty log can mean that the first start failed before logging began.
+Check the terminal or the launcher's message and make sure `--data-dir`
+names the folder you started with. Keep private details out of public issues.
 
 When the service does not start because of a setting, `npx quotemem doctor` and
 `npx quotemem status` name the setting, what it takes and the file to correct
@@ -2253,11 +2281,11 @@ participant ID. Your messages are attributed so a request to a friend cannot era
   half of the day's chat calls or budget is used, until the next day or a higher cap. It resumes
   after a restart, and pause and resume take effect after the Add in flight. A cancelled import
   still reads back the Add it had sent, so its turns are known stored.
-  When only the request ID identifies a previous save in the same chat,
-  QuoteMem counts memories still visible in its result. If the result is
-  busy, the import checks it up to five times within a minute. It never
-  resends messages to get that count. If the result stays unavailable,
-  the totals show only the turns.
+  Once the service confirms a save, the import counts the memories still
+  visible in its result. If the service is busy or a forget temporarily
+  hides the counts, the import checks the result for up to a minute.
+  It never resends messages to get that count. If the result stays
+  unavailable, the totals show only the turns.
 - **Repeated imports of tool history.** Each Add's request id comes from the
   tool's own session and turn ids. The service checks which turns were
   imported and which the store holds, even after a rebuild. It skips

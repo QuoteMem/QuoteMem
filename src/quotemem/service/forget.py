@@ -1104,7 +1104,7 @@ class ForgetService:
             self._owner.embed_values_with(None)
             prepared = self._owner.prepare(scope, grant, session_id=session_id,
                                            memory_id=memory_id, expected_revision_id=revision_id,
-                                           support_only=True, deletes=page, consent=consent)
+                                           support_only=True, consent=consent)
             result = self._owner.forget(
                 scope, grant, session_id=session_id, memory_id=memory_id,
                 expected_revision_id=revision_id,

@@ -762,6 +762,9 @@
       if (name !== "messages" && name !== "answer" ? name !== "text" || one.text : false) { add(one.field); }
     });
     var options = paths.map(function (path) {
+      if (name === "text" && path.endsWith("[]")) {
+        return [path, t("import.fields.items", { name: path.slice(0, -2) })];
+      }
       if (name === "text" && path.indexOf('"') < 0) {
         var fields = path.split("{or}");
         if (fields.length > 2) {

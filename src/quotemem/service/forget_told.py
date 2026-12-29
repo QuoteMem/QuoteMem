@@ -87,7 +87,8 @@ class Reach:
                              row["byte_end"], row["role"] == MESSAGE_ROLE_USER))
             received = min(row["ingested_commit_seq"], received or row["ingested_commit_seq"])
             arrived = row["ingested_at"]
-            seen = witnessed(row)
+            if row["role"] == MESSAGE_ROLE_USER:
+                seen = witnessed(row)
         told: dict[str, int] = {}
         replies: set[str] = set()
         for row in others:

@@ -96,10 +96,9 @@ class ForgetChangedV1(StrictModel):
             reworded=tuple(sorted({*self.reworded, *other.reworded})),
             earlier=tuple(sorted({*self.earlier, *other.earlier})),
             withheld=withheld, stays=tuple(dict.fromkeys(
-                stay for stay in (*self.stays, *other.stays) if stay.memory_id not in gone
-                and not any(stay.span.evidence_id == span.evidence_id
-                            and span.byte_start <= stay.span.byte_start
-                            and stay.span.byte_end <= span.byte_end for span in withheld))))
+                stay.model_copy(update={"span": part})
+                for stay in (*self.stays, *other.stays) if stay.memory_id not in gone
+                for part in stay.span.without(withheld))))
 
 
 class ErasureReceiptResultIndexV1(StrictModel):

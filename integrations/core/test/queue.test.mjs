@@ -210,7 +210,11 @@ test('queue: flush the complete job before publishing it and acknowledging the t
   const [entry] = queue.entries();
   const saved = identity(fs.statSync(entry.file, { bigint: true }));
   const dir = fs.statSync(queue.dir, { bigint: true });
-  const expected = [['flush', ...saved], ['publish', ...saved]];
+  const order = fs.statSync(path.join(queue.ownerDir, 'delivery'), { bigint: true });
+  const folder = fs.statSync(queue.ownerDir, { bigint: true });
+  const expected = [['flush', ...identity(order)]];
+  if (process.platform !== 'win32') expected.push(['folder', folder.dev, folder.ino]);
+  expected.push(['flush', ...saved], ['publish', ...saved]);
   if (process.platform !== 'win32') expected.push(['folder', dir.dev, dir.ino]);
   assert.deepEqual(events, expected);
 });
@@ -2233,8 +2237,9 @@ test('in-chat forget: the same words asked again later are another request: only
   await queue.addChatForgets([outcome]);
   assert.deepEqual(await queue.takeChatForgets(), []);
   // A forget of the same words queued after the outcome is a later request: the outcome does not wait for it.
-  queue.enqueue([{ ...forgetJob(settings, 'my cat\'s name', 'r-evening', { inChat: true }), created: Date.now() + 60_000 }]);
   await queue.addChatForgets([{ ...outcome, forgotten: 3 }]);
+  const evening = forgetJob(settings, 'my cat\'s name', 'r-evening', { inChat: true });
+  queue.enqueue([{ ...evening, created: Date.now() - 60_000 }]);
   assert.deepEqual((await queue.takeChatForgets()).map(({ at: _at, ...item }) => item), [{ status: 'forgotten', forgotten: 1, withheld: 0, bundled: 0, more: true }]);
 });
 
@@ -2937,7 +2942,8 @@ test('statementForgets: only finished outcomes count, never a file still being w
   fs.writeFileSync(`${done}.123.tmp`, JSON.stringify({ status: 'forgotten', forgotten: 5, sentences: 0, key, created: 2000 }));
   const { results, since } = queue.statementForgets(key);
   assert.deepEqual(results.map((r) => r.memories), [1]);
-  assert.equal(since, 1000);
+  assert.equal(since, JSON.parse(fs.readFileSync(done, 'utf8')).order);
+  assert.equal(queue.result('test:S:forget:a').created, 1000);
 });
 
 test('flusher: an Add answered "deleted" (its user was deleted after it was said) is final and not noted as stored', async () => {
@@ -3024,3 +3030,58 @@ test('a job stays queued until what became of it is written, and the same reques
     assert.deepEqual([told.status, told.forgotten], ['forgotten', 1]);
   }
 });
+
+test('receipt survives death before unlink without replaying a forget', async () => {
+  const server = await serve({
+    '/memory/forget/prepare': (body) => ({ body: plan(body) }),
+    '/memory/forget/confirm': () => CONFIRMED('verified', [
+      { memory_id: '01JX00000000000000000000F1', outcome: 'verified' },
+    ]),
+  });
+  const settings = await testSettings(server.url, newDir());
+  const queue = new DiskQueue(settings, memoryLog());
+  const job = forgetJob(settings, 'mon adresse');
+  const interrupted = () => {
+    queue.enqueue([job]);
+    const [{ file }] = queue.entries();
+    const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return () => fs.writeFileSync(file, JSON.stringify({ ...saved, sending: true }));
+  };
+  const restore = interrupted();
+  await runFlusher(settings, memoryLog());
+  assert.equal(queue.result(job.request_id).status, 'forgotten');
+  queue.markResultRead(job.request_id);
+  restore();
+  assert.equal(await runFlusher(settings, memoryLog()), 'empty');
+  assert.equal(server.of('/memory/forget/prepare').length, 1);
+  assert.equal(queue.result(job.request_id).read, true);
+  // A different delivery that died before receiving anything must still be sent.
+  interrupted()();
+  await runFlusher(settings, memoryLog());
+  assert.equal(server.of('/memory/forget/prepare').length, 2);
+});
+
+for (const count of ['2', '1', '2.0', '3', undefined]) {
+  test('Add progress requires an exact nonblank count on 429: ' + count, async () => {
+    const server = await serve({
+      '/memory/add': () => ({
+        status: 429, body: { code: 'delivery_busy', retryable: true },
+        headers: { 'retry-after': '10',
+          ...(count ? { 'x-quotemem-accepted-messages': count } : {}) },
+      }),
+    });
+    const settings = await testSettings(server.url, newDir());
+    const job = addJob(settings, 'V', 1, 'Vivo en Valencia.');
+    job.body.messages.push({ role: 'assistant', content: '  ' },
+      { role: 'user', content: 'Je parle espagnol.' });
+    const queue = new DiskQueue(settings, memoryLog());
+    queue.enqueue([job]);
+    await runFlusher(settings, memoryLog(), { maxWaitMs: 5 });
+    const [entry] = queue.entries();
+    const saved = JSON.parse(fs.readFileSync(entry.file, 'utf8'));
+    assert.equal(Boolean(saved.accepted), count === '2');
+    assert.ok(saved.nextAt >= server.of('/memory/add')[0].at + 9000);
+    assert.deepEqual(saved.body, job.body);
+    assert.equal(saved.request_id, job.request_id);
+  });
+}

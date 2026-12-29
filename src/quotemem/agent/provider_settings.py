@@ -347,7 +347,7 @@ class ProviderSettings:
         earlier, later = self._models.with_parts(before), self._models.with_parts(after)
         now, then = resolve_roles(earlier), resolve_roles(later)
         current = self._settings.now()
-        keys = {held.value for name, held in current.values.items() if TABLE[name].secret}
+        keys = current.secret_values()
         keys.update(value for name, value in after.items() if TABLE[name].secret)
         given = {(role.api_key, role.base_url) for role in now.values()} | _to_providers(earlier)
         given |= {(key, address) for key, address in _to_providers(later)

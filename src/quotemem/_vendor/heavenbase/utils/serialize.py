@@ -606,7 +606,12 @@ def loads_json(s: str, restore: bool = True, **kwargs: Any) -> Any:
         Any: The result of ``loads_json``.
     """
     value = json.loads(s, **kwargs)
-    return _json_restore(value) if restore else value
+    if not restore:
+        return value
+    # A unicode escape or a decoder hook can introduce a tag absent from the text.
+    if type(s) is str and not kwargs and "__obj_type__" not in s and "\\u" not in s:
+        return value
+    return _json_restore(value)
 
 
 def _validate_json_keys(value: Any) -> None:

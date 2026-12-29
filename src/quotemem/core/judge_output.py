@@ -1058,25 +1058,47 @@ def _citation_kept(member: JudgeMemberV8, catalog: Mapping[str, CatalogEntryV8])
                for name in names)
 
 
+def _self_assertion(member: JudgeMemberV8, catalog: Mapping[str, CatalogEntryV8]) -> bool:
+    """The entire message differs only in subject and verb agreement."""
+    if (len(member.anchors) != 1 or member.anchors[0].binding != _SELF_BINDING
+            or len(member.quotes) != 1 or member.naming or member.sensitivity_classes
+            or member.correction_requested or member.revises or member.history
+            or member.tombstones or member.time.text or member.time.valid_from):
+        return False
+    quote = member.quotes[0]
+    source = catalog[quote.source]
+    if (not isinstance(source, JudgeMessageEntryV8) or source.role != _USER_ROLE
+            or source.speaker is not None or source.excerpt or source.text != quote.text):
+        return False
+    said = quoted_assertion(source.text, quote.text)
+    if not said or not said.startswith("I ") or not member.statement.startswith("The user "):
+        return False
+    # Token comparison alone can drop degree, currency and signs.
+    verb, _, rest = said.removeprefix("I ").partition(" ")
+    other, _, detail = member.statement.removeprefix("The user ").rstrip(".!").partition(" ")
+    return (verb.isalpha() and other.isalpha() and rest == detail
+            and repeated_predicate(member.statement, quote.text, None))
+
+
 def _whole_kept(
     member: JudgeMemberV8, catalog: Mapping[str, CatalogEntryV8], verdict: JudgeV8,
 ) -> JudgeV8:
-    """Read ``incomplete`` as ``complete`` for a statement that repeats its speaker's own
-    sentence whole (`whole_report`), or return the verdict unchanged.
-
-    Fidelity asks what the statement drops of its own quotes. A judge also calls a detail of a
-    told event incomplete for lacking the day only the stored memory states ("I had dinner at
-    Nopa with my parents." beside "The user had dinner at Nopa yesterday."), which refused the
-    detail for good. Support, atomicity and every relation stay as the judge gave them.
-    """
-    if verdict.fidelity != _INCOMPLETE:
+    """Resolve fidelity from the citation alone. Keep every relation and support vote."""
+    if verdict.fidelity == _COMPLETE:
         return verdict
-    quotes = _user_quotes(member, catalog)
-    if len(quotes) == len(member.quotes) and whole_report(member.statement, quotes):
-        return verdict.model_copy(update={"fidelity": _COMPLETE})
+    if verdict.fidelity == _INCOMPLETE:
+        quotes = _user_quotes(member, catalog)
+        if len(quotes) == len(member.quotes) and whole_report(member.statement, quotes):
+            return verdict.model_copy(update={"fidelity": _COMPLETE})
     if (verdict.support != _SUPPORTED or verdict.atomicity not in (_ATOMIC, _INDIVISIBLE)
-            or any(e.verdict != _CONFIRM for e in verdict.entities)
-            or not _citation_kept(member, catalog)):
+            or any(e.verdict != _CONFIRM for e in verdict.entities)):
+        return verdict
+    if verdict.fidelity == "uncertain":
+        if (verdict.group_support != [_SUPPORTED]
+                or any(r.relation not in (_INDEPENDENT, "contradicts") for r in verdict.relations)
+                or not _self_assertion(member, catalog)):
+            return verdict
+    elif not _citation_kept(member, catalog):
         return verdict
     return verdict.model_copy(update={"fidelity": _COMPLETE})
 
@@ -1490,7 +1512,7 @@ def accept_judge_batch(
             closed vocabularies, or using a value its member's constraints exclude,
             is ``result_schema``; otherwise the first broken
             acceptance rule is named. A ``confirm`` of a slot that is not judged is dropped
-            first (`_unjudged_dropped`), an ``incomplete`` statement that repeats its
+            first (`_unjudged_dropped`), a statement verified against its
             speaker's whole sentence is complete (`_whole_kept`) and an asked null the reply
             itself answers is filled (`_nulls_answered`, `_revised_subject`); a member refused for
             ``entities`` or ``external_only`` carries its ``fallback`` (`_entities_fallback`,

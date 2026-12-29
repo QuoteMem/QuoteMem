@@ -147,7 +147,9 @@ def without_values(reply: ExtractOutputV12, context: ExtractionContext) -> Extra
         ExtractionRefused: ``output_bound`` when the marks make the reply longer than one may be.
     """
     said = {source.source_id: Message(source.text) for source in context.sources}
-    messages = list(said.values())
+    sources = list(said.values())
+    messages = [*sources, *(Message(memory.version.snapshot.statement, memory=True)
+                            for memory in context.memories)]
     quoted = [[said[one] for one in _quoted(fact, said)] for fact in reply.facts]
     values = _values((
         *(text for entity in reply.new_entities for text in (
@@ -159,7 +161,7 @@ def without_values(reply: ExtractOutputV12, context: ExtractionContext) -> Extra
         return reply
 
     def mark(text: str) -> str:
-        return _as_shown(text, values, messages, messages)
+        return _as_shown(text, values, messages, sources)
 
     changed = reply.model_copy(update={
         "facts": [_fact(fact, own, messages, values)

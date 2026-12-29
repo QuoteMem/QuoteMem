@@ -3,9 +3,9 @@
 The one rule (``core.privacy_rule``) reads what a person writes: after "my password is" any
 word is a value, because somebody may tell one that is a word. A model writes about what was
 said: "the password is rejected", "the token is case-sensitive", "password reset: 2026-12-10".
-So a word with no sign of a value in it (`plain`) is a value in a model's sentence only when a
-message gives it: the rule finds it there, or the message spells it out in more pieces
-("t u l i p"). Everything else that the rule finds is a value as it is for a person.
+A word with no sign of a value in it (`plain`) needs a message that gives it or spells it
+out in pieces ("t u l i p"), or a password label and quotation marks in the reply or a
+memory the model saw. Everything else the rule finds counts as it does for a person.
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from functools import cached_property
 from typing import Final
 
-from quotemem.core.privacy_rule import Found, find, has_sign, normalize_value, written
+from quotemem.core.privacy_rule import QUOTES, Found, find, has_sign, normalize_value, written
 from quotemem.core.privacy_words import MARKS
 from quotemem.core.statement import folded
 
@@ -28,9 +28,10 @@ _BROKEN: Final = r"[\W_]{0,3}"
 
 @dataclass(frozen=True)
 class Message:
-    """A text that a model was shown, as it was ``said``."""
+    """A text shown to a model. A memory supplies only explicit password literals."""
 
     said: str
+    memory: bool = False
 
     @cached_property
     def _found(self) -> list[Found]:
@@ -44,8 +45,18 @@ class Message:
     @cached_property
     def values(self) -> frozenset[str]:
         """What the rule finds in it, folded."""
-        return frozenset(folded(self.said[one.start:one.end]) for one in (
-            bare(self.said, one) for one in self._found))
+        if self.memory and not any(sign in self.said for sign in QUOTES):
+            return frozenset()
+        found = (bare(self.said, one) for one in self._found)
+        return frozenset(folded(self.said[one.start:one.end]) for one in found
+                         if not self.memory or _literal(self.said, one))
+
+
+def _literal(text: str, one: Found) -> bool:
+    """Whether a password is a word in matching quotation marks."""
+    return (one.kind == "password" and 0 < one.start and one.end < len(text)
+            and QUOTES.get(text[one.start - 1]) == text[one.end]
+            and text[one.start:one.end].isalpha())
 
 
 def bare(text: str, one: Found) -> Found:
@@ -100,7 +111,9 @@ def values_in(text: str, messages: Sequence[Message]) -> list[Found]:
     and in order, each without what stands around it."""
     def given(value: str) -> bool:
         return tells(messages, value) or any(
-            _spells(folded(message.said), folded(value)) for message in messages)
+            _spells(folded(message.said), folded(value)) for message in messages
+            if not message.memory)
 
     return [one for one in (bare(text, one) for one in find(text))
-            if not plain(one, value := text[one.start:one.end]) or given(value)]
+            if _literal(text, one) or not plain(one, value := text[one.start:one.end])
+            or given(value)]

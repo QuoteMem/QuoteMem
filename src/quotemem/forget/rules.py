@@ -59,7 +59,7 @@ from quotemem.core.forget_match import chain_ties
 from quotemem.core.forget_parts import BEARER, RELATION, VALUE, Parts
 from quotemem.core.forget_reword import assigns_only
 from quotemem.core.forgotten_names import denial_start, tie_of, user_tie
-from quotemem.core.privacy import HAN_USER, clause_words, leads, naming_value
+from quotemem.core.privacy import HAN_USER, clause_pieces, clause_words, leads, naming_value
 from quotemem.core.recall_agent import GENERIC, content_terms, request_sentences, word_stem
 from quotemem.core.relearn import by_user, other_person
 from quotemem.core.statement import own_token, token_contained, token_seq, token_spans
@@ -141,7 +141,7 @@ class Facts:
     listed: frozenset[str] = frozenset()
     """The memories whose every value the request lists (``Proposal.listed``)."""
     protected: frozenset[str] = frozenset()
-    """The previous clarification limited these memories to a smaller change."""
+    """A clarification or a separately refused fact limits these rows to a smaller change."""
     once: Mapping[str, Parts] = field(default_factory=dict[str, Parts])
     """The parts of each memory read as one indivisible detail."""
     confirmed: frozenset[str] = frozenset()
@@ -741,6 +741,36 @@ def _ended_activity(row: CandidateRow, told: str) -> bool:
             and any(row.statement.startswith(subject + quote) for subject in HAN_USER))
 
 
+def _ended_rows(facts: Facts, told: str) -> set[str]:
+    """An ending can stand beside a separate assertion that the votes leave intact."""
+    if facts.kind != _FACT:
+        return set()
+    current = still_told(told)
+    if current == told:
+        return set()
+    other = ""
+    if clause_words(current):
+        raw = told.encode()
+        parts = [raw[a:b].decode() for a, b in clause_pieces(told)]
+        if len(parts) != 2 or token_seq(" ".join(parts)) != token_seq(told):
+            return set()
+        if not over(parts[0]):
+            parts.reverse()
+        told, other = parts
+        verb = user_verb(other)
+        if (not verb or over(other) or not over(told) or clause_words(still_told(told))
+                or not any(unit.change == WHOLE and one_mind(unit.votes, VOTE_NOT_ASKED)
+                           and (row := facts.rows.get(unit.row)) and row.entity_id == USER
+                           and row.quote_texts == (other,) and user_verb(row.statement) == verb
+                           for unit in facts.units)):
+            return set()
+    return {unit.row for unit in facts.units if unit.change == WHOLE
+            and unit.n in facts.take and one_mind(unit.votes, VOTE_ASKED)
+            and unit.row not in facts.part and unit.row not in facts.reached
+            and (row := facts.rows.get(unit.row)) and _ended_activity(row, told)
+            and not (other and clause_words(other) & clause_words(row.statement))}
+
+
 def told_in_the_same_message(facts: Facts) -> Iterator[Verdict]:
     """Rule 3. Nothing the person tells as true in the message of a request is taken by it.
 
@@ -759,12 +789,7 @@ def told_in_the_same_message(facts: Facts) -> Iterator[Verdict]:
     told = told_words(facts.record)
     if not told.strip():
         return
-    current = still_told(told)
-    ended = set[str]()
-    if facts.kind == _FACT and current != told and not clause_words(current):
-        ended = {unit.row for unit in facts.units if unit.change == WHOLE
-                 and unit.n in facts.take and one_mind(unit.votes, VOTE_ASKED)
-                 and unit.row not in facts.part and unit.row not in facts.reached}
+    ended = _ended_rows(facts, told)
     for key in _unit_rows(facts.units):
         row = facts.rows.get(key)
         if row is None:
@@ -774,7 +799,7 @@ def told_in_the_same_message(facts: Facts) -> Iterator[Verdict]:
                              and texts[at].strip() in told for at in group)
                for group in row.groups):
             # The old activity can be quoted inside its ending. The change itself is news.
-            if key in ended and _ended_activity(row, told):
+            if key in ended:
                 continue
             yield Verdict(TOLD_BESIDE, key, keep=True, current=True)
 

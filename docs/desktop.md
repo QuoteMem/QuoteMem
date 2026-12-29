@@ -160,6 +160,11 @@ the same program.
 Windows blocks unsigned programs from the internet and offers no Run anyway.
 QuoteMem cannot run there until it is code-signed.
 
+If a step fails, the Windows launcher names it in Chinese and English.
+The last message from the command appears in its original language.
+Check the path shown in the dialog for the full log. If the launcher
+cannot write that file, check the folder permissions and free disk space.
+
 **Antivirus.** Some antivirus programs warn about unsigned programs. The three
 small `.exe` files at the top of the folder are built from
 `packaging/windows/QuoteMem.cs` in this repository and only start

@@ -1,4 +1,3 @@
-import { refreshPrivacy } from './core/http.mjs';
 import { requestHistory } from './core/history.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -145,7 +144,7 @@ function markDone(settings, session, turn, held) {
  */
 async function bufferReply(settings, action, memory) {
   if (!action.text) return false;
-  await refreshPrivacy(settings);
+  await memory.refresh();
   return withReplies(settings, action.session, () => {
     const done = known(action.turn)
       ? readJson(doneFile(settings, action.session, action.turn)) : null;

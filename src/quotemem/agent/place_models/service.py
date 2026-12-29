@@ -468,12 +468,14 @@ _REASONS: Final[dict[str, str]] = {
     "runtime_missing": ("Photo models need the Microsoft Visual C++ Redistributable (x64); "
                         "install it from Microsoft, then try again: "
                         "https://aka.ms/vs/17/release/vc_redist.x64.exe"),
-    "not_macos": _PLATFORM, "unsupported_platform": _PLATFORM, "glibc_too_old": _PLATFORM,
+    "not_macos": _PLATFORM, "unsupported_platform": _PLATFORM,
 }
 """What the console says when the engine cannot run, by its reason."""
 
 
 def _message(state: EngineState) -> str:
+    if state.min_glibc:
+        return f"OpenMVS needs x64 Linux with glibc {state.min_glibc} or later."
     if state.state in OFFER_STATES:
         return ("Building models on this computer needs a one-time download of the "
                 "reconstruction engine (COLMAP and OpenMVS).")

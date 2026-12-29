@@ -628,6 +628,10 @@
       var fill = el("div.meter-fill" + (ratio >= 1 ? ".danger" : ratio > 0.8 ? ".warn" : ""));
       fill.style.setProperty("--w", Math.round(ratio * 100) + "%");
       var box = QM.clear(dom.used[item.name]);
+      if (spend.totals_incomplete) {
+        box.textContent = t("settings.usage_unknown");
+        return;
+      }
       [el("span.set-value-main", { text: t("settings.used_today", { used: used[item.name] }) }), limit === null ? null : el("div.meter", fill),
         limit !== null && spend.resets_at_ms ? el("span.set-value-sub", { text: t("settings.resets_at", { time: QM.absTime(spend.resets_at_ms) }) }) : null,
         item.name === "daily_budget_usd" && tokens ? el("span.set-value-sub", { text: t("settings.unpriced", { n: QM.number(tokens) }) }) : null,

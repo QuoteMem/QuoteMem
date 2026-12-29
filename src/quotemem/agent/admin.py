@@ -1148,7 +1148,7 @@ class AgentStore:
         return self._admitted(read)
 
     def note_order(self, computer_ms: int) -> tuple[int, int, str] | None:
-        """A write this page has seen before typing its next note."""
+        """A write a local client has seen before its next message."""
         def read(captured: _Captured) -> tuple[int, int, str] | None:
             writer = captured.ready.writer
             row = writer.get_control("commit_seq")
@@ -1160,7 +1160,7 @@ class AgentStore:
         return self._admitted(read)
 
     def witnessed_write(self, proof: object, said_at: int) -> int | None:
-        """Verify that this store signed the write and the page's date by submission."""
+        """Verify that this store signed the write and the date by submission."""
         if not isinstance(proof, list) or len(cast(list[object], proof)) != 3:
             return None
         at, shown, digest = cast(list[object], proof)
@@ -2875,8 +2875,7 @@ class AgentStore:
         with (nullcontext() if early is None else early.paused(scope.scope_id),
               writer.add_admission.closed(scope.scope_id)):
             # An erase that a failed disk stopped, of an earlier try of this deletion, ends first.
-            PrivacyCleanup(writer, captured.publisher,
-                           clock=self._clock_ms).finish_left(scope.scope_id)
+            self._deletion_cleanup(captured).finish_left(scope.scope_id)
             self._wait_unfenced(captured, scope)
             # Consent goes first, before any forget advances the erase epoch: an Add received
             # before the deletion is then refused ``consent_fenced`` for good, never re-admitted
@@ -2969,9 +2968,11 @@ class AgentStore:
         # one transaction, or its bounds) is halved, down to one memory.
         pages = [memory_ids[start:start + DELETE_PAGE]
                  for start in range(0, len(memory_ids), DELETE_PAGE)]
-        while pages:
+        deferred: list[list[str]] = []
+        while pages or deferred:
             self._go_on()
-            page = [memory_id for memory_id in pages.pop()
+            retrying = not pages
+            page = [memory_id for memory_id in (deferred if retrying else pages).pop()
                     if writer.get_row("item", memory_id) is not None]
             if not page:
                 continue  # Deleted with an earlier unit (a correcting memory).
@@ -2983,14 +2984,22 @@ class AgentStore:
                 forgotten += sum(writer.get_row("item", memory_id) is None
                                  for memory_id in page)
             except QuoteMemError as error:
+                if is_passing(error):
+                    raise
                 if len(page) > 1:
                     half = len(page) // 2
                     pages += [page[half:], page[:half]]
-                elif not (error.code == "scope_denied"
-                          and writer.get_row("item", page[0]) is None):
+                elif not retrying:
+                    # Another page can remove a dependency. Retry before erasing the sources.
+                    deferred.append(page)
+                elif writer.get_row("item", page[0]) is not None:
                     refused += 1
             self._wait_unfenced(captured, scope)
         return forgotten, refused
+
+    def _deletion_cleanup(self, captured: _Captured) -> PrivacyCleanup:
+        return PrivacyCleanup(captured.ready.writer, captured.publisher,
+                              clock=self._clock_ms, check=self._go_on)
 
     def _erase_all(self, captured: _Captured, scope: ScopeV1) -> int:
         writer = captured.ready.writer
@@ -3001,7 +3010,7 @@ class AgentStore:
         ))
         if not active:
             return 0
-        cleanup = PrivacyCleanup(writer, captured.publisher, clock=self._clock_ms)
+        cleanup = self._deletion_cleanup(captured)
         erased = 0
         for start in range(0, len(active), MAX_ERASE_SOURCES):
             self._go_on()

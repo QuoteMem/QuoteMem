@@ -510,6 +510,43 @@ test('--remove --all needs no list: it looks in each tool\'s usual place, and le
   assert.ok(exists(path.join(home, '.codex', 'hooks.json')));
 });
 
+test('removal checks named, usual and recorded folders once each', async () => {
+  const home = freshHome();
+  const env = envFor(home);
+  const project = path.join(home, 'projet ancien');
+  const hooks = path.join(home, 'ganchos');
+  const codex = path.join(home, 'codice');
+  const untouched = path.join(home, 'other project');
+  const add = async (tool, ...options) => {
+    const result = await quotemem(['install', tool, '--write', ...options], env);
+    assert.equal(result.code, 0, result.err);
+  };
+  await add('continue', '--project', untouched);
+  await add('continue', '--project', project);
+  await add('devin', '--project', project);
+  await add('cline', '--dir', hooks);
+  await add('codex', '--codex-home', codex);
+  await add('devin');
+  const { removeFile } = await import('../../core/files.mjs');
+  removeFile(path.join(home, '.quotemem', 'connected.json'));
+  await add('continue', '--project', path.join(home, 'recorded'));
+  await add('cline');
+  const remove = ['install', '--remove', '--all', '--project', project, '--dir', hooks,
+    '--codex-home', codex];
+  const before = filesUnder(home);
+  const dry = await quotemem(remove, env);
+  assert.equal(dry.code, 0, dry.err);
+  assert.deepEqual(filesUnder(home), before);
+  const tools = (text) => [...text.matchAll(/^--- ([a-z-]+): /gm)].map((m) => m[1]).sort();
+  const expected = ['cline', 'cline', 'codex', 'continue', 'continue', 'devin', 'devin'];
+  assert.deepEqual(tools(dry.out), expected);
+  const applied = await quotemem([...remove, '--write'], env);
+  assert.equal(applied.code, 0, applied.err);
+  assert.deepEqual(tools(applied.out), expected);
+  assert.deepEqual(tools((await quotemem(remove, env)).out), []);
+  assert.ok(fs.existsSync(path.join(untouched, '.continue', 'mcpServers', 'quotemem.yaml')));
+});
+
 test('--remove --all names each folder outside ~/.quotemem that still holds what a plugin has not sent', async () => {
   const home = freshHome();
   const env = envFor(home);

@@ -210,6 +210,8 @@ class Offer:
     """The reading behind the offer, including the values of its individual parts."""
     rendered: tuple[tuple[str, str], ...] = field(default=(), repr=False, compare=False)
     """Single named values and their exact remainders already computed for this memory."""
+    separate: tuple[tuple[int, int], ...] = ()
+    """Independent details outside an identified target. A refusal bounds a whole loss."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -303,20 +305,11 @@ def subtract_spans(
     spans: Iterable[QuoteSpanV1], kept: Iterable[QuoteSpanV1],
 ) -> tuple[QuoteSpanV1, ...]:
     """The parts of ``spans`` that lie outside every kept span."""
-    left = list(_merged(spans))
+    cuts: dict[str, list[QuoteSpanV1]] = {}
     for hold in kept:
-        after: list[QuoteSpanV1] = []
-        for span in left:
-            if (span.evidence_id != hold.evidence_id or span.byte_end <= hold.byte_start
-                    or hold.byte_end <= span.byte_start):
-                after.append(span)
-                continue
-            if span.byte_start < hold.byte_start:
-                after.append(span.model_copy(update={"byte_end": hold.byte_start}))
-            if hold.byte_end < span.byte_end:
-                after.append(span.model_copy(update={"byte_start": hold.byte_end}))
-        left = after
-    return tuple(left)
+        cuts.setdefault(hold.evidence_id, []).append(hold)
+    return tuple(part for span in _merged(spans)
+                 for part in span.without(cuts.get(span.evidence_id, ())))
 
 
 def plan_names(footprint: Footprint) -> dict[str, None]:

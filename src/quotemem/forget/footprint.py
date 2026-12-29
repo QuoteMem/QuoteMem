@@ -19,8 +19,9 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from quotemem.core.entities import QuoteSpanV1
+from quotemem.core.forget_left import user_verb
 from quotemem.core.forget_match import about_user, tied_name
-from quotemem.core.forget_outcome import bytes_between
+from quotemem.core.forget_outcome import PartAt, bytes_between
 from quotemem.core.forget_receipts import StayV1
 from quotemem.core.forget_reword import assigns_only
 from quotemem.core.judge_structure import without_time_phrases
@@ -37,6 +38,7 @@ from quotemem.core.privacy_rule import (
     secrets,
 )
 from quotemem.core.recall_agent import request_sentences
+from quotemem.core.relearn import another_actor
 from quotemem.core.statement import statement_digest, token_spans
 from quotemem.forget.guard import bound_spans, names_bearer
 from quotemem.forget.request_record import WHOLE, LeftOpen, SupportedV1, UnitV1, left_span
@@ -253,6 +255,34 @@ def read_words(rows: Iterable[CandidateRow], cuts: Sequence[QuoteSpanV1]) -> Ite
                 yield _at(quote, (quote.byte_start + low, quote.byte_start + high))
 
 
+def intact_support(
+    quotes: Sequence[QuoteSpanV1], groups: Sequence[Sequence[int]],
+    hides: Sequence[QuoteSpanV1], *, visible: Collection[QuoteSpanV1] | None = None,
+) -> Iterator[QuoteSpanV1]:
+    """A group still tells the fact when every citation in it survives the cuts."""
+    for group in groups or (range(len(quotes)),):
+        spans = [quotes[at] for at in group]
+        if visible is not None and not all(span in visible for span in spans):
+            continue
+        if not any(_inside(span, hides) for span in spans):
+            yield from spans
+
+
+def shared_citations(
+    quotes: Iterable[QuoteSpanV1], visible: Mapping[QuoteSpanV1, str],
+    keepers: Mapping[QuoteSpanV1, Sequence[str]],
+) -> Iterator[StayV1]:
+    """Name the keepers that cite every word of an intact passage."""
+    for quote in quotes:
+        raw = visible[quote].encode()
+        for other, keys in keepers.items():
+            for part in _inside(quote, [other]):
+                before = raw[:part.byte_start - quote.byte_start]
+                after = raw[part.byte_end - quote.byte_start:]
+                if not any(c.isalnum() for c in (before + after).decode()):
+                    yield from (StayV1(span=part, memory_id=key) for key in keys)
+
+
 def left_by(
     going: Iterable[UnitV1], rows: Mapping[str, CandidateRow], hides: Sequence[QuoteSpanV1],
     refused: Sequence[QuoteSpanV1] = (),
@@ -302,9 +332,7 @@ def left_by(
             told = [_at(quote, (quote.byte_start + low, quote.byte_start + high))
                     for quote, one in found.items() for low, high in one.told]
             asked.extend(part for span in unit.sources for part in _inside(span, told))
-        for group in row.groups or (tuple(range(len(row.quotes))),):
-            if not any(_inside(row.quotes[at], hides) for at in group):
-                intact.extend(row.quotes[at] for at in group)
+        intact.extend(intact_support(row.quotes, row.groups, hides))
     needs: list[Need] = []
     for row in (row for key, row in rows.items() if key not in changed and row.readable):
         own = {span: texts[span] for span in row.quotes if span in texts}
@@ -345,43 +373,59 @@ def _values_left(
              for span, value in secrets_in(source, unit.now) if read(span) == value}
     # A value can precede its label or stand in another sentence of the same message.
     # This is a warning only. A label never grants authority to hide another value.
-    labels: dict[str, set[str]] = {}
+    labels: dict[str, list[tuple[QuoteSpanV1, str]]] = {}
     for gone, (sentence, text) in sentences.items():
         raw = text.encode()
         first = max(0, gone.byte_start - sentence.byte_start)
         last = gone.byte_end - sentence.byte_start
         hidden = raw[first:last].decode(errors="ignore")
-        labels.setdefault(gone.evidence_id, set()).add(hidden)
-        for secret in _possible_values(text, (hidden,)):
+        label = (gone, hidden)
+        labels.setdefault(gone.evidence_id, []).append(label)
+        places = ((0, sentence.evidence_id, sentence.byte_start),)
+        for secret in _possible_values(text, (label,), places):
             low = len(text[:secret.start].encode())
             high = low + len(text[secret.start:secret.end].encode())
             if (low >= last and not clause_words(raw[last:low].decode(errors="ignore"))
                     or _names_field(hidden, secret.kind)):
                 found[_at(sentence, (sentence.byte_start + low, sentence.byte_start + high))] = None
     for row in messages:
-        words = {word for _, ref in row.parts for word in labels.get(ref, ())}
+        words = [entry for _, ref in row.parts for entry in labels.get(ref, ())]
         if not words:
             continue
-        for secret in _possible_values(row.text, words):
-            if not any(_names_field(word, secret.kind) for word in words):
+        for secret in _possible_values(row.text, words, row.places):
+            if not any(_names_field(word, secret.kind) for _, word in words):
                 continue
             for ref, low, high in bytes_between(row.text, row.places, secret.start, secret.end):
                 found[QuoteSpanV1(evidence_id=ref, byte_start=low, byte_end=high)] = None
-    yield from (span for span in found if not _inside(span, hides))
+    for span in found:
+        yield from span.without(hides)
 
 
 _LABELLED = frozenset(form.kind for form in FORMS if form.labels)
 
 
-def _possible_values(text: str, hidden: Collection[str]) -> Iterator[Found]:
+def _possible_values(
+    text: str, hidden: Iterable[tuple[QuoteSpanV1, str]], places: Sequence[PartAt],
+) -> Iterator[Found]:
     """Look for a distinctive unplaced value only when a hidden label has no value yet."""
     known = secrets(text)
     yield from known
-    if known or not any(is_label(normalize_value(w)) for part in hidden for w in part.split()):
+    if known:
+        return
+    labels = [span for span, part in hidden
+              if any(is_label(normalize_value(w)) for w in part.split())]
+    if not labels:
         return
     for low, high in candidate_tokens(text):
         value = normalize_value(text[low:high])
         if not is_distinct(value) or not has_sign(value):
+            continue
+        # A run spanning the hidden label can be a whole sentence. Its segments
+        # remain candidates, as does a separate value that sounds like a label.
+        if is_label(value) and any(
+            span.evidence_id == ref and span.byte_start < end and begin < span.byte_end
+            for ref, begin, end in bytes_between(text, places, low, high) for span in labels
+        ):
             continue
         start = text.find(value, low, high)
         if start >= 0:
@@ -530,6 +574,21 @@ def together(
     return "\n".join(map(" ".join, lines.values()))
 
 
+def _subjects(
+    statement: str, parts: Iterable[tuple[QuoteSpanV1, str]],
+) -> Iterator[tuple[str, bool | None]]:
+    """A current tie proves the claim. A past tie or another actor needs a reader."""
+    tie = tied_name(statement.replace("’s ", "'s "))
+    action = None if tie else user_verb(statement)
+    if tie or action:
+        for part, text in parts:
+            for _, clause in passages(part, text):
+                if tie:
+                    yield clause, names_bearer(tie, clause)
+                else:
+                    yield clause, False if action and another_actor(action, clause) else None
+
+
 def support_after(
     need: Need, cuts: Sequence[QuoteSpanV1], read: Callable[[QuoteSpanV1], str | None],
     hidden: Callable[[QuoteSpanV1], Sequence[QuoteSpanV1]] = _shown_whole,
@@ -548,20 +607,16 @@ def support_after(
         return None
     left: dict[QuoteSpanV1, None] = {}
     name = naming_value(need.statement)
-    tie = tied_name(need.statement)
     for group in need.groups:
         parts = [(part, text) for quote in group for part in subtract_spans([quote], gone)
                  if clause_words(text := read(part) or "")]
         left.update(dict.fromkeys(part for part, _ in parts))
-        texts = [text for _, text in parts]
-        if tie:
-            names = [(clause, names_bearer(tie, clause))
-                     for part, text in parts for _, clause in passages(part, text)]
-            if any(current for _, current in names):
-                return None
-            # A past naming can share every word of the claim. Only a reader can use it.
-            if any(current is False for _, current in names):
-                texts = [clause for clause, current in names if current is None]
+        subjects = list(_subjects(need.statement, parts))
+        if any(current for _, current in subjects):
+            return None
+        texts = ([clause for clause, current in subjects if current is None]
+                 if any(current is False for _, current in subjects)
+                 else [text for _, text in parts])
         if any(assigns_only(need.statement, text) or name and not place(text, name).missing
                for text in texts):
             return None
@@ -576,9 +631,8 @@ def support_after(
 def needs_reading(
     statement: str, quote: QuoteSpanV1, text: str, leaving: Collection[str],
 ) -> bool:
-    """A past naming or a partial match needs a check of the surviving words."""
-    if (tie := tied_name(statement)) and any(
-            names_bearer(tie, clause) is False for _, clause in passages(quote, text)):
+    """An uncertain subject or a partial match needs a check of the surviving words."""
+    if any(current is False for _, current in _subjects(statement, [(quote, text)])):
         return True
     return (not bound_spans(statement, text, quote, protect=True)
             and bool(place(text, statement, [(other, ()) for other in leaving]).missing))

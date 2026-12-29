@@ -11,7 +11,7 @@
 import { SECRETS_HEADER, maskForgotten } from './secrets.mjs';
 import { MAX_ID_CHARS } from './config.mjs';
 import { LOST_EFFECTS, choiceReference, effectCounts, goesOn, holdsRequest, memoryKey, partOnly, receiptCounts, requestKey, stillOf } from './forget.mjs';
-import { codeOf, errKind, postJson, retryAfterMs, retryable } from './http.mjs';
+import { codeOf, errKind, onThisComputer, postJson, retryAfterMs, retryable } from './http.mjs';
 
 export const AUTH_PAUSE_MS = 600_000;
 const MAX_BACKOFF_MS = 300_000;
@@ -58,7 +58,11 @@ export function reconnected(lastContact, contact) {
 export async function sendAdd(settings, job, signal) {
   let response;
   try {
-    const headers = job.secrets === 'kept' ? { ...ADD_HEADERS, [SECRETS_HEADER]: 'kept' } : ADD_HEADERS;
+    const headers = { ...ADD_HEADERS };
+    if (job.secrets === 'kept') headers[SECRETS_HEADER] = 'kept';
+    if (job.afterWrite && onThisComputer(settings.url)) {
+      headers['x-quotemem-after-write'] = JSON.stringify(job.afterWrite);
+    }
     response = await postJson(settings, '/memory/add', { ...job.body, request_id: job.request_id }, signal, headers);
   } catch (error) {
     // Not sent: the program on the service's port did not prove it holds the token.
@@ -96,6 +100,12 @@ export async function sendAdd(settings, job, signal) {
     const delay = deferMs(response);
     const reset = Number(data?.reset_after_seconds) * 1000;
     return { kind: 'deferred', delay, reset: reset > delay ? Math.min(DEFER_MAX_MS, reset) : delay };
+  }
+  if (status === 429 && response.acceptedMessages && Array.isArray(job.body.messages)) {
+    const sent = job.body.messages.filter(m => typeof m.content === 'string' && m.content.trim());
+    if (sent.length && response.acceptedMessages === String(sent.length)) {
+      return { kind: 'pending', delay: retryAfterMs(response) };
+    }
   }
   if ((status === 409 && code === 'repair_required')
       || (status === 400 && code === 'private_dataset')) return { kind: 'held', why: code };

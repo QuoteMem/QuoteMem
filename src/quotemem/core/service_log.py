@@ -1778,7 +1778,10 @@ def report(data_dir: Path) -> str:
         _UNREAD.format(files=", ".join(sorted(unread))) if unread else "",
         f"Log entries lost since the last entry kept: {lost}\n\n" if lost else "",
         _COUNTED if counted else "", "" if all_fit else _CUT,
-        "\n".join(lines) if lines else "The log is empty.", "\n"))
+        "\n".join(lines) if lines else (
+            "The log is empty. Check the folder named by --data-dir. If the first start "
+            "failed before logging began, check the terminal or the launcher's message. "
+            "Keep private details out of a public issue."), "\n"))
 
 
 def _report_lines(folder: Path, unread: _Unread, *, counted: bool,
@@ -1787,20 +1790,14 @@ def _report_lines(folder: Path, unread: _Unread, *, counted: bool,
     ``counted``: past `REPEAT_LINES`, one line stands for the failures of one kind on one day, and
     a refused start that it stands for has no other line."""
     chosen: list[tuple[str, str]] = []
-    failed: set[_RequestKey] = set()
-    requests: set[_RequestKey] = set()
+    failed: dict[int, _RequestKey] = {}
+    requests: dict[int, _RequestKey] = {}
     alike: dict[tuple[object, ...], _Alike] = {}
     of_start: dict[object, list[int]] = {}  # Where the lines of each start and its stop are.
     counted_starts: set[object] = set()
     room = REPORT_BYTES
     for line in _told(folder, unread, opening=opening):
         time_, at, run = cast(str, line["t"]), len(chosen), line["run"]
-        if not counted and "req" in line:
-            request_key = (run, cast(str, line["req"]))
-            if line["event"] == "request":
-                requests.add(request_key)
-            elif line["level"] == "fault":
-                failed.add(request_key)
         if line["level"] == "fault" and "reason" not in line:
             reasons = _reasons(line)
             if reasons and _REASON.admits(reasons[0]):
@@ -1826,13 +1823,22 @@ def _report_lines(folder: Path, unread: _Unread, *, counted: bool,
         if at < len(chosen):
             room += len(chosen[at][1]) + 1
             chosen[at] = time_, text
+            failed.pop(at, None)
+            requests.pop(at, None)
         elif room < 0:
             return _in_time(chosen), False
         else:
             chosen.append((time_, text))
+        # A grouped line represents one actual request, the one still in that slot.
+        if "req" in line:
+            key = run, cast(str, line["req"])
+            if line["event"] == "request":
+                requests[at] = key
+            elif line["level"] == "fault":
+                failed[at] = key
     # An old background failure can outlive its request in the recent lines.
     # Fill only spare space, so no request displaces a failure.
-    missing = failed - requests
+    missing = set(failed.values()).difference(requests.values())
     for key, line in _related(_texts(folder, unread=unread), missing, "request"):
         missing.remove(key)
         source = json.dumps(line, separators=(",", ":"))

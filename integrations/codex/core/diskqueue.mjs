@@ -8,7 +8,7 @@ import { WORD_FOLDERS, hideUnsent, keepsSecrets, wordsLock, writeWords } from '.
 // per owner, and a flusher sends, and a hook reads, only its own owner's.
 //
 // Layout under the state folder (0700; every file 0600):
-//   queue/<stamp>-<pid>-<seq>-<owner>-<key>.json   one job per file, FIFO by name;
+//   queue/<order>-0-000000-<owner>-<key>.json      one job per file, FIFO by order and part;
 //                                                  key = sha16([owner, request_id])
 //   owners/<owner>/state.json                      {pausedUntil} after a refused token, {storedAt},
 //                                                  {cappedUntil} when the spend cap last met resets,
@@ -17,7 +17,7 @@ import { WORD_FOLDERS, hideUnsent, keepsSecrets, wordsLock, writeWords } from '.
 //   owners/<owner>/owner.json                      {url, userId, credential (a hash), settings
 //                                                  without the token}: an owner whose chats a waiting
 //                                                  flusher saves (hook hosts)
-//   idle/<sha16(['idle', url, credential])>.lock   the one flusher that waits for the idle chats
+//   idle/<waiter>.lock                            one waiter per installed sender
 //                                                  of every owner of one service with one credential
 //   owners/<owner>/results/<sha16(request_id)>.json   outcome of a forget job
 //   owners/<owner>/chat-forgets.json               what the service's in-chat forget did while
@@ -69,6 +69,7 @@ import { WORD_FOLDERS, hideUnsent, keepsSecrets, wordsLock, writeWords } from '.
 // runIdleWaiter in hooks.mjs). It does not hold flusher.lock while it
 // waits: a hook still starts a sender at once for a new batch or forget.
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHmac, randomUUID } from 'node:crypto';
@@ -88,12 +89,12 @@ import {
   handLock, lockHeld, lockStatus, readJson, releaseLock, stateKey,
   touchLock, tryLock, waitLock, withLock, writeFileAtomic,
 } from './lock.mjs';
-import { DIRECT_START_FILE, spawnDetached, spawnDetachedAsync } from './proc.mjs';
+import { DIRECT_START_FILE, hostName, spawnDetached, spawnDetachedAsync } from './proc.mjs';
 import { AUTH_PAUSE_MS, backoffMs, pollDelayMs, reconnected, rotateJob, sendAdd, validJob } from './send.mjs';
 import { currentStore, serviceToken, tokenAgain } from './token.mjs';
 
 export const FLUSHER_PATH = fileURLToPath(new URL('./flusher.mjs', import.meta.url));
-/** A job file's name: its stamp (ms), pid, sequence, owner and key. */
+/** A sortable delivery number, owner and request key. */
 export const JOB_FILE = /^(\d{15})-(\d+)-(\d{6})-([0-9a-f]{16})-([0-9a-f]{16})\.json$/;
 // A job file of the earlier layout, whose name names no owner.
 const LEGACY_JOB_FILE = /^\d{15}-\d+-\d{6}-[0-9a-f]{16}\.json$/;
@@ -157,8 +158,8 @@ const PASSED_BACKOFF = 8;
 // that just ended are searchable once the service has saved them.
 const NEW_JOB_CHECK_MS = 100;
 
-let lastStamp = 0;
-let seq = 0;
+// The leading 1 sorts new deliveries after existing millisecond names.
+const FIRST_ORDER = 100_000_000_000_000;
 
 const sleep = (ms, signal) => new Promise((resolve) => {
   const timer = setTimeout(done, Math.max(0, ms));
@@ -220,8 +221,10 @@ export class DiskQueue {
       userScope: settings.userScope,
       maxAgeMs: settings.captureMaxAgeMs,
     };
-    const idle = sha16(['idle', settings.store ?? settings.url, this.credential]);
-    this.idleLockFile = path.join(settings.stateDir, 'idle', idle + '.lock');
+    this.waiter = sha16([
+      'idle', settings.store ?? settings.url, this.credential, SERVICE_RELEASE, FLUSHER_PATH,
+    ]);
+    this.idleLockFile = path.join(settings.stateDir, 'idle', this.waiter + '.lock');
     this.ownerFile = path.join(this.ownerDir, 'owner.json');
     this.resultsDir = path.join(this.ownerDir, 'results');
     this.chatForgetsFile = path.join(this.ownerDir, 'chat-forgets.json');
@@ -281,12 +284,30 @@ export class DiskQueue {
       if (fileBusy(error)) throw error;
       return [];
     }
-    return names.filter((name) => JOB_FILE.test(name)).sort()
-      .map((name) => {
+    // A read and its children share the whole position. Only ties need a file read.
+    const parts = new Map();
+    const position = entry => {
+      if (!parts.has(entry)) {
+        const job = readJson(entry.file, { busyThrows: true });
+        const part = Number.isSafeInteger(job?.part) ? job.part : 0;
+        parts.set(entry, { part, forget: Number(part > 0 && job.kind === 'forget') });
+      }
+      return parts.get(entry);
+    };
+    return names.filter(name => JOB_FILE.test(name))
+      .map(name => {
         const match = JOB_FILE.exec(name);
-        return { name, file: path.join(this.dir, name), number: match.slice(1, 4).join('-'), owner: match[4], key: match[5] };
+        return { name, file: path.join(this.dir, name), number: match.slice(1, 4).join('-'),
+          owner: match[4], key: match[5] };
       })
-      .filter((entry) => every || entry.owner === this.owner);
+      .filter(entry => every || entry.owner === this.owner)
+      .sort((a, b) => {
+        const byName = a.name < b.name ? -1 : Number(a.name !== b.name);
+        if (a.number !== b.number || a.owner !== b.owner) return byName;
+        const left = position(a);
+        const right = position(b);
+        return left.forget - right.forget || left.part - right.part || byName;
+      });
   }
 
   /** Whether a job of this owner with this request id is queued. */
@@ -295,23 +316,45 @@ export class DiskQueue {
     return this.entries().some((entry) => entry.key === key);
   }
 
-  /**
-   * When the newest forget of this owner still queued with no outcome was
-   * queued (ms, from its file name), or null when none is. One reading of
-   * the queue tells both whether a forget waits and how long it has: two
-   * readings could see a forget that ends between them as both waiting and
-   * old. A file that cannot be read is no pending forget.
-   */
+  /** When the last unanswered forget in delivery order was queued. */
   newestPendingForget() {
-    let newest = null;
-    for (const entry of this.entries()) {
-      const stamp = Number(JOB_FILE.exec(entry.name)[1]);
-      if (newest !== null && stamp <= newest) continue;
+    for (const entry of this.entries().reverse()) {
       const job = readJson(entry.file);
-      // A read (job.read) is no forget yet: the forgets it finds are queued as their own jobs.
-      if (job?.kind === 'forget' && job.read !== true && typeof job.request_id === 'string' && !this.result(job.request_id)) newest = stamp;
+      if (job?.kind === 'forget' && job.read !== true
+          && typeof job.request_id === 'string' && !this.result(job.request_id)) {
+        return job.queuedAt ?? job.created;
+      }
     }
-    return newest;
+    return null;
+  }
+
+  // Hold through publication. Another process must see the request before reserving its place.
+  publish(operation) {
+    const lock = waitLock(path.join(this.dir, '.publish.lock'), { timeoutMs: 3000 });
+    if (!lock) throw Object.assign(new Error('Delivery order is busy'), { code: 'EBUSY' });
+    try {
+      return operation();
+    } finally {
+      releaseLock(lock);
+    }
+  }
+
+  // A crash may leave a gap. No later event can reuse a published number.
+  reserve(owner, removes = false) {
+    const file = path.join(this.settings.stateDir, 'owners', owner, 'delivery');
+    let last = { order: FIRST_ORDER, removed: 0 };
+    try {
+      last = JSON.parse(readOwn(file, 'utf8'));
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+    }
+    const order = last.order + 1;
+    if (!Number.isSafeInteger(order) || order <= FIRST_ORDER || order >= 2 * FIRST_ORDER
+        || !Number.isSafeInteger(last.removed) || last.removed < 0 || last.removed >= order) {
+      throw new Error('Unreadable delivery order');
+    }
+    writeFileAtomic(file, JSON.stringify({ order, removed: removes ? order : last.removed }));
+    return order;
   }
 
   /**
@@ -320,10 +363,17 @@ export class DiskQueue {
    * @returns {number} jobs written.
    */
   enqueue(jobs, { stopped = null, replaces = null, delivery = this.delivery } = {}) {
+    if (!jobs.length) return 0;
+    const written = this.publish(() => this.append(jobs, stopped, replaces, delivery));
+    if (stopped) this.trimStoppedCapture(stopped);
+    return written;
+  }
+
+  append(jobs, stopped, replaces, delivery) {
     const { credential, userScope, maxAgeMs } = replaces?.job ?? delivery;
     const queued = new Set(this.entries({ every: true }).map((entry) => `${entry.owner}-${entry.key}`));
     let written = 0;
-    for (const job of jobs) {
+    for (const [index, job] of jobs.entries()) {
       const fresh = !job.maybeSent && !job.sending && !job.accepted;
       const local = !job.url || job.url === this.settings.url;
       const store = fresh && !job.version && local ? this.settings.store
@@ -331,21 +381,20 @@ export class DiskQueue {
       const owner = ownerKey(job.url ?? this.settings.url, job.body?.user_id, store);
       const key = jobKey(owner, job.request_id);
       if (queued.has(`${owner}-${key}`)) continue;
-      const stamp = Math.max(Date.now(), lastStamp);
-      lastStamp = stamp;
-      seq = (seq + 1) % 1_000_000;
-      const number = replaces?.number
-        ?? `${String(stamp).padStart(15, '0')}-${process.pid}-${String(seq).padStart(6, '0')}`;
+      const order = replaces?.job.order ?? this.reserve(owner);
+      const number = replaces?.number ?? `${order}-0-000000`;
       const name = `${number}-${owner}-${key}.json`;
       const retention = stopped && job.kind !== 'forget' ? { stoppedCapture: stopped } : {};
       const file = path.join(this.dir, name);
       const lock = waitLock(wordsLock(file), { staleMs: JOB_LOCK_STALE_MS });
+      if (!lock) throw Object.assign(new Error('Delivery file is busy'), { code: 'EBUSY' });
       try {
         // What the service of the job's own user said last counts for it.
         const url = job.url ?? this.settings.url;
         const its = { ...this.settings, url, store, userId: job.body?.user_id };
         writeWords(its, file, {
           version: 1, ...job, ...retention, key, store, credential, userScope, maxAgeMs,
+          order, queuedAt: Date.now(), ...(replaces ? { part: index + 1 } : {}),
           ...(fresh && keepsSecrets(its) ? { secrets: 'kept' } : {}),
         });
       } finally {
@@ -354,7 +403,6 @@ export class DiskQueue {
       queued.add(`${owner}-${key}`);
       written += 1;
     }
-    if (stopped) this.trimStoppedCapture(stopped);
     return written;
   }
 
@@ -436,28 +484,17 @@ export class DiskQueue {
   // Opened for the note. A later forget may have taken one of the memories that still mention
   // a forgotten value (stillOf): then none is named.
   opened(row) {
-    if (typeof row?.sealed !== 'string') return row;
-    const { sealed, ...counts } = row;
+    if (!row) return row;
+    const { sealed, order, startedOrder, ...counts } = row;
+    if (typeof sealed !== 'string') return counts;
     try {
       const { still, stillMore, ...outcome } = JSON.parse(openContext(this.settings.stateDir, `outcome:${this.owner}`, sealed));
-      const named = still && !this.removedSince(Number(row.at) || 0);
+      const latest = still && readJson(path.join(this.ownerDir, 'delivery'))?.removed;
+      const named = still && Number.isSafeInteger(latest) && latest <= order;
       return { ...outcome, at: row.at, ...(named ? { still, ...(stillMore > 0 ? { stillMore } : {}) } : {}) };
     } catch {
       return counts; // written with another key, or damaged
     }
-  }
-
-  // Whether a forget of this owner that ended after `at` removed something.
-  removedSince(at) {
-    let names = [];
-    try {
-      names = fs.readdirSync(this.resultsDir).filter((name) => name.endsWith('.json'));
-    } catch {
-      // no results yet
-    }
-    const chat = readJson(this.chatForgetsFile)?.items;
-    return names.map((name) => readJson(path.join(this.resultsDir, name))).some((row) => Number(row?.at) > at && (row.forgotten > 0 || row.sentences > 0))
-      || (Array.isArray(chat) ? chat : []).some((row) => Number(row?.at) > at && !row.earlier && (row.forgotten > 0 || row.withheld > 0));
   }
 
   /**
@@ -476,10 +513,14 @@ export class DiskQueue {
   }
 
   /** Keep a forget job's outcome. The error's code when it is not written, else null. */
-  writeResult(requestId, result) {
+  writeResult(requestId, result, startedOrder = result.startedOrder) {
     try {
       const row = this.sealed(countsOf(result), result);
-      writeFileAtomic(this.resultFile(requestId), JSON.stringify({ ...row, at: Date.now() }));
+      this.publish(() => {
+        const order = this.reserve(this.owner, result.forgotten > 0 || result.sentences > 0);
+        const data = { ...row, order, startedOrder, at: Date.now() };
+        writeFileAtomic(this.resultFile(requestId), JSON.stringify(data));
+      });
       return null;
     } catch (error) {
       this.log.warnOnce('result-write', { code: errKind(error) });
@@ -515,13 +556,14 @@ export class DiskQueue {
   // A refused credential holds no later one back.
   pausedUntil() {
     const state = this.state();
-    return state.refused && state.refused !== this.credential ? 0 : Number(state.pausedUntil) || 0;
+    if (state.refused && state.refused !== this.credential) return 0;
+    return dueAfter(state.pausedUntil, state.pauseClock);
   }
 
   // A route blocked on this computer stays paused across credential changes.
   pause(refused) {
     this.setState({
-      ...this.state(), refused, pausedUntil: Date.now() + AUTH_PAUSE_MS,
+      ...this.state(), refused, pausedUntil: Date.now() + AUTH_PAUSE_MS, pauseClock: timerStart(),
     });
   }
 
@@ -540,8 +582,10 @@ export class DiskQueue {
   }
 
   /** Whether a live flusher waits for the idle chats of this service's owners (the idle lock). */
-  idleWaiting() {
-    return lockHeld(this.idleLockFile, { staleMs: IDLE_LOCK_STALE_MS });
+  idleWaiting(waiter = this.waiter) {
+    if (typeof waiter !== 'string' || !/^[0-9a-f]{16}$/.test(waiter)) return false;
+    const file = path.join(this.settings.stateDir, 'idle', waiter + '.lock');
+    return lockHeld(file, { staleMs: IDLE_LOCK_STALE_MS });
   }
 
   /**
@@ -715,12 +759,23 @@ export class DiskQueue {
           if (published.includes(batch)) return;
           published.push(batch);
         }
-        const items = [...(Array.isArray(kept?.items) ? kept.items : []), ...fresh];
-        writeFileAtomic(this.chatForgetsFile, JSON.stringify({
-          version: 1, items: items.slice(-MAX_CHAT_FORGETS),
-          told: Array.isArray(kept?.told) ? kept.told : [],
-          published: published.slice(-MAX_CHAT_FORGETS),
-        }));
+        this.publish(() => {
+          const items = Array.isArray(kept?.items) ? kept.items : [];
+          const told = Array.isArray(kept?.told) ? kept.told : [];
+          const removes = fresh.some(row => {
+            if (!(row.forgotten > 0 || row.withheld > 0)) return false;
+            if (!row.earlier) return true;
+            const own = this.statementForgets(row.key);
+            const { memories, sentences } = additionalCounts(row, own, told, items);
+            return memories > 0 || sentences > 0;
+          });
+          const order = this.reserve(this.owner, removes);
+          for (const item of fresh) items.push({ ...item, order });
+          writeFileAtomic(this.chatForgetsFile, JSON.stringify({
+            version: 1, items: items.slice(-MAX_CHAT_FORGETS), told,
+            published: published.slice(-MAX_CHAT_FORGETS),
+          }));
+        });
       }, { timeoutMs: 3000, staleMs: 15_000 });
       return null;
     } catch (error) {
@@ -743,11 +798,11 @@ export class DiskQueue {
         if (item?.status !== 'choose') return true;
         if (now - item.at >= CHOICE_TTL_MS) return false;
         if (item.session !== sessionId) return true;
-        if (!latest || item.at >= latest.at) latest = item;
+        latest = item;
         return false;
       });
       if (items.length !== file.items.length) writeFileAtomic(this.chatForgetsFile, JSON.stringify({ ...file, items }));
-      return latest;
+      return this.opened(latest);
     } finally {
       releaseLock(lock);
     }
@@ -793,15 +848,13 @@ export class DiskQueue {
           if (!asked || !this.hasAsked(asked)) out.push(this.opened(outcome));
           continue;
         }
-        const own = this.statementForgets(item.key, Number(item.at) || 0);
-        if (own.queued) {
+        if (this.statementQueued(item.key, item.order)) {
           waiting.push(item);
           continue;
         }
+        const own = this.statementForgets(item.key, item.order);
         if (own.results.length === 0) continue;
-        const before = [...own.results, ...told.filter((entry) => entry.key === item.key && (Number(entry.at) || 0) >= own.since)];
-        const memories = Math.max(0, item.forgotten - sumOf(before, 'memories'));
-        const sentences = Math.max(0, item.withheld - sumOf(before, 'sentences'));
+        const { before, memories, sentences } = additionalCounts(item, own, told);
         const bundled = Math.min(memories, Math.max(0, (Number(item.bundled) || 0) - sumOf(before, 'whole')));
         const known = new Set(before.flatMap((entry) => (Array.isArray(entry.affectedKeys) ? entry.affectedKeys : []).map(([key]) => key)));
         const affected = (Array.isArray(item.affectedKeys) ? item.affectedKeys : []).filter(([key]) => key === null || !known.has(key));
@@ -814,7 +867,10 @@ export class DiskQueue {
         const listed = new Set(before.flatMap((entry) => (Array.isArray(entry.stillKeys) ? entry.stillKeys : [])));
         const { still: kept = [], stillMore } = this.opened(item);
         const still = kept.filter(({ key }) => !listed.has(key));
-        told.push({ stillKeys: kept.map(({ key }) => key), key: item.key, status, memories, sentences, whole: bundled, affectedKeys: affected, at: item.at });
+        told.push({
+          order: item.order, stillKeys: kept.map(({ key }) => key), key: item.key, status,
+          memories, sentences, whole: bundled, affectedKeys: affected, at: item.at,
+        });
         out.push({ status, forgotten: memories, withheld: sentences, bundled, ...others,
           ...(item.photo_notice ? { photo_notice: item.photo_notice } : {}),
           ...(still.length ? { still, ...(stillMore > 0 ? { stillMore } : {}) } : {}),
@@ -837,15 +893,12 @@ export class DiskQueue {
   /**
    * This owner's forgets by statement of a request the service's in-chat
    * check reads too, by the request's key (requestKey), for an in-chat
-   * outcome given at `at`: the counts the latest one started before `at`
+   * outcome at `order`: the counts the latest one started before it
    * gave the user (`results`: memories and sentences, those already gone
    * included, memories forgotten whole, and the other memories it affected
-   * as `affectedKeys`), when it started (`since`; 0 when not known), and
-   * whether one started before `at` is still queued. A forget of the same
-   * words started earlier was another request; one started after `at` is a
-   * later one.
+   * as `affectedKeys`) and its place (`since`, 0 when unknown).
    */
-  statementForgets(key, at = Infinity) {
+  statementForgets(key, order = Infinity) {
     const found = [];
     let names = [];
     try {
@@ -856,9 +909,11 @@ export class DiskQueue {
     }
     for (const name of names) {
       const result = readJson(path.join(this.resultsDir, name));
-      if (!result || result.key !== key || (Number(result.created) || 0) > at) continue;
+      if (!result || result.key !== key) continue;
+      const start = result.startedOrder ?? (result.created ? result.order : 0) ?? 0;
+      if (start > order) continue;
       found.push({
-        created: Number(result.created) || 0,
+        start,
         status: result.status,
         memories: (Number(result.forgotten) || 0) + (Number(result.earlier) || 0),
         sentences: (Number(result.sentences) || 0) + (Number(result.earlierSentences) || 0),
@@ -867,12 +922,16 @@ export class DiskQueue {
         stillKeys: stillKeysOf(result),
       });
     }
-    const since = Math.max(0, ...found.map((result) => result.created));
-    const queued = this.entries().some((entry) => {
+    const since = Math.max(0, ...found.map((result) => result.start));
+    return { results: found.filter((result) => result.start >= since), since };
+  }
+
+  statementQueued(key, order = Infinity) {
+    return this.entries().some((entry) => {
       const job = readJson(entry.file);
-      return job?.kind === 'forget' && job.inChat === true && requestKey(job.body?.statement) === key && Number(job.created) <= at;
+      return job?.kind === 'forget' && job.inChat === true
+        && requestKey(job.body?.statement) === key && (job.order ?? 0) <= order;
     });
-    return { results: found.filter((result) => result.created >= since), since, queued };
   }
 
   /** Whether a forget by statement of the request the service issued `requestKey` for ended in a question. */
@@ -959,6 +1018,21 @@ function removedBy(item) {
 
 const sumOf = (list, field) => list.reduce((total, entry) => total + (Number(entry[field]) || 0), 0);
 
+// A saved turn reports cumulative totals. Notices already given hold increments.
+// At publication, pending totals also cover removals that have already retired quotes.
+function additionalCounts(item, own, told, pending = []) {
+  const same = entry => entry?.key === item.key && (entry.order ?? 0) >= own.since;
+  const before = [...own.results, ...told.filter(same)];
+  const waiting = pending.filter(entry => entry?.earlier && same(entry));
+  const extra = (total, field) => {
+    const covered = Math.max(sumOf(before, field), ...waiting.map(row => Number(row[total]) || 0));
+    return Math.max(0, (Number(item[total]) || 0) - covered);
+  };
+  return {
+    before, memories: extra('forgotten', 'memories'), sentences: extra('withheld', 'sentences'),
+  };
+}
+
 // The memories a forget outcome forgot whole: named (`bundled`) or counted (`whole`).
 function wholeOf(result) {
   return (Array.isArray(result.bundled) ? result.bundled.filter(Boolean).length : 0) + (Number(result.whole) || 0);
@@ -981,6 +1055,7 @@ function countsOf(result) {
   const whole = wholeOf(result);
   return {
     status, forgotten, sentences, earlier, earlierSentences, changed, code, at, created, key, affectedKeys,
+    order: result.order, startedOrder: result.startedOrder,
     ...(stillKeysOf(result).length ? { stillKeys: stillKeysOf(result) } : {}),
     ...partOnly(result), ...(result.asked ? { asked: result.asked } : {}), ...(result.reason ? { reason: result.reason } : {}),
     ...(result.photo_notice ? { photo_notice: result.photo_notice } : {}),
@@ -1021,8 +1096,8 @@ const unreadOf = (job, read) => (job.alone === true || read?.status === 'refused
 // service forgot by itself (`forgets`). Else the same request is sent again later, and the
 // service answers it as before. Returns whether the job is gone.
 async function finish(queue, entry, job, { result = null, forgets = [] } = {}) {
-  const unwritten = await queue.addChatForgets(forgets, job.kind === 'forget' ? null : entry.name)
-    ?? (result && queue.writeResult(job.request_id, result));
+  const unwritten = await queue.addChatForgets(forgets, entry.name)
+    ?? (result && queue.writeResult(job.request_id, result, job.order));
   if (unwritten) retryLater(queue, entry, job, unwritten, backoffMs(queue.settings, job));
   else removeFile(entry.file);
   return !unwritten;
@@ -1034,7 +1109,7 @@ function drop(queue, entry, job, why, status) {
   if (job?.kind === 'forget') {
     const unwritten = queue.writeResult(job.request_id, job.read === true
       ? { status: unreadOf(job), requests: [], ended: job.ended }
-      : { status: 'failed', code: why.split(' ')[0], ...inChatTag(job) });
+      : { status: 'failed', code: why.split(' ')[0], ...inChatTag(job) }, job.order);
     if (unwritten && why !== 'unreadable') {
       retryLater(queue, entry, job, unwritten, backoffMs(queue.settings, job));
       return false;
@@ -1085,6 +1160,7 @@ function write(queue, entry, job) {
 // Write a job this flusher claimed: no other process changes it while its file
 // says `sending`, so it is written also when the lock cannot be taken.
 function save(queue, entry, job) {
+  if (job.nextAt > Date.now()) job.retryClock = timerStart();
   let lock = null;
   try {
     lock = waitLock(wordsLock(entry.file), { staleMs: JOB_LOCK_STALE_MS });
@@ -1189,12 +1265,27 @@ function noteReach(queue, job, reached) {
   queue.noteContact();
 }
 
+// On this host the increase in uptime is a lower bound on elapsed time, even
+// across a reboot. A corrected clock cannot extend a relative wait for a year.
+function timerStart() {
+  return { host: hostName(), at: Date.now(), up: Math.round(os.uptime() * 1000) };
+}
+
+function dueAfter(deadline, start) {
+  const end = Number(deadline) || 0;
+  if (!end || !start || start.host !== hostName()) return end;
+  const up = Math.round(os.uptime() * 1000);
+  const elapsed = up < start.up ? up : up - start.up;
+  const lag = elapsed - (Date.now() - start.at);
+  return lag > 1000 ? end - lag : end;
+}
+
 // When a job is due: its retry time, not before a pause (a refused token).
 // A job whose last attempt could not reach the service is due at once when a
 // hook has reached it since; a job the service held back (busy, its spend
 // cap) keeps the time the service gave.
 function dueAt(job, paused, contact) {
-  const next = Number(job?.nextAt) || 0;
+  const next = dueAfter(job?.nextAt, job?.retryClock);
   return reconnected(job?.lastContact, contact) ? paused : Math.max(paused, next);
 }
 
@@ -1488,6 +1579,13 @@ export async function runFlusher(settings, log, { signal, maxLifetimeMs = MAX_LI
           foreign = true;
           continue;
         }
+        if (data.sending && data.kind === 'forget' && Number.isSafeInteger(data.order)) {
+          const receipt = readJson(queue.resultFile(data.request_id), { busyThrows: true });
+          if (receipt?.startedOrder === data.order && receipt.status) {
+            removeFile(candidate.file);
+            continue;
+          }
+        }
         if (data.sending && data.kind !== 'forget') {
           const file = readJson(queue.chatForgetsFile, { busyThrows: true });
           if (queue.publishedBatches(file).includes(candidate.name)) {
@@ -1651,6 +1749,13 @@ export async function runFlusher(settings, log, { signal, maxLifetimeMs = MAX_LI
               url: settings.url, created: Date.now(), attempts: 0, nextAt: 0,
             });
             ids.push(body.request_id);
+          }
+          if (job.before && forgets.length) {
+            const { HookMemory } = await import('./hooks.mjs');
+            const memory = new HookMemory({
+              settings: target, log, host: 'idle', label: job.before.label,
+            });
+            await memory.beforeRead(job, entry.number);
           }
           queue.enqueue(forgets, { replaces: { number: entry.number, job } });
         }

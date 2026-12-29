@@ -272,7 +272,10 @@ async function cmdInstall(argv) {
     return 0;
   }
   if (flags.remove && flags.all && !flags.help) {
-    const result = removeConnected({ write: Boolean(flags.write) });
+    const result = removeConnected({
+      write: Boolean(flags.write), project: flags.project, dir: flags.dir,
+      codexHome: flags['codex-home'],
+    });
     (result.ok ? process.stdout : process.stderr).write(`${result.lines.join('\n')}\n`);
     if (result.ok && flags.write) await removeReleases(servicePaths().dir);
     return result.ok ? 0 : 1;
@@ -281,7 +284,8 @@ async function cmdInstall(argv) {
     process.stdout.write([
       'usage: quotemem install <tool> [--write] [--remove]',
       '       quotemem install --detect [--json]      the desktop apps found, with the entry each would get',
-      '       quotemem install --remove --all [--write]   take out every entry this QuoteMem wrote',
+      '       quotemem install --remove --all [--write] [--project DIR] [--dir DIR]',
+      '                       [--codex-home DIR]   check recorded, usual and named folders',
       '',
       'Prints what it would do; --write writes the files. The token is never written.',
       '--remove takes out the entries this QuoteMem wrote for the tool. If the tool installed',

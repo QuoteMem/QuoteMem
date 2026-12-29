@@ -717,12 +717,17 @@ class StatementConfirm(StatementForgetBase):
                 calls.append(partial(tells_once, masked, texts, send))
             replies += _rounds(calls)
         cleared: list[SpanRef] = []
+        # A new message belongs on the receipt but cannot settle a gap in the preview.
+        earlier = {part["object_id"] for part in parts
+                   if record.read_seq is None
+                   or cast(int, part["ingested_commit_seq"]) <= record.read_seq}
         read, left = set[QuoteSpanV1](), set[QuoteSpanV1]()
         for i, (_, statement, batch) in enumerate(batches):
             answers = replies[i] if i < len(replies) else None
             for j, (text, spans) in enumerate(batch.items()):
                 (left if answers is None else read).update(
-                    source for source in spans if not isinstance(source, str))
+                    source for source in spans
+                    if not isinstance(source, str) and source.evidence_id in earlier)
                 if answers is None or answers[j]:
                     kind = (PublicRemainKind.UNCHECKED if answers is None
                             else PublicRemainKind.READABLE)
@@ -736,15 +741,9 @@ class StatementConfirm(StatementForgetBase):
                         if not isinstance(source, str):
                             cleared.extend(_kept_numbers(statement, source, text))
         unread = unread.after(read - left, left)
-        # The preview already bound its unread citations. A receipt can also find
-        # messages outside them. Never extend this work past the preview's read.
         waiting = dict.fromkeys(unread.places)
         if None in replies and record.read_seq is not None:
-            with writer.write_scope():
-                for span in sorted(left, key=_key):
-                    part = writer.get_row("evidence", span.evidence_id)
-                    if part and part["ingested_commit_seq"] <= record.read_seq:
-                        waiting[span] = None
+            waiting.update(dict.fromkeys(sorted(left, key=_key)))
         if waiting:
             owe([stone.object_id for stone in stones], list(waiting))
         return tuple(cleared), before, unread

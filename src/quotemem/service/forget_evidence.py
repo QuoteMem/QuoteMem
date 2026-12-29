@@ -223,10 +223,22 @@ def quote_before(writer: Writer, quotes: Sequence[QuoteSpanV1]) -> list[str]:
     return texts
 
 
-def quote_texts(writer: Writer, quotes: Sequence[QuoteSpanV1]) -> list[str]:
-    """Read each quote in order, with blanks for missing parts and withheld
-    bytes."""
-    return _texts(writer, quotes, _quote_text)
+def quote_texts(
+    writer: Writer, quotes: Sequence[QuoteSpanV1], *,
+    intact: dict[QuoteSpanV1, str] | None = None,
+) -> list[str]:
+    """Read with blanks for withheld bytes. Record fully readable quotes in ``intact``."""
+    if intact is None:
+        return _texts(writer, quotes, _quote_text)
+
+    def collect(row: Mapping[str, Any], span: QuoteSpanV1) -> str:
+        text = _quote_text(row, span)
+        if text and not any(low < span.byte_end and span.byte_start < high
+                            for low, high in _withheld(row)):
+            intact[span] = text
+        return text
+
+    return _texts(writer, quotes, collect)
 
 
 def withheld_texts(

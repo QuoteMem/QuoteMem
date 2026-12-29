@@ -160,6 +160,8 @@ class Language:
     bare: bool = False
 
 
+DETERMINERS: Final = ("my", "your", "his", "her", "our", "their", "the")
+SOURCE: Final = "from"
 ENGLISH: Final = Language(
     "spaced", passwords=(*LOOSE_PASSWORDS, *SHAPED_LABELS), gap=5,
     copulas=("is",),
@@ -167,9 +169,8 @@ ENGLISH: Final = Language(
             "would be", "would have been", "will have been", "has become", "became",
             "is set to", "was set to", "changed to", "has changed to", "was changed to"),
     asides=("now", "still", "again", "always", "just", "-ly"),
-    openers=("for", "of", "at", "to", "on", "in", "from", "with", "that", "which",
-             "I", "we", "you", "he", "she", "they", "my", "your", "his", "her", "our", "their",
-             "the"),
+    openers=("for", "of", "at", "to", "on", "in", SOURCE, "with", "that", "which",
+             "I", "we", "you", "he", "she", "they", *DETERMINERS),
     stops=("and", "but", "or", "when", "if", "because", "while", "although", "so"),
 )
 CHANGE: Final = ("set", "setting", "change", "changes", "changed", "changing",

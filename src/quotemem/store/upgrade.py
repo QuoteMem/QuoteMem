@@ -331,7 +331,7 @@ def _copy(
         saved.set_progress_handler(advanced, 100_000)
         progress("upgrade_check")
         if (found := damage_in(saved)) is not None:
-            raise damaged("memory.db", found, "compact")
+            raise damaged(previous.parent / "memory.db", found, "compact")
         if saved.execute("SELECT 1 FROM sqlite_schema WHERE type='trigger'").fetchone():
             raise OtherRelease()
         progress("upgrade_rewrite")

@@ -9,7 +9,7 @@ A line says what stays of a memory it changes, and what a memory says that it ta
 kinds of line would not tell a person what they pick, and carry the sentence of the message as
 well: one that takes only words of a message, and one that reads like another line which does
 the same ("Correction" of two messages that begin so). Lines that still read alike carry the
-day it was said on too.
+day it was said on, then the time if that tells them apart.
 
 A question goes only to the person whose memories it is about, as the answer to what they
 asked (``forget_answers.somebody_there``), and nobody who may read it may not read the list. So
@@ -42,9 +42,9 @@ _ERASED: Final = "erased"
 _SENTENCES: Final = 3
 """The most sentences a line shows of the messages its words stand in."""
 
-type _Detail = Literal["plain", "sentence", "day"]
+type _Detail = Literal["plain", "sentence", "day", "time"]
 """How much a line tells beside what it takes; each tells what the one before it does."""
-_APART: Final[tuple[_Detail, ...]] = ("sentence", "day")
+_APART: Final[tuple[_Detail, ...]] = ("sentence", "day", "time")
 
 
 def outcome_row(unit: UnitV1, reason: str | None = None) -> OutcomeRow:
@@ -65,7 +65,7 @@ class _Wording:
     Attributes:
         heads: The memories of the units as the store gives them.
         told: Where the words of each unit stand: the sentence, and what is left of it.
-        days: The days each unit was said on.
+        days: The local dates and times each unit was said on.
     """
 
     heads: Mapping[str, CandidateRow]
@@ -100,8 +100,10 @@ class _Wording:
                  else f'"{before}"'
                  for before, after in self.told.get((unit.n, unit.row), ())
                  if token_seq(before) != token_seq(text)]
-        if detail == "day":
-            where += self.days.get((unit.n, unit.row), ())
+        if detail in ("day", "time"):
+            stamps = self.days.get((unit.n, unit.row), ())
+            where += (stamps[:_SENTENCES] if detail == "time" else
+                      tuple(dict.fromkeys(s.partition(" ")[0] for s in stamps))[:_SENTENCES])
         return f"{text} ({'; '.join(where)})" if where else text
 
     def goes(self, unit: UnitV1, detail: _Detail = "plain") -> str:
@@ -174,10 +176,10 @@ def _told(rows: Rows, units: Sequence[UnitV1], heads: Mapping[str, CandidateRow]
 
 def _days(rows: Rows, units: Sequence[UnitV1], heads: Mapping[str, CandidateRow],
           ) -> dict[tuple[int, str], tuple[str, ...]]:
-    """The days each unit was said on, the first ones first."""
+    """The dates and times of each unit, earliest local day first."""
     said_in = _said(units, heads)
     days = rows.days([span for spans in said_in.values() for span in spans])
-    return {key: tuple(sorted({days[span] for span in spans if span in days}))[:_SENTENCES]
+    return {key: tuple(sorted({days[span] for span in spans if span in days}))
             for key, spans in said_in.items()}
 
 
@@ -211,13 +213,19 @@ def question_lines(units: Sequence[UnitV1], question: QuestionV1 | None, rows: R
     kinds: list[Takes] = [_takes(group) for group in groups]
     details: list[_Detail] = ["plain"] * len(groups)
     for detail in _APART:
-        read = Counter(zip(kinds, texts, strict=True))
-        alike = [n for n, group in enumerate(groups) if group and read[kinds[n], texts[n]] > 1]
+        labels = list(zip(kinds, texts, strict=True))
+        read = Counter(labels)
+        alike = [n for n, group in enumerate(groups) if group and read[labels[n]] > 1]
         if alike and detail == "day":
             wording = replace(wording, days=_days(
                 rows, [unit for n in alike for unit in groups[n]], heads))
-        for n in alike:
-            details[n], texts[n] = detail, wording.text(groups[n], detail)
+        proposed = {n: wording.text(groups[n], detail) for n in alike}
+        for n, text in proposed.items():
+            if detail == "time" and not any(
+                    labels[m] == labels[n] and other != text
+                    for m, other in proposed.items()):
+                continue
+            details[n], texts[n] = detail, text
     first = next((group for group in groups if group), list[UnitV1]())
     lines: list[Line] = []
     for n, (kind, text, group, detail) in enumerate(

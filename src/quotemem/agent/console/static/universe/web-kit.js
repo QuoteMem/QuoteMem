@@ -40,7 +40,7 @@ import { OutputPass } from "./three.js";
 import { ShaderPass } from "./three.js";
 import { COMIC, PIXEL, softwareGL, stageTime } from "./skin.js";
 import { ISLES } from "./skin.js";
-import { createBloom, phonePanels } from "./common.js";
+import { createBloom, phonePanels, stageSizer } from "./common.js";
 
 /* The comic skin's drawing (comic.js) is fetched only when that skin is on: the cosmos skin
    loads nothing of it, and every use below sits behind COMIC. */
@@ -434,11 +434,13 @@ export function createStage(container, opts = {}) {
   let idleReady = opts.idleReady;
   let lastInput = performance.now();
 
+  const measure = stageSizer(container, renderer, composer, camera, lens, pixel,
+    opts.canvasRatio);
+
   function applyQuality() {
-    if (!opts.canvasRatio) { renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, tier.dpr)); }
     lens.enabled = COMIC || PIXEL ? false : tier.lens;
     bloom.enabled = COMIC || PIXEL ? false : tier.bloom;
-    resize();
+    resize(true);
     qualityFns.forEach((fn) => fn(tier));
   }
 
@@ -450,25 +452,10 @@ export function createStage(container, opts = {}) {
 
   function size() { return { width, height }; }
 
-  function resize() {
-    const rect = container.getBoundingClientRect();
-    width = Math.max(1, Math.round(rect.width));
-    height = Math.max(1, Math.round(rect.height));
-    if (PIXEL) { // one art pixel is a whole block of CSS px: the canvas is a whole number of them
-      const art = pixelArt(width);
-      renderer.setPixelRatio(1 / art);
-      width = Math.max(art, Math.floor(width / art) * art);
-      height = Math.max(art, Math.floor(height / art) * art);
-    }
-    // the Parallel City look: every tier keeps its canvas (and its cards' text) sharp and spends fewer pixels on the scene
-    if (opts.canvasRatio) { renderer.setPixelRatio(opts.canvasRatio(width, height, window.devicePixelRatio)); }
-    renderer.setSize(width, height, PIXEL);
-    composer.setPixelRatio(renderer.getPixelRatio());
-    composer.setSize(width, height);
-    if (PIXEL) { pixel.setSize(); }
-    lens.uniforms.uResolution.value.set(width * renderer.getPixelRatio(), height * renderer.getPixelRatio());
-    camera.aspect = width / height;
-    camera.updateProjectionMatrix();
+  function resize(qualityChanged = false) {
+    const next = measure(tier);
+    if (next) { ({ width, height } = next); }
+    else if (!qualityChanged) { return; }
     // Setting the size clears the canvas. Draw again at once, or the browser shows that cleared
     // (black) canvas for a frame: the flash seen when the quality tier or the window size changed.
     if (rendered && (!opts.real || running)) { renderOnce(); }

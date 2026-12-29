@@ -34,6 +34,7 @@ import hashlib
 import re
 import unicodedata
 from collections.abc import Container, Iterable, Iterator, Mapping, Sequence
+from types import MappingProxyType
 from typing import Annotated, Final, Protocol
 
 from pydantic import StringConstraints
@@ -188,6 +189,19 @@ _TOKEN = re.compile(
     f"|[{_SEA}](?<=\\w)[{_MARKS}]*"
     f"|{SPACED_WORD}+(?:(?=[^\\x00-\\x7f])[{_MARKS}]+{SPACED_WORD}*)*"
 )
+_EN_NUMBERS: Final = ("zero", "one", "two", "three", "four", "five", "six", "seven", "eight",
+                      "nine", "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen",
+                      "sixteen", "seventeen", "eighteen", "nineteen")
+_EN_TENS: Final = ("", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty",
+                   "ninety")
+CARDINALS: Final = MappingProxyType({
+    **{word: n for n, word in enumerate(_EN_NUMBERS)},
+    **{word: n * 10 for n, word in enumerate(_EN_TENS) if word},
+    **{f"{ten}-{one}": n * 10 + m for n, ten in enumerate(_EN_TENS) if ten
+       for m, one in enumerate(_EN_NUMBERS[1:10], 1)},
+})
+"""Small English cardinal numbers shared by value comparisons and age expressions."""
+
 _NUMBER = re.compile(r"(?<!\w)(?<!\d[.,:'’])\d+(?:[.,:'’]\d+)+\w*")
 _GROUPED = dict.fromkeys(map(ord, ".,:'’"), "x")
 _CURRENCY = "$¢-¥฿\u20a0-\u20cf"

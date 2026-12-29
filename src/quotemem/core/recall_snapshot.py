@@ -1885,7 +1885,14 @@ class RecallSnapshot:
         Raises:
             QuoteMemError: ``scope_denied`` when this root has no such scope.
         """
+        if self._tries is not None and self._only_scope(scope_id):
+            return self.compact()
         return self._restricted(scope_id, None)
+
+    def _only_scope(self, scope_id: str) -> bool:
+        return self.holds_scope(scope_id) and all(
+            key == scope_id for key, _ in self._scopes.items()
+        )
 
     def search_view(self, scope_id: str) -> Self:
         """This root restricted to one scope for that scope's Searches.
@@ -1908,9 +1915,7 @@ class RecallSnapshot:
         """
         # A rebuilt root has no overlays retaining retired rows. If this is
         # its only scope, it already is the view and owns the boot corpora.
-        if self._delta is None and self.holds_scope(scope_id) and all(
-            key == scope_id for key, _ in self._scopes.items()
-        ):
+        if self._delta is None and self._only_scope(scope_id):
             return self
         return self._restricted(scope_id, integrity_digest({
             "search_view": self.root_identity, "scope_id": scope_id,

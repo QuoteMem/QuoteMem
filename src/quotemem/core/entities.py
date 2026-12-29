@@ -24,7 +24,7 @@ from __future__ import annotations
 import hashlib
 import re
 import unicodedata
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from types import MappingProxyType
 from typing import Annotated, Any, Final, Literal, Self, cast, get_args
 
@@ -235,6 +235,20 @@ class QuoteSpanV1(StrictModel):
         """Require ``0 <= byte_start < byte_end <= 1,048,576``."""
         _check_range(self.byte_start, self.byte_end)
         return self
+
+    def without(self, cuts: Iterable[QuoteSpanV1]) -> Iterator[QuoteSpanV1]:
+        """Yield the readable pieces in order, even when several cuts overlap."""
+        start = self.byte_start
+        for low, high in sorted((cut.byte_start, cut.byte_end) for cut in cuts
+                                if cut.evidence_id == self.evidence_id
+                                and cut.byte_start < self.byte_end
+                                and self.byte_start < cut.byte_end):
+            if low > start:
+                yield self.model_copy(update={"byte_start": start, "byte_end": low})
+            start = max(start, high)
+            if start >= self.byte_end:
+                return
+        yield self if start == self.byte_start else self.model_copy(update={"byte_start": start})
 
 
 class ForgetRemainderV1(StrictModel):

@@ -166,6 +166,8 @@ def value_at(row: Row, path: Path | None, version: int = -1) -> object:
             return row.above
         elif isinstance(value, list):
             items = cast(list[object], value)
+            if step is Step.EACH:
+                return items
             at = step if isinstance(step, int) else version
             value = items[at] if -len(items) <= at < len(items) else None
         else:
@@ -208,6 +210,15 @@ def _parts(value: list[object]) -> bool:
 def _writing(kind: object) -> bool:
     """Whether the ``type`` of a part says that it is writing."""
     return isinstance(kind, str) and kind.lower() in _TEXT_PARTS
+
+
+def _lines(value: object) -> list[str] | None:
+    """Each line stands alone when it has its own words and spacing."""
+    if not isinstance(value, list) or not all(
+            isinstance(item, str) and item and item == item.strip()
+            for item in cast(list[object], value)):
+        return None
+    return cast(list[str], value)
 
 
 def text_of(value: object, *, inline: bool = False) -> tuple[str, int]:
@@ -442,6 +453,7 @@ class _Hour(NamedTuple):
 
     numbers: tuple[int, ...]
     half: bool
+    marked: bool
     pattern: str | None
 
     def section(self) -> str | None:
@@ -469,7 +481,9 @@ def _no_year(value: object, form: re.Pattern[str]) -> _Hour | None:
     pattern = None
     if not before and len(after) == 1:
         pattern = re.sub(r"\d", "0", found[0][found.start("hour"):found.end("minute")])
-    return _Hour((*before, hour, *after), half is not None, pattern)
+    # Letters after the minutes alone can be a unit of measure.
+    marked = any(map(str.isalpha, found[0][:found.start("tail")]))
+    return _Hour((*before, hour, *after), half is not None, marked, pattern)
 
 
 def _sixties(numbers: Iterable[int]) -> int:
@@ -791,20 +805,41 @@ class Program:
     attached_text: Path | None = None
     fallback_text: str | None = None
 
+    def matches(self, values: Sequence[object]) -> bool:
+        """An export can supply all its text in the alternate typed blocks."""
+        if fits(self.reading, values):
+            return True
+        if not self.fallback_text:
+            return False
+        path = (self.fallback_text,)
+        if not fits(replace(self.reading, text=path), values):
+            return False
+        _, rows = _rows_at(self.reading.messages, values)
+        return any(text_of(value_at(self.display(row), path))[0].strip() for row in rows)
+
     def display(self, row: Row) -> Row:
-        """Only typed writing in the alternate body may reach messages or field examples."""
-        key = self.fallback_text
-        record = row.record
-        if not key or not isinstance(record, dict):
+        """Apply the export's block rules before reading text or showing field examples."""
+        if self.reading.inline:
             return row
-        data = cast(dict[str, object], record)
-        blocks = data.get(key)
-        if not isinstance(blocks, list):
-            return row if blocks is None else row._replace(record={**data, key: None})
-        shown = [cast(object, block) if isinstance(block, dict) and _writing(
-            cast(dict[str, object], block).get("type")) else None
-            for block in cast(list[object], blocks)]
-        return row._replace(record={**data, key: shown})
+        path = (self.fallback_text,) if self.fallback_text else self.reading.text
+        blocks = value_at(row, path)
+        if blocks is None or not self.fallback_text and not isinstance(blocks, list):
+            return row
+        shown: list[object] | None = None
+        if isinstance(blocks, list):
+            shown = []
+            for part in cast(list[object], blocks):
+                block = cast(dict[str, object], part) if isinstance(part, dict) else {}
+                plain = not self.fallback_text and (isinstance(part, str) or "type" not in block)
+                shown.append(cast(object, part) if plain or _writing(block.get("type")) else None)
+        body: object = shown
+        for index in reversed(range(len(path))):
+            container = value_at(row, path[:index])
+            key = path[index]
+            if not isinstance(container, dict) or not isinstance(key, str):
+                return row
+            body = {**cast(dict[str, object], container), key: body}
+        return row._replace(record=body)
 
     def omissions_for(self, reading: Reading) -> tuple[tuple[Unsaid, ...], Path | None] | None:
         """The visibility rules and the text field that identifies their message envelope."""
@@ -919,6 +954,7 @@ class Found:
     stored: bool = False
     replaced: Reading | None = None
     possible_pair: bool = False
+    copies: tuple[tuple[About, Path, Path], ...] = ()
 
     def says(self, text: str, at: Moment | None) -> bool:
         """Whether one of its messages says a text, at the same time where that is known. Of two
@@ -947,6 +983,23 @@ class _Survey:
         self.places: dict[Path, list[_Group]] = {}
         self.maps: set[Path] = set()
         self._members((), [(Row(None), list(map(Row, values))) for values in self.files], 0)
+
+    def references(self, path: Path, values: Sequence[object]) -> bool:
+        """Do these numbers identify records in another list?"""
+        wanted = set(map(str, values))
+        for other, groups in self.places.items():
+            if not other or path == other:
+                continue
+            for group in groups:
+                if len(group.rows) < len(wanted):
+                    continue
+                for name, first in islice(_leaves(group.rows[0], None), _FIELDS):
+                    if not isinstance(first, str | int) or not str(first).isdecimal():
+                        continue
+                    ids = {str(key) for row in group.rows if (key := _key(row, name)) is not None}
+                    if len(ids) == len(group.rows) and wanted <= ids:
+                        return True
+        return False
 
     def _members(self, path: Path, groups: list[tuple[Row, list[Row]]], depth: int) -> None:
         """The members of lists or maps that stand at one path."""
@@ -1170,7 +1223,10 @@ class _Listing:
             if counts[name] >= least and len(columns) < _FIELDS:
                 columns[name] = [leaf.get(name) for leaf in leaves]
         chosen = choices.fields.get("text")
-        if chosen and Step.OR in chosen:
+        if (chosen and chosen[-1] is Step.EACH and chosen[:-1] in columns and not program
+                and any(_lines(value) for value in columns[chosen[:-1]])):
+            columns[chosen] = columns.pop(chosen[:-1])
+        elif chosen and Step.OR in chosen:
             branches = _branches(chosen)
             if any(path in columns for path in branches):
                 for path in branches:
@@ -1216,7 +1272,8 @@ class _Listing:
             # A repeated reply may be one word. A role, address or date is no reply.
             if len(filled) == size and distinct == 1:
                 value = filled[0]
-                if (value.lower() not in ROLES and any(letter.isalpha() for letter in value)
+                if (value.lower() not in ROLES and any(
+                        c.isalpha() or unicodedata.category(c) == "So" for c in value)
                         and not _ADDRESS.match(value) and not _like_dates([value])
                         and moment_of(value, now_ms=self.now_ms) is None):
                     self.repeated.append(name)
@@ -1260,7 +1317,16 @@ class _Listing:
                  if a and b]
         return bool(pairs) and sum(a in b or b in a for a, b in pairs) >= 0.95 * len(pairs)
 
-    def offer(self) -> Found | None:
+    def _short(self) -> dict[Path, _Text]:
+        """Short texts beside a date can be offered with their speakers."""
+        dates = {path for path, column in self.columns.items() if sum(
+            moment_of(value, now_ms=self.now_ms) is not None for value in column) > len(column) / 2}
+        if not dates:
+            return {}
+        return {path: text for path, text in self._texts(brief=True).items()
+                if path not in dates and len(set(text.said)) > 1}
+
+    def offer(self, survey: _Survey) -> Found | None:
         """Ask for a field when the messages are too short or the names too rare."""
         chosen = self.choices.fields
         if "answer" in chosen or "speaker" in chosen and "text" in chosen:
@@ -1276,8 +1342,24 @@ class _Listing:
                 return found
             question = Question("text", tuple(map(path_text, self.texts)))
             return replace(found, questions=(*found.questions, question))
-        text = chosen.get("text") or next(iter(self.texts), None)
-        if not text or text not in self.texts:
+        if self.texts:
+            return self._offer(survey, chosen.get("text") or next(iter(self.texts)))
+
+        self.texts = self._short()
+        options: list[tuple[int, Found]] = []
+        for text in list(self.texts)[:4]:
+            if text == chosen.get("speaker"):
+                continue
+            found = self._offer(survey, text)
+            if found and found.reading.time:
+                # Prefer speech in the text and names in the speaker column.
+                speech = sum(not word.isalpha() for word in self.texts[text].said if word)
+                options.append((speech, found))
+        return max(options, key=lambda pair: (pair[0], pair[1].weight))[1] if options else None
+
+    def _offer(self, survey: _Survey, text: Path) -> Found | None:
+        chosen = self.choices.fields
+        if text not in self.texts:
             return None
         said = self.texts[text].said
         speakers: dict[Path, list[object]] = {}
@@ -1294,7 +1376,8 @@ class _Listing:
                 distinct = len({x for x in column if isinstance(x, str | int) and str(x).strip()})
             if len(values) > 1 and not (2 <= distinct <= MAX_SPEAKERS):
                 continue
-            if distinct == len(values) and all(str(x).isdecimal() for x in values):
+            if (distinct == len(values) and all(str(x).isdecimal() for x in values)
+                    and not survey.references(self.path, values)):
                 continue
             if not any(_like_dates([x]) or moment_of(x, now_ms=self.now_ms) for x in values):
                 speakers[path] = values
@@ -1426,12 +1509,12 @@ class _Attempt:
             speaker, rate = None, 0.5
         elif speaker is None and answer is None:
             # A constant reply can also be a label. Offer the pair only as a question.
-            if pair != [text] or len(listing.repeated) != 1 or (
+            if pair != [text] or not listing.repeated or (
                     listing.texts.keys() - set(listing.repeated) != {text}):
                 return None
             answer = listing.repeated[0]
             possible_pair = True
-            self._ask("exchange", text, answer)
+            self._ask("exchange", text, *listing.repeated)
             rate = 0.5
         elif speaker is not None:
             rivals = [name for name, other in listing.texts.items()
@@ -1504,9 +1587,18 @@ class _Attempt:
         weight = math.log1p(listing.texts[text].chars) * (1 if talks >= 2 else 0.3) * (
             0.4 + rate) * (1.15 if time else 1) * (1.5 if speaker in roles else 1)
         answered = listing.choices.answered()
+        # Identical columns are interchangeable only until a later record distinguishes them.
+        fields: dict[About, Path | None] = {
+            "text": text, "speaker": speaker, "time": time, "conversation": split}
+        copies: tuple[tuple[About, Path, Path], ...] = tuple(
+            (role, path, other) for role, path in fields.items()
+            if path and role not in answered and role not in asked
+            for other, column in listing.columns.items()
+            if other != path and listing.columns[path] == column)
         return Found(reading, tuple(question for question in self.questions
                                     if question.about not in answered),
-                     weight, frozenset(filter(None, said)), when, possible_pair=possible_pair)
+                     weight, frozenset(filter(None, said)), when, possible_pair=possible_pair,
+                     copies=copies)
 
     # ids and trees ----------------------------------------------------------------------------
     def _unique(self, other: set[Path]) -> list[Path]:
@@ -1814,7 +1906,8 @@ class _Attempt:
         first, last = min(numbers), max(numbers)
         changes = _moves(numbers, steps)
         if len(changes) >= 3:
-            return last < 2 * first
+            # In a short extract a counter spanning much of its epoch is weak evidence.
+            return last - first < first * min(1, len(changes) / 30)
         # With only two ticks require a plausible span in days, seconds or milliseconds.
         return (len(set(changes)) == 2 and 0 < first <= last <= self.listing.now_ms
                 and last - first < math.sqrt(first))
@@ -1846,9 +1939,10 @@ class _Attempt:
             moved = [(said[a], said[b]) for a, b in steps if said[a] != said[b]]
             pattern = read[0].pattern if all(
                 item.pattern == read[0].pattern for item in read) else None
+            fixed = bool(pattern and pattern.startswith("00"))
+            marked = all(item.marked for item in read)
             if len(moved) < 2:
-                if (moved and len(read) >= 3 and pattern and pattern.startswith("00")
-                        and any(map(str.isalpha, pattern))):
+                if moved and len(read) >= 3 and fixed and marked:
                     return True
                 continue
             section = next((item.pattern for item in read
@@ -1857,14 +1951,18 @@ class _Attempt:
                 continue
             day = math.inf if "a" in form.groupindex else 24 * 60 ** (len(said[0]) - 1)
             gaps = [(_sixties(other) - _sixties(one)) % day for one, other in moved]
+            # Across an hour boundary the minutes can wrap while the pace stays under an hour.
+            if section and not marked and len(moved) < _MANY_MINUTES:
+                if (all(a[0] == b[0] for a, b in moved)
+                        or any(min(gap, day - gap) >= 60 for gap in gaps)):
+                    continue
             ahead = sum(2 * gap < day for gap in gaps)
             if len(moved) >= 3 and not 0.1 * len(moved) < ahead < 0.9 * len(moved):
                 return True
             # In short files, check the written precision and the span in either direction.
-            if pattern and pattern.startswith("00") and len(set(said)) >= 3:
+            if fixed and len(set(said)) >= 3:
                 span = sum(gaps)
-                if min(span, len(gaps) * day - span) <= day / 24 or any(
-                        map(str.isalpha, pattern)) or min(said)[0] < 10 and max(said)[0] > 12:
+                if marked or min(said)[0] < 10 or min(span, len(gaps) * day - span) <= day / 4:
                     return True
             # Lengths of time seldom reach a dozen minutes or hours.
             if day < math.inf and max(said)[0] > 12 \
@@ -2177,6 +2275,7 @@ def find(files: Iterable[list[object]], *, now_ms: int | None = None,
     readings: list[Found] = []
     possible_pairs: list[Found] = []
     offers: list[Found] = []
+    labels: list[Found] = []
     nested: list[Path] = []
     absent: NoField | None = None
     chosen = choices.fields.get("messages")
@@ -2192,21 +2291,25 @@ def find(files: Iterable[list[object]], *, now_ms: int | None = None,
         if listing.inside is not None:
             nested.append((*path, listing.inside, Step.EACH))
         try:
-            if found := listing.found():
-                if not found.possible_pair:
-                    readings.append(found)
-                elif (choices.interactive and not program and len(found.reading.text) > 1
-                      and found.reading.answer and found.reading.answer[:-1] ==
-                      found.reading.text[:-1] and (alternative := listing.offer())):
+            found = listing.found()
+            if found and not found.possible_pair:
+                readings.append(found)
+            elif found and len(listing.repeated) == 1:
+                if (choices.interactive and not program and len(found.reading.text) > 1
+                        and found.reading.answer and found.reading.answer[:-1] ==
+                        found.reading.text[:-1] and (alternative := listing.offer(survey))):
                     offers.append(alternative)
                 else:
                     possible_pairs.append(found)
             elif choices.interactive and not program and not readings and not possible_pairs:
-                if offer := listing.offer():
+                if offer := listing.offer(survey):
                     offers.append(offer)
+                elif found:
+                    # Several labels alone cannot select the file or displace a speaker.
+                    labels.append(found)
         except NoField as missing:
             absent = missing
-    readings = readings or possible_pairs or offers
+    readings = readings or possible_pairs or offers or labels
     if not readings:
         if absent is not None:
             raise absent
@@ -2376,8 +2479,10 @@ def apply(reading: Reading, parts: Iterable[Part], *, program: Program | None = 
 class _Coverage:
     """Which other fields fill the gaps in a proposed text across all visible messages."""
 
-    def __init__(self, reading: Reading) -> None:
-        self.reading = reading
+    def __init__(self, found: Found, now_ms: int) -> None:
+        self.reading = reading = found.reading
+        self.now_ms = now_ms
+        self.changes = dict.fromkeys(found.copies, 0)
         self.beside: Counter[Path] = Counter()
         self.alone: Counter[Path] = Counter()
         self.prose: set[Path] = set()
@@ -2389,12 +2494,29 @@ class _Coverage:
         self.branches = _branches(reading.text)
         self.used: set[Path] = set()
         self.exclusive = True
+        self.lines = len(self.branches) == 1 and Step.EACH not in reading.text
 
     def observe(self, row: Row, text: str) -> None:
         filled = bool(text)
         if filled and self.constant is not None:
             self.constant = text if not self.constant or self.constant == text else None
         primary = self.reading.text
+        for pair, changes in self.changes.items():
+            if changes < 0:
+                continue
+            role, path, other = pair
+            value = value_at(row, other)
+            if value == value_at(row, path):
+                continue
+            if role == "text":
+                viable = bool(text_of(value)[0].strip())
+            elif role == "time":
+                viable = moment_of(value, self.reading.first, now_ms=self.now_ms) is not None
+            else:
+                viable = _id(value) is not None
+            self.changes[pair] = changes + 1 if viable else -1
+        if self.lines:
+            self.lines = len(_lines(value_at(row, primary)) or ()) > 1
         speaker = _key(row, self.reading.speaker)
         role = ROLES.get(speaker.lower()) if isinstance(speaker, str) else None
         if filled:
@@ -2432,7 +2554,14 @@ class _Coverage:
         active = [path_text(path) for path in self.branches if path in self.used]
         main = (Step.OR.value.join(active) if self.empty and active
                 else path_text(self.reading.text))
-        names = [main]
+        rivals: dict[About, list[str]] = {}
+        for (role, path, other), count in self.changes.items():
+            if count > 0:
+                rivals.setdefault(role, [path_text(path)]).append(path_text(other))
+        names = rivals.pop("text", [main])
+        result.questions.extend(Question(role, tuple(paths)) for role, paths in rivals.items())
+        if self.lines and result.messages > 1 and not result.stored and not explicit:
+            names.append(main + Step.EACH.value)
         extra: list[Path] = []
         declined = set(self.reading.declined or ())
         available = {one.path for one in result.fields if one.text}
@@ -2771,11 +2900,14 @@ class _Applied:
                 passed.nobody += 1
             else:
                 passed.parts += others
-                yield Message(
-                    conversation, self._letters(speaker), self._letters(text),
-                    _time_said(time) if moment else None, moment.ms if moment else None,
-                    _id(value_at(row, reading.id, version)),
-                    self._letters(label) if isinstance(label, str) else None)
+                lines = _lines(value_at(row, path)) if path[-1:] == (Step.EACH,) else None
+                # A row id identifies the group, not an individual line.
+                own = None if lines else _id(value_at(row, reading.id, version))
+                for words in lines or [text]:
+                    yield Message(
+                        conversation, self._letters(speaker), self._letters(words),
+                        _time_said(time) if moment else None, moment.ms if moment else None,
+                        own, self._letters(label) if isinstance(label, str) else None)
 
 
 def _time_said(time: object) -> str | int | float:
@@ -3111,6 +3243,20 @@ def understand(files: ChatParts, *, encoding: str | None = None, now_ms: int | N
     chosen = max((shapes or pairs).values(), key=lambda numbers: sum(
         parts[number].size for number in numbers), default=list(samples))
     found = look([samples[number] for number in chosen], choices)
+    if not found and choices.interactive and len(chosen) > 1:
+        # A long unrelated table can drown out the fields of a short chat.
+        options = ((number, option) for number in chosen
+                   if (option := look([samples[number]], choices)))
+        best = max(options, key=lambda item: (not item[1].possible_pair, item[1].weight),
+                   default=None)
+        if best:
+            chosen, found = [best[0]], best[1]
+    if (not found and len(parts) == 1 and not any(
+            isinstance(item, _Opened) and item.cut for item in samples[0])
+            and files.unwrap_table(samples[0])):
+        parts = files.parts
+        samples[0] = _beginning(parts[0], encoding, most)
+        found = look([samples[0]], choices)
     if found is None:
         if absent:
             raise absent
@@ -3119,7 +3265,7 @@ def understand(files: ChatParts, *, encoding: str | None = None, now_ms: int | N
         raise _no_chat(parts)
     applied = _Applied(found.reading, found.program, now)
     if found.reading.speaker and not found.program and Step.LAST not in found.reading.text:
-        applied.coverage = _Coverage(found.reading)
+        applied.coverage = _Coverage(found, now)
     if not found.stored and Step.OR in found.reading.text:
         applied.verify.update(_branches(found.reading.text))
     examples: list[Row] = []
@@ -3145,6 +3291,9 @@ def understand(files: ChatParts, *, encoding: str | None = None, now_ms: int | N
     result.fields = _fields(applied, examples)
     if applied.coverage:
         applied.coverage.ask(result, explicit="text" in choices.fields)
+    if (files.wrapped and "text" not in choices.fields and not found.stored
+            and not any(q.about in ("text", "exchange") for q in result.questions)):
+        result.questions.insert(0, Question("text", (path_text(found.reading.text),)))
     count.finish(choices)
     if not result.files:
         raise _no_chat(parts)
@@ -3173,7 +3322,7 @@ def program_of(files: ChatParts, encoding: str | None = None) -> Program | None:
 
 def _wrote(values: Sequence[object]) -> Program | None:
     """The program whose stored description fits the first value of a file."""
-    return next((one for one in programs() if fits(one.reading, values[:1])), None)
+    return next((one for one in programs() if one.matches(values[:1])), None)
 
 
 def _no_chat(parts: Sequence[Part]) -> Refused:

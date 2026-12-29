@@ -784,8 +784,9 @@ function hostQueueBusy(home) {
 async function assertCountsOnly(home) {
   // `key`: a hash of the request's words (requestKey), no word of them;
   // `affectedKeys`: the other memories it affected, by a hash of their ids.
+  // `order`, `startedOrder`: numbers of the owner's counter, no words.
   const allowed = new Set(['status', 'forgotten', 'sentences', 'earlier', 'earlierSentences', 'changed', 'code', 'at', 'created', 'read', 'key',
-    'whole', 'dependents', 'unreadable', 'reworded', 'affectedKeys']);
+    'whole', 'dependents', 'unreadable', 'reworded', 'affectedKeys', 'order', 'startedOrder']);
   const outcomes = () => walk(home).filter((file) => /[\\/]results[\\/][0-9a-f]{16}\.json$/.test(file));
   // The flusher writes an outcome once the forget has finished.
   await waitFor(() => outcomes().length > 0 && !hostQueueBusy(home), 8000, 'the forget outcomes');
@@ -795,6 +796,9 @@ async function assertCountsOnly(home) {
     const extra = Object.keys(result).filter((key) => !allowed.has(key));
     assert.deepEqual(extra, [], `${path.relative(home, file)} keeps ${extra.join(', ')}`);
     if ('key' in result) assert.match(result.key, /^[0-9a-f]{16}$/);
+    for (const key of ['order', 'startedOrder']) {
+      if (key in result) assert.ok(Number.isSafeInteger(result[key]), `${key} is a number`);
+    }
     for (const [key] of result.affectedKeys ?? []) assert.match(key, /^[0-9a-f]{16}$/);
   }
 }

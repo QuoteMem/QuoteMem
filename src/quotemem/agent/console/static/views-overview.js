@@ -152,7 +152,8 @@
       foot: tn("overview.connected", Math.max(0, (cl.connected || 0) - (cl.active || 0))), accent: "ink", href: "#agents" }));
     /* The last tile is what the day cost, where it has a cap, else the day's searches. */
     var spend = doc.spend;
-    var capped = spend && spend.limits && typeof spend.limits.budget_usd === "number";
+    var capped = spend && !spend.totals_incomplete && spend.limits &&
+      typeof spend.limits.budget_usd === "number";
     box.appendChild(tile({ icon: "plus", label: t("overview.adds_today"), value: QM.number(sumToday("add")),
       foot: capped ? tn("overview.searches_today", sumToday("search")) : t("overview.adds_foot"), accent: "hl", href: "#activity" }));
     if (capped) {

@@ -127,7 +127,8 @@ memory console. In the **Memory web**, open a person's card to merge two
 cards for the same person or split a card that mixes up two people.
 In **Parallel City**, turn on **Free walk**. Use the touch controls to
 walk or drive. Tap **Jump** or press Space to jump onto a car. Cars can
-push each other in a collision.
+push each other in a collision. In a mapped place, walkers adjust their
+feet to the ground under each shoe as they turn and cross slopes.
 
 The service keeps running after the agents exit, because they all share it.
 `npx quotemem status` shows whether it runs, its pid, URL and log.
@@ -405,7 +406,7 @@ installed, the first one on `PATH` answers; `npx quotemem` always runs the npm o
 | Cursor | `quotemem install cursor --write`, plus the rule it prints, in each project | Cursor CLI in interactive mode, 2026.11.19 and later: seamless through the turn hooks. Cursor CLI in print mode (`-p`): recall is a session-start digest plus the tools; each run's turns are saved at its end, from the chat's transcript that `sessionEnd` names; forget through the tools or when the conversation is saved; the MCP tools need `--approve-mcps --force`. Keep `QUOTEMEM_*` settings in `~/.quotemem/env`, which both the hooks and the MCP tools read. App 3.20.17 and later: per-turn recall through the prompt hook, and a note to the model for each forget. Every app version saves its turns through the turn hooks; on versions before 3.20.17, recall is a session digest plus the tools |
 | Devin CLI and Desktop | `quotemem install devin --write` in each project | seamless; with Devin CLI 3000.5.20 and later, each turn is saved with the agent's reply |
 | GitHub Copilot CLI | after `quotemem setup`: `copilot plugin marketplace add QuoteMem/QuoteMem`, then `copilot plugin install quotemem@quotemem` | the model saves and searches through MCP tools, guided by the plugin's skill |
-| Continue | `quotemem install continue --write` in each project | the model saves and searches through MCP tools. Continue's CLI showed the rule but no tools in testing. |
+| [Continue](#continue-cli) | `quotemem install continue --write` per project | MCP tools |
 | WorkBuddy | the [desktop app](desktop.md), or `quotemem install workbuddy --write`; then Trust the server once in WorkBuddy ([Desktop apps](#desktop-apps)) | through the tools: the model saves and searches, guided by a rule |
 | Claude Desktop | the [desktop app](desktop.md), or `quotemem install claude-desktop --write` | through the tools (the model decides) |
 | Cherry Studio | the [desktop app](desktop.md) shows the entry to import, or `quotemem install cherry-studio` prints it | through the tools (the model decides) |
@@ -417,6 +418,13 @@ run `node integrations/cli/quotemem.mjs install <tool>` in place of
 Claude Code and Codex marketplace commands read this GitHub repository, so
 they need no npm package. DSH installs the bundle from npm, or from a packed
 tarball of the clone (see the [DSH guide](../integrations/dsh/README.md)).
+
+### Continue CLI
+
+From the project folder, run `cn --mcp ./.continue/mcpServers/quotemem.yaml`
+to load the tools. You can leave out the flag if your active configuration
+already includes the server. Seeing the rule alone does not tell you the
+tools are available.
 
 ### Remove QuoteMem
 
@@ -433,8 +441,11 @@ entries of another copy of QuoteMem that still works. A file that held nothing
 but QuoteMem is deleted. Without `--write` the command shows what it would do.
 For one tool, run `quotemem install <tool> --remove --write`.
 
-It finds the files in the list `~/.quotemem/connected.json` and in each tool's
-usual place. For Devin and Continue, run
+It checks the files in `~/.quotemem/connected.json` and each tool's usual
+place. For older installs missing from the list, `--remove --all` also
+checks folders you name with `--project DIR` (Devin and Continue),
+`--dir DIR` (Cline hooks) and `--codex-home DIR` (Codex).
+To remove only Devin or Continue, run
 `quotemem install devin --remove --write` (or `continue`) in the project,
 or name the folder with the option that set it up.
 
@@ -523,6 +534,11 @@ A seamless plugin saves turns in batches and can give the model quoted
 memories when you ask about the past. You can ask it to forget in chat.
 A note can tell the model what happened or
 [ask you to choose](forgetting.md#answer-a-question-in-chat).
+
+When you ask to forget during a running turn, the plugin sends your
+earlier words first. The order comes from the prompts in this chat.
+If the check takes too long, the sender can still do this while the
+turn is open. If the turn has ended, the service checks its saved messages.
 
 A new chat can send unsaved turns from other chats in the same agent.
 If the first prompt asks about memory, it waits up to 3 s for those

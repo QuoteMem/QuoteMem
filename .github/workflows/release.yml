@@ -656,7 +656,7 @@ jobs:
             echo "::error::The files differ. Rerun the failed job with its original artifacts."
             exit 1
           }
-          notes="**QuoteMem ${VERSION} works in GitHub Copilot CLI.**
+          notes="**QuoteMem ${VERSION} improves forgetting and the way saves resume.**
 
           ## Updating to ${VERSION}
 
@@ -670,11 +670,11 @@ jobs:
           [1]: https://github.com/QuoteMem/QuoteMem/blob/v${VERSION}/docs/agents.md#update-quotemem
           [2]: https://github.com/QuoteMem/QuoteMem/blob/v${VERSION}/docs/service.md#start-fresh
 
-          ## What’s new since 0.7.1
+          ## What’s new since 0.7.2
 
-          - **[GitHub Copilot CLI](https://github.com/QuoteMem/QuoteMem/blob/v${VERSION}/docs/agents.md#install-matrix).** The plugin’s memory tools now start. Before, they never connected.
-          - **A skill for Copilot.** It tells Copilot when to look up an earlier decision, how to quote it, what to save and how to forget.
-          - **Install it** with \`copilot plugin marketplace add QuoteMem/QuoteMem\` and \`copilot plugin install quotemem@quotemem\`.
+          - Forgetting a place name can keep the city when the quotes separate the two.
+          - Plugins hide quotes in older receipts when a repeated save removes more memories.
+          - In Free walk, steer with W, A, S and D. Cars can knock over street trees in reverse.
 
           [Full changelog](https://github.com/QuoteMem/QuoteMem/blob/v${VERSION}/CHANGELOG.md)
 

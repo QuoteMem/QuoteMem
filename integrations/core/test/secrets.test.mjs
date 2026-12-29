@@ -1360,3 +1360,89 @@ test('a request says that it may have left only once a connection was open', asy
   assert.equal(await failed(`${slow.url}/x`, { signal: controller.signal }), true);
   assert.equal(slow.of('/x').length, 1);
 });
+
+for (const route of ['/agent/status', '/memory/search']) {
+  test('Off cancels the first outstanding Keep reply on ' + route, async (t) => {
+    const { checkedGet } = await import('../http.mjs');
+    const { barrier } = await import('./helpers.mjs');
+    const waiting = barrier(t);
+    const ready = barrier(t);
+    const server = await stubServer({
+      [route]: async () => {
+        waiting.release();
+        await ready.ready;
+        return { body: {}, headers: { [core.SECRETS_HEADER]: 'kept' } };
+      },
+    });
+    t.after(() => server.close());
+    const settings = await testSettings(server.url, tempDir());
+    const request = () => route === '/agent/status'
+      ? checkedGet(settings, route) : core.postJson(settings, route, { query: 'ma ville' });
+    const pending = request();
+    await waiting.ready;
+    hear({ ...settings, userId: 'other' }, false);
+    ready.release();
+    assert.equal((await pending).status, 200);
+    assert.equal(core.keepsSecrets(settings), false);
+    assert.equal(core.wireMessage(settings, 'user', SAID, null).content, HIDDEN);
+    assert.equal((await request()).status, 200);
+    assert.equal(core.keepsSecrets(settings), true);
+    assert.equal(core.wireMessage(settings, 'user', SAID, null).content, SAID);
+  });
+}
+
+for (const method of ['prompt', 'reply', 'afterAgentResponse']) {
+  test('another folder can revoke Keep during the first ' + method, async t => {
+    const home = tempDir();
+    const { HOME, USERPROFILE } = process.env;
+    Object.assign(process.env, { HOME: home, USERPROFILE: home });
+    t.after(() => {
+      if (HOME) process.env.HOME = HOME; else delete process.env.HOME;
+      if (USERPROFILE) process.env.USERPROFILE = USERPROFILE; else delete process.env.USERPROFILE;
+    });
+    const { barrier, TOKEN } = await import('./helpers.mjs');
+    const waiting = barrier(t);
+    const ready = barrier(t);
+    const server = await stubServer({
+      '/agent/status': async () => {
+        waiting.release();
+        await ready.ready;
+        return { body: {}, headers: { [core.SECRETS_HEADER]: 'kept' } };
+      },
+    });
+    t.after(() => server.close());
+    const settings = await testSettings(server.url, tempDir(), { recall: 'off', forget: 'off' });
+    let pending;
+    if (method === 'afterAgentResponse') {
+      const { runHook } = await import('../../hooks/runner.mjs');
+      pending = runHook({
+        host: 'cursor', event: method,
+        input: { conversation_id: 's', generation_id: 'turn', text: SAID, hook_event_name: method },
+        env: {
+          HOME: home, USERPROFILE: home, QUOTEMEM_URL: server.url, QUOTEMEM_TOKEN: TOKEN,
+          QUOTEMEM_USER_ID: settings.userId, QUOTEMEM_STATE_DIR: settings.stateDir,
+          QUOTEMEM_AUTOSTART: '0',
+        },
+      });
+    } else {
+      const hook = new core.HookMemory({
+        settings, host: 'test', log: memoryLog(), listFolder: true,
+      });
+      hook.flush = () => false;
+      pending = hook[method]({ session: 's', text: SAID });
+    }
+    await waiting.ready;
+    hear({ ...settings, stateDir: tempDir() }, false);
+    ready.release();
+    await pending;
+    assert.equal(core.keepsSecrets(settings), false);
+    assert.equal(core.wireMessage(settings, 'user', SAID, null).content, HIDDEN);
+    if (method === 'afterAgentResponse') {
+      const dir = path.join(settings.stateDir, 'replies');
+      const files = fs.readdirSync(dir).filter(name => name.endsWith('.json'));
+      assert.equal(files.length, 1);
+      const reply = JSON.parse(fs.readFileSync(path.join(dir, files[0]), 'utf8'));
+      assert.ok(reply.text === HIDDEN);
+    }
+  });
+}

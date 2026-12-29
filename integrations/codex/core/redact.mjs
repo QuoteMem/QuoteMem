@@ -246,7 +246,22 @@ const CELL = whole(TABLE.columns.cell, 'd');
 const LAST_CELL = whole(TABLE.columns.lastCell, 'd');
 const DIVIDER = whole(TABLE.columns.divider);
 const FIELD_VALUE = whole(TABLE.columns.value);
+const CSV_CELL = compiled(TABLE.columns.csv, 'y');
+const CSV_VALUE = whole(TABLE.columns.quoted);
 const ROW_VALUE = whole(`[ \\t]*${TABLE.columns.value}[ \\t\\r]*`);
+
+function cellsOf(line, separator) {
+  if (separator !== ',' || !line.includes('"')) return line.split(separator);
+  const cells = [];
+  let at = 0;
+  while (at <= line.length) {
+    const match = matchAt(CSV_CELL, line, at);
+    if (!match) return line.split(separator);
+    cells.push(match[0]);
+    at += match[0].length + 1;
+  }
+  return cells;
+}
 
 // A header applies to rows of the same width. Without a ruler a value needs a shape.
 function columns(read, text, found) {
@@ -260,7 +275,7 @@ function columns(read, text, found) {
     for (const line of text.split('\n')) {
       let cursor = offset;
       offset += line.length + 1;
-      const cells = line.split(separator);
+      const cells = cellsOf(line, separator);
       if (cells.length !== width || cells.length < 2) positions.clear();
       if (cells.length < 2) continue;
       if (!positions.size) {
@@ -287,7 +302,8 @@ function columns(read, text, found) {
         const group = match.findIndex((v, i) => i > 0 && v !== undefined);
         const value = match[group];
         const bare = group === 3;
-        if (!ruled && !(last && bare) && !FIELD_VALUE.test(value)) continue;
+        const shape = separator === ',' && group === 1 ? CSV_VALUE : FIELD_VALUE;
+        if (!ruled && !(last && bare) && !shape.test(value)) continue;
         if (variable(value, bare) || (bare && matchAt(EXPRESSION, value, 0))) continue;
         const start = at + match.indices[group][0];
         found.push({ form: read.form, start, end: start + value.length });

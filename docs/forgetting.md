@@ -48,7 +48,8 @@ also keeps the mistaken version out of view.
 
 If you say an activity ended and ask to forget it, a short quote of the
 activity alone need not keep the old memory. The news that you stopped
-can stay, as can a new fact you give in the same sentence.
+can stay. If you add a different fact in the same sentence, QuoteMem
+can keep it when it has its own quote and the readers agree it should stay.
 
 Check the reply for other memories and passages that may still tell the fact.
 After you pick a line, a passage that only shares words with it counts
@@ -75,8 +76,19 @@ Separate copies of the picture remain where you saved them.
 copies. By default QuoteMem can ask a model to check related facts. Add
 `"local_only": true` to use only stored text and vectors.
 
+For a single ID, the model can also check earlier messages that use different
+words. After word matches, the first 40 places can include up to 10 sentences
+from short messages that state one fact close to the selected memory. The model must
+still find a repeat.
+
 Check the result even if the memory is gone. A quote can stay intact if
-another memory needs it. Without a model, QuoteMem hides only the words it
+another memory needs it. When both memories cite the same words, even
+with different punctuation at the edge, check the reply for the memory
+that keeps them readable. If a remaining clause names a past relationship
+or says someone else performed the action, QuoteMem can ask readers
+whether the surviving text still supports the memory.
+
+Without a model, QuoteMem hides only the words it
 can locate safely. Check `remains` for `unchecked` passages. Ask by statement
 to check the fact across messages.
 
@@ -89,6 +101,11 @@ When a sentence looks like a forget request, QuoteMem asks a model whether it is
 and which words say what to forget. The model must ground its answer in the words it was
 given. A forget by statement can use that reading to choose what to look for. Ask for a
 specific fact when you want to keep other facts about the same person or thing.
+
+When the reader sees a mask, its quote must include the complete mask and
+enough visible context to locate it once. Spaces and punctuation alone
+give no context. A block of mask signs typed into the message cannot
+identify a hidden value.
 
 You can list examples after a whole subject. “Forget everything about my boat,
 including its name and color” asks to forget the boat. “Forget the color of my
@@ -112,7 +129,8 @@ Answer in your next message in the same chat, within ten minutes. If
 QuoteMem asks for a detail, name it. If it offers numbered choices, read
 what each choice does. There are up to four, and one more that changes
 nothing. If two choices read alike, look for the sentence they come
-from. If that too is the same, look for the date.
+from. If that too is the same, look for the date. For two messages on
+the same day, the time can tell them apart.
 
 - For one memory, you may see the words you would keep, an option to
   leave it alone, or an option to remove it all. Pick one number.
@@ -124,6 +142,9 @@ If your answer is unclear, the same choices come back. If the model cannot
 read your answer, the question stays open. Try again or give a number. A
 number needs no model to tell which choice you mean. The ten minutes
 still count from the first question.
+
+If a plugin cannot reach the service, it queues your answer with the question.
+Your next message can then start a different topic. The time limit still applies.
 
 If time runs out or a choice can no longer be shown, the question ends.
 Writing about something else ends it too. The memories you were asked
@@ -179,10 +200,12 @@ If one memory contains both the detail you named and a fact you want
 to keep, check the proposed wording. Choose the whole memory only
 if you want both facts removed.
 
-You can name several items in a list. You can also name the one to keep,
-as in “Forget the herbs I grow, keep chives.” Readers must agree on each
-item to remove and leave the named item alone. If items share a word, as in
-“red and green socks”, QuoteMem may ask or leave the memory alone.
+You can name several items in a list to remove or keep. For example, try
+“Forget the herbs I grow, keep mint and chives.” Readers must agree on
+each item to remove and leave the named items alone. For two items
+separated by a comma, QuoteMem can check whether the original message
+lists them with “and”. If items share a word, as in “red and green socks”,
+QuoteMem may ask or leave the memory alone.
 
 The words of a message can be in a different order from their translation.
 For example, a distance can come after the place in the message and before
@@ -190,13 +213,23 @@ it in the memory. QuoteMem can remove the distance from both when readers
 match the phrases. If you asked to keep the place and the words cannot be
 separated, the memory can stay.
 
-When you ask for a name, QuoteMem can keep the other facts by referring
+When you ask to forget a name, QuoteMem can keep the other facts by referring
 to the person as “someone” or the place by its kind, such as “a hospital”.
+For example, “Forget which hospital I work at” can leave “The user works
+at a hospital in Bristol.” If the hospital name has its own quote and
+the readers say to keep the city, the whole memory can stay when they
+cannot agree on a shorter version.
 When a sentence gives the person's relationship to you alongside the
 name, QuoteMem can keep that relationship and what the person did.
 This can also work for lowercase initials when the same message introduces
 the person by their relationship and uses those initials again as the
 subject of a complete sentence.
+In a later memory, “Dr. Lee” can become “someone” without the title.
+
+When you ask to forget both names of a pet, a second pet mentioned
+later in the same sentence can keep its own name. If either name
+appears again in that part of the sentence, QuoteMem may leave the
+memory unchanged. A place next to the nickname can still go with it.
 
 A memory that only gives a name can go with the only fact that uses it
 when readers agree on both. If the name has separate choices for earlier
@@ -217,8 +250,9 @@ To include one, ask again using that spelling, for example “Forget
 Maxx's name.” Review the proposed changes before confirming.
 
 Deleting the message that introduced a name can still leave that name in another
-memory. For instance, “My partner May teaches singing” can keep May as the name of
-the same partner. A date such as “in May” cannot establish that.
+memory. For instance, “My partner May teaches singing” and “May is my partner”
+can each keep May as the name of the same partner. A date such as “in May”
+cannot establish that.
 
 ## What verification checks
 
@@ -246,8 +280,9 @@ words can belong to other facts. QuoteMem uses the request's name and fact check
 ## When something is said again
 
 When you confirm a conversation forget, QuoteMem can mark unsent turns of
-that conversation as skipped even in a paused import. It checks again before
-sending a batch. If you forget a fact, the import checks for it as it reads
+that conversation as skipped even in a paused import. It checks before
+sending a batch and again when a refused batch returns to the queue.
+If you forget a fact, the import checks for it as it reads
 each conversation. It does not open waiting files to look for the fact.
 
 Later Adds still go through QuoteMem's rules for forgotten facts. A close restatement can
@@ -292,6 +327,10 @@ words, such as “I avoid coffee” after “I never drink coffee”.
 
 If the provider refuses these questions again and again while it answers others, the words decide.
 A value in another message cannot supply a missing value in this one.
+Two direct statements of the same field with different numbers of the
+same length can stay apart without a vote. Both quotes must name the
+field as the memory does. A different number elsewhere in a sentence
+cannot rule out a repeat. A translation can still need review.
 A text that says half of the forgotten words, or shows the forgotten value, or that the review
 took for the forgotten fact, is hidden and waits
 under [**Waiting for your decision**](service.md#review-held-items) in **Memories**.
@@ -323,7 +362,12 @@ late, QuoteMem looks for the words, names and codes it forgot. It masks
 matches before sending the text to a model or saving it. An item and price copied
 from the purchase can lose just the price. For example, after forgetting
 “I bought a kettle for 35 pounds on Tuesday”, an older message can read
-“The kettle for [withheld] broke after a week.” If your message about
+“The kettle for [withheld] broke after a week.” Writing “£35” or
+“35.00 pounds” for the same item can count as the same price. With a
+different spelling, QuoteMem looks for a past tense such as “broke” or
+“failed” after the amount. It can leave “£35 leaks” readable because an
+ending in “s” could also indicate a payment schedule such as “£35 instalments”.
+An ambiguous amount or a different currency does not match. If your message about
 the break is dated after your request, it can keep the price even when
 both messages arrive in an import. The price also stays when the preceding
 text identifies the same item as someone else’s purchase. A plan or a
@@ -336,8 +380,10 @@ still follows the rules for [telling a fact again](architecture.md#words-used-he
 
 If you named something of your own (“my job”), QuoteMem can hide a whole
 clause that names it. For a person, place or thing (“Dana”, “my dog”), it
-can hide a clause of yours that starts with the name. In a question or
-elsewhere in the clause it can hide just the name, as in “I live in Leeds
+can hide a clause of yours that starts with the name. If you forget Dana,
+the rent can stay in “Dana moved in and the rent is 900 euros.” Without
+“the” before “rent”, QuoteMem can hide the whole sentence. In a question
+or elsewhere in the clause it can hide just the name, as in “I live in Leeds
 with [withheld].” You can restore a clause from your own messages under
 **Waiting for your decision**. That option is unavailable for an assistant's
 reply.
@@ -403,7 +449,9 @@ The preview and reply mask recognized values. See
 
 A memory may call a password by another name. If QuoteMem removes words
 from its source and the readers leave the memory in place, check the
-reply for it. Other changes in the same request can have their own sources.
+reply for it. If part of a recognized value stays readable, the reply
+can flag the remaining pieces. A nearby label alone cannot authorize
+removal. Other changes in the same request can have their own sources.
 
 When [secrets](configuration.md#privacy-data) are kept, a forget through the API or in chat can
 sweep the values it took. The sweep removes other current memories holding those values
@@ -475,6 +523,10 @@ QuoteMem has SQLite overwrite the bytes it deletes. When SQLite moves an entry t
 page of its file, a copy of it can stay in the unused part of the old page until that page
 fills up again. No read shows the copy. If it must go too, stop QuoteMem and run
 `quotemem compact`: it writes the files anew with nothing but their entries.
+
+When you remove all kept values, QuoteMem checks unused space even after a
+rewrite. A value in a live entry, such as digits in an order number, cannot
+explain a second copy in unused space.
 
 A forget schedules a checkpoint if the
 write-ahead log is busy. `/agent/status` shows checkpoint and background cleanup progress.
@@ -588,8 +640,10 @@ the fact, select it in **Memories**. To reach a match outside a list of
   QuoteMem reads each sentence that has at least half of the fact's words and
   that no memory quotes, up to 512 in one request. Of the others it reads the
   nearest ones, and more while it still finds something.
-  The reply says how many places it checked and how many
-  it did not. The same request reads on, as for a whole topic. Search for the
+  The reply counts places left on later pages and unquoted sentences that
+  the search skipped. It counts a sentence skipped both ways once.
+  A check of new messages at confirmation cannot close a gap in the preview.
+  The same request reads on, as for a whole topic. Search for the
   fact to make sure.
 - **Several requests.** For “Forget my locker number and my shoe size”,
   check that both are gone. The reply warns when it cannot link some words

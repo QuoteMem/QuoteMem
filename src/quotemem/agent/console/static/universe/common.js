@@ -345,6 +345,38 @@ export function graphicsSupport() {
   } catch (e) { return { webgl: false, software: false }; }
 }
 
+// Resize both views from the dimensions the renderer actually uses.
+export function stageSizer(container, renderer, composer, camera, lens, pixel, canvasRatio) {
+  let last;
+  return function measure(tier) {
+    const rect = container.getBoundingClientRect();
+    let width = Math.max(1, Math.round(rect.width));
+    let height = Math.max(1, Math.round(rect.height));
+    const dpr = window.devicePixelRatio || 1;
+    let ratio = Math.min(dpr, tier.dpr);
+    if (pixel) {
+      const art = pixelArt(width);
+      ratio = 1 / art;
+      width = Math.max(art, Math.floor(width / art) * art);
+      height = Math.max(art, Math.floor(height / art) * art);
+    }
+    if (canvasRatio) { ratio = canvasRatio(width, height, dpr); }
+    if (last && width === last.width && height === last.height && ratio === last.ratio) {
+      return null;
+    }
+    if (renderer.getPixelRatio() !== ratio) { renderer.setPixelRatio(ratio); }
+    renderer.setSize(width, height, Boolean(pixel));
+    if (!last || ratio !== last.ratio) { composer.setPixelRatio(ratio); }
+    composer.setSize(width, height);
+    if (pixel) { pixel.setSize(); }
+    lens.uniforms.uResolution.value.set(width * ratio, height * ratio);
+    camera.aspect = width / height;
+    camera.updateProjectionMatrix();
+    last = { width, height, ratio };
+    return last;
+  };
+}
+
 export function createStage(container, opts = {}) {
   const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
   renderer.setClearColor(new THREE.Color(PALETTE.space), 1);
@@ -418,11 +450,13 @@ export function createStage(container, opts = {}) {
   let idle = false;
   let lastInput = performance.now();
 
+  const measure = stageSizer(container, renderer, composer, camera, lens, pixel,
+    opts.canvasRatio);
+
   function applyQuality() {
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, tier.dpr));
     lens.enabled = COMIC || PIXEL || opts.real ? false : tier.lens; // the real skin's Memory web (real.js): no lens grain or vignette
     bloom.enabled = COMIC || PIXEL ? false : tier.bloom;
-    resize();
+    resize(true);
     qualityFns.forEach((fn) => fn(tier));
   }
 
@@ -434,23 +468,10 @@ export function createStage(container, opts = {}) {
 
   function size() { return { width, height }; }
 
-  function resize() {
-    const rect = container.getBoundingClientRect();
-    width = Math.max(1, Math.round(rect.width));
-    height = Math.max(1, Math.round(rect.height));
-    if (PIXEL) { // one art pixel is a whole block of CSS px: the canvas is a whole number of them
-      const art = pixelArt(width);
-      renderer.setPixelRatio(1 / art);
-      width = Math.max(art, Math.floor(width / art) * art);
-      height = Math.max(art, Math.floor(height / art) * art);
-    }
-    renderer.setSize(width, height, PIXEL);
-    composer.setPixelRatio(renderer.getPixelRatio());
-    composer.setSize(width, height);
-    if (PIXEL) { pixel.setSize(); }
-    lens.uniforms.uResolution.value.set(width * renderer.getPixelRatio(), height * renderer.getPixelRatio());
-    camera.aspect = width / height;
-    camera.updateProjectionMatrix();
+  function resize(qualityChanged = false) {
+    const next = measure(tier);
+    if (next) { ({ width, height } = next); }
+    else if (!qualityChanged) { return; }
     // Setting the size clears the canvas. Draw again at once, or the browser shows that cleared
     // (black) canvas for a frame: the flash seen when the quality tier or the window size changed.
     if (rendered) { renderOnce(); }
@@ -1392,11 +1413,14 @@ export function createLabelLayer(container) {
     }
     return true;
   }
+  function shape(item, mode) {
+    item.el.classList.toggle("no-sub", mode === "main");
+    item.el.classList.toggle("is-dot", mode === "dot");
+  }
   function mark(item, mode) {
     if (mode === item.mode) { return; }
     item.el.classList.toggle("is-hidden", mode === "hidden");
-    item.el.classList.toggle("no-sub", mode === "main");
-    item.el.classList.toggle("is-dot", mode === "dot");
+    shape(item, mode);
     item.mode = mode;
   }
 
@@ -1419,13 +1443,14 @@ export function createLabelLayer(container) {
     for (const item of order) { if (!item.w || item.unsized) { toMeasure.push(item); } } // (the Cloud Isles plates: measured again once shown)
     if (!toMeasure.length) { return; }
     measured += 1;
-    for (const item of toMeasure) { item.was = item.mode; if (item.was !== "full") { mark(item, "full"); } }
+    // (a hidden one stays hidden: shown for its size, it would begin to fade in where it last stood)
+    for (const item of toMeasure) { shape(item, "full"); }
     for (const item of toMeasure) {
       item.w = item.el.offsetWidth || 80; item.h = item.el.offsetHeight || 18;
       item.unsized = ISLES && !item.el.offsetWidth; // a hidden view's plate has no size yet: the default holds until it shows
       item.wMain = Math.max(item.main.offsetWidth || 40, 8) ; item.hMain = item.main.offsetHeight || 16;
     }
-    for (const item of toMeasure) { if (item.was !== "full") { mark(item, item.was || "hidden"); } }
+    for (const item of toMeasure) { shape(item, item.mode); }
   }
   function update(stage) {
     if (dirty) { order = Array.from(items.values()).sort((a, b) => b.priority - a.priority); dirty = false; }
@@ -1479,12 +1504,11 @@ export function createLabelLayer(container) {
         if (!item.w || item.unsized) {
           // Measure with the sub line shown, then the name alone.
           measured += 1;
-          const was = item.mode;
-          if (was !== "full") { mark(item, "full"); }
+          shape(item, "full");
           item.w = item.el.offsetWidth || 80; item.h = item.el.offsetHeight || 18;
           item.unsized = ISLES && !item.el.offsetWidth; // a hidden view's plate has no size yet: the default holds until it shows
           item.wMain = Math.max(item.main.offsetWidth || 40, 8) ; item.hMain = item.main.offsetHeight || 16;
-          if (was !== "full") { mark(item, was || "hidden"); }
+          shape(item, item.mode);
         }
         const right = item.anchor === "right"; // a snippet sits to the right of its memory
         const kindAnchor = item.anchor;

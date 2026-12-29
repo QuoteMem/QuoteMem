@@ -2312,7 +2312,7 @@ class SQLSparseGramAdapter(StrategyAdapter):
     def _objects_with_other_rows(self, entity_id: str, fields: dict[str, Any], ids: list[str]) -> list[str]:
         """Return the objects whose stored index rows of ``fields`` differ from what their stored rows index, in one pass."""
         index = self._need_index()
-        rows = self.backend.get_many(entity_id, ids)
+        rows = self.backend.get_many(entity_id, ids, columns=tuple(fields))
         stored = index.object_index_ids(entity_id, list(fields), ids)
         stale = []
         for object_id, row in zip(ids, rows):

@@ -197,6 +197,32 @@ test('a busy log gets one last try when the process exits', async (t) => {
   assert.deepEqual(reportLines([dir]).map((line) => JSON.parse(line).event), ['reply']);
 });
 
+test('a pending line survives a log lock released during exit', async (t) => {
+  const dir = tempDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'quotemem.log');
+  const logModule = new URL('../log.mjs', import.meta.url).href;
+  const lock = tryLock(file + '.lock');
+  assert.ok(lock);
+  const script = `
+    import fs from 'node:fs';
+    process.on('exit', () => fs.writeSync(1, 'exiting'));
+    const { fileSink, makeLog } = await import(${JSON.stringify(logModule)});
+    makeLog({}, fileSink(process.argv[1])).warn('reply');
+  `;
+  const done = promisify(execFile)(process.execPath, ['--input-type=module', '-e', script, file]);
+  const release = new Promise((resolve) => {
+    done.child.stdout.once('data', () => setTimeout(resolve, 50));
+  });
+  try {
+    await Promise.race([release, done]);
+  } finally {
+    releaseLock(lock);
+  }
+  await done;
+  assert.deepEqual(reportLines([dir]).map((line) => JSON.parse(line).event), ['reply']);
+});
+
 test('no line is lost while several processes write to one log', async (t) => {
   const dir = tempDir();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));

@@ -155,7 +155,7 @@ class StoreLocation:
                             continue
                     except FileNotFoundError:
                         pass
-                    raise damaged(name, "it is missing or cut short",
+                    raise damaged(root / name, "it is missing or cut short",
                                   "rebuild" if name == "hb-system.db" else None)
             yield cls(root, db_uuid, mark, record, saved)
 

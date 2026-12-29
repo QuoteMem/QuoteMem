@@ -67,7 +67,14 @@ from typing import Final, Literal
 from quotemem.core import privacy_epoch
 from quotemem.core.calibration import calibration
 from quotemem.core.recall_corpora import sparse_terms
-from quotemem.core.statement import keeps_signs, own_token, token_seq, token_spans, whole_numbers
+from quotemem.core.statement import (
+    CARDINALS,
+    keeps_signs,
+    own_token,
+    token_seq,
+    token_spans,
+    whole_numbers,
+)
 from quotemem.core.vector_score import UnitVector, cosine
 from quotemem.core.written_names import latin_words, name_words
 from quotemem.ingestion.temporal_lexicon import clock_value_spans
@@ -1524,17 +1531,30 @@ def _echoes(hit: AgentHit, kept: Sequence[AgentHit]) -> bool:
     return False
 
 
+_QUANTITY: Final = re.compile(
+    r"(?<!\S)(?P<minus>minus |−|-)?(?P<value>\d+(?:[.,]\d+)*|[a-z]+(?:-[a-z]+)?)"
+    r"(?=[.,;:!?]*(?!\S))")
+_DIGITS: Final = re.compile(r"(?<!\S)-?\d+\b")
+
+
+def _quantity(match: re.Match[str]) -> str:
+    """Keep identifiers, capitalization and leading zeros as written."""
+    word = match["value"]
+    if word in CARDINALS:
+        word = str(CARDINALS[word])
+    elif not word[0].isdecimal():
+        return match[0]
+    return ("-" if match["minus"] else "") + word
+
+
 @privacy_epoch.memo(maxsize=1 << 12)
-def _clock_spelling(text: str) -> str | None:
-    """Ignore a space inside a recognized clock time, leaving all other text intact."""
-    if not re.search(r"\d ?[^\W\d_]", text):
-        return None
-    spans = clock_value_spans(text)
-    if not spans:
-        return None
-    for start, end in reversed(spans):
-        text = text[:start] + text[start:end].replace(" ", "") + text[end:]
-    return text
+def _value_spelling(text: str) -> str | None:
+    """Compare whole statements with the same clocks and signed counts in place."""
+    if re.search(r"\d ?[^\W\d_]", text):
+        for start, end in reversed(clock_value_spans(text)):
+            text = text[:start] + text[start:end].replace(" ", "") + text[end:]
+    spelled = _QUANTITY.sub(_quantity, text)
+    return spelled if re.search(r"\d", spelled) else None
 
 
 def _distinct(hit: AgentHit, other: AgentHit) -> bool:
@@ -1544,6 +1564,12 @@ def _distinct(hit: AgentHit, other: AgentHit) -> bool:
         return True
     if hit.text == other.text:
         return False
+    first, second = _value_spelling(hit.text), _value_spelling(other.text)
+    if first and second:
+        if first == second:
+            return False
+        if _DIGITS.sub("#", first) == _DIGITS.sub("#", second):
+            return True
     left = token_seq(whole_numbers(hit.text))
     right = token_seq(whole_numbers(other.text))
     if len(left) != len(right):
@@ -1552,8 +1578,9 @@ def _distinct(hit: AgentHit, other: AgentHit) -> bool:
     changes = [(a, b) for a, b in zip(left, right, strict=True) if word_stem(a) != word_stem(b)]
     if len(changes) == 1:
         a, b = changes[0]
-        return (a.isdecimal() == b.isdecimal() and a not in GENERIC and b not in GENERIC
-                and not (a in STOP and b in STOP))
+        if a.isdecimal() != b.isdecimal():
+            return a in CARDINALS or b in CARDINALS
+        return a not in GENERIC and b not in GENERIC and not (a in STOP and b in STOP)
     # A moved phrase also moves its words. Exchanging values leaves the words in place.
     return bool(changes) and all(any(c.isdigit() for c in term)
                                  for pair in changes for term in pair)
@@ -1604,13 +1631,13 @@ def separate_hits(
         group = postings.setdefault((hit.anchor, hit.state), {})
         for term in words[hit.key]:
             group.setdefault(term, []).append(hit)
-        spelling = _clock_spelling(hit.text)
+        spelling = _value_spelling(hit.text)
         if spelling is not None:
             spellings.setdefault((hit.anchor, hit.state, spelling), []).append(hit)
 
     def matches(hit: AgentHit) -> Iterator[AgentHit]:
         """Newer statements with the same subject and values, or an overlapping quote."""
-        if spellings and (spelling := _clock_spelling(hit.text)) is not None:
+        if spellings and (spelling := _value_spelling(hit.text)) is not None:
             for other in spellings.get((hit.anchor, hit.state, spelling), ()):
                 if other.support > hit.support and other.text != hit.text:
                     yield other

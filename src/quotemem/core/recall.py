@@ -1881,26 +1881,29 @@ def _detail_links(
 
 
 def _other_details(
-    first: AgentHit, documents: Iterable[MemoryDocument], missing: frozenset[str],
+    first: MemoryDocument, documents: Iterable[MemoryDocument], missing: frozenset[str],
     weights: Mapping[str, Decimal], relevances: Mapping[_Key, Decimal],
 ) -> dict[str, set[str]]:
     """Find two answers sharing a subject, each with its own requested detail."""
-    clues = {stem: word_forms(stem) for word in sparse_terms(first.text)
+    head = first.snapshot
+    clues = {stem: word_forms(stem) for word in sparse_terms(head.statement)
              if (stem := word_stem(word)) in weights}
     if len(clues) < 2:
         return {}
-    # Two people can share a topic under the same anchor. Keep the leading clue.
-    subject = next(iter(clues.values()))
+    # A sole named subject can have different spellings. A user anchor alone
+    # can describe several people and needs the same leading clue in both.
+    subject, *topics = clues.values()
+    sole = head.entity_id != USER and not head.about_entity_ids
     linked: dict[str, set[str]] = {}
     for value in documents:
-        if (value.snapshot.entity_id != first.anchor or missing.isdisjoint(value.sparse.counts)
+        if (value.snapshot.entity_id != head.entity_id or missing.isdisjoint(value.sparse.counts)
                 or relevances[("memory", value.memory_id)] < RELEVANCE_FLOOR):
             continue
-        # Both clues must be in the statement. A keyword or a quote can name somebody else.
+        # A keyword or a quote can name somebody else.
         words = frozenset(sparse_terms(value.snapshot.statement))
         extra = missing.intersection(words)
-        if (extra and not words.isdisjoint(subject)
-                and any(words.isdisjoint(forms) for forms in clues.values())):
+        same = not words.isdisjoint(subject) or (sole and not value.snapshot.about_entity_ids)
+        if extra and same and any(words.isdisjoint(forms) for forms in topics):
             linked[value.memory_id] = set(extra)
     return linked
 
@@ -2048,7 +2051,7 @@ def recall_interactive(
     a current memory holding a matching keyword or category member. This
     lookup has its own relative floor and shares Search's absolute floor.
     Spare places can take another detail the same subject's statement
-    matches directly, with an independent clue shared by the two answers.
+    matches directly. The leading clue or a sole non-user entity connects the answers.
     When words occur separately, a redundant match can instead give way
     to a hit that connects them in the same ranking (`_joint_matches`).
 
@@ -2342,9 +2345,13 @@ def recall_interactive(
             # the same authorized and forget-filtered candidate set.
             slots, missing = _missing_details(page, members, found, reading.terms, weights, depth)
             if slots and missing:
-                linked = (_detail_links(open_memories, missing, possible, before, page[-1].anchor)
-                          if full else _other_details(page[0], direct(), missing, weights,
-                                                      relevances))
+                if full:
+                    linked = _detail_links(
+                        open_memories, missing, possible, before, page[-1].anchor)
+                else:
+                    first = members[page[0].key].document.value
+                    assert isinstance(first, MemoryDocument)
+                    linked = _other_details(first, direct(), missing, weights, relevances)
                 if linked:
                     found = statuses(linked, found)
                     current = [open_memories[key] for key in linked

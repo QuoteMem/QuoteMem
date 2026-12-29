@@ -474,8 +474,14 @@ class Look:
                                          or reading.inside or reading.conversation) \
             else self._streamed(rows)
         names = shown_names(self.found)
+        # A later file may contain only one of two people with the same display name.
+        visible = set(names.values())
+        marks = {s.name: mark for s in self.found.speakers
+                 if reading.label and _own(s.name) and names[s.name] == _plain_name(self.found, s)
+                 and (mark := _marked_name(self.found, s)) not in visible}
         for talk in talks:
-            reader = _Talk(self.found, keys, self.skipped, since_ms, until_ms, names, leaves_out)
+            reader = _Talk(self.found, keys, self.skipped, since_ms, until_ms, names, marks,
+                           leaves_out)
             yield from reader.pieces(talk, include_undated, session_ids, self.day_ms)
 
     def _streamed(self, rows: Iterator[_Read]) -> Iterator[Iterator[_Row]]:
@@ -588,6 +594,7 @@ class PersonTurn(FileTurn):
 
     participant: str = ""
     speaker: str | None = None
+    marked: str | None = None
     batch: int = 0
 
     def words_key(self) -> str:
@@ -599,10 +606,12 @@ class _Talk:
     """The turns of one conversation, in pieces."""
 
     def __init__(self, found: Understood, keys: _Keys, skipped: Skipped, since_ms: int | None,
-                 until_ms: int, names: Mapping[str, str], leaves_out: Callable[[str], bool],
+                 until_ms: int, names: Mapping[str, str], marks: Mapping[str, str],
+                 leaves_out: Callable[[str], bool],
                  ) -> None:
         self.found = found
         self.names = names
+        self.marks = marks
         self.leaves_out = leaves_out
         self.who = found.reading.who
         self.participants: dict[str, str] = {}
@@ -736,6 +745,7 @@ class _Talk:
             turn = PersonTurn(key, place, words, ended=True, before=self.said_last, part=part,
                               talk=message.conversation.number, words_only=words_only,
                               batch=self.batch, speaker=label,
+                              marked=self.marks.get(message.speaker),
                               participant=self.participants[message.speaker])
         else:
             turn = FileTurn(key, place, words, ended=True, before=self.said_last, part=part,

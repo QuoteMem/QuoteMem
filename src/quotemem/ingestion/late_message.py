@@ -15,6 +15,7 @@ import time
 from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from decimal import Decimal
 from difflib import SequenceMatcher
 from functools import partial
 from operator import itemgetter
@@ -42,7 +43,14 @@ from quotemem.core.forget_match import (
     said_parts,
     ties,
 )
-from quotemem.core.forget_reword import code_ranges, code_spans, is_code, prior_assignment, year_at
+from quotemem.core.forget_reword import (
+    NumberedField,
+    code_ranges,
+    code_spans,
+    is_code,
+    prior_assignment,
+    year_at,
+)
 from quotemem.core.forgotten_names import (
     USER_TIE_PREFIX,
     bearer_of,
@@ -52,7 +60,10 @@ from quotemem.core.forgotten_names import (
     tie_of,
     user_tie,
 )
-from quotemem.core.judge_structure import _CALENDAR  # pyright: ignore[reportPrivateUsage]
+from quotemem.core.judge_structure import (
+    _CALENDAR,  # pyright: ignore[reportPrivateUsage]
+    _numeric,  # pyright: ignore[reportPrivateUsage]
+)
 from quotemem.core.privacy import clause_pieces, clause_words, fact_terms, leads, naming_value
 from quotemem.core.readability import WITHHELD_MARKER
 from quotemem.core.readmission import is_readmission
@@ -262,14 +273,17 @@ class _Cut:
 
 @dataclass(frozen=True, slots=True)
 class _Purchase:
-    phrase: str
+    """The original wording binds the purchase. The exact value identifies its copies."""
+
+    prefix: str
     amount: str
     verb: str
+    price: tuple[str, Decimal]
 
     @property
     def item(self) -> Words:
         """The words identifying the item before its price."""
-        return tuple(w for w in _words(self.phrase.removesuffix(self.amount)) if fact_terms(w))
+        return tuple(w for w in _words(self.prefix) if fact_terms(w))
 
 
 @dataclass(frozen=True, slots=True)
@@ -416,8 +430,16 @@ def _cuts(writer: Writer, scope: str, stone: Mapping[str, Any]) -> list[_Cut]:
     return list(_source_cuts(scope, stone["forget_run_id"], rows, partial(original_text, writer)))
 
 
-def withheld_words(writer: Writer, scope: str, stone: Mapping[str, Any], *, topic: bool,
-                   ) -> tuple[str, ...]:
+@dataclass(frozen=True, slots=True)
+class WithheldClaim:
+    """Independent wording and an optional number confirmed by the original evidence."""
+
+    words: tuple[str, ...]
+    number: NumberedField | None
+
+
+def withheld_claim(writer: Writer, scope: str, stone: Mapping[str, Any], *, topic: bool,
+                   ) -> WithheldClaim:
     """What the forget of a tombstone took of what the person had stated, as they said it, where
     the statement does not say it: it only names the ``topic`` of a request ("the old
     address"), or has other words for it, those of another language for example."""
@@ -426,12 +448,19 @@ def withheld_words(writer: Writer, scope: str, stone: Mapping[str, Any], *, topi
     # An answer cut out of a longer claim belongs to its question. Only a
     # separately stated clause can also be judged without that context.
     answer = _words(statement.partition(" — ")[2]) if topic else ()
-    return tuple(dict.fromkeys(
-        cut.words for cut in _cuts(writer, scope, stone)
-        if cut.user and _tells(cut.words) and cut.asserted
+    cuts = _cuts(writer, scope, stone)
+    words = tuple(dict.fromkeys(
+        cut.words for cut in cuts if cut.user and _tells(cut.words) and cut.asserted
         and (not answer or _words(cut.words) != answer or any(_withheld_clauses(cut, statement)))
         and (topic or len(terms & (said := fact_terms(cut.words))) < min(
             RESTATE_TERMS, len(said)))))
+    number = NumberedField.of(statement) if not topic and cuts else None
+    if number:
+        for cut in cuts:
+            if not cut.user or not cut.asserted or number.read(cut.words) != number.value:
+                number = None
+                break
+    return WithheldClaim(words, number)
 
 
 def _withheld_clauses(cut: _Cut, statement: str) -> Iterator[str]:
@@ -485,7 +514,8 @@ def _priced_item(text: str) -> _Purchase | None:
     start, end = amounts[0]
     amount = text[start:end]
     phrases = value_phrases(text)
-    if len(phrases) != 1 or written_amount(amount) is None:
+    price = written_amount(amount)
+    if len(phrases) != 1 or price is None:
         return None
     item, found, _ = phrases[0].partition(amount)
     if not found or not fact_terms(item) or ties(item) or other_person(item, _words(item)):
@@ -494,7 +524,7 @@ def _priced_item(text: str) -> _Purchase | None:
     if tail and (tail[-1] not in _CALENDAR or any(
             word not in _CALENDAR and fact_terms(word) for word in tail)):
         return None
-    return _Purchase(item + amount, amount, verb)
+    return _Purchase(item, amount, verb, price)
 
 
 def _asserted_price(
@@ -541,25 +571,33 @@ def _other_purchase(verb: str, item: Words, sentence: str, previous: bool) -> bo
     return previous
 
 
-def _price(subject: _Purchase, sentence: str) -> tuple[int, int] | None:
+def _price(
+    subject: _Purchase, sentence: str, *, determiner: str = "The ",
+) -> tuple[int, int] | None:
     """Where the same item and price open a new assertion as its definite subject."""
-    phrase, amount = subject.phrase, subject.amount
-    if not sentence.startswith("The " + phrase):
+    opening = determiner + subject.prefix
+    if not sentence.startswith(opening):
         return None
     spans = list(written_amount_spans(sentence))
     if len(spans) != 1:
         return None
     start, end = spans[0]
-    if sentence[:end] != "The " + phrase or sentence[start:end] != amount:
+    amount = sentence[start:end]
+    copied = amount == subject.amount
+    if start != len(opening) or not copied and written_amount(amount) != subject.price:
         return None
     tail = sentence[end:]
     if not tail[:1].isspace() or not (words := _words(tail)):
         return None
-    # A modifier can qualify the price or distinguish another item.
     first = words[0]
-    if (not tail.lstrip().startswith(first) or not fact_terms(first) or first.endswith("ing")
-            or len(words) > 1 and (verb_stem(first) == first or first.endswith("ed")
-                                   or first in _PARTICIPLES)):
+    if not tail.lstrip().startswith(first) or not fact_terms(first) or first.endswith("ing"):
+        return None
+    if (not copied or len(words) > 1) and verb_stem(first) == first:
+        return None
+    # A plural noun or a number word can look inflected and still extend the amount.
+    if not copied and (first.endswith("s") or _numeric(first)):
+        return None
+    if len(words) > 1 and (first.endswith("ed") or first in _PARTICIPLES):
         return None
     if (ties(tail) or name_words(tail) or other_person(tail, words)
             or negated(sentence) or not asserts(sentence)):
@@ -590,14 +628,17 @@ def _claims_price(statement: str, claim: str) -> bool:
     if not claim.casefold().startswith(USER_TIE_PREFIX) or not (priced := _priced_item(statement)):
         return False
     item = priced.item
-    return bool(item and _words(claim[len(USER_TIE_PREFIX):])[:len(item)] == item
-                and any(claim[a:b] == priced.amount for a, b in written_amount_spans(claim)))
+    if not item or _words(claim[len(USER_TIE_PREFIX):])[:len(item)] != item:
+        return False
+    if any(claim[a:b] == priced.amount for a, b in written_amount_spans(claim)):
+        return True
+    return _price(priced, claim, determiner=claim[:len(USER_TIE_PREFIX)]) is not None
 
 
 def other_prices(statement: str, sentences: Sequence[str]) -> set[int]:
     """The sentences describing the priced item after a change of owner."""
     priced = _priced_item(statement)
-    if not priced or not any(priced.phrase in text for text in sentences):
+    if not priced or not any(priced.prefix in text for text in sentences):
         return set()
     return {i for i, _, other in _prices(priced, sentences) if other}
 
@@ -729,7 +770,7 @@ def _said_again(taken: _Taken, text: str, *, user: bool, infer: bool,
             # A clause that says nothing else goes with its closing mark.
             start, end = whole.get((at, last), (tokens[at][1], tokens[last][2]))
             yield start, end, _asserted(text, sentence, start, end)
-    if infer and taken.priced and taken.priced.phrase in text:
+    if infer and taken.priced and taken.priced.prefix in text:
         for index, (start, end), other in _prices(
                 taken.priced, (text[low:high] for low, high in sentence)):
             if not other:

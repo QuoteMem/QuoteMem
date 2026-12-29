@@ -97,7 +97,9 @@ const equalTo = ({ event, status, code }) => [event, status, code].join(':');
 const unreported = new Set();
 process.on('exit', () => {
   for (const flush of unreported) flush();
-  for (const file of pending.keys()) writeLines(file);
+  // Give the last writer a chance to finish. All pending files share one exit budget.
+  const end = performance.now() + 1000;
+  for (const file of pending.keys()) writeLines(file, undefined, Math.max(0, end - performance.now()));
 });
 
 /** A process reports at most ten equal faults and a count per minute. */
@@ -187,10 +189,10 @@ const MAX_PENDING = 16;
 const pending = new Map();
 let waiting = 0;
 
-function writeLines(file, entry) {
+function writeLines(file, entry, timeoutMs) {
   let lock;
   try {
-    lock = waitLock(file + '.lock', { staleMs: 5000, timeoutMs: entry ? undefined : 0 });
+    lock = waitLock(file + '.lock', { staleMs: 5000, timeoutMs });
     const lines = pending.get(file) ?? [];
     if (!lock) {
       if (entry && waiting < MAX_PENDING) {

@@ -29,6 +29,7 @@ from quotemem.core.forget_cut import (
     enumerations,
     introducer,
     itemized,
+    list_bounds,
     omitted_interval,
     optional_details,
     parallel_parts,
@@ -42,6 +43,7 @@ from quotemem.core.forget_cut import (
     strands_member,
     witnessed_remainder,
 )
+from quotemem.core.forget_detail import detail_question
 from quotemem.core.forget_left import has_separate_clause, restates_fact, user_verb, without_ask
 from quotemem.core.forget_match import command_body, subject_description
 from quotemem.core.forget_parts import (
@@ -74,6 +76,7 @@ from quotemem.core.forget_parts import (
 from quotemem.core.forget_reword import (
     _REMOVABLE,  # pyright: ignore[reportPrivateUsage]
     _STARTS,  # pyright: ignore[reportPrivateUsage]
+    kind_of,
     left_out,
     listed_names,
     listed_values,
@@ -823,7 +826,35 @@ def _smaller(
             part for part in read.parts if part.kind not in (BEARER, RELATION, WHOLE)]) == 1:
         told = only[0].quote
         return [Offer(row.memory_id, "whole", sources=(told,) if told else (), assignment=read)]
+    if read and found and (place := _required_place(row, read, statements)):
+        found.append(place)
     return [_said_by_kind(row, offer, statements) or offer for offer in found]
+
+
+def _required_place(row: CandidateRow, read: Parts, statements: Sequence[str]) -> Offer | None:
+    """A required place can keep its kind while its name goes on both tracks."""
+    if row.entity_id != USER or row.people or len(read.sources) != 1 or len(row.quotes) != 1:
+        return None
+    places = [p for p in read.parts if p.kind in (PLACE, NAME) and p.id in read.required]
+    if len(places) != 1:
+        return None
+    place, = places
+    name = place.value
+    kind = kind_of(name)
+    if (not kind or not place.quote or name != place.text or name != place.quoted
+            or name != place.quoted_value or row.statement.count(name) != 1
+            or read.sources[0][1].count(name) != 1):
+        return None
+    if not any((ask := detail_question(words)) and ask.aspect == "place"
+               and token_contained(kind.partition(" ")[2], words) for words in statements):
+        return None
+    kept = place_by_kind(row.statement, (name,))
+    if not kept or kept != row.statement.replace(name, kind):
+        return None
+    separate = tuple((p.start, p.end) for p in read.parts
+                     if p.id not in read.required and p.quote and p.text == p.quoted
+                     and p.text in kept and not meets(p.quote, (place.quote,)))
+    return Offer(row.memory_id, "cut", kept, sources=(place.quote,), separate=separate)
 
 
 def _said_by_kind(row: CandidateRow, offer: Offer, statements: Sequence[str]) -> Offer | None:
@@ -1225,33 +1256,63 @@ def combined(offers: Sequence[Offer], row: CandidateRow) -> Offer | None:
     return offer and replace(offer, details=tuple(places))
 
 
-def kept_member(offer: Offer, target: str, limit: str) -> tuple[int, int] | None:
-    """The one named exception to a cut of all other members of one quoted list."""
-    read = offer.assignment
-    if (read is None or not offer.after or len(offer.details) < 2
-            or len(read.sources) != 1 or len(clause_pieces(limit)) != 1):
-        return None
-    gone = set(offer.details)
+@dataclass(frozen=True, slots=True)
+class ListException:
+    """The members named to stay and the exact change taking all the others."""
+
+    kept: frozenset[tuple[int, int]]
+    change: Offer
+
+
+def list_exceptions(
+    offers: Sequence[Offer], target: str, limit: str,
+) -> dict[str, ListException]:
+    """Bind the exception to one enumeration on both tracks before any votes."""
+    readings = {o.memory_id: o.assignment for o in offers if o.assignment and o.details}
+    return {key: found for key, read in readings.items() if len(read.sources) == 1
+            and (found := _exception(read, target, limit))}
+
+
+def _exception(read: Parts, target: str, limit: str) -> ListException | None:
     named, kept = set(token_seq(target)), set(token_seq(limit))
     for listed in enumerations(read):
         places = [(p.start, p.end) for p in listed.parts]
         words = listed.said.bounds.words
-        if (listed.cited is None or len(places) != len(gone) + 1 or not gone < set(places)
-                or words != listed.cited.bounds.words
+        if (listed.cited is None or words != listed.cited.bounds.words
                 or any(word != p.value.casefold() or word != p.quoted_value.casefold()
                        for p, word in zip(listed.parts, words, strict=True))):
             continue
-        index = next(i for i, place in enumerate(places) if place not in gone)
-        # Even part of a name can single out one item, as in "basil" for "sweet basil".
-        if any((named if i == index else named | kept).intersection(token_seq(word))
-               for i, word in enumerate(words)):
+        stays = {place: word for place, word in zip(places, words, strict=True)
+                 if token_contained(word, limit)}
+        if not stays or len(places) - len(stays) < 2:
             continue
-        word = words[index]
-        selected = {p.id for p in listed.parts if (p.start, p.end) in gone}
-        if (token_contained(word, limit) and token_contained(word, offer.after)
-                and offer.sources == listed.withheld(selected)):
-            return places[index]
+        # Even part of a name can single out one item, as in "basil" for "sweet basil".
+        if any((named if place in stays else named | kept).intersection(token_seq(word))
+               for place, word in zip(places, words, strict=True)):
+            continue
+        if not _names_list(limit, set(stays.values())):
+            continue
+        gone = [p for p in listed.parts if (p.start, p.end) not in stays]
+        change = _cut(read, gone, read.sources)
+        if (change and change.after and all(
+                token_contained(word, change.after) for word in stays.values())
+                and change.sources == listed.withheld({p.id for p in gone})):
+            return ListException(frozenset(stays), change)
     return None
+
+
+def _names_list(limit: str, members: set[str]) -> bool:
+    """The exception ends in one enumeration of exactly the surviving members."""
+    if len(members) == 1:
+        return len(clause_pieces(limit)) == 1
+    tokens = token_spans(limit, original=True)
+    if not tokens:
+        return False
+    for _, start, _ in tokens[:2]:
+        listing = list_bounds(limit[start:tokens[-1][2]])
+        if listing and set(listing.words) == members:
+            return True
+    return False
 
 
 def lending_lists(offers: Sequence[Offer]) -> frozenset[str]:

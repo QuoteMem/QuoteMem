@@ -16,6 +16,7 @@ Design: ``PLAN.md`` section 2.5. Lane ``plans`` owns this module.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from datetime import timedelta, timezone
 from typing import TYPE_CHECKING, cast
 
 from quotemem.core.delivery import instant
@@ -142,7 +143,7 @@ class StoreRows:
         return span_counts(self._writer, spans)
 
     def days(self, spans: Sequence[QuoteSpanV1]) -> Mapping[QuoteSpanV1, str]:
-        """The day the message of each span was said on, on its sender's clock."""
+        """The local date and time of each message, including the sender's offset."""
         found: dict[QuoteSpanV1, str] = {}
         with self._writer.write_scope():
             for span in spans:
@@ -152,7 +153,9 @@ class StoreRows:
                 offset = cast(Mapping[str, int | None], row["source_descriptor"] or {}).get(
                     "utc_offset_minutes")
                 if (moment := instant(wall_clock(at, offset))) is not None:
-                    found[span] = moment.date().isoformat()
+                    local = moment.replace(tzinfo=timezone(timedelta(minutes=offset or 0)))
+                    found[span] = local.isoformat(
+                        " ", timespec="milliseconds" if local.microsecond else "seconds")
         return found
 
     def given(self, scope: ScopeV1, memory_ids: Sequence[str]) -> Mapping[str, CandidateRow]:

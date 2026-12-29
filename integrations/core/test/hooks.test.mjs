@@ -2022,9 +2022,9 @@ test('recall: a forget still queued holds recall back until it ends, for its own
     // Queued more than 120 s ago and still waiting (a busy service): not
     // waited for any more, but recall stays held back until it ends.
     queue.enqueue([forgetJob('f3')]);
-    const name = path.basename(jobFile());
-    const oldFile = path.join(queue.dir, `${String(Date.now() - 121_000).padStart(15, '0')}${name.slice(15)}`);
-    fs.renameSync(jobFile(), oldFile);
+    const oldFile = jobFile();
+    const job = JSON.parse(fs.readFileSync(oldFile, 'utf8'));
+    fs.writeFileSync(oldFile, JSON.stringify({ ...job, queuedAt: Date.now() - 121_000 }));
     const searched = searches();
     const late = await hooks.call('prompt', { session: 'H', turn: 'h1', text: ask });
     assert.equal(late.context, null, 'an older forget still queued: no memory');
@@ -2064,9 +2064,9 @@ test('recall: held back while any forget is queued, one that turns old during th
   const queueAt = (memory, id, agoMs) => {
     memory.queue.enqueue([forgetJob(id)]);
     const entry = memory.queue.entries().find((e) => e.name.includes(core.jobKey(memory.queue.owner, id)));
-    const moved = path.join(memory.queue.dir, `${String(Date.now() - agoMs).padStart(15, '0')}${entry.name.slice(15)}`);
-    fs.renameSync(entry.file, moved);
-    return moved;
+    const job = JSON.parse(fs.readFileSync(entry.file, 'utf8'));
+    fs.writeFileSync(entry.file, JSON.stringify({ ...job, queuedAt: Date.now() - agoMs }));
+    return entry.file;
   };
   const HOLD_MS = 120_000; // FORGET_HOLD_MS
   // A forget queued 119.6 s ago turns 120 s old during the wait: still held.
@@ -3346,4 +3346,118 @@ test('embedded receipts distinguish a held match from no match '
     { ...counts, status: 'failed' },
     { ...counts, status: 'nothing' },
   ]);
+});
+
+for (const [turn, delta, delayed, asks] of [
+  ['a', 0, false, true], ['b', -60000, false, true],
+  ['a', 10, true, true], ['b', -60000, true, true],
+  ['a', 10, false, true], ['b', 0, true, false],
+  ['a', -60000, true, false], ['a', 0, false, false],
+]) {
+  test(`running turn ${turn}, clock ${delta}, delayed ${delayed}, forget ${asks}`, async () => {
+    const fact = 'Je vis à Lille.';
+    const text = asks ? 'Oubliez ma ville.' : 'Voy a visitar Valencia.';
+    const server = await serve({
+      '/memory/add': () => ({ body: { success: true } }),
+      '/memory/forget/read': () => asks ? readOf([['Lille', 'k-ville']]) : READ_NONE,
+      '/memory/forget/prepare': () => ({ body: {
+        schema_version: 1, status: 'completed', receipt: verified(1).body,
+      } }),
+    });
+    const settings = await testSettings(server.url, tempDir(), {
+      recall: 'off', captureEvery: 3, forget: 'auto',
+    });
+    const memory = new core.HookMemory({
+      settings, log: memoryLog(), host: 'test', env: {}, overlap: true,
+    });
+    memory.flush = () => false;
+    memory.queue.waitResult = async () => null;
+    memory.readRequests = async ({ text: words }) => {
+      if (words !== text) return { status: 'none' };
+      if (delayed) return { status: 'retry', timeout: true, sent: true };
+      return asks ? { status: 'requests',
+        requests: [{ statement: 'Lille', requestKey: 'k-ville' }] } : { status: 'none' };
+    };
+    const time = Date.now();
+    await memory.prompt({ session: 'S', turn: 'a', text: fact, time });
+    await memory.prompt({ session: 'S', turn, text, time: time + delta });
+    await core.runFlusher(settings, memoryLog());
+    const actions = server.requests.map(r => r.route).filter(r =>
+      r === '/memory/add' || r === '/memory/forget/prepare');
+    assert.deepEqual(actions, asks ? ['/memory/add', '/memory/forget/prepare'] : []);
+    assert.equal(reads(server).length, delayed ? 1 : 0);
+    const state = JSON.parse(fs.readFileSync(memory.fileOf('test:S'), 'utf8'));
+    const pending = [...(state.running ?? []), state.open].flatMap(t => t.users.map(u => u.text));
+    assert.deepEqual(pending, asks ? [text] : [fact, text]);
+    if (asks) {
+      const messages = server.of('/memory/add')[0].body.messages;
+      assert.deepEqual(messages.map(m => m.content), [fact]);
+      assert.equal(messages[0].timestamp, time);
+    }
+  });
+}
+
+for (const [ahead, offline] of [[true, false], [false, true], [false, false]]) {
+  test(`question at prompt entry, clock ahead ${ahead}, offline ${offline}`, async () => {
+    const server = await asksVenue(() => endedBy('none'));
+    const settings = await testSettings(server.url, tempDir(), {
+      recall: 'off', captureEvery: 0, forget: 'auto',
+    });
+    const memory = new core.HookMemory({
+      settings, log: memoryLog(), host: 'test', env: {}, forgetWaitMs: 0,
+    });
+    memory.flush = () => false;
+    const prompt = (turn, text) => memory.prompt({ session: 'A', turn, text });
+    await prompt('ask', VENUE_ASKED);
+    const file = memory.fileOf('test:A');
+    const state = JSON.parse(fs.readFileSync(file, 'utf8'));
+    assert.equal(state.choice.reference, 'the-question');
+    if (ahead) {
+      state.choice.at += 3600000;
+      fs.writeFileSync(file, JSON.stringify(state));
+    }
+    const read = memory.readRequests.bind(memory);
+    if (offline) memory.readRequests = async () => ({
+      status: 'retry', transport: true, code: 'ECONNREFUSED',
+    });
+    await prompt('reply', '1');
+    memory.readRequests = read;
+    if (offline) await core.runFlusher(settings, memoryLog());
+    await prompt('another', 'I bought a ticket for Cedar Hall.');
+    const answers = reads(server).filter(row => row.choose_ref);
+    assert.deepEqual(answers.map(r => r.text), ['1']);
+    assert.equal(answers[0].choose_ref, 'the-question');
+  });
+}
+
+test('a live prompt carries only a write seen before entry, through a restart', async () => {
+  let next = 0;
+  const proof = (i) => [9000 + i, 100, 'a'.repeat(64)];
+  const server = await serve({
+    '/agent/status': () => ({ body: { after_write: proof(++next) } }),
+    '/memory/add': () => ({ body: { success: true } }),
+  });
+  const settings = await testSettings(server.url, tempDir(), {
+    recall: 'off', forget: 'off', captureEvery: 1,
+  });
+  const hook = () => {
+    const memory = new core.HookMemory({ settings, log: memoryLog(), host: 'test', env: {} });
+    memory.flush = () => false;
+    return memory;
+  };
+  const send = async (session, time) => {
+    await hook().prompt({ session, text: 'Je travaille à Lyon.', time });
+    await hook().reply({ session, text: 'Très bien.', time });
+    await core.runFlusher(settings, memoryLog());
+    return server.of('/memory/add').at(-1);
+  };
+  const field = 'x-quotemem-after-write';
+  assert.equal((await send('s', 500)).headers[field], undefined);
+  const seen = next;
+  const reply = await send('s', 501);
+  assert.equal(reply.headers[field], JSON.stringify(proof(seen)));
+  assert.equal(reply.body.messages[0].timestamp, 501);
+  assert.equal(JSON.stringify(reply.body).includes('afterWrite'), false);
+  assert.equal((await send('s', 10)).headers[field], undefined);
+  assert.equal((await send('t', 600)).headers[field], undefined);
 });

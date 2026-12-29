@@ -86,12 +86,13 @@ from quotemem.core.judge_structure import (
     MemberConstraintsV1,
     correction_parts,
     explicit_correction,
+    recurring_schedule,
     same_field,
     without_time_phrases,
 )
 from quotemem.core.statement import folded, keeps_signs, token_seq
 from quotemem.core.written_names import name_words
-from quotemem.ingestion.temporal_lexicon import names_time_of_day
+from quotemem.ingestion.temporal_lexicon import DAYS, fold_time, names_time_of_day
 from quotemem.providers.bindings import LEAN_JUDGE_MODEL
 from quotemem.providers.contracts import InferenceRequest, InferenceResult
 
@@ -240,7 +241,16 @@ def _matches(member: JudgeMemberV8, entry: JudgeMemoryEntryV8, source: str) -> b
     when a value holds are not compared. Such a word can be the value ("starts now, not at
     noon"), so the texts are compared as written first.
     """
-    return any(_displaces(member, entry, source, read) for read in (str, without_time_phrases))
+    if any(_displaces(member, entry, source, read) for read in (str, without_time_phrases)):
+        return True
+    # The same schedule may appear only in the earlier time field.
+    schedule = entry.time.text
+    if not schedule or recurring_schedule(schedule) != schedule:
+        return False
+    current, _ = correction_parts(member.statement)
+    if not current.endswith(" " + schedule):
+        return False
+    return _displaces(member, entry, source, lambda text: text.removesuffix(" " + schedule))
 
 
 def _displaces(member: JudgeMemberV8, entry: JudgeMemoryEntryV8, source: str,
@@ -286,14 +296,24 @@ def _revised(member: JudgeMemberV8, catalog: Mapping[str, CatalogEntryV8],
     """Choose a unique earlier version for this bearer, leaving proper names to rename."""
     quote = next(item for item in member.quotes if item.handle == latest[0])
     bound = {anchor.entity for anchor in member.anchors if anchor.entity is not None}
-    candidates = [handle for handle in member.targets
+    candidates = [(handle, entry) for handle in member.targets
                   if (not member.revises or handle in member.revises)
                   and isinstance(entry := catalog[handle], JudgeMemoryEntryV8)
                   and entry.said_at < latest[1] and entry.kind == member.kind
                   and entry.about and bound.issuperset(entry.about)
                   and not (entry.naming and _gives_name(member, catalog, entry))
                   and _matches(member, entry, quote.text)]
-    return candidates[0] if len(candidates) == 1 else None
+    if len(candidates) != 1:
+        return None
+    handle, prior = candidates[0]
+    # A state has no end date. Its time text can still distinguish one day
+    # from the schedule. Check this after finding a unique replacement.
+    when = member.time
+    if (member.kind == "state" and when.granularity == "DAY" and when.valid_from
+            and fold_time(when.text or "") in DAYS and recurring_schedule(prior.time.text)
+            and not recurring_schedule(correction_parts(member.statement)[0])):
+        return None
+    return handle
 
 
 def _gives_name(member: JudgeMemberV8, catalog: Mapping[str, CatalogEntryV8],

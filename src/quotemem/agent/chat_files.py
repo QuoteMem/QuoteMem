@@ -33,7 +33,7 @@ from dataclasses import dataclass, field, replace
 from itertools import chain
 from pathlib import Path
 from types import TracebackType
-from typing import IO, Final, Literal, Self
+from typing import IO, Final, Literal, Self, cast
 
 MAX_TEXT_BYTES: Final = 1 << 30
 """More JSON than this in one set of files is refused."""
@@ -145,6 +145,7 @@ class ChatParts:
     def __init__(self, files: Sequence[Path | Part], *, no_header: bool = False) -> None:
         self.no_header = no_header
         self.csv = False
+        self.wrapped = False
         self.parts: list[Part] = []
         self.others = 0
         self._broken: list[Part] = []
@@ -178,6 +179,33 @@ class ChatParts:
     def close(self) -> None:
         for opened in self._opened:
             opened.close()
+
+    def unwrap_table(self, values: Sequence[object]) -> bool:
+        """Use a lone CSV table inside a flat JSON object when the object has no chat."""
+        if self.csv or len(self.parts) != 1 or len(values) != 1 or self.parts[0].size > WHOLE:
+            return False
+        record = values[0]
+        if not isinstance(record, dict):
+            return False
+        table: str | None = None
+        for value in cast(dict[str, object], record).values():
+            if isinstance(value, dict | list):
+                return False
+            if isinstance(value, str) and "\n" in value and _delimiter(value) and _is_table(
+                    value, ended=True, no_header=self.no_header):
+                if table is not None:
+                    return False
+                table = value
+        if table is None:
+            return False
+        try:
+            data = table.encode("utf-8-sig")
+        except UnicodeEncodeError:
+            return False
+        self.parts[0] = replace(self.parts[0], size=len(data), begin=lambda: io.BytesIO(data),
+                                no_header=self.no_header)
+        self.csv = self.wrapped = True
+        return True
 
     def _add(self, file: Part, beginnings: list[str]) -> None:
         with _reading():

@@ -386,10 +386,10 @@
   }
 
   /* With `count`, what each dataset and each other user holds is counted again at once. */
-  function loadUsers(count) {
+  function loadUsers(count, listing) {
     var requested = state.revision, order = ++requestedUsers;
     lastUsers = performance.now();
-    return QM.api.users().then(function (data) {
+    return (listing || QM.api.users()).then(function (data) {
       if (order < receivedUsers) { return state.users; }
       receivedUsers = order;
       if (!overtaken(requested, data.revision)) { settingsAt(data.revision); }
@@ -473,7 +473,10 @@
     return { kind: reasons.length ? "attention" : "running", reasons: reasons, help: help };
   };
   /* What a reached cap of the day stops: Search embeds its question, and does so under a budget. */
-  QM.capReached = function (spend) { return t(spend.embeddings_spent ? "state.embeds_reached" : "state.spend_reached"); };
+  QM.capReached = function (spend) {
+    if (spend.totals_incomplete) { return t("fault.why.spend_reset"); }
+    return t(spend.embeddings_spent ? "state.embeds_reached" : "state.spend_reached");
+  };
   /* The store that cannot be read, or whose disk takes nothing new; null for a sound one. */
   function storeTrouble(store) {
     return store.unavailable ? t("state.store_unavailable", { why: QM.faultText([store.unavailable]) })
@@ -547,6 +550,7 @@
   /* Polling ------------------------------------------------------------------- */
   var timer = null;
   var lastOverview = 0, lastActivity = -Infinity, lastTimes = -Infinity;
+  var checkedDisk = false;
   var inflight = { overview: false, activity: false };
 
   function updateNotice(doc) {
@@ -556,12 +560,20 @@
     }
   }
 
+  function usersDue() {
+    return !state.user || performance.now() - lastUsers >= 30000;
+  }
+
   function refreshOverview() {
     if (inflight.overview) { return Promise.resolve(); }
     var requested = state.revision;
+    var before = state.overview?.store, usersAtStart = requestedUsers;
+    var ready = false, added = false;
+    /* A phone checks the service by reading users. Share just this poll's request. */
+    var listing = QM.phone && !document.hidden && usersDue() ? QM.api.users() : null;
     inflight.overview = true;
     return Promise.all([
-      QM.api.overview().then(function (doc) {
+      QM.api.overview(listing).then(function (doc) {
         if (doc.settings && overtaken(requested, doc.settings.revision)) { return; }
         var wasStarting = state.starting || QM.serviceState(state.overview).kind === "starting";
         state.overview = doc;
@@ -571,19 +583,26 @@
         var kind = QM.serviceState(doc).kind;
         if (kind !== "starting") { state.starting = false; }
         if (wasStarting && kind !== "starting") { QM.emit("serving"); }
-        /* Users the store could not list while it opened, and users that agents add later. */
-        if (kind !== "starting" && (!state.user || performance.now() - lastUsers >= 30000)) {
-          loadUsers().then(null, function () { return null; });
-        }
+        ready = kind !== "starting";
       }, function (error) {
         if (error.status || state.overviewError?.code !== "schema_mismatch") {
           state.overviewError = error;
         }
       }),
-      QM.api.clients().then(function (data) { state.clients = data; lookForAdds(data); }, function () { /* kept */ }),
+      QM.api.clients().then(function (data) {
+        state.clients = data;
+        added = lookForAdds(data);
+      }, function () { /* kept */ }),
     ]).then(function () {
       inflight.overview = false;
       if (state.ended) { return; }
+      var store = state.overview?.store;
+      var changed = before && store &&
+        (before.datasets !== store.datasets || before.users !== store.users);
+      if (ready && !document.hidden && usersAtStart === requestedUsers &&
+          (changed || added && store?.datasets || usersDue())) {
+        loadUsers(false, listing).catch(function () { /* retry on the next check */ });
+      }
       renderRail();
       renderBanner();
       QM.emit("overview");
@@ -603,6 +622,7 @@
     addsHeld = ended;
     away = false;
     if (more) { QM.emit("added", back); }
+    return more;
   }
 
   function refreshActivity() {
@@ -631,7 +651,11 @@
     if (state.ended) { return; }
     if (document.visibilityState !== "visible" && !force) { return; }
     var now = performance.now();
-    if (force || now - lastOverview >= 5000) { lastOverview = now; refreshOverview(); }
+    if (force || now - lastOverview >= 5000) {
+      lastOverview = now;
+      checkedDisk = false;
+      refreshOverview();
+    }
     if ((state.section === "activity" || state.section === "overview") && (force || now - lastActivity >= 3000)) {
       lastActivity = now; refreshActivity();
     }
@@ -640,7 +664,10 @@
   function startPolling() { if (!timer) { timer = setInterval(function () { tick(false); }, 1000); } }
   function stopPolling() { if (timer) { clearInterval(timer); timer = null; } }
   document.addEventListener("visibilitychange", function () {
-    if (document.visibilityState === "visible") { tick(true); } else { away = true; }
+    if (document.visibilityState === "visible") {
+      lastUsers = -Infinity;
+      tick(true);
+    } else { away = true; }
   });
 
   /* Coming back --------------------------------------------------------------- */
@@ -697,6 +724,13 @@
     QM.loadIcons();
     warmShell();
     QM.api.on("session", sessionEnded);
+    QM.api.on("storage", function () {
+      /* One early check per interval, even if refreshing the page meets the same fault. */
+      if (checkedDisk || QM.phone || state.ended || !state.overview || state.overviewError ||
+          storeTrouble(state.overview.store || {})) { return; }
+      checkedDisk = true;
+      refreshOverview();
+    });
     if (QM.memoryPhotos) { QM.memoryPhotos.wire(); }
     QM.followAdds();
     QM.api.on("starting", function () {
@@ -718,6 +752,7 @@
     });
 
     var code = codeFromHash();
+    var listing;
     var redeem = code ? QM.api.session(code).then(null, function (error) {
       state.linkRefused = !!(error && error.code === "console_code_invalid");
       state.staleCode = state.linkRefused ? code : null;
@@ -729,6 +764,10 @@
         var keep = (location.hash || "").replace(/(^#|&)code=[0-9a-fA-F]+/, "").replace(/^#&?/, "");
         history.replaceState(null, "", location.pathname + location.search + "#" + (keep || "overview"));
       }
+      if (QM.phone) {
+        listing = QM.api.users();
+        return QM.api.overview(listing);
+      }
       return QM.api.overview();
     }).then(function (doc) {
       state.linkRefused = false;
@@ -737,7 +776,7 @@
       if (doc.settings) { settingsAt(doc.settings.revision); }
       return Promise.all([
         QM.api.clients().then(function (c) { state.clients = c; lookForAdds(c); }, function () { return null; }),
-        loadUsers().then(null, function () { state.users = []; return null; }),
+        loadUsers(false, listing).then(null, function () { state.users = []; return null; }),
       ]);
     }).then(function () {
       if (state.ended) { return; }

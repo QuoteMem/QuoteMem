@@ -952,7 +952,7 @@ class ForgetOwner(OwnerExact, OwnerWording):
         support_only: bool = False, modifier_only: bool = False,
         rewordings: Sequence[ForgetRewordV1] = (),
         asked: Sequence[ContentBindingDigest] = (), name_asked: bool = False,
-        requests: Sequence[ContentBindingDigest] = (), deletes: Sequence[str] = (),
+        requests: Sequence[ContentBindingDigest] = (),
         naming: ForgetSeedV1 | None = None, local_only: bool = False,
         companions: Sequence[str] = (), consent: ConsentV1 | None = None,
     ) -> ForgetPrepared:
@@ -965,7 +965,7 @@ class ForgetOwner(OwnerExact, OwnerWording):
             expected_revision_id=expected_revision_id, restating=restating, seed=seed,
             enforces=enforces, allowed=allowed, listed=listed, support_only=support_only,
             modifier_only=modifier_only, rewordings=rewordings, asked=asked,
-            name_asked=name_asked, requests=requests, deletes=deletes, naming=naming,
+            name_asked=name_asked, requests=requests, naming=naming,
             local_only=local_only, companions=companions, consent=consent))
 
     def _prepare(
@@ -976,7 +976,7 @@ class ForgetOwner(OwnerExact, OwnerWording):
         support_only: bool = False, modifier_only: bool = False,
         rewordings: Sequence[ForgetRewordV1] = (),
         asked: Sequence[ContentBindingDigest] = (), name_asked: bool = False,
-        requests: Sequence[ContentBindingDigest] = (), deletes: Sequence[str] = (),
+        requests: Sequence[ContentBindingDigest] = (),
         naming: ForgetSeedV1 | None = None, local_only: bool = False,
         companions: Sequence[str] = (), consent: ConsentV1 | None = None,
     ) -> ForgetPrepared:
@@ -1033,8 +1033,7 @@ class ForgetOwner(OwnerExact, OwnerWording):
                 raise QuoteMemError("operation_conflict",
                                     "The memory changed since it was selected")
             self._check_consent(scope, consent, rewordings, memory_id=memory_id,
-                                revision_id=expected_revision_id, deletes=deletes,
-                                companions=companions)
+                                revision_id=expected_revision_id, companions=companions)
             erase_epoch = writer.get_counter(f"erase_epoch:{scope.scope_id}")
             read_seq = writer.get_counter("commit_seq")
             read_stones = writer.get_counter(f"tombstone_seq:{scope.scope_id}")
@@ -1065,7 +1064,9 @@ class ForgetOwner(OwnerExact, OwnerWording):
                 asked=tuple(sorted(set(asked)))[:MAX_KEYWORDS],
                 name_asked=name_asked,
                 requests=tuple(dict.fromkeys(requests)),
-                deletes=tuple(sorted(set(deletes) - {memory_id})) or None,
+                # The verified page names the whole deletion unit, even a single head.
+                deletes=(tuple(sorted(consent.whole() - {memory_id}))
+                         if consent is not None and consent.admin_kind == "user" else None),
                 companions=tuple(companions),
                 naming=naming, local_only=local_only, consent=consent,
             )
@@ -1225,7 +1226,7 @@ class ForgetOwner(OwnerExact, OwnerWording):
     def _check_consent(
         self, scope: ScopeV1, consent: ConsentV1 | None, rewordings: Sequence[ForgetRewordV1],
         *, memory_id: str | None = None, revision_id: str | None = None,
-        deletes: Sequence[str] = (), companions: Sequence[str] = (),
+        companions: Sequence[str] = (),
     ) -> None:
         """Refuse, before an intent is written, a forget its consent does not cover: a list
         the stored record it names does not yield (``store.forget_request.verify``), a
@@ -1247,8 +1248,6 @@ class ForgetOwner(OwnerExact, OwnerWording):
                 for item in consent.item(memory_id)):
             raise PlanExceeds("consent_exceeded",
                               "The selected memory is not a whole item of the consent")
-        if not set(deletes) <= whole:
-            raise PlanExceeds("consent_exceeded", "A deleted memory is not in the consent")
         for revision in companions:
             row = writer.get_row("revision", revision)
             if row is None or row["memory_id"] not in whole:
@@ -3096,10 +3095,14 @@ class ForgetOwner(OwnerExact, OwnerWording):
         # A page of individually confirmed heads is one retention unit. Unlike a user
         # deletion it still settles survivors, rewordings and every dependent.
         # The whole items of one consent are one unit too, each with its own chain.
-        explicit = deletes or (companions if not joint else ())
-        refuted, replacers = (tuple(explicit), ()) if explicit else self._chain_parts(
-            txn, memory_id, self._restating(scope, restating), words, allowed=allowed,
-            support_only=support_only, listed=listed)
+        if deletes is not None:
+            refuted, replacers = tuple(deletes), ()
+        elif companions and not joint:
+            refuted, replacers = tuple(companions), ()
+        else:
+            refuted, replacers = self._chain_parts(
+                txn, memory_id, self._restating(scope, restating), words, allowed=allowed,
+                support_only=support_only, listed=listed)
         if joint and companions:
             more = [self._chain_parts(txn, memory, (), (), allowed=allowed,
                                       support_only=support_only, listed=listed)
@@ -3121,7 +3124,7 @@ class ForgetOwner(OwnerExact, OwnerWording):
         forgotten = (memory_id, *chain)
         # A user deletion rewords no survivor: none survives it, and the search for one
         # read every memory of the scope on each page.
-        reworded = () if deletes else self._reworded(scope, txn, forgotten)
+        reworded = () if deletes is not None else self._reworded(scope, txn, forgotten)
         # A bundle naming the user's words as a value it replaced goes for them: its own
         # quotes are cited as a replacer's are, so a memory sharing its clause keeps the
         # words that name no forgotten value (``_chain_parts``).
@@ -3656,6 +3659,8 @@ class ForgetOwner(OwnerExact, OwnerWording):
             # A replacer goes for the forgotten value it names: its own value gets no
             # tombstone and joins no forget shadow (``_chain_parts``).
             tombstoned = self._unreplaced(tombstoned, replacers)
+            if value.deletes is not None:
+                tombstoned = self._still_sourced(scope.scope_id, tombstoned)
             # A memory the forget rewords keeps its words found: its present wording is
             # tombstoned and joins no forget shadow (``ForgetRewordV1``).
             whole = {version.revision_id
@@ -7251,6 +7256,20 @@ class ForgetOwner(OwnerExact, OwnerWording):
         rename = dict(zip(created, ordered, strict=True))
         return {pair: rename.get(value, value) for pair, value in ids.items()}, set(ordered)
 
+    def _still_sourced(
+        self, scope_id: str, versions: Sequence[ForgetVersionSelection],
+    ) -> list[ForgetVersionSelection]:
+        """A deletion needs no tombstone whose last source is already erased."""
+        sources = sorted({eid for version in versions for eid in version.source_evidence_ids})
+        erased: set[str] = set()
+        for row in self._writer.get_rows("evidence", sources):
+            if row is None or row["scope_id"] != scope_id:
+                raise QuoteMemError("binding_mismatch", "A deletion lost a source")
+            if row["state"] == "erased":
+                erased.add(row["object_id"])
+        return [version for version in versions
+                if not erased.issuperset(version.source_evidence_ids)]
+
     def _versions(self, fence: ErasureFenceV1) -> list[Row]:
         """The newest revision of each forgotten pair, from durable storage (for a forget of
         sentences, only the present wordings of the memories it rewords), and each earlier
@@ -7264,6 +7283,9 @@ class ForgetOwner(OwnerExact, OwnerWording):
         else:
             versions = self._with_wordings(versions, fence.rewordings)
         versions = _merged(versions, self._earlier_versions(fence.consent))
+        # The admitted set is frozen. Only a partial set needs its source selection again.
+        if fence.deleting and len(fence.tombstone_ids) < len(versions):
+            versions = self._still_sourced(fence.scope_id, versions)
         rows = [self._writer.get_row("revision", version.revision_id) for version in versions]
         if any(row is None for row in rows):
             raise QuoteMemError("binding_mismatch", "A forgotten version went before its tombstone")

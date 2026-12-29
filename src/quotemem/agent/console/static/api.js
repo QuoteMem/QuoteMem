@@ -34,7 +34,7 @@
     return /^[a-z]{10}$/.test(id || "") ? id : "";
   }
 
-  var listeners = { session: [], starting: [], ready: [], add: [] };
+  var listeners = { session: [], starting: [], ready: [], add: [], storage: [] };
   function emit(kind, detail) { listeners[kind].forEach(function (fn) { fn(detail); }); }
 
   /* signal (optional): an AbortSignal that cancels the request; it then rejects with code
@@ -69,6 +69,9 @@
         error.retryAfter = Number(response.headers?.get("Retry-After")) || (code === "photos_settling" ? 1 : 0);
         if (response.status === 401 && route !== "session") { emit("session", error); }
         if (error.starting) { emit("starting", error); }
+        if (code === "storage_failed" || code === "storage_full" || code === "disk_full") {
+          emit("storage", error);
+        }
         throw error;
       });
     }, function () {
@@ -97,6 +100,10 @@
     if (!error) { return ""; }
     if (error instanceof ApiError) {
       var spend = QM.state && QM.state.overview && QM.state.overview.spend;
+      if (spend && spend.totals_incomplete && spend.exhausted &&
+          (error.code === "provider_unavailable" || error.code === "spend_cap_reached")) {
+        return QM.t("fault.why.spend_reset") + " " + errorCode(error);
+      }
       if (error.code === "provider_unavailable" && spend && spend.exhausted) {
         return QM.t("code.spend_cap_reached") + " " + errorCode(error);
       }
@@ -353,9 +360,9 @@
       return request("POST", "logout", {}).then(function (data) { setKey(null); return data; });
     },
     phoneAccess: function (body) { return request("POST", "phone", body); },
-    overview: function () {
+    overview: function (listing) {
       if (QM.phone) {
-        return QM.api.users().then(function () { return { phase: "serving" }; });
+        return (listing || QM.api.users()).then(function () { return { phase: "serving" }; });
       }
       return read("overview").then(clocks);
     },

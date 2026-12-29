@@ -178,6 +178,7 @@ class Asked:
 @dataclass
 class _Day:
     day: int
+    incomplete: bool = False
     spent_usd: float = 0.0
     calls: dict[str, int] = field(default_factory=lambda: {"chat": 0, "embedding": 0})
     tokens: dict[str, int] = field(default_factory=lambda: {
@@ -235,9 +236,13 @@ class SpendGuard:
     def _load(self) -> _Day:
         today = self._today()
         path = self._path
-        if path is None or not (path.exists() or path.is_symlink()):
+        if path is None:
             return _Day(today)
         try:
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                return _Day(today)
             descriptor = open_private_file(path, os.O_RDONLY)
             with os.fdopen(descriptor, "rb") as stream:
                 document: object = json.loads(stream.read())
@@ -249,7 +254,7 @@ class SpendGuard:
             return self._read_day(raw, today)
         except (OSError, ValueError, OverflowError, RecursionError, QuoteMemError) as error:
             service_log.fault(service_log.Place.SPEND_READ, error)
-            return _Day(today)
+            return _Day(today, incomplete=True)
 
     @staticmethod
     def _read_day(raw: dict[str, object], today: int) -> _Day:
@@ -258,10 +263,19 @@ class SpendGuard:
             return _Day(today)
         day = _Day(today)
         spent = raw.get("spent_usd")
-        if isinstance(spent, int | float) and math.isfinite(spent) and spent >= 0:
-            day.spent_usd = float(spent)
-        for name, target in (("calls", day.calls), ("tokens", day.tokens),
-                             ("refused", day.refused)):
+        if (not isinstance(spent, int | float) or isinstance(spent, bool)
+                or not math.isfinite(spent) or spent < 0):
+            raise ValueError("Expected a daily spending total")
+        day.spent_usd = float(spent)
+        calls = raw.get("calls")
+        if not isinstance(calls, dict):
+            raise ValueError("Expected daily call counts")
+        for role in day.calls:
+            count = cast(dict[str, object], calls).get(role)
+            if type(count) is not int or count < 0:
+                raise ValueError("Expected a daily call count")
+            day.calls[role] = count
+        for name, target in (("tokens", day.tokens), ("refused", day.refused)):
             stored = raw.get(name)
             if isinstance(stored, dict):
                 for key in target:
@@ -282,7 +296,8 @@ class SpendGuard:
 
     def _save(self) -> None:
         path = self._path
-        if path is None:
+        # A probe or a deferred Add must not replace unknown totals with a partial day.
+        if path is None or self._day.incomplete:
             return
         day = self._day
         document = {
@@ -319,6 +334,8 @@ class SpendGuard:
 
     def _exhausted(self, day: _Day) -> bool:
         limits = self._limits()
+        if day.incomplete:
+            return limits.budget_usd is not None or limits.chat_calls is not None
         return (
             (limits.budget_usd is not None and day.spent_usd >= limits.budget_usd)
             or (limits.chat_calls is not None and day.calls["chat"] >= limits.chat_calls)
@@ -326,7 +343,7 @@ class SpendGuard:
 
     def _embeddings_spent(self, day: _Day) -> bool:
         cap = self._limits().embed_calls
-        return cap is not None and day.calls["embedding"] >= cap
+        return cap is not None and (day.incomplete or day.calls["embedding"] >= cap)
 
     def exhausted(self) -> bool:
         """Whether an Add could not finish today: the budget or either call cap is reached."""
@@ -431,6 +448,7 @@ class SpendGuard:
             return {
                 "day_utc": time.strftime("%Y-%m-%d", time.gmtime(day.day * DAY_MS / 1000)),
                 "limits": self._limits().describe(),
+                **({"totals_incomplete": True} if day.incomplete else {}),
                 "spent_usd": round(day.spent_usd, 6),
                 "unpriced_tokens": sum(sum(counts[:2]) for counts in day.unpriced.values()),
                 "calls": dict(day.calls), "tokens": dict(day.tokens),

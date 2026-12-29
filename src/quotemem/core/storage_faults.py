@@ -13,9 +13,11 @@ nothing the store then says can be trusted.
 import errno
 import sqlite3
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Final, Literal
 
 from quotemem.core.errors import QuoteMemError, StoreClosed
+from quotemem.core.platform_files import in_shell, local_path
 
 _CHAIN_LIMIT = 8
 """Causes followed from a wrapper to the driver's or the system's own error."""
@@ -83,13 +85,6 @@ UNREADABLE: Final = "SQLite cannot read it"
 Remedy = Literal["compact", "rebuild"]
 """The command that helps a person who has no sound copy of a damaged store."""
 
-_WITHOUT_A_COPY: Final[Mapping[Remedy | None, str]] = {
-    None: "",
-    "compact": ". Without one, run `quotemem compact`: it makes the indexes anew from the rows, "
-               "and leaves the file as it is where that does not help",
-    "rebuild": ". Without one, `quotemem rebuild --from <this data dir> --to <new data dir>` "
-               "stores the messages that can still be read"}
-
 
 def damage_in(connection: sqlite3.Connection) -> str | None:
     """What SQLite's check of the whole open file finds first, or None for a sound one."""
@@ -102,17 +97,28 @@ def damage_in(connection: sqlite3.Connection) -> str | None:
     return None if found == "ok" else found
 
 
-def damaged(name: str, found: str, remedy: Remedy | None = None) -> QuoteMemError:
+def damaged(database: Path, found: str, remedy: Remedy | None = None) -> QuoteMemError:
     """The refusal of a damaged database file, with what a person can do about it.
 
     Args:
-        name: The file's name.
+        database: The original database, even when checking a copy.
         found: What is damaged, in SQLite's words or `UNREADABLE`; never a stored value.
         remedy: The command that helps without a sound copy, if one does.
     """
-    return QuoteMemError(
-        "parity_mismatch", f"{name} is damaged ({found}). Put a sound copy of the data folder in "
-        f"its place{_WITHOUT_A_COPY[remedy]}")
+    message = (f"{database.name} is damaged ({found}). Put a sound copy of the data folder "
+               "in its place")
+    if remedy is not None:
+        workspace = local_path(database).absolute().parent
+        folder = in_shell(workspace.parent) if workspace.name == "workspace" else "<this data dir>"
+        if remedy == "compact":
+            message += (". Without one, copy the folder first. SQLite cannot always tell a "
+                        "damaged row from a damaged index. "
+                        f"`quotemem compact --data-dir {folder}` rebuilds indexes from the rows "
+                        "but cannot mend a row")
+        else:
+            message += (f". Without one, `quotemem rebuild --from {folder} --to <new data dir>` "
+                        "stores the messages that can still be read")
+    return QuoteMemError("parity_mismatch", message)
 
 
 def fault_of_numbers(system: int | None, database: int | None) -> StorageFault | None:

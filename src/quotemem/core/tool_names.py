@@ -81,7 +81,13 @@ def like_reserved(name: str, word: str, *, limit: int) -> bool:
     if after_reserved(name, word, limit=limit) is not None:
         return False
     said = name[:limit]
-    while (read := urllib.parse.unquote(said)) != said:
+    # Width variants and invisible characters can divide an escape at any depth.
+    while True:
+        visible = "".join(letter for letter in unicodedata.normalize("NFKC", said)
+                          if not unseen(letter))
+        read = urllib.parse.unquote(visible)
+        if read == visible:
+            break
         said = read
     if after_reserved(said, word, limit=limit) is not None:
         return True

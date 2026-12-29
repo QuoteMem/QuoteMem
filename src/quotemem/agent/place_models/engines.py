@@ -131,6 +131,8 @@ class EngineState:
     inputs: frozenset[str] = BASIC_INPUT_TYPES
     """What it takes: ``photo`` (JPEG, PNG, WebP), ``heic``, ``video``, and model files to
     import, ``glb`` (everywhere) and ``usdz``."""
+    min_glibc: str | None = None
+    """The required version when this Linux cannot run the engine."""
 
     @property
     def ready(self) -> bool:
@@ -145,6 +147,7 @@ class EngineState:
             "received_bytes": self.received_bytes, "bytes_per_second": self.bytes_per_second,
             "retry_in": self.retry_in}
         return {"id": self.id, "state": self.state, "reason": self.reason,
+                **({"min_glibc": self.min_glibc} if self.min_glibc else {}),
                 "percent": self.percent, "download": download, "inputs": sorted(self.inputs),
                 "memory_bytes": self.memory_bytes, "min_memory_bytes": self.min_memory_bytes}
 

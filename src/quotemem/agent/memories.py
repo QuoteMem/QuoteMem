@@ -163,7 +163,7 @@ class _OfflinePages:
         self.store, self.bind, self.data_dir = store, bind, data_dir
         self.roots: dict[str, Any] = {}
 
-    def user_of(self, name: str) -> str:
+    def user_of(self, name: str) -> str | None:
         return offline_user(self.store, self.bind, MemoryListRequestV1(user_id=name).user_id)
 
     def __call__(self, request: MemoryListRequestV1) -> MemoryListV1:
@@ -543,6 +543,7 @@ def write_private(path: Path, content: str | bytes) -> None:
 def list_memories(
     data_dir: Path, *, url: str, user_id: str, status: str, limit: int | None,
     environment: Mapping[str, str], transport: httpx.BaseTransport | None = None,
+    warn: Callable[[str], None] | None = None,
 ) -> tuple[MemoryListV1, str]:
     """The listing from the running service, else from the stopped store; and its source.
 
@@ -578,6 +579,7 @@ def list_memories(
         verify_listener,
     )
     from quotemem.agent.privacy import Privacy
+    from quotemem.agent.settings import TOKEN_HELP
 
     local = is_local(url)
     try:
@@ -589,9 +591,8 @@ def list_memories(
             raise
         if service_answers(url, transport=transport):
             raise QuoteMemError("authentication_failed", f"A service answers at {url}, but no "
-                                "token for it was found: set QUOTEMEM_TOKEN_FILE to a file "
-                                "holding its token, or pass its --data-dir (or set "
-                                "QUOTEMEM_DATA_DIR)") from None
+                                "token for it was found. Pass its --data-dir (or set "
+                                f"QUOTEMEM_DATA_DIR). {TOKEN_HELP}") from None
         token = None
     refused: QuoteMemError | None = None
     target: str | None = None
@@ -640,8 +641,12 @@ def list_memories(
             if refused is not None and error.code in {"workspace_locked", "reference_missing"}:
                 raise refused from None
             raise
-        user_id = page.user_of(user_id)
+        resolved = page.user_of(user_id)
+        user_id = resolved or user_id
         listed = collect(page, user_id=user_id, status=status, limit=limit)
+        if resolved is None and warn is not None and not listed.memories:
+            warn("The stopped store could not match this name. Use --user with the exact "
+                 "registered name, or start the service to use its aliases.")
         return (as_served(listed, Privacy.of_folder(data_dir, environment), user_id),
                 "store" if refused is None else "store_not_served")
 
@@ -656,7 +661,8 @@ def run_memories(
     if limit is not None and limit < 1:
         raise QuoteMemError("invalid_request", "--limit must be at least 1")
     document, source = list_memories(data_dir, url=url, user_id=user_id, status=status,
-                                     limit=limit, environment=environment)
+                                     limit=limit, environment=environment,
+                                     warn=None if as_json or html_path is not None else print)
     origin: dict[str, str] = ({"kind": "service", "url": url} if source == "service"
                               else {"kind": "store", "data_dir": str(data_dir.expanduser())})
     why = (f"no service answers at {printable(url)}" if source == "store"

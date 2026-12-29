@@ -831,7 +831,7 @@ def _pause(error: ProviderError) -> None:
 
 def _beside[T, R, N](
     call: Callable[[], T], read: Callable[[], R] | None, name: Callable[[], N] | None,
-    checkpoint: Callable[[T], None] | None,
+    checkpoint: Callable[[T, N | None], None] | None,
 ) -> tuple[T, R | None, N | None]:
     """Run ``call`` and, at the same time in copies of the current context, ``read`` and ``name``;
     None is not run.
@@ -848,7 +848,9 @@ def _beside[T, R, N](
                 task for task in (reading, naming) if task is not None and not task.done()
             ]
             if pending and wait(pending, timeout=_CHECKPOINT_SECONDS).not_done:
-                checkpoint(called)
+                answered = (naming is not None and naming.done() and not naming.cancelled()
+                            and naming.exception() is None)
+                checkpoint(called, naming.result() if naming is not None and answered else None)
     return (called, reading.result() if reading else None, naming.result() if naming else None)
 
 
@@ -1020,15 +1022,20 @@ def extract(
 
     staged = waiting is not None
 
-    def checkpoint(answer: InferenceResult) -> None:
-        """Keep one sanitized answer under this call's input and privacy epochs."""
+    def checkpoint(answer: InferenceResult, names: PlainNames | None) -> None:
+        """Keep the sanitized extraction and any finished name readings together."""
         nonlocal staged
         if replies is not None and not staged:
+            if names is not None and isinstance(answer.output, ExtractOutputV12):
+                output = answer.output.model_copy(update={"plain_names": names.record})
+                answer = answer.model_copy(update={"output": output})
             replies.defer(binding, request, call, answer)
             staged = True
 
     asked = question(context) if agent_release(policy) else None
     prior_names = previous.reply.plain_names if previous else None
+    if waiting is not None and isinstance(waiting.output, ExtractOutputV12):
+        prior_names = waiting.output.plain_names or prior_names
     naming = partial(name, asked, bind, prior_names) if asked and bind else None
     result, parsed, named = _beside(
         infer if waiting is None else lambda: waiting,
@@ -1062,7 +1069,7 @@ def extract(
                 if source.fresh and source.attribution.authenticated_self
                 and source.readable_texts())
         ):
-            checkpoint(result)
+            checkpoint(result, named)
             unread(heard.failure())
         context = replace(context, request_parses=support_readings(context, readings, store))
     output = split_proposals(

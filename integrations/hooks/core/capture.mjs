@@ -148,6 +148,7 @@ export function recordTurn(settings, state, { users = [], assistant = null, turn
   const said = users.filter((u) => (answered ? String(u.text ?? '').trim().length > 0 : !isTrivial(u.text)))
     .map((u) => {
       const message = wireMessage(settings, 'user', u.text, u.time, label);
+      if (message && u.afterWrite) message.afterWrite = u.afterWrite;
       return message && u.forgetTurnKey && message.content === u.text
         ? { ...message, forget_turn_key: u.forgetTurnKey } : message;
     }).filter(Boolean);
@@ -195,7 +196,9 @@ export function buildJobs(settings, sessionId, firstTurn, lastTurn, messages, no
   return chunks.map((taken, index) => {
     // A message captured as written carries `kept` on disk only.
     const verbatim = taken.some((message) => message.kept === true);
-    const chunk = verbatim ? taken.map((message) => Object.fromEntries(Object.entries(message).filter(([name]) => name !== 'kept'))) : taken;
+    const prompts = taken.filter(m => m.role === 'user');
+    const afterWrite = !untimed && prompts.length === 1 && prompts[0].afterWrite;
+    const chunk = taken.map(({ kept, afterWrite, ...message }) => message);
     const part = chunks.length > 1 ? `:p${index + 1}` : '';
     const key = messageHash(settings,
       untimed ? chunk.map(({ role, content }) => [role, content]) : chunk);
@@ -207,6 +210,7 @@ export function buildJobs(settings, sessionId, firstTurn, lastTurn, messages, no
       url: settings.url, store: settings.store,
       // Captured as written for a service that keeps privacy data: sent saying so.
       ...(verbatim || declared ? { secrets: 'kept' } : {}),
+      ...(afterWrite ? { afterWrite } : {}),
       created: now,
       attempts: 0,
       nextAt: 0,

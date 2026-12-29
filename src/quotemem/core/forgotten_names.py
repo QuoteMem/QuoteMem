@@ -39,7 +39,7 @@ from dataclasses import dataclass
 from typing import Final
 
 from quotemem.core.entities import USER, QuoteSpanV1
-from quotemem.core.forget_match import name_forms, subject_description, tied_name
+from quotemem.core.forget_match import HONORIFIC, name_forms, subject_description, tied_name
 from quotemem.core.forget_match import ties as tie_words
 from quotemem.core.name_forms import name_located
 from quotemem.core.privacy import naming_value
@@ -424,8 +424,10 @@ def still_said[Bearer: (str, str | None)](
             continue
         if any(_reads_as_name(statement[a:b]) for a, b in occurrences(name, statement)):
             return True
-        # A common word can name the same subject between its role and its predicate.
-        if (role and subject == bearer and subject_description(statement, name) == role
+        # Both a naming and an activity can identify a common word by its bearer's role.
+        if role and subject == bearer and (
+                tied_name(statement) == (role, name)
+                or subject_description(statement, name) == role
                 and statement.partition(f" {name} ")[2][:1].islower()):
             return True
     return False
@@ -619,6 +621,15 @@ def ties(statement: str, name: ForgottenName) -> bool:
     return bool(_apposed(statement, name))
 
 
+def _untitled(statement: str, name: ForgottenName) -> str:
+    """Drop a title only where the name itself will be replaced."""
+    if ". " not in statement:
+        return statement
+    starts = {start for start, _ in occurrences(name.name, statement)}
+    return re.sub(rf"(?<![\w.-]){HONORIFIC}", lambda match: (
+        "" if match.end() in starts else match[0]), statement)
+
+
 def reword(statement: str, name: ForgottenName, tie: str, *,
            read_as_tie: bool = False, who: Sequence[str] = ()) -> str | None:
     """``statement`` with ``name`` in no form: a noun phrase beside the name naming its sort
@@ -648,8 +659,8 @@ def reword(statement: str, name: ForgottenName, tie: str, *,
     def kept(phrase: str) -> str:
         return tie if read_as_tie and head not in phrase.casefold().split() else phrase
 
-    text = statement
-    for start, end, phrase in reversed(_apposed(statement, name, who)):
+    text = _untitled(statement, name)
+    for start, end, phrase in reversed(_apposed(text, name, who)):
         text = text[:start] + kept(phrase) + text[end:]
     if read_as_tie:
         for match in reversed(list(re.finditer(
@@ -678,7 +689,7 @@ def untie(statement: str, name: ForgottenName, kind: Kind) -> str | None:
     user's cat") give way to `NEUTRAL` ("The user took the user's cat bob to the vet
     yesterday." -> "The user took someone to the vet yesterday."). None as `reword`'s, and
     when a word for the bearer's sort is left."""
-    text = statement
+    text = _untitled(statement, name)
     for start, end, _phrase in reversed(_apposed(text, name)):
         text = text[:start] + NEUTRAL + text[end:]
     phrases: list[tuple[int, int]] = []

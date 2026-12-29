@@ -139,6 +139,11 @@ export function createFeet(figure) {
   const knee = ({ upper, lower }, d) => acos(clamp((d * d - upper * upper - lower * lower) / (2 * upper * lower), -1, 1));
   // (where a wall begins, or the ground is not known yet, it is as high as under the body)
   const ground = (o, y, floor) => { const h = floor ? floor(o.x, o.z) : y; return abs(h - y) < 0.35 ? h : y; };
+  // Height of the pivot when the lower end of the tilted sole touches the street.
+  function support(f, pivot, at, s) {
+    return max(ground(f.ball, at.y, at.surface) - (f.b.ball.y - pivot.y) * s,
+      ground(f.heel, at.y, at.surface) - (f.b.heel.y - pivot.y) * s);
+  }
   // ball and heel as they are drawn, turned round `pivot` (cm from the figure's origin → m), and the ground under them
   function put(f, pivot, at, floor) {
     const s = person.scale.x; const a = cos(f.twist); const b = sin(f.twist); const c = cos(at.yaw); const n = sin(at.yaw);
@@ -147,6 +152,7 @@ export function createFeet(figure) {
       const u = (pivot.x + x * a + z * b) * s + f.x; const w = (pivot.z - x * b + z * a) * s + f.z;
       f[k].x = at.x + u * c + w * n; f[k].z = at.z - u * n + w * c;
     }
+    if (at.surface) { return support(f, pivot, at, s); }
     if (at.slope) {
       const point = pivot === f.b.ball ? f.ball : f.heel;
       return at.y + at.slope.x * (point.x - at.x) + at.slope.z * (point.z - at.z);
@@ -183,8 +189,8 @@ export function createFeet(figure) {
       const recorded = pivot.y;
       const tip = min(0, b.ball.y + (b.ball.y - b.heel.y) / 3 - recorded);
       if (tilted) {
-        // Turn the shoe with the street, preserving its recorded lift off that street.
-        q.setFromUnitVectors(UP, v.set(-dx, 1, -dz).normalize());
+        // Bend turns the planted shoe about vertical. Tilt in the shoe's frame.
+        q.setFromUnitVectors(UP, v.set(-dx, 1, -dz).applyAxisAngle(UP, -f.twist).normalize());
         b.qFoot.premultiply(q);
         b.ball.sub(b.ankle).applyQuaternion(q).add(b.ankle);
         b.heel.sub(b.ankle).applyQuaternion(q).add(b.ankle);
@@ -250,9 +256,14 @@ export function createFeet(figure) {
         const length = span + rise * rise, dot = span + rise * (f.to.y - v.y);
         const left = dot * dot - length * (far * far - f.size * f.size);
         const less = length ? clamp((dot - sqrt(max(0, left))) / length, 0, 1) : 0;
-        f.to.y -= rise * less; x *= less; z *= less;
+        x *= less; z *= less;
         f.to.x -= x; f.to.z -= z; x *= s; z *= s; f.x -= x; f.z -= z; f.rolls = !less;
         for (const o of [f.ball, f.heel]) { o.x -= x * c + z * n; o.z -= z * c - x * n; }
+        if (less && at.surface) {
+          const y = support(f, pivot, at, s);
+          f.to.y += (y - f.level) / s;
+          f.level = y;
+        } else { f.to.y -= rise * less; }
       }
       if (f.rolls) {
         spot.copy(b.ball).sub(b.ankle).applyAxisAngle(UP, f.twist); aim.copy(f.to).add(spot); spot.negate(); v.sub(aim); // from the ball

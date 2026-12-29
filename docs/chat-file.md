@@ -10,7 +10,9 @@ For **ChatGPT** and **Claude**, choose the ZIP or its `conversations` files.
 Check the preview. QuoteMem recognizes these exports from public examples.
 It skips hidden ChatGPT messages and tool calls and strips citation marks
 when it recognizes them. The examples come from the visible branches.
-When Claude's plain text is empty, QuoteMem reads the visible text blocks.
+A ChatGPT message can mix plain text with typed parts. Only visible writing
+from those parts is included. QuoteMem also reads Claude's visible text
+blocks when the plain text is empty or absent throughout the export.
 These checks use public and invented examples. If the export format changes,
 check the fields in the preview.
 
@@ -118,7 +120,9 @@ something does not ask QuoteMem to forget it.
 Check the examples and use the name with its mark. The mark comes from the person's
 ID when available. Otherwise it comes from their first message and its time
 and can change if a later file starts elsewhere. A file with only one of them shows `Alex`
-alone and accepts the marked name too. Check who it is.
+alone and accepts the marked name too. Check who it is. If the same chat
+already has the matching mark for that speaker ID and name, new messages
+keep it.
 
 **Importing part of a chat.** QuoteMem recognizes the chat by its ID and each speaker by their
 ID and name. If a speaker changes names, messages the dataset already holds can identify them.
@@ -167,6 +171,10 @@ Separate fields with commas, semicolons or tabs. Quote a field containing a sepa
 line break and double any quotation marks inside it. Each row is read as a message, with
 the same questions as for JSON. For a GBK export use `--encoding gbk`.
 
+A single small JSON object can also contain a table as a string. If there
+is just one table and no other lists or objects, the preview can show its
+rows and ask you to confirm the text field.
+
 If the first row looks like a message, QuoteMem calls the columns `column1`,
 `column2` and so on. It looks for a column of numbers or dates that starts
 with a digit even in the first row. If it finds no numeric column, it looks
@@ -210,6 +218,17 @@ of two or more per name. For a shorter list or table, the import page can
 show the messages and offer fields to confirm. You can also name them yourself,
 for example `quotemem import chat.json --dry-run --speaker role --text content`.
 
+Two columns may start out identical. If they differ later in the file,
+the preview can ask which one holds the text, speaker, time or conversation.
+If each record contains a list of strings, check the message boundaries.
+For a field called `lines`, use `--text lines` for one message per record
+or `--text 'lines[]'` for one message per item. Each item keeps the
+speaker and time of its record.
+
+If every answer is the same, it can look like a label. Check which field
+holds the reply. For example, `--text prompt --answer reply` reads each
+record as a question and an answer.
+
 If messages keep their text in different fields, choose the combination
 in the preview. For example, `--text 'body.plain{or}body.reply{or}caption'`
 reads the first of those fields with text in each message. You can try one
@@ -234,9 +253,10 @@ computer's clock. The import skips future turns. These formats are supported.
 Times without a time zone use this computer's local time. Check the preview
 for dates it could not read. A number like `21.13` or a time like `9.13 PM`
 on its own does not give a date. The preview checks how values change,
-including across midnight. It can flag short sequences of two-digit hours
-and minutes. Section numbers that restart or count toward a fixed total
-can be recognized even with gaps. Use `--time none` to ignore a field.
+including across midnight. A weekday or a leading zero can help identify
+a slow clock. Short columns of unpadded numbers can look like prices or
+section numbers. Check the time field before importing. Use `--time none`
+to ignore a field.
 
 For a message without a time, QuoteMem uses
 the previous time, or the first known time for messages at the beginning.

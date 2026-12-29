@@ -1474,7 +1474,7 @@ def complete(
     agreed = {_place(unit) for unit in fresh}
     voted = {key for keys in led.values() if agreed.isdisjoint(keys) for key in keys
              }.difference(speculative)
-    shown_near = set[_Near](chain(judged, close.refused))
+    shown_near = _apart(chain(judged, close.refused), set(unread))
     checked = shown_near | _apart(_near_leads(voted), shown_near)
     # No vote linked these places to the request. Report the gap without naming them.
     unseen = _apart((*past, *beyond, *_near_leads((*ended, *speculative))), checked.union(
@@ -1509,10 +1509,15 @@ def complete(
         batch.append((unit, Effect(effect_key(unit), change.now, change.after)))
     vote(batch)
 
-    if not search and changed:
-        search = _filtered(messages, (*cited, *unread, *unread_spans), chain(
-            judged, planned,
-            (s for unit in reviewed for s in unit.sources)))
+    if changed:
+        # A page stop and a word filter can skip different parts of the same request.
+        counted = (s for s in unseen if not isinstance(s, str))
+        filtered = _filtered(messages, (*cited, *unread, *unread_spans, *counted), chain(
+            judged, planned, (s for unit in reviewed for s in unit.sources)))
+        if search is None:
+            search = filtered
+        elif filtered:
+            search = search.model_copy(update={"remaining": search.remaining + filtered.remaining})
 
     # Refusing a cut leaves the copied value readable. The receipt checks
     # the actual bytes again after all approved changes have been applied.

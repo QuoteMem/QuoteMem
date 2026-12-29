@@ -62,3 +62,18 @@ test('the offset is part of the batch, and untimed ids still come from the words
   const words = (zone) => inZone(zone, () => buildJobs(settings, 'test:z', 1, 1, [wireMessage(settings, 'user', 'I fly tomorrow.', SAID)], 0, { untimed: true })[0].request_id);
   assert.equal(words('Asia/Shanghai'), words('UTC'));
 });
+
+test('a witnessed write does not identify a batch or order another prompt', () => {
+  const note = wireMessage(settings, 'user', 'Ich wohne in Bern.', SAID);
+  const afterWrite = [SAID + 200, SAID - 10, 'signature'];
+  const watched = { ...note, afterWrite };
+  const batch = (messages, untimed = false) =>
+    buildJobs(settings, 'test:z', 1, 1, messages, 0, { untimed })[0];
+  const plain = batch([note]);
+  const ordered = batch([watched]);
+  assert.equal(ordered.request_id, plain.request_id);
+  assert.deepEqual(ordered.body, plain.body);
+  assert.deepEqual(ordered.afterWrite, afterWrite);
+  assert.deepEqual(batch([watched, note]), batch([note, note]));
+  assert.deepEqual(batch([watched], true), batch([note], true));
+});

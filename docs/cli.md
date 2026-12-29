@@ -103,7 +103,9 @@ quotemem memories --html memories.html      # one read-only page with a search b
   you name a dataset or run in [multi-user mode](service.md#which-user).
   A stopped store first looks for the exact name you give. If it finds none
   and the last service recorded one main user, the same aliases and dataset
-  spellings work as when it was running. Otherwise use the exact name.
+  spellings work as when it was running. If the stopped store cannot
+  match the name, the text listing says so. Use the exact name with
+  `--user` or start the service to use its aliases.
 - It changes nothing. It asks the running service, or reads the data folder of a
   stopped one ([Reaching the service](#reaching-the-service)), where a quote
   names only the speaker's role. It refuses while another process holds
@@ -333,7 +335,10 @@ It never invents a model from a single picture.
   This needs a 64-bit Intel or AMD processor and at least 4 GB of memory.
   Windows also needs the Microsoft Visual C++ Redistributable (x64).
   Linux needs glibc 2.38 or later, as in Ubuntu 24.04, Debian 13 or
-  Fedora 39 and newer. The download is the pycolmap wheel from the
+  Fedora 39 and newer. If the engine needs a newer glibc, the page gives
+  the minimum version. To use fewer threads, set `OMP_NUM_THREADS` before
+  starting the service. A failed OpenMVS step retries once with half as
+  many threads, down to one. The download is the pycolmap wheel from the
   Python Package Index and the OpenMVS 2.4.0 release from GitHub: about
   46 MB on Windows and 204 MB on Linux. The COLMAP release archive is
   not needed. The wheel also comes from PyPI mirrors (Aliyun, Tsinghua,
@@ -663,6 +668,10 @@ Other `place` commands work directly in the data folder.
   then the file that `QUOTEMEM_TOKEN_FILE` names. For a service on this
   computer only, it is then `<data-dir>/token` (`--data-dir`, else
   `QUOTEMEM_DATA_DIR`).
+  When you name a second folder, the command leaves the first folder's
+  credentials alone. If the second service uses a token from `service.env`,
+  set `QUOTEMEM_TOKEN` in the environment or point `QUOTEMEM_TOKEN_FILE`
+  at a private file containing only that service's token.
 - For the default token file, the host must normally be `localhost`,
   `127.0.0.1` or `[::1]`. The local commands `settings` and `remove-kept`
   can also use that file for another address of this computer.

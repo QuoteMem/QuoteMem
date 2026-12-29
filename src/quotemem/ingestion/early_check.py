@@ -21,7 +21,8 @@ An Add is not checked at all (`check_input`) when the user forgot more than 16 s
 participant, more than two user messages, a user message over 4,000 characters, more than 24
 marked terms or a term over 64 characters, or when the messages read with it are over 6,000
 characters (``bounds``); and, under PII scrubbing, when a statement and a message read with it
-both hold an email address or a phone number (``pii``).
+both hold an email address or a phone number (``pii``). A user message identical to a
+forgotten statement counts as a touch without a call.
 
 Nothing of a check is stored, cached on disk or logged with content: the forgotten statements
 live in one check's requests only, the replies are numbers and true or false values, and a
@@ -225,6 +226,8 @@ def check_input(
     if scrub and any(pii(statement) for statement in statements) and any(
             pii(text) for _, text in (*context, *batch)):
         return "pii"
+    if any(batch[index][1].strip() in statements for index in judged):
+        return "touch"
     return CheckInput(run_id, tuple(statements), tuple(batch), judged, tuple(context), terms)
 
 

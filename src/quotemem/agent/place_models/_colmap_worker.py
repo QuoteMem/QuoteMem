@@ -27,7 +27,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -84,7 +84,8 @@ class _Stopped(Exception):
 
 
 def _tool(binary: Path, args: Sequence[str], step: str, cwd: Path,
-          marker: bytes = b"", expected: int = 0) -> None:
+          environment: Mapping[str, str], threads: int, marker: bytes = b"",
+          expected: int = 0) -> None:
     """Run one OpenMVS program; count ``marker`` lines of its log as progress.
 
     OpenMVS prints nothing to a redirected stdout. It writes ``<Tool>-<time>.log`` into its
@@ -98,7 +99,9 @@ def _tool(binary: Path, args: Sequence[str], step: str, cwd: Path,
     before = set(cwd.glob(pattern))
     with _child_lock:
         _child = subprocess.Popen(
-            [str(binary), *args], cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            [str(binary), *args, "--max-threads", str(threads)], cwd=cwd,
+            env={**environment, "OMP_NUM_THREADS": str(threads)},
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL, close_fds=True, preexec_fn=_START_HOOK,
         )
         process = _child
@@ -138,7 +141,8 @@ def _tool(binary: Path, args: Sequence[str], step: str, cwd: Path,
 
 
 def _retrying(binary: Path, args: Sequence[str], step: str, cwd: Path,
-              marker: bytes = b"", expected: int = 0) -> None:
+              environment: Mapping[str, str], threads: int, marker: bytes = b"",
+              expected: int = 0) -> None:
     """Run a tool; after a failure run it once more, on half the threads.
 
     A step can fail for a passing reason the log cannot name reliably (memory, or a file
@@ -147,20 +151,12 @@ def _retrying(binary: Path, args: Sequence[str], step: str, cwd: Path,
     raises `_Stopped` for it. The first attempt is reported in a ``retry`` event.
     """
     try:
-        _tool(binary, args, step, cwd, marker, expected)
+        _tool(binary, args, step, cwd, environment, threads, marker, expected)
     except _ToolFailed as failure:
         _emit(event="retry", step=step, tool=failure.tool, exit=failure.exit_code,
               log=failure.tail)
         time.sleep(2.0)
-        _tool(binary, _fewer_threads(args), step, cwd, marker, expected)
-
-
-def _fewer_threads(args: Sequence[str]) -> list[str]:
-    out = list(args)
-    if "--max-threads" in out:
-        at = out.index("--max-threads") + 1
-        out[at] = str(max(1, int(out[at]) // 2))
-    return out
+        _tool(binary, args, step, cwd, environment, max(1, threads // 2), marker, expected)
 
 
 def _orient(np: Any, pycolmap: Any, rec: Any) -> None:
@@ -283,31 +279,33 @@ def _colmap(pycolmap: Any, np: Any, plan: dict[str, Any], token: Any,
     return dense, registered
 
 
-def _openmvs(tools: Path, dense: Path, plan: dict[str, Any], registered: int) -> Path:
-    detail, threads = plan["detail"], str(plan["threads"])
-    common = ["--max-threads", threads, "-w", str(dense), "-v", "2"]
+def _openmvs(tools: Path, dense: Path, plan: dict[str, Any], registered: int,
+             environment: Mapping[str, str]) -> Path:
+    detail, threads = plan["detail"], plan["threads"]
+    common = ["-w", str(dense), "-v", "2"]
     _retrying(tools / f"InterfaceCOLMAP{_EXE}",
           ["-i", str(dense), "-o", "scene.mvs", "--image-folder", str(dense / "images"),
-           *common], "interface", dense)
+           *common], "interface", dense, environment, threads)
     _retrying(tools / f"DensifyPointCloud{_EXE}",
           ["-i", "scene.mvs", "-o", "scene_dense.mvs", "--resolution-level", "0",
            "--max-resolution", str(detail["dense_size"]), "--number-views", "5",
            "--tower-mode", "0", "--remove-dmaps", "1", *common], "densify", dense,
-          b"Depth-map for image", 3 * registered)  # Three passes per photo.
+          environment, threads, b"Depth-map for image", 3 * registered)  # Three passes per photo.
     _retrying(tools / f"ReconstructMesh{_EXE}",
           ["-i", "scene_dense.mvs", "-o", "scene_mesh.mvs",
-           "--target-face-num", str(detail["faces"]), *common], "mesh", dense)
+           "--target-face-num", str(detail["faces"]), *common], "mesh", dense, environment, threads)
     mesh = "scene_mesh.ply"
     if detail["refine"]:
         _retrying(tools / f"RefineMesh{_EXE}",
               ["-i", "scene_dense.mvs", "-m", mesh, "-o", "scene_refined.mvs",
-               "--resolution-level", "1", "--max-face-area", "16", *common], "refine", dense)
+               "--resolution-level", "1", "--max-face-area", "16", *common], "refine", dense,
+              environment, threads)
         mesh = "scene_refined.ply"
     _retrying(tools / f"TextureMesh{_EXE}",
           ["-i", "scene_dense.mvs", "-m", mesh, "-o", "model.glb", "--export-type", "glb",
            "--max-texture-size", str(detail["texture_size"]), "--resolution-level",
            str(detail["texture_level"]), "--decimate", "1", "--global-seam-leveling", "0",
-           "--local-seam-leveling", "0", *common], "texture", dense)
+           "--local-seam-leveling", "0", *common], "texture", dense, environment, threads)
     return dense / "model.glb"
 
 
@@ -327,7 +325,7 @@ def _colmap_log(plan: dict[str, Any]) -> list[str]:
     return [line for line in lines if line.strip()][-_TAIL:]
 
 
-def main(plan_path: str) -> int:
+def main(plan_path: str, environment: Mapping[str, str]) -> int:
     plan = json.loads(Path(plan_path).read_text(encoding="utf-8"))
     # COLMAP logs to stderr; keep it in the work folder for a failure's last lines.
     errors = os.open(Path(plan["work"]) / "colmap.log", os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
@@ -357,7 +355,7 @@ def main(plan_path: str) -> int:
             _emit(event="failed", code=_MATCHING, stage="matching", registered=registered,
                   photos=len(plan["names"]), log=_colmap_log(plan))
             return 0
-        mesh = _openmvs(Path(plan["openmvs"]), dense, plan, registered)
+        mesh = _openmvs(Path(plan["openmvs"]), dense, plan, registered, environment)
     except _Stopped:
         return 3
     except _ToolFailed as failure:
@@ -373,6 +371,6 @@ def main(plan_path: str) -> int:
 
 
 if __name__ == "__main__":
-    status = main(sys.argv[1])
+    status = main(sys.argv[1], os.environ.copy())
     sys.stdout.flush()
     os._exit(status)  # Skip interpreter teardown: the stdin watcher thread is still reading.

@@ -39,6 +39,7 @@ whose characters stay are counted for the person (``inside``).
 from __future__ import annotations
 
 import json
+import mmap
 import sqlite3
 import threading
 import time
@@ -245,6 +246,10 @@ class _Wanted(NamedTuple):
     """Forms that can also occur inside longer words or numbers."""
     identities: frozenset[str]
     """Values in client ids. Only the service's own receipts can account for these."""
+
+    def in_entry(self, data: mmap.mmap, raw: bytes, at: int) -> bool:
+        """Only live entries can explain fragments of longer words and numbers."""
+        return raw not in self.words or kept_bytes.word_at(data, raw, at)
 
 
 @dataclass(slots=True)
@@ -895,10 +900,10 @@ class PrivacyRemoval:
         def records(path: Path) -> bool:
             return path.is_relative_to(logs) or path == self.folder / CLIENTS_FILE
 
+        database = self.workspace / "memory.db"
+
         def words(path: Path) -> Collection[bytes]:
-            # The first pass covers even fragments on old pages. After a rewrite only
-            # entries remain, including arbitrary runs of digits in their identifiers.
-            if (rewritten or path.is_relative_to(logs)
+            if ((rewritten and path != database) or path.is_relative_to(logs)
                     or path.relative_to(self.folder) in _RECEIPTS):
                 return wanted.words
             return ()
@@ -909,10 +914,11 @@ class PrivacyRemoval:
                                          records=records)
         for path in shipped_module_files(self.workspace, set(found)):
             del found[path]
-        for path, tables in ((self.workspace / "memory.db", DECLARATIONS),
+        for path, tables in ((database, DECLARATIONS),
                              (self.workspace / "hb-system.db", {"sys_registry_state"})):
             if hits := found.get(path):
-                found[path] = outside_rows(path, hits, declarations=tables)
+                found[path] = outside_rows(path, hits, declarations=tables,
+                                           matches=wanted.in_entry if rewritten else None)
         return read, {path: {wanted.texts[hit] for hit in hits}
                       for path, hits in found.items() if hits}
 
@@ -955,11 +961,11 @@ class PrivacyRemoval:
         search.inside |= held & said & wanted.values
         if held - said:
             return [{"kind": "old_part"}]
+        # Writes can move an entry again during checkpointing.
+        raw = {form for form, value in wanted.texts.items() if value in held}
+        if outside_rows(self.workspace / "memory.db", raw):
+            return [{"kind": "old_part"}]
         if not rewritten:
-            # A surviving entry cannot account for a second copy on an unused page.
-            raw = {form for form, value in wanted.texts.items() if value in held}
-            if outside_rows(self.workspace / "memory.db", raw):
-                return [{"kind": "old_part"}]
             search.checked |= held & wanted.values
         return []
 
@@ -986,8 +992,7 @@ class PrivacyRemoval:
                     if not hits:
                         continue
                     if path == register and not outside_rows(
-                            path, hits, declarations=(), matches=lambda data, raw, at:
-                            raw not in wanted.words or kept_bytes.word_at(data, raw, at)):
+                            path, hits, declarations=(), matches=wanted.in_entry):
                         continue
                 raise _Left([{"kind": "file", "file": path.name}])
             except FileNotFoundError:

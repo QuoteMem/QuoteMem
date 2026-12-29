@@ -208,10 +208,6 @@ if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_forget_after_fork)
 
 
-def _as_row_dict(row: Any) -> Dict[str, Any]:
-    return dict(row._mapping) if hasattr(row, "_mapping") else dict(row)
-
-
 class _ResponseIter:
     def __init__(self, response: "SQLResponse") -> None:
         self.response = response
@@ -655,7 +651,7 @@ class SQLResponse:
         if self._row_iter is None:
             return _DONE
         try:
-            row = _as_row_dict(next(self._row_iter))
+            row = dict(next(self._row_iter))  # from_cursor iterates result.mappings()
             self._rows.append(row)
             return row
         except StopIteration:

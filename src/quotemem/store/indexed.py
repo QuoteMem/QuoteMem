@@ -3341,13 +3341,9 @@ class IndexedReader:
             )
             response = database.orm_execute(selected, readonly=True)
             try:
-                if evidence_image is not None or physical:
-                    # Only this reader owns the response. Its iterator returns fresh
-                    # dictionaries, so avoid deepcopy of every vector coordinate.
-                    response.cache()
-                    raw = [row for row in response]
-                else:
-                    raw = response.to_dicts()
+                # Only this reader owns the result. Iteration returns fresh dictionaries.
+                response.cache()
+                raw = [row for row in response]
             finally:
                 response.close()
             del response

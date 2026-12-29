@@ -71,6 +71,7 @@ class PrivacyCleanup:
         publisher: Its sole runtime RecallSnapshot owner.
         clock: Trusted current time in integer milliseconds.
         checkpoint: Optional crash observer; never a provider or scheduler.
+        check: The caller's lifetime check after each commit and its privacy barrier.
         tombstone_indexes: The Add owners' loaded TombstoneIndexes of the scope;
             the shared quiescence closes those an erase batch made stale.
     """
@@ -82,10 +83,12 @@ class PrivacyCleanup:
         *,
         clock: Callable[[], int],
         checkpoint: Callable[[str], None] | None = None,
+        check: Callable[[], None] = lambda: None,
         tombstone_indexes: Iterable[TombstoneIndex] = (),
     ) -> None:
         self.writer, self.publisher = writer, publisher
         self.clock, self.checkpoint = clock, checkpoint
+        self._check = check
         self.tombstone_indexes = tuple(tombstone_indexes)
 
     def _turn(self, scope_id: str) -> AbstractContextManager[None]:
@@ -421,6 +424,7 @@ class PrivacyCleanup:
                 writer, self.publisher, scope, barrier=barrier,
                 tombstone_indexes=self.tombstone_indexes,
             )
+            self._check()
         if not applied:
             privacy_quiescence(
                 writer, self.publisher, scope, barrier=barrier,

@@ -3,8 +3,20 @@
 const SECTOR = Math.tan(Math.PI / 8);
 const axis = (x, y) => Math.abs(x) > Math.abs(y) * SECTOR ? Math.sign(x) : 0;
 
+/* A key by its place on the board, so that a layout keeps the shape of WASD. Remote
+   desktops and on-screen keyboards may send a letter without its place. */
+const position = code => code === "Unidentified" ? "" : code;
+export function placeOf({ code, key }) {
+  if (key === " ") { return "Space"; }
+  if (key === "Escape") { return key; }
+  if (position(code)) { return code; }
+  const typed = key.normalize("NFKC");
+  return /^[a-z]$/i.test(typed) ? "Key" + typed.toUpperCase() : typed;
+}
+const TYPED_MS = 250; // a character arrives pressed and released at once: held until its repeat
+
 export function walkInput(surface, { stick, knob, fast, brake, jump }, look) {
-  const keys = new Set();
+  const keys = new Map(); // a place on the board → until when it is held
   const hands = new Map();
   const taps = new Map();
   let x = 0, y = 0, queued = false;
@@ -88,10 +100,16 @@ export function walkInput(surface, { stick, knob, fast, brake, jump }, look) {
     surface.addEventListener(event, end);
   }
 
-  const held = (a, b) => Number(keys.has(a) || keys.has(b));
+  function press(ev) { keys.set(placeOf(ev), Infinity); }
+  function lift(ev) {
+    const place = placeOf(ev);
+    if (position(ev.code)) { keys.delete(place); }
+    else if (keys.has(place)) { keys.set(place, performance.now() + TYPED_MS); }
+  }
+  const held = (...places) => Number(places.some(p => keys.get(p) > performance.now()));
   const combine = (a, b) => Math.sign(a + b);
   return {
-    keys, leap,
+    press, lift, leap,
     takeJump() { const pressed = queued; queued = false; return pressed; },
     get looking() { return hands.has(surface); },
     get across() {
@@ -101,7 +119,7 @@ export function walkInput(surface, { stick, knob, fast, brake, jump }, look) {
       if (hands.has(brake)) { return 0; }
       return combine(y, held("KeyW", "ArrowUp") - held("KeyS", "ArrowDown"));
     },
-    get brisk() { return hands.has(fast) || held("ShiftLeft", "ShiftRight"); },
+    get brisk() { return hands.has(fast) || held("Shift", "ShiftLeft", "ShiftRight"); },
     clear() {
       queued = false;
       keys.clear();

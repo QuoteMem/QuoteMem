@@ -474,11 +474,6 @@ class StatementKept(StatementForgetBase):
                 settled.append(divided(answers.pop(memory_id), answers, apart))
         withheld = tuple(span for part in settled for span in part.withheld)
         stays = tuple(stay for part in settled for stay in part.stays)
-        # A vote against a repeat cannot clear the selected fact's only citation.
-        if not withheld and not stays and len(target.quote_spans) == 1:
-            quote, = target.quote_spans
-            stays = tuple(StayV1(span=quote, memory_id=key) for key, head in others.items()
-                          if quote in head.quote_spans)
         return Settled(withheld, stays, tuple(span for part in settled for span in part.unread))
 
     def supported(

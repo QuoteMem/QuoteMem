@@ -548,7 +548,7 @@ def _read_layout(
     raise QuoteMemError("workspace_binding_mismatch", "Existing workspace binding is absent")
 
 
-def _check_whole(database: Any, descriptor: int, name: str,
+def _check_whole(database: Any, descriptor: int, path: Path,
                  read: Callable[[Any, Any], list[dict[str, Any]]], *,
                  unreadable: Remedy | None, progress: RowProgress | None = None) -> None:
     """Refuse a database file whose pages, rows and index entries do not agree.
@@ -570,9 +570,9 @@ def _check_whole(database: Any, descriptor: int, name: str,
     except Exception as error:
         if not is_damage(error):
             raise
-        raise damaged(name, UNREADABLE, unreadable) from error
+        raise damaged(path, UNREADABLE, unreadable) from error
     if found["integrity_check"] != "ok":
-        raise damaged(name, found["integrity_check"], "compact")
+        raise damaged(path, found["integrity_check"], "compact")
 
 
 def remove_unfinished_start(root: Path) -> None:
@@ -635,7 +635,7 @@ def probe_workspace_layout(
             if any((root / ("memory.db" + suffix)).exists()
                    or (root / ("memory.db" + suffix)).is_symlink()
                    for suffix in ("-wal", "-shm", "-journal")):
-                raise damaged(path.name, "it is gone and its log is left")
+                raise damaged(path, "it is gone and its log is left")
             return StorageLayout.NORMALIZED
         descriptor = open_private_file(path, os.O_RDONLY)
         stack.callback(os.close, descriptor)
@@ -649,10 +649,10 @@ def probe_workspace_layout(
             if any((root / ("memory.db" + suffix)).exists()
                    or (root / ("memory.db" + suffix)).is_symlink()
                    for suffix in ("-wal", "-shm", "-journal")):
-                raise damaged(path.name, "it is empty and its log is not")
+                raise damaged(path, "it is empty and its log is not")
             return StorageLayout.NORMALIZED
         if os.fstat(descriptor).st_size < 100:
-            raise damaged(path.name, "it is cut short")
+            raise damaged(path, "it is cut short")
         manager = ConfigManager(root=str(root), setup=False)
         reader_privacy(manager)
         database = _database(path, manager, validate, immutable=candidate is not None,
@@ -667,7 +667,8 @@ def probe_workspace_layout(
             finally:
                 response.close()
 
-        _check_whole(database, descriptor, "memory.db", read, unreadable=None, progress=progress)
+        _check_whole(database, descriptor, root / "memory.db", read, unreadable=None,
+                     progress=progress)
         layout = _read_layout(
             database, workspace_id=workspace_id, db_uuid=db_uuid, tenant_id=tenant_id,
             dimension=dimension, read=read,
@@ -685,7 +686,7 @@ def probe_workspace_layout(
         system = _database(system_path, manager, validate_system, immutable=closed)
         stack.callback(system.dispose)
         # A rebuild reads only memory.db.
-        _check_whole(system, system_descriptor, system_path.name, read, unreadable="rebuild")
+        _check_whole(system, system_descriptor, system_path, read, unreadable="rebuild")
         _verify_registry(system, root, workspace_id, read, check_location)
         validate_system()
         validate()
@@ -791,7 +792,7 @@ def _verify_registry(
         codec.verify(row["revision"], row["payload"], row["digest"])
         state = codec.decode(row["payload"])
     except Exception as error:
-        raise damaged("hb-system.db", "its registry does not verify", "rebuild") from error
+        raise damaged(root / "hb-system.db", "its registry does not verify", "rebuild") from error
     if set(state.items) != {workspace_id}:
         raise QuoteMemError("workspace_binding_mismatch", "Existing workspace registry differs")
     spec = WorkspaceSpec.from_dict(state.items[workspace_id])

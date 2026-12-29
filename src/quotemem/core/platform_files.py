@@ -137,7 +137,7 @@ class WorkspaceUnsafe(QuoteMemError):
 
 
 def _refused(reason: UnsafeReason, path: Path | None = None, *,
-             directory: bool = False) -> WorkspaceUnsafe:
+             directory: bool = False, protected: bool = False) -> WorkspaceUnsafe:
     """The refusal of a file or folder, with what is wrong with it and what to do."""
     kind = "folder" if directory else "file"
     what = f"a {kind} of the memory" if path is None else str(local_path(path))
@@ -150,8 +150,10 @@ def _refused(reason: UnsafeReason, path: Path | None = None, *,
     elif reason == "shared":
         said = f"{what} can be opened by other accounts of this computer"
         if directory:
-            said += (". It is a protected folder or holds files that are not QuoteMem's, "
-                     "so its rights were left as they are")
+            said += (". It is a protected folder (home, a parent of home or a disk root)"
+                     if protected else ". It holds files that are not QuoteMem's or cannot be "
+                     "identified as its own")
+            said += ", so its rights were left as they are"
         elif path is not None and os.name != "nt":
             said += f". If this file is for you alone, run `chmod go-rwx {name}`"
     elif reason == "other_owner":
@@ -176,6 +178,8 @@ def _refused(reason: UnsafeReason, path: Path | None = None, *,
         alone = reason == "shared" and (directory or path is None or os.name == "nt")
         said += (". Name" if alone else ". Or name") + (
             " an empty folder for the memories with --data-dir")
+        if reason == "shared" and directory:
+            said += ". An empty folder starts a new store and does not move existing memories"
     return WorkspaceUnsafe(reason, said if path is not None else said[0].upper() + said[1:], path)
 
 
@@ -256,23 +260,25 @@ def _before_lock(folder: Path) -> bool:
     return True
 
 
-def _is_ours(folder: Path) -> bool:
-    """A new data folder, a store, or a folder inside one, below any protected location."""
-    folder = storage_path(local_path(folder).resolve())
+def _require_ours(path: Path, reason: UnsafeReason, *, directory: bool) -> None:
+    """Only a new data folder, a store or a folder in one can be closed to others."""
+    folder = storage_path(local_path(path if directory else path.parent).resolve())
     protected = _protected_places(folder)
     for place in (folder, *folder.parents):
-        if local_path(place) in protected or not _ordinary(place, directory=True):
+        if local_path(place) in protected:
+            raise _refused(reason, path, directory=directory, protected=place == folder)
+        if not _ordinary(place, directory=True):
             break
         for root in (place, place / "workspace"):
             if root != place and not _ordinary(root, directory=True):
                 continue
             if any(_ordinary(root / name) for name in _STORE_FILES):
-                return True
+                return
         if place == folder:
             with suppress(OSError):
                 if _before_lock(folder):
-                    return True
-    return False
+                    return
+    raise _refused(reason, path, directory=directory)
 
 
 _CLOSABLE: Final[frozenset[UnsafeReason]] = frozenset(
@@ -716,11 +722,11 @@ def _made_private(
     if directory and retained is not None:
         current = os.fstat(retained)
         if os.name != "nt" and os.stat("..", dir_fd=retained).st_dev != current.st_dev:
-            raise _refused("shared", path, directory=True)
+            raise _refused("shared", path, directory=True, protected=True)
         for protected in _protected_places(path):
             with suppress(FileNotFoundError):
                 if os.path.samestat(current, storage_path(protected).stat()):
-                    raise _refused("shared", path, directory=True)
+                    raise _refused("shared", path, directory=True, protected=True)
     try:
         _close(held, directory=directory)
     except WorkspaceUnsafe as error:
@@ -736,12 +742,13 @@ def _made_private(
 
 def _admit(held: Any, path: Path, *, directory: bool) -> None:
     """Require that what is held at ``path`` is this user's alone; one of QuoteMem's that others
-    may open is closed to them first (`_is_ours`)."""
+    may open is closed to them first (`_require_ours`)."""
     reason = _reason(held, directory=directory)
     if reason is None:
         return
-    if reason not in _CLOSABLE or not _is_ours(path if directory else path.parent):
+    if reason not in _CLOSABLE:
         raise _refused(reason, path, directory=directory)
+    _require_ours(path, reason, directory=directory)
     # Windows opens without delete sharing. A POSIX name can move during the inventory.
     if os.name != "nt" and not os.path.samestat(os.fstat(held), path.lstat()):
         raise _refused("link", path, directory=directory)

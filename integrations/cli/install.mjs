@@ -1083,13 +1083,13 @@ const recordedArgs = ({ tool, file }) => TOOLS[toolOf(tool)]?.args?.(file) ?? nu
 
 /**
  * Take this copy's entries out of every file ~/.quotemem/connected.json records, and out of
- * each tool's usual place, for a list can lack a file or be gone: what the uninstaller runs.
+ * each tool's usual place and the folders the caller names. The list can lack a file or be gone.
  * The entries of another copy of QuoteMem that still works are kept (startsHere). A file
  * that cannot be read is named when it is recorded or holds the word quotemem. The lines end
  * with the folders that stay (stateLeft).
  * @returns {{ok: boolean, lines: string[]}}
  */
-export function removeConnected({ write = false } = {}) {
+export function removeConnected({ write = false, project, dir, codexHome } = {}) {
   const removal = (tool, { project, ...args } = {}, apply = false) => {
     try {
       return install(tool, { write: apply, project, args: { remove: true, ...args } });
@@ -1100,12 +1100,22 @@ export function removeConnected({ write = false } = {}) {
   };
   const list = readConnected();
   const problem = list.undecodable ? list.problem : null;
-  const recorded = list.apps.filter(recordedArgs)
+  const places = list.apps.filter(recordedArgs)
     .map((record) => ({ ...record, args: recordedArgs(record) }));
-  const usual = Object.keys(TOOLS).filter((tool) => TOOLS[tool].args)
-    .map((tool) => ({ tool, ...removal(tool) }))
-    .filter(({ tool, file, holds }) => holds && !recorded.some((record) => toolOf(record.tool) === tool && samePath(record.file, file, process.platform)));
-  const places = [...recorded, ...usual];
+  const locations = [{}];
+  if (project || dir || codexHome) {
+    locations.push({ project: project && path.resolve(project), dir, 'codex-home': codexHome });
+  }
+  for (const args of locations) {
+    for (const [tool, plan] of Object.entries(TOOLS)) {
+      if (!plan.args) continue;
+      const { file, holds } = removal(tool, args);
+      if (holds && !places.some((p) => toolOf(p.tool) === tool
+          && samePath(p.file, file, process.platform))) {
+        places.push({ tool, file, args });
+      }
+    }
+  }
   const lines = problem ? [problem] : [];
   if (!problem && places.length === 0) {
     lines.push('No entry of QuoteMem is recorded, and none is in the usual files of the agents'

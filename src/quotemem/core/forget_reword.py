@@ -28,6 +28,7 @@ from collections.abc import Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Final
 
+from quotemem.core.category_terms import category_terms
 from quotemem.core.entities import QuoteSpanV1
 from quotemem.core.forget_detail import (
     COLOURS,
@@ -976,6 +977,44 @@ def field_assignment(text: str) -> tuple[str, str, str] | None:
     return field, current, prior
 
 
+@dataclass(frozen=True, slots=True)
+class NumberedField:
+    """A personal field whose entire value is a single numeric code."""
+
+    label: str
+    value: str
+
+    @classmethod
+    def of(cls, statement: str) -> NumberedField | None:
+        assignment = field_assignment(statement)
+        if not assignment:
+            return None
+        label, value, prior = assignment
+        if (prior or not value.isascii() or not value.isdecimal() or not is_code(value)
+                or any(char.isnumeric() for char in label) or negated(statement)
+                or len(clauses(statement, min_terms=0)) != 1):
+            return None
+        return cls(label, value)
+
+    def read(self, sentence: str) -> str | None:
+        """Read only a direct assignment to this field with no words beside the number."""
+        body = _without_stop(sentence)
+        subject, link, number = body.partition(_ASSIGNS)
+        if (not link or len(number) != len(self.value) or not number.isascii()
+                or not number.isdecimal() or year_at(body, len(body) - len(number), len(body))):
+            return None
+        if any(subject.casefold() == (owner + self.label).casefold()
+               for owner in (_SPOKEN_OWNER, _FIELD_OWNER)):
+            return number
+        return None
+
+    def distinct(self, sentence: str, statement: str | None = None) -> bool:
+        """A rendering and its complete source must give the same replacement."""
+        value = self.read(sentence)
+        return bool(value and value != self.value
+                    and (statement is None or self.read(statement) == value))
+
+
 def prior_assignment(sentence: str) -> tuple[str, str] | None:
     """The complete assignment a correction denies and the words it affirms."""
     pair = contrast_tail(sentence)
@@ -1690,8 +1729,9 @@ def existence_of(statement: str, names: Collection[str] = ()) -> str | None:
     one the user has (`_KIN`, `_HAD`).
 
     The stored ``names`` tell where the name ends: "The user has a cat named Bob from Leeds."
-    also says where the cat is from. Another name goes with it, and all that is said of that
-    one: "Bob and called Bobby at home". None where what follows cannot stand without the name.
+    also says where the cat is from. Another name goes with it, including where it is used.
+    A separate pet after a known alias stays. A repeated name in the remainder may belong
+    to either bearer, so the statement has no safe wording here.
     """
     matches = (pattern.fullmatch(statement.strip()) for pattern in _EXISTENCE)
     match = next((match for match in matches if match is not None), None)
@@ -1705,7 +1745,8 @@ def existence_of(statement: str, names: Collection[str] = ()) -> str | None:
         return None
     more = "" if match is None else _after_name(match["name"], names)
     if more and (match is None or match.re is not _HAS_NAMED
-                 or token_seq(more)[0] not in _LIGHT or _NAMED_AGAIN.match(more)):
+                 or token_seq(more)[0] not in _LIGHT or _NAMED_AGAIN.match(more)
+                 or any(shows(more, name) for name in names)):
         return None
     owner, _, had = description.rpartition("'s ")
     article = _article(had)
@@ -1722,11 +1763,20 @@ def _after_name(told: str, names: Collection[str]) -> str:
     more = told[max(ends):] if ends else ""
     if not more.lstrip()[:1].islower() or more.split()[0] in ("of", "or"):
         return ""
-    if again := _NAMED_AGAIN.match(more):
-        # "and called her in May" may give no name.
-        if not (again["verb"] == "called" and more[again.end():][:1].islower()):
-            return ""
-    return more
+    again = _NAMED_AGAIN.match(more)
+    if not again:
+        return more
+    alias = more[again.end():]
+    end = max((match.end() for name in names if (match := value_pattern(name).match(alias))),
+              default=0)
+    if again["verb"] == "called" and alias[:1].islower():
+        # "and called her in May" may be an activity, not a naming.
+        if end != len(alias) or not more[:again.start("verb")].endswith(" is "):
+            return more
+    if end and (other := re.match(r" and an? ([a-z-]+)\b", alias[end:])):
+        if _kin_word(other[1]) or "animal" in category_terms([other[1]]):
+            return alias[end:]
+    return ""
 
 
 def _parenthesis_of(statement: str, value: str, form: str) -> bool:

@@ -176,6 +176,13 @@ function dropScope(file) {
   } catch { /* A dead process no longer counts even if its record remains. */ }
 }
 
+const activeScopes = new Set();
+
+function retireScopes() {
+  for (const file of activeScopes) dropScope(file);
+  activeScopes.clear();
+}
+
 /** Register a gateway that asks for one user per sender. */
 export function registerUserScope(env, { stateDir, url }, tracked) {
   const id = randomBytes(16).toString('hex');
@@ -188,8 +195,12 @@ export function registerUserScope(env, { stateDir, url }, tracked) {
     } catch { /* Only the doctor's advice is missing. */ }
   };
   refresh();
+  if (activeScopes.size === 0) process.once('exit', retireScopes);
+  activeScopes.add(file);
   return { refresh, stop() {
     stopped = true;
+    activeScopes.delete(file);
+    if (activeScopes.size === 0) process.off('exit', retireScopes);
     dropScope(file);
   } };
 }

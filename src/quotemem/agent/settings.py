@@ -239,8 +239,15 @@ def _role(environment: Mapping[str, str], role: Role) -> ResolvedRole:
     host = role != EMBED_ROLE_NAME
     prefix = "QUOTEMEM_HOST" if host else "QUOTEMEM_EMBED"
     name = prefix + "_MODEL"
-    model = model_name(environment.get(name, ""), name)
     url = prefix + "_BASE_URL"
+    if host and not all(environment.get(field, "").strip() for field in (name, url)):
+        present = ", ".join(sorted(HOST_SETTINGS.intersection(environment)))
+        raise QuoteMemError(
+            "schema_invalid",
+            f"Setting {present} selects host mode even when empty. "
+            f"Set {url} to the local gateway and {name} to its chat model, "
+            "or unset all the listed settings to leave host mode")
+    model = model_name(environment.get(name, ""), name)
     sources = {"model": name}
     key = None
     pattern = None
@@ -479,6 +486,11 @@ def token_source(data_dir: Path, environment: Mapping[str, str]) -> str:
     return "file"
 
 
+TOKEN_HELP: Final = (
+    "If this service uses a token from service.env, set QUOTEMEM_TOKEN in the command's "
+    "environment or set QUOTEMEM_TOKEN_FILE to a private file holding only that token")
+
+
 def read_token(data_dir: Path, environment: Mapping[str, str]) -> str:
     """The service token for a client command, without creating one.
 
@@ -487,6 +499,12 @@ def read_token(data_dir: Path, environment: Mapping[str, str]) -> str:
     """
     source = token_source(data_dir, environment)
     if source == "generate":
+        from quotemem.agent.address import recorded_url
+
+        if recorded_url(data_dir) is not None:
+            raise QuoteMemError(
+                "authentication_failed",
+                f"The service recorded in {data_dir} has no token file there. {TOKEN_HELP}")
         raise QuoteMemError(
             "authentication_failed",
             f"No token is in {data_dir}: the memory service makes it when it first starts, so "

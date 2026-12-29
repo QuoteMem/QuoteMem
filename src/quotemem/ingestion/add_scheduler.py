@@ -129,7 +129,7 @@ from quotemem.store.failures import is_runtime_failure
 from quotemem.store.finalize_privacy import held_ticket, privacy_rebase_scope
 from quotemem.store.finalize_ticket import FinalizeLeaseTicket
 from quotemem.store.forget_request import awaited, end_awaited
-from quotemem.store.indexed import IndexedReader
+from quotemem.store.indexed import BenchScopeActivity, IndexedReader
 from quotemem.store.owner_lease import bind_finalize_pool, pause_finalize, resume_finalize
 from quotemem.store.owner_pause import (
     current_pause,
@@ -305,15 +305,21 @@ UNREAD_IN_A_ROW = 2
 answer again, and not only that its own message is another one."""
 
 
-def reread_due(waiting: AddWaitingV1, now: int, changed_at: int) -> bool:
-    """Whether a request's waiting messages may be read again: at once after a start (a new
-    version, a provider that is back) or a change of the models, later after ever longer
-    waits. A clock that went back counts as time gone by."""
-    wait = min(REREAD_FIRST_SECONDS * 2 ** min(waiting.tries - 1, 16), REREAD_MAX_SECONDS)
-    if waiting.status == 429 and waiting.tries == 1:
-        wait = min(wait, ACCESS_RESUME_MAX_SECONDS)
-    return waiting.tried_at < changed_at or not (
-        waiting.tried_at <= now < waiting.tried_at + wait * 1000)
+@dataclass(frozen=True, slots=True)
+class _Retry:
+    """One waiting record's version, the models it tried and its elapsed-time deadline."""
+
+    version: int
+    generation: int
+    due: float
+
+    @classmethod
+    def start(cls, waiting: AddWaitingV1, version: int, generation: int,
+              now: int, steady: float) -> _Retry:
+        wait = min(REREAD_FIRST_SECONDS * 2 ** min(waiting.tries - 1, 16), REREAD_MAX_SECONDS)
+        if waiting.status == 429 and waiting.tries == 1:
+            wait = min(wait, ACCESS_RESUME_MAX_SECONDS)
+        return cls(version, generation, steady + wait - (now - waiting.tried_at) / 1000)
 
 
 _PAGE = 128
@@ -488,6 +494,7 @@ class AddController:
         """What follows an Add read again: ``(user_id, session_id, request_id)``."""
         self._progress = 0
         self._activity: dict[str, _ScopeActivity] = {}
+        self._activity_page: tuple[int, tuple[BenchScopeActivity, ...]] | None = None
         # Bounded optimizations; a miss always revalidates durable state.
         self._blocked_cycles: OrderedDict[str, None] = OrderedDict()
         self._cache_limit = pending
@@ -495,7 +502,8 @@ class AddController:
         self._retry_backoff = RetryBackoff()
         self._check_backoff = RetryBackoff(cap_seconds=REREAD_FIRST_SECONDS)
         self._retries: OrderedDict[str, int] = OrderedDict()
-        self._changed_at = clock()
+        self._models = (0, clock())
+        self._rereads: dict[str, _Retry] = {}
         self._unread_in_a_row = 0
         # The owners of messages that are read again: since when an Add waits behind each, and
         # which of them end for it (`_give_way`).
@@ -2156,7 +2164,7 @@ class AddController:
         """Make every message set aside due now, as a start does, and what is left to check of
         those read again: other models answer."""
         with self._condition:
-            self._changed_at = self._clock()
+            self._models = (self._models[0] + 1, self._clock())
             for check in self._checks.values():
                 check.failed, check.due = 0, 0.0
 
@@ -2185,7 +2193,9 @@ class AddController:
         """Admit an owner for one request set aside of each user nothing else waits for, and
         let the Adds that came meanwhile go first (`_give_way`)."""
         writer = self._ready.writer
-        now = self._clock()
+        generation, changed_at = self._models
+        now, steady = self._clock(), time.monotonic()
+        timers: dict[str, _Retry] = {}
         due: dict[str, AddWaitingV1] = {}
         unchecked: list[BenchWork] = []
         reading: dict[str, set[str]] = {}
@@ -2213,12 +2223,21 @@ class AddController:
                     not words_left(writer, waiting))
                 if gone:
                     taken.add(owner_scope)
-                if (gone or reread_due(waiting, now, self._changed_at) or owner is not None
-                        and self._cancelled(owner["object_id"])) and (
-                        owner_scope not in due
-                        or waiting.tried_at < due[owner_scope].tried_at):
+                # Published dates carry the age at discovery. A corrected clock must not
+                # stretch the remaining wait, or hide a model change in the same millisecond.
+                key = raw["key"]
+                retry = self._rereads.get(key)
+                if retry is None or retry.version != raw["version"]:
+                    retry = _Retry.start(waiting, raw["version"], generation, now, steady)
+                timers[key] = retry
+                ready = (waiting.tried_at < changed_at or waiting.tried_at > now
+                         or generation != retry.generation or steady >= retry.due)
+                if not (gone or ready or owner is not None and self._cancelled(owner["object_id"])):
+                    continue
+                if owner_scope not in due or waiting.tried_at < due[owner_scope].tried_at:
                     due[owner_scope] = waiting
             after = rows[-1]["key"]
+        self._rereads = timers
         self._words_left = {scope: at for scope, at in epochs.items() if scope not in taken}
         active = set[str]().union(*reading.values())
         self._giving_way &= active
@@ -2267,7 +2286,7 @@ class AddController:
             return BenchWorkOutcome("ok")
         with self._condition:
             check = self._checks.setdefault(work.run_id, _Check())
-            changed_at = self._changed_at
+            generation = self._models[0]
         said = writer.get_row("evidence", work.run_id)
         registration = writer.get_control(f"scope:{scope.scope_id}")
         try:
@@ -2288,7 +2307,7 @@ class AddController:
             self._record_refusal("scope", error)
             with self._condition:
                 # Other models that began to answer meanwhile are asked at once.
-                if changed_at == self._changed_at:
+                if generation == self._models[0]:
                     check.due = time.monotonic() + self._check_backoff.delay(check.failed)
                     check.failed += 1
         return BenchWorkOutcome("retry_later")
@@ -2477,6 +2496,24 @@ class AddController:
                     raise
                 self._record_refusal("reception_discovery", error)
 
+    def _scope_activity(self, after: str | None) -> tuple[BenchScopeActivity, ...]:
+        """Group reception times again only when Evidence may have changed.
+
+        Keep at most one complete page. Only the timestamps and scope ids are shared.
+        Every pass checks current leases, expiry, fences and owner eligibility.
+        """
+        writer = self._ready.writer
+        if after is not None:
+            return self._reader.bench_scope_activity(writer.tenant_id, after=after)
+        epoch = writer.storage_epoch
+        held = self._activity_page
+        if held is not None and (epoch == held[0] or not writer.evidence_changed_since(held[0])):
+            self._activity_page = (epoch, held[1])
+            return held[1]
+        rows = self._reader.bench_scope_activity(writer.tenant_id, after=None)
+        self._activity_page = (epoch, rows) if rows and len(rows) < _PAGE else None
+        return rows
+
     def _discover(self) -> None:
         """Recover owners, clean unsaved roots and discover ordinary idle work."""
         self._recover_work()
@@ -2492,7 +2529,7 @@ class AddController:
         self._read_waiting()
         after: str | None = None
         while True:
-            rows = self._reader.bench_scope_activity(self._ready.writer.tenant_id, after=after)
+            rows = self._scope_activity(after)
             for row in rows:
                 with self._condition:
                     if self._withdrawn:

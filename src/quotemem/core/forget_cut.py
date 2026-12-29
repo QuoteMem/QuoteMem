@@ -701,6 +701,7 @@ class _Track:
     first: int
     end: int
     bounds: ListBounds
+    joined: bool
 
     def gone(self, members: Set[int]) -> tuple[tuple[int, int], ...]:
         """The byte ranges that leave with these members, by their order in the list."""
@@ -765,7 +766,8 @@ def _track(
         return None
     first = start + (0 if any(own[1:]) else len(phrases[0][2][:own[0]].encode()))
     text = raw[first:end].decode()
-    bounds = list_bounds(text) or between and _set_apart(raw, first, phrases, between)
+    joined = list_bounds(text)
+    bounds = joined or between and _set_apart(raw, first, phrases, between)
     if not bounds or len(bounds.words) != len(phrases):
         return None
     prefixes: set[str] = set()
@@ -780,7 +782,7 @@ def _track(
         else:
             return None
         prefixes.add("" if set(prefix) <= _QUALIFIERS else " ".join(prefix))
-    return _Track(start, first, end, bounds) if len(prefixes) == 1 else None
+    return _Track(start, first, end, bounds, joined is not None) if len(prefixes) == 1 else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -936,12 +938,14 @@ def _phrases_of(start: int, bounds: ListBounds) -> list[tuple[str, str]]:
 
 
 def _listed(row: Parts, parts: tuple[Part, ...], *, object_stays: bool) -> Enumeration | None:
-    """The list these neighbouring parts make up, or None. Two phrases with a comma alone
-    between them can be one thing and what it is ("Rex, a beagle"), three are a list."""
+    """Two comma phrases need an explicit list of the same members in the source."""
     kind = parts[0].kind
     said = _track(row.statement.encode(), kind, [(p.start, p.end, p.text, p.value) for p in parts],
-                  _SEPARATED if len(parts) > 2 else None)
+                  _SEPARATED)
     if said is None:
+        return None
+    pair = len(parts) == 2 and not said.joined
+    if pair and len(row.sources) != 1:
         return None
     if not row.sources:
         return Enumeration(parts, said, None, None, object_stays)
@@ -961,6 +965,8 @@ def _listed(row: Parts, parts: tuple[Part, ...], *, object_stays: bool) -> Enume
     cited = _track(raw, kind, [(p.quote.byte_start - span.byte_start,
                                 p.quote.byte_end - span.byte_start, p.quoted, p.quoted_value)
                                for p in parts if p.quote], _BESIDE)
+    if pair and (not cited or not cited.joined or said.bounds.words != cited.bounds.words):
+        return None
     if cited is not None and _same_members(said.bounds, cited.bounds):
         low = span.byte_start
         return Enumeration(parts, said, replace(cited, start=cited.start + low,
