@@ -160,13 +160,17 @@ The photos stay on your computer.
 ## Works with your tools
 
 Claude Code · Codex CLI · Cursor · Gemini CLI · Cline · goose · OpenCode ·
-OpenClaw · DSH · Devin · Continue · WorkBuddy · Claude Desktop ·
-Cherry Studio · any MCP client
+OpenClaw · DSH · Devin · GitHub Copilot CLI · Continue · WorkBuddy ·
+Claude Desktop · Cherry Studio · any MCP client
 
 ```bash
 # Claude Code
 claude plugin marketplace add QuoteMem/QuoteMem --sparse .claude-plugin integrations
 claude plugin install quotemem@quotemem
+
+# GitHub Copilot CLI
+copilot plugin marketplace add QuoteMem/QuoteMem
+copilot plugin install quotemem@quotemem
 
 # Cursor: run in each project, then copy the rule it prints
 quotemem install cursor --write
@@ -256,7 +260,7 @@ To turn it off, open **Settings → Service → Automatic updates**. Each AI
 tool can also keep [its own plugin copy][update].
 
 On 0.6.9 or earlier, [update once by hand][update] and keep your memory
-folder where it is. QuoteMem 0.7.1 [opens folders from 0.6.1 onward][folders].
+folder where it is. QuoteMem 0.7.2 [opens folders from 0.6.1 onward][folders].
 
 [update]: https://github.com/QuoteMem/QuoteMem/blob/main/docs/agents.md#update-quotemem
 [folders]: https://github.com/QuoteMem/QuoteMem/blob/main/docs/service.md#start-fresh

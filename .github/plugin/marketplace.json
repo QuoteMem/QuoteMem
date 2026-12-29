@@ -1,0 +1,12 @@
+{
+  "name": "quotemem",
+  "owner": { "name": "Quei", "url": "https://github.com/QuoteMem" },
+  "metadata": { "description": "QuoteMem: auditable long-term memory for coding agents." },
+  "plugins": [
+    {
+      "name": "quotemem",
+      "source": "./",
+      "description": "Look up earlier decisions with the exact words behind them, see how they changed, and forget them on request"
+    }
+  ]
+}

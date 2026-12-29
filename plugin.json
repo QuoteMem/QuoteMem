@@ -1,8 +1,12 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "quotemem",
-  "version": "0.7.1",
-  "description": "Auditable long-term memory for agents: quoted evidence, versioned updates and confirmed forgetting",
+  "version": "0.7.2",
+  "description": "Look up earlier decisions with the exact words behind them, see how they changed, and forget them on request",
+  "author": { "name": "Quei", "url": "https://github.com/QuoteMem" },
+  "homepage": "https://quotemem.github.io/QuoteMem/",
+  "repository": "https://github.com/QuoteMem/QuoteMem",
+  "license": "MIT",
   "keywords": [
     "memory",
     "agent-memory",

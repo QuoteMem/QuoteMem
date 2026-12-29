@@ -4,6 +4,16 @@ All notable changes to QuoteMem are listed here. Dates are UTC.
 
 ## Unreleased
 
+## 0.7.2 - 2026-12-29
+
+- The memory tools now start in GitHub Copilot CLI. Before, the plugin
+  installed but its tools never connected.
+- The Copilot plugin has a skill. It tells Copilot when to look up an
+  earlier decision, how to quote it, what to save and how to forget.
+- Install it with `copilot plugin marketplace add QuoteMem/QuoteMem` and
+  `copilot plugin install quotemem@quotemem`. The plugin now runs the MCP
+  server that ships with it instead of fetching one from npm.
+
 ## 0.7.1 - 2026-12-28
 
 - On Windows, QuoteMem opens through a symbolic link such as the one

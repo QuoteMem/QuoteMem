@@ -3,8 +3,8 @@
   "mcpServers": {
     "quotemem": {
       "type": "stdio",
-      "command": "npx",
-      "args": ["-y", "--package=quotemem", "quotemem-mcp"]
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/integrations/dsh/server.mjs"]
     }
   }
 }

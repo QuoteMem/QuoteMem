@@ -50,14 +50,14 @@ dsh plugin --profile quotemem add quotemem
 ```
 
 DSH’s pnpm may install the previous version if a release is too new.
-To get this release, run `dsh plugin --profile quotemem add quotemem@0.7.1`
+To get this release, run `dsh plugin --profile quotemem add quotemem@0.7.2`
 and check the version with `dsh plugin --profile quotemem list`.
 
 Or install it from a packed tarball of a clone (`npm pack` in the clone's root
 writes `quotemem-<version>.tgz`):
 
 ```console
-dsh plugin --profile quotemem add file:/path/to/quotemem-0.7.1.tgz
+dsh plugin --profile quotemem add file:/path/to/quotemem-0.7.2.tgz
 ```
 
 ### 1. Set up the memory service, once
@@ -94,7 +94,7 @@ judge. Use `--review` to skip this question. Setup saves your choice as
 
 After setup, the plugin starts the service when DSH first needs memory.
 It can use the desktop app's Python from the same release. Otherwise it
-runs `uvx --from quotemem==0.7.1 quotemem serve` with
+runs `uvx --from quotemem==0.7.2 quotemem serve` with
 [uv](https://docs.astral.sh/uv/). The default address is 127.0.0.1:28765.
 The service keeps its data in `~/.local/share/quotemem` by default and
 creates a token there on its first start, which the plugin reads.

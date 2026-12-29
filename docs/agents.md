@@ -206,6 +206,8 @@ controls its own updater. Tools manage their installed files separately.
 claude plugin marketplace update quotemem
 claude plugin update quotemem@quotemem
 codex plugin marketplace upgrade quotemem
+copilot plugin marketplace update quotemem
+copilot plugin update quotemem@quotemem
 dsh plugin --profile quotemem add quotemem@latest
 # For OpenClaw with a global npm install
 openclaw plugins install "$(npm root -g)/quotemem/integrations/openclaw" --force
@@ -402,6 +404,7 @@ installed, the first one on `PATH` answers; `npx quotemem` always runs the npm o
 | OpenClaw | `quotemem install openclaw` prints the `openclaw plugins install` command | seamless for the owner. [Separate channel senders](../integrations/hooks/README.md#openclaw) need multi-user mode. |
 | Cursor | `quotemem install cursor --write`, plus the rule it prints, in each project | Cursor CLI in interactive mode, 2026.11.19 and later: seamless through the turn hooks. Cursor CLI in print mode (`-p`): recall is a session-start digest plus the tools; each run's turns are saved at its end, from the chat's transcript that `sessionEnd` names; forget through the tools or when the conversation is saved; the MCP tools need `--approve-mcps --force`. Keep `QUOTEMEM_*` settings in `~/.quotemem/env`, which both the hooks and the MCP tools read. App 3.20.17 and later: per-turn recall through the prompt hook, and a note to the model for each forget. Every app version saves its turns through the turn hooks; on versions before 3.20.17, recall is a session digest plus the tools |
 | Devin CLI and Desktop | `quotemem install devin --write` in each project | seamless; with Devin CLI 3000.5.20 and later, each turn is saved with the agent's reply |
+| GitHub Copilot CLI | after `quotemem setup`: `copilot plugin marketplace add QuoteMem/QuoteMem`, then `copilot plugin install quotemem@quotemem` | the model saves and searches through MCP tools, guided by the plugin's skill |
 | Continue | `quotemem install continue --write` in each project | the model saves and searches through MCP tools. Continue's CLI showed the rule but no tools in testing. |
 | WorkBuddy | the [desktop app](desktop.md), or `quotemem install workbuddy --write`; then Trust the server once in WorkBuddy ([Desktop apps](#desktop-apps)) | through the tools: the model saves and searches, guided by a rule |
 | Claude Desktop | the [desktop app](desktop.md), or `quotemem install claude-desktop --write` | through the tools (the model decides) |
@@ -650,6 +653,7 @@ name saved by QuoteMem setup, or your OS user name.
 | Devin CLI and Desktop | yes; with Devin CLI 3000.5.20 and later, with the agent's reply | yes | yes, with a note | yes |
 | OpenClaw | yes | yes | yes, with a note | yes |
 | Cursor | CLI print mode: at the end of each run, from the chat's transcript; CLI interactive mode and app: each turn | CLI interactive mode: yes, 2026.11.19 and later; app: yes, 3.20.17 and later; everywhere, a session-start digest, and the model can search | CLI print mode: when the conversation is saved, without a note, or through the tools; CLI interactive mode: with a note; app 3.20.17 and later: with a note | yes |
+| GitHub Copilot CLI | no | no | no | yes, with a skill (the model decides) |
 | Continue | no | no | no | yes, with a rule (the model decides) |
 | WorkBuddy | no | no | no | yes, with a rule (the model decides) |
 | Claude Desktop, Cherry Studio | no | no | no | yes |

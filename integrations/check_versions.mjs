@@ -19,7 +19,7 @@ export function versionMentions(text) {
   return out;
 }
 
-/** User guides, integration examples, site pages and desktop instructions. */
+/** User guides, integration examples, skills, site pages and desktop instructions. */
 export function docFiles(root) {
   const files = [];
   const walk = (dir, pattern) => {
@@ -34,7 +34,7 @@ export function docFiles(root) {
       }
     }
   };
-  for (const dir of ['integrations', 'examples']) walk(path.join(root, dir), /\.mdc?$/);
+  for (const dir of ['integrations', 'examples', 'skills']) walk(path.join(root, dir), /\.mdc?$/);
   walk(path.join(root, 'site'), /\.html$/);
   walk(path.join(root, 'packaging'), /^README\.txt$/);
   for (const name of fs.readdirSync(path.join(root, 'docs')).filter((n) => n.endsWith('.md'))) {
