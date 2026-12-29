@@ -36,11 +36,10 @@ async function showRelease(block) {
       cache: "no-cache",
     });
     if (!response.ok) return;
-    const { version, date, url, summary } = await response.json();
+    const { version, date, url } = await response.json();
     if (typeof version !== "string" || !/^v[0-9]+\.[0-9]+\.[0-9]+$/.test(version) ||
         typeof date !== "string" || !/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(date) ||
-        typeof url !== "string" || url.toLowerCase() !== `https://github.com/quotemem/quotemem/releases/tag/${version}` ||
-        typeof summary !== "string" || [...summary].length > 280) return;
+        typeof url !== "string" || url.toLowerCase() !== `https://github.com/quotemem/quotemem/releases/tag/${version}`) return;
 
     const published = new Date(`${date}T00:00:00Z`);
     if (published.toISOString().slice(0, 10) !== date) return;
@@ -53,10 +52,6 @@ async function showRelease(block) {
       timeZone: "UTC",
     }).format(published);
     block.querySelector("a").href = url;
-    const excerpt = block.querySelector(".release-summary");
-    // Release notes are in English: the Chinese page links to them instead.
-    excerpt.textContent = summary;
-    excerpt.hidden = !summary || document.documentElement.lang !== "en";
     block.hidden = false;
   } catch {
     // The static homepage works without release metadata.
@@ -68,14 +63,37 @@ if (releaseBlock && location.protocol !== "file:") showRelease(releaseBlock);
 
 // Start each muted preview once. Leave playback to the visitor after that.
 const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
-const previews = document.querySelectorAll(".demo video");
+const previews = document.querySelectorAll(".film video");
+const { play, pause } = document.getElementById("main").dataset;
+
+// One small button in place of the browser's control bar, which covers the picture.
+for (const video of previews) {
+  const button = document.createElement("button");
+  const show = () => {
+    button.toggleAttribute("data-on", !video.paused);
+    button.setAttribute("aria-label", video.paused ? play : pause);
+  };
+  const toggle = () => {
+    if (video.paused) video.play().catch(() => {});
+    else video.pause();
+  };
+  button.type = "button";
+  button.className = "play";
+  button.addEventListener("click", toggle);
+  video.addEventListener("click", toggle);
+  video.addEventListener("play", show);
+  video.addEventListener("pause", show);
+  video.controls = false;
+  video.after(button);
+  show();
+}
 if ("IntersectionObserver" in window) {
   const observer = new IntersectionObserver(entries => {
     for (const { target, intersectionRatio } of entries) {
       if (intersectionRatio < 0.25 || reducedMotion.matches) continue;
       observer.unobserve(target);
       if (target.muted && !target.currentTime && target.canPlayType("video/mp4")) {
-        target.play().catch(() => {}); // The native controls still work if autoplay is blocked.
+        target.play().catch(() => {}); // The button still works if autoplay is blocked.
       }
     }
   }, { threshold: 0.25 });

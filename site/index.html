@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <title>QuoteMem — Long-term memory for AI agents</title>
-  <meta name="description" content="Open-source local memory for AI agents. Each new memory quotes its source and is reviewed before it is saved. See what changed, and choose what to forget.">
+  <title>QuoteMem — Shared memory for AI tools</title>
+  <meta name="description" content="One shared, local memory for Claude Code, Codex, Cursor and your other AI tools. Each new memory keeps the words it came from, so you can check.">
   <link rel="canonical" href="https://quotemem.github.io/QuoteMem/">
   <link rel="alternate" hreflang="en" href="https://quotemem.github.io/QuoteMem/">
   <link rel="alternate" hreflang="zh-Hans" href="https://quotemem.github.io/QuoteMem/zh/">
@@ -14,16 +14,16 @@
   <meta property="og:site_name" content="QuoteMem">
   <meta property="og:locale" content="en_US">
   <meta property="og:locale:alternate" content="zh_CN">
-  <meta property="og:title" content="QuoteMem — Long-term memory for AI agents">
-  <meta property="og:description" content="Open-source local memory for AI agents, grounded in your exact words.">
+  <meta property="og:title" content="QuoteMem — Shared memory for AI tools">
+  <meta property="og:description" content="One shared, local memory for your AI tools. Each new memory keeps the words it came from.">
   <meta property="og:url" content="https://quotemem.github.io/QuoteMem/">
   <meta property="og:image" content="https://quotemem.github.io/QuoteMem/assets/og-image.png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
   <meta property="og:image:alt" content="The QuoteMem logo and the tagline Memory that can quote its source">
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="QuoteMem — Long-term memory for AI agents">
-  <meta name="twitter:description" content="Open-source local memory for AI agents, grounded in your exact words.">
+  <meta name="twitter:title" content="QuoteMem — Shared memory for AI tools">
+  <meta name="twitter:description" content="One shared, local memory for your AI tools. Each new memory keeps the words it came from.">
   <meta name="twitter:image" content="https://quotemem.github.io/QuoteMem/assets/og-image.png">
   <meta name="twitter:image:alt" content="The QuoteMem logo and the tagline Memory that can quote its source">
   <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
@@ -57,354 +57,231 @@
 <body>
   <a class="skip-link" href="#main">Skip to content</a>
   <header class="site-header">
-    <div class="shell header-inner">
+    <div class="shell bar">
       <a class="brand" href="index.html">
         <picture>
           <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
-          <img src="assets/logo.svg" alt="QuoteMem" width="164" height="44" loading="lazy">
+          <img src="assets/logo.svg" alt="QuoteMem" width="104" height="28">
         </picture>
       </a>
-      <nav class="nav" aria-label="Main navigation">
-        <a href="#how-it-works">How it works</a>
-        <a href="#console">Console</a>
-        <a href="#quick-start">Quick start</a>
+      <nav aria-label="Main navigation">
+        <a class="repo" href="https://github.com/QuoteMem/QuoteMem">GitHub</a>
+        <a href="zh/index.html" hreflang="zh-Hans" lang="zh-Hans">简体中文</a>
+        <a class="go" href="#quick-start">Get started</a>
       </nav>
-      <a class="language" href="zh/index.html" hreflang="zh-Hans" lang="zh-Hans">简体中文</a>
     </div>
   </header>
 
-  <main id="main" tabindex="-1">
-    <section class="shell hero" aria-labelledby="tagline">
-      <div class="hero-copy">
-        <p class="eyebrow"><span></span> Open-source memory for AI agents</p>
-        <h1 id="tagline">Memory that can <em>quote its source.</em></h1>
-        <p class="lede">Give your AI agents one local, long-term memory. Each new memory quotes the words it came from and is reviewed before it is saved.</p>
-        <div class="command">
-          <code>npm install -g quotemem
-quotemem setup</code>
-          <button type="button" data-copy data-done="Copied" data-fallback="Command selected. Use your device’s copy command." hidden>Copy</button>
-          <span class="sr-only" role="status"></span>
+  <main id="main" tabindex="-1" data-play="Play" data-pause="Pause">
+    <section class="shell pair" id="use" aria-labelledby="tagline">
+      <div class="text">
+        <h1 id="tagline">Did I really say that?</h1>
+        <p>With QuoteMem, Claude Code, Codex and Cursor share one memory on your computer. Each new entry quotes the words it came from.</p>
+        <p>Open the Harbor launch and read the original message. Then ask how long the project took. The assistant cites the September 14 kickoff and the November 28 launch, <strong class="keep">75 days</strong> apart.</p>
+        <details class="ask">
+          <summary>Which day was “today”?</summary>
+          <div class="found">
+            <blockquote>“Project Harbor launched <mark>today</mark>”</blockquote>
+            <p>You wrote it on November 28. Claude Code saved the memory on December 13. “Today” still means November 28.</p>
+            <p><a href="https://github.com/QuoteMem/QuoteMem/blob/main/docs/architecture.md#extraction">How QuoteMem checks a quote</a></p>
+          </div>
+        </details>
+      </div>
+      <div id="console">
+        <div class="film wide">
+          <video src="assets/harbor-en.mp4" poster="assets/harbor-en-still.webp" width="1200" height="800" muted loop playsinline controls preload="none" aria-label="In the memory list you open “Project Harbor launched today” and see your own words, said on November 28. You ask how many days the project took. The assistant answers 75 days and cites the kickoff and the launch."></video>
+          <img src="assets/harbor-en-still.webp" alt="The assistant answers 75 days and cites the kickoff on September 14 and the launch on November 28." width="1200" height="800">
         </div>
-        <div class="actions">
-          <a class="button button-primary" href="#quick-start">Quick start</a>
-          <a class="button button-secondary" href="https://github.com/QuoteMem/QuoteMem">GitHub</a>
-        </div>
-        <p class="desktop-note">No terminal? <a href="https://github.com/QuoteMem/QuoteMem/releases/latest">Download the desktop app</a> for Windows (zip) or a Mac with Apple silicon (dmg). It runs without Node.js or uv.</p>
-        <div class="desktop-note release-note" data-release="./release.json" hidden>
-          <p>Latest version <strong></strong> · <time></time> · <a>What’s new</a></p>
-          <p class="release-summary" hidden></p>
+        <div class="film narrow">
+          <video src="assets/harbor-phone-en.mp4" poster="assets/harbor-phone-en-still.webp" width="720" height="736" muted loop playsinline controls preload="none" aria-label="In the memory list you open “Project Harbor launched today” and see your own words, said on November 28. You ask how many days the project took. The assistant answers 75 days and cites the kickoff and the launch."></video>
+          <img src="assets/harbor-phone-en-still.webp" alt="The assistant answers 75 days and cites the kickoff on September 14 and the launch on November 28." width="720" height="736">
         </div>
       </div>
-      <figure class="hero-art">
-        <figcaption class="source">
-          <span class="source-label">Source quote</span>
-          <blockquote>I moved from Beijing to <mark>Shanghai</mark> last month.</blockquote>
-        </figcaption>
-        <div class="hero-mark">
-          <img src="assets/icon.svg" alt="" width="188" height="188" loading="lazy">
-        </div>
-      </figure>
     </section>
 
-    <section class="section shell assistant" aria-labelledby="assistant-title">
-      <h2 id="assistant-title">Ask your memories</h2>
-      <figure>
-        <figcaption>With a chat model set up, the assistant answers questions from your memories and links to the ones it cites.</figcaption>
-        <div class="demo assistant-demo">
-          <video class="screenshot" src="assets/assistant-memories-en.mp4" poster="assets/assistant-en.webp" width="1412" height="1000" muted loop playsinline controls preload="none" loading="lazy" aria-label="The assistant works out how long a project took and shows the memories it used."></video>
-          <img class="screenshot" src="assets/assistant-en.webp" alt="The assistant shows a project timeline with links to the original memories." width="1412" height="1000" loading="lazy">
-        </div>
-      </figure>
-    </section>
-
-    <section class="section shell showcase" aria-labelledby="showcase-title">
-      <h2 class="section-intro" id="showcase-title">Watch your memory grow</h2>
-      <section class="showcase-group">
-        <h3>Memory web</h3>
-        <p>Shows who is connected, and how.</p>
-        <div class="clip-grid">
-          <figure class="clip">
-            <figcaption><strong>Cloud Isles</strong></figcaption>
-            <picture>
-              <source media="(prefers-reduced-motion: reduce)" srcset="assets/memory-web-isles-still.webp">
-              <img src="assets/memory-web-isles.webp" alt="Bridges link the islands of people who share a memory." width="900" height="563" loading="lazy" decoding="async">
-            </picture>
-          </figure>
-          <figure class="clip">
-            <figcaption><strong>Parallel City, in Lyon</strong>. Map data: Métropole de Lyon and IGN</figcaption>
-            <div class="demo">
-              <video src="assets/memory-web-real.mp4" poster="assets/memory-web-real-still.webp" width="1120" height="776" muted loop playsinline controls preload="none" loading="lazy" aria-label="You select Emma and Noah on Place Bellecour in Lyon. They meet, and the assistant recalls board games and apple pie on their last visit."></video>
-              <img src="assets/memory-web-real-still.webp" alt="Nine friends stand around you on Place Bellecour in Lyon, joined to you by the memories you share." width="900" height="563" loading="lazy" decoding="async">
+    <section class="night" id="city" aria-labelledby="city-title">
+      <div class="shell stop">
+        <div class="pair flip">
+          <div>
+            <div class="film">
+              <video src="assets/guests.mp4" poster="assets/guests-still.webp" width="1200" height="800" muted loop playsinline controls preload="none" loading="lazy" aria-label="On Place Bellecour in Lyon you pick Emma and Noah and ask what they did last time. The assistant finds a board game night. In the second recording the view zooms out from Lyon into the Cosmos, and Emma and Noah turn up again in Cloud Isles, Pixel and Comic."></video>
+              <img src="assets/guests-still.webp" alt="Emma and Noah face each other in Lyon. The card above them records a board game night on December 6." width="1200" height="800" loading="lazy">
             </div>
+            <p class="credit">Two recordings. Map data: Métropole de Lyon and IGN, 2018 to 2026</p>
+          </div>
+          <div class="text">
+            <h2 id="city-title">What did Emma and Noah do last time?</h2>
+            <p>In Parallel City, select Emma and Noah. The golden arc between them carries the memories they share. Look for the board game night.</p>
+            <p>Ask about their last visit. The assistant finds two memories from December 6. One is the game, the other an apple pie. Then zoom out from Lyon into the Cosmos, and find the two again in Cloud Isles, Pixel and Comic.</p>
+            <details class="ask">
+              <summary>Did they eat the pie?</summary>
+              <div class="found">
+                <p class="stored">The user <mark>baked</mark> an apple pie for Emma and Noah.</p>
+                <p>It says you baked the pie for them. Did they eat it? This entry doesn’t say.</p>
+              </div>
+            </details>
+          </div>
+        </div>
+        <div class="squares" id="places">
+          <figure>
+            <a href="assets/place-macao.webp"><img src="assets/place-macao.webp" alt="Friends stand between sunlit pastel buildings and a shaded arcade." width="720" height="400" loading="lazy" decoding="async"></a>
+            <figcaption>Largo do Senado, Macao</figcaption>
+          </figure>
+          <figure>
+            <a href="assets/place-siena.webp"><img src="assets/place-siena.webp" alt="Friends meet in the morning sun in front of three pale arches." width="720" height="400" loading="lazy" decoding="async"></a>
+            <figcaption>Piazza Indipendenza, Siena</figcaption>
+          </figure>
+          <figure>
+            <a href="assets/place-shanghai.webp"><img src="assets/place-shanghai.webp" alt="Friends gather between red shopfronts with upturned eaves." width="720" height="400" loading="lazy" decoding="async"></a>
+            <figcaption>The Old City, Shanghai</figcaption>
+          </figure>
+          <figure>
+            <a href="assets/place-trinidad.webp"><img src="assets/place-trinidad.webp" alt="Friends stand on the lawn and paths in front of a yellow church." width="720" height="400" loading="lazy" decoding="async"></a>
+            <figcaption>Plaza Mayor, Trinidad</figcaption>
           </figure>
         </div>
-      </section>
-      <section class="showcase-group">
-        <h3>Memory universe</h3>
-        <p>Shows how those connections change over time. Play the timeline to see when each person joins.</p>
-        <div class="clip-grid">
-          <figure class="clip">
-            <figcaption><strong>Cloud Isles</strong></figcaption>
-            <picture>
-              <source media="(prefers-reduced-motion: reduce)" srcset="assets/memory-universe-isles-still.webp">
-              <img src="assets/memory-universe-isles.webp" alt="A path opens above the clouds for each new person." width="900" height="563" loading="lazy" decoding="async">
-            </picture>
+        <p class="credit">Your own square works too. Enter its coordinates and confirm which map service gets the rough area. QuoteMem then <a href="https://github.com/QuoteMem/QuoteMem/blob/main/docs/cli.md#build-your-own-place">builds it on your computer</a>. Map data <a href="https://www.openstreetmap.org/copyright">© OpenStreetMap contributors</a></p>
+      </div>
+    </section>
+
+    <section class="shell stop" id="timeline" aria-labelledby="timeline-title">
+      <h2 id="timeline-title">Why does Lily stop in April?</h2>
+      <div class="film strip wide">
+        <video src="assets/lanes-en.mp4" poster="assets/lanes-en-still.webp" width="1360" height="464" muted loop playsinline controls preload="none" loading="lazy" aria-label="Two years of memories play from left to right. People, pets and projects join your road one by one. Lily’s lane stops in April 2025 and a dashed line runs on without her."></video>
+        <img src="assets/lanes-en-still.webp" alt="Eight lanes beside your own road, January 2025 to December 2026. Lily’s figure stands far to the left." width="1360" height="464" loading="lazy">
+      </div>
+      <div class="film strip narrow">
+        <video src="assets/lanes-phone-en.mp4" poster="assets/lanes-phone-en-still.webp" width="720" height="800" muted loop playsinline controls preload="none" loading="lazy" aria-label="People, pets and projects join your road one by one. The view then follows Lily’s dashed line back to April 2025, where her figure stands."></video>
+        <img src="assets/lanes-phone-en-still.webp" alt="Lily’s figure stands at April 2025. A dashed line runs on to the right." width="720" height="800" loading="lazy">
+      </div>
+      <p class="key">The middle road is your timeline, and each plank is a memory. A side lane starts at the first memory you share with someone. Their figure stands just past the latest one.</p>
+      <dl class="lanes">
+        <div class="lily"><dt>Lily, your sister</dt><dd><span class="when">Jan 2025 → Apr 2025</span><br>A week together in Tokyo</dd></div>
+        <div class="mike"><dt>Mike, a friend</dt><dd><span class="when">Jan 2025 → Nov 2026</span><br>31 shared memories</dd></div>
+        <div class="atlas"><dt>Project Atlas</dt><dd><span class="when">Jan 2025 → Dec 2025</span><br>Last memory: the release checklist</dd></div>
+        <div class="max"><dt>Max, your cat</dt><dd><span class="when">Feb 2025 → Jul 2025</span><br>Asleep on your keyboard in July</dd></div>
+        <div class="lucky"><dt>Lucky, your dog</dt><dd><span class="when">Nov 2025 → Nov 2026</span><br>Has chewed a running shoe</dd></div>
+        <div class="harbor"><dt>Project Harbor</dt><dd><span class="when">Jan 2026 → Nov 2026</span><br>Starts the month after Atlas stops</dd></div>
+        <div class="ben"><dt>Ben, a colleague</dt><dd><span class="when">Mar 2026 → Sep 2026</span><br>Joins you on Harbor</dd></div>
+        <div class="anna"><dt>Anna</dt><dd><span class="when">Oct 2026</span><br>Got engaged to Mike</dd></div>
+      </dl>
+      <details class="ask narrow-ask">
+        <summary>Has QuoteMem forgotten Lily?</summary>
+        <div class="found">
+          <img src="assets/lily-en.webp" alt="Lily’s name tag with the number 3 at the end of a dashed line." width="300" height="70" loading="lazy">
+          <p>No. The 3 beside her name counts your shared memories, and all three are there. The last one is your week in Tokyo in April 2025. The dashes carry her lane on to the present.</p>
+        </div>
+      </details>
+    </section>
+
+    <section class="shell stop ruled" id="how-it-works" aria-labelledby="forget-title">
+      <div class="pair top">
+        <div class="text">
+          <h2 id="forget-title">Forget half a sentence</h2>
+          <p>This Max is a seven-year-old boy. In the QuoteMem console, ask the assistant to forget that his kite looks like a red dragon. It lists what will go and what stays, then waits for you to confirm.</p>
+          <p>In a connected AI tool, a clear request can take effect at once. QuoteMem may ask a follow-up question or miss a copy, so check Memories and Original text afterwards. The tool keeps its own chat history.</p>
+          <p><a href="https://github.com/QuoteMem/QuoteMem/blob/main/docs/forgetting.md">How forgetting works</a></p>
+        </div>
+        <div class="slip">
+          <figure>
+            <figcaption>You said</figcaption>
+            <blockquote>Max is seven and <mark>his kite looks like a red dragon</mark>.</blockquote>
           </figure>
-          <figure class="clip">
-            <figcaption><strong>Cosmos</strong></figcaption>
-            <picture>
-              <source media="(prefers-reduced-motion: reduce)" srcset="assets/memory-universe-cosmos-still.webp">
-              <img src="assets/memory-universe-cosmos.webp" alt="Each planet traces a timeline. Each mark is a memory." width="900" height="563" loading="lazy" decoding="async">
-            </picture>
+          <figure>
+            <figcaption>What is left</figcaption>
+            <blockquote>Max is seven and <span class="gone">[withheld]</span>.</blockquote>
           </figure>
         </div>
-      </section>
-      <h3 id="looks-title">Memory web looks</h3>
-      <div class="look-grid" role="group" aria-labelledby="looks-title" tabindex="0">
-        <figure>
-          <figcaption><strong>Cloud Isles</strong>Bridges in the sky</figcaption>
-          <img src="assets/look-isles.webp" alt="Wooden bridges between grassy islands above the clouds." width="540" height="338" loading="lazy" decoding="async">
-        </figure>
-        <figure>
-          <figcaption><strong>Parallel City</strong>Sunset by the water, or a square in Lyon</figcaption>
-          <img src="assets/look-real.webp" alt="People on the plaza beside the sunlit water." width="540" height="338" loading="lazy" decoding="async">
-        </figure>
-        <figure>
-          <figcaption><strong>Pixel</strong>Tiny figures in the sky</figcaption>
-          <img src="assets/look-pixel.webp" alt="Pixel characters on islands above a patchwork of fields." width="540" height="338" loading="lazy" decoding="async">
-        </figure>
-        <figure>
-          <figcaption><strong>Cosmos</strong>Planets and starlight</figcaption>
-          <img src="assets/look-cosmos.webp" alt="Glowing paths between planets in a star field." width="540" height="338" loading="lazy" decoding="async">
-        </figure>
-        <figure>
-          <figcaption><strong>Comic</strong>Ink and halftone dots</figcaption>
-          <img src="assets/look-comic.webp" alt="Bright planets around a sun drawn in ink." width="540" height="338" loading="lazy" decoding="async">
-        </figure>
       </div>
     </section>
 
-    <section class="section features" aria-labelledby="features-title">
-      <div class="shell">
-        <h2 id="features-title">What makes it different</h2>
-        <div class="features-grid">
-          <article class="feature">
-            <h3>Every new memory has a source</h3>
-            <p>It quotes the message it came from, and QuoteMem checks that the quoted words are in the saved message. Open a quote to read it in context.</p>
-          </article>
-          <article class="feature">
-            <h3>Reviewed before it is saved</h3>
-            <p>QuoteMem compares each new fact with related memories. It can be a repeat, an added detail, an update or a correction. By default a model judges the close calls, and two of its answers must agree before a stored memory is replaced or corrected.</p>
-          </article>
-          <article class="feature">
-            <h3>History stays visible</h3>
-            <p>When a fact changes, the old memory stays, marked as past and linked to the new one. A correction keeps the earlier wording in the history.</p>
-          </article>
-          <article class="feature">
-            <h3>You choose what to forget</h3>
-            <p>Name a fact, a detail or a person. QuoteMem keeps a record of what you forgot and checks later messages against it. If you state the fact again yourself, it can become a new memory.</p>
-          </article>
-          <article class="feature">
-            <h3>One memory across tools</h3>
-            <p>Tell one agent something today and recall it in another tomorrow. Search marks each memory as current, past or possibly outdated.</p>
-          </article>
-          <article class="feature">
-            <h3>Your store stays on your computer</h3>
-            <p>Memories, quotes and history live in one data folder, which you can <a href="https://github.com/QuoteMem/QuoteMem/blob/main/docs/service.md#move-a-data-folder">move</a>. QuoteMem sends relevant text to the model provider you choose.</p>
-          </article>
-        </div>
-      </div>
+    <section class="shell stop ruled" id="rules" aria-labelledby="rules-title">
+      <h2 id="rules-title">How QuoteMem saves a memory</h2>
+      <ol class="rules">
+        <li><h3>Check the source</h3><p>QuoteMem looks for each quote in its source message. It needs at least one match to save a new fact.</p></li>
+        <li><h3>Compare with what is there</h3><p>A repeat, an update, a correction? By default a model reviews close calls, and two judgments must agree before a current memory is marked as past.</p></li>
+        <li><h3>Keep the history</h3><p>You move from Beijing to Shanghai. The Beijing entry is marked as past and stays linked to the new one.</p></li>
+        <li><h3>Store it at home</h3><p>Your memory library lives on your computer. To move it, stop the service first and <a href="https://github.com/QuoteMem/QuoteMem/blob/main/docs/service.md#move-a-data-folder">follow the guide</a>.</p></li>
+      </ol>
+      <p class="names">Connect QuoteMem to Claude Code, Codex CLI, Cursor, Gemini CLI, Cline, goose, OpenCode, OpenClaw, DSH, Devin, GitHub Copilot CLI, Continue, WorkBuddy, Claude Desktop, Cherry Studio and other MCP clients. <a href="https://github.com/QuoteMem/QuoteMem/blob/main/docs/agents.md">Set up your tool</a></p>
     </section>
 
-    <section class="section shell" id="how-it-works" aria-labelledby="story-title">
-      <div class="section-intro split">
-        <h2 id="story-title">How it works</h2>
-        <p>A move, a correction and a change of mind. See what happens to the memories after each conversation.</p>
-      </div>
-      <figure class="flow">
-        <a href="assets/how-quotemem-works.svg">
-          <span>Open the workflow diagram</span>
-          <img src="assets/how-quotemem-works.svg" alt="A conversation becomes a byte-range quote, is reviewed against related memories, and can then be recalled, updated or forgotten." width="970" height="264" loading="lazy">
-        </a>
-      </figure>
-      <div class="story-grid">
-        <article class="story">
-          <p class="story-kind">Update</p>
-          <h3>Beijing to Shanghai</h3>
-          <blockquote>“I moved from Beijing to Shanghai last month.”</blockquote>
-          <p>Shanghai becomes current. The Beijing memory is marked as past and linked to the update.</p>
-          <a href="assets/quotemem-one-add.svg">See how a memory is updated</a>
-        </article>
-        <article class="story">
-          <p class="story-kind">Correction</p>
-          <h3>Bob is really Max</h3>
-          <blockquote>“Sorry, I got that wrong earlier: my cat is called Max, not Bob.”</blockquote>
-          <p>The cat’s name is corrected to Max, with the earlier version still in the history.</p>
-          <a href="assets/quotemem-message-kinds.svg">See how corrections work</a>
-        </article>
-        <article class="story">
-          <p class="story-kind">Forget</p>
-          <h3>The dentist appointment</h3>
-          <blockquote>“Please forget that I have a dentist appointment.”</blockquote>
-          <p>Search stops returning the appointment. The reply can name other memories that still mention it.</p>
-          <a href="assets/quotemem-forgetting.svg">See what forgetting does</a>
-        </article>
-      </div>
-    </section>
-
-    <section class="section shell places" aria-labelledby="places-title">
-      <div class="section-intro split">
-        <h2 id="places-title">Build your own square in Parallel City</h2>
-        <p>Choose <strong>Place</strong>, paste the coordinates of a square and QuoteMem <a href="https://github.com/QuoteMem/QuoteMem/blob/main/docs/cli.md#build-your-own-place">builds it on your computer</a> from open map data. Façades and some mapped landmarks are illustrated. Turn on <strong>Free walk</strong> to stroll among the people and pets in your memories.</p>
-      </div>
-      <div class="look-grid">
-        <figure>
-          <figcaption><strong>Macao</strong>Largo do Senado</figcaption>
-          <a href="assets/place-macao.webp"><img src="assets/place-macao.webp" alt="Friends stand between sunlit pastel buildings and a shaded arcade." width="720" height="400" loading="lazy" decoding="async"></a>
-        </figure>
-        <figure>
-          <figcaption><strong>Siena</strong>Piazza Indipendenza</figcaption>
-          <a href="assets/place-siena.webp"><img src="assets/place-siena.webp" alt="Friends meet in the morning sun in front of three pale arches." width="720" height="400" loading="lazy" decoding="async"></a>
-        </figure>
-        <figure>
-          <figcaption><strong>Shanghai</strong>Old City</figcaption>
-          <a href="assets/place-shanghai.webp"><img src="assets/place-shanghai.webp" alt="Friends gather between red shopfronts with upturned eaves." width="720" height="400" loading="lazy" decoding="async"></a>
-        </figure>
-        <figure>
-          <figcaption><strong>Trinidad</strong>Plaza Mayor</figcaption>
-          <a href="assets/place-trinidad.webp"><img src="assets/place-trinidad.webp" alt="Friends stand on the lawn and paths in front of a yellow church." width="720" height="400" loading="lazy" decoding="async"></a>
-        </figure>
-      </div>
-      <p><a href="https://www.openstreetmap.org/copyright">© OpenStreetMap contributors</a></p>
-    </section>
-
-    <section class="section tools" aria-labelledby="tools-title">
-      <div class="shell">
-        <div class="section-intro split">
-          <h2 id="tools-title">Works with your tools</h2>
-          <p>Connect the agents you already use. <a href="https://github.com/QuoteMem/QuoteMem/blob/main/docs/agents.md">Read the setup guide</a>.</p>
-        </div>
-        <ul class="chips">
-          <li>Claude Code</li><li>Codex CLI</li><li>Cursor</li><li>Gemini CLI</li><li>Cline</li>
-          <li>goose</li><li>OpenCode</li><li>OpenClaw</li><li>DSH</li><li>Devin</li><li>GitHub Copilot CLI</li><li>Continue</li>
-          <li>WorkBuddy</li><li>Claude Desktop</li><li>Cherry Studio</li><li>Any MCP client</li>
-        </ul>
-      </div>
-    </section>
-
-    <section class="section shell" id="console" aria-labelledby="console-title">
-      <h2 id="console-title">See your memory</h2>
-      <figure>
-        <figcaption>Open the console with <code>quotemem open</code> or a click on the tray icon. Right-click the icon (Control-click on macOS) for its menu.</figcaption>
-        <picture class="screenshot console-overview">
-          <source media="(prefers-color-scheme: dark)" srcset="assets/console-overview-dark.webp">
-          <img src="assets/console-overview.webp" alt="The overview shows 203 current memories, two hours of activity and both models working." width="2880" height="1800" loading="lazy">
-        </picture>
-      </figure>
-      <div class="console-grid">
-        <figure>
-          <figcaption><strong>See which agents are active.</strong> Check who is connected and what each tool has done recently.</figcaption>
-          <img class="screenshot" src="assets/console-agents.webp" alt="Claude Code is using memory. Codex and Claude Desktop are connected, and every card shows zero errors." width="2880" height="1800" loading="lazy">
-        </figure>
-        <figure>
-          <figcaption><strong>Inspect and manage memories.</strong> Read their quotes, their history and why they were kept. Add, correct or forget memories by hand.</figcaption>
-          <img class="screenshot" src="assets/console-memory.webp" alt="A memory about a 10 km run with Mike is open beside the list, with the original quote, subjects and dates." width="2880" height="1800" loading="lazy">
-        </figure>
-        <figure>
-          <figcaption><strong>Correct who a memory is about.</strong> In the Memory web, <a href="https://github.com/QuoteMem/QuoteMem/blob/main/docs/cli.md#correct-who-a-memory-is-about">merge two cards for one person or split a card</a> that mixes up two people. You can preview the change before you confirm, and usually undo it from the card.</figcaption>
-          <a href="assets/console-merge.webp"><img class="screenshot" src="assets/console-merge.webp" alt="The merge dialog shows a dated memory for each card you could combine with Sarah’s." width="2880" height="1800" loading="lazy"></a>
-        </figure>
-        <figure>
-          <figcaption><strong>Look inside the tables.</strong> Open System data to see every memory, its versions and the rows behind it. Under Subjects, you can attach one photo to yourself, a person or a pet, and it stays encrypted on your computer.</figcaption>
-          <picture class="screenshot">
-            <source media="(prefers-color-scheme: dark)" srcset="assets/console-system-dark.webp">
-            <img src="assets/console-system.webp" alt="The Versions table shows an office location corrected from Pudong to Xuhui in consecutive rows." width="2880" height="1800" loading="lazy">
-          </picture>
-        </figure>
-      </div>
-    </section>
-
-    <section class="section quick-start" id="quick-start" aria-labelledby="start-title">
-      <div class="shell quick-grid">
-        <div class="quick-intro">
-          <h2 id="start-title">Quick start</h2>
-          <p>The npm route below needs Node.js 20.3 or later and <a href="https://docs.astral.sh/uv/">uv</a> on your PATH. The default preset uses a <a href="https://bailian.console.aliyun.com/">DashScope API key</a> for the China region.</p>
-          <p>The desktop app needs neither Node.js nor uv. <a href="https://github.com/QuoteMem/QuoteMem/releases/latest">Download it</a> for Windows 10 or 11 (x64, zip) or a Mac with Apple silicon on macOS 13.5 or later (dmg), then read the <a href="https://github.com/QuoteMem/QuoteMem/blob/main/docs/desktop.md">desktop app guide</a>. Uninstalling leaves your memories and settings in place.</p>
-          <p>From 0.7.0, QuoteMem checks for a new version once a day and updates when memory is idle. The check sends none of your messages or memories. You can turn it off in Settings under Service. On 0.6.9 or earlier, <a href="https://github.com/QuoteMem/QuoteMem/blob/main/docs/agents.md#update-quotemem">update once by hand</a> and keep your data folder.</p>
-          <a href="https://github.com/QuoteMem/QuoteMem#quick-start">Read the full quick start</a>
-        </div>
-        <ol class="steps">
-          <li>
-            <h3>Install and set up</h3>
-            <p>Choose a preset and review mode, then enter your model provider key when prompted.</p>
+    <section class="try" id="quick-start" aria-labelledby="start-title">
+      <div class="shell stop">
+        <h2 id="start-title">Tell one tool. Ask another.</h2>
+        <p class="key">The default setup needs your own API key from <a href="https://bailian.console.aliyun.com/">Alibaba Cloud Model Studio</a> in the China region. <a href="https://github.com/QuoteMem/QuoteMem/blob/main/docs/configuration.md#models-and-providers">Other models</a> work too. QuoteMem sends relevant text to the providers you choose, and they may charge for it.</p>
+        <div class="ways">
+          <div>
+            <h3>With npm</h3>
             <div class="command">
               <code>npm install -g quotemem
 quotemem setup</code>
               <button type="button" data-copy data-done="Copied" data-fallback="Command selected. Use your device’s copy command." hidden>Copy</button>
               <span class="sr-only" role="status"></span>
             </div>
-          </li>
-          <li>
-            <h3>Connect an agent</h3>
-            <p>For Cursor, run <code>quotemem install cursor --write</code> in each project and copy the rule it prints. Run <code>quotemem doctor</code> to check the setup.</p>
-          </li>
-          <li>
-            <h3>Say something worth keeping</h3>
-            <p>Say “I live in Beijing.” After a few turns or five idle minutes, check <code>quotemem memories</code> for the quote. Then ask “Where do I live?” in a fresh chat. If your tool uses QuoteMem only through MCP, ask it to remember the fact.</p>
-          </li>
-        </ol>
+            <p>Install Node.js 20.3 or later and <a href="https://docs.astral.sh/uv/">uv</a> first.</p>
+            <p><a href="https://github.com/QuoteMem/QuoteMem/blob/main/docs/agents.md#install-matrix">Connect your tools</a>, then run <code>quotemem doctor</code> to check.</p>
+          </div>
+          <div>
+            <h3>Desktop app</h3>
+            <p><a class="go button" href="https://github.com/QuoteMem/QuoteMem/releases/latest">Download</a></p>
+            <p>For Windows 10 or 11 (x64), or a Mac with Apple silicon and macOS 13.5 or later. Open it, set up your models and choose the apps to connect. No terminal. <a href="https://github.com/QuoteMem/QuoteMem/blob/main/docs/desktop.md">Desktop guide</a></p>
+            <p class="release-note" data-release="./release.json" hidden>Latest version <strong></strong> · <time></time> · <a>What’s new</a></p>
+          </div>
+        </div>
+        <div class="dare">
+          <h3>Then try this</h3>
+          <p>Connect two tools. In the first, say “Use QuoteMem to remember where I parked my bike”, and tell it where. Once the entry shows up in Memories, start a new chat in the other tool. Ask “Can you check QuoteMem for where I parked my bike?”</p>
+        </div>
       </div>
     </section>
 
-    <section class="section shell faq" aria-labelledby="faq-title">
-      <h2 id="faq-title">Frequently asked questions</h2>
+    <section class="shell stop" aria-labelledby="faq-title">
+      <h2 id="faq-title">Before you start</h2>
       <div class="questions">
-        <details>
-          <summary>Can I run just the Python service?</summary>
-          <p>With Python 3.12 or later, run <code>pip install quotemem</code>, <a href="https://github.com/QuoteMem/QuoteMem/blob/main/docs/service.md">configure the models</a> and run <code>quotemem serve</code>.</p>
-        </details>
-        <details>
+        <details class="ask">
           <summary>Is my data sent anywhere?</summary>
-          <p>Your store lives on your computer. QuoteMem sends relevant text to the model providers you choose. By default it masks the secrets, phone numbers and email addresses it recognizes. It can miss some. See <a href="https://github.com/QuoteMem/QuoteMem/blob/main/docs/configuration.md#privacy-data">Privacy data</a>. You can also set up an encrypted cloud copy.</p>
+          <div class="found"><p>Your store lives on your computer. QuoteMem sends relevant text to the model providers you choose. By default it masks the secrets, phone numbers and email addresses it recognizes. It can miss some. See <a href="https://github.com/QuoteMem/QuoteMem/blob/main/docs/configuration.md#privacy-data">Privacy data</a>. You can also set up an encrypted cloud copy.</p></div>
         </details>
-        <details>
+        <details class="ask">
+          <summary>What does it cost?</summary>
+          <div class="found"><p>QuoteMem is free and open source under the MIT License. Your model provider may charge for API usage.</p></div>
+        </details>
+        <details class="ask">
           <summary>Which models can I use?</summary>
-          <p>The default preset uses DeepSeek for chat and review, and Qwen for embeddings. You can choose OpenAI-compatible endpoints and set a separate review model in Settings. <a href="https://github.com/QuoteMem/QuoteMem/blob/main/docs/configuration.md">See the configuration guide</a>.</p>
+          <div class="found"><p>The default preset uses DeepSeek for chat and review, and Qwen for embeddings. You can choose OpenAI-compatible endpoints and set a separate review model in Settings. <a href="https://github.com/QuoteMem/QuoteMem/blob/main/docs/configuration.md">See the configuration guide</a>.</p></div>
         </details>
-        <details>
-          <summary>Does it start when I log in?</summary>
-          <p>During setup, choose whether the desktop app starts at sign-in. With npm, the service starts when first needed. Run <code>quotemem stop</code> to stop it.</p>
+        <details class="ask">
+          <summary>What if it mixes up two people?</summary>
+          <div class="found"><p>In the Memory web, open the person’s card. <a href="https://github.com/QuoteMem/QuoteMem/blob/main/docs/cli.md#correct-who-a-memory-is-about">Merge two cards for one person or split a card</a> that mixes up two. You see a preview first. You can undo it from the card while the memories still match the change.</p></div>
         </details>
-        <details>
-          <summary>Can I use it on my phone?</summary>
-          <p>Yes. On a private network you trust, turn it on under Settings → Phone and scan the QR code. Keep your computer awake. You can read, search and add memories on the phone. The Memory web and Parallel City are on the computer. <a href="https://github.com/QuoteMem/QuoteMem/blob/main/docs/service.md#use-quotemem-on-your-phone">Connect your phone</a>.</p>
-        </details>
-        <details>
+        <details class="ask">
           <summary>Can I bring in past chats?</summary>
-          <p>Yes. Import ChatGPT, Claude and Telegram exports, or your own <a href="https://github.com/QuoteMem/QuoteMem/blob/main/docs/chat-file.md">JSON or CSV file</a>. You see a preview before anything is saved.</p>
+          <div class="found"><p>Yes. In Memories, choose Import chats. Pick a ChatGPT or Claude export, a Telegram export in JSON, or your own <a href="https://github.com/QuoteMem/QuoteMem/blob/main/docs/chat-file.md">JSON or CSV file</a>. You see a preview before anything is saved.</p></div>
         </details>
-        <details>
-          <summary>How do I forget something?</summary>
-          <p>Ask in your own words in chat, or choose Forget in the console. The console shows what will change before you confirm. A memory you keep may then have a shorter quote or a note that its words were removed. <a href="https://github.com/QuoteMem/QuoteMem/blob/main/docs/forgetting.md">Read about forgetting</a>.</p>
+        <details class="ask">
+          <summary>Can I use it on my phone?</summary>
+          <div class="found"><p>Yes, to read, search and add memories. Connect both devices to the same private network you trust. On the computer, turn on Settings → Phone and scan the code there. Keep the computer awake and QuoteMem running. The Memory web and Parallel City stay on the computer. <a href="https://github.com/QuoteMem/QuoteMem/blob/main/docs/service.md#use-quotemem-on-your-phone">Connect your phone</a>.</p></div>
         </details>
-        <details>
-          <summary>Which tools can connect?</summary>
-          <p>QuoteMem has integrations for Claude Code, Codex CLI, Cursor, Gemini CLI, Cline, goose, OpenCode, OpenClaw, DSH, Devin, GitHub Copilot CLI, Continue, WorkBuddy, Claude Desktop and Cherry Studio. Any MCP client can also use the memory tools. <a href="https://github.com/QuoteMem/QuoteMem/blob/main/docs/agents.md">Find instructions for your tool</a>.</p>
+        <details class="ask">
+          <summary>How does it stay up to date?</summary>
+          <div class="found"><p>From 0.7.0, the desktop app and the npm install check once a day and update when memory is idle. The check sends none of your messages or memories, and you can turn it off in Settings under Service. If you start the service yourself, or use 0.6.9 or earlier, <a href="https://github.com/QuoteMem/QuoteMem/blob/main/docs/agents.md#update-quotemem">update by hand</a> and keep your data folder. Each tool’s plugin updates separately.</p></div>
         </details>
-        <details>
-          <summary>Is QuoteMem free?</summary>
-          <p>QuoteMem is free and open source under the MIT License. Your model provider may charge for API usage.</p>
+        <details class="ask">
+          <summary>Can I run just the Python service?</summary>
+          <div class="found"><p>With Python 3.12 or later, run <code>pip install quotemem</code>, <a href="https://github.com/QuoteMem/QuoteMem/blob/main/docs/service.md">configure the models</a> and run <code>quotemem serve</code>.</p></div>
         </details>
       </div>
     </section>
   </main>
 
   <footer class="site-footer">
-    <div class="shell footer-inner">
-      <p><img src="assets/icon.svg" alt="" width="28" height="28" loading="lazy"> Made by Quei</p>
+    <div class="shell foot">
+      <p>Made by Quei</p>
       <nav aria-label="Footer">
-        <a href="https://github.com/QuoteMem/QuoteMem/blob/main/LICENSE">MIT License</a>
+        <a href="https://github.com/QuoteMem/QuoteMem/blob/main/docs/how-it-works.md">How memory changes</a>
         <a href="https://github.com/QuoteMem/QuoteMem">GitHub</a>
+        <a href="https://github.com/QuoteMem/QuoteMem/blob/main/LICENSE">MIT License</a>
         <a href="zh/index.html" hreflang="zh-Hans" lang="zh-Hans">简体中文</a>
       </nav>
     </div>

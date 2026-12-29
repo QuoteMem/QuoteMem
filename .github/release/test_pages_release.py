@@ -66,6 +66,6 @@ class Homepage(unittest.TestCase):
         script = (SITE / "assets/site.js").read_text(encoding="utf-8")
         self.assertIn('mode: "same-origin"', script)
         self.assertIn("if (!response.ok) return;", script)
-        self.assertIn("excerpt.textContent = summary;", script)
+        self.assertIn('querySelector("strong").textContent = version;', script)
         self.assertNotIn("innerHTML", script)
-        self.assertLess(script.index("excerpt.textContent"), script.index("block.hidden = false"))
+        self.assertLess(script.index("textContent = version"), script.index("block.hidden = false"))
