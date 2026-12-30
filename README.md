@@ -128,6 +128,17 @@ the quotes and walk through Parallel City without a key.
 [Clear it all](https://github.com/QuoteMem/QuoteMem/blob/main/docs/service.md#sample-memories)
 when you're done.
 
+<p align="center">
+  <a href="https://quotemem.github.io/QuoteMem/#sample"><picture>
+    <source media="(prefers-reduced-motion: reduce)"
+            srcset="https://raw.githubusercontent.com/QuoteMem/QuoteMem/main/site/assets/noel-still.webp">
+    <img src="https://raw.githubusercontent.com/QuoteMem/QuoteMem/main/docs/images/noel.webp"
+         width="720" alt="Snow falls around the Christmas tree as a memory appears above Alex and Emma. They met at a photography workshop.">
+  </picture></a>
+  <br>The fictional characters from the sample story gather on Place Bellecour in Lyon, where the Christmas lights and snow last from December 1 through February 1.
+  <br><sub>Map data: Métropole de Lyon and IGN, 2018 to 2026</sub>
+</p>
+
 Then connect the tools you use.
 
 **Claude Code**

@@ -222,6 +222,8 @@ mark { background: none; color: inherit; border-block-end: 3px solid var(--mark)
 .button:hover { text-decoration: underline; }
 .dare { max-inline-size: 48rem; margin-block-start: clamp(2rem, 4vw, 3rem); padding-block-start: 1.25rem; border-block-start: 3px solid var(--mark); }
 .dare p { margin-block-start: .25rem; color: var(--muted); }
+.dare figure { margin-block-start: 1rem; }
+.dare figcaption { margin-block-start: .75rem; font-size: 1rem; }
 
 .names { max-inline-size: 74ch; color: var(--muted); font-size: 1rem; line-height: 1.7; }
 .names a { display: block; inline-size: fit-content; margin-block-start: .5rem; font-weight: 650; }
